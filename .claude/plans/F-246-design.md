@@ -1,14 +1,9 @@
 # F-246, Nearest and linear display interpolation controls in the showcase
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.41
 **Sprint**: S48
-**Estimate**: 3w
-
-Scheduling and one-viewer scope were authorized by the operator on 2026-11-08.
-The estimate is a provisional lead engineering estimate, not measured capacity
-or a calendar promise. This draft is intake for the normal pre-implementation
-design round, not authorization to skip its API and numerical review.
+**Estimate**: 3w, provisional scheduling estimate, re-estimate if the bounded display path exceeds it.
 
 ## Normative source, transcribed
 
@@ -63,111 +58,371 @@ LutChain and never recompute these in JavaScript.
 | 240 | 255.000 | 255.000 | LINEAR upper bound is c'+w'/2 = 239, so 240 clamps |
 | −60 | 63.910 | 63.750 | Mid-lower quarter; catches sign and slope errors |
 
+The transcribed table contains the known erroneous 1.594 lower-bound value.
+D-13 corrects LINEAR_EXACT(-160) to 0.000. Tests use the formula, not that
+printed value. LINEAR(40) is 127.819548..., rounded to 127.820 at three places.
+
+`docs/hld/19-render-graph.md`, section 22:
+
+> **Dirty tracking.** A viewport re-renders only when camera, VOI, slice, segmentation or data changed. Everything else is a no-op frame.
+
+The HLD gives no in-plane interpolation formula. F-194's approved policy and
+landed `crates/ocelli-render/src/interpolation.rs` provide it. Centre-origin
+linear uses `(1-tx)*(1-ty)*p00 + tx*(1-ty)*p10 + (1-tx)*ty*p01 + tx*ty*p11`.
+Missing nonzero-weight neighbours produce Outside, rendered opaque black.
+Zero-weight neighbours are not read. Nearest uses `texel_of` with the
+corner-origin coordinate. Never feed identical coordinate numbers to both
+helpers and claim they describe the same geometric point.
+
 ## What the specification does not cover
 
-The HLD specifies the library boundary and capability families, not the
-complete control placement, browser fixture inventory or final module split.
-This draft selects the scheduled scope below. Detailed signatures, new command
-codes and any new numerical rule must be transcribed from the applicable HLD
-and DICOM/ICC standards before implementation, never inferred from a demo.
-No tolerance or new deviation is approved by this planning change.
+The coordinator selects one per-viewport selector, Nearest and Linear,
+default Nearest. No preference persistence or linked-mode propagation is
+added. Reset restores geometry/window as before and retains this display
+choice. A new series starts Nearest. This is in-plane display interpolation,
+not F-261 between-slice sampling.
+
+The local route rasterizes directly from its held samples into device-size
+output. It does not resample already rounded preview bytes. The remote
+route sets the existing CPU raster through a new session export. Both call
+F-194's kernel, with the original LUT, colour and mask owners retained.
+The native viewer remains independent of GPU availability. Remote F-202
+continues its forced CPU route without requesting an adapter.
 
 ## Problem and reproducer
 
-At source tree `4a3c0132b8040f5393b038366b7202404d5a2bd9`, open the
-folder viewer and attempt this story's first acceptance action below.
-The existing library capability is absent from, incomplete in, or split across
-the user-facing applications. The More audit identifies the exact gap.
-The selector consumes F-194. It does not implement fractional between-slice stack sampling, which is separately F-261.
+At sprint/s48 0f6e4558 the viewer has no selector. `paintGrey` uploads
+source-sized bytes, `layoutViewport` resizes them through CSS and the
+one-to-one path resamples anisotropic columns with JavaScript nearest.
+The More interpolation row calls the selector absent. F-194's CPU setter
+exists, but no session export exposes it. Merely toggling CSS smoothing
+would leave the library sampling rule disconnected from the displayed image.
 
 ## Scope, API and compatibility
 
-Concrete existing providers: `ocelli-render/src/interpolation.rs and existing raster/stack graph setters`.
-Reuse them and the current source, viewport, annotation and cache identities.
-Expose the actual result in the same canonical viewer that opens local data
-and DICOMweb sources. A separate demo, a text-only panel, a formula re-created
-in JavaScript or a screen control disconnected from the provider is refused
-as an implementation of this story. Existing S46 workflows remain reachable.
-The final module and public signature selection is part of design completion,
-not an invented signature asserted to exist today.
+Keep existing `/preview` behavior when no display headers are supplied.
+Add an optional display request on that route, resolved after the same
+held-file, frame, window and changed-file validation:
+
+```text
+X-Ocelli-Interpolation: 0 | 1
+X-Ocelli-Display-Width: positive u32 device columns
+X-Ocelli-Display-Height: positive u32 device rows
+```
+
+All three headers must occur together, once each. Unknown modes, partial
+sets, non-integers and checked product overflow refuse 400 with
+`X-Ocelli-Error: interpolation`. A target with more than MAX_PIXELS
+(8192*8192) refuses `too-large` before allocation. Apply the existing
+GreyGate to target bytes and count every capacity. A refusal preserves the
+last usable image and selected mode. Existing callers without the headers
+retain source-size replies and their existing tests.
+
+The display response carries target width/height separately from source
+width/height. Add `X-Ocelli-Source-Width` and `X-Ocelli-Source-Height` for
+this response only. Never overwrite the source dimensions in `FrameFacts`.
+Use a concrete `DisplayRequest { mode: Interpolation, target: [u32; 2] }`
+and `DisplayPreview { source: [u32; 2], preview: Preview }` inside the viewer.
+Add `render_display_held(held, frame_request, display_request, workspace)`
+with the concrete existing Workspace type. No new trait or generic wrapper.
+
+For remote frames add `Session::set_interpolation(mode: u32)` and a wasm
+`setCpuInterpolation(mode: u32)` result using the existing canvas-export
+error convention. The real generated declaration and caller must agree.
+The render worker consumes the choice in F-202's one-command-batch-per-frame
+path, calls the setter, redraws and publishes through its owned canvas.
+Use the existing worker `commands` envelope with an optional
+`interpolation: 0 | 1` and `interpolationGeneration: u32` fields beside its transferred buffer. This is one
+frame-batched worker control, not a new PackedCommand kind. Keep the eleven
+packed discriminants and Rust parser unchanged. A mode-only batch carries
+an empty command buffer, which the existing packer accepts. The page increments a per-viewport interpolation generation and pairs it
+with F-202's existing remote source generation. Both new fields are present
+or absent together. The worker
+validates the fields, applies the packed buffer, calls setCpuInterpolation,
+then publishes once. Pin the envelope and numeric export in worker and
+actual wasm tests. No pixels reach the page.
+
+Remote selection is an intent committed at successful batch dispatch, like
+F-202's window controls. It is not a per-command redraw receipt. The worker
+retains its last successfully published mode and retries a new mode with
+the same generation after a failed blit. A terminal worker error envelope
+carries that interpolation generation, remote source generation and previous
+mode for a failed current trial,
+so the page restores the selector only if that failed generation is still
+current. A newer intent is never rolled back by an old failure. This
+extends the existing error status, not a successful-command acknowledgement.
+A retryable blit failure does not restore the page selector: keep the
+pending intent, trial generation and prior pixels, then retry that same
+trial. On success the canvas and selected intent agree. A terminal failure
+cancels that trial before restoring worker/page mode, and never retries it.
+Tests cover retryable blit failure -> status -> successful retry with both
+selector and pixels checked, and an old failure racing a newer intent.
+On trap, use F-202's named refetch/re-display path.
+
+A waveform or video source refuses with a named sentence. No orthographic
+or volume interpolation is introduced. Existing second-interpolant refusal
+in RenderGraph remains intact. Nearest/Linear are offered only on drawable
+image frames. Remote colour windowing remains subject to F-202's existing
+availability, independently from interpolation of its RGB image.
+
+## Display geometry contract
+
+The native request rasterizes the whole unrotated image, never a cropped
+viewport. For target integer device coordinate (dx,dy), the source
+corner-origin coordinate is ((dx+0.5)*sourceWidth/targetWidth,
+(dy+0.5)*sourceHeight/targetHeight). Nearest passes that to texel_of.
+Linear subtracts0.5 on both axes before the existing kernel. Pan/crop,
+rotation and flips are shell placement of that whole output, not additional
+native sampling inputs. Source dimensions remain unchanged.
+
+For fit/zoom, compute unrotated targetWidth/Height by rounding the desired
+picture extent times DPR, at least1, checked against the target cap. Lay
+out the canvas at exactly targetWidth/DPR by targetHeight/DPR. Use those
+actual two axis scales in canvasPoint, annotation and reference-line
+placement rather than assuming the old scalar scale still describes the
+rounded canvas. Source-coordinate SVG viewBox remains original width/height.
+Add independently derived anisotropic source-to-canvas and inverse cases.
+
+One-to-one requests the unrotated alongColumns/alongRows extent from the
+existing oneToOneExtents. The page copies that returned raster at integer
+indices with only90-degree permutations/flips into the aligned backing,
+and places it at existing integer device ox/oy. Remove the legacy
+oneToOneSource nearest lookup for these replies. Pan changes placement,
+not sampling, and reuses the same target raster when its extent is stable.
+An overlarge target refuses before changing view geometry or mode. Cache
+identity includes source/file/frame, window/preset/invert/mask, mode and
+unrotated target extent. DPR/geometry changes recompute that extent and
+invalidate the layout even when extent happens to match. Do not claim a
+native camera transform that this endpoint never consumes.
 
 ## Consumer and provider map
 
-| Consumer / entry point | Provider | Policy and visible output |
-|------------------------|----------|---------------------------|
-| Canonical viewer action | ocelli-render/src/interpolation.rs and existing raster/stack graph setters | Selected source and viewport produce the actual result |
-| Existing local folder and browser worker modes | Current source/cache/render owners | Same action vocabulary, explicit capability limits |
-| More matrix and permanent workflow test | Actual reachable feature inventory | Qualified status and reproducible evidence |
+| Consumer | Provider | Policy and observable result |
+|----------|----------|------------------------------|
+| Local monochrome display | Existing selected LutChain, `value::stored_at`, F-194 kernel, existing display ramp | Apply LUT before blending, ramp/round once after blending |
+| Local RGB, palette and ICC display | `colour::map_band`, `ColourWindow`, F-194 kernel | Stage 4 once, channel window once, then blend display channels |
+| Remote render worker | Session setter and existing CpuRaster publication | Invalidate settled raster, redraw, publish, never transfer pixels to shell |
+| Local source facts/readout/SVG | Original held/source dimensions and existing geometry | Target backing dimensions never become stored image dimensions |
+| Tiles, one-to-one and magnifier | Same committed interpolation choice | Tiles use their own target extent. One-to-one anisotropic columns use the chosen native mode. Magnifier enlarges the currently presented result |
+| F-247 mask | Its display substitution before F-194 blend | Hidden texels contribute the mask value, with no colormap applied to the mask |
 
 ## State transitions and invariants
 
-| Start and event | Committed result | Refusal and preserved state |
-|-----------------|------------------|-----------------------------|
-| Valid source, action selected | Publish only the current source/viewport generation | Keep prior usable view on refusal |
-| Source, frame or mode changes while work is pending | Cancel or discard stale result before any visible commit | No old result or document leaks into the new source |
-| Repeated action, release, retry | Same declared semantics with owned resources released once | No duplicate download, handlers or stale actor |
+| Start / event | Commit and output | Refusal / recovery |
+|---------------|-------------------|--------------------|
+| Nearest, choose Linear | Trial captures source/load/frame/window/mode/target geometry. Successful current draw commits mode and pixels together | Failed request keeps Nearest and old pixels, named sentence |
+| Settled Linear, choose Nearest | Invalidate once, draw once, visible selector follows committed state | Invalid integer keeps Linear and old settlement |
+| Same mode repeated | Validate request first, then idle if source and geometry are unchanged | An invalid target cannot bypass validation through same-mode idle |
+| Resize, DPR, zoom, frame or window changes | New target key and generation, one request per RAF | Stale reply cannot resize or paint over the newer result |
+| New series or source replacement | Invalidate pending display request, start Nearest | Late old response cannot replace dimensions, labels, pixels or control state |
+| One-to-one and anisotropic data | Preserve existing aligned device placement, native chosen sampler supplies its column resampling | No silent nearest substitution while Linear remains selected |
+| Unsupported source/mode or overlarge target | No configuration or canvas mutation | Valid retry succeeds without reopening source |
+
+Interpolation is per viewport and never copied by window/scroll/zoom links.
+Source geometry, source sample identity and target raster extent are separate.
+F-205's first-paint hold applies to the new local draws. F-280's last landing
+must preserve this display key when routing window changes.
 
 ## Ownership, commit and recovery
 
-The current viewer owns DOM, selected tool and source identity. The core owns
-pixel arithmetic, geometry, decoder output and the render surface. Buffers are
-prepared outside the render loop. Pending work carries source and viewport
-selection generations, not a reused address. Successful validation and draw
-or completed document construction is the visible commit point. A refusal
-before it preserves the last usable image, configuration and selection.
-Tests must inject failure after staging and before publication and then retry.
+The viewport owns committed mode, trial token and target extent. The local
+held frame and recipe keep their existing lifetimes. One target output is
+admitted through GreyGate. Do not first allocate a source-size preview and
+then a second target buffer. The display variant is charged to the existing
+cache by actual target byte length and its full key, not source byte length.
+
+Allocate row storage at request preparation outside pixel loops, with checked
+lengths and fallible reserve. Native colour uses the existing ColourScratch and borrows
+Workspace.scratch for the previous RGB row as three Stored slots per pixel.
+This reuses the existing scratch capacity instead of adding a retained Vec.
+Only one-row colour bands are needed. Do not borrow that scratch for a
+second independent purpose while rendering this request. Map the two needed source rows, window each
+channel with the existing ColourWindow, then blend. Source-row cache validity
+includes held frame identity, frame index, selected window/invert/ICC and mask.
+All capacities remain charged by the existing workspace_bytes fields.
+With one-row bands the raw sum is at most48*65535=3,145,680 bytes. The
+previous-row portion is3*65535 Stored values, below the existing
+N_MAX_PIXELS scratch allowance. ColourScratch's one-row capacities are
+no larger than its existing whole-row BAND_PIXELS reservation. Therefore
+this adds no separate retained allocation beyond the already simultaneously
+possible Workspace.scratch and ColourScratch capacities. Test a largest
+mono scratch -> widest colour -> mono sequence and actual capacities.
+The P*4MiB series pool and F-277 auto pool are separate concurrent owners,
+not spare allowance for these rows. Reconcile the union with F-277's full
+bound and refuse or trim retained growth beyond existing terms. No larger
+total is authorized.
+
+For remote monochrome, do not call today's full-frame reserve_source merely
+to turn on Linear. It reserves RGB and display planes, 24 bytes per source
+pixel. Reuse `display_linear`'s existing per-corner `display_of` path for
+write_mono_linear instead of materializing a full display plane. For remote
+RGB blend channels directly from its already prepared rgb_scratch through
+the existing kernel, avoiding a second full three-plane display buffer.
+Keep public reserve_source compatibility for existing callers. Add a
+concrete RGB-only reservation method and route Session::draw_cpu_rgb's
+existing reserve_source call through it, so selecting Linear does not
+allocate the now-unused full display plane. Monochrome per-corner sampling
+needs no new full-source reservation. Fallible reserve precedes mode
+publication and draw. This session path must not allocate unused RGB
+scratch on monochrome. No
+allocation occurs inside the draw. Measure with the harness before changing
+this path, then record the before/after observation without claiming a new
+speed acceptance threshold.
+
+Refuse before changing the mode if validation or reservation fails. On a
+canvas publication failure keep previous usable pixels and mode and leave
+the new generation unsettled for retry, using existing staging/accept logic.
+Local mode commits only after current response publication succeeds.
+For remote mode, the page commits dispatch intent and the worker commits
+its drawable mode only after successful publication. The worker owns
+rollback to its last published mode on terminal draw/validation failure.
+On a failed blit it keeps previous visible pixels and the new trial
+unsettled for retry. A mode-only invalid request does not advance generation.
+The page uses the generation-tagged error status above to restore its UI,
+with explicit tests for a newer intent racing an older failure.
 
 ## Numbered acceptance inventory
 
-| ID | Trigger and expected behaviour | Permanent observation | Wrong implementation rejected | Stage |
-|----|--------------------------------|-----------------------|-------------------------------|-------|
-| AC1 | Switch Nearest and Linear on a hand-computed 2 by 2 stack fixture and observe distinct actual canvas pixels | Named real browser workflow `f-246-primary` in the canonical viewer | Text, stub or detached demo counted as usable | integrated browser |
-| AC2 | Preserve mode per viewport across window, zoom, tile and prefetch draws without contaminating another viewport | Independent hand/spec or pinned oracle fixture through the actual consumer | Shared wrong formula or a label-only control | implementation and integrated |
-| AC3 | An unsupported presentation or second orthographic interpolant refuses without substituting nearest or losing the last valid mode | Negative and recovery browser case `f-246-refusal-retry` | Partial commit, silent substitution or stale result | integrated browser |
-| AC4 | Repeat the action, change viewport, source and frame while pending, release and reopen | Lifecycle case `f-246-ownership` with actual surface/document identity | A settled cache or late reply bypasses validation | integrated browser |
-| AC5 | Existing S46 mono, colour, ICC, links, marks, presets and conformance still work | Current permanent suites on the final stacked source | New control breaks another source or viewport kind | integration |
-| AC6 | A, B and C each produce the declared result or precise unavailable reason | Actual capable tier observation and declared forced-refusal control | Missing tier branch or counterfeit CPU fallback | external where hardware required |
-| AC7 | More status and comparison row name the usable workflow, limits and evidence | Single-viewer feature inventory and source-pinned matrix | Library-only status passed off as viewer availability | integration |
-| AC8 | Changed hot path retains the required release performance evidence | Existing named benchmark subjects before/after and raw observations | Debug timing, unrun measurement or changed tolerance claimed green | external if hot path changed |
+| ID | Trigger and expected behavior | Observation | Wrong implementation rejected | Stage / owner |
+|----|-------------------------------|-------------|-------------------------------|---------------|
+| AC1 | 2x2 display values [[0,100],[200,255]], target1x1. Linear blend138.75, final grey139, Nearest255 at the same geometric centre | Native fixture and real local browser canvas. Choose LINEAR_EXACT centre127.5 width255 with rescale1/0 for this display identity | CSS-only selector, blending pre-rounded bytes, wrong coordinate origin | implementation then integrated / GLM |
+| AC2 | At source index(.25,.75), weights(.1875,.0625,.5625,.1875), linear166.5625 before final quantization. Swapping axes gives116.5625 | Fixture and target4x4 pixel(1,2) on AC1 source | Centre-only test hides swapped axes | implementation / GLM |
+| AC3 | Unknownmode2, partial headers, duplicate mode and target overflow refuse before output/configuration changes, including after settlement | Route tests plus native and actual wasm valid/refused/valid retry | Same-mode idle bypasses validation or refusal remembers bad mode | implementation and integrated / GLM |
+| AC4 | Source larger than target, last centre with zero neighbour weight, fractional footprint outside image, negative/nonfinite mapped point | Shared kernel and both real consumers, opaque black for Outside, no clamping | Browser smoothing clamps an edge, downsampling is a stub | implementation / GLM |
+| AC5 | Switch modes on local RGB, palette and ICC data at a fractional scale, then window/invert | Independent hand-derived channel fixtures through map_band and final canvas, compare native and remote where F-202 supports that state | ICC or window twice, palette index interpolated before palette lookup | implementation and integrated / GLM |
+| AC6 | Two viewports use different modes through window, scroll, tile, fit, rotation, flip and linked zoom | Browser interpolation.mjs per-viewport pixels and selected values | Global mode or a link overwrites the target choice | integrated / GLM |
+| AC7 | Held Linear reply, then Nearest/frame/source/resize change, then release old reply | Match file id, frame and all display headers, count held request. Assert pixels, labels, source dimensions and selector follow newest result | Prefetch held instead of display, stale resize mutates the sink | integrated / GLM |
+| AC8 | One-to-one non-square pixels on DPR1 and2, Linear and Nearest produce their declared anisotropic column samples, marks/readout retain source coordinates | Real browser aligned output, independently calculated source point | Legacy JS nearest gather silently ignores Linear, target dimensions replace source | integrated / GLM |
+| AC9 | F-202 remote monochrome and RGB: choose Linear after settled Nearest, next frame publishes changed pixels, identical repeat does not republish | Actual built wasm boundary/canvas and worker.mjs, inspect generation/events plus canvas | Export changes a field without invalidation or missing mono reservation causes Extent | integrated / GLM |
+| AC10 | Largest admitted source width and target product limit, over-limit refusal, failure during reservation, valid retry | Native capacity counters and peak memory through viewer.resident_memory, actual wasm allocation refusal | Full-frame display scratch growth or uncharged second preview | implementation and measured / GLM |
+| AC11 | Waveform/video/orthographic refusal, then supported image retry | Named UI refusal plus existing SecondInterpolant tests unchanged | Forced nearest presented as successful Linear | integrated / GLM |
+| AC12 | Explicit identity display fixture: LINEAR_EXACT centre128 width256, source0 and128, first hidden with mask255. At index0.5 blend191.5, grey192. This fixture does not use LINEAR40/400, whose unrounded centre is127.819548 and would blend191.409774, grey191. Stops mask retains own color. Invert control: LINEAR_EXACT centre64 width255, stored0 gives63.5, user invert gives191.5. At zero fraction Linear rounds192 while legacy native Nearest rounds64 then inverts to191. With mask128 beside that visible texel, final blend159.75 rounds160. Inverting the mask gives159.25, rounds159 | Hand-derived fixtures through native and remote consumers, update F-247's AC21 fixture definition to this identity case and retain the unrounded legacy-window case as a separate order discriminator | Blending rounded display bytes, inverting mask, colormapping mask or claiming the two legacy rounding orders commute | integrated / second lander |
+| AC13 | Gate, docs and built caller describe actual availability | New suite registered in viewer-browser and description, preview pins, README/Use/More updates | Library numbers presented as usable selector without canvas | integrated / coordinator |
 
-## Approach and dependencies
+AC1's expected Linear139 differs from a corner value and rejects a label-only
+control. Add a noninteger LUT output fixture whose blend-then-quantize differs
+from quantize-then-blend, with its exact inputs/values derived from PS3.3
+C.11 before implementation. AC1's integer values alone do not establish
+that order. Mutation of a weight, origin, row stride, mode invalidation and
+late-response guard must each fail the intended semantic assertion.
 
-Reuse `ocelli-render/src/interpolation.rs and existing raster/stack graph setters`. First write the independent synthetic fixture and
-browser action/refusal controls, then connect the smallest real consumer,
-then challenge a lifecycle combination the initial test did not cover.
-Dependencies: F-202, F-245, F-194. Same-sprint dependencies must be done before the consumer starts, as
-`/start-feature` requires. A source review or partial checkpoint does not
-satisfy that precondition. No shared page, renderer,
-provider or ledger file has concurrent writers. Browser and GPU observations
-use one allocated resource slot. Root coordinates complete source unions.
+## Approach
+
+1. Run the existing harness before changing CPU sampling. Record release
+   viewer.first_image, viewer.window_step, viewer.scroll_rate,
+   viewer.resident_memory and viewer.colour_frame on the allowed synthetic
+   workloads, and render.first_frame on the existing runner. An unavailable
+   representative observation remains unmet evidence, not a substitute time.
+2. Expose the existing callback-based blend_points kernel as a documented
+   function in ocelli-render, retaining its signature and all existing edge
+   tests. It already has multiple callers, so no new trait or generic is
+   invented. Local and remote sample providers share its arithmetic.
+3. Add display.rs in the viewer. Resolve the monochrome window through the
+   existing preview selection once, reuse stored_at for corners, use bounded
+   colour rows for palette/ICC, and quantize through existing render/pixel
+   providers. Nearest retains local preview's existing byte-then-user-invert rule.
+   Linear uses final display floats: apply user invert to each unmasked
+   float before mask substitution, then interpolate, then quantize once.
+   Mask values are never inverted. This is a stated half-tie difference
+   from legacy Nearest, not an assertion that those orders commute. No JavaScript LUT math.
+4. Extend preview route parsing and reply metadata, full display cache keys,
+   GreyGate admission and counted Workspace capacities. Legacy route tests
+   remain unchanged. Add privacy-safe errors with no data values.
+5. Add session/canvas export and remote worker control with generation,
+   reservation, redraw and publication ownership as above. Use the real
+   generated wasm result shape and built target test.
+6. Add selector and trial/committed states to blankViewport. Wire every
+   drawing path, including live drag, tiles, one-to-one, resize and release.
+   Source width/height stay in imageWidth/imageHeight and SVG viewBox.
+   Target canvas extent is separate and displayed at its exact device-size
+   CSS extent. Preserve aligned placement to avoid a second browser filter.
+7. Register interpolation.mjs and complete user docs before independent review.
+
+## Dependencies, write ownership and resources
+
+F-202, F-245 and F-194 are prerequisites. F-245's pending external acceptance
+is not completed by its integrated source. Build only after the design batch
+is approved and dependencies satisfy the workflow. F-246 and F-247 serialize
+cpu.rs, session.rs, preview.rs, page.html and worker scripts. F-277 serializes
+held.rs/cache.md accounting. F-279 precedes shared colour-region consumers.
+F-280 lands last and re-reads display request keys. No browser/GPU runner
+shares the resource with another story's acceptance run.
+
+Write set: crates/ocelli-render/src/interpolation.rs, lib.rs, cpu.rs and
+existing interpolation/cpu fixture files. crates/ocelli-wasm/src/session.rs,
+canvas.rs and the exports' module declaration if required. packages/core
+canvas/boundary adapters and actual wasm tests. examples/folder-viewer/src/
+display.rs, lib.rs, preview.rs, serve.rs, held.rs, page.html and the F-202
+worker scripts. examples/folder-viewer/tests/preview.rs and browser/
+interpolation.mjs, worker.mjs, readout.mjs, preferences.mjs, aspect.mjs as
+required by their pinned behavior. bin/ocelli.sh suite registration and its
+viewer-browser description. README.md, use.html, more.html, docs/lld/
+viewport.md, render-graph.md, series-open.md and cache.md. Shared delivery
+ledgers are coordinator-owned at completion, never worker-owned.
 
 ## Verification and evidence reuse
 
-Use focused unit and named browser selectors while implementing. Run the
-required feature profile only on the final staged integration tree, then
-record exact source, binary, selected tests, direct exits and observations.
-A final plan, metadata, status or provider change invalidates prior evidence.
-Use `viewer.open`, `viewer.first_image`, `viewer.window_step`,
-`viewer.scroll_rate` and `viewer.resident_memory` when their paths change.
-Add an instrument before claiming a new performance axis. A missing host or
-benchmark is open evidence, not acceptance. The sprint profile runs once at
-sprint close under the current workflow.
+Focused checks: ocelli-render interpolation/cpu fixtures, folder-viewer
+preview/display route tests, actual wasm boundary/canvas selectors and new
+browser interpolation suite. Required checks also include fmt, clippy on all
+affected crates and wasm32 cfg, npm lint/typecheck/test/build, wasm release
+size and viewer-browser. Use the feature profile per /verify after review,
+with real staging and the explicit rebuilt boundary/canvas suites. No size
+budget re-baseline is assumed. Source/metadata/key or final ledger changes
+invalidate corresponding evidence. GPU adapter observations are separate
+from CPU and browser canvas observations.
 
 ## Boundary and tier
 
-- wasm-bindgen: only `ocelli-wasm` if this slice needs an export.
-- Pixels across the wasm boundary: no. The worker owns its real surface.
-- Render-loop allocation: none. Reuse pre-sized provider and viewport buffers.
-- unsafe: none outside the existing two allowed files, and none planned here.
-- Tier A (WebGPU): Use the existing provider on this tier.
-- Tier B (WebGL2): Use the existing provider on this tier.
-- Tier C (CPU): Use the existing CPU provider or report its precise unsupported mode. Attribute-only, persistence and document operations are rendering-tier independent.
+- wasm-bindgen: ocelli-wasm only, new canvas setter export.
+- Pixels across wasm boundary: no. Remote worker retains the surface.
+- Render-loop allocation: none. Native per-request output and row reservation
+  precede the pixel loop. Remote draw uses existing source and pre-sized target.
+- unsafe: none added.
+- Tier A: local native and F-202 CPU paths work without new adapter calls.
+- Tier B: same viewer paths, existing graph Linear capability unchanged.
+- Tier C: same actual CPU display, no fallback substitution.
 
-## Open questions for implementation design
+## Tests
 
-Complete the concrete module/API and numerical transcription against the
-applicable standards before code begins. Establish the named fixture and
-actual consumer selector, and resolve any provider gap found by the inventory
-without silently expanding another story's completion claim. These are draft
-design tasks within this assigned sprint, not an unscheduled backlog escape.
-The scope, one-viewer requirement and sprint allocation are already decided.
+| Category | Evidence | Location |
+|----------|----------|----------|
+| fixture | Prequantization arithmetic and PS3.3 C.11 LUT order, colour/ICC and mask composition | render and viewer display fixtures |
+| unit | Header validation, cache keys, capacity accounting and source/target split | serve.rs, held.rs and display.rs tests |
+| browser | Selector, real pixels, per-viewport lifecycle, DPR and one-to-one | interpolation.mjs and worker.mjs |
+| boundary | Generated setter caller, allocation refusal, settled redraw/retry | built wasm boundary and cpu-canvas suites |
+
+## Parity surface covered
+
+No separate interpolation row exists in B-parity-surface. This delivers the
+stack manipulation workflow. Cornerstone3D5.8.2 StackViewport.js
+setInterpolationTypeGPU sets actor interpolation and setInterpolationTypeCPU
+sets pixelReplication. Its default/reset is Linear, while Ocelli keeps the
+existing Nearest default. F-194's unclamped linear footprint remains a named
+edge difference, not a new tolerance or a claim of universal pixel parity.
+
+## Deviations
+
+D-07 and D-13 remain applicable. No new deviation is proposed. The HLD does
+not prescribe an in-plane sampler or selector placement.
+
+## LLD impact
+
+Update viewport/render-graph for mode, generation and sampling consumers,
+series-open for optional display headers and source/target facts, cache for
+all counted capacities. Reuse existing files, no parallel design record.
+
+## User-facing documentation impact
+
+README and Use explain the per-cell selector, Nearest default, Reset retaining
+the mode, supported images and named size/source refusals. More's row and
+interpolation section replace the absent-selector claim with actual usable
+local/remote behavior and the edge/default differences. No canvas element
+is introduced into Use or More. Search all three for stale mode claims.
+
+## Open questions
+
+No new operator choice is proposed. Status stays draft for independent review
+of this concrete design, especially native/remote arithmetic composition,
+resource accounting and the complete draw-path inventory. Performance and
+memory evidence still require implementation-stage execution.

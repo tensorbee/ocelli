@@ -189,7 +189,7 @@
       "layer": "Build",
       "weeks": 2,
       "depends_eids": [],
-      "notes": "Core crates must not depend on wasm-bindgen — see HLD §4",
+      "notes": "Core crates must not depend on wasm-bindgen \u2014 see HLD \u00a74",
       "milestone": "M1",
       "sprint": "S01",
       "depends_fids": []
@@ -658,7 +658,7 @@
       "depends_eids": [
         "E4.1"
       ],
-      "notes": "openjp2 is a machine-translated port — validate hard",
+      "notes": "openjp2 is a machine-translated port \u2014 validate hard",
       "milestone": "M2",
       "sprint": "S08",
       "depends_fids": [
@@ -677,7 +677,7 @@
       "depends_eids": [
         "E4.4"
       ],
-      "notes": "P0 KILL CRITERION — unverified in Rust today",
+      "notes": "P0 KILL CRITERION \u2014 unverified in Rust today",
       "milestone": "M2",
       "sprint": "S09",
       "depends_fids": [
@@ -696,7 +696,7 @@
       "depends_eids": [
         "E4.1"
       ],
-      "notes": "P0 KILL CRITERION — no credible pure-Rust path",
+      "notes": "P0 KILL CRITERION \u2014 no credible pure-Rust path",
       "milestone": "M2",
       "sprint": "S09",
       "depends_fids": [
@@ -829,7 +829,7 @@
       "depends_eids": [
         "E5.3"
       ],
-      "notes": "Uint8Array views detach on memory growth — see HLD §5",
+      "notes": "Uint8Array views detach on memory growth \u2014 see HLD \u00a75",
       "milestone": "M3",
       "sprint": "S13",
       "depends_fids": [
@@ -905,7 +905,7 @@
       "depends_eids": [
         "E6.1"
       ],
-      "notes": "One GPUDevice serves N viewports — no context pool",
+      "notes": "One GPUDevice serves N viewports \u2014 no context pool",
       "milestone": "M3",
       "sprint": "S13",
       "depends_fids": [
@@ -924,7 +924,7 @@
       "depends_eids": [
         "E6.1"
       ],
-      "notes": "The architectural win — pixels never become JS objects",
+      "notes": "The architectural win \u2014 pixels never become JS objects",
       "milestone": "M3",
       "sprint": "S13",
       "depends_fids": [
@@ -1456,7 +1456,7 @@
       "depends_eids": [
         "E16.1"
       ],
-      "notes": "TS — this is interaction state, not pixels",
+      "notes": "TS \u2014 this is interaction state, not pixels",
       "milestone": "M7",
       "sprint": "S25",
       "depends_fids": [
@@ -1475,7 +1475,7 @@
       "depends_eids": [
         "E11.1"
       ],
-      "notes": "TS — 531 listener sites in cornerstone live here",
+      "notes": "TS \u2014 531 listener sites in cornerstone live here",
       "milestone": "M7",
       "sprint": "S26",
       "depends_fids": [
@@ -1494,7 +1494,7 @@
       "depends_eids": [
         "E7.4"
       ],
-      "notes": "Rust — the part worth moving",
+      "notes": "Rust \u2014 the part worth moving",
       "milestone": "M7",
       "sprint": "S25",
       "depends_fids": [
@@ -1513,7 +1513,7 @@
       "depends_eids": [
         "E11.2"
       ],
-      "notes": "TS — DOM-native, stays out of wasm",
+      "notes": "TS \u2014 DOM-native, stays out of wasm",
       "milestone": "M7",
       "sprint": "S27",
       "depends_fids": [
@@ -2007,7 +2007,7 @@
       "depends_eids": [
         "E15.2"
       ],
-      "notes": "Keep the dcmjs bridge — rewriting buys nothing",
+      "notes": "Keep the dcmjs bridge \u2014 rewriting buys nothing",
       "milestone": "M11",
       "sprint": "S36",
       "depends_fids": [
@@ -2062,7 +2062,7 @@
       "layer": "TS",
       "weeks": 4,
       "depends_eids": [],
-      "notes": "New API by decision — see HLD §2",
+      "notes": "New API by decision \u2014 see HLD \u00a72",
       "milestone": "M4",
       "sprint": "S15",
       "depends_fids": []
@@ -2250,7 +2250,7 @@
       "depends_eids": [
         "E6.6"
       ],
-      "notes": "Naga dominates the profile — biggest single lever",
+      "notes": "Naga dominates the profile \u2014 biggest single lever",
       "milestone": "M13",
       "sprint": "S40",
       "depends_fids": [
@@ -5791,7 +5791,9 @@
         "E38.59",
         "E4.11",
         "E4.12",
-        "E38.60"
+        "E38.60",
+        "E38.71",
+        "E38.72"
       ],
       "story": "One-viewer feature inventory, parity matrix and standing workflow gate",
       "sprint": "S50",
@@ -5824,7 +5826,9 @@
         "F-264",
         "F-241",
         "F-242",
-        "F-265"
+        "F-265",
+        "F-283",
+        "F-284"
       ],
       "notes": "Final closure of the More inventory and all user-facing library features. Later scheduled AI/WSI/streaming stories must add their workflow and matrix evidence before their own completion. User authorized single-viewer completion and S47 to S50 allocation on 2026-11-08. Estimate is a provisional lead engineering estimate, not measured capacity or a calendar promise. Scheduling is authorized, detailed implementation design remains draft."
     },
@@ -5840,7 +5844,7 @@
         "E38.21",
         "E38.25"
       ],
-      "story": "Remaining annotation and manipulation tools in the showcase",
+      "story": "Additional ROI tools and measurement document save/load in the showcase",
       "sprint": "S48",
       "weeks": 6,
       "layer": "All",
@@ -5851,7 +5855,7 @@
         "F-211",
         "F-215"
       ],
-      "notes": "This integrates existing library tool work beyond the S46 folder subset. A library stub uncovered by the inventory must be fixed under a recorded story disposition, never passed off as a UI-only completion. User authorized single-viewer completion and S47 to S50 allocation on 2026-11-08. Estimate is a provisional lead engineering estimate, not measured capacity or a calendar promise. Scheduling is authorized, detailed implementation design remains draft."
+      "notes": "This integrates existing library tool work beyond the S46 folder subset. A library stub uncovered by the inventory must be fixed under a recorded story disposition, never passed off as a UI-only completion. User authorized single-viewer completion and S47 to S50 allocation on 2026-11-08. Estimate is a provisional lead engineering estimate, not measured capacity or a calendar promise. Scheduling is authorized, detailed implementation design remains draft. Operator approved split on 2026-11-14. This row retains phase 1 only, 6w in S48. F-283 and F-284 carry phases 2 and 3 in S49."
     },
     {
       "fid": "F-264",
@@ -5864,7 +5868,8 @@
         "E38.58",
         "E13.1",
         "E15.2",
-        "E15.3"
+        "E15.3",
+        "E38.72"
       ],
       "story": "Segmentation editing and DICOM interchange in the showcase",
       "sprint": "S49",
@@ -5876,7 +5881,8 @@
         "F-263",
         "F-080",
         "F-095",
-        "F-096"
+        "F-096",
+        "F-284"
       ],
       "notes": "Completes the usable segmentation library surface in the one viewer. No disconnected panel or serialized payload alone is acceptance. User authorized single-viewer completion and S47 to S50 allocation on 2026-11-08. Estimate is a provisional lead engineering estimate, not measured capacity or a calendar promise. Scheduling is authorized, detailed implementation design remains draft."
     },
@@ -6168,7 +6174,7 @@
       "phase": "P1",
       "epic": "E38 Series open",
       "epic_key": "E38",
-      "story": "S46 review hygiene: a linked region window drops its region label, the region window tool says by name that it does not apply to a colour frame, the palette ICC arm looks its profile up once, and ContentId refuses a sample shape that disagrees with the frame description",
+      "story": "S46 review hygiene: a linked region window drops its region label, colour region windowing uses the pinned luminance behavior, the palette ICC arm looks its profile up once, and ContentId refuses a sample shape that disagrees with the frame description",
       "layer": "All",
       "weeks": 1,
       "depends_eids": [
@@ -6225,7 +6231,7 @@
       "depends_eids": [
         "E38.61"
       ],
-      "story": "Shipped wasm carries no build-machine path: the wasm package is built with --remap-path-prefix for the cargo registry, the toolchain and the checkout, so ocelli_wasm_bg.wasm holds no absolute path under the builder's home directory, proven by a scan of the built module for the home and registry prefixes, with the wasm size budget and the oracle candidate re-recorded",
+      "story": "Shipped wasm carries no build-machine path: the wasm package is built with --remap-path-prefix for the cargo registry, the toolchain and the checkout, so ocelli_wasm_bg.wasm holds no absolute path under the builder's home directory, proven by a scan of the built module for the home and registry prefixes, with the wasm size budget re-recorded",
       "sprint": "S48",
       "weeks": 1,
       "layer": "Build",
@@ -6233,7 +6239,7 @@
       "depends_fids": [
         "F-266"
       ],
-      "notes": "Filed by the S47 design round on 2026-11-11 when the operator narrowed F-266 to no checkout-root or /@fs reach. Estimate 1w is a provisional lead suggestion, not measured and not capacity-approved."
+      "notes": "Filed by the S47 design round on 2026-11-11 when the operator narrowed F-266 to no checkout-root or /@fs reach. Estimate 1w is a provisional lead suggestion, not measured and not capacity-approved. Operator removed the unrelated oracle-candidate re-record phrase on 2026-11-14. Native candidate verification remains required at sprint verification."
     },
     {
       "fid": "F-282",
@@ -6253,6 +6259,71 @@
         "F-235"
       ],
       "notes": "Filed by the F-235 implementation review pass 3 on 2026-11-12: after a stale state recovers through a re-upload only the uploaded viewport is dirty, which predates F-235. Estimate 1w is a provisional lead suggestion, not measured and not capacity-approved."
+    },
+    {
+      "fid": "F-283",
+      "eid": "E38.71",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "depends_eids": [
+        "E38.58",
+        "E38.41",
+        "E38.12",
+        "E38.40"
+      ],
+      "story": "Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase",
+      "sprint": "S49",
+      "weeks": 5,
+      "layer": "All",
+      "milestone": "M21",
+      "depends_fids": [
+        "F-263",
+        "F-246",
+        "F-202",
+        "F-245"
+      ],
+      "notes": "Operator approved F-263 phase 2 split on 2026-11-14. Scope and numbered acceptance inventory are retained from the corresponding phase in F-263-design.md until the dedicated design is extracted and reviewed. F-284 orders before F-264 visible undo acceptance. Estimate is provisional."
+    },
+    {
+      "fid": "F-284",
+      "eid": "E38.72",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "depends_eids": [
+        "E38.58",
+        "E15.2"
+      ],
+      "story": "Annotation eraser, sculptor and visible undo and redo in the showcase",
+      "sprint": "S49",
+      "weeks": 3,
+      "layer": "All",
+      "milestone": "M21",
+      "depends_fids": [
+        "F-263",
+        "F-095"
+      ],
+      "notes": "Operator approved F-263 phase 3 split on 2026-11-14. Scope and numbered acceptance inventory are retained from the corresponding phase in F-263-design.md until the dedicated design is extracted and reviewed. F-284 orders before F-264 visible undo acceptance. Estimate is provisional."
+    },
+    {
+      "fid": "F-285",
+      "eid": "E38.73",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "depends_eids": [
+        "E38.60"
+      ],
+      "story": "ECG first draw benchmark subject and runner for the showcase",
+      "sprint": "",
+      "weeks": 2,
+      "layer": "All",
+      "milestone": "M21",
+      "depends_fids": [
+        "F-265"
+      ],
+      "notes": "Operator chose no ECG timing claim in F-265 and requested follow-up on 2026-11-14. Add viewer.ecg_first_draw with its synthetic waveform workload, timing completion event, release runner, host validity and documented measurement. No schedule or timing threshold is approved. Estimate2w is provisional."
     }
   ]
 }

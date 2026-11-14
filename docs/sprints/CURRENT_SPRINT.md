@@ -16,15 +16,15 @@
 | F-248 | E38.43 | Image and region histograms in the showcase | All | 3w | pending |
 | F-249 | E38.44 | Searchable recursive metadata browser in the showcase | All | 4w | pending |
 | F-250 | E38.45 | Metadata comparison and copy in the showcase | All | 2w | pending |
-| F-263 | E38.58 | Remaining annotation and manipulation tools in the showcase | All | 6w | pending |
+| F-263 | E38.58 | Additional ROI tools and measurement document save/load in the showcase | All | 6w | pending |
 | F-265 | E38.60 | Bounded ECG waveform reading and display in the single showcase viewer | All | 6w | pending |
 | F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | Rust | 3w | pending |
 | F-271 | E38.63 | ICC PCS to sRGB inverse measured both ways | Rust | 2w | pending |
-| F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | pending |
+| F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | carried |
 | F-274 | E38.65 | Window link sends the numeric window | TS | 2w | pending |
 | F-275 | E38.66 | Pooled series window after a file changes | All | 1w | pending |
 | F-277 | E38.67 | Per-image auto window memory bounded | Rust | 1w | pending |
-| F-278 | E38.68 | Comparison page states what it is | TS | 1w | pending |
+| F-278 | E38.68 | Comparison page states what it is | TS | 1w | carried |
 | F-279 | E38.69 | S46 review hygiene | All | 1w | pending |
 | F-280 | E38.70 | Viewer window has one owner | All | 1w | pending |
 | F-281 | E19.9 | Shipped wasm carries no build-machine path | Build | 1w | pending |
@@ -34,7 +34,7 @@
 
 ## What this sprint is
 
-S48 builds the showcase's remaining stack workflows, display interpolation, overlays and shutters, histograms, the recursive metadata browser with compare and copy, the remaining annotation tools and ECG waveforms, on F-202's browser worker decode and owned frame render, which most of them depend on. Beside them sit MPEG-2 decoded in Rust after F-241's video, two codec measurements, the equipped comparison's reference scalar route and its comparison page, and the S46 and S47 review follow-ups.
+S48 builds the showcase's remaining stack workflows, display interpolation, overlays and shutters, histograms, the recursive metadata browser with compare and copy, the phase 1 ROI tools and measurement documents, and ECG waveforms, on F-202's browser worker decode and owned frame render, which most of them depend on. Beside them sit MPEG-2 decoded in Rust after F-241's video, two codec measurements, the equipped comparison's reference scalar route and its comparison page, and the S46 and S47 review follow-ups.
 
 ## What is carried in
 
@@ -53,3 +53,20 @@ A remote frame drawn with the wrong patient's labels or the wrong per-frame wind
 ## What "done" means
 
 A story is done when its last review has no defect or smell, its feature profile passed on the integrated tree, and every numbered acceptance row has its declared evidence. A measurement row that needs the F-216 host or an idle machine is not done by a run on a busy one, which is recorded as an observation, as F-245's AC8 was in S47. F-241 is done only with its viewer part, corpus rows and bench subject, not with the library alone.
+
+## Design decisions, 2026-11-14
+
+The operator accepted the consolidated recommendations in the resumed
+run-sprint session. F-263 retains phase 1 in S48. F-283 and F-284 hold
+phases 2 and 3 in S49,5w and3w respectively, and F-264 now depends on F-284. S49 is39w.
+The selected codec, memory and budget choices are recorded in the affected
+plans. Design approval still requires clean independent review.
+
+## Carried forward from S48
+
+- **F-273** The operator's existing real-study hold is preserved from the
+  Claude handoff. The equipped comparison remains unavailable and no
+  implementation or acceptance is claimed in S48.
+- **F-278** Depends on held F-273's bounded-packet comparison route and record.
+  Its approved design remains preserved, but this sprint cannot implement
+  or accept it before the operator-held dependency resumes.

@@ -2507,7 +2507,7 @@ material option remains open, with its cost stated.
   this plan, design round 2, restructured round 3 by ruling R1 and round 4
   by ruling D10, ordered after F-241 by the round-four lead amendment.
 
-**Open, owner the coordinator at approval.**
+**Decided by the coordinator at approval, 2026-11-14: defer.**
 
 - **Filling the overlay corners from the remote record.** While the remote
   source is active this story hides all eleven local-derived elements plus
