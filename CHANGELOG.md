@@ -765,6 +765,8 @@ Repository bootstrap. Nothing is published.
 
 ### Fixed
 
+- Drawable layers on a shared render target redraw together, with ordered clear and load operations.
+
 - Files whose sequence nesting exceeds this build's supported depth are refused before recursive parsing, keeping the local viewer process available for the next request.
 - The example viewer builds again from a clean clone with no
   `crates/ocelli-wasm/pkg`. Under Vite 7 `npm run build` failed with ENOENT on

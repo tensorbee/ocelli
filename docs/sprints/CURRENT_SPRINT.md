@@ -27,8 +27,8 @@
 | F-278 | E38.68 | Comparison page states what it is | TS | 1w | carried |
 | F-279 | E38.69 | S46 review hygiene | All | 1w | pending |
 | F-280 | E38.70 | Viewer window has one owner | All | 1w | pending |
-| F-281 | E19.9 | Shipped wasm carries no build-machine path | Build | 1w | pending |
-| F-282 | E19.10 | Dirt on one layer of a shared render target reaches every layer | Rust | 1w | in-progress |
+| F-281 | E19.9 | Shipped wasm carries no build-machine path | Build | 1w | in-progress |
+| F-282 | E19.10 | Dirt on one layer of a shared render target reaches every layer | Rust | 1w | done |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` prints the story count. The Status column is hand-typed from run state at sync, and `python3 scripts/sprint_workflow.py status` is authoritative.
 
@@ -64,15 +64,16 @@ plans. Design approval still requires clean independent review.
 
 ## Implementation, 2026-11-15
 
-F-271 is complete after independent implementation pass 4 and a passing
-feature profile on its final staged completion tree. The retained decision
-keeps the printed ICC inverse. F-282 implementation pass 2 reports no
-findings, with its feature verification and integration next. F-270's decoder
-checkpoint is clean and its final three-column replay is recorded. Its
-marker-only catalogue and quiet benchmark remain. GLM is repairing F-241's
-consumer findings and beginning F-277's bounded auto-window memory work in a
-separate checkout. F-241's remaining viewer consumers, corpus and benchmark
-acceptance are still open. GPU and browser work remains serialized.
+F-271 is complete with the retained ICC inverse decision. F-282 is complete
+with ordered shared-target recomposition. Both have clean independent
+implementation reviews and final-tree feature verification. F-286 records
+the separate overlay alpha-compositing gap without a sprint allocation.
+F-270's decoder checkpoint and final three-column replay are recorded,
+while its measurement-publication corrections and quiet benchmark remain.
+F-241's consumer correction remains under independent review. F-277's
+partial optimization is preserved and parked while its required measurement
+instrument is built first. No unperformed host observation is claimed.
+F-281 is in progress in an isolated checkout. Browser and GPU work remains serialized.
 
 ## Carried forward from S48
 

@@ -1,7 +1,7 @@
 # Render graph
 
-**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240
-**Last updated:** 2026-11-09
+**F-IDs that contributed:** F-038, F-039, F-040, F-042, F-043, F-044, F-045, F-048, F-X003, F-057, F-059, F-054, F-056, F-060, F-061, F-062, F-063, F-064, F-065, F-066, F-067, F-194, F-239, F-240, F-282
+**Last updated:** 2026-11-15
 
 HLD section 22's graph and scheduler, made into `crates/ocelli-render::graph`.
 
@@ -90,28 +90,13 @@ viewport would count its viewports. Dirt clears only after a successful
 encode, so an unavailable viewport is reported again on the next tick rather
 than hidden behind a submitted mixed frame.
 
-**A stale target recomposites while the staleness lasts.** When any viewport
-rendering into a target is stale on a frame, every viewport rendering into
-that target is marked dirty for that frame. The first pass encoded into the
-target on that frame clears it, every later pass into the same target loads,
-and a stale pass issues no draw whatever its kind or position. A stale stack
-therefore shows the clear colour with any fresh slab drawn over it, a stale
-slab shows the base layer beneath it, and a target holding only slabs never
-keeps a stale composite. A stale viewport alone on its target clears. The
-grouping compares registered views' textures, so it covers caller views. A
-surface-bound viewport is excluded from the grouping, from every
-first-into-target decision and from the co-target dirty marking, and the
-graph enforces that rather than trusting the caller: the texture it
-acquires is its own, so no viewport sharing its registered view is marked
-or held back by it, and its staleness decides only whether it draws. The
-first pass into an acquired surface texture clears it, because an
-acquired texture's contents are undefined. The marking runs once per
-tick, after the frame is known to encode and before the surface textures
-are acquired. A tick that returns before the encode marks nothing, and
-the target keeps the composite of the last encoded frame. A slab's
-staleness is derived, its stamp's staged pair against the pass's recorded
-pair, and a stack's or a caller view's is the content flag a rescale change
-sets.
+**A shared target recomposites when one layer needs a redraw.** Staleness on any viewport, or dirt on a viewport that can encode, marks every viewport on that registered texture dirty for the frame. Encodable members redraw in viewport-index order. Dirt alone on a viewport that cannot encode does not trigger co-target marking. Staleness remains a separate trigger, including the existing unavailable Mip-stack case. The mark runs once after the tick is known to encode and before surface acquisition. A tick that returns before encoding leaves the last composite alone.
+
+A grouped target clears on its first encoded pass and loads on every later pass, including ordinary fresh frames. A stale pass draws nothing. A stale stack therefore leaves the clear colour beneath a fresh slab, a stale slab leaves the base beneath it, and a target holding only slabs never keeps a stale composite. A first-pass slab now clears on a grouped fresh frame, and a later overlay preserves pixels outside its grid. The two slab recovery fixtures count both recomposited viewports. Slab staleness compares its staged pair with its recorded pair. Stack and caller-view staleness uses the content flag set by rescale changes.
+
+Grouping compares texture identity and includes caller views. Surface-bound viewports remain excluded from grouping, first-into-registered-target decisions and co-target marking. An acquired surface always clears on its first pass. The acquired texture belongs to that surface, and its own stale state decides whether it draws. A drag on one shared layer re-encodes its group without uploading stored data or allocating in the render loop. This is the corresponding group recomposite cost recorded against cornerstone3D 5.8.2.
+
+The overlay shader still replaces pixels inside its grid rather than alpha-blending over the base, a known gap against cornerstone3D 5.8.2. F-286 records the alpha-compositing follow-up, unscheduled with a provisional estimate of one week. No production caller currently registers two viewports into one texture, so the current viewer cannot expose this gap.
 
 **VOI has one write route.** `set_voi` writes the thirty-two uniform bytes
 and sets the VOI flag together, and `mark_dirty` refuses a VOI mark. A window
