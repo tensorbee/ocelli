@@ -23,7 +23,7 @@
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | carried |
 | F-274 | E38.65 | Window link sends the numeric window | TS | 2w | pending |
 | F-275 | E38.66 | Pooled series window after a file changes | All | 1w | pending |
-| F-277 | E38.67 | Per-image auto window memory bounded | Rust | 1w | pending |
+| F-277 | E38.67 | Per-image auto window memory bounded | Rust | 1w | in-progress |
 | F-278 | E38.68 | Comparison page states what it is | TS | 1w | carried |
 | F-279 | E38.69 | S46 review hygiene | All | 1w | pending |
 | F-280 | E38.70 | Viewer window has one owner | All | 1w | pending |
@@ -64,15 +64,15 @@ plans. Design approval still requires clean independent review.
 
 ## Implementation, 2026-11-15
 
-F-271 is integrated after independent implementation pass 4 reported no
-findings and the integration tree passed its feature profile, including GPU,
-oracle and browser gates. Its completion records undergo final verification.
-F-270's decoder checkpoint is clean and its final three-column replay is
-recorded. The marker-only catalogue and quiet benchmark remain. F-241's
-consumer pass 12 found four defects and one smell, with the next repair
-amendment under independent review. Its remaining viewer consumers, corpus
-and benchmark acceptance are still open. GLM implements F-282 with the
-exclusive functional GPU slot.
+F-271 is complete after independent implementation pass 4 and a passing
+feature profile on its final staged completion tree. The retained decision
+keeps the printed ICC inverse. F-282 implementation pass 2 reports no
+findings, with its feature verification and integration next. F-270's decoder
+checkpoint is clean and its final three-column replay is recorded. Its
+marker-only catalogue and quiet benchmark remain. GLM is repairing F-241's
+consumer findings and beginning F-277's bounded auto-window memory work in a
+separate checkout. F-241's remaining viewer consumers, corpus and benchmark
+acceptance are still open. GPU and browser work remains serialized.
 
 ## Carried forward from S48
 

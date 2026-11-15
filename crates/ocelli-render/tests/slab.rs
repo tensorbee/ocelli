@@ -542,11 +542,14 @@ fn an_absent_slab_pixel_is_not_painted_zero() {
             )
             .is_ok()
     );
+    // The shared-target rule marks the stack: both viewports encode, the
+    // stack redraws beneath the all-absent slab, and the absent pixels keep
+    // the stack's grey standing.
     assert_eq!(
         graph.tick(&context),
         FrameOutcome::Submitted {
-            viewports: 1,
-            passes: 1
+            viewports: 2,
+            passes: 2
         }
     );
     let second = read_pixel(&context, &texture);
@@ -1085,8 +1088,9 @@ fn a_stale_slab_leaves_the_base_layer_in_the_shared_target_intact() {
     assert_eq!(base[3].to_bits(), 1.0_f32.to_bits());
 
     // The same image re-stages with pair B, whose mean is `0xC5265524`,
-    // displayed 130.61279296875, the red channel 0x3F032000. Only the slab
-    // re-stages, so only it encodes.
+    // displayed 130.61279296875, the red channel 0x3F032000. The shared-
+    // target rule marks the stack, so both viewports encode and the slab
+    // redraws over the stack's fresh grey.
     assert!(
         graph
             .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
@@ -1095,8 +1099,8 @@ fn a_stale_slab_leaves_the_base_layer_in_the_shared_target_intact() {
     assert_eq!(
         graph.tick(&context),
         FrameOutcome::Submitted {
-            viewports: 1,
-            passes: 1
+            viewports: 2,
+            passes: 2
         }
     );
     let recovered = read_pixel(&context, &texture);
