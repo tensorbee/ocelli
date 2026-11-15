@@ -107,7 +107,15 @@ run_gate() {
   case "$name" in
     fmt)         cargo fmt --all --check ;;
     clippy)      cargo clippy --workspace --all-targets -- -D warnings ;;
-    test)        cargo test --workspace ;;
+    # F-271. The three feature-on invocations compile and exercise the
+    # `icc-instrument` gate beside the default profile: its clippy, its unit
+    # and fixture tests, and the example whose decision truth table lives in
+    # it. All CPU-only. The instrument's own measurement still runs
+    # separately on the developer host; a gate run is not a measurement.
+    test)        cargo test --workspace &&
+                 cargo clippy -p ocelli-pixel --features icc-instrument --all-targets -- -D warnings &&
+                 cargo test -p ocelli-pixel --features icc-instrument &&
+                 cargo test -p ocelli-pixel --features icc-instrument --example verify_icc_inverse ;;
     # F-268. The inherited encoded rustdoc flags variable is unset for this child only.
     docs)
         env -u CARGO_ENCODED_RUSTDOCFLAGS RUSTDOCFLAGS='-D rustdoc::private_intra_doc_links -D rustdoc::broken_intra_doc_links' cargo doc --workspace --no-deps --locked --keep-going ;;

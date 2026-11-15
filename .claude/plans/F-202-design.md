@@ -831,20 +831,23 @@ this session).
 
 ### The guard that anticipates this story
 
-`examples/viewer-react/src/csp-policy.test.ts:211` to `:259`, read this
-session. The test resolves `cargo tree -p ocelli-wasm --target
-wasm32-unknown-unknown -e normal --all-features --locked` and refuses any
-`ocelli-codec` edge, with the message at line 256 naming F-228's design plan
-item 5 and AC9 and demanding the probe be extended before the dependency
-lands. F-241 lands before this story and adds the codec edge to the render
-module, so its landing is what has to satisfy that demand, and the walk is
-red on the tree this story merges onto unless F-241's implementation removed
-or replaced it. R1 rules that F-202 neither keeps nor reinstates a
-render-module codec refusal. F-202's restructure is what satisfies the
-demand durably: the block is removed in the same change and its demand is
-met by the D-35 allowlist custody. If F-241's landed tree already replaced
-the block, that is a reported contradiction and write-set item 21 becomes
-the reconciliation.
+The selected F-241 base `091c85ad` already narrows the codec graph check in
+`examples/viewer-react/src/csp-policy.test.ts`. Its `codecLines` comparison
+requires the codec feature lines under `--all-features` to equal standalone
+video-worker. That comparison needs an explicit decode exception when this
+story adds image forwarding. It is not a render-module codec edge.
+
+F-202 keeps standalone render-worker codec-free and standalone video-worker
+narrow. Update the comparison so the all-features codec lines equal the
+intentional combined `video-worker,decode-worker` codec lines, and check
+standalone render, video and decode graphs separately. The exact feature
+checks still refuse codec activation or forwarding from unrelated features.
+The decode graph guard removes only codec from its old fast-path package
+ban, retaining wgpu, naga and ocelli-render refusals plus the recorded
+allowlist. A positive codec-bearing decode graph and retained GPU refusal
+controls prove the deliberate exception. The real worker decode CSP probe
+below supplies the new image route's policy evidence. No page policy is
+weakened and no existing video isolation probe is removed.
 
 ### The cornerstone 5.8.2 behaviours the More row names (S8)
 
@@ -1068,18 +1071,22 @@ A new module `crates/ocelli-wasm/src/remote.rs`, compiled under the existing
 `decode-worker` feature and testable natively, because the crate compiles on
 the host for exactly that purpose (`docs/lld/build-targets.md:494` to
 `:495`, read this session: the decode graph reaches `ocelli-pixel`,
-`ocelli-cache` and `ocelli-core`). The decode-worker feature gains exactly
-two new workspace dependencies, `ocelli-dicom` and `ocelli-codec`, both
-optional. `ocelli-pixel` becomes an optional normal dependency enabled by
-the feature. That third edge adds no module bytes to either build, because
-`ocelli-pixel` is already linked in both graphs through `ocelli-cache`
-(`docs/lld/build-targets.md:492` to `:495`), and the dev-dependency entry at
-`crates/ocelli-wasm/Cargo.toml:102` stays so the native tests that use it
-without the feature still compile. `ocelli-cache` is already a
-non-optional dependency (`Cargo.toml:105`) and is not made optional. The
-default render-worker build's bytes are unchanged and
-`ci/wasm-size-budget.json` is untouched, proved by the wasm gate and by
-AC11's byte-identical check.
+`ocelli-cache` and `ocelli-core`). On the selected F-241 base the codec
+and pixel normal dependencies are already optional. Add only the optional
+`ocelli-dicom` dependency declaration. The decode-worker feature's exact
+entries are `dep:ocelli-dicom`, `dep:ocelli-codec`, `dep:ocelli-pixel` and
+`ocelli-codec/image`. These are three enabled optional dependency edges and
+one feature forwarding entry, not three new declarations. Keep codec's
+shared declaration default-features off with `video` only, preserving the
+standalone video module. Keep pixel's dev-dependency for native tests and
+the existing non-optional cache and core dependencies. Reinspect these facts
+on F-241's actual final landed base before implementing.
+
+The default render-worker declaration stays the original trio and its
+codec-free resolved graph is checked separately. `ci/wasm-size-budget.json`
+is untouched. AC11 requires actual byte-identical render output against the
+landed base and an actual release decode size record. Dependency reuse is
+not itself proof of zero byte cost.
 
 The route's logic is plain `pub` functions under
 `#[cfg(feature = "decode-worker")]`, so native tests and the folder viewer's
@@ -1486,20 +1493,28 @@ already carries F-241's landing:
 
 - `check_features`' decode-worker refusal at `:68` to `:69`
   ("decode-worker must not enable a dependency") is replaced by the named
-  trio: the decode-worker feature enables exactly `dep:ocelli-dicom`,
-  `dep:ocelli-codec` and `dep:ocelli-pixel`. The render-worker exact-set
-  pin at `:74` to `:77` is whatever F-241's landing left it as, its edge
-  admitted. This restructure replaces that pin with the recorded render
-  allowlist.
+  dependency trio: `dep:ocelli-dicom`, `dep:ocelli-codec` and
+  `dep:ocelli-pixel`, plus explicit `ocelli-codec/image` forwarding. The
+  shared codec declaration stays default-features off with `video` only,
+  as selected for F-241's separate video module. Keep the render-worker
+  declaration's exact three entries, `dep:ocelli-render`,
+  `dep:ocelli-viewport` and `dep:wgpu`. The recorded resolved render
+  allowlist supplements that declaration check. Preserve the video-worker
+  exact declaration, narrow codec feature checks and image-exclusion probes,
+  allowing the codec edge and image forwarding specifically on decode-worker.
 - The resolved decode graph (`cargo tree ... --no-default-features
   --features decode-worker`) is held to the recorded decode allowlist of
   package names under Dependencies, so any crate outside the list turns the
-  guard red. The explicit `wgpu|naga|ocelli-render` fast-path refusal of
-  `classify_graph` (`PACKAGE` at `:32`, `classify_graph` at `:220` to
-  `:234`) stays exactly as it is, on top of the allowlist.
+  guard red. The selected base's `DECODE_PACKAGE` fast path in
+  `classify_graph` also bans codec. Remove only `ocelli-codec`
+  from that fast-path ban. Keep `wgpu`, `naga` and
+  `ocelli-render` banned on top of the allowlist. A positive codec-bearing
+  approved decode graph must pass, and each retained GPU-package control
+  must refuse. The `still-links` probe keeps its existing wgpu input.
 - The resolved render graph (default features) is held to the recorded
-  render allowlist the same way, computed on the post-F-241 tree, so
-  F-241's codec edge is already in the list rather than added by it.
+  render allowlist the same way, computed on the post-F-241 tree. F-241
+  keeps codec out of render-worker. Independently retain the video graph's
+  narrow allowlist and its existing probes.
 - `scripts/guards/catalogue.py`'s `decode-graph` entry (`:10157` onward)
   gains one probe per graph and keeps the fast-path probe it has:
   `decode-worker-dep` (`:10172`) keeps feeding `check_features` an
@@ -1516,10 +1531,13 @@ already carries F-241's landing:
   restructure moves the guard's constants and its refusal sites
   (D8).
 
-Both allowlists are written down by name under Dependencies, the decode list
-re-verified with `cargo tree` on `8949c801` this session and the render list
-stated as the recorded pre-F-241 names plus the delta F-241's edge resolves,
-and AC27 drives all four probes and the record.
+Dependencies retains the historical design observations by name, qualified
+by their source base. Regenerate the actual standalone decode and render
+allowlists on the final landed F-241 base and preserve the separately
+recorded video allowlist. Historical package counts and the former
+full-default-codec delta do not specify these final sets. AC27 drives the
+four catalogue probes, and focused guard tests cover positive decode codec
+activation and the retained GPU refusals.
 
 ### 9. The shared per-frame resolvers (R8, D4)
 
@@ -1647,8 +1665,7 @@ documentation.
   touched and still decode nothing. Two files under
   `examples/viewer-react/` do change, because they are the F-228 guard and
   probe that the landed test message itself demands when a dependency
-  lands: `src/csp-policy.test.ts` and `csp-probe.mjs`. What replaces the
-  codec refusal is under AC10.
+  lands: `src/csp-policy.test.ts` and `csp-probe.mjs`. The narrow codec graph reconciliation is under AC10.
 
 ### Compatibility
 
@@ -1658,9 +1675,13 @@ automatically. The browser suite that reads the remote status
 (`dicomweb.mjs`, lines 514 to 515 and 573) is updated by this story, and
 that update is part of AC9's changed-expectation review rather than a
 silent edit. The decode budget is re-baselined with a recorded cause, raw
-and gzip, once, by this story. `Cargo.lock` gains the two new decode-feature
-edges and the ocelli-pixel option edge. `ci/wasm-decode-size.json` is
-re-baselined here through the new accept path. F-241 lands before this
+and gzip, once, by this story. Reconcile `Cargo.lock` with the actual landed
+manifest. Codec and pixel are already in the wasm package's dependency
+array on `091c85ad`. Add a missing dicom consumer edge only if F-241's
+reviewed final Part 10 seam has not already introduced it. Image forwarding
+is a feature entry in the manifest. No unrelated lock entry or version
+changes. `ci/wasm-decode-size.json` is re-baselined here through the new
+accept path. F-241 lands before this
 story and its AC21 already requires its own change to leave the file
 unedited on its base, which the order records under Dependencies.
 
@@ -1675,7 +1696,7 @@ unedited on its base, which the order records under Dependencies.
 | Page scrubber on a multiframe remote instance | The one routing path of Scope item 7 | `frameResident` answered first, scroll steps batched, settle before publish | Stepped frames, decode only on a miss, commit at the selection, the frame's own window from the record |
 | Shared per-frame resolvers | `ocelli-dicom/src/frame_presentation.rs` | `preview.rs`, `value.rs` and `remote.rs`, error mapped by each caller | One resolver, three callers, AC28 holds the routes equal |
 | Existing local pipeline, all S46 routes | Unchanged native handlers | Unchanged once the field is false. The local paint entries return early while `vp.remoteDisplayed` is true, and only `remoteRelease` clears the field (D4) | Unchanged pixels, suites and status |
-| `examples/viewer-react/csp-policy.test.ts` and `csp-probe.mjs` | The React guard and probe this story updates | The F-228 policy | The codec refusal block removed, the worker decode case observed |
+| `examples/viewer-react/csp-policy.test.ts` and `csp-probe.mjs` | The React guard and probe this story updates | The F-228 policy | The intentional combined codec graph checked with standalone isolation, the worker decode CSP case observed |
 | `scripts/decode_graph_check.py` | The D-35 per-module allowlists | The `wasm` gate | Any crate outside a module's list red |
 
 Ownership recorded once here. Units, the window is in modality units on both
@@ -1746,7 +1767,7 @@ AC8 and is exercised before and after settlement.
 | AC7 | Switch sources while B's decode is pending. The pending reply is discarded, nothing publishes after the switch, and a subsequent valid display works | Browser case with the decode completion held past the switch | Publishing a late frame, or a cancel that breaks the next intent | Integrated browser |
 | AC8 | A staged instance whose transfer syntax is JPEG XL JPEG Recompression, `1.2.840.10008.1.2.4.110`, known to the registry and unregistered (`crates/ocelli-codec/src/registry.rs:37`), refuses `unsupported-syntax` by name, the workers stay usable, and a following valid instance displays. Exercised before and after a settled draw | Rust refusal tests plus the browser refusal and retry case | A refusal that poisons a worker, or a silent fallback draw | Implementation, then integrated browser |
 | AC9 | Every existing viewer-browser suite passes with its local expectations unchanged, and the new suite is registered in `bin/ocelli.sh` under `viewer-browser` before `launcher.mjs` (`bin/ocelli.sh:219` to `:237`). The remote-state expectations in `dicomweb.mjs`, which assert the F-245 partial sentence at lines 515 and 573, move to the delivered states as a named edit | `bin/ocelli.sh gate viewer-browser`, reading exit codes from the command | A changed local expectation, or a skipped suite counted as coverage | Integrated browser |
-| AC10 | The worker responses carry `script-src 'self' 'wasm-unsafe-eval'` and `connect-src 'self'`, the page policy carries neither `'wasm-unsafe-eval'` nor any weaker source. The React test's codec-refusal tree walk at `csp-policy.test.ts:211` to `:259` is gone by this story's landing: F-241 lands first and its own demand sentence requires the probe to be extended before its dependency, and F-202's write-set item removes or reconciles the block in the same change, with the D-35 allowlists holding the decode feature's exact set. The React probe then decodes one frame in its worker under the probe's own policy with `'wasm-unsafe-eval'` on the worker response: the case's page, worker script, module and serving are specified under Approach, in its own subsection, and `core-worker.ts` is unchanged | `csp-policy.test.ts` run by `npm run test`, which vitest's config includes for `examples/*/src`, and the two probe scripts run explicitly per their own headers with the built modules and recorded in the story evidence | Keeping a render-module codec refusal that F-241's landed edge turns red, widening the page policy, adding `unsafe-eval`, a blob or data worker, or claiming the decode case without running it | Integrated, both probes |
+| AC10 | The worker responses carry `script-src 'self' 'wasm-unsafe-eval'` and `connect-src 'self'`, the page policy carries neither `'wasm-unsafe-eval'` nor any weaker source. The React codec graph check is reconciled with the selected F-241 base: all-features codec lines match the intentional combined video-worker and decode-worker codec lines, while standalone render stays codec-free, standalone video stays narrow and standalone decode enables the required image registry. Exact declaration checks, resolved per-module allowlists and the generic refusal of codec activation from unrelated features remain. The React probe then decodes one frame in its worker under the probe's own policy with `'wasm-unsafe-eval'` on the worker response: the case's page, worker script, module and serving are specified under Approach, in its own subsection, and `core-worker.ts` is unchanged | `csp-policy.test.ts` run by `npm run test`, which vitest's config includes for `examples/*/src`, and the two probe scripts run explicitly per their own headers with the built modules and recorded in the story evidence | Globally allowing codec image features in video, allowing codec in standalone render, leaving the decode codec ban in place, widening the page policy, adding `unsafe-eval`, a blob or data worker, or claiming the decode case without running it | Integrated, both probes |
 | AC11 | The render budget in `ci/wasm-size-budget.json` is byte-identical to base through the wasm gate, and `ci/wasm-decode-size.json` is re-measured and re-baselined once through `pin_and_size_check.py`'s explicit decode accept path, raw and gzip, with the recorded cause and the rebaselined-history shape the render record keeps, and no tolerance change. Per D9: the gzip figure is measured at compression level 9 and its ceiling is the recorded gzip times `1 + TOLERANCE` (`TOLERANCE = 0.05`, `scripts/pin_and_size_check.py:241`, read this session), the same rule as the raw bytes, so a rebuild whose gzip exceeds that ceiling fails and a smaller one passes. A stale record, the recorded raw `bytes` no longer equal to the built module's size, is refused only at accept time, never by gate wasm: the gate applies the two ceilings and nothing else, and the accept path refuses an accept whose built module still matches the recorded bytes, because there is nothing moved to re-baseline. `--accept-size` is never run | `bin/ocelli.sh wasm`, `bin/ocelli.sh wasm-decode`, `python3 scripts/pin_and_size_check.py --with-size` and the new `--accept-decode-size` path, the unit tests in `scripts/tests/test_pin_and_size_check.py`, and a diff check that the render record is unchanged | A silent budget edit, a widened tolerance, a gzip figure not measured, measured below level 9, a hard no-tolerance gzip ceiling, a stale record that turns gate wasm red or is silently accepted by a no-op accept, a render budget file that changed, or a decode module built with the render feature set | Build |
 | AC12 | The page's outbound transfers are exactly, per spawn, one `MessagePort` to the decode worker and one to the render worker, the two ends of the page-created `MessageChannel`, and one `OffscreenCanvas` to the render worker; per stage, one `ArrayBuffer`, the staged body, to the decode worker; per animation-frame batch, one `ArrayBuffer`, the packed command buffer, to the render worker, HLD 24's `main -> render : { kind:'commands', buffer } [transfer]` line (D3). No `ArrayBuffer` travels from either worker to the page, ever: the decode-to-render frame transfer rides the `MessageChannel` port and the facts record travels as a plain object. The suite's init script wraps `Worker.prototype.postMessage` and `MessagePort.prototype.postMessage` (S7) and records every transfer list in both directions | Source check over the two worker scripts and the page, plus the browser suite's wrapped observation over the real workers | A pixel export, a page-relayed frame, a facts record posted as an `ArrayBuffer`, a command batch copied instead of transferred or posted per event instead of one buffer per batch, a second body transfer on a re-stage, a second canvas or port transfer on a rebind, or a `toDataURL` shortcut | Implementation, then integrated browser |
 | AC13 | The More matrix row for F-202 at `more.html:183` states Partial and names the gaps against cornerstone3D 5.8.2's DICOM worker decode: cornerstone pools `hardwareConcurrency / 2` decode workers (`dicom-image-loader/dist/esm/init.js:11` to `:21`, carried from the round-two read, not re-verified this session) against one here, one staged instance at a time against streamed instances, no worker-side prefetch, the CPU raster with no GPU path, the resolved-kind sample buffer bound of 64 MiB, no readout, measurement, links or annotations on the remote frame, and the remote route refusing window controls on a colour frame per D-29. The VOI parity claim is by the value string, not the enum index, for the reason transcribed above. The worker decode section at `more.html:560` to `:588` and the Use book and README match, and the fixed status sentences carry no story ID | The More snapshot check and a read of the three documents against the implemented behavior | An overstated matrix row, a row claiming parity with the reference's pooled streaming decode, an index-based VOI claim, or the F-245 partial sentence left standing | Integration and docs |
@@ -1763,7 +1784,7 @@ AC8 and is exercised before and after settlement.
 | AC24 | Display a staged 3-frame instance and step to the third frame. The staged body is posted to the decode worker exactly once, `stage_body` runs once and the bounded parse runs once, every frame record's `parse_count` stays 1, and the per-frame messages carry only frame indexes. A re-parsing implementation's records would read 2 and 3 and fail | Browser `worker.mjs` reading the parse count from the facts objects the render worker relays, the wasm-side number, plus the Rust record test | Re-transferring the body per frame request, the section 24 line read literally, which D-34 refuses, or staging once but re-parsing per frame, which R2 refuses | Implementation, then integrated browser |
 | AC25 | The decode worker takes a real wasm trap on the very instance holding the staged body: with `OCELLI_TEST_ARMING` set, `serve.rs` serves the decode route from `crates/ocelli-wasm/target/decode-trap-probe` at the URL the worker already imports (Scope item 3), so the worker's own instance is the panic-probe build, and the `ocelli-test-trap-decode` flag makes it call `panic_probe_trigger()` after `stage_body` succeeds, so the body is already staged in that instance and gone from the page (`dicomweb-viewer.ts:1312`). The worker catches the trap, reads the record with no export call and reports it, the page shows the refetch sentence, and the next Display respawns both workers, records exactly one new instance fetch in the network log, restages and displays | Browser case over the real trap module, whose build command `wasm-pack build crates/ocelli-wasm --target web --out-dir target/decode-trap-probe -- --no-default-features --features decode-worker,panic-probe` is documented in the suite header, built before the suites run by the viewer-browser CI job on the panic arm's pattern (`bin/ocelli.sh:161` to `:167`, S2) and on demand otherwise, the way `scripts/panic_probe.mjs:130` to `:134` reports a missing probe module and names its build command, with the suite failing by name when the module cannot be built. The case runs under the arming setting and asserts the unarmed server answers the trap routes 404. The trap is observed as a `WebAssembly.RuntimeError`-shaped error, not a synthetic `Error` | A forced JS worker error standing in for a trap, a trap fired in a second instance beside the one holding the body, a respawn that reuses the poisoned instance, a sentence that hides the trap, or a recovery that does not refetch | Integrated browser |
 | AC26 | The render worker takes a real wasm trap the same way, on its own instance: with arming on, the served render module is `crates/ocelli-wasm/target/render-trap-probe`, built with `wasm-pack build crates/ocelli-wasm --target web --out-dir target/render-trap-probe -- --features panic-probe` into the gitignored target tree, and the `ocelli-test-trap-render` flag calls `panic_probe_trigger()` after bind. The page shows the refetch sentence, the local image is unaffected because the local route is native, and the next Display respawns both workers and the remote canvas is rebound. Without the arming setting the trap routes answer 404 and nothing arms | Browser case over the real trap module, same mechanism and same CI build of `render-trap-probe` before the suites (S2) | A trap that takes the local image with it, a canvas rebind against the dead instance, or a synthetic error | Integrated browser |
-| AC27 | The per-module allowlists hold. `python3 scripts/decode_graph_check.py` passes with the recorded lists and refuses a manifest whose decode-worker feature enables an unlisted dependency, a resolved decode graph containing any crate outside the 95-name decode list, and a resolved render graph containing any crate outside the render list recorded on the post-F-241 tree, the 76 names plus the delta F-241's edge resolves. The four catalogue probes drive all three refusals red: `decode-worker-dep` for the manifest, the new `unlisted-decode` and `unlisted-render` probes for the two allowlists, and `still-links` for the wgpu and naga fast path it always fed. The `pins` entry's new refusals each carry their probe, the `refuses=` text of both entries matches the refusals, and `ci/guard-probe-budget.json` is re-recorded with `--record` (D8). The runbook row is regenerated, and `bin/ocelli.sh gate wasm` runs the guard | The guard itself, the four probes (`decode-worker-dep`, `unlisted-decode`, `unlisted-render`, `still-links`), the re-recorded census and its unit checks, and the gate, exit codes read from the commands | A guard that names the trio but lets any other crate through in either graph, a probe that no longer matches the refusal, a repurposed `still-links` that no longer proves the fast path, a stale `refuses=` text, or a runbook row that no longer matches the probe | Implementation, then the gate |
+| AC27 | The per-module allowlists hold. `python3 scripts/decode_graph_check.py` passes with the recorded lists and refuses a manifest whose decode-worker feature enables an unlisted dependency, a resolved decode graph containing any crate outside the decode list regenerated from the landed base, and a resolved render graph containing any crate outside the render list recorded on the post-F-241 tree, with no codec edge added to render-worker by F-241. The four catalogue probes drive all three refusals red: `decode-worker-dep` for the manifest, the new `unlisted-decode` and `unlisted-render` probes for the two allowlists, and `still-links` for the wgpu and naga fast path it always fed. The `pins` entry's new refusals each carry their probe, the `refuses=` text of both entries matches the refusals, and `ci/guard-probe-budget.json` is re-recorded with `--record` (D8). The runbook row is regenerated, and `bin/ocelli.sh gate wasm` runs the guard | The guard itself, the four probes (`decode-worker-dep`, `unlisted-decode`, `unlisted-render`, `still-links`), the re-recorded census and its unit checks, and the gate, exit codes read from the commands | A guard that names the trio but lets any other crate through in either graph, a probe that no longer matches the refusal, a repurposed `still-links` that no longer proves the fast path, a stale `refuses=` text, or a runbook row that no longer matches the probe | Implementation, then the gate |
 | AC28 | The two routes agree on the same quantity. The same synthetic instance is decoded through the decode route and drawn through the local preview route, and the comparison reads the u8 display bytes of both: the local route's `Preview.grey` (`preview.rs:155`) and the decode route's samples committed through a host-side render session and drawn by the same `CpuRaster`, read as u8 at the same positions. The window choice, pair, function and inversion agree through `Preview`'s public fields (`preview.rs:145` struct, `:165` to `:172`) against the record's fields. Per S4, two further fixtures compare the colour routes: one RGB photometric instance and one ICC-profile instance drawn through both routes, so colour and stage 4 drift between `ColourRecipe` and the decode route's transform is red | `examples/folder-viewer/tests/remote_route.rs`, a new differential fixture over both routes, with the folder viewer gaining a dev-dependency on `ocelli-wasm` with `decode-worker`. Measured cost of the two added fixtures, from the existing fixture shape: about 100 written lines, no production move | A recipe drift, where one route applies a stage the other does not, a different auto window, a different pair selection, a colour or ICC transform applied on one route only, or a comparison of f32 samples against u8 bytes, which are not the same quantity | Implementation |
 | AC29 | The one routing path holds. Initial display and scrub steps both record scroll, residency answer with the stored record published on a hit (AC33), a decode request on a miss, commit at the selection, settle, publish. A decode commit issued while the selection is elsewhere is refused `Selection` and the drawn frame is kept | Browser `worker.mjs` sequencing assertions plus the Rust selection refusal tests (`session.rs:472` to `:474`) | A second initial-decode route that skips the scroll, a publish before the settle batch, a commit before the batch is applied, or a silent commit at the wrong index | Implementation, then integrated browser |
 | AC30 | The decode module is lazy. A fresh page load with a network log records no `/lib/ocelli-wasm-decode` request before the first Display, exactly one at the first Display, and no re-fetch on later displays | Browser `worker.mjs` network assertions | Eager module loading that slows first paint, or a re-fetch per display | Integrated browser |
@@ -1940,7 +1961,9 @@ stays two files.
 4. `crates/ocelli-wasm/src/remote.rs` (new), the decode route
 5. `crates/ocelli-wasm/src/lib.rs`, the decode exports and the module
 6. `crates/ocelli-wasm/Cargo.toml`, the decode-worker feature's three
-   edges
+   optional dependency activations plus `ocelli-codec/image` forwarding,
+   preserving existing codec and pixel declarations and adding the
+   optional dicom declaration only if still missing on the landed base
 7. `crates/ocelli-wasm/tests/remote_decode.rs` (new), the native fixtures
 8. `examples/folder-viewer/src/preview.rs`, the call sites rewire to the
    shared resolvers
@@ -1966,8 +1989,9 @@ stays two files.
 19. `examples/folder-viewer/tests/browser/dicomweb.mjs`, the remote-state
     expectations moved to the delivered states (AC9's named edit)
 20. `examples/folder-viewer/csp-probe.mjs`, the worker-policy case
-21. `examples/viewer-react/src/csp-policy.test.ts`, the codec-refusal block
-    removed or reconciled after F-241's landing, the decode case referenced
+21. `examples/viewer-react/src/csp-policy.test.ts`, the selected video graph
+    comparison extended to the intentional video and decode union with
+    standalone isolation preserved, the decode CSP case referenced
 22. `examples/viewer-react/csp-probe.mjs`, the decode case under
     Approach
 23. `examples/viewer-react/probe-decode-worker.mjs` (new), the decode
@@ -2075,23 +2099,30 @@ wasm-bindgen-macro-support, wasm-bindgen-shared, web-sys, wgpu, wgpu-core,
 wgpu-core-deps-wasm, wgpu-hal, wgpu-naga-bridge, wgpu-types, zerocopy,
 zerocopy-derive, zmij.
 
-Because F-241 lands first and adds the render-worker edge to `ocelli-codec`
-for its video module, the render list F-202 records at landing is these 76
-names plus the closure that edge resolves. Computed this session as
-`cargo tree -p ocelli-codec --target wasm32-unknown-unknown -e normal
---prefix none`, deduplicated, minus the 76, the delta is these 25 packages:
-`ocelli-codec` itself, `alloc-no-stdlib`, `alloc-stdlib`, `anyhow`,
-`brotli-decompressor`, `jpeg-decoder`, the fourteen `jxl-*` packages,
-`openjph-core`, `oxideav-core`, `oxideav-mjpeg`, `ritk-codecs`,
-`tracing` and `tracing-core`. The landing-time recomputation on F-241's
-actual feature declaration is authoritative. This delta assumes a
-default-features edge, which is what F-241's approach names. A narrower
-declaration shrinks the list.
+F-241's selected AC21 path is a separate lazy video-worker module. The
+historical 76-name render list above is a pre-F-241 observation, not a
+prediction of the final graph. There is no default-feature codec edge in
+render-worker. Recompute standalone render, decode and video graphs on the
+actual landed base and record their exact package sets. The historical
+25-package full-default-codec delta does not describe the selected module
+layout and must not become a render allowlist entry.
 
-No `wgpu`, no `naga` and no `ocelli-render` is in the decode list. With
-F-241's edge in it, the render list names `ocelli-codec` and that closure
-and nothing else from the decode graph, and this story adds no decoder-side
-crate to it. Each graph has its own probe (Scope item 8), so an unlisted
+The decode declaration enables the three optional dependencies and forwards
+`ocelli-codec/image` explicitly, because F-241's shared codec dependency has
+`default-features = false, features = ["video"]`. Enabling the dependency
+alone would leave image decoders disabled. Do not globally enable the codec
+image feature, which would widen standalone video-worker. Combined-feature
+native tests may unify the graphs. Standalone wasm module checks establish
+each shipping graph separately. The 95-name decode list above remains a
+historical design observation until regenerated from that actual declaration.
+
+No `wgpu`, no `naga` and no `ocelli-render` is in the standalone decode
+list. Standalone render-worker stays free of codec. Standalone video-worker
+retains its selected narrow codec feature declaration, resolved allowlist and
+image-decoder exclusion. F-241 may add dependencies for its remaining Part 10
+consumer work. Any such addition must be justified and reviewed in F-241,
+then measured and recorded here on the actual landed base.
+Each graph has its own probe (Scope item 8), so an unlisted
 crate in either graph turns the guard red, and the `still-links` probe
 keeps the wgpu and naga fast path. Of the direct edges, the range-pinned
 ones in
@@ -2121,37 +2152,27 @@ pin at `:74` to `:77` and `classify_graph` at `:220` to `:234`,
 `examples/viewer-react/src/csp-policy.test.ts` the guard test,
 `examples/folder-viewer/src/csp.rs`, `serve.rs`, `page.html`,
 `packages/core/src/` and the built `pkg` and `pkg-decode`. The order the
-lead revised is **F-204, F-205, F-241, then F-202**. F-241's landing adds
-the render-worker edge to `ocelli-codec` under its approved AC21
-(`.claude/plans/F-241-design.md:261`, read this session), which requires
-editing `decode_graph_check.py`'s render pin to admit the edge and
-satisfying its own guard-test demand, and leaves
-`ci/wasm-decode-size.json` unedited. F-202 then restructures the script
-into the per-module allowlists, with F-241's edge already in the render
-list, re-baselines the decode record once, and extends `DECODE_EXPORTS`
-(`:93` to `:98`). The reason the order works is the decode budget:
-F-241 measures both modules against a base whose decode feature still
-enables nothing new, so its receipt stays valid, and F-202's re-baseline
-is the one change that moves the decode module afterwards, with the cause
-recording both its own three edges and the registry content F-241 left in
-`ocelli-codec`. Each AC is about its own delta, measured against its own
-base, and neither raises a budget.
+lead revised is **F-204, F-205, F-241, then F-202**. F-241's selected
+AC21 path adds video-worker separately and leaves render-worker's dependency
+declaration unchanged. It edits `decode_graph_check.py` to enforce that
+separation, and leaves `ci/wasm-decode-size.json` unedited. F-202 then adds
+its three optional dependency edges and explicit codec image forwarding,
+retains the declaration checks, adds per-module resolved allowlists,
+re-baselines the decode record once on this base and extends
+`DECODE_EXPORTS` (`:93` to `:98`). Each story measures its own delta against
+its own base. Render and video budgets remain separate.
 
-**What F-202 inherits from F-241 landing first, stated plainly.** The
-round-four text asked the coordinator to amend F-241 in two places. Under
-the revised order both are withdrawn, because F-241 lands before the
-restructure and its AC21 needs no amendment:
+**What F-202 inherits from F-241 landing first.** The actual separate-module
+implementation supersedes the earlier full-codec render-edge assumption:
 
-1. Its render-list entry. F-241's landing extends the render exact-set pin
-   in `check_features` itself, and F-202's restructure replaces that pin
-   with the recorded render allowlist, which already names
-   `ocelli-codec` and the 25-package delta above. No guard refuses
-   `ocelli-codec` in the render module at any point in the sequence.
-2. Its decode-budget claim. When F-241 lands, the decode-worker feature
-   enables no codec, so its registry changes move no decode-module byte
-   and its "the decode-worker module gains nothing" claim holds on its own
-   base. F-202's landing is what first links the registry into the decode
-   module, and F-202's own re-baseline records that delta.
+1. The render exact-set declaration remains the original trio. F-202 adds
+   a resolved allowlist without removing that check. Video keeps its exact
+   feature declaration, narrow codec declaration, allowlist and probes.
+2. The decode feature still enables no codec on F-241's base, so F-241's
+   registry changes are not linked into the standalone decode module.
+   F-202 first links the image registry there with its explicit forwarding.
+   Its own actual release measurement determines the approved decode-budget
+   re-baseline. No estimated byte count is an acceptance measurement.
 
 What F-202 owes F-241 in return: the restructure keeps the four probes of
 Scope item 8 so a decode edge in the render graph and a GPU edge in the
@@ -2355,7 +2376,7 @@ well, because it never resolves an adapter, which AC14 counts.
 | unit | The decode refusals, wrong UID before decode, unsupported `1.2.840.10008.1.2.4.110`, VOI LUT Sequence, Modality LUT Sequence, too large, the 76-byte record layout, the slot staging and release rules, the ICC kind codes, the parse count incremented in the single parse helper and read 1 across three `decode_staged` calls, and the decode worker's kept per-frame facts | `crates/ocelli-wasm/src/remote.rs` `#[cfg(test)]` and the fixture file |
 | behavioural browser contract | The worker scripts refuse unknown message fields, hold one owner for the remote window choice, follow the one routing path, keep the page's outbound transfers to the exact set of AC12, publish a stored record on a resident hit, run every local paint entry's early return while `vp.remoteDisplayed` is true, so no local-derived overlay, cross or magnifier is written, dispatch and refuse the controls exactly as Scope item 5's routing table says, keep the remote wrapper visible as a direct child of `.cell` in tile mode, for an empty cell and after a local fault, and record the lazy fetch. Executed against the real workers, not string scans over embedded literals | `examples/folder-viewer/tests/browser/worker.mjs` |
 | browser | AC1 to AC9, AC12 to AC35 through the real page, the real workers and the real built modules, with the synthetic upstream of `dicomweb.mjs` extended to serve the staged bodies the provider accepts | `examples/folder-viewer/tests/browser/worker.mjs`, registered in `bin/ocelli.sh` under `viewer-browser` before `launcher.mjs` |
-| guard and probe | AC10 and AC27, the worker policy shape, the page policy's unchanged minimality, the removed React codec refusal, the decode-in-worker case, the four allowlist and fast-path probes, the banned needles still banned | `examples/viewer-react/src/csp-policy.test.ts`, `examples/viewer-react/csp-probe.mjs`, `examples/folder-viewer/csp-probe.mjs`, `scripts/decode_graph_check.py` |
+| guard and probe | AC10 and AC27, the worker policy shape, the page policy's unchanged minimality, the reconciled React standalone and intentional combined codec graphs, the positive codec-bearing decode guard case and retained GPU refusals, the decode-in-worker CSP case, the four allowlist and fast-path probes, the banned needles still banned | `examples/viewer-react/src/csp-policy.test.ts`, `examples/viewer-react/csp-probe.mjs`, `examples/folder-viewer/csp-probe.mjs`, `scripts/decode_graph_check.py` |
 | budget | AC11, the decode module size re-measured raw and gzip and recorded with its cause through the accept path, the render module proven unchanged | `ci/wasm-decode-size.json`, `bin/ocelli.sh wasm-decode`, `scripts/pin_and_size_check.py`, `bin/ocelli.sh gate wasm` |
 
 `fixture` is mandatory for the decode arithmetic and is present. The
@@ -2393,17 +2414,19 @@ Their drafts, in the register's columns, are under Open questions.
   until the approving change writes the two rows, which is the mechanism
   design.md step 3 names, and is the expected state of a draft that needs
   a deviation.
-- **D-35.** The decode-worker feature enables exactly `ocelli-dicom`,
-  `ocelli-codec` and `ocelli-pixel`, and `decode_graph_check.py` holds
+- **D-35.** The decode-worker feature enables exactly the optional dependencies
+  `ocelli-dicom`, `ocelli-codec` and `ocelli-pixel`, plus
+  `ocelli-codec/image` forwarding, and `decode_graph_check.py` holds
   each module's resolved graph to a recorded allowlist of package names, so
   an outside crate turns the guard red and a reviewed entry is the only way
-  in. The old blanket refusal of any decode-worker dependency, and the
-  React test's render-module codec refusal, are both replaced. `ocelli-cache`
+  in. The old blanket refusal of any decode-worker dependency is replaced,
+  the codec-only decode fast-path ban is removed, and the React codec
+  comparison admits only the intentional video and decode union. `ocelli-cache`
   and `ocelli-core` are already non-optional dependencies of the crate and
   `ocelli-pixel`'s dev-dependency entry stays. The reason is that the
   decode build exists to parse and decode, which its F-110 feature set
   could not do, and that dependency additions must stay deliberate after
-  F-241's approved render-module edge.
+  F-241's selected separate video module.
 
 The existing register is otherwise unchanged. D-07 is applied, not
 extended, because the remote path declares the CPU answer on every tier and
@@ -2428,8 +2451,9 @@ sentences.
 
 `docs/lld/build-targets.md`, the served wasm routes and worker scripts, the
 decode feature's new dependency edges and the D-35 per-module allowlists
-with both recorded allowlists, the 95-name decode list and the render list
-with F-241's recorded delta, the decode-feature clippy and the two test additions
+with the actual final standalone decode and render package lists, the
+preserved separate video list and exact feature declarations, the narrowly
+adapted codec fast-path exception, the decode-feature clippy and the two test additions
 to the `wasm` gate, the re-baselined decode budget with its cause, raw and
 gzip, the re-recorded census and the updated `refuses=` rows, and the lazy
 load.
@@ -2494,15 +2518,18 @@ material option remains open, with its cost stated.
 - **D-35, draft.** HLD says, section 24 names three roles and no dependency
   set for the decode module. The guard it departs from is F-110's,
   `scripts/decode_graph_check.py:68` to `:69`, whose refusal reads
-  "decode-worker must not enable a dependency", with the render-module
-  codec refusal carried by the `csp-policy.test.ts:211` to `:259` tree
-  walk. We do, enable
+  "decode-worker must not enable a dependency". The historical React
+  codec refusal has become a narrow video exception on the selected F-241
+  base. We extend that comparison only for the intentional decode route,
+  retain standalone isolation and remove only codec from the decode
+  fast-path ban. We enable
   exactly `ocelli-dicom`,
-  `ocelli-codec` and `ocelli-pixel` on the decode-worker feature and hold
+  `ocelli-codec` and `ocelli-pixel` on the decode-worker feature, forward
+  `ocelli-codec/image`, preserve the standalone video declaration and hold
   each module's resolved graph to a recorded allowlist, so an outside crate
   turns the guard red and a reviewed entry is the only way in. Why, the
   decode build exists to parse and decode, and dependency additions must
-  stay deliberate after F-241's approved render-module edge has landed.
+  stay deliberate after F-241's separate video module has landed.
   Raised,
   this plan, design round 2, restructured round 3 by ruling R1 and round 4
   by ruling D10, ordered after F-241 by the round-four lead amendment.
@@ -2582,10 +2609,11 @@ revised by the round-four amendment for the order and the seam.
 
 The base is `sprint/s47` at `8949c801`, which holds F-267 and the approved
 F-204, F-205 and F-241 plans. F-204, F-205 and F-241 all land before F-202,
-and F-202 merges onto all three. F-241 adds its own render-worker edge to
-`ocelli-codec` under its approved AC21, editing `decode_graph_check.py` as
-its plan needs, and F-202 then restructures the script into the
-per-module allowlists with F-241's edge already in the render list.
+and F-202 merges onto all three. F-241's selected AC21 implementation adds
+its own video-worker module and guards without a codec edge in
+render-worker. F-202 then adds its decode dependencies and explicit image
+forwarding, preserving exact module declaration checks and separate video
+checks while adding resolved per-module allowlists.
 F-204's approved plan moved the whole remote seam of the
 one-to-one mode into F-202 (F-204 plan, "Lead amendment after design
 review round 4"). F-202 therefore builds three things there. When a remote
@@ -2658,12 +2686,16 @@ or rebound.
 asserts none, and a driver that sends five wheel or pointer events inside one
 animation frame and asserts exactly one command buffer in the transfer list.
 
-**D6.** F-241 lands first and owns the render-worker pin edit in
-`scripts/decode_graph_check.py`, with its probe and census re-record, and the
-narrowing of the `ocelli-codec` walk in `csp-policy.test.ts`. The coordinator
-records that in F-241's plan. This plan's statements that F-241's AC21 needs
-no amendment and that no guard refuses `ocelli-codec` in the render module
-are withdrawn.
+**D6, reconciled with the selected separate module, 2026-11-15.** F-241
+lands first and keeps render-worker's exact original dependency trio. Its
+own selected video module has narrow declaration and graph checks. F-202
+owns the deliberate decode dependency and image-forwarding exception, the
+codec-only removal from the decode fast-path ban, resolved allowlists and
+React comparison against the intentional combined video and decode graph.
+Standalone render remains codec-free and standalone video remains narrow.
+The earlier render-edge and render-pin-edit ruling is superseded. Preserve
+all video isolation probes and the wgpu fast-path probe while updating
+catalogue descriptions, census and focused positive and negative controls.
 
 **Smells.** The field check runs at the handlers, not inside `fitView`, and
 activation calls `fitView` before it sets the field. Reset dispatches
@@ -2694,3 +2726,16 @@ set is counted and written out in full.
 a record extension and a second corner producer. They are not built here,
 AC13 and the More row name the gap, and a follow-up story is filed when
 F-202 is integrated.
+
+## Selected video-module base reconciliation, 2026-11-15
+
+This factual amendment follows the operator's 2026-11-14 decision to keep
+F-241's separate lazy video module. The coordinator inspected F-241's
+merged base `091c85ad86d4faa1a208f84feda3651bb804b278`, its wasm manifest
+and decode graph guard. The amendment corrects obsolete render-edge
+assumptions throughout Scope8, AC27, Dependencies, ordering and D-35. It
+does not authorize an additional module, budget increase or tolerance.
+Recompute all actual standalone graphs at implementation on F-241's final
+landed tree. Preserve video guards while admitting only the specifically
+approved decode dependencies and image feature forwarding. Independent
+amendment review is required before F-202 implementation starts.

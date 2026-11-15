@@ -883,6 +883,88 @@ fn no_profile_is_byte_identical_to_f_239() {
 }
 
 // ---------------------------------------------------------------------------
+// F-271 AC3. The committed fixtures are the builders' own bytes.
+// ---------------------------------------------------------------------------
+
+/// F-271 AC3. Each committed fixture under `fixtures/icc/` is the test
+/// builders' own output, byte for byte: the `profile`, `xyz`, `curv` and
+/// `para` builders assemble the same six-tag shape the instrument measures,
+/// DICOM PS3.3 C.11.15 cited for the profile's place as the stage 4 input the
+/// comparison transforms. The committed sizes follow from the builders' own
+/// padding: five `curv` profiles of 312 bytes and the `para` type 3 profile
+/// of 360. A generator whose bytes drifted, or one reusing the corpus
+/// generator's nine-tag 556 to 612 byte shape, could not pass this.
+#[test]
+fn icc_fixtures_match_the_test_builders() {
+    let para_curve = para(
+        3,
+        &[
+            0x0002_6666,
+            0x0000_F2A7,
+            0x0000_0D59,
+            0x0000_13D0,
+            0x0000_0A5B,
+        ],
+    );
+    let gamma1 = srgb_profile(curv(&[0x0100]), curv(&[0x0100]), curv(&[0x0100]));
+    let gamma22 = srgb_profile(curv(&[0x0233]), curv(&[0x0233]), curv(&[0x0233]));
+    let srgb_para = srgb_profile(para_curve.clone(), para_curve.clone(), para_curve);
+    let swap = profile(
+        b"mntr",
+        b"RGB ",
+        b"XYZ ",
+        &[
+            (*b"rXYZ", xyz(G_XYZ)),
+            (*b"gXYZ", xyz(R_XYZ)),
+            (*b"bXYZ", xyz(B_XYZ)),
+            (*b"rTRC", curv(&[0x0100])),
+            (*b"gTRC", curv(&[0x0100])),
+            (*b"bTRC", curv(&[0x0100])),
+        ],
+    );
+    let table2 = srgb_profile(
+        curv(&[0x0000, 0xFFFF]),
+        curv(&[0x0000, 0xFFFF]),
+        curv(&[0x0000, 0xFFFF]),
+    );
+    let adobe = profile(
+        b"mntr",
+        b"RGB ",
+        b"XYZ ",
+        &[
+            (*b"rXYZ", xyz(ADOBE_R_XYZ)),
+            (*b"gXYZ", xyz(ADOBE_G_XYZ)),
+            (*b"bXYZ", xyz(ADOBE_B_XYZ)),
+            (*b"rTRC", curv(&[0x0233])),
+            (*b"gTRC", curv(&[0x0233])),
+            (*b"bTRC", curv(&[0x0233])),
+        ],
+    );
+    let expected: [(&[u8], &[u8], usize); 6] = [
+        (include_bytes!("fixtures/icc/gamma1.icc"), &gamma1, 312),
+        (include_bytes!("fixtures/icc/gamma22.icc"), &gamma22, 312),
+        (
+            include_bytes!("fixtures/icc/srgb_para.icc"),
+            &srgb_para,
+            360,
+        ),
+        (include_bytes!("fixtures/icc/swap.icc"), &swap, 312),
+        (include_bytes!("fixtures/icc/table2.icc"), &table2, 312),
+        (include_bytes!("fixtures/icc/adobe.icc"), &adobe, 312),
+    ];
+    for (fixture, built, size) in expected {
+        assert_eq!(
+            fixture.len(),
+            size,
+            "{} bytes, wanted {}",
+            fixture.len(),
+            size
+        );
+        assert_eq!(fixture, built);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Palette colour, whose device values are the entries at their own depth.
 // ---------------------------------------------------------------------------
 

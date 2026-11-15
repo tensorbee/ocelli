@@ -120,99 +120,28 @@ impl IccProfile {
     /// [`IccError`] names the refusal, one kind per shape outside the subset.
     /// A frame whose profile is refused keeps the colour stage's own route.
     pub fn parse(bytes: &[u8]) -> Result<Self, IccError> {
-        // 7.2.1: the header is 128 bytes. 7.3.1: the tag table begins with a
-        // four-byte count. Anything shorter cannot hold both.
-        if bytes.len() < 132 {
-            return Err(IccError::Malformed);
-        }
-        // 7.2.2: the size field shall be the exact profile size. Every ICC.1
-        // tag is padded to four bytes, so a conforming profile is a multiple
-        // of four and a DICOM element's own even-length pad adds no byte.
-        let declared = u32_at(bytes, 0)?;
-        if declared != u32::try_from(bytes.len()).map_err(|_| IccError::Malformed)? {
-            return Err(IccError::Malformed);
-        }
-        // 7.2.9: the profile file signature at 36.
-        if bytes.get(36..40) != Some(b"acsp") {
-            return Err(IccError::Malformed);
-        }
-        // 7.2.5, Table 18: the subset is a display or an input profile.
-        match bytes.get(12..16) {
-            Some(b"mntr") | Some(b"scnr") => {}
-            _ => return Err(IccError::UnsupportedClass),
-        }
-        // 7.2.6, Table 19: the device side is RGB.
-        if bytes.get(16..20) != Some(b"RGB ") {
-            return Err(IccError::UnsupportedColourSpace);
-        }
-        // 7.2.7: the PCS is XYZ. A Lab PCS is the named refusal.
-        if bytes.get(20..24) != Some(b"XYZ ") {
-            return Err(IccError::UnsupportedPcs);
-        }
-        // 7.2.15: the intent, recorded and never applied.
-        let intent = u32_at(bytes, 64)?;
+        parse_with_matrix(bytes, PCS_TO_SRGB)
+    }
 
-        let count = usize::try_from(u32_at(bytes, 128)?).map_err(|_| IccError::Malformed)?;
-        let table_end = 132usize
-            .checked_add(count.checked_mul(12).ok_or(IccError::Malformed)?)
-            .ok_or(IccError::Malformed)?;
-        if table_end > bytes.len() {
-            return Err(IccError::Malformed);
-        }
-        let mut tags = Vec::with_capacity(count);
-        for index in 0..count {
-            let at = 132 + index * 12;
-            let signature: [u8; 4] = bytes
-                .get(at..at + 4)
-                .ok_or(IccError::Malformed)?
-                .try_into()
-                .map_err(|_| IccError::Malformed)?;
-            let offset =
-                usize::try_from(u32_at(bytes, at + 4)?).map_err(|_| IccError::Malformed)?;
-            let size = usize::try_from(u32_at(bytes, at + 8)?).map_err(|_| IccError::Malformed)?;
-            if offset.checked_add(size).is_none_or(|end| end > bytes.len()) {
-                return Err(IccError::Malformed);
-            }
-            tags.push((signature, offset, size));
-        }
-
-        // The operator's answer to question 2, before the matrix tags are
-        // even looked for, so a profile carrying both is named a
-        // lookup-table profile and not a missing-tag one.
-        const LOOKUP_TABLE_TAGS: [[u8; 4]; 7] = [
-            *b"A2B0", *b"A2B1", *b"A2B2", *b"D2B0", *b"D2B1", *b"D2B2", *b"D2B3",
-        ];
-        if tags
-            .iter()
-            .any(|(signature, _, _)| LOOKUP_TABLE_TAGS.contains(signature))
-        {
-            return Err(IccError::LookupTableProfile);
-        }
-        // The size refusal applies to what is actually parsed. The header
-        // and the tag table above are read from any length, which is what
-        // lets a profile too large for the constant be named for what it is,
-        // a lookup-table profile above all, before the size is held against
-        // it. Everything below reads tag payloads.
-        if bytes.len() > MAX_PROFILE_BYTES {
-            return Err(IccError::TooLarge);
-        }
-
-        let colourants = [
-            xyz_colourant(bytes, required_tag(&tags, b"rXYZ")?)?,
-            xyz_colourant(bytes, required_tag(&tags, b"gXYZ")?)?,
-            xyz_colourant(bytes, required_tag(&tags, b"bXYZ")?)?,
-        ];
-        let red = trc_curve(bytes, required_tag(&tags, b"rTRC")?)?;
-        let green = trc_curve(bytes, required_tag(&tags, b"gTRC")?)?;
-        let blue = trc_curve(bytes, required_tag(&tags, b"bTRC")?)?;
-
-        Ok(Self {
-            red,
-            green,
-            blue,
-            matrix: product(&PCS_TO_SRGB, &colourants),
-            intent,
-        })
+    /// Parses the subset with a caller-supplied PCS to linear sRGB matrix in
+    /// place of the crate's own constant.
+    ///
+    /// The product with the profile's colourants is computed inside, by the
+    /// same private `product` the shipped path calls, so an injected candidate
+    /// is bit for bit the constant that would ship. Both this method and
+    /// `parse` delegate to the private `parse_with_matrix`: `parse` supplies
+    /// the private `PCS_TO_SRGB` constant, and the caller supplies the PCS
+    /// side only, never profile colourants. This is the F-271 measurement
+    /// instrument's entry point, behind the `icc-instrument` feature, and the
+    /// production route never calls it.
+    ///
+    /// # Errors
+    ///
+    /// [`IccError`] names the refusal, exactly as `parse` does: the matrix
+    /// argument changes no refusal, in content or in order.
+    #[cfg(feature = "icc-instrument")]
+    pub fn parse_with_pcs_to_srgb(bytes: &[u8], pcs: [[f32; 3]; 3]) -> Result<Self, IccError> {
+        parse_with_matrix(bytes, pcs)
     }
 
     /// The largest profile [`Self::parse`] reads.
@@ -233,6 +162,105 @@ impl IccProfile {
             _ => None,
         }
     }
+}
+
+/// The shared parse body, the one place the subset's refusals and fields are
+/// read. `parse` supplies the crate's own `PCS_TO_SRGB`; the featured
+/// `parse_with_pcs_to_srgb` supplies the F-271 instrument's candidate. The
+/// refusal order and every parse behaviour are one code path either way.
+fn parse_with_matrix(bytes: &[u8], pcs: [[f32; 3]; 3]) -> Result<IccProfile, IccError> {
+    // 7.2.1: the header is 128 bytes. 7.3.1: the tag table begins with a
+    // four-byte count. Anything shorter cannot hold both.
+    if bytes.len() < 132 {
+        return Err(IccError::Malformed);
+    }
+    // 7.2.2: the size field shall be the exact profile size. Every ICC.1
+    // tag is padded to four bytes, so a conforming profile is a multiple
+    // of four and a DICOM element's own even-length pad adds no byte.
+    let declared = u32_at(bytes, 0)?;
+    if declared != u32::try_from(bytes.len()).map_err(|_| IccError::Malformed)? {
+        return Err(IccError::Malformed);
+    }
+    // 7.2.9: the profile file signature at 36.
+    if bytes.get(36..40) != Some(b"acsp") {
+        return Err(IccError::Malformed);
+    }
+    // 7.2.5, Table 18: the subset is a display or an input profile.
+    match bytes.get(12..16) {
+        Some(b"mntr") | Some(b"scnr") => {}
+        _ => return Err(IccError::UnsupportedClass),
+    }
+    // 7.2.6, Table 19: the device side is RGB.
+    if bytes.get(16..20) != Some(b"RGB ") {
+        return Err(IccError::UnsupportedColourSpace);
+    }
+    // 7.2.7: the PCS is XYZ. A Lab PCS is the named refusal.
+    if bytes.get(20..24) != Some(b"XYZ ") {
+        return Err(IccError::UnsupportedPcs);
+    }
+    // 7.2.15: the intent, recorded and never applied.
+    let intent = u32_at(bytes, 64)?;
+
+    let count = usize::try_from(u32_at(bytes, 128)?).map_err(|_| IccError::Malformed)?;
+    let table_end = 132usize
+        .checked_add(count.checked_mul(12).ok_or(IccError::Malformed)?)
+        .ok_or(IccError::Malformed)?;
+    if table_end > bytes.len() {
+        return Err(IccError::Malformed);
+    }
+    let mut tags = Vec::with_capacity(count);
+    for index in 0..count {
+        let at = 132 + index * 12;
+        let signature: [u8; 4] = bytes
+            .get(at..at + 4)
+            .ok_or(IccError::Malformed)?
+            .try_into()
+            .map_err(|_| IccError::Malformed)?;
+        let offset = usize::try_from(u32_at(bytes, at + 4)?).map_err(|_| IccError::Malformed)?;
+        let size = usize::try_from(u32_at(bytes, at + 8)?).map_err(|_| IccError::Malformed)?;
+        if offset.checked_add(size).is_none_or(|end| end > bytes.len()) {
+            return Err(IccError::Malformed);
+        }
+        tags.push((signature, offset, size));
+    }
+
+    // The operator's answer to question 2, before the matrix tags are
+    // even looked for, so a profile carrying both is named a
+    // lookup-table profile and not a missing-tag one.
+    const LOOKUP_TABLE_TAGS: [[u8; 4]; 7] = [
+        *b"A2B0", *b"A2B1", *b"A2B2", *b"D2B0", *b"D2B1", *b"D2B2", *b"D2B3",
+    ];
+    if tags
+        .iter()
+        .any(|(signature, _, _)| LOOKUP_TABLE_TAGS.contains(signature))
+    {
+        return Err(IccError::LookupTableProfile);
+    }
+    // The size refusal applies to what is actually parsed. The header
+    // and the tag table above are read from any length, which is what
+    // lets a profile too large for the constant be named for what it is,
+    // a lookup-table profile above all, before the size is held against
+    // it. Everything below reads tag payloads.
+    if bytes.len() > MAX_PROFILE_BYTES {
+        return Err(IccError::TooLarge);
+    }
+
+    let colourants = [
+        xyz_colourant(bytes, required_tag(&tags, b"rXYZ")?)?,
+        xyz_colourant(bytes, required_tag(&tags, b"gXYZ")?)?,
+        xyz_colourant(bytes, required_tag(&tags, b"bXYZ")?)?,
+    ];
+    let red = trc_curve(bytes, required_tag(&tags, b"rTRC")?)?;
+    let green = trc_curve(bytes, required_tag(&tags, b"gTRC")?)?;
+    let blue = trc_curve(bytes, required_tag(&tags, b"bTRC")?)?;
+
+    Ok(IccProfile {
+        red,
+        green,
+        blue,
+        matrix: product(&pcs, &colourants),
+        intent,
+    })
 }
 
 /// The executable transform: the three tone curves, the one `f32` matrix and
@@ -326,6 +354,41 @@ impl IccTransform {
     /// device colour outside the sRGB gamut clips to that range and never
     /// leaves it.
     pub(crate) fn apply(&self, device: Rgb, depths: [u16; 3]) -> Rgb {
+        let linear = self.linear_values(device, depths);
+        // A.7 of the ICC's sRGB note: "RL, GL or BL values less than 0 or
+        // greater than 1 are clipped to 0 and 1", which is what produces
+        // "sRGB digital values with a range 0 to 1". ICC.1:2022 Annex F.3
+        // clips the linear value before the inverse TRC on the PCS to device
+        // side the same way, F.8 to F.16. A wide-gamut profile such as
+        // ADOBERGB, a defined term of PS3.3 C.11.15.1.2, maps device colours
+        // outside the sRGB gamut, and the display values the colour window
+        // and the readout act on are the ones sRGB has.
+        Rgb {
+            r: encode_srgb(linear[0].clamp(0.0, 1.0)) * 255.0,
+            g: encode_srgb(linear[1].clamp(0.0, 1.0)) * 255.0,
+            b: encode_srgb(linear[2].clamp(0.0, 1.0)) * 255.0,
+        }
+    }
+
+    /// One device triple's linear sRGB value, before the A.7 clip and the
+    /// IEC 61966-2-1 encode.
+    ///
+    /// This is the F-271 instrument's D4 judging light: the decision rule
+    /// compares the two candidates against colorimetric truth in linear
+    /// light, which `apply` computes and then clips away. Exposing the
+    /// pipeline's own matrix rows keeps that judgement on the one arithmetic,
+    /// with no instrument-side product and no second copy of stage 4. The
+    /// method sits behind the `icc-instrument` feature and nothing in the
+    /// product calls it; `apply` runs these exact rows itself.
+    #[cfg(feature = "icc-instrument")]
+    #[must_use]
+    pub fn linear(&self, device: Rgb, depths: [u16; 3]) -> [f32; 3] {
+        self.linear_values(device, depths)
+    }
+
+    /// The tone curves, then the matrix rows. The body of both `apply` and
+    /// the featured `linear`.
+    fn linear_values(&self, device: Rgb, depths: [u16; 3]) -> [f32; 3] {
         let tables = self.tables.as_ref();
         let normalised = Rgb {
             r: channel_value(
@@ -348,24 +411,11 @@ impl IccTransform {
             ),
         };
         let matrix = &self.matrix;
-        let linear = [
+        [
             matrix[0][0] * normalised.r + matrix[0][1] * normalised.g + matrix[0][2] * normalised.b,
             matrix[1][0] * normalised.r + matrix[1][1] * normalised.g + matrix[1][2] * normalised.b,
             matrix[2][0] * normalised.r + matrix[2][1] * normalised.g + matrix[2][2] * normalised.b,
-        ];
-        // A.7 of the ICC's sRGB note: "RL, GL or BL values less than 0 or
-        // greater than 1 are clipped to 0 and 1", which is what produces
-        // "sRGB digital values with a range 0 to 1". ICC.1:2022 Annex F.3
-        // clips the linear value before the inverse TRC on the PCS to device
-        // side the same way, F.8 to F.16. A wide-gamut profile such as
-        // ADOBERGB, a defined term of PS3.3 C.11.15.1.2, maps device colours
-        // outside the sRGB gamut, and the display values the colour window
-        // and the readout act on are the ones sRGB has.
-        Rgb {
-            r: encode_srgb(linear[0].clamp(0.0, 1.0)) * 255.0,
-            g: encode_srgb(linear[1].clamp(0.0, 1.0)) * 255.0,
-            b: encode_srgb(linear[2].clamp(0.0, 1.0)) * 255.0,
-        }
+        ]
     }
 }
 
@@ -846,6 +896,19 @@ mod tests {
                 assert_eq!(constant.to_bits(), value.to_bits());
             }
         }
+    }
+
+    /// The delegation identity, D2: `parse` is `parse_with_pcs_to_srgb` with
+    /// the crate's own constant, on one committed fixture, byte for byte and
+    /// bit for bit. The test compiles only under the `icc-instrument`
+    /// feature, the method's own gate.
+    #[cfg(feature = "icc-instrument")]
+    #[test]
+    fn parse_with_pcs_to_srgb_with_the_constant_is_parse() {
+        let bytes = include_bytes!("../tests/fixtures/icc/gamma1.icc");
+        let plain = IccProfile::parse(bytes);
+        let injected = IccProfile::parse_with_pcs_to_srgb(bytes, PCS_TO_SRGB);
+        assert_eq!(plain, injected);
     }
 
     /// The `s15Fixed16Number` decode, ICC.1:2022 Table 4: two's complement

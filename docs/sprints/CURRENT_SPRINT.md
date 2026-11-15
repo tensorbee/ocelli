@@ -18,8 +18,8 @@
 | F-250 | E38.45 | Metadata comparison and copy in the showcase | All | 2w | pending |
 | F-263 | E38.58 | Additional ROI tools and measurement document save/load in the showcase | All | 6w | pending |
 | F-265 | E38.60 | Bounded ECG waveform reading and display in the single showcase viewer | All | 6w | pending |
-| F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | Rust | 3w | pending |
-| F-271 | E38.63 | ICC PCS to sRGB inverse measured both ways | Rust | 2w | pending |
+| F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | Rust | 3w | in-progress |
+| F-271 | E38.63 | ICC PCS to sRGB inverse measured both ways | Rust | 2w | in-progress |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | carried |
 | F-274 | E38.65 | Window link sends the numeric window | TS | 2w | pending |
 | F-275 | E38.66 | Pooled series window after a file changes | All | 1w | pending |
@@ -28,7 +28,7 @@
 | F-279 | E38.69 | S46 review hygiene | All | 1w | pending |
 | F-280 | E38.70 | Viewer window has one owner | All | 1w | pending |
 | F-281 | E19.9 | Shipped wasm carries no build-machine path | Build | 1w | pending |
-| F-282 | E19.10 | Dirt on one layer of a shared render target reaches every layer | Rust | 1w | pending |
+| F-282 | E19.10 | Dirt on one layer of a shared render target reaches every layer | Rust | 1w | in-progress |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` prints the story count. The Status column is hand-typed from run state at sync, and `python3 scripts/sprint_workflow.py status` is authoritative.
 
@@ -61,6 +61,15 @@ run-sprint session. F-263 retains phase 1 in S48. F-283 and F-284 hold
 phases 2 and 3 in S49,5w and3w respectively, and F-264 now depends on F-284. S49 is39w.
 The selected codec, memory and budget choices are recorded in the affected
 plans. Design approval still requires clean independent review.
+
+## Implementation, 2026-11-15
+
+F-271 implementation review pass 2 reports no defects or smells. Feature
+verification and integration remain. GLM is repairing F-270's coefficient
+range refusal and zero-precinct packet traversal, and F-241's consumer
+lifecycle findings. F-241 still needs the remaining viewer consumers,
+corpus and benchmark acceptance. F-282 begins in its own worktree, with
+browser and GPU use serialized by the coordinator. No new story is done.
 
 ## Carried forward from S48
 

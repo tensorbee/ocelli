@@ -4,8 +4,8 @@
 **Normative source**: `docs/hld/13-core-types.md` sections 16 and 16.1,
 `docs/hld/15-lut-chain.md` sections 18 through 18.3, DICOM PS3.3 C.7.6.2,
 C.7.6.3, C.7.9 and C.11
-**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227
-**Last updated:** 2026-11-11
+**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271
+**Last updated:** 2026-11-15
 
 Living current-state document. It describes what the code does today.
 
@@ -717,6 +717,160 @@ non-identity D-29 colour window does see the gap, because tier C's
 driven through `ocelli-render`'s `colour_bytes_into`, the window at centre
 10 width 20 stores Ocelli's red row as `[255, 5, 2]` and Little CMS's `-s`
 values, put through the same window and byte step, as `[255, 0, 0]`.
+
+### F-271, the PCS to sRGB inverse measured both ways, 2026-11-15
+
+The alternative matrix was measured and the printed one kept. The instrument
+is `crates/ocelli-pixel/examples/verify_icc_inverse.rs`, behind the
+`icc-instrument` feature, and its committed run is
+`docs/benchmarks/f271-icc-inverse.tsv`, SHA-256
+`af467fe75b25b890f364efd3b8c2ed3c18ac6d87e21ccae2a2f924ec1c9d6db3`. It
+derives the candidate at run time in `f64` from the sRGB note's A.1
+primaries and A.3 chromaticity white, ICC.1:2022-05 Annex E's linearized
+Bradford cone matrix and 7.2.16's four-decimal D50, rounds each entry once to
+`f32`, asserts the derivation's check values, and maps every AC12 row of six
+committed fixtures through the production route for both candidates: the
+shipped constant through `IccProfile::parse`, the derived one through
+`IccProfile::parse_with_pcs_to_srgb`, each into `with_icc` and `map_into`,
+with `with_sample_scale` at 12 bits. The instrument computes no product of
+its own. The pre-clip linear light the D4 judgement needs comes from
+`IccTransform::linear`, the pipeline's own matrix rows exposed behind the
+same feature, with `apply` running those exact rows itself, so there is one
+arithmetic and no second copy. Both methods compile out of every product
+target: the wasm build passes no features and the normal dependency edge to
+`ocelli-pixel` is `ocelli-cache/Cargo.toml`'s, which does not name the
+feature. `cargo doc` without the feature carries neither method on
+`IccProfile`'s or `IccTransform`'s generated pages, measured.
+
+The derived candidate's `f32` check values are
+`3.1341863, -1.617209, -0.49069408` over `-0.9787485, 1.9161301,
+0.0334334` over `0.07196393, -0.22899388, 1.4057537`, asserted by bit
+pattern, and its `f64` colourants are `0.436041251616, 0.385112910798,
+0.143045837586` over `0.222484540229, 0.716905078608, 0.060610381162` over
+`0.013920187471, 0.097067238697, 0.713912573832`, held within an absolute
+`1e-9` of those printed values. The colourant check is an auxiliary
+absolute `1e-9` comparison against the listed decimals, not a
+twelve-decimal assertion. The candidate inverse is checked by exact `f32`
+bits. A reversed Bradford fails the bit-pattern assertion and exits
+non-zero, measured, exit 1 against exit 0 restored. The shipped constant
+maps the D50 white to `0.99999999, 1.00000003, 0.99999989` in its own
+`f64` precision.
+
+The decision rule is the lead ruling R1 as amended by D4: counted per
+`(profile, depth, row, channel)`, judged against colorimetric truth in
+linear light before the A.7 clip, encoded values as a secondary column,
+known answers voting, reported channels not voting, adoption all or
+nothing, ties keeping the printed matrix. The voting truths are the identity
+for the sRGB-colourant and swap profiles' rows and Adobe device red's green
+and blue zeros, Adobe red's red being reported because its pre-clip value
+has no candidate-independent truth. At the `5e-5` linear threshold the
+measurement gives, per depth, 25 discriminating units, 21 of them voted,
+shipped closer on 20, derived closer on 1, Adobe device red's green, the
+recorded D14 row, and 4 reported, no ties. In encoded light, 29
+discriminating units per depth, winners judged in linear: shipped 20,
+derived 7, reported 2. The measured counts equal the design's restated
+prediction at both depths and the instrument refuses a mismatch. No grey
+row discriminates: over every grey code of all six profiles at both depths
+the largest linear difference between the two candidates is `3.576e-7`,
+against the threshold of `5e-5`. The wrong rules are printed beside the
+verdict: `any-row` would adopt on the Adobe row alone, and the majority,
+encoded and Little-CMS-agreement rules all keep. The verdict is keep, ties
+0: the printed matrix stays and the fixture tolerances and the
+printed-inverse unit test are untouched. The keep is not a claim that no
+product file changed. The diff refactors `crates/ocelli-pixel/src/icc.rs`:
+the parse body moves into the private `parse_with_matrix` that `parse` and
+the featured `parse_with_pcs_to_srgb` both delegate to, and `apply`'s
+tone-curve and matrix rows move into the private `linear_values` that the
+featured `IccTransform::linear` accessor shares, so the shipped arithmetic
+runs the same rows and the same one code path. The two accessors sit behind
+the `icc-instrument` feature and compile out of every product target. The
+shipped constant, `product`, `encode_srgb`, the clip and every refusal are
+unchanged, so the shipped behaviour is identical.
+
+The Adobe row keeps its D14 standing with the derived figures beside it:
+device red's green is `+1.0728987e-4` linear, `0.3534772` of 255, under the
+shipped constant, and `-2.3114262e-6` linear, `0` clipped, under the
+derived one, whose blue is `+7.0836395e-6` linear, `0.02333776` encoded,
+against the shipped `+3.8139522e-5`, `0.12565446`. Adobe red's red reports
+`1.3982843` shipped and `1.3983564` derived, the Adobe red Y over sRGB red Y
+the colorimetric answer does not pin. The derived pair sits further from
+the identity than the shipped pair, `1.126e-4` per entry against `1.34e-5`
+through the fixture colourant words, so the keep also keeps the pair whose
+product is the nearer identity.
+
+Scope. The keep verdict establishes the printed inverse for profiles
+carrying the note's printed colourants, the twenty voted units per depth
+that belong to them. It establishes nothing for primaries-derived
+colourants such as Little CMS's built-in `*sRGB`, whose exact inverse is
+the derived construction and which no fixture here carries.
+
+The comparison is Little CMS as a host tool, `transicc` 5.1 over Little CMS
+2.18, binary SHA-256
+`8b54599cdced07536b7a8b882a2a63b508d42351b02433ac33ad244697d8c3eb`,
+identical to the AC12 record's binary, banner `LittleCMS ColorSpace
+conversion calculator - 5.1 [LittleCMS 2.18]`, printed on the child's
+stderr. Each row is one invocation of `transicc -t1 -n [-s] -i <profile>
+-o *sRGB`, the device inputs on the 0 to 255 tool scale with 12-bit codes
+multiplied by 255/4095 and printed to ten decimal places. No manifest
+gains a dependency: `grep -c lcms Cargo.lock` prints 0 and `cargo tree -p
+ocelli-pixel` lists none. The implementer read no Little CMS source and
+opened none of dwv, Horos or Grok.
+
+The six fixtures under `crates/ocelli-pixel/tests/fixtures/icc/` are pinned
+to the test builders by `icc_fixtures_match_the_test_builders`, byte for
+byte, five `curv` profiles of 312 bytes and the `para` type 3 profile of
+360, generated by the stdlib-only `scripts/icc_profile_fixtures.py`. Their
+SHA-256s: gamma1
+`876bce2123fdb14121308fcfafcbdcb9b8bf244c4b8cf3a42105db4b9225d2d0`, gamma22
+`316ef060bdeada2467ef405cef456f70e9b884ed89b8f58be9d19eca004d88cd`,
+srgb_para
+`a1a59bca1a362db6c727d90ab3bfc1695bfa523081abfab02ef8c738bbd0433d`, swap
+`0e07501e51b3ac13cd53b81009ff78e291d4e587f5b7c2eb6976798aa548f670`,
+table2
+`cf7b468052390d315c9fab4ee53d37d0a389087b44a0eda2aa9cc2840b2dad7c`, adobe
+`2356e492904b307cb05bcaa9052c3d9499b0e3dbe479483dc5bca77d037ee5c9`.
+
+The record's own 22-row grey code lists are not recoverable, so the
+instrument states its row table as data: nine reconstructed 8-bit greys
+`0, 5, 16, 32, 64, 128, 192, 254, 255` and seven reconstructed 12-bit greys
+`0, 8, 64, 102, 512, 2048, 4095` per profile, beside the three primaries at
+each depth, with the primaries, the white rows and table2's 12-bit code 102
+marked record-named and the remaining greys marked reconstructed. The
+reconstruction is held to the record's published fingerprints and refuses
+to run otherwise: 132 native triples and 264 references across both modes,
+84 rows whose unbounded replies are in gamut, the in-gamut maximum exactly
+`0.0055186096` at table2's 12-bit code 102, red channel, code 136
+excluded, the bounded maximum `0.3534772098` at Adobe red's green at both
+depths, and six unbounded flags counted per row triple, eight per channel,
+all on Adobe's primaries, the largest `1312.3506` at the red channel of
+device green. All reproduce through the committed instrument and the pinned
+tool. The tool's bounded mode clips and Ocelli's clip is the approved pass 1
+ruling, so the six flags stay an output-policy difference, as AC12
+resolved them.
+
+The D3 consistency residual, below `3e-15` per entry and measured
+`2.220e-15` in the design rounds, is between printed-note matrices: the
+inverse of the note's printed B.2 colourants, and the printed A.7 matrix
+multiplied by the inverse of the printed B.2 adaptation. All three
+operands are the note's printed digits, so the residual is the `f64`
+consistency of the printed digits themselves, distinct from any guard
+tolerance. It is not a comparison against the primaries-derived candidate,
+which differs from the printed-note matrices materially: up to `4.607e-5`
+per colourant entry against the printed B.2 colourants and `3.2745e-4` per
+inverse entry against the shipped constant, both measured in the design
+rounds and re-derived independently in review pass 1, and the printed A.7
+matrix differs from the inverse of the primaries-built D65 matrix by
+`3.444e-4` at the chromaticity white. The sRGB note's
+own B.2 adaptation corresponds to a cone matrix whose first entry is
+`0.8950`, one last digit from ICC.1:2022 E.3's `0.8951`: with `0.8950`
+and the A.4 white the construction reproduces B.2's printed adaptation
+matrix to `4.4756e-16` per entry, and with E.3's `0.8951` it misses by
+`5.661e-6`, the recorded cause of the A.4-white residue. That cone-matrix
+observation is separate from the printed-digits residual above. The
+derivation keeps Annex E as printed, which the `*sRGB` colourant probe pins
+at the tool's four decimals. The four corpus ICC rows and the viewer's
+`icc-12` row store the same bytes under both candidates, measured in the
+design rounds, so a keep changes no stored byte anywhere.
 
 Per draw, each pixel costs three table reads, one 3 by 3 product and three
 sRGB encodings. `IccTransform::tabulated` builds a table of each TRC over

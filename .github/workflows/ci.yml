@@ -58,7 +58,12 @@ jobs:
 
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # F-271. The `test` gate is one multi-command arm, workspace tests and
+      # the three feature-on invocations joined with `&&`. Naming the gate
+      # preserves the arm's order and `&&` failure semantics instead of
+      # reconstructing the arm as steps, which is what the CI-floor check in
+      # the guards job requires of a multi-command floor arm.
+      - run: bin/ocelli.sh gate test
       - run: bin/ocelli.sh gate docs
       # Successful tests otherwise hide their stdout. Retain these synthetic
       # per-channel observations without treating them as a quality threshold.

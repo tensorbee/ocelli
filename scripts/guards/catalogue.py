@@ -5578,12 +5578,20 @@ def _swap_a_named_gate_step_for_an_unrelated_command(box: Sandbox) -> None:
 
 
 def _a_gate_whose_arm_names_a_test_suite(box: Sandbox) -> tuple[str, str]:
-    """A floor gate CI names by gate, and one arm command carrying `-p`.
+    """A floor gate CI names by gate, and one `python3 -m unittest discover`
+    command.
 
     `-p <suite>` is what a `unittest discover` command narrows itself with, and
     it sat after a `\\` continuation, which the extraction class stopped at. So
     the recorded arm command was the discovery root alone and `runs_command`
-    matched any unittest step at all.
+    matched any unittest step at all. A bare ` -p ` match is not enough since
+    F-271: Cargo's package option shares the spelling, and the named `test`
+    gate's arm carries `cargo clippy -p ocelli-pixel ...`, which a bare match
+    selects and whose narrowed form is not a unittest discovery. Nor is a
+    bare `-m unittest discover` substring enough: those words inside an
+    argument, a Cargo `--skip` pattern for one, are not an invocation. The
+    command must start with the configured `python3` invocation whose argv
+    heads `-m unittest discover`, and carry its `-p` pattern.
     """
     excluded = _not_in_floor(box)
     workflow = box.read(".github/workflows/ci.yml")
@@ -5594,11 +5602,13 @@ def _a_gate_whose_arm_names_a_test_suite(box: Sandbox) -> tuple[str, str]:
         if f"bin/ocelli.sh gate {gate}" not in workflow:
             continue
         for command in _ci_arm_commands(box, gate):
-            if " -p " in command:
+            if (re.match(r"^python3(?: -B)? -m unittest discover\b", command)
+                    and " -p " in command):
                 return gate, command
     raise AssertionError(
-        "no floor gate CI names by gate has an arm command carrying `-p`, so "
-        "there is no narrowed discovery for this probe to widen.")
+        "no floor gate CI names by gate has a `python3 -m unittest "
+        "discover` arm command carrying `-p`, so there is no narrowed "
+        "discovery for this probe to widen.")
 
 
 def _replace_a_gate_step_with_a_narrowed_arm(box: Sandbox) -> None:

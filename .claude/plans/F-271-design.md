@@ -1103,6 +1103,46 @@ No GPU, no browser, no corpus access, and no reading of `corpus/data`.
 
 ## Verification and evidence reuse
 
+### Lead amendment, CI invocation of the expanded test gate
+
+The feature floor attempt on staged implementation tree
+`efb1360bb8b80396e4243b987e01c751593a2b04` refused CI coverage. The
+expanded `test` arm has multiple commands joined with `&&`, while CI invokes
+only `cargo test --workspace`. Direct commands in separate steps do not
+prove the arm's order or failure propagation.
+
+Add `.github/workflows/ci.yml` to this story's write set. Replace its direct
+workspace-test invocation with `bin/ocelli.sh gate test`, after the existing
+Rust toolchain setup. Preserve every gate, command, feature invocation and
+failure condition. Do not split the arm into independent CI steps or exempt
+it from the floor. The CI-floor guard and its unmutated sandbox control must
+pass, followed by independent review and verification of the new staged
+union. Removing the gate-name invocation must make the CI-floor guard refuse
+again. The prior clean review remains evidence for its exact earlier tree,
+not approval of this repair.
+
+The next floor attempt found an affected probe fixture. The selector
+`_a_gate_whose_arm_names_a_test_suite` in `scripts/guards/catalogue.py`
+accepts any command carrying ` -p `. With `test` now invoked by name, it
+selects Cargo's package option instead of unittest discovery's test-pattern
+option. The existing `ci-floor.narrowed-arm-command` then reaches the
+multi-command refusal, not its declared narrowed-discovery refusal.
+
+Add `scripts/guards/catalogue.py` to this story's write set. Constrain that
+selector to an actual unittest-discovery command with its pattern option.
+Preserve the tested wrong pattern, the refusal marker, all probes and the
+production CI-floor guard. The existing permanent probe must pass on the
+corrected runner and fail at the wrong refusal if the broad selector is
+restored. Run the complete guards gate before returning. No new guard
+exemption, widened match or changed expected refusal is authorized.
+
+A separate checkout-write failure occurred while the coordinator ran the
+oracle beside the floor's producer-tree snapshot test. Finish the oracle
+run, then replay the test and final verification serially. If it still
+fails without a competing writer, investigate that as a separate defect.
+Do not weaken the producer-tree snapshot guard.
+
+
 The existing floor `test` gate adds both feature-on invocations:
 
 ```bash

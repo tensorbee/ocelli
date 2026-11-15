@@ -11,6 +11,20 @@ authors.workspace = true
 [lints]
 workspace = true
 
+# The F-271 measurement instrument's gate. Off in every product target: the
+# wasm build passes no `--features` (`bin/ocelli.sh` step 2) and the product
+# edge in `ocelli-cache/Cargo.toml` does not name it, so
+# `IccProfile::parse_with_pcs_to_srgb` and `IccTransform::linear` compile out
+# of the shipped module. The example declares `required-features`.
+[features]
+icc-instrument = []
+
+# The F-271 instrument. Declared so the feature-off build skips it entirely
+# and the published crate's default surface carries no new method.
+[[example]]
+name = "verify_icc_inverse"
+required-features = ["icc-instrument"]
+
 [dependencies]
 glam.workspace = true
 ocelli-core = { path = "../ocelli-core" }
