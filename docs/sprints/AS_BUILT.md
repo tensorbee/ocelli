@@ -6231,3 +6231,20 @@ The shader's fused rescale on Apple GPUs is F-235's, and the comparative benchma
 **User-facing documentation.** `README.md`, the toolbar, the `\` key and the mode paragraph with its emulation limit. `examples/folder-viewer/src/more.html`, the matrix row and section, Implemented on images. `use.html` no change, it documents the library API.
 **Deviations from the design plan.** The lead amendments after implementation review passes 1 and 2 replaced decision 10's CSS-scaled stored-size canvas with a device-sized backing and sized the box up to the cell, removing the larger-view refusal. The remote seam moved to F-202 by the lead amendment after design review round 4. Verification is under DevTools device scale emulation in the pinned Chromium, not a physical display. Fix round 1 was implemented by a Claude agent while the GLM server was down.
 **Notes for future sessions.** Days actual is not measured. Implemented by GLM through opencode and one Claude agent over three fix rounds, reviewed by Claude. Pass 4's three nitpicks are carried in its review file.
+
+## F-271, ICC PCS to sRGB inverse measured both ways, completed 2026-11-15
+
+**What was built.** A retained, feature-gated instrument derives the alternative PCS inverse from the published primaries and Bradford adaptation, then measures both candidates through the production ICC pipeline. The all-voted-units decision keeps the printed inverse. The committed per-row record and living LLD state the result and its scope for printed colourants.
+
+**HLD sections implemented.** `docs/hld/15-lut-chain.md`, section 18, and `docs/hld/22-testing-and-tolerance.md`, section 25.1. Decision D14 governs the measured divergence.
+**Deviations.** None new. Existing ICC limitations remain.
+**Crates / packages modified.** `ocelli-pixel`, fixture generator, named test gate, CI invocation and its existing guard selector.
+**Tests added.** One fixture-equality test covers six committed profiles. One featured unit test pins parse delegation identity. Ten instrument unit tests cover the decision truth table and bounded fingerprint refusals. The retained conformance comparison covers 132 native triples and 264 tool references.
+**Fixture provenance.** Synthetic ICC profile bytes rebuilt from the existing test builders. ICC.1:2022-05 Annex E, section 7.2.16 and Table 4, the sRGB note A.1, A.3 and B.2, and DICOM PS3.3 C.11.15 supply the derivation and stage contract. No patient data.
+**Verification.** Feature profile on the final staged completion tree, 2026-11-15, with exact tree supplied by the commit hook's verification trailer. Independent implementation pass 4 reports zero defects, smells and nitpicks.
+**Corpus.** Manifest verification passes over 133 rows, with oracle and comparison gates passing. ICC parity exclusions remain explicit.
+**Tier coverage.** A and B: no new ICC GPU path. C: native ICC comparison exercised. The feature-gated instrument is absent from shipped wasm modules, whose retained baseline render and decode artifacts were byte-identical.
+**LLD updated.** `docs/lld/pixel-pipeline.md`.
+**User-facing documentation.** No change. The approved plan records that README, Use and More describe the supported subset and quote no matrix value. Neither the instrument nor its feature is user-facing.
+**Deviations from the design plan.** The approved CI and selector amendments make the expanded named test gate and its existing discovery probe work together. No tolerance or budget changed.
+**Notes for future sessions.** Keep is scoped to profiles carrying printed colourants. It establishes no verdict for primaries-derived colourants. The Adobe divergence and non-identity-window consequence remain recorded. The matrix decision retains shipped arithmetic while the instrument shares it through feature-gated accessors. F-270 and F-241 remain open and their separate approved design amendments are not completion evidence.

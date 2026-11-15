@@ -19,7 +19,7 @@
 | F-263 | E38.58 | Additional ROI tools and measurement document save/load in the showcase | All | 6w | pending |
 | F-265 | E38.60 | Bounded ECG waveform reading and display in the single showcase viewer | All | 6w | pending |
 | F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | Rust | 3w | in-progress |
-| F-271 | E38.63 | ICC PCS to sRGB inverse measured both ways | Rust | 2w | in-progress |
+| F-271 | E38.63 | ICC PCS to sRGB inverse measured both ways | Rust | 2w | done |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | carried |
 | F-274 | E38.65 | Window link sends the numeric window | TS | 2w | pending |
 | F-275 | E38.66 | Pooled series window after a file changes | All | 1w | pending |
@@ -64,12 +64,15 @@ plans. Design approval still requires clean independent review.
 
 ## Implementation, 2026-11-15
 
-F-271 implementation review pass 2 reports no defects or smells. Feature
-verification and integration remain. GLM is repairing F-270's coefficient
-range refusal and zero-precinct packet traversal, and F-241's consumer
-lifecycle findings. F-241 still needs the remaining viewer consumers,
-corpus and benchmark acceptance. F-282 begins in its own worktree, with
-browser and GPU use serialized by the coordinator. No new story is done.
+F-271 is integrated after independent implementation pass 4 reported no
+findings and the integration tree passed its feature profile, including GPU,
+oracle and browser gates. Its completion records undergo final verification.
+F-270's decoder checkpoint is clean and its final three-column replay is
+recorded. The marker-only catalogue and quiet benchmark remain. F-241's
+consumer pass 12 found four defects and one smell, with the next repair
+amendment under independent review. Its remaining viewer consumers, corpus
+and benchmark acceptance are still open. GLM implements F-282 with the
+exclusive functional GPU slot.
 
 ## Carried forward from S48
 
