@@ -236,6 +236,7 @@ Otherwise record `not measured` rather than inventing a capacity input.
 | F-204 | One stored pixel per device pixel in the single showcase viewer | S47 | 2w | not measured | 2026-11-13 |
 | F-271 | ICC PCS to sRGB inverse measured both ways | S48 | 2w | not measured | 2026-11-15 |
 | F-282 | Dirty layers recompose on a shared render target | S48 | 1w | not measured | 2026-11-15 |
+| F-281 | Shipped wasm carries no build-machine path | S48 | 1w | not measured | 2026-11-16 |
 
 ## S46 acceptance status correction, 2026-11-09
 

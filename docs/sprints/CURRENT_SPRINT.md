@@ -27,7 +27,7 @@
 | F-278 | E38.68 | Comparison page states what it is | TS | 1w | carried |
 | F-279 | E38.69 | S46 review hygiene | All | 1w | pending |
 | F-280 | E38.70 | Viewer window has one owner | All | 1w | pending |
-| F-281 | E19.9 | Shipped wasm carries no build-machine path | Build | 1w | in-progress |
+| F-281 | E19.9 | Shipped wasm carries no build-machine path | Build | 1w | done |
 | F-282 | E19.10 | Dirt on one layer of a shared render target reaches every layer | Rust | 1w | done |
 
 `grep -c '^| F-[0-9]' docs/sprints/CURRENT_SPRINT.md` prints the story count. The Status column is hand-typed from run state at sync, and `python3 scripts/sprint_workflow.py status` is authoritative.
@@ -62,18 +62,23 @@ phases 2 and 3 in S49,5w and3w respectively, and F-264 now depends on F-284. S49
 The selected codec, memory and budget choices are recorded in the affected
 plans. Design approval still requires clean independent review.
 
-## Implementation, 2026-11-15
+## Implementation, 2026-11-16
 
 F-271 is complete with the retained ICC inverse decision. F-282 is complete
-with ordered shared-target recomposition. Both have clean independent
-implementation reviews and final-tree feature verification. F-286 records
-the separate overlay alpha-compositing gap without a sprint allocation.
-F-270's decoder checkpoint and final three-column replay are recorded,
-while its measurement-publication corrections and quiet benchmark remain.
-F-241's consumer correction remains under independent review. F-277's
-partial optimization is preserved and parked while its required measurement
-instrument is built first. No unperformed host observation is claimed.
-F-281 is in progress in an isolated checkout. Browser and GPU work remains serialized.
+with ordered shared-target recomposition. F-281 is complete with validated
+wasm-only path remapping and publication scans. Each has clean independent
+implementation review and final-tree feature verification. F-286 records
+the separate overlay alpha-compositing gap. F-287 records the pre-existing
+pin-probe toolchain contract gap. Both follow-ups are unscheduled.
+F-270's decoder, final three-column replay, publication corrections and LLD
+are reviewed. Its formatting repair, quiet benchmark and completion remain
+open. F-241's held-recovery consumer correction is reviewed, while local
+Part10 input and the rest of the feature remain open. F-277's instrument is
+reviewed, with the optimization preserved and parked until its required
+baseline is acquired. No unperformed host observation is claimed.
+The resumed implementation queue is assigned to GLM through OpenCode with
+at most three workers. The coordinator reviews changes before integration.
+Browser, GPU and timing work remain serialized.
 
 ## Carried forward from S48
 

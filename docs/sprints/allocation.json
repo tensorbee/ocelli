@@ -6343,6 +6343,27 @@
         "F-282"
       ],
       "notes": "Filed from the approved F-282 design at completion. Overlay alpha compositing remains a separate behavior gap. The estimate of one week is provisional. The proposed S49 placement was not capacity-approved, so this follow-up is unscheduled and does not change the agreed 39w S49 allocation. No production caller currently shares these targets."
+    },
+    {
+      "fid": "F-287",
+      "eid": "E19.12",
+      "phase": "P1",
+      "epic": "E19 Hardening & release",
+      "epic_key": "E19",
+      "depends_eids": [
+        "E4.15",
+        "E19.9"
+      ],
+      "story": "Pin-probe toolchain contract: main-invoking pins probes declare their actual cargo and rustc needs or use a reviewed named omission, with healthy controls under the declared floor and deep environments",
+      "sprint": "",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M20",
+      "depends_fids": [
+        "F-270",
+        "F-281"
+      ],
+      "notes": "Filed from the approved F-281 round-2 D2 coordinator action. Existing main-invoking pins probes declare no toolchain although their vendor check invokes cargo tree and rustc. Preserve the new toolchain-free scan probe. Choosing deep classification or a named omission requires the follow-up design, not a gate weakening in F-281. One week is provisional and unmeasured. Unscheduled, with no change to S48 or the agreed 39w S49 allocation."
     }
   ]
 }
