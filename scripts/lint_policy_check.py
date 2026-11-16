@@ -800,10 +800,11 @@ def rustflag_problems() -> list[str]:
     declaring nothing.
 
     The limit, stated exactly, and it was not exhaustive until the S03 review's
-    eighth pass. Two flags are OUT OF SCOPE by not existing here rather than by
-    decision: cargo also reads `$CARGO_HOME/config.toml`, the `RUSTFLAGS`
-    environment variable and `--config` on the command line, and none of those
-    is in this repository. This check is about what the repository ships. A
+    eighth pass. Cargo also reads `$CARGO_HOME/config.toml` and the `RUSTFLAGS`
+    environment variable, which remain developer inputs outside this scan.
+    F-281 passes `--config` on the three wasm build command lines for path
+    remaps, with no lint-level setting. This check is about the repository's
+    tracked lint configuration, whose refusal set is unchanged. A
     developer's own environment is theirs, and CI's is in
     `.github/workflows/ci.yml`, which sets no `RUSTFLAGS`. What that list did
     NOT name, and had to, is `--cap-lints`: it sat in neither the refused set

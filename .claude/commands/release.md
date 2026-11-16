@@ -28,7 +28,9 @@ Refuse before any tag or push if one fails:
    passes. `corpus=absent` is permitted during early development and is **not**
    permitted here.
 5. **`python3 scripts/pin_and_size_check.py --require-redistribution` passes.**
-   No development profile runs this flag, deliberately. `--floor`, `--sprint`
+   Then **`python3 scripts/pin_and_size_check.py --scan-wasm-paths` passes**
+   on the built package outputs. The scan also runs during development packaging.
+   No development profile runs `--require-redistribution`, deliberately. `--floor`, `--sprint`
    and `--all` gate development and this gates publication, which is the
    difference between depending on a package and shipping it. F-217 placed the
    upstream OpenJPH notice at `vendor/openjph-core-0.1.0/LICENSE`. The check

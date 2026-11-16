@@ -1,7 +1,7 @@
 # The guard harness
 
-**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232
-**Last updated:** 2026-11-07
+**F-IDs that contributed:** F-037, F-X008, F-X009, F-X010, F-X014, F-X015, F-X018, F-X019, F-X020, F-X023, F-110, F-217, F-218, F-219, F-220, F-232, F-281
+**Last updated:** 2026-11-15
 
 A guard is any refusal this repository can produce: a script that exits 1, a
 hook that rejects a commit, a gate that fails.
@@ -609,6 +609,31 @@ Recorded constants added with this gate are the `deny.toml` allow list,
 `pins.openjph-notice` deletes `vendor/openjph-core-0.1.0/LICENSE` and must
 refuse with the missing-notice text. The unmodified tree accepts.
 `pins.openjph-notice-hash` appends a newline and must refuse on the hash.
+
+`pins.wasm-home-path` is a level-1 real-byte scan. It plants a builder-home
+prefix in both required package modules and must refuse with `wasm path
+leak`. Its healthy control accepts the canonical remapped spellings.
+After starting Python, both controls hide cargo, rustc and wasm-pack from
+`PATH`, so this probe needs none of those tools. The healthy result names
+the omitted rustc sysroot pattern. This zero-toolchain property belongs
+to the scan and this probe, not to the older pin/vendor checks.
+
+The permanent pin suite also drives configured logical HOME and resolved
+physical HOME through the scanner and actual size-accept orchestration.
+The release suite drives the real stage script in a scratch repository.
+A planted alias must refuse without rewriting the size record or replacing
+the prior dist, while clean remapped and longer-name controls accept.
+These controls observed wrong acceptance on the old implementation and
+pass after both identities are retained. Matching remains literal, with
+encoded text outside the selected policy.
+
+`runner.wasm-rustflags-precedence` and
+`runner.wasm-encoded-flags-precedence` drive the actual shell arm with inert
+build tools. Each empty generic flag must refuse at its precedence check,
+and the unset healthy control accepts. The shell unit suite separately
+checks resolved root/replacement refusals before a build tool runs,
+space-containing paths, safe logical symlinks and an uncreated cargo home.
+The package-stage and cold-hash controls retain their publication ordering.
 
 The `binaries` section of `scripts/licence_check.py` regenerates
 `THIRD_PARTY_LICENSES` from the lockfile and compares bytes.

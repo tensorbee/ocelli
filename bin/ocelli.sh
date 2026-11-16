@@ -102,6 +102,69 @@ GATES=(
 # that answers no question, and its absence would never have been noticed,
 # which is the same argument that removed `s01_pre_oracle` below.
 
+# F-281. Only wasm-pack callers use this target-specific TOML array. Each
+# element stays one compiler argument, including checkout paths with spaces.
+wasm_remap_config() {
+  if [[ ${RUSTFLAGS+x} ]]; then
+    echo "RUSTFLAGS is set: cargo precedence would replace the wasm target remaps" >&2
+    return 1
+  fi
+  if [[ ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
+    echo "CARGO_ENCODED_RUSTFLAGS is set: cargo precedence would replace the wasm target remaps" >&2
+    return 1
+  fi
+  if [[ -z ${HOME:-} || ${HOME:-} == / ]]; then
+    echo "wasm remaps require HOME to name a non-root builder home" >&2
+    return 1
+  fi
+  local cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+  if [[ $cargo_home != /* ]]; then
+    cargo_home="$ROOT/$cargo_home"
+  fi
+  local physical sysroot sysroot_src version commit source resolved identity
+  physical=$(pwd -P) || return 1
+  sysroot=$(rustc --print sysroot) || {
+    echo "cannot derive wasm remaps: rustc --print sysroot failed" >&2
+    return 1
+  }
+  version=$(rustc -vV) || {
+    echo "cannot derive wasm remaps: rustc -vV failed" >&2
+    return 1
+  }
+  commit=${version#*commit-hash: }
+  commit=${commit%%$'\n'*}
+  if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+    echo "cannot derive wasm remaps: rustc supplied no commit hash" >&2
+    return 1
+  fi
+  sysroot_src="$sysroot/lib/rustlib/src/rust"
+  for source in "$HOME" "$ROOT" "$physical" "$cargo_home" "$sysroot_src"; do
+    case "$source" in
+      *'"'*|*'\'*|*$'\n'*|*$'\r'*)
+        echo "wasm remap source contains a quote, backslash or newline, which cannot be a TOML path" >&2
+        return 1 ;;
+    esac
+    # Resolve identities for validation without changing the literal remap
+    # namespace. Path.resolve also permits a cargo home not created yet.
+    resolved=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$source") || {
+      echo "cannot resolve wasm remap source" >&2
+      return 1
+    }
+    for identity in "$source" "$resolved"; do
+      if [[ $identity == / || $identity == /cargo || $identity == /checkout || $identity == "/rustc/$commit" ]]; then
+        echo "wasm remap source is root or equals a replacement value" >&2
+        return 1
+      fi
+    done
+  done
+  WASM_REMAP="target.wasm32-unknown-unknown.rustflags=[\"--remap-path-prefix=$ROOT=/checkout\""
+  if [[ $physical != "$ROOT" ]]; then
+    WASM_REMAP+=",\"--remap-path-prefix=$physical=/checkout\""
+  fi
+  # Last matching prefix wins. Keep the narrower cargo and std paths last.
+  WASM_REMAP+=",\"--remap-path-prefix=$cargo_home=/cargo\",\"--remap-path-prefix=$sysroot_src=/rustc/$commit\"]"
+}
+
 run_gate() {
   local name=$1
   case "$name" in
@@ -170,8 +233,10 @@ run_gate() {
                    echo "wasm-pack is not installed. See docs/DEVELOPER_SETUP.md" >&2
                    return 1
                  }
+                 wasm_remap_config &&
                  wasm-pack build crates/ocelli-wasm --target web \
-                   --out-dir target/panic-probe -- --features panic-probe &&
+                   --out-dir target/panic-probe -- --features panic-probe \
+                   --config "$WASM_REMAP" &&
                  node scripts/panic_probe.mjs ;;
     # F-006, HLD section 26. The gate asserts the INSTRUMENT and never a
     # duration: the registry parses, every subject_story resolves in
@@ -671,7 +736,9 @@ case "$command" in
     # Release by default. HLD 15.2's profile (opt-level "z", fat LTO,
     # codegen-units 1, panic abort, strip) only applies to a release build,
     # and a dev-profile size measurement would be meaningless against gate A4.
-    wasm-pack build crates/ocelli-wasm --target web --out-dir pkg "$@"
+    wasm_remap_config || exit 1
+    wasm-pack build crates/ocelli-wasm --target web --out-dir pkg "$@" -- \
+      --config "$WASM_REMAP"
     ;;
 
   wasm-decode)
@@ -681,8 +748,9 @@ case "$command" in
     }
     # F-110. Not the shipping module. No default features, so render-worker
     # stays off and this artefact does not link wgpu. Release, same profile.
+    wasm_remap_config || exit 1
     wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-decode -- \
-      --no-default-features --features decode-worker
+      --no-default-features --features decode-worker --config "$WASM_REMAP"
     ;;
 
   native)

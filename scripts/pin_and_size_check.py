@@ -77,11 +77,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+
+import viewer_build_check
 
 ROOT = Path(__file__).resolve().parent.parent
 CARGO = ROOT / "Cargo.toml"
@@ -634,6 +637,98 @@ def check_package_licences(pkg: Path = PKG,
     return problems
 
 
+def _wasm_sysroot_src() -> Path | None:
+    """An optional scan pattern, never a toolchain requirement for a scan."""
+    try:
+        result = subprocess.run(["rustc", "--print", "sysroot"],
+                                capture_output=True, text=True)
+    except OSError:
+        return None
+    if result.returncode or not result.stdout.strip():
+        return None
+    return Path(result.stdout.strip()) / "lib/rustlib/src/rust"
+
+
+def check_wasm_paths(*, wasm_dir: Path | None = None,
+                     home: Path | None = None,
+                     cargo_home: Path | None = None,
+                     sysroot_src: Path | None = None,
+                     checkout_roots: list[Path] | None = None) -> list[str]:
+    """F-281: scan the actual files of every built wasm package output."""
+    if home is None:
+        if not os.environ.get("HOME"):
+            return ["wasm path scan requires HOME to identify the builder home"]
+        try:
+            home = Path.home()
+        except RuntimeError as error:
+            return [f"wasm path scan cannot derive the builder home: {error}"]
+    configured_home = home.absolute()
+    home = home.resolve()
+    if home == Path("/"):
+        return ["wasm path scan refuses the root directory as builder home"]
+    cargo_home = cargo_home or Path(os.environ.get("CARGO_HOME")
+                                    or configured_home / ".cargo")
+    resolved_cargo_home = cargo_home.resolve()
+    if resolved_cargo_home == Path("/"):
+        return ["wasm path scan refuses the root directory as cargo home"]
+    sysroot_src = sysroot_src or _wasm_sysroot_src()
+    if checkout_roots is None:
+        checkout_roots = [ROOT.resolve(), Path.cwd().resolve()]
+        if os.environ.get("PWD"):
+            checkout_roots.append(Path(os.environ["PWD"]))
+    roots = [configured_home, home, cargo_home.absolute(), resolved_cargo_home, *checkout_roots]
+    if sysroot_src is not None:
+        roots.append(sysroot_src)
+    patterns = list(dict.fromkeys(os.fsencode(str(root)) for root in roots))
+    wasm_dir = wasm_dir or ROOT / "crates/ocelli-wasm"
+    packages = [path for path in sorted(wasm_dir.glob("pkg*"))
+                if path.is_dir() and any(path.rglob("*.wasm"))]
+    problems = []
+    for name, command in (("pkg", "wasm"), ("pkg-decode", "wasm-decode")):
+        required = wasm_dir / name
+        if required not in packages:
+            problems.append(f"no .wasm found under {required}. "
+                            f"Run `bin/ocelli.sh {command}` first.")
+    for package in packages:
+        for path in sorted(package.rglob("*")):
+            if not path.is_file():
+                continue
+            try:
+                blob = path.read_bytes()
+            except OSError as error:
+                problems.append(f"wasm path scan cannot read {path}: {error}")
+                continue
+            found = [marker for marker in
+                     (b".cargo/registry", b".rustup/toolchains")
+                     if marker in blob]
+            for pattern in patterns:
+                if path.suffix != ".wasm":
+                    matched = viewer_build_check._spells_root(blob, pattern)
+                else:
+                    # Packed wasm strings need no left delimiter. Keep the
+                    # matcher's right-side name boundary for longer homes.
+                    start = blob.find(pattern)
+                    matched = False
+                    while start != -1:
+                        end = start + len(pattern)
+                        if end == len(blob) or not viewer_build_check._is_name_byte(blob[end]):
+                            matched = True
+                            break
+                        start = blob.find(pattern, start + 1)
+                if matched:
+                    found.append(pattern)
+            for pattern in dict.fromkeys(found):
+                problems.append(f"wasm path leak in {path}: {os.fsdecode(pattern)!r}")
+    if problems:
+        problems.append("the wasm32 --remap-path-prefix configuration did not reach this build")
+    else:
+        modules = [str(path) for package in packages
+                   for path in sorted(package.rglob("*.wasm"))]
+        omission = " (sysroot pattern omitted: rustc unavailable)" if sysroot_src is None else ""
+        print(f"OK: wasm path scan: {', '.join(modules)}, zero path hits{omission}")
+    return problems
+
+
 def check_size(accept: bool) -> list[str]:
     size = wasm_bytes()
     if size is None:
@@ -798,11 +893,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--with-size", action="store_true")
     parser.add_argument("--accept-size", action="store_true")
+    parser.add_argument("--scan-wasm-paths", action="store_true",
+                        help="scan built package bytes only, without pins or record writes")
     parser.add_argument(
         "--require-redistribution", action="store_true",
         help="refuse a vendored package whose licence notice is absent. "
              "/release passes this. No development profile does.")
     args = parser.parse_args(argv)
+
+    if args.scan_wasm_paths:
+        problems = check_wasm_paths()
+        if problems:
+            print("FAIL: wasm path scan")
+            for problem in problems:
+                print(f"  {problem}")
+        return int(bool(problems))
 
     problems = check_pins()
     problems.extend(check_ritk_vendor())
@@ -811,7 +916,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_redistribution:
         problems.extend(check_openjph_redistribution())
     if args.with_size or args.accept_size:
-        problems += check_size(args.accept_size)
+        path_problems = check_wasm_paths()
+        problems.extend(path_problems)
+        if not (args.accept_size and path_problems):
+            problems += check_size(args.accept_size)
         problems += check_package_licences()
 
     if problems:

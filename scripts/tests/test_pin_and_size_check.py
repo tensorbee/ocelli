@@ -4,6 +4,11 @@
 from __future__ import annotations
 
 import hashlib
+import contextlib
+import io
+import json
+import os
+import subprocess
 import sys
 import shutil
 import tempfile
@@ -90,6 +95,7 @@ class PackageLicences(unittest.TestCase):
     def test_with_size_runs_the_package_licence_check(self):
         with mock.patch.object(pin_and_size_check, "check_pins", return_value=[]), \
              mock.patch.object(pin_and_size_check, "check_size", return_value=[]), \
+             mock.patch.object(pin_and_size_check, "check_wasm_paths", return_value=[]), \
              mock.patch.object(pin_and_size_check, "check_package_licences",
                                return_value=[]) as licences:
             status = pin_and_size_check.main(["--with-size"])
@@ -362,6 +368,268 @@ class DecodeExports(unittest.TestCase):
         self.assertTrue(
             any("ocelli_version" in problem for problem in problems),
             problems)
+
+
+
+
+class WasmPaths(unittest.TestCase):
+    """F-281: inspect shipped bytes, with planted prefixes from the story."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="f281-scan-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.wasm = self.root / "crates" / "ocelli-wasm"
+        for name in ("pkg", "pkg-decode"):
+            out = self.wasm / name
+            out.mkdir(parents=True)
+            (out / "ocelli_wasm_bg.wasm").write_bytes(b"\0asm /cargo/registry /rustc/hash /checkout/crates/x.rs")
+        self.budget = self.root / "ci" / "wasm-size-budget.json"
+        self.budget.parent.mkdir()
+        self.budget.write_text('{"bytes": 10000, "tolerance": 0.05}\n')
+
+    def scan(self):
+        with mock.patch.object(pin_and_size_check, "_wasm_sysroot_src", return_value=None):
+            return pin_and_size_check.check_wasm_paths(
+                wasm_dir=self.wasm, home=Path("/Users/someone"),
+                cargo_home=Path("/external/cargo"),
+                checkout_roots=[self.root])
+
+    def plant(self, data, directory="pkg", name="ocelli_wasm_bg.wasm"):
+        out = self.wasm / directory
+        out.mkdir(exist_ok=True)
+        (out / name).write_bytes(data)
+
+    def main(self, argv, home="/Users/someone"):
+        with contextlib.ExitStack() as stack:
+            for name in ("check_pins", "check_ritk_vendor", "check_dicom_object_vendor", "check_openjph_vendor", "check_package_licences"):
+                stack.enter_context(mock.patch.object(pin_and_size_check, name, return_value=[]))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "_wasm_sysroot_src", return_value=None))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "ROOT", self.root))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "PKG", self.wasm / "pkg"))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "DECODE_PKG", self.wasm / "pkg-decode"))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "BUDGET", self.budget))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "wasm_bytes", side_effect=lambda pkg=None: sum(p.stat().st_size for p in (pkg or self.wasm / "pkg").glob("*.wasm"))))
+            stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(home), "PWD": str(self.root)}))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                status = pin_and_size_check.main(argv)
+            return status, output.getvalue()
+
+    def test_leaking_accept_refuses_without_rewriting_record(self):
+        self.plant(b"\0asm/Users/someone/.cargo/registry/src/x.rs")
+        before = self.budget.read_bytes()
+        status, output = self.main(["--accept-size"])
+        self.assertEqual(status, 1, output)
+        self.assertEqual(self.budget.read_bytes(), before)
+        self.assertIn("wasm path", output)
+
+    def test_logical_and_physical_home_spellings_are_both_scanned(self):
+        homes = tempfile.TemporaryDirectory(prefix="f281-homes-")
+        self.addCleanup(homes.cleanup)
+        physical = Path(homes.name) / "physical home"
+        physical.mkdir()
+        physical = physical.resolve()
+        logical = Path(homes.name) / "configured home"
+        logical.symlink_to(physical, target_is_directory=True)
+        for spelling in (logical, physical):
+            with self.subTest(spelling=spelling):
+                self.plant(b"\0asm" + str(spelling).encode() + b"/private-source/lib.rs")
+                with mock.patch.object(pin_and_size_check, "_wasm_sysroot_src", return_value=None):
+                    problems = pin_and_size_check.check_wasm_paths(
+                        wasm_dir=self.wasm, home=logical, checkout_roots=[])
+                with self.subTest(surface="scan"):
+                    self.assertTrue(problems)
+                with self.subTest(surface="accept"):
+                    before = self.budget.read_bytes()
+                    status, output = self.main(["--accept-size"], home=logical)
+                    self.assertEqual(status, 1, output)
+                    self.assertEqual(self.budget.read_bytes(), before)
+        for data in (b"\0asm /cargo /rustc/hash /checkout", str(logical).encode() + b"x/source", str(physical).encode() + b"x/source"):
+            with self.subTest(clean=data):
+                self.plant(data)
+                with mock.patch.object(pin_and_size_check, "_wasm_sysroot_src", return_value=None):
+                    self.assertEqual(pin_and_size_check.check_wasm_paths(
+                        wasm_dir=self.wasm, home=logical, checkout_roots=[]), [])
+                status, output = self.main(["--accept-size"], home=logical)
+                self.assertEqual(status, 0, output)
+
+    def test_with_size_reports_path_and_ceiling(self):
+        self.plant(b"\0asm/Users/someone/src/x.rs" * 40)
+        self.budget.write_text('{"bytes": 1, "tolerance": 0.05}\n')
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm path", output)
+        self.assertIn("byte ceiling", output)
+
+    def test_home_boundary_and_generic_markers(self):
+        for data in (b"/Users/someonex/src/lib.rs", b"/Users/someonex/cargo/git/x.rs"):
+            with self.subTest(data=data):
+                self.plant(data)
+                self.assertEqual(self.scan(), [])
+        for data in (b"xyz/Users/someone/src/lib.rs", b"/elsewhere/.cargo/registry/src/x.rs", b"/other/.rustup/toolchains/x/lib.rs"):
+            with self.subTest(data=data):
+                self.plant(data)
+                self.assertTrue(self.scan())
+
+    def test_optional_outdirs_and_all_files_are_discovered(self):
+        self.assertEqual(self.scan(), [])
+        self.plant(b"/Users/someone/src/lib.rs", "pkg-video")
+        self.assertTrue(self.scan())
+        shutil.rmtree(self.wasm / "pkg-video")
+        self.plant(b"clean", "pkg-future")
+        self.plant(b"/external/cargo/git/x.rs", "pkg-future", "glue.js")
+        self.assertTrue(self.scan())
+
+    def test_text_matching_reuses_boundary_discipline(self):
+        self.plant(b'const healthy="/Users/someonex/src/x";', name="glue.js")
+        self.assertEqual(self.scan(), [])
+        self.plant(b'const leaked="/Users/someone/src/x";', name="glue.js")
+        self.assertTrue(self.scan())
+
+    def test_missing_required_outputs_and_empty_scan_refuse(self):
+        for name in ("pkg", "pkg-decode"):
+            p = self.wasm / name / "ocelli_wasm_bg.wasm"
+            saved = p.read_bytes()
+            p.unlink()
+            self.assertTrue(self.scan())
+            p.write_bytes(saved)
+        shutil.rmtree(self.wasm)
+        self.assertTrue(self.scan())
+
+    def test_sysroot_omission_is_named_and_other_patterns_remain(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(self.scan(), [])
+        self.assertIn("sysroot", output.getvalue())
+        self.assertIn("omitted", output.getvalue())
+        self.plant(b"/Users/someone/src/lib.rs")
+        self.assertTrue(self.scan())
+
+    def test_publication_preflight_keeps_both_independent_checks(self):
+        command = (ROOT / ".claude/commands/release.md").read_text()
+        self.assertLess(command.index("--require-redistribution"), command.index("--scan-wasm-paths"))
+        vendor = self.root / "notice"
+        vendor.mkdir()
+        shutil.copy2(pin_and_size_check.OPENJPH_VENDOR / "LICENSE", vendor / "LICENSE")
+        real_check = pin_and_size_check.check_openjph_redistribution
+        with mock.patch.object(pin_and_size_check, "check_openjph_redistribution", side_effect=lambda: real_check(vendor)):
+            self.assertEqual(self.main(["--require-redistribution"])[0], 0)
+            self.assertEqual(self.main(["--scan-wasm-paths"])[0], 0)
+            self.plant(b"/other/.cargo/registry/src/x.rs")
+            self.assertEqual(self.main(["--scan-wasm-paths"])[0], 1)
+            (vendor / "LICENSE").unlink()
+            status, output = self.main(["--require-redistribution"])
+            self.assertEqual(status, 1)
+            self.assertIn("notice", output)
+
+    def test_scan_only_does_not_run_vendor_or_rewrite_record(self):
+        before = self.budget.read_bytes()
+        with mock.patch.object(pin_and_size_check, "ROOT", self.root), mock.patch.dict(os.environ, {"HOME": "/Users/someone", "PWD": str(self.root)}), mock.patch.object(pin_and_size_check, "check_pins", side_effect=AssertionError("scan-only must not run pins")):
+            self.assertEqual(pin_and_size_check.main(["--scan-wasm-paths"]), 0)
+            self.plant(b"xyz/Users/someone/src/lib.rs")
+            self.assertEqual(pin_and_size_check.main(["--scan-wasm-paths"]), 1)
+        self.assertEqual(self.budget.read_bytes(), before)
+
+
+
+
+class WasmRemapShell(unittest.TestCase):
+    """F-281: real shell arms, fake tools, no actual compilation."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="f281-shell-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "checkout with space"
+        (self.root / "bin").mkdir(parents=True)
+        shutil.copy2(ROOT / "bin/ocelli.sh", self.root / "bin/ocelli.sh")
+        self.tools = Path(self.temp.name) / "tools"
+        self.tools.mkdir()
+        self.home = Path(self.temp.name) / "builder home"
+        (self.home / ".cargo").mkdir(parents=True)
+        self.capture = Path(self.temp.name) / "arguments"
+        for name, body in {
+            "wasm-pack": 'printf "%s\\n" "$@" > "$OCELLI_REMAP_CAPTURE"\n',
+            "node": "exit 0\n",
+            "rustc": 'if [ "${F281_FAIL_RUSTC:-}" = yes ]; then exit 9; fi\ncase "$1" in --print) printf "%s\\n" "$HOME/toolchain" ;; -vV) printf "%s\\n" "commit-hash: 1111111111111111111111111111111111111111" ;; esac\n',
+        }.items():
+            tool = self.tools / name
+            tool.write_text("#!/bin/sh\n" + body)
+            tool.chmod(0o755)
+        self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tools) + ":/usr/bin:/bin", OCELLI_REMAP_CAPTURE=str(self.capture))
+        for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME", "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS"):
+            self.env.pop(name, None)
+
+    def run_arm(self, arm="wasm", **values):
+        env = dict(self.env, **values)
+        return subprocess.run(["bash", str(self.root / "bin/ocelli.sh"), *arm.split()], cwd=self.root, env=env, capture_output=True, text=True)
+
+    def test_generic_flags_refuse_even_when_empty(self):
+        for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"):
+            for value in ("", "-C opt-level=0"):
+                with self.subTest(name=name, value=value):
+                    done = self.run_arm(**{name: value})
+                    self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertIn(name, done.stderr)
+                    self.assertIn("precedence", done.stderr)
+                    self.assertFalse(self.capture.exists())
+
+    def test_three_arms_share_ordered_target_array_and_allow_spaces(self):
+        import tomllib
+        for arm in ("wasm", "wasm-decode", "gate panic"):
+            with self.subTest(arm=arm):
+                done = self.run_arm(arm, CARGO_BUILD_RUSTFLAGS="--cfg unrelated", CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg extra_target")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                args = self.capture.read_text().splitlines()
+                self.assertEqual(args[-2], "--config")
+                flags = tomllib.loads(args[-1])["target"]["wasm32-unknown-unknown"]["rustflags"]
+                self.assertTrue(flags[0].endswith("=/checkout"), flags)
+                self.assertIn(str(self.root), flags[0])
+                self.assertTrue(flags[-2].endswith("=/cargo"), flags)
+                self.assertTrue(flags[-1].endswith("=/rustc/" + "1" * 40), flags)
+                if arm == "wasm-decode":
+                    self.assertIn("decode-worker", args)
+                if arm == "gate panic":
+                    self.assertIn("panic-probe", args)
+
+    def test_new_cargo_home_does_not_require_an_existing_directory(self):
+        cargo = Path(self.temp.name) / "new cargo home"
+        self.assertFalse(cargo.exists())
+        done = self.run_arm(CARGO_HOME=str(cargo))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(str(cargo), self.capture.read_text())
+
+    def test_safe_symlink_keeps_its_literal_remap_namespace(self):
+        alias = Path(self.temp.name) / "logical cargo home"
+        alias.symlink_to(self.home / ".cargo", target_is_directory=True)
+        done = self.run_arm(CARGO_HOME=str(alias))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("--remap-path-prefix=" + str(alias) + "=/cargo", self.capture.read_text())
+
+    def test_resolved_root_and_replacement_sources_refuse_before_build(self):
+        for values in ({"CARGO_HOME": "/private/tmp/../.."},
+                       {"CARGO_HOME": "/private/tmp/../../cargo"},
+                       {"HOME": "/private/tmp/../.."},
+                       {"HOME": "/private/tmp/../../checkout"}):
+            with self.subTest(values=values):
+                source = next(iter(values.values()))
+                self.assertIn(str(Path(source).resolve()), ("/", "/cargo", "/checkout"))
+                self.capture.unlink(missing_ok=True)
+                done = self.run_arm(**values)
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertFalse(self.capture.exists())
+        alias = Path(self.temp.name) / "cargo alias"
+        alias.symlink_to("/cargo", target_is_directory=True)
+        done = self.run_arm(CARGO_HOME=str(alias))
+        self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertFalse(self.capture.exists())
+
+    def test_unusable_inputs_refuse_before_tools_build(self):
+        for values in ({"HOME": ""}, {"HOME": "/"}, {"CARGO_HOME": "/"}, {"CARGO_HOME": "/cargo"}, {"HOME": '/builder/"quoted'}, {"CARGO_HOME": "back\\slash"}, {"F281_FAIL_RUSTC": "yes"}):
+            with self.subTest(values=values):
+                done = self.run_arm(**values)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertFalse(self.capture.exists())
 
 
 if __name__ == "__main__":

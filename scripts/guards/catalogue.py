@@ -84,6 +84,40 @@ def python_snippet(label: str, body: str) -> Invoke:
     return Invoke(key=f"level1:{label}", run=lambda box: box.run(argv))
 
 
+def _wasm_paths_input(leaking: bool) -> str:
+    """F-281 level-one actual byte scan, deliberately with no toolchain."""
+    payload = (b"compiled /builder-home/src/file.rs" if leaking else
+               b"compiled /cargo/registry/src/x.rs /rustc/hash/library/a.rs /checkout/crates/a.rs")
+    return (
+        "import os, sys; from pathlib import Path; sys.path.insert(0, 'scripts');\n"
+        "import pin_and_size_check as check;\n"
+        "os.environ['PATH'] = '/no-f281-tools';\n"
+        "for name in ('pkg', 'pkg-decode'):\n"
+        "    out = Path('crates/ocelli-wasm') / name; out.mkdir(parents=True, exist_ok=True);\n"
+        f"    (out / 'ocelli_wasm_bg.wasm').write_bytes({payload!r});\n"
+        "bad = check.check_wasm_paths(home=Path('/builder-home'), cargo_home=Path('/build-cargo'), checkout_roots=[Path('/builder-checkout')]);\n"
+        "print('\\n'.join(bad)); sys.exit(1 if bad else 0)\n"
+    )
+
+
+def _wasm_remap_shell_input(variable: str | None) -> str:
+    """Exercise the real wasm arm against tools that never compile anything."""
+    return (
+        "import os, subprocess, sys, tempfile; from pathlib import Path;\n"
+        "with tempfile.TemporaryDirectory(prefix='f281-runner-') as directory:\n"
+        "    root=Path(directory); home=root/'home'; (home/'.cargo').mkdir(parents=True); tools=root/'tools'; tools.mkdir();\n"
+        "    rustc='#!/bin/sh\\ncase \"$1\" in --print) printf \"%s\\\\n\" \"$HOME/toolchain\" ;; -vV) echo commit-hash: 1111111111111111111111111111111111111111 ;; esac\\n';\n"
+        "    for name, body in [('rustc',rustc),('wasm-pack','#!/bin/sh\\nexit 0\\n')]:\n"
+        "        tool=tools/name; tool.write_text(body); tool.chmod(0o755);\n"
+        "    env=dict(os.environ,HOME=str(home),PATH=str(tools)+':/usr/bin:/bin');\n"
+        "    for key in ('RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_HOME'): env.pop(key,None);\n"
+        f"    variable={variable!r};\n"
+        "    if variable: env[variable]='';\n"
+        "    result=subprocess.run(['/bin/bash','bin/ocelli.sh','wasm'],env=env,capture_output=True,text=True);\n"
+        "    print(result.stdout+result.stderr); sys.exit(result.returncode)\n"
+    )
+
+
 @dataclass(frozen=True)
 class Probe:
     """One rejected state, and the refusal it must produce."""
@@ -9852,9 +9886,18 @@ GUARDS: tuple[Guard, ...] = (
                 "patch removed, a changed inventory or its immutable digest, "
                 "a provenance record with undeclared changes, a wrong "
                 "packaged VCS revision, and workspace wiring that is not the "
-                "exact path and version.",
+                "exact path and version. F-281 also refuses built wasm package "
+                "files retaining builder-home, cargo, toolchain or checkout paths.",
         claims=("*",),
         probes=(
+            Probe("pins.wasm-home-path", None,
+                  python_snippet("wasm path leak", _wasm_paths_input(True)),
+                  "wasm path leak", level=1,
+                  control=python_snippet("wasm paths healthy", _wasm_paths_input(False)),
+                  note="F-281. Real package bytes, with a planted builder prefix. "
+                       "Both snippets hide cargo, rustc and wasm-pack. The healthy "
+                       "control prints the named sysroot omission and accepts only "
+                       "the remapped spellings."),
             Probe("pins.range", _relax_wgpu_pin,
                   script("python3", "scripts/pin_and_size_check.py"),
                   "is a RANGE, not an exact pin"),
@@ -13594,7 +13637,9 @@ GUARDS: tuple[Guard, ...] = (
                 "source, or whose packed module bytes differ from that cold "
                 "build. A revision that does not resolve to a commit, a cold "
                 "build or a pack that fails, and a tarball without the build "
-                "id or without both modules are refused as well.",
+                "id or without both modules are refused as well. F-281 scans "
+                "the actual cold package bytes before hashing them and refuses "
+                "a leaking build before comparison.",
         claims=("*",),
         covered_by=("scripts/tests/test_release_wasm.py "
                     "(run by the `guards` gate)",),
@@ -13984,9 +14029,19 @@ GUARDS: tuple[Guard, ...] = (
                 "that exits non-zero, does not report the NoAdapter tier on "
                 "an Apple host, reports NoAdapter without its no-backend "
                 "cause line, or prints no tier on any other host, rather "
-                "than failing the native arm.",
+                "than failing the native arm. F-281 refuses generic rustflags "
+                "that replace the wasm target configuration and unusable remap "
+                "inputs before compilation.",
         claims=("*",),
         probes=(
+            Probe("runner.wasm-rustflags-precedence", None,
+                  python_snippet("wasm RUSTFLAGS", _wasm_remap_shell_input("RUSTFLAGS")),
+                  "RUSTFLAGS is set", level=1,
+                  control=python_snippet("wasm flags healthy", _wasm_remap_shell_input(None))),
+            Probe("runner.wasm-encoded-flags-precedence", None,
+                  python_snippet("wasm encoded flags", _wasm_remap_shell_input("CARGO_ENCODED_RUSTFLAGS")),
+                  "CARGO_ENCODED_RUSTFLAGS is set", level=1,
+                  control=python_snippet("wasm flags healthy", _wasm_remap_shell_input(None))),
             Probe("runner.absent-prerequisite", None,
                   script("bin/ocelli.sh", "oracle"),
                   "reference stack is not installed",
@@ -15240,9 +15295,10 @@ GUARDS: tuple[Guard, ...] = (
               "inside every one of these probes, whose sandbox is a fresh copy "
               "of `git ls-files`. The fourth "
               "limit is what a rustflags scan cannot reach: cargo also reads "
-              "`$CARGO_HOME/config.toml`, the `RUSTFLAGS` environment "
-              "variable and `--config` on the command line, none of which is "
-              "in this repository. That list was stated as if it were "
+              "`$CARGO_HOME/config.toml` and the `RUSTFLAGS` environment "
+              "variable, which remain developer inputs. F-281 uses `--config` "
+              "on the wasm command lines for path remaps and no lint level, "
+              "without changing this guard's refusal set. That list was stated as if it were "
               "exhaustive and was not: `--cap-lints` is in the repository's "
               "own `.cargo/config.toml` space, names no lint so nothing in "
               "the flag scan saw it, and is MEASURED to take cargo clippy "

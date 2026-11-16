@@ -1,7 +1,7 @@
 # Build targets
 
-**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204
-**Last updated:** 2026-11-13
+**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281
+**Last updated:** 2026-11-15
 
 The wasm build pipeline, the size budget, and the invariants that keep the
 core target-agnostic. This describes what the code does today.
@@ -65,7 +65,7 @@ is a different number.
 
 `crates/ocelli-wasm/pkg/` is generated and gitignored.
 
-When the pkg is PRESENT, the build uses a decoded /@fs specifier during Rollup compilation and Rollup rewrites it into a bundled emitted chunk. The story's promise is narrowed to no checkout-root or /@fs reach in any emitted file: the viewer build check refuses a PRESENT dist whose emitted files spell the temporary build base or the real checkout root, raw or URL-encoded, matched as a path prefix with a boundary, or carry the standalone /@fs marker. The boundary is byte-level. A root preceded by relative dots, the `.` and `..` segments a sourcemap's relative sources spell through the symlinked packages, is a left boundary. A root glued to a host name's last letter or digit, as in an `http://localhost:5173/...` or `file://localhost/...` spelling of the checkout, is accepted rather than refused: bytes alone cannot tell that host prefix from the github URL name the boundary must not fire on. It bans no other absolute path. The check builds with the stand-in pkg and never scans the real `ocelli_wasm_bg.wasm`, which carries Rust panic location strings with absolute cargo registry paths under the builder home directory. F-281 removes those registry paths. When ABSENT, the build keeps the encoded /@fs specifier as an external runtime import. Dev uses the encoded URL in both states. Dev fs.allow is the decoded checkout root. A rejected import or default-init failure leaves core not built.
+When the pkg is PRESENT, the build uses a decoded /@fs specifier during Rollup compilation and Rollup rewrites it into a bundled emitted chunk. The story's promise is narrowed to no checkout-root or /@fs reach in any emitted file: the viewer build check refuses a PRESENT dist whose emitted files spell the temporary build base or the real checkout root, raw or URL-encoded, matched as a path prefix with a boundary, or carry the standalone /@fs marker. The boundary is byte-level. A root preceded by relative dots, the `.` and `..` segments a sourcemap's relative sources spell through the symlinked packages, is a left boundary. A root glued to a host name's last letter or digit, as in an `http://localhost:5173/...` or `file://localhost/...` spelling of the checkout, is accepted rather than refused: bytes alone cannot tell that host prefix from the github URL name the boundary must not fire on. It bans no other absolute path. The viewer check builds with the stand-in pkg and does not inspect the real `ocelli_wasm_bg.wasm`. The separate wasm package scan below checks the real module and its generated files for literal builder prefixes. Rust panic locations retain canonical `/cargo`, `/checkout` and `/rustc/<commit>` paths. When ABSENT, the build keeps the encoded /@fs specifier as an external runtime import. Dev uses the encoded URL in both states. Dev fs.allow is the decoded checkout root. A rejected import or default-init failure leaves core not built.
 
 `bin/ocelli.sh wasm-decode` builds the same crate with
 `--no-default-features --features decode-worker` into
@@ -76,6 +76,58 @@ generated wasm-bindgen glue, and the floor lint walks the tree.
 `ci/wasm-decode-size.json` records its measured size and is not the render
 budget. The default feature is `render-worker`. `canvas` and `session`
 compile only with that feature.
+
+### Builder paths and publication
+
+`wasm_remap_config` supplies one target-specific TOML array through
+`--config target.wasm32-unknown-unknown.rustflags=[...]` to the three current
+wasm-pack callers: `wasm`, `wasm-decode` and `gate panic`. Its ordered
+`--remap-path-prefix` arguments map the logical checkout, and its physical
+spelling when different, to `/checkout`, the whole cargo home to `/cargo`,
+and rustc's source tree to `/rustc/<commit>`. Cargo and rustc prefixes come
+last because the last matching remap wins. Paths containing spaces remain
+single compiler arguments. Source identities are resolved to reject root
+or replacement namespaces without changing the literal remap spellings.
+An uncreated cargo home is accepted. Unusable TOML path characters and an
+unavailable rustc identity refuse before compilation.
+
+`RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` refuse even when set to empty,
+because Cargo gives them precedence over this target configuration.
+Target-scoped and `CARGO_BUILD_RUSTFLAGS` settings remain allowed. No remap
+is installed in workspace configuration or exported to native builds.
+The fresh native compilation proof observed actual rustc invocations
+without a remap flag. Panic records retain their source suffix, line and
+column under the canonical namespace.
+
+`scripts/pin_and_size_check.py --scan-wasm-paths` discovers every `pkg*`
+directory beneath `crates/ocelli-wasm` that contains a recursive `.wasm`
+file and scans every file in each discovered directory. Render `pkg` and
+`pkg-decode` outputs are required. An optional output such as `pkg-video`
+is scanned when present and is quiet when absent. A later video build arm
+must call the shared remap helper and prove its own built artifacts and
+retained video size record when F-241 integrates. Discovery does not imply
+that the foreign video build arm has already landed. The operator's
+separate lazy video module decision remains in force.
+
+The current package contract refuses configured and resolved HOME and
+cargo-home spellings, known rustc-source and checkout prefixes, and the generic
+`.cargo/registry` and `.rustup/toolchains` markers. Ordinary text uses the
+literal path-boundary matcher shared with `viewer_build_check.py`. Binary
+WASM strings need no left delimiter and retain the right name boundary,
+so packed prefixes refuse while longer names remain valid. This literal
+policy does not decode percent-encoded URLs or JSON-escaped paths and is
+not a claim to remove every absolute path. Scan-only mode needs no build
+toolchain or vendor checks. Missing rustc omits only the sysroot pattern
+and names that omission, while the other patterns remain active.
+
+`--with-size` appends path, ceiling and licence failures. `--accept-size`
+refuses a leak before rewriting its measurement. The real package stage
+scans after both builds and before removing or copying `dist`.
+`release_wasm.py` scans the cold checkout after building and before hashing,
+with `PWD` set to that checkout for both builds and the scan. Release
+preflight retains redistribution validation first and runs scan-only
+separately. These checks refuse publication of leaking artifacts, including
+artifacts made outside the wrapper.
 
 ### The generated package carries both licence grants
 
@@ -458,18 +510,19 @@ first measurement would be either meaningless or immediately wrong.
 
 **First measurement: 14,104 bytes**, on 2026-09-04.
 
-**Current baseline: 2,151,196 bytes**, re-baselined by F-050 on 2026-10-27.
-`bin/ocelli.sh wasm` measured `crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm` at
-that size, 2.05 MiB. The previous recorded baseline was 1,999,061 bytes, from
-F-039 on 2026-10-18. The delta against that recorded number is 152,135 bytes.
-`ci/wasm-size-budget.json` carries the same from, to and cause. F-039's own
-record stays in that file under `previous`.
+**Current baseline: 2,207,285 bytes**, measured for F-281 with rustc 1.97.1,
+wasm-pack 0.15.0 and wasm-opt 125. The unchanged 5 percent tolerance gives
+a 2,317,649 byte ceiling. The reviewed implementation's actual release
+rebuilds preserve the same artifact bytes after the path-identity repairs.
+The decode module is 16,318 bytes under its unchanged 16,455 byte record.
 
-**What the delta is** is `serde_json` entering the shipped module. F-050 stores
-the camera inputs, the display area and the presentation as JSON. The operator
-chose that record on 2026-10-27. F-039 remains the first edge from
-`ocelli-wasm` to `ocelli-render`, which pulled in wgpu and Naga and moved the
-budget from 16,388 bytes to 1,999,061.
+The render record's total growth from F-050's 2,151,196 bytes is 56,089.
+On the same implementation base, accumulated tree growth contributes
+60,629 bytes and the target-only remap removes 4,540 bytes. The recorded
+commit range identifies the tree growth without assigning per-commit
+byte costs. The full F-050 and F-039 records remain under `previous` in
+`ci/wasm-size-budget.json`. No cold-start observation was acquired, so
+these size measurements do not close A4.
 
 F-110 measured the same render artefact at 2,171,133 bytes on 2026-11-03.
 That is inside the 5 percent ceiling of the 2,151,196 byte baseline, so the
