@@ -2,9 +2,17 @@
 //
 // One paired run per invocation: a windowed control case against a
 // no-window case, one fresh release viewer process per case, each started
-// under /usr/bin/time -l, each measured by one body-form POST /file then
-// one POST /value through decode_for_value, serve.rs 2034, the decode that
-// is the one /preview runs on a frame miss and no grey. The recorded value
+// under /usr/bin/time -l, each measured by one body-form POST /file, one
+// POST /inspect by id while the encoded bytes are still held, then one
+// POST /value through decode_for_value, serve.rs 2034, the decode that
+// is the one /preview runs on a frame miss and no grey. The inspect runs
+// before the value because a completed single-frame decode removes the
+// encoded bytes through take_encoded_if_ready, held.rs 2207, and a classic
+// single-frame file keeps no kept inspect reply, so a post-value /inspect
+// by id is 410. This is the approved measurement-sequence amendment, root
+// pass F-277-measurement-sequence-design-codex-pass-1, steps 1 to 5; the
+// optional expected-410 confirmation inspect is omitted from measured
+// cases. The recorded value
 // is the no-window case's kernel high-water mark minus the windowed
 // control's. On the base tree the no-window decode's auto branch is the
 // only allocation difference between the two processes, the Stored vector
@@ -274,20 +282,28 @@ export function caseValidityFailures(one) {
   if (one.valuePost?.source !== "decoded") {
     push("the /value post did not answer X-Ocelli-Source: decoded");
   }
-  if (one.inspectPost?.status !== 200) push("the /inspect post did not answer 200");
+  if (one.inspectHeldPost?.status !== 200) {
+    push("the inspect-by-id post while the encoded bytes were held did not answer 200");
+  }
   const expected =
     one.name === "no-window"
       ? { windowCenter: "", windowWidth: "" }
       : { windowCenter: "40", windowWidth: "400" };
   if (
-    one.inspectPost?.windowCenter !== expected.windowCenter ||
-    one.inspectPost?.windowWidth !== expected.windowWidth
+    one.inspectHeldPost?.windowCenter !== expected.windowCenter ||
+    one.inspectHeldPost?.windowWidth !== expected.windowWidth
   ) {
-    push("the /inspect post did not answer the case's own window fields");
+    push("the inspect-by-id post did not answer the case's own window fields");
   }
   if (one.heldAfter?.status !== 200) push("the last GET /held did not answer");
   if (one.heldAfter?.budget !== CACHE_MIB * MIB) {
     push("the last /held budget did not agree with OCELLI_CACHE_MIB=512");
+  }
+  // The completed decode's take-encoded signature, checked from the
+  // observed census, never assumed: the encoded file is gone and the
+  // decoded frame is held.
+  if (one.heldAfter?.files !== 0 || one.heldAfter?.frames !== 1) {
+    push("the last /held census is not the completed decode's files 0 frames 1 take-encoded signature");
   }
   if (one.stoppedByRunner !== true) push("the child did not end by the runner's SIGTERM");
   if (one.terminatedAbnormally !== true) {
@@ -624,8 +640,10 @@ async function measureCase({ name, filePath, fileBytes, binaryPath, seenPids, se
       bodyPath: filePath,
       bodyLength: fileBytes,
     });
-    const valueOutcome = await consumeValue({ port, id: fileOutcome.id });
+    // The approved amendment's step 3: inspect by id while the encoded
+    // bytes are still held, before the value completes the decode.
     const inspectOutcome = await consumeInspect({ port, id: fileOutcome.id });
+    const valueOutcome = await consumeValue({ port, id: fileOutcome.id });
     const heldAfter = await getJson(`${url}held`);
 
     const pidOutput = await execFileText("pgrep", ["-P", String(timePid)]);
@@ -675,11 +693,18 @@ async function measureCase({ name, filePath, fileBytes, binaryPath, seenPids, se
         status: valueOutcome.status,
         source: valueOutcome.headers["x-ocelli-source"] ?? null,
       },
-      inspectPost: {
+      inspectHeldPost: {
         status: inspectOutcome.status,
         ...inspectWindows(inspectOutcome.body),
       },
-      heldAfter: { status: heldAfter.status, budget: heldAfter.body?.budget ?? null },
+      heldAfter: {
+        status: heldAfter.status,
+        used: heldAfter.body?.used ?? null,
+        files: heldAfter.body?.files ?? null,
+        frames: heldAfter.body?.frames ?? null,
+        inflight: heldAfter.body?.inflight ?? null,
+        budget: heldAfter.body?.budget ?? null,
+      },
       stoppedByRunner: true,
       terminatedAbnormally: sawTerminatedAbnormally(stderrText),
       stderr: stderrText,

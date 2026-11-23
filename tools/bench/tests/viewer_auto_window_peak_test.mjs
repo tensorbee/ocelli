@@ -58,12 +58,19 @@ function validCase(name) {
     },
     filePost: { status: 200, heldFlag: "1", id: "0-1" },
     valuePost: { status: 200, source: "decoded" },
-    inspectPost: {
+    inspectHeldPost: {
       status: 200,
       windowCenter: name === "no-window" ? "" : "40",
       windowWidth: name === "no-window" ? "" : "400",
     },
-    heldAfter: { status: 200, budget: CACHE_MIB * 1024 * 1024 },
+    heldAfter: {
+      status: 200,
+      used: 0,
+      files: 0,
+      frames: 1,
+      inflight: 0,
+      budget: CACHE_MIB * 1024 * 1024,
+    },
     stoppedByRunner: true,
     terminatedAbnormally: true,
     hwm: 536_870_912,
@@ -287,12 +294,23 @@ test("each broken criterion names its own failure", () => {
   assert.ok(breaks((one) => { one.filePost.heldFlag = "0"; })[0].includes("X-Ocelli-Held"));
   assert.ok(breaks((one) => { one.valuePost.source = "held"; })[0].includes("decoded"));
   assert.ok(
-    breaks((one) => { one.inspectPost.windowCenter = "40"; })[0].includes("window fields"),
+    breaks((one) => { one.inspectHeldPost.windowCenter = "40"; })[0].includes("window fields"),
+  );
+  assert.ok(
+    breaks((one) => { one.inspectHeldPost.status = 410; })[0].includes("held did not answer 200"),
   );
   assert.ok(breaks((one) => { one.heldAfter.status = 500; })[0].includes("last GET /held"));
   assert.ok(
     breaks((one) => { one.heldAfter.budget = 1; })
       .some((failure) => failure.includes("last /held budget")),
+  );
+  assert.ok(
+    breaks((one) => { one.heldAfter.frames = 0; })
+      .some((failure) => failure.includes("take-encoded signature")),
+  );
+  assert.ok(
+    breaks((one) => { one.heldAfter.files = 1; })
+      .some((failure) => failure.includes("take-encoded signature")),
   );
   assert.ok(breaks((one) => { one.stoppedByRunner = false; })[0].includes("SIGTERM"));
   assert.ok(
@@ -307,7 +325,7 @@ test("each broken criterion names its own failure", () => {
   assert.ok(
     caseValidityFailures({
       ...windowed,
-      inspectPost: { status: 200, windowCenter: "", windowWidth: "" },
+      inspectHeldPost: { status: 200, windowCenter: "", windowWidth: "" },
     })[0].includes("window fields"),
   );
 });
@@ -327,10 +345,16 @@ test("the instrument's fixed constants are the plan's figures", () => {
 
 // Execute the unchanged private lifecycle functions with inert host stubs.
 // No viewer, command, network request or measured HWM exists in these cases.
-async function lifecycleHarness(mode) {
-  const source = (await readFile(
+// `sourceOverride` compiles mutated runner source through the same harness,
+// which is how the reverse-order mutant below is driven.
+async function lifecycleHarness(mode, sourceOverride) {
+  const requestedOrder = [];
+  let valueSeen = false;
+  let heldCalls = 0;
+  const rawSource = sourceOverride ?? await readFile(
     new URL("../src/runners/viewer_auto_window_peak.mjs", import.meta.url), "utf8",
-  )).replace(/^import .*?;\n/gm, "").replace(/^export /gm, "") +
+  );
+  const source = rawSource.replace(/^import .*?;\n/gm, "").replace(/^export /gm, "") +
     "\nglobalThis.lifecycle = { measureCase, signalAllChildrenAndConfirmGone, consumeValue, consumeInspect };";
   let child;
   let killed = false;
@@ -364,6 +388,13 @@ async function lifecycleHarness(mode) {
           child.emit("exit", 1);
           child.emit("close", 1);
         }
+        if (mode === "order-control") {
+          // The case must end the way the plan requires for the record to
+          // complete, so deliver like the synchronous mode.
+          child.stderr.emit("data", rusage);
+          child.emit("exit", 1);
+          child.emit("close", 1);
+        }
       },
     },
     spawn() {
@@ -387,11 +418,17 @@ async function lifecycleHarness(mode) {
       }
       return callback(null, "123\n");
     },
-    fetch: async () => ({ status: 200, json: async () => ({
-      build: "release", budget: 536870912, used: 0, files: 0, frames: 0, inflight: 0,
-    }) }),
+    fetch: async () => {
+      heldCalls += 1;
+      return { status: 200, json: async () => (mode === "order-control" && heldCalls > 1
+        ? // The census after the value: the completed decode's take-encoded
+          // signature, the encoded file gone and one decoded frame held.
+          { build: "release", budget: 536870912, used: 0, files: 0, frames: 1, inflight: 0 }
+        : { build: "release", budget: 536870912, used: 0, files: 0, frames: 0, inflight: 0 }) };
+    },
     holdFile: async () => {
       if (mode === "request-error") throw new Error("mock request failed");
+      requestedOrder.push("file");
       return { id: "0-1", report: {} };
     },
     writeFile: async () => {},
@@ -403,6 +440,22 @@ async function lifecycleHarness(mode) {
         const response = new EventEmitter();
         response.statusCode = 200;
         response.headers = { "x-ocelli-source": "decoded" };
+        let bodyText = options.path === "/inspect"
+          ? '{"windowCenter":"","windowWidth":""}' : "{}";
+        if (mode === "order-control") {
+          requestedOrder.push(options.path.slice(1));
+          if (options.path === "/value") {
+            valueSeen = true;
+          }
+          if (options.path === "/inspect" && valueSeen) {
+            // The fake viewer behaves like the product: a completed
+            // single-frame decode removes the encoded bytes and keeps no
+            // reply, so an inspect that arrives after the value is 410.
+            response.statusCode = 410;
+            response.headers = { "x-ocelli-error": "file-gone" };
+            bodyText = "the file is no longer held by this process";
+          }
+        }
         request.emit("response", response);
         const [route, failure] = mode.split(":");
         if (options.path === `/${route}`) {
@@ -417,15 +470,14 @@ async function lifecycleHarness(mode) {
             return;
           }
         }
-        response.emit("data", Buffer.from(options.path === "/inspect"
-          ? '{"windowCenter":"","windowWidth":""}' : "{}"));
+        response.emit("data", Buffer.from(bodyText));
         response.emit("end");
       });
       return request;
     } },
   };
   vm.runInNewContext(source, context);
-  return { ...context.lifecycle, signals };
+  return { ...context.lifecycle, signals, requestedOrder };
 }
 
 test("rusage collection waits for close, including late and already closed streams", async () => {
@@ -495,4 +547,62 @@ test("response failures reach measurement cleanup and signal its owned child", a
       clearTimeout(timer);
     }
   }
+});
+
+test("the case inspects while held, and the reverse-order mutant turns red", async () => {
+  // The approved measurement-sequence amendment, exercised through the
+  // actual measureCase against a fake viewer that refuses an inspect after
+  // the value exactly as the product does once take_encoded_if_ready drops
+  // the encoded bytes of a classic single-frame file.
+  const harness = await lifecycleHarness("order-control");
+  const result = await harness.measureCase({
+    name: "no-window", filePath: "/fake", fileBytes: 1, binaryPath: "/fake",
+    seenPids: new Set(), seenPidsPath: "/fake",
+  });
+  assert.deepEqual(harness.requestedOrder, ["file", "inspect", "value"]);
+  assert.equal(result.inspectHeldPost.status, 200);
+  assert.deepEqual(
+    { windowCenter: result.inspectHeldPost.windowCenter, windowWidth: result.inspectHeldPost.windowWidth },
+    { windowCenter: "", windowWidth: "" },
+  );
+  assert.equal(result.valuePost.status, 200);
+  assert.equal(result.valuePost.source, "decoded");
+  assert.equal(result.heldAfter.files, 0);
+  assert.equal(result.heldAfter.frames, 1);
+  // The actual measureCase record passes every sequence criterion. The
+  // record lacks the run()-level identity fields (equal lengths, binary
+  // hash, padding shape), so only the sequence and census failures count.
+  assert.deepEqual(
+    caseValidityFailures(result).filter((failure) =>
+      ["inspect", "value", "/held", "census"].some((word) => failure.includes(word)),
+    ),
+    [],
+  );
+
+  // The reverse-order mutant: the old post-value inspect, made by swapping
+  // the two awaits in the runner's own source and compiled through the same
+  // harness. The fake viewer refuses the late inspect, so the case record
+  // fails the sequence criteria and the control is red.
+  const approved =
+    "    const inspectOutcome = await consumeInspect({ port, id: fileOutcome.id });\n" +
+    "    const valueOutcome = await consumeValue({ port, id: fileOutcome.id });";
+  const reversed =
+    "    const valueOutcome = await consumeValue({ port, id: fileOutcome.id });\n" +
+    "    const inspectOutcome = await consumeInspect({ port, id: fileOutcome.id });";
+  const rawSource = await readFile(
+    new URL("../src/runners/viewer_auto_window_peak.mjs", import.meta.url), "utf8",
+  );
+  assert.ok(rawSource.includes(approved), "the runner carries the approved order");
+  const mutant = await lifecycleHarness("order-control", rawSource.replace(approved, reversed));
+  const red = await mutant.measureCase({
+    name: "no-window", filePath: "/fake", fileBytes: 1, binaryPath: "/fake",
+    seenPids: new Set(), seenPidsPath: "/fake",
+  });
+  assert.deepEqual(mutant.requestedOrder, ["file", "value", "inspect"]);
+  assert.equal(red.inspectHeldPost.status, 410);
+  const failures = caseValidityFailures(red);
+  assert.ok(
+    failures.some((failure) => failure.includes("held did not answer 200")),
+    `the mutant's late inspect must fail the 200 criterion: ${failures}`,
+  );
 });
