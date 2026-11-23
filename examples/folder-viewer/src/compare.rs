@@ -108,6 +108,9 @@ pub struct CompareRow {
 /// its own notice row and the comparison is refused as
 /// [`CompareError::Incomplete`] like any other notice.
 ///
+/// The JSON carries both instances' metadata values, patient attributes
+/// included, and must never be logged.
+///
 /// # Errors
 ///
 /// Returns [`CompareError::Parse`] when either side is not a Part 10

@@ -129,7 +129,7 @@ canonical plans remain drafts for the normal pre-implementation design round.
 |------|----------------------|---------|--------------------------|
 | S47 | One viewer, worker decode, one to one and shared preferences, with the existing video and VOI work | 6 | 29 |
 | S48 | Metadata, histogram, overlays, interpolation, remaining stack tools and ECG, with MPEG-2 | 8 | 36 |
-| S49 | MPR, cursor, slab, fusion and segmentation workflows | 9 | 39 |
+| S49 | MPR, cursor, slab, fusion and segmentation workflows | 10 | 40 |
 | S50 | Volume controls, priors, documents/GSPS read/apply, safe JPEG XL recompression, browser conformance and the complete feature gate | 7 | 30 |
 
 ## Goals per sprint
@@ -755,7 +755,7 @@ _S46 to S53, 8 stories, 52 engineer-weeks._
 
 One viewer exposes every developed user-facing library feature through real workflows, with explicit tier limits and measured or source-qualified cornerstone3D parity. S47 to S50 are the next four implementation waves, not a measured calendar forecast.
 
-_S47 to S50, 27 stories, 112 engineer-weeks._
+_S47 to S50, 28 stories, 113 engineer-weeks._
 
 #### Sprint S47
 
@@ -803,7 +803,7 @@ _S47 to S50, 27 stories, 112 engineer-weeks._
 
 #### Sprint S49
 
-**Goal**: Orthographic and oblique MPR in the single showcase viewer, Labelmap, contour and surface segmentation displays in the showcase, Patient-space linked cursor in the showcase, MIP, MinIP and average slab controls in the showcase, Patient-space multi-volume fusion in the showcase, Fractional between-slice stack sampling in the showcase, Segmentation editing and DICOM interchange in the showcase, Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase, Annotation eraser, sculptor and visible undo and redo in the showcase.
+**Goal**: Orthographic and oblique MPR in the single showcase viewer, Labelmap, contour and surface segmentation displays in the showcase, Patient-space linked cursor in the showcase, MIP, MinIP and average slab controls in the showcase, Patient-space multi-volume fusion in the showcase, Fractional between-slice stack sampling in the showcase, Segmentation editing and DICOM interchange in the showcase, Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase, Annotation eraser, sculptor and visible undo and redo in the showcase, Measured cornerstone comparison of ECG waveform viewing in the showcase.
 
 
 | F-ID | Epic ref | Story | Layer | Est |
@@ -817,6 +817,7 @@ _S47 to S50, 27 stories, 112 engineer-weeks._
 | F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w |
 | F-283 | E38.71 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | All | 5w |
 | F-284 | E38.72 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w |
+| F-288 | E38.74 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w |
 
 #### Sprint S50
 

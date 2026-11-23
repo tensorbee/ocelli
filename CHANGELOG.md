@@ -726,6 +726,15 @@ Repository bootstrap. Nothing is published.
   `AutoWindowPool`, `auto_window` and `AutoWindow`. cornerstone3D 5.8.2 takes
   each image's own minimum and maximum instead, so this is not a parity row.
 - Corrected nine public Rust documentation reference lines across seven files and added a workspace gate denying `rustdoc::private_intra_doc_links` and `rustdoc::broken_intra_doc_links` for default and native public docs.
+- The folder viewer has an image and region histogram panel that draws bin counts from the held frame with a modality-unit caption, window band edges per VOI LUT function, and named refusals for colour frames, remote frames, padding-only data and walks above the 4096 by 4096 limit.
+- The folder viewer's Headers sheet is a searchable recursive metadata browser that walks nested sequences in order with VR, keyword and value multiplicity, names its depth and row caps with marker rows, reports every character set the decoder did not apply as declared, and serves the same rows for a staged DICOMweb instance without a second parse.
+- The folder viewer compares the metadata of two locally held instances side by side in a Compare section of the Headers sheet, marks each tag equal, changed, absent or not compared, and copies a tag, one side's value or the whole comparison to the clipboard.
+- The folder viewer adds circle, height, spline and livewire measurement tools with an ETDRS grid and a drag probe, and saves and loads the new mark kinds in measurement documents, with the plain angle mark refusing to save by name.
+- The folder viewer opens single-group ECG waveforms as labelled, calibrated traces with channel visibility, zoom and pan controls, a sample-snapped caliper and readout, and refuses malformed or unsupported waveforms by name instead of drawing them.
+- In the local folder viewer, turning on window link copies the outlined viewport's own window centre, width and VOI function to the linked viewports, and a source whose record names no window sends nothing, so series whose files carry different windows show the same values.
+- In the local folder viewer, a changed file no longer recomputes or contributes to a series' already pooled automatic window for the open session, a reply that would carry the changed file's old bytes is thrown away and the window is asked again without it, and opening the folder again computes it again from the files as they are then.
+- In the local folder viewer, a linked region window reads `manual` in the target, a region drag on a colour image windows all three channels by one Rec. 709 luminance window over the rectangle, and frames whose buffers disagree with their description are refused by name at open and at commit.
+- In the local folder viewer, every window change, including W/L drags, Reset, linked copies and stored defaults, routes through one per-viewport commit, so a refused window leaves the image and window as they were and a late reply never paints over a newer choice.
 
 ### Changed
 

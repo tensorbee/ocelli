@@ -1,7 +1,7 @@
 # Geometry
 
-**F-IDs that contributed:** F-070, F-073, F-074, F-075, F-076, F-077, F-079, F-195, F-211
-**Last updated:** 2026-11-06
+**F-IDs that contributed:** F-070, F-073, F-074, F-075, F-076, F-077, F-079, F-195, F-211, F-263
+**Last updated:** 2026-11-23
 
 Hit-testing, projection and measurement in `ocelli-geom`. The HLD names the
 crate and does not give the formulas. The rules below are the local

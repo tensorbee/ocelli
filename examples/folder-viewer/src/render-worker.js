@@ -59,9 +59,10 @@
  * decode generation the page declares for the source it is activating. An
  * activating stage without it is refused, because port facts could not be
  * validated against any ownership binding. `probeAdapter` is the AC14
- * test-only positive control: under the serving arming setting the page
- * sends it once and the counted adapter wrapper runs one attempt. No
- * production path sends it.
+ * test-only positive control: a stage message that sets it to true runs
+ * `probeAdapterOnce()`, which makes one request through the counted
+ * adapter wrapper beside the stage's own handling. No production path
+ * sends it.
  *
  * `commands` is the one packed selection transport (HLD 24, F-202 AC12).
  * The page packs at most 64 commands into one ArrayBuffer with the landed

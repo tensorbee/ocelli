@@ -1834,4 +1834,7 @@ stands: no group is written, the mark is counted unsaved and the save
 sentence names the gate. The open items the phase 1 implementation review
 amendment already records still stand beside these four, the P1-AC14
 latency deferral, P1-AC4's unrun LivewireScissors comparison and the
-SIGMOID browser half.
+SIGMOID browser half. Correction, 2026-11-23: the P1-AC4 LivewireScissors
+comparison was run and recorded in docs/lld/geometry.md, and the queue and
+snap divergence stays named, D14, not measured, per
+.claude/reviews/F-263-phase1-independent-pass-3.md line 53.

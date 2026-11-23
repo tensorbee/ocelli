@@ -51,7 +51,7 @@
 // does. Both are stopped by PID, through tools/bench's pinned Playwright.
 // `bin/ocelli.sh gate viewer-browser` runs it before launcher.mjs.
 
-/* global Response, allImages, probeActive, changedFiles, displayedImage, compareState, setActive, setLayout, loadSeries, remoteRelease, headerRows, Clipboard, Navigator, HTMLCanvasElement, navigator, compareChoiceList, compareSourceKey, compareSame, compareChoice, fillCompareSelect, fillComparePickers, retireCompare, compareStatus, openCompare, closeCompare, resetCompare, compareSourceChanged, compareSelectionChanged, sendCompare, compareIds, compareRefusal, fetchCompare, compareResultText, compareCell, paintCompareRows, selectCompareRow, syncCopyControls, compareTsv, copyCompare */
+/* global Response, allImages, probeActive, changedFiles, displayedImage, compareState, setActive, setLayout, loadSeries, remoteRelease, closeModal, headerRows, Clipboard, Navigator, HTMLCanvasElement, navigator, compareChoiceList, compareSourceKey, compareSame, compareChoice, fillCompareSelect, fillComparePickers, retireCompare, compareStatus, openCompare, closeCompare, resetCompare, compareSourceChanged, compareSelectionChanged, sendCompare, compareIds, compareRefusal, fetchCompare, compareResultText, compareCell, paintCompareRows, selectCompareRow, syncCopyControls, compareTsv, copyCompare */
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -940,6 +940,39 @@ async function remote(problems, notes, binary, chromium, root) {
     await page.waitForTimeout(200);
     if (compares.length !== before) problems.push("AC9: a remote side sent a compare request");
     if ((await page.evaluate(() => document.querySelectorAll("#compare-rows tr").length)) !== 0) problems.push("AC9: a remote side painted rows");
+
+    // The composed entry point, F-249's sheet opened on the remote-owned
+    // cell itself. The remote rows paint, A starts unset and both pickers
+    // list the local files and the remote frame, the remote frame refuses
+    // by name with no compare request, and two local files chosen in that
+    // sheet still compare.
+    await page.evaluate(() => closeModal());
+    await page.evaluate(() => setActive(1));
+    await openSheet(page);
+    const composedHeaderCount = await page.evaluate(() => document.querySelectorAll("#header-rows tr[data-kind]").length);
+    if (!(composedHeaderCount > 0)) problems.push("AC9: the remote Headers rows did not paint over the remote-owned cell");
+    const composedA = await chosenLabel(page, "a");
+    if (composedA !== "Choose a file") problems.push(`AC9: A is not unset in the sheet over the remote-owned cell, it reads ${JSON.stringify(composedA)}`);
+    const composedListed = await options(page, "a");
+    if (!composedListed.includes("Remote frame in viewport 2") || !composedListed.includes("pair/a.dcm")) problems.push(`AC9: A over the remote-owned cell lists ${JSON.stringify(composedListed)}`);
+    const composedBefore = compares.length;
+    await choose(page, "b", "Remote frame in viewport 2");
+    await choose(page, "a", "pair/a.dcm");
+    await waitStatus(page, REMOTE);
+    await page.waitForTimeout(200);
+    if (compares.length !== composedBefore) problems.push("AC9: the sheet over the remote-owned cell sent a compare request for a remote frame");
+    await choose(page, "b", "pair/b.dcm");
+    await waitStatus(page, SHOWN);
+    // Both sides carry the ids the folder open held, and the displayed
+    // a.dcm has had its frames decoded since, so held.rs retired the
+    // encoded bytes and the first send (page.html:12155) answers 410
+    // file-gone. The plan's one retry (page.html:12167) invalidates both
+    // held ids, re-ensures both files exactly once and compares with the
+    // fresh pair, so this pick sends two requests.
+    if (compares.length - composedBefore !== 2) problems.push(`AC9: the local pair in the sheet over the remote-owned cell sent ${compares.length - composedBefore} compare requests, not the 410 retry's two`);
+    await choose(page, "b", "Remote frame in viewport 2");
+    await waitStatus(page, REMOTE);
+    await page.evaluate(() => setActive(0));
 
     // A viewport source change with a reply held: the remote frame is
     // released, the held reply never paints and the pair compares again.

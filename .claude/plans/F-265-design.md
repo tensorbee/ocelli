@@ -2273,3 +2273,6 @@ over the waveform, and the rebuilt list after the image returns.
 The operator completed F-265 in S48 while F-202 and F-245 are carried. The
 rows that rest on the remote route are recorded as depending on those two
 stories, and they are verified again when F-202 and F-245 land in S49.
+On 2026-11-23 the operator further ruled that AC26's measured cornerstone
+comparison is carried to S49, owned by F-288, and the
+More row keeps saying it is pending.

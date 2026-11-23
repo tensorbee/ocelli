@@ -1607,9 +1607,109 @@ Historical alternatives above remain for rationale. Conditional proofs and
 implementation observations retain their stated acceptance owners and are
 not passed by the operator answer.
 
+## Appendix, measurement-sequence amendment, UNAPPROVED, 2026-11-16
+
+Status. Proposed by the GLM worker after a bounded functional HTTP
+diagnostic. This appendix changes no approved criterion, threshold, formula,
+budget or tolerance. It awaits independent root approval before any runner,
+test or registration edit. The approved plan text above is unchanged and its
+byte identity is preserved.
+
+Observation. One synthetic control per case, 8 by 8 MONOCHROME2 16-bit
+Explicit VR Little Endian Part 10, windowed control and no-window, against
+the pinned release viewer at SHA-256 e442ce36f27db52b949b8e7986df4cca2b9283
+86cf6c92f3a51da785e56a0c, started directly with no time wrapper, no RSS or
+HWM collector and no benchmark harness. Evidence:
+/private/tmp/S48-F277-glm-func-diagnostic/functional-diagnostic-evidence.json.
+The observed route behaviour is identical for both cases:
+
+| Step | Route | Observed |
+|------|-------|----------|
+| 1 | GET /held | 200, files 0, frames 0, used 0, inflight 0, kept 0, budget 536870912, build release |
+| 2 | POST /file | 200, X-Ocelli-Held 1, id assigned, the reply body is the inspect JSON itself |
+| 3 | POST /inspect by id, encoded bytes still held | 200, windowCenter 40 and windowWidth 400 for the control, both empty for the no-window case |
+| 4 | GET /held | files 1, frames 0, kept 0 |
+| 5 | POST /value | 200, X-Ocelli-Source decoded |
+| 6 | GET /held | files 0, frames 1, kept 0 |
+| 7 | POST /inspect by id | 410, X-Ocelli-Error file-gone |
+
+Diagnosis. Step 6 to 7 is the confirmed cause, matching the source: when the
+single frame completes, `take_encoded_if_ready` (held.rs 2207, called from
+`store_frame_with` at held.rs 1411) sees every frame of the file held and
+removes the encoded bytes, so the file count drops to 0 while the frame count
+rises to 1. A classic single-frame file keeps no kept inspect reply (kept
+stays 0 in every census, kept replies exist only for a per-frame functional
+group multiframe per the cache LLD), so `inspect_route` (serve.rs 2190 to
+2197) finds neither a kept reply nor the file bytes and answers 410. The
+runner's current case order, /file then /value then /inspect, therefore can
+never satisfy its own AC1 inspect criterion on any classic single-frame file.
+No production retention change is proposed or made.
+
+Proposed amended case order, runner-side only.
+
+1. GET /held before the /file post, asserting files 0, frames 0, used 0,
+   inflight 0 and the budget, exactly as approved.
+2. POST /file, asserting 200 and X-Ocelli-Held 1, exactly as approved.
+3. POST /inspect by id while the encoded bytes are still held, asserting 200
+   and the case's own window fields. This replaces the current post-value
+   inspect as the window-fields observation.
+4. POST /value, asserting 200 and X-Ocelli-Source decoded, exactly as
+   approved. The decode still runs through decode_for_value, so the measured
+   transient is the same decode the plan names.
+5. GET /held after the value, asserting the budget as approved and adding the
+   now-understood census signature: files 0 and frames 1, the recorded
+   evidence that the encoded bytes were removed by the completed decode.
+6. Optionally, POST /inspect by id once more, recorded as an expected 410
+   file-gone confirmation rather than a failure, so the removal itself stays
+   observed. Root may drop this step without affecting the rest.
+
+Why the amendment preserves the plan's substance.
+
+- Windows. The window fields still come from the same inspect JSON of the
+  posted file's parsed data set. Step 3 observes them at a point where the
+  encoded bytes are still held, and the diagnostic confirmed the reply is
+  200 with the correct fields there, empty for the no-window case and 40 and
+  400 for the control, exactly what AC1 asserts.
+- Actual decode. Step 4 is unchanged and still the single POST /value
+  through decode_for_value, so the high-water-mark difference remains the
+  decode-only transient the plan measures, including the auto-window branch
+  on the no-window case. Nothing about the decode route moves.
+- Current memory model. No retention change: take_encoded_if_ready keeps
+  dropping the encoded bytes exactly as the production code does today, kept
+  stays 0, and the /held budget assertions are unchanged. The instrument
+  adapts to the product, never the reverse.
+- All fixed numerical criteria. The prediction 272629760, the floor
+  268435456, the pool 4194304, the upper invalid bound 339738624, the named
+  mutant residual 67108864, the s and sigma arithmetic and every other fixed
+  figure are untouched. The amendment changes only the order of two HTTP
+  posts inside each case and records one more census line.
+
+Scope. If approved, the edit touches the runner's case sequence and its
+pure criteria function and test file, and nothing else. The product, the
+registration and the subjects row are unchanged. Until approval the frozen
+instrument tree stays exactly as staged, tree 603fae2e31cc5bf43944e982519ad
+89aeb8905ba, and no acquisition is authorised by this appendix.
+
+## Appendix annotation, root approval, 2026-11-16
+
+Root's independent review
+(.claude/reviews/F-277-measurement-sequence-design-codex-pass-1.md, canonical
+checkout) approves the bounded measurement-sequence amendment above against
+the plan body at SHA-256 eeccd2dda88c495194491d5e28793ba8e5d7ef3dd9b02389968
+6195759f64363. Steps 1 to 5 are approved for the measured acquisition.
+Optional step 6, the expected-410 confirmation inspect, is OMITTED from
+measured acquisition because the independent functional diagnosis already
+records the post-value 410. The amended case order is: /held, /file, /inspect
+by id while held, /value, /held with the census signature files 0 and frames
+1 checked from the observed record. This annotation appends to, and does not
+alter, the approved prefix or the amendment body above.
+
 ## Carried to S49, 2026-11-23
 
 The operator closed S48 with the ready set and carried F-277. No F-277 code
-is in the S48 tree, and the prototype directory its progress note calls
-preserved holds no files. Its baseline measurement was deferred by the
-operator with every performance and memory acquisition.
+is in the S48 tree. The product prototype under /private/tmp no longer exists
+and its code restarts from the plan, while the amended benchmark instrument
+reviewed clean in instrument pass 5 is kept on branch work/f-277-instrument
+for S49 to resume, and the plan carries the approved measurement-sequence
+amendment. Its baseline measurement was deferred by the operator with every
+performance and memory acquisition.

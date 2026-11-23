@@ -1,7 +1,7 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245
-**Last updated:** 2026-11-11
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249
+**Last updated:** 2026-11-23
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
 authentication injection, status handling, content negotiation, and

@@ -331,8 +331,8 @@ name. The decoder's own refusals are named too: a profile other than Main,
 a level identification above High, 4:2:2 or 4:4:4 chroma, a
 sequence_scalable_extension, a size above its level's bound, and a corrupt
 slice, which is refused with the last good frame kept. A MONOCHROME2
-MPEG-2 file draws its Y plane through the
-monochrome chain and says its chroma was not drawn. `@ocelli/core` decodes
+MPEG-2 file does not yet display in the folder viewer, the page refuses
+its one-channel reply. `@ocelli/core` decodes
 MPEG-2 through the separate MPEG-2 module, built by `bin/ocelli.sh
 wasm-mpeg2`: an MPEG-2 instance or DICOMweb input is opened with that
 MPEG-2 build as its `moduleUrl`, and an extracted MPEG-2 stream is opened
@@ -407,8 +407,9 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    Frame of Reference UID and the cosine of the angle between their planes
    is above 0.9, which is under about 26 degrees. Window copies the source's
    window when a W/L drag ends, on a window row, on a region window and on
-   Reset. File windows copy the source's centre, width and VOI function as
-   numbers, so linked series with different window lists show the same values.
+   Reset. File windows copy the source's centre and width as numbers and
+   the VOI function as a name, so linked series with different window
+   lists show the same values.
    A copied region window reads `manual` in the target, since its region was
    measured on the source image.
    Reset copies the source's own file window or its series' automatic window.
@@ -690,10 +691,10 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    in millimetres or pixels, not the distance. The spline evaluates the
    closed ring through three or more control points over the Catmull-Rom,
    Linear, B-spline and Cardinal types. Shift click adds a control point
-   and Ctrl click, Cmd click on a Mac, deletes one. A chord press on the
-   spline itself away from a control point does nothing. The livewire
-   searches
-   the cheapest path between anchors over the window the viewport shows
+   and Ctrl click, Cmd click on a Mac, deletes one, a chord observed on
+   macOS only. A chord press on the spline itself away from a control
+   point does nothing. The livewire searches the cheapest path between
+   anchors over the window the viewport shows
    and closes on a double click, Enter, or a click within ten canvas
    pixels of the first anchor. The ETDRS grid needs isotropic Pixel
    Spacing or Imager Pixel Spacing, and its pointer readout names the

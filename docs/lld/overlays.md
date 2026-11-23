@@ -63,7 +63,7 @@ Shutter Presentation Value absent or empty stays absent. A present value of 0 st
 
 The viewer draws the mask behind one toolbar toggle, `Overlays and shutter`, on by default. On the local route the mask is built once at decode, carried on the held frame, and applied as a post-pass on the drawn bytes at source extent, after the chain and the inversion, so it follows every zoom, pan, rotate, flip and device pixel ratio the page applies. The reply names the outcome in `X-Ocelli-Overlay-Bits` and `X-Ocelli-Shutter`, whose value is `applied`, `absent-value`, `none` or `refused-<token>`. The bottom-right corner names the absent presentation value or the reader refusal, and never appears when nothing is wrong. The toggle joins the page's grey cache key, so a toggled redraw cannot serve the other state's reply.
 
-The remote worker route draws the same mask inside the render worker's CPU raster and waits for F-202.
+The remote route exists and draws through the render worker's CPU raster, and it applies no shutter or overlay yet, with F-247's remote half carried to S49.
 
 `POST /overlay` accepts the token `synthetic` or one Part 10 object. The query `frame` selects the frame and defaults to 0. The synthetic object is 4 by 4. Image `(1, 1)` is set on the graphic overlay and hidden by the rectangular shutter. The presentation is null. The mask is sixteen graphic bits and the first is 1. The page says the neutral value is absent. It does not print 0 for a missing attribute. The mask is printed as digits. The design text says the preview uses the presentation value when it is present. The page prints that value as its own sentence and does not paint it into the mask digits. A chosen file is posted and discarded.
 

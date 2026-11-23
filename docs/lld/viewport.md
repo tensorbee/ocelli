@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224
-**Last updated:** 2026-11-07
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280
+**Last updated:** 2026-11-23
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -157,7 +157,11 @@ are deliberately absent: a window choice belongs to the viewport, as
 cornerstone3D 5.8.2 keeps VOI as a viewport property across the stack index
 (`StackViewport._getInitialVOIRange` returns the viewport's own range before
 the new image's window is read), so a choice held across an image move
-commits onto the image the viewport shows now. The routed setters are the
+commits onto the image the viewport shows now. This holds on a local cell.
+On a remote cell, the frame relay re-applies each accepted frame's own
+window at the frame, so the cell draws each frame at that frame's window
+and a window drag there lasts only until the next frame step. The routed
+setters are the
 W/L drag commit, a preset or file row, Reset's window part, a linked copy
 and the region window. The pump and the pooled series window are declared
 setters rather than routed callers, because the pump's draw is not a choice

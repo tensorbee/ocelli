@@ -656,6 +656,14 @@ def _wasm_sysroot_src() -> Path | None:
     return Path(result.stdout.strip()) / "lib/rustlib/src/rust"
 
 
+def _pkg_label(path: Path) -> str:
+    """Show a package path relative to ROOT when it lives under ROOT."""
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
 def check_wasm_paths(*, wasm_dir: Path | None = None,
                      home: Path | None = None,
                      cargo_home: Path | None = None,
@@ -694,7 +702,7 @@ def check_wasm_paths(*, wasm_dir: Path | None = None,
     for name, command in (("pkg", "wasm"), ("pkg-decode", "wasm-decode")):
         required = wasm_dir / name
         if required not in packages:
-            problems.append(f"no .wasm found under {required}. "
+            problems.append(f"no .wasm found under {_pkg_label(required)}. "
                             f"Run `bin/ocelli.sh {command}` first.")
     # S48 review S4. pkg-video and pkg-mpeg2 are shipped modules, so a
     # present directory must carry its module. The release stage builds
@@ -704,7 +712,7 @@ def check_wasm_paths(*, wasm_dir: Path | None = None,
                           ("pkg-mpeg2", "wasm-mpeg2")):
         required = wasm_dir / name
         if required.is_dir() and required not in packages:
-            problems.append(f"no .wasm found under {required}. "
+            problems.append(f"no .wasm found under {_pkg_label(required)}. "
                             f"Run `bin/ocelli.sh {command}` first.")
     for package in packages:
         for path in sorted(package.rglob("*")):

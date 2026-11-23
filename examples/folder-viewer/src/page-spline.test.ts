@@ -11,6 +11,7 @@ const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map
 
 const BSPLINE_REFUSAL = "The B-spline refuses control point add and delete.";
 const SPLINE_LIBRARY = "The spline control points need the library build. Run npm run build -w @ocelli/core in the repository, then start the viewer again.";
+const RING_NOT_ARRIVED = "The spline's evaluated ring has not arrived, so the control point cannot be added yet.";
 
 /** The nearest control point or evaluated-ring vertex within the distance, else -1. */
 function nearestIndex(points: { x: number; y: number }[], point: { x: number; y: number }, distance: number): number {
@@ -42,7 +43,7 @@ function harness(notes: Record<string, unknown>[], click: { x: number; y: number
     if (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name)
       && d.name.text === "SPLINE_LIBRARY")) runInContext(node.getText(parsed), context);
   }
-  for (const name of ["flatToPoints", "splineGesture"]) {
+  for (const name of ["flatToPoints", "squaredDistanceToSegment", "splineGesture"]) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);
@@ -78,6 +79,51 @@ describe("F263 actual spline control point gesture", () => {
     expect(catmullNote.points[1]).toEqual({ x: 50, y: 50 });
   });
 
+  it("accepts an add on a valid spline beside an earlier spline whose ring never arrived", async () => {
+    // Review D1. The ring-not-arrived refusal belongs to the spline the
+    // click targets, so the earlier failed Catmull-Rom, whose measure
+    // was refused and whose result stays null, must not refuse an add
+    // to the later spline's evaluated ring.
+    const failed = { ...catmull, points: catmull.points.map(p => ({ ...p })), result: null };
+    const ring = Array.from({ length: 21 }, () => [50, 50]).flat();
+    const valid = { ...catmull, points: catmull.points.map(p => ({ ...p })), result: { ring } };
+    const run = harness([failed, valid], { x: 50, y: 50 }, { shiftKey: true });
+    await run.call();
+    expect(run.status.textContent).toBe("");
+    expect(valid.points).toHaveLength(5);
+    expect(valid.points[1]).toEqual({ x: 50, y: 50 });
+    expect(failed.points).toHaveLength(4);
+  });
+
+  it("still refuses an add that targets the polygon of a spline whose ring never arrived", async () => {
+    // Review D1. Without a ring the control polygon is the only target
+    // the page can judge, so a click on that polygon still refuses by
+    // name rather than adding against the control polygon.
+    const failed = { ...catmull, points: catmull.points.map(p => ({ ...p })), result: null };
+    const valid = { ...catmull, points: catmull.points.map(p => ({ ...p })), result: { ring: Array.from({ length: 21 }, () => [50, 50]).flat() } };
+    const run = harness([valid, failed], { x: 20, y: 0 }, { shiftKey: true });
+    await run.call();
+    expect(run.status.textContent).toBe(RING_NOT_ARRIVED);
+    expect(failed.points).toHaveLength(4);
+    expect(valid.points).toHaveLength(4);
+  });
+
+  it("still refuses an add on the polygon edge of a ring-less spline away from its control points", async () => {
+    // Review S1. The ring-not-arrived refusal fires on a control point
+    // or an edge of the closed control polygon within the distance. The
+    // click at (50,0) is 50 or more from every control point of the
+    // square, so only the edge half can refuse it.
+    const failed = {
+      ...catmull,
+      points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }],
+      result: null
+    };
+    const run = harness([failed], { x: 50, y: 0 }, { shiftKey: true });
+    await run.call();
+    expect(run.status.textContent).toBe(RING_NOT_ARRIVED);
+    expect(failed.points).toEqual([{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }]);
+  });
+
   it("still refuses an edit that targets the B-spline itself", async () => {
     const bsplineNote = { ...bspline, points: bspline.points.map(p => ({ ...p })) };
     const catmullNote = { ...catmull, points: catmull.points.map(p => ({ ...p })) };
@@ -101,5 +147,36 @@ describe("F263 actual spline control point gesture", () => {
     const run = harness([{ ...catmull, points: catmull.points.map(p => ({ ...p })) }], { x: 20, y: 0 }, { ctrlKey: true }, null);
     await run.call();
     expect(run.status.textContent).toBe(SPLINE_LIBRARY);
+  });
+});
+
+/** The actual splineTypeToken against a picker and a Scale input. */
+function tokenHarness(selectValue: string, scale: string) {
+  const context = createContext({
+    splineTypeSelect: { value: selectValue },
+    splineScaleInput: { value: scale }
+  });
+  const text = functions.get("splineTypeToken");
+  if (!text) throw new Error("missing actual page function splineTypeToken");
+  runInContext(text, context);
+  const choice = functions.get("splineTypeChoice");
+  if (!choice) throw new Error("missing actual page function splineTypeChoice");
+  runInContext(choice, context);
+  return runInContext("splineTypeToken", context) as (note: unknown) => string;
+}
+
+describe("F263 actual spline type token", () => {
+  it("keeps a note's stored Cardinal token when the live Scale input changes", () => {
+    // Review D2. The stored token fixes the scale the mark was drawn
+    // and measured with, so a later edit must not follow the input.
+    const token = tokenHarness("cardinal", "2");
+    expect(token({ splineType: "cardinal" })).toBe("cardinal");
+    expect(token({ splineType: "cardinal:0.5" })).toBe("cardinal:0.5");
+  });
+
+  it("reads the live Scale input at placement, where the note is null", () => {
+    const token = tokenHarness("cardinal", "2");
+    expect(token(null)).toBe("cardinal:2");
+    expect(tokenHarness("cardinal", "0")(null)).toBe("cardinal");
   });
 });

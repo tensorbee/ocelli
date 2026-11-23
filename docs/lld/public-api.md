@@ -1,7 +1,7 @@
 # Public API
 
-**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247
-**Last updated:** 2026-11-20
+**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265
+**Last updated:** 2026-11-23
 
 The viewport, scene and tool surface. It is a new API, HLD section 2.1.
 F-101 built the wire. F-104 moved every boundary number into one Rust table
@@ -396,6 +396,52 @@ F-107 adds `setKindEnabled`, `kindEnabled` and `enableFlagged` in `packages/core
 
 F-109 adds `shadowDivergence` in `packages/core`. The caller passes two byte buffers and an integer limit from 0 to 255. The count is the samples whose absolute difference is greater than that limit. Unequal lengths return nothing. The buffers are not written. The function does not render. Tiers A, B and C are n/a.
 
+## Waveform record and display
+
+F-265 adds `packages/core/src/waveform.ts`, exported from `@ocelli/core`.
+`WAVEFORM_MAX_SAMPLES` is 4194304. `parseWaveformRecord(record: ArrayBuffer)`
+reads the one little-endian WFM1 layout, the `WFM1` magic, a padded header
+length of at most 65536, a JSON header at a four-byte-aligned body offset and
+f32 calibrated samples, channel-major, and returns the header and a zero-copy
+`Float32Array` view over the record buffer. Every framing, schema, count and
+exact byte count failure refuses `waveform-record`. A frequency input that is
+present but not finite positive refuses `waveform-frequency`, a non-finite
+channel time offset or final sample time refuses `waveform-skew`, and a
+non-padding non-finite sample refuses `waveform-calibration`. A NaN parses
+only when the header carries `paddingValue`. Refusal messages are structural
+sentences and never carry a header value, label, status or sample. The parser
+does not calibrate and does not apply `displayScaleMmPerS`, which the header
+carries raw.
+
+The view and grid helpers group. `WaveformView` carries `timeStart`,
+`timeSpan`, `amplitudeScale`, `amplitudeOffset`, per channel `visible` in
+header order and the optional `showGrid` and `lineWidth` style fields.
+`defaultWaveformView` is the difference-first full-duration fit, the neutral
+reset state with scale 1, offset 0, every channel visible, `showGrid` true and
+`lineWidth` 1, and refuses `waveform-skew` when the aggregate span is not
+finite positive. `columnExtremes` is the decimation primitive. A half-open
+column range returns the minimum and maximum finite sample indexes, ties keep
+the earliest index, a column with no finite sample returns the `[-1, -1]`
+sentinel, and an optional caller-owned `out` tuple is reset and returned by
+identity on every return path. `paperGridPx` and `timeGridPx` compute minor
+and major pitches in device pixels, null below the grid floor, into the
+optional caller-owned `WaveformGridPx` under the same identity rule.
+
+`prepareWaveform(ctx, samples, header)` validates the record against the
+schema, the counts and the time axis, then stores the per context preparation.
+`preflightWaveform` re-checks the view, the visibility list and every device
+geometry before any canvas operation and returns false for an unusable view,
+throwing `WaveformRecordError` only for a missing or mismatched preparation.
+`drawWaveform` runs that preflight, then paints the black background, the two
+grids, each visible channel's baseline, trace and pinned label, walking full
+resolution or decimating device columns through `columnExtremes` when the
+visible samples exceed twice the device width, and returns false when
+preflight refused. `readWaveformPoint` maps a device point to the visible channel owning
+that lane and returns the channel index, time, value and unit, or null. `caliperReadout`
+returns one channel's time and value deltas and unit, or null. Both return
+null for a non-finite point or an unusable view. The module does not calibrate
+and it does not touch the DOM.
+
 ## React binding
 
 `@ocelli/react` exports `OcelliViewport`, `useOcelliViewport` and
@@ -609,8 +655,11 @@ The example page measurement section calls `persistMeasurements`,
 the stored document and for the TID item. The TID line is the number
 `readTid1500` returns. Each button run starts a new annotation state, and undo of
 that one put is empty. A touch pointer down is `touch.start`. A mouse
-down is `pointer.down`. Metadata browser and preferences read
-unavailable. The metadata browser is F-249. Preferences are not built here:
+down is `pointer.down`. The metadata browser and preferences read
+unavailable in this demo. F-249 delivered the metadata browser page-local to
+the folder viewer, the Headers sheet over the displayed instance with its
+search, VM column, depth indentation and remote branch, and this demo panel
+has none. Preferences are not built here:
 F-205 keeps them page-local to the folder viewer in one versioned, validated
 schema, and this panel's preferences are retired by name. Secondary capture stays on the
 document panel. The section does not parse DICOM tags and it does not

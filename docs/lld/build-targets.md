@@ -1,6 +1,6 @@
 # Build targets
 
-**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249
+**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265
 **Last updated:** 2026-11-23
 
 The wasm build pipeline, the size budget, and the invariants that keep the
@@ -77,11 +77,27 @@ generated wasm-bindgen glue, and the floor lint walks the tree.
 budget. The recorded size has re-baselined twice since F-110's 16455-byte
 first measurement: F-202's approved decode-worker edges took it to 2204235
 bytes, measured on 2026-11-20, and F-249's metadata walk took it to the
-recorded 2410896 bytes, measured on 2026-11-21. Those edges reach
+recorded 2410896 bytes, measured on 2026-11-21. F-265's waveform stages add
+the two decode exports `waveform_staged` and `waveform_ptr`, which hand the
+staged WFM1 record's length and pointer to the decode worker, and the
+reader and writer they link are F-202's `ocelli-dicom` edge, so they add no
+crate to the recorded graph. Those edges reach
 `ocelli-dicom`, `ocelli-codec` and the image codecs, inside D-35's recorded
 allowlist, which `scripts/decode_graph_check.py` holds each wasm module's
 graph to. The default feature is `render-worker`. `canvas` and `session`
 compile only with that feature.
+
+F-265 adds the viewer's `POST /waveform` route beside `POST /preview`. It
+takes a raw Part 10 body or an `X-Ocelli-File` id, never both, reads the
+instance through `ocelli-dicom`'s waveform reader, and answers the WFM1
+record `packages/core/src/waveform.ts` parses. The route shares the preview
+route's body home and native decode schedule, so a waveform body waits on
+the same decode scheduler slot as a preview, one of the two decode workers,
+and a busy server answers the same 503.
+The page loads the shared parser through `GET /lib/ocelli-core/waveform.js`,
+whose `LIBRARY_FILES` closure in `examples/folder-viewer/src/serve.rs`
+gains the `waveform` entry, updated together with the `packages/core/src`
+export per that constant's own test.
 
 ### Builder paths and publication
 
@@ -1148,8 +1164,9 @@ input, and reads the real canvas bytes the drawn replies paint. It asserts
 the `X-Ocelli-Overlay-Bits` and `X-Ocelli-Shutter` reply headers, the
 bottom-right corner's absent-value and refusal notices, frame stepping on
 multi-frame overlays, the toggle in single and tile mode against the grey
-cache key, and the invert toggle's untouched mask byte. The remote worker
-rows wait for F-202. It is registered in the `viewer-browser` gate's module
+cache key, and the invert toggle's untouched mask byte. The remote route
+exists and applies no shutter or overlay yet, and F-247's remote half is
+carried to S49. It is registered in the `viewer-browser` gate's module
 list after `colour.mjs`.
 
 `examples/folder-viewer/tests/browser/one-to-one.mjs` is the F-204 browser

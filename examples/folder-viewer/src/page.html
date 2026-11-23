@@ -9357,9 +9357,12 @@ function finishClickDraft() {
 }
 
 // The spline body's type token, the picker's value. The Cardinal's scale
-// is settable and defaults 0.5.
+// is settable and defaults 0.5. A note that carries a token keeps it,
+// review D2, so the live Scale input is read only at placement and a
+// later edit re-measures at the scale the mark was drawn with.
 function splineTypeToken(note) {
-  const type = (note && note.splineType) || splineTypeChoice();
+  if (note && note.splineType) return note.splineType;
+  const type = splineTypeChoice();
   if (type === "cardinal") {
     const scale = Number(splineScaleInput.value);
     return Number.isFinite(scale) && scale > 0 ? "cardinal:" + scale : "cardinal";
@@ -9568,6 +9571,20 @@ async function splineGesture(vp, event) {
         ? flatToPoints(note.result.ring)
         : null;
       if (note.splineType !== "linear" && !evaluated) {
+        // Review D1, D4's ruling on the neighbouring B-spline branch:
+        // the refusal belongs to the spline the click targets. Without
+        // a ring the only target the page can judge is the control
+        // polygon, so refuse only when the click lies within the
+        // distance of a control point or an edge of the closed
+        // polygon, and otherwise let the loop reach the splines the
+        // click does target.
+        let onPolygon = core.nearestControlPointIndex(note.points, point, distance) >= 0;
+        for (let i = 0; !onPolygon && i < note.points.length; i++) {
+          const a = note.points[i];
+          const b = note.points[(i + 1) % note.points.length];
+          onPolygon = squaredDistanceToSegment(point, a, b) <= distance * distance;
+        }
+        if (!onPolygon) continue;
         status.textContent = "The spline's evaluated ring has not arrived, so the control point cannot be added yet.";
         return;
       }

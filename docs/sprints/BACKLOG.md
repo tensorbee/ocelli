@@ -64,7 +64,8 @@ print('sprints', len({x['sprint'] for x in s if x['sprint']}),
 _Counting rule. Each F-ID is counted exactly once, in the milestone it
 occupies. Phase 2 and Phase 3 rows carry no milestone and no sprint, they are
 tracked but unscheduled. F-202 to F-205 are Phase 1 and are now allocated to the M21
-showcase completion waves. F-285 is an unscheduled Phase 1 benchmark follow-up.
+showcase completion waves. F-285 is an unscheduled Phase 1 benchmark follow-up
+and F-288's measured comparison is scheduled in S49.
 Phase 2 and Phase 3 rows remain unscheduled._
 
 _HLD section 38 states Phase 1 grows from 382 to 397 engineer-weeks to carry
@@ -396,12 +397,12 @@ beside F-119.
 | F-271 | E38.63 | S48 | ICC PCS to sRGB inverse measured both ways: a D50 to linear sRGB matrix derived from the IEC 61966-2-1 primaries with Bradford adaptation compared with the printed-note inverse F-240 ships, both against Little CMS's transicc on every AC12 row, and the derived matrix adopted only if it is closer to Little CMS on every row, otherwise the measurement recorded and the printed matrix kept | Rust | 2w | F-240 | done |
 | F-272 | E2.8 | S47 | Oracle tests write nothing into the checkout: every produce.rs test that runs the producer when the reference run or the corpus is absent points its reference subset, candidate run and dispositions file at a per-process temporary directory, so cargo test never creates or overwrites tools/oracle/compare-out, with a test that fails if a test run changes that directory | Test | 1w | F-X021 | done |
 | F-273 | E38.64 | S48 | Reference scalar normalization for the equipped comparison: implement a reviewed scalar and upload route that preserves full-range signed values, then use that same declared route for pixel precheck and the complete timed protocol without changing the native pixel arithmetic or acceptance thresholds | All | 3w | F-216 | pending |
-| F-274 | E38.65 | S48 | Window link sends the numeric window: a linked viewport receives the source viewport's window centre and width, as cornerstone3D 5.8.2's VOI synchronizer sends them, instead of the index of a window in the file, so linked series whose files carry different windows show the same values | TS | 2w | F-209, F-245 | in-progress |
-| F-275 | E38.66 | S48 | Pooled series window after a file changes: when F-224 refuses a changed file in a series whose window F-227 pooled, the folder viewer applies one designed rule to that window, and the window is never recomputed from the refused file | All | 1w | F-224, F-227, F-245 | pending |
+| F-274 | E38.65 | S48 | Window link sends the numeric window: a linked viewport receives the source viewport's window centre and width, as cornerstone3D 5.8.2's VOI synchronizer sends them, instead of the index of a window in the file, so linked series whose files carry different windows show the same values | TS | 2w | F-209, F-245 | done |
+| F-275 | E38.66 | S48 | Pooled series window after a file changes: when F-224 refuses a changed file in a series whose window F-227 pooled, the folder viewer applies one designed rule to that window, and the window is never recomputed from the refused file | All | 1w | F-224, F-227, F-245 | done |
 | F-277 | E38.67 | S48 | Per-image auto window memory bounded: the full-frame allocation the folder viewer's local process makes for a per-image automatic window, outside the counted resident term, measured at the largest frame the viewer admits and then either counted in that term or bounded by a named limit with a test at the limit | Rust | 1w | F-227, F-216 | in-progress |
 | F-278 | E38.68 | S48 | Comparison page states what it is: the generator of docs/benchmarks/cornerstone-comparison.md writes that the figures are a synthetic controlled observation, with its date and host conditions, says the equipped acceptance is open, and writes each unavailable-cell bullet once | TS | 1w | F-273 | pending |
-| F-279 | E38.69 | S48 | S46 review hygiene: a linked region window drops its region label, colour region windowing uses the pinned luminance behavior, the palette ICC arm looks its profile up once, and ContentId refuses a sample shape that disagrees with the frame description | All | 1w | F-209, F-213, F-224, F-239, F-240, F-245 | in-progress |
-| F-280 | E38.70 | S48 | Viewer window has one owner: every folder viewer window setter, the pump, a preset, a drag, Reset, a linked copy, the region window and the series window, goes through one window change entry point that owns the latest choice, so a late reply never overwrites a newer window, with a real browser control per setter that holds the late request | All | 1w | F-208, F-209, F-213, F-227 | pending |
+| F-279 | E38.69 | S48 | S46 review hygiene: a linked region window drops its region label, colour region windowing uses the pinned luminance behavior, the palette ICC arm looks its profile up once, and ContentId refuses a sample shape that disagrees with the frame description | All | 1w | F-209, F-213, F-224, F-239, F-240, F-245 | done |
+| F-280 | E38.70 | S48 | Viewer window has one owner: every folder viewer window setter, the pump, a preset, a drag, Reset, a linked copy, the region window and the series window, goes through one window change entry point that owns the latest choice, so a late reply never overwrites a newer window, with a real browser control per setter that holds the late request | All | 1w | F-208, F-209, F-213, F-227 | done |
 | F-281 | E19.9 | S48 | Shipped wasm carries no build-machine path: the wasm package is built with --remap-path-prefix for the cargo registry, the toolchain and the checkout, so ocelli_wasm_bg.wasm holds no absolute path under the builder's home directory, proven by a scan of the built module for the home and registry prefixes, with the wasm size budget re-recorded | Build | 1w | F-266 | done |
 | F-282 | E19.10 | S48 | Dirt on one layer of a shared render target reaches every layer: when one viewport rendering into a texture shared with other viewports is redrawn, every viewport on that texture is redrawn in index order on the same frame, so a fresh slab is never wiped by a base layer that clears beneath it, with a fixture for each pass kind pairing | Rust | 1w | F-235 | done |
 | F-286 | E19.11 | - | Overlay alpha compositing on shared targets: when a SegOverlay pass renders into a texture shared with other viewports it draws with cornerstone 5.8.2's alpha composite, label 0 at opacity 0 and filled segments at the segment alpha times fillAlpha as labelmapActorStyle.js sets them, instead of replacing every texel of its grid including the background texels present_labelmap writes as (0, 0, 0, 0), reachable only when a production caller registers two viewports into one texture | Rust | 1w | F-282 | pending |
@@ -431,9 +432,9 @@ their actual viewer workflow and matrix evidence before completion.
 | F-245 | E38.40 | S48 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w | F-207, F-228, F-231, F-021 | in-progress |
 | F-246 | E38.41 | S49 | Nearest and linear display interpolation controls in the showcase | All | 3w | F-202, F-245, F-194 | pending |
 | F-247 | E38.42 | S48 | DICOM overlay planes and display shutters drawn in the showcase | All | 4w | F-202, F-245, F-193 | pending |
-| F-248 | E38.43 | S48 | Image and region histograms in the showcase | All | 3w | F-202, F-245, F-075, F-211 | pending |
-| F-249 | E38.44 | S48 | Searchable recursive metadata browser in the showcase | All | 4w | F-202, F-245, F-225 | pending |
-| F-250 | E38.45 | S48 | Metadata comparison and copy in the showcase | All | 2w | F-249 | pending |
+| F-248 | E38.43 | S48 | Image and region histograms in the showcase | All | 3w | F-202, F-245, F-075, F-211 | done |
+| F-249 | E38.44 | S48 | Searchable recursive metadata browser in the showcase | All | 4w | F-202, F-245, F-225 | done |
+| F-250 | E38.45 | S48 | Metadata comparison and copy in the showcase | All | 2w | F-249 | done |
 | F-251 | E38.46 | S49 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w | F-203, F-202, F-245, F-064, F-065, F-066 | pending |
 | F-252 | E38.47 | S49 | Patient-space linked cursor in the showcase | All | 3w | F-203, F-209, F-088 | pending |
 | F-253 | E38.48 | S49 | MIP, MinIP and average slab controls in the showcase | All | 4w | F-203, F-054 | pending |
@@ -446,12 +447,13 @@ their actual viewer workflow and matrix evidence before completion.
 | F-260 | E38.55 | S50 | Browser-owned DICOM conformance checks in the showcase | All | 4w | F-202, F-225, F-234 | pending |
 | F-261 | E38.56 | S49 | Fractional between-slice stack sampling in the showcase | All | 3w | F-203, F-246, F-051 | pending |
 | F-262 | E38.57 | S50 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w | F-202, F-203, F-204, F-205, F-245, F-246, F-247, F-248, F-249, F-250, F-251, F-252, F-253, F-254, F-255, F-256, F-257, F-258, F-259, F-260, F-261, F-263, F-283, F-284, F-264, F-241, F-242, F-265 | pending |
-| F-263 | E38.58 | S48 | Additional ROI tools and measurement document save/load in the showcase | All | 6w | F-245, F-202, F-211, F-215 | pending |
+| F-263 | E38.58 | S48 | Additional ROI tools and measurement document save/load in the showcase | All | 6w | F-245, F-202, F-211, F-215 | done |
 | F-264 | E38.59 | S49 | Segmentation editing and DICOM interchange in the showcase | All | 5w | F-251, F-263, F-284, F-080, F-095, F-096 | pending |
 | F-283 | E38.71 | S49 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | All | 5w | F-263, F-246, F-202, F-245 | pending |
 | F-284 | E38.72 | S49 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w | F-263, F-095 | pending |
-| F-265 | E38.60 | S48 | Bounded ECG waveform reading and display in the single showcase viewer | All | 6w | F-245, F-202, F-017 | in-progress |
+| F-265 | E38.60 | S48 | Bounded ECG waveform reading and display in the single showcase viewer | All | 6w | F-245, F-202, F-017 | done |
 | F-285 | E38.73 | - | ECG first draw benchmark subject and runner for the showcase | All | 2w | F-265 | pending |
+| F-288 | E38.74 | S49 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w | F-265 | pending |
 
 ### M14, Out-of-core volume streaming
 

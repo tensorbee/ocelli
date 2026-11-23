@@ -1,7 +1,7 @@
 # DICOM ingest
 
-**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245
-**Last updated:** 2026-11-11
+**F-IDs that contributed:** F-016, F-017, F-019, F-020, F-021, F-025, F-211, F-234, F-225, F-244, F-245, F-249, F-250, F-265
+**Last updated:** 2026-11-23
 
 `ocelli-dicom` owns the first ingest boundary. It accepts an in-memory DICOM
 Part 10 file, resolves its declared transfer syntax, and returns the complete
@@ -232,6 +232,107 @@ constructor.
 typed value for PS3.18 F.2.5. It retains total multiplicity and ordered null
 positions without weakening the existing value constructors. SQ nulls and
 binary carriers cannot use the wrapper.
+
+## The metadata row walk
+
+F-249 moves the Headers sheet's row walk into `ocelli-dicom`, in
+`crates/ocelli-dicom/src/metadata_rows.rs`, and the folder viewer's
+`POST /headers` route and the decode route both read it there. The walk is
+infallible over an already parsed object: every element yields a row, the
+caps become marker rows, and Pixel Data becomes a byte-count note, never
+bytes. The entry points are `metadata_rows` over a `DefaultDicomObject` and
+`metadata_rows_parsed` over a `ParsedDicom`. An object carries no record of
+the order its elements were read in, so only the parsed entry can emit the
+out-of-order notice. The decode route's
+`metadata_rows_parsed_with_pixel_lengths` takes a `PixelValueLengths` of
+`RecordedPixel` values, one per top-level pixel tag the stage-time edit
+emptied, so the sheet keeps the byte-count note the original value gave,
+with the derived value multiplicity PS3.5 6.4 gives an empty value versus
+any other binary value. A pixel tag inside a sequence item is never emptied
+and keeps its own value. The `metadata_rows_json` family renders the rows as
+the wire form.
+
+A row keeps the viewer's original four keys, tag, VR, keyword and value, and
+adds the per-VR value multiplicity of PS3.5 6.4 and 7.5, the nesting depth,
+the private creator, the `clipped` and `bulk` flags, and the kind
+discriminator `RowKind`. Stored text is clipped at `VALUE_CAP`, 1024
+characters per PS3.5 6.2, with a ` [truncated]` suffix. A binary value at or
+under `BULK_TEXT_CAP`, 64 bytes, keeps its stored spelling, and over it the
+row becomes a byte-count note. `MAX_HEADER_ROWS`, 4096 rows, is the row cap
+the walk shares with both routes.
+
+`RowKind` is `element` plus the marker and notice kinds, and markers and
+notices are detected by kind, never by value equality. `section` is the one
+marker before the file meta rows. `depth-cap` is the marker after the
+deepest element whose children were dropped at the sequence depth cap.
+`row-cap` is the one marker appended when the walk reached the row cap.
+`notice` covers a Specific Character Set declaration that was not applied as
+declared, a stored byte the set in force cannot decode, a character outside
+the repertoire of the character set in force, a character outside the
+default repertoire of the ten VRs PS3.5 6.2 limits, and the one notice with
+an empty tag before the data set's first row when the parse found tags out
+of order or repeated. Each sits at its own path.
+
+## The waveform reader
+
+F-265 adds the waveform reader beside the parse, in
+`crates/ocelli-dicom/src/waveform.rs`. `read_waveform(&DefaultDicomObject)`
+reads one admitted multiplex group into a calibrated `Waveform`, whose
+`WaveformHeader` carries the sampling frequency, the per-channel sample
+count, the group label, the sample interpretation and bits allocated, the
+optional display scale and padding value, and one `WaveformChannel` per
+Channel Definition Sequence item in file order. The samples are one
+channel-major `f32` vector, NaN reserved for padding. The reader refuses
+before it reads values, so any refusal returns before the record is
+constructed and there is no partial output.
+
+Admission is two sets. `is_waveform_storage` matches the reviewed set of
+sixteen waveform storage classes transcribed from
+`packages/core/src/tid2010.ts`. The display path admits the five of those
+that cornerstone3D 5.8.2's `isEcgInstance` admits. A SOP Class outside the
+five refuses `waveform-class`, naming only the public class UID, and a UID
+that is not a waveform storage class at all refuses with the same code so a
+caller can route on it. Ultrasound Waveform Storage is not in the reviewed
+set, so such an instance is never offered the route at all.
+
+The limits. The Waveform Sequence holds exactly one item, and zero or more than one
+refuse `waveform-groups`. The sample form is Waveform Sample Interpretation
+`SS` with Waveform Bits Allocated 16, and anything else refuses
+`waveform-interpretation`. The total sample count, channels times samples
+across the one group, is bounded by `WAVEFORM_MAX_SAMPLES`, 4,194,304, a
+design-plan value, and over it refuses `waveform-too-large`. Waveform Data
+shorter or longer than the declared count requires refuses
+`waveform-truncated` or `waveform-extra`. The channel count must match the
+Channel Definition item count, and an absent, zero or unreadable count
+refuses `waveform-channels` or `waveform-count`. Calibration has no quiet
+default: a required calibration attribute that is absent, a present value
+that is non-finite, or a calibrated result that cannot remain a finite `f32`
+refuses `waveform-calibration`. A sample whose bits above Waveform Bits
+Stored are not the sign extension of the value, per PS3.3 C.10.9.1.7 with
+the Waveform Padding Value compared first, refuses `waveform-sign-bits`.
+Waveform Data in OB under a big-endian transfer syntax refuses
+`waveform-vr`, because PS3.5 6.2 leaves the 16-bit word order undefined
+there. Both skew forms present refuses `waveform-skew`, as does any channel
+time axis value that is not finite.
+
+Every refusal carries a stable lowercase hyphenated code from the
+`waveform-` family, `WaveformError::code`, which the shell switches on:
+`waveform-record`, `waveform-class`, `waveform-groups`,
+`waveform-interpretation`, `waveform-channels`, `waveform-count`,
+`waveform-too-large`, `waveform-truncated`, `waveform-extra`,
+`waveform-frequency`, `waveform-skew`, `waveform-bits-stored`,
+`waveform-sign-bits`, `waveform-calibration` and `waveform-vr`. A variant
+carries only counts, tags and VR evidence, never an attribute value,
+instance identifier or input byte. The one variant that names an attribute
+value names only the public storage SOP Class UID.
+
+`write_waveform_record` is the shared native and decode-build WFM1 writer.
+The record is little-endian: the magic `WFM1`, a `u32` header length, the
+header JSON padded with spaces to a multiple of four and bounded at 65,536
+bytes, then the calibrated `f32` samples channel-major, the body offset
+aligned to four. A local caller supplies no parse count. A decode caller
+supplies its actual positive parse count, which rides the header as
+`parseCount`.
 
 ## Conformance report
 

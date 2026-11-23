@@ -1,7 +1,7 @@
 # Series open
 
-**F-IDs that contributed:** F-192, F-214
-**Last updated:** 2026-11-10
+**F-IDs that contributed:** F-192, F-214, F-280
+**Last updated:** 2026-11-23
 
 `assemble_display` orders a bag of already parsed frames into display groups. It does not build a volume and it does not scan a directory.
 

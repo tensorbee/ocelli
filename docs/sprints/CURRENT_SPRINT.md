@@ -7,26 +7,26 @@
 
 | F-ID | Epic ref | Story | Layer | Est | Status |
 |------|----------|-------|-------|-----|--------|
-| F-202 | E38.12 | Worker decode and owned frame render in the single showcase viewer | All | 6w | in-progress |
-| F-241 | E4.11 | DICOM video in the folder viewer and @ocelli/core | All | 12w | in-progress |
-| F-242 | E4.12 | MPEG-2 video decoded in Rust | All | 8w | pending |
-| F-245 | E38.40 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w | in-progress |
+| F-202 | E38.12 | Worker decode and owned frame render in the single showcase viewer | All | 6w | carried |
+| F-241 | E4.11 | DICOM video in the folder viewer and @ocelli/core | All | 12w | carried |
+| F-242 | E4.12 | MPEG-2 video decoded in Rust | All | 8w | carried |
+| F-245 | E38.40 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w | carried |
 | F-246 | E38.41 | Nearest and linear display interpolation controls in the showcase | All | 3w | carried |
-| F-247 | E38.42 | DICOM overlay planes and display shutters drawn in the showcase | All | 4w | pending |
-| F-248 | E38.43 | Image and region histograms in the showcase | All | 3w | pending |
-| F-249 | E38.44 | Searchable recursive metadata browser in the showcase | All | 4w | pending |
-| F-250 | E38.45 | Metadata comparison and copy in the showcase | All | 2w | pending |
-| F-263 | E38.58 | Additional ROI tools and measurement document save/load in the showcase | All | 6w | pending |
-| F-265 | E38.60 | Bounded ECG waveform reading and display in the single showcase viewer | All | 6w | in-progress |
-| F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | Rust | 3w | in-progress |
+| F-247 | E38.42 | DICOM overlay planes and display shutters drawn in the showcase | All | 4w | carried |
+| F-248 | E38.43 | Image and region histograms in the showcase | All | 3w | done |
+| F-249 | E38.44 | Searchable recursive metadata browser in the showcase | All | 4w | done |
+| F-250 | E38.45 | Metadata comparison and copy in the showcase | All | 2w | done |
+| F-263 | E38.58 | Additional ROI tools and measurement document save/load in the showcase | All | 6w | done |
+| F-265 | E38.60 | Bounded ECG waveform reading and display in the single showcase viewer | All | 6w | done |
+| F-270 | E4.15 | JPEG 2000 irreversible decode within a measured bound of OpenJPEG | Rust | 3w | carried |
 | F-271 | E38.63 | ICC PCS to sRGB inverse measured both ways | Rust | 2w | done |
 | F-273 | E38.64 | Reference scalar normalization for the equipped comparison | All | 3w | carried |
-| F-274 | E38.65 | Window link sends the numeric window | TS | 2w | in-progress |
-| F-275 | E38.66 | Pooled series window after a file changes | All | 1w | pending |
-| F-277 | E38.67 | Per-image auto window memory bounded | Rust | 1w | in-progress |
+| F-274 | E38.65 | Window link sends the numeric window | TS | 2w | done |
+| F-275 | E38.66 | Pooled series window after a file changes | All | 1w | done |
+| F-277 | E38.67 | Per-image auto window memory bounded | Rust | 1w | carried |
 | F-278 | E38.68 | Comparison page states what it is | TS | 1w | carried |
-| F-279 | E38.69 | S46 review hygiene | All | 1w | in-progress |
-| F-280 | E38.70 | Viewer window has one owner | All | 1w | pending |
+| F-279 | E38.69 | S46 review hygiene | All | 1w | done |
+| F-280 | E38.70 | Viewer window has one owner | All | 1w | done |
 | F-281 | E19.9 | Shipped wasm carries no build-machine path | Build | 1w | done |
 | F-282 | E19.10 | Dirt on one layer of a shared render target reaches every layer | Rust | 1w | done |
 
@@ -153,6 +153,52 @@ Browser and GPU work remain serialized.
   Its approved design remains preserved, but this sprint cannot implement
   or accept it before the operator-held dependency resumes.
 - **F-246** Carried to S49 by operator ruling of 2026-11-20 with its re-approved plan, digest 54755826. Its six-measurement baseline is taken first in S49 on an idle host, and no restriction is lifted.
+- **F-202** Carried to S49 by the operator closing S48 with the ready set.
+  Remote DICOMweb display through the browser decode and render workers is
+  integrated, but the whole-sprint review found AC8, AC13, AC16, AC19, AC21,
+  AC22, AC23, AC25, AC26, AC28 and aspect obligation 8 open. The remote route
+  tests and AC25's test arming do not exist yet, and the decode module's size
+  record has no accept path, gzip ceiling or history chain, which AC11 asks
+  for. No display shutter or overlay plane is applied, and every remote frame
+  says so on screen until F-247's remote half lands.
+- **F-241** Carried to S49 by the operator closing S48 with the ready set.
+  DICOM video is integrated in the folder viewer and `@ocelli/core`, with the
+  whole-sprint review finding AC18, AC22, AC24 and AC27 open beside partial
+  rows, the Safari evidence and the deferred measurements. F-242 depends on
+  this story.
+- **F-242** Carried to S49 by the operator closing S48 with the ready set.
+  The decoder, both native and browser playback, the lazy MPEG-2 module and
+  MONOCHROME2 are integrated and reviewed slice by slice, but the whole-sprint
+  review found the story incomplete. AC9 needs its independent ffmpeg
+  comparison harness, AC7 needs native frame-code reads from the six MPEG-2
+  corpus clips, AC5 records limits rather than measured IEEE 1180 values, and
+  AC14's reconciliation against the in-force H.262 edition is open. AC13
+  measures `pkg-video` at 3,087,206 bytes against a recorded 2,943,774 and a
+  3,090,962 ceiling with the growth unattributed by symbol, and AC16 to AC18
+  stay deferred by the operator with the bench subject and 300-frame clips
+  not yet existing. F-241 is not done, and S49 opens with a further clean
+  review pass covering the last fix rounds verified only by mutation and by
+  the browser suite. A MONOCHROME2 MPEG-2 file does not paint in the folder
+  viewer, because the page refuses a one-channel video reply, and no browser
+  suite opens that corpus row.
+- **F-245** Carried to S49 by the operator closing S48 with the ready set.
+  The S48 whole-sprint review found AC8 open, with its prepared inputs now
+  empty, and AC7 regressed in `README.md` until the S48 docs round corrected
+  it. AC8 needs an idle host.
+- **F-247** Carried to S49 by the operator closing S48 with the ready set,
+  and only the remote half is carried. The local half is integrated, while
+  AC12, AC14, AC15, AC19 and AC24, the remote rows, are open and wait on
+  F-202's remote route. Until they land every remote frame states that its
+  shutter or overlay is not applied.
+- **F-270** Carried to S49 by the operator closing S48 with the ready set.
+  Its AC12 acceptance needs a quiet host.
+- **F-277** Carried to S49 by the operator closing S48 with the ready set.
+  No F-277 code is in the S48 tree. The product prototype under /private/tmp
+  no longer exists and its code restarts from the plan, while the amended
+  benchmark instrument reviewed clean in instrument pass 5 is kept on branch
+  work/f-277-instrument for S49 to resume, and the plan carries the approved
+  measurement-sequence amendment. Its baseline measurement was deferred by the
+  operator with every performance and memory acquisition.
 
 ## Coordination continuation, 2026-11-18
 

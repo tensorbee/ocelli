@@ -6364,6 +6364,25 @@
         "F-281"
       ],
       "notes": "Filed from the approved F-281 round-2 D2 coordinator action. Existing main-invoking pins probes declare no toolchain although their vendor check invokes cargo tree and rustc. Preserve the new toolchain-free scan probe. Choosing deep classification or a named omission requires the follow-up design, not a gate weakening in F-281. One week is provisional and unmeasured. Unscheduled, with no change to S48 or the agreed 39w S49 allocation."
+    },
+    {
+      "fid": "F-288",
+      "eid": "E38.74",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "depends_eids": [
+        "E38.60"
+      ],
+      "story": "Measured cornerstone comparison of ECG waveform viewing in the showcase",
+      "sprint": "S49",
+      "weeks": 1,
+      "layer": "All",
+      "milestone": "M21",
+      "depends_fids": [
+        "F-265"
+      ],
+      "notes": "Operator carried F-265 AC26's measured cornerstone comparison to its own follow-up on 2026-11-23. Measure cornerstone3D 5.8.2's ECG viewport on the F-265 synthetic records against the showcase and record the named differences. F-285's first draw benchmark is separate. Estimate is provisional. The operator scheduled it in S49 on 2026-11-23."
     }
   ]
 }
