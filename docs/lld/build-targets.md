@@ -125,12 +125,16 @@ column under the canonical namespace.
 `scripts/pin_and_size_check.py --scan-wasm-paths` discovers every `pkg*`
 directory beneath `crates/ocelli-wasm` that contains a recursive `.wasm`
 file and scans every file in each discovered directory. Render `pkg` and
-`pkg-decode` outputs are required. An optional output such as `pkg-video`
-is scanned when present and is quiet when absent. A later video build arm
-must call the shared remap helper and prove its own built artifacts and
-retained video size record when F-241 integrates. Discovery does not imply
-that the foreign video build arm has already landed. The operator's
-separate lazy video module decision remains in force.
+`pkg-decode` outputs are required. The video build arm has landed as
+`bin/ocelli.sh wasm-video`, which calls the shared remap helper, builds
+`pkg-video` with the video-worker feature and is judged against its
+recorded video size record, and the lazy MPEG-2 arm has landed as
+`bin/ocelli.sh wasm-mpeg2`, which builds `pkg-mpeg2` the same way against
+its own record. Both outputs are optional: they are scanned when present
+and quiet when absent, but a present `pkg-video` or `pkg-mpeg2` directory
+without a `.wasm` is refused by name and names the build arm to run
+first, never passed over quietly. The operator's separate lazy video
+module decision remains in force.
 
 The current package contract refuses configured and resolved HOME and
 cargo-home spellings, known rustc-source and checkout prefixes, and the generic
@@ -559,7 +563,6 @@ first measurement would be either meaningless or immediately wrong.
 wasm-pack 0.15.0 and wasm-opt 125. The unchanged 5 percent tolerance gives
 a 2,317,649 byte ceiling. The reviewed implementation's actual release
 rebuilds preserve the same artifact bytes after the path-identity repairs.
-The decode module is 16,318 bytes under its unchanged 16,455 byte record.
 
 The render record's total growth from F-050's 2,151,196 bytes is 56,089.
 On the same implementation base, accumulated tree growth contributes

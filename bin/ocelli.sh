@@ -831,9 +831,9 @@ case "$command" in
     }
     # F-241, AC21's third module. The video worker is loaded only when a
     # video is opened. It is the render surface beside the decoder, so the
-    # feature implies render-worker, and its size budget is recorded in
-    # ci/wasm-video-size.json from its first measurement. Release, same
-    # profile.
+    # feature implies render-worker, and its size budget is the recorded
+    # measurement in ci/wasm-video-size.json, re-baselined only by
+    # --accept-video. Release, same profile.
     #
     # F-241, the phase 2 review's ruling. The WebCodecs bindings the bridge
     # names sit behind the `web_sys_unstable_apis` cfg in web-sys, and that

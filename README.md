@@ -744,8 +744,10 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
     mark's own samples. A window change moves the band. Nothing but a frame
     or mark change moves the bars. A colour image, a frame or
     region where every sample is a padding value, an image above the 4096 by
-    4096 sample walk limit, and a remote frame each refuse by name in the
-    note line, and a remote frame sends no request at all. The panel asks
+    4096 sample walk limit, a local waveform, and a remote frame each refuse
+    by name in the note line, and a remote frame sends no request at all. A
+    local waveform also clears the panel, and its note reads "Not available
+    on a waveform." The panel asks
     once the frame has settled, after scrubbing, and never asks twice for
     the same frame and mark.
 
@@ -799,7 +801,9 @@ cargo build --release -p ocelli-folder-viewer
 ## Use the library
 
 Rust crates own parsing and pixel arithmetic. Image codecs decode in Rust,
-and video uses the browser's `VideoDecoder` in a worker. The TypeScript
+H.264 and HEVC video use the browser's `VideoDecoder` in a worker, and
+MPEG-2 decodes in Rust, in `@ocelli/core` inside the separate MPEG-2
+module. The TypeScript
 packages are the shell a page embeds. Nothing here is published yet. Depend on
 the crates by path inside this workspace.
 

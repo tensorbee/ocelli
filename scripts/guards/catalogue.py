@@ -1076,6 +1076,21 @@ def _widen_video_tolerance(box: Sandbox) -> None:
                    '"tolerance": 0.05', '"tolerance": 0.5')
 
 
+def _disagree_video_ceiling(box: Sandbox) -> None:
+    _healthy_decode_package(box)
+    # Read from the record rather than written here, the way
+    # _oversize_decode_wasm does: the tracked bytes are the measured ones
+    # and change at every re-baseline, so a hard-coded stored ceiling
+    # would stop disagreeing after the next one. One byte below the
+    # ceiling the checker itself computes makes the stored copy the only
+    # refusal in the output, because the module is far under it.
+    record = json.loads(box.read("ci/wasm-video-size.json"))
+    ceiling = int(record["bytes"] * (1 + record["tolerance"]))
+    record["ceiling_bytes"] = ceiling - 1
+    box.write("ci/wasm-video-size.json",
+              json.dumps(record, indent=2) + "\n")
+
+
 def _healthy_mpeg2_package(box: Sandbox, *, mpeg2_bytes: int = 1000,
                            bindings: str | None = None) -> None:
     """An mpeg2 module under its recorded ceiling with the bridge exports.
@@ -10681,7 +10696,9 @@ GUARDS: tuple[Guard, ...] = (
                 "decode binding file that drops a panic export or names the "
                 "canvas, and, for F-241's third module, a video module over "
                 "its recorded ceiling, a video size record whose tolerance "
-                "is not the shared 5 percent, an absent video record, or a "
+                "is not the shared 5 percent, a video size record whose "
+                "stored ceiling_bytes disagrees with its own bytes and "
+                "tolerance, an absent video record, or a "
                 "video binding file that drops a bridge export. "
                 "For openjph-core under D-22 and D-31: a changed, absent or "
                 "unrecorded published file outside the two recorded patch "
@@ -10930,6 +10947,15 @@ GUARDS: tuple[Guard, ...] = (
                        "is the shared 5 percent like the render and decode "
                        "ones, so a widened video tolerance alone is a "
                        "failure and not a quiet raise of one budget."),
+            Probe("pins.video-ceiling-bytes", _disagree_video_ceiling,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "video size record's ceiling_bytes is",
+                  note="S48 review S1. ceiling_bytes is a derived copy of "
+                       "the ceiling the checker computes from bytes and "
+                       "tolerance, so a record whose stored copy "
+                       "disagrees is refused instead of drifting silently "
+                       "beside the computed one."),
             Probe("pins.mpeg2-size-ceiling", _oversize_mpeg2_wasm,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),

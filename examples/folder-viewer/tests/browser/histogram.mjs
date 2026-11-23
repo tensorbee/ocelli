@@ -162,6 +162,26 @@
 //            must not act, the plan's "displayed in the active viewport".
 //            A page without the active-cell guard clears cell 1's graph
 //            and writes the remote sentence over its local image.
+//   localwf  the S48 whole-sprint review's D1. A local ECG series takes the
+//            active cell twice: the row is clicked while the CT graph
+//            stands, and in a 2 by 1 layout the active cell moves onto a
+//            waveform cell. A waveform commits no grey, so the drawn gate
+//            never opens for it and a page without the local refusal keeps
+//            the CT's bars, band and caption standing beside the ECG with
+//            an empty note. Both triggers must bump the generation, clear
+//            both canvases and the caption, write the exact sentence
+//            "Not available on a waveform." to #histogram-note, send no
+//            POST /histogram, and re-arm: the CT's graph returns when the
+//            reader goes back.
+//   sameframe the S48 whole-sprint review's D2. One series in two cells on
+//            one frame at two presets shares the histogram token, so the
+//            schedule returns on the committed token and no cell draws.
+//            Only a band repaint on that early return moves the band to
+//            the newly active cell's window. The bars are windowless and
+//            stay, and no POST /histogram goes out. Frame 0's span 2 clips
+//            both presets' edges to the canvas boundary, so the case runs
+//            on frame 1, whose span 150 keeps the two band attributes
+//            apart.
 //
 // The files are written by this script into temporary folders, carry no
 // patient attributes, and are removed afterwards. Each observation starts
@@ -444,6 +464,15 @@ function writeMain(folder) {
     photometric: "MIXED",
     modality: "OT",
   }));
+}
+
+/** The waveform folder: the main series beside one local ECG series. */
+function writeWaveform(folder) {
+  writeMain(folder);
+  // The remote observation's ECG instance doubles as the local one. The
+  // folder route reads the same Part 10 object the DICOMweb route serves,
+  // so one builder covers both routes.
+  writeFileSync(join(folder, "ecg.dcm"), waveformInstance());
 }
 
 /** The band folder: the caption fixture and six band fixtures. */
@@ -949,6 +978,7 @@ const TOO_LARGE_REGION = "This region is larger than the 4096 by 4096 sample wal
 const COLOUR_NOTE = "Histograms are available on monochrome images. This image is colour.";
 const FAULT_NOTE = "This image cannot be drawn, so there is no histogram.";
 const REMOTE_NOTE = "Histograms are not available on the remote frame.";
+const WAVEFORM_NOTE = "Not available on a waveform.";
 const REMOTE_SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
 const REMOTE_STUDY = "2.25.248901";
 const REMOTE_SERIES = "2.25.248902";
@@ -1904,6 +1934,130 @@ async function observeWaveformRemote(url, chromium, folder) {
 }
 
 // ---------------------------------------------------------------------------
+// The local waveform: the panel refuses it like the remote frame. S48
+// whole-sprint review, D1. A waveform commits no grey, so the drawn gate
+// never opens for it and a page without the local refusal leaves the
+// previous image's graph, band and caption standing beside the waveform
+// with an empty note, on the series click and again when the active cell
+// moves onto the waveform cell.
+
+async function observeWaveformLocal(url, chromium, folder) {
+  return withBrowser(chromium, async (browser) => {
+    const view = await observedPage(browser, url, folder);
+    const { page, seen } = view;
+    const generation = () => page.evaluate(() => histogram.generation);
+    // A local graph first: the scroll series' frame 0 commits and asks.
+    const local = await waitForGraph(page);
+    if (local.caption !== FRAME0_CAPTION) throw new Error(`the local caption read ${local.caption}`);
+    if (local.note !== "") throw new Error(`the first graph kept a note ${local.note}`);
+    // Trigger 1, the series click. The ECG row loads while the CT graph
+    // stands. The refusal runs inside the click's own schedule, and the
+    // waveform display that follows must not resurrect the graph.
+    const before = seen.requests;
+    const g0 = await generation();
+    await page.locator("#series-list button", { hasText: "Histogram waveform synthetic" }).click();
+    await page.waitForFunction(() => Boolean(activeViewport() && activeViewport().signalDisplayed));
+    const refused = await page.evaluate(panelState);
+    if (refused.note !== WAVEFORM_NOTE) throw new Error(`the waveform note read ${refused.note}`);
+    if (refused.counts !== "" || refused.caption !== "" || refused.band !== "") {
+      throw new Error("the waveform series click kept the CT graph");
+    }
+    if ((await generation()) <= g0) throw new Error("the waveform series click did not bump the panel generation");
+    await panelSettled(page);
+    if (seen.requests !== before) throw new Error(`the waveform series click sent ${seen.requests - before} histogram asks`);
+    // The CT returns and its graph re-asks, the re-arm the generation bump
+    // promises.
+    await page.locator("#series-list button", { hasText: "#1" }).click();
+    const restored = await waitForGraph(page, refused);
+    if (restored.caption !== FRAME0_CAPTION) throw new Error(`the restored caption read ${restored.caption}`);
+    if (restored.note !== "") throw new Error(`the restored graph kept the refusal note ${restored.note}`);
+    // Trigger 2, the active cell. Cell 1 takes the ECG, cell 0 keeps the CT
+    // with its graph, and moving the active cell onto the waveform cell
+    // runs the same clear-and-refuse and sends nothing.
+    await page.evaluate(() => setLayout(2, 1));
+    await page.waitForFunction(() => Boolean(viewports[1] && viewports[1].imageWidth));
+    await page.evaluate(() => setActive(1));
+    await page.locator("#series-list button", { hasText: "Histogram waveform synthetic" }).click();
+    await page.waitForFunction(() => Boolean(viewports[1] && viewports[1].signalDisplayed));
+    await page.evaluate(() => setActive(0));
+    const cell0 = await waitForGraph(page);
+    if (cell0.caption !== FRAME0_CAPTION) throw new Error(`cell 0's caption read ${cell0.caption}`);
+    const reqA = seen.requests;
+    const g1 = await generation();
+    await page.evaluate(() => setActive(1));
+    const switched = await page.evaluate(panelState);
+    if (switched.note !== WAVEFORM_NOTE) throw new Error(`the cell switch note read ${switched.note}`);
+    if (switched.counts !== "" || switched.caption !== "" || switched.band !== "") {
+      throw new Error("the cell switch kept the previous cell's graph");
+    }
+    if ((await generation()) <= g1) throw new Error("the cell switch did not bump the panel generation");
+    await panelSettled(page);
+    if (seen.requests !== reqA) throw new Error("the cell switch sent an ask");
+    await page.close();
+    return { refused, switched };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// The band follows the active cell's window when the token deduplicates.
+// S48 whole-sprint review, D2. One series in two cells on one frame shares
+// the histogram token, so the schedule returns on the committed token and
+// no cell draws. Only a band repaint on that early return moves the band to
+// the newly active cell's window.
+
+async function observeSameFrame(url, chromium, folder) {
+  return withBrowser(chromium, async (browser) => {
+    const view = await observedPage(browser, url, folder);
+    const { page, seen } = view;
+    // Frame 0's graph commits, then the scrub moves the page to frame 1,
+    // whose span 150 keeps the Lung and Soft tissue band attributes apart.
+    // Frame 0's span 2 clips both presets' edges to the canvas boundary,
+    // where the two band attributes would read equal.
+    const first = await waitForGraph(page);
+    if (first.caption !== FRAME0_CAPTION) throw new Error(`the first caption read ${first.caption}`);
+    await page.keyboard.press("ArrowDown");
+    const frame1 = await waitForGraph(page, first);
+    if (frame1.caption !== FRAME1_CAPTION) throw new Error(`frame 1's caption read ${frame1.caption}`);
+    // The same series in both cells on the same slice, the window link off
+    // by default. Lung in cell 0, Soft tissue in cell 1.
+    await page.evaluate(() => setLayout(2, 1));
+    await page.waitForFunction(() => Boolean(viewports[1] && viewports[1].imageWidth));
+    await page.evaluate(() => setActive(1));
+    await page.locator("#series-list button", { hasText: "#1" }).click();
+    await page.waitForFunction(() => {
+      const vp = viewports[1];
+      const image = currentImage(vp);
+      return Boolean(vp && vp.drawnKey && image && image.frame === 1 && vp.drawnKey === noteKey(image));
+    });
+    const counts = await page.evaluate(panelState);
+    if (counts.counts !== frame1.counts) throw new Error("cell 1's bars are not frame 1's");
+    await page.locator('.cell[data-cell="0"]').click();
+    await page.keyboard.press("2");
+    await page.waitForFunction(() => (viewports[0].dom.cell.querySelector(".overlay.br").textContent || "").includes("Lung"));
+    const lungBand = (await page.evaluate(panelState)).band;
+    if (!lungBand) throw new Error("cell 0's Lung preset drew no band");
+    await page.locator('.cell[data-cell="1"]').click();
+    await page.keyboard.press("1");
+    await page.waitForFunction(() => (viewports[1].dom.cell.querySelector(".overlay.br").textContent || "").includes("Soft tissue"));
+    const soft = await page.evaluate(panelState);
+    if (!soft.band || soft.band === lungBand) throw new Error(`the Soft tissue band read ${soft.band}, Lung's read ${lungBand}`);
+    // The switch. The token is the file id, the frame, the mark and the
+    // generation, so it equals the committed one and the schedule returns
+    // on it. The band must move to cell 0's Lung edges, the bars must stay,
+    // and no ask may go out.
+    const before = seen.requests;
+    await page.locator('.cell[data-cell="0"]').click();
+    const switched = await page.evaluate(panelState);
+    if (switched.band !== lungBand) throw new Error(`the switch kept cell 1's band ${switched.band}, wanted cell 0's ${lungBand}`);
+    if (switched.counts !== soft.counts) throw new Error("the switch changed the bars");
+    await panelSettled(page);
+    if (seen.requests !== before) throw new Error(`the switch sent ${seen.requests - before} histogram asks`);
+    await page.close();
+    return { lungBand, softBand: soft.band, counts: soft.counts, switched, asks: seen.requests - before };
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Problems.
 
 export function mainProblems(seen) {
@@ -1919,6 +2073,14 @@ export function mainProblems(seen) {
   if (!seen.waveformRemote || !seen.waveformRemote.after || seen.waveformRemote.after.note !== ""
     || !seen.waveformRemote.after.counts) {
     problems.push("the waveform re-layout into the inactive cell did not leave the active cell's graph standing");
+  }
+  if (!seen.waveformLocal || seen.waveformLocal.refused.note !== WAVEFORM_NOTE || seen.waveformLocal.refused.counts !== ""
+    || seen.waveformLocal.switched.note !== WAVEFORM_NOTE || seen.waveformLocal.switched.counts !== "") {
+    problems.push("the local waveform did not clear and refuse by name on the series click and the cell switch");
+  }
+  if (!seen.sameFrame || !seen.sameFrame.switched || seen.sameFrame.switched.band !== seen.sameFrame.lungBand
+    || seen.sameFrame.switched.counts !== seen.sameFrame.counts || seen.sameFrame.asks !== 0) {
+    problems.push("the active-cell switch between two cells on one frame did not move the band to the new cell's window without an ask");
   }
   if (!seen.hide || typeof seen.hide.after !== "number" || typeof seen.hide.before !== "number") {
     problems.push("the pagehide observation did not run");
@@ -1942,6 +2104,7 @@ async function main() {
   const remoteFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-remote-"));
   const hideGoneFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-hide-gone-"));
   const hideKeptFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-hide-kept-"));
+  const waveformFolder = mkdtempSync(join(tmpdir(), "ocelli-f248-waveform-"));
   // The remote frame's synthetic DICOMweb upstream. The viewer is pinned to
   // a port chosen before the upstream starts, because the upstream's CORS
   // origin is that viewer origin, and startViewer reads it from the env.
@@ -1968,7 +2131,9 @@ async function main() {
     writeMain(remoteFolder);
     writeHideGone(hideGoneFolder);
     writeHideKept(hideKeptFolder);
+    writeWaveform(waveformFolder);
     seen.main = await withViewer(binary, {}, (holder) => observeMain(holder.server.url, chromium, mainFolder));
+    seen.sameFrame = await withViewer(binary, {}, (holder) => observeSameFrame(holder.server.url, chromium, mainFolder));
     seen.band = await withViewer(binary, {}, (holder) => observeBand(holder.server.url, chromium, bandFolder));
     seen.big = await withViewer(binary, {}, (holder) => observeBig(holder.server.url, chromium, bigFolder));
     seen.free = await withViewer(binary, {}, (holder) => observeFree(holder.server.url, chromium, freeFolder));
@@ -1983,8 +2148,9 @@ async function main() {
       OCELLI_VIEWER_STUDIES_SERVICE_URL: waveformUpstream.url,
       OCELLI_VIEWER_WADO_URI_URL: `${waveformUpstream.url}/wado`,
     }, (holder) => observeWaveformRemote(holder.server.url, chromium, mainFolder));
+    seen.waveformLocal = await withViewer(binary, {}, (holder) => observeWaveformLocal(holder.server.url, chromium, waveformFolder));
   } finally {
-    for (const dir of [mainFolder, bandFolder, bigFolder, freeFolder, remoteFolder, hideGoneFolder, hideKeptFolder]) {
+    for (const dir of [mainFolder, bandFolder, bigFolder, freeFolder, remoteFolder, hideGoneFolder, hideKeptFolder, waveformFolder]) {
       rmSync(dir, { recursive: true, force: true });
     }
     await upstream.close().catch(() => {});
@@ -2004,13 +2170,15 @@ async function main() {
   console.log(`hide: pagehide left ${seen.hide.after} files and frames held, the second page's ${seen.hide.before}; the held reply's 410 left ${seen.hide.held.after}`);
   console.log(`remote: ${seen.remote.shown.note}`);
   console.log(`waveform relayout: ${seen.waveformRemote.after.note === "" && seen.waveformRemote.after.counts ? "the active cell's graph stood" : "cleared"}`);
+  console.log(`local waveform: click note ${seen.waveformLocal.refused.note}, switch note ${seen.waveformLocal.switched.note}`);
+  console.log(`same frame switch: band ${seen.sameFrame.switched.band}, asks ${seen.sameFrame.asks}`);
   const problems = mainProblems(seen);
   if (problems.length) {
     for (const problem of problems) console.error(problem);
     process.exitCode = 1;
     return;
   }
-  console.log("the histogram panel follows the frame, the selection, the cell and the series, refuses by name, clears and re-arms across the remote frame, draws the window band over unchanged bars, and posts nothing after the page's pagehide");
+  console.log("the histogram panel follows the frame, the selection, the cell and the series, refuses by name across the remote frame, the local waveform and the colour and fault paths, clears and re-arms, draws the window band over unchanged bars and moves it with the active cell on a shared frame, and posts nothing after the page's pagehide");
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

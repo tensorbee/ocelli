@@ -838,8 +838,8 @@ def check_video_exports(pkg: Path, label: str = "video",
 def check_video_size() -> list[str]:
     """F-241's third module, AC21's branch past the render tolerance.
 
-    The budget is the first measurement of the video worker, recorded when
-    the module first built. It is never edited by hand.
+    The budget is the recorded measurement in ci/wasm-video-size.json,
+    re-baselined only by --accept-video.
     """
     size = wasm_bytes(VIDEO_PKG)
     if size is None:
@@ -867,6 +867,17 @@ def check_video_size() -> list[str]:
             f"re-baseline the video module with --accept-video and record "
             f"why in the design plan. The render budget is a different "
             f"record and is never re-baselined for a video overrun.")
+    # S48 review S1. ceiling_bytes is a derived copy of this same
+    # computation, not an authority, so a record whose stored copy
+    # disagrees is refused instead of drifting silently beside the
+    # ceiling this function computes.
+    recorded_ceiling = recorded.get("ceiling_bytes")
+    if recorded_ceiling is not None and recorded_ceiling != ceiling:
+        problems.append(
+            f"video size record's ceiling_bytes is {recorded_ceiling:,}, "
+            f"not the computed ceiling {ceiling:,} ({tolerance:.0%} above "
+            f"the {baseline:,} byte baseline). Re-record with "
+            f"--accept-video.")
     problems.extend(check_video_exports(VIDEO_PKG))
     return problems
 
@@ -876,19 +887,67 @@ def accept_video_budget() -> list[str]:
 
     D7's accept path: the video record is written from `pkg-video` and
     nothing else is touched. The render and decode budgets are different
-    records and are never written here.
+    records and are never written here. S48 review S1: the prior record
+    is carried into `previous_record` in full. S48 review D1: the accept
+    carries only `measured_history` forward and appends the outgoing
+    measurement to it, skipping the append when the last history entry
+    already holds the outgoing bytes and sha256, and `artifact_sha256`
+    is the digest of the new module, so every top-level key describes
+    the new artefact and nothing of the old record's provenance is
+    copied beside the new bytes.
+    `ceiling_bytes` is recomputed from the new measurement so it cannot
+    disagree with the ceiling `check_video_size` computes.
     """
     size = wasm_bytes(VIDEO_PKG)
     if size is None:
         return [f"no .wasm found under {VIDEO_PKG.relative_to(ROOT)}. "
                 f"Run `bin/ocelli.sh wasm-video` first."]
+    # The digest is taken from the same module `wasm_bytes` measured: the
+    # largest .wasm in the package, so a stray second module cannot make
+    # the record's hash and its byte count disagree.
+    modules = sorted(VIDEO_PKG.glob("*.wasm"))
+    module = max(modules, key=lambda m: m.stat().st_size)
+    # The one record key an accept carries over. S48 review S1: the
+    # approved F-241 amendment composed the video record's history by
+    # hand, so the accept preserves that chain instead of deleting it,
+    # the way accept_mpeg2_budget keeps the record's cause. S48 review
+    # D1: measured_history is the only key the new record inherits,
+    # because every other top-level key certifies the new measurement
+    # alone. The old record as a whole survives under `previous_record`,
+    # and the outgoing measurement joins the history as its newest
+    # entry, with the hash it certified while it was current.
+    history: list = []
+    previous = None
+    if VIDEO_BUDGET.exists():
+        previous = json.loads(VIDEO_BUDGET.read_text())
+        history = list(previous.get("measured_history", []))
+        if "bytes" in previous:
+            outgoing: dict = {"bytes": previous["bytes"]}
+            if "artifact_sha256" in previous:
+                outgoing["sha256"] = previous["artifact_sha256"]
+            # S48 review N1. The hand-composed history may already end
+            # with the outgoing measurement, so the append is skipped
+            # when the last entry has the same bytes and sha256, and the
+            # current measurement is not listed twice.
+            last = history[-1] if history else None
+            if (last is None
+                    or last.get("bytes") != outgoing["bytes"]
+                    or last.get("sha256") != outgoing.get("sha256")):
+                history.append(outgoing)
     VIDEO_BUDGET.parent.mkdir(parents=True, exist_ok=True)
-    VIDEO_BUDGET.write_text(json.dumps({
+    record = {
         "bytes": size,
         "tolerance": TOLERANCE,
+        "ceiling_bytes": int(size * (1 + TOLERANCE)),
         "note": "Recorded measurement, not a guess. Re-baselined with "
                 "--accept-video, which writes this file and nothing else.",
-    }, indent=2) + "\n")
+        "artifact_sha256": file_sha256(module),
+    }
+    if history:
+        record["measured_history"] = history
+    if previous is not None:
+        record["previous_record"] = previous
+    VIDEO_BUDGET.write_text(json.dumps(record, indent=2) + "\n")
     print(f"  video wasm re-baselined at {size:,} bytes "
           f"({size / 1_048_576:.2f} MiB)")
     return []

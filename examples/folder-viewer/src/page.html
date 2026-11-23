@@ -1167,6 +1167,10 @@ const HISTOGRAM_TOO_LARGE_IMAGE = "This image is larger than the 4096 by 4096 sa
 const HISTOGRAM_TOO_LARGE_REGION = "This region is larger than the 4096 by 4096 sample walk limit, or above the freeform work cap, so there is no histogram.";
 const HISTOGRAM_COLOUR = "Histograms are available on monochrome images. This image is colour.";
 const HISTOGRAM_REMOTE = "Histograms are not available on the remote frame.";
+// S48 whole-sprint review, D1. The waveform sentence is the page's existing
+// one, already carried by the readouts and the window note, named here so
+// the histogram panel writes the same words.
+const HISTOGRAM_WAVEFORM = "Not available on a waveform.";
 const HISTOGRAM_FAULT = "This image cannot be drawn, so there is no histogram.";
 // The local process measures a freeform of at most this many points and
 // refuses a longer one with code `points`.
@@ -8489,8 +8493,12 @@ async function chooseWindow(vp, next, options = {}) {
   const index = vp.viewIndex;
   // F-280, round 2 ruling D10. Whether the source is the active cell is
   // captured before the first await, so a focus change between the gesture
-  // and the reply cannot drop the copy at the commit.
-  const wasActive = vp.cell === activeCell;
+  // and the reply cannot drop the copy at the commit. A setter that awaits
+  // before it reaches here hands in its own gesture-time capture through
+  // `options.wasActive` (S48 whole-sprint review, D3, the region setter),
+  // because this capture would otherwise name the focus the reply lands
+  // under, not the focus the gesture started under.
+  const wasActive = options.wasActive === undefined ? vp.cell === activeCell : options.wasActive;
   vp.windowChoice = (vp.windowChoice || 0) + 1;
   const choice = vp.windowChoice;
   const trial = {
@@ -8759,6 +8767,14 @@ async function applyRegion(vp, a, b, origin) {
   // The rectangle belongs to the painted image and load captured at pointer-down.
   // A pending selection or a publication during the gesture cannot reuse it.
   if (origin.image !== image || origin.loadToken !== vp.loadToken || displayedImage(vp) !== image) return;
+  // S48 whole-sprint review, D3. The gesture-time active cell is captured
+  // before the first await, so a focus change during the /region round trip
+  // cannot drop the linked copy at the commit. The drag setter reaches
+  // chooseWindow synchronously at pointer-up and covers itself there. The
+  // region setter is the one setter that reaches it only after awaits, and
+  // chooseWindow's own capture would name the focus the reply lands under,
+  // not the focus the gesture started under.
+  const wasActive = vp.cell === activeCell;
   const token = vp.loadToken;
   const index = vp.viewIndex;
   const choice = (vp.windowChoice = (vp.windowChoice || 0) + 1);
@@ -8788,7 +8804,7 @@ async function applyRegion(vp, a, b, origin) {
     return;
   }
   const fn = knownFunction(dragWindow(vp).fn);
-  await chooseWindow(vp, { override: { center: win.centre, width: win.width, fn, from: "region" } });
+  await chooseWindow(vp, { override: { center: win.centre, width: win.width, fn, from: "region" } }, { wasActive });
 }
 
 function paintRegionBox(vp, region) {
@@ -12387,15 +12403,23 @@ function histogramRegionNote(vp, image) {
 
 // The source of truth: the pair (active viewport's current image, selected
 // region mark). Null when nothing can be asked for, `{ remote: true }` while
-// a remote frame owns the active cell, else the image, the mark and the
-// viewport. A frame `drawable()` rejects commits no grey, so the drawn gate
-// below never opens for it and nothing is sent.
+// a remote frame owns the active cell, `{ waveform: true }` while a local
+// waveform owns it, else the image, the mark and the viewport. A frame
+// `drawable()` rejects commits no grey, so the drawn gate below never opens
+// for it and nothing is sent. The waveform terms are the load in flight
+// (signalRequest), the display (signalDisplayed) and the image itself
+// (info.waveform), because the viewIndex already names the waveform image
+// while its record is still loading.
 function histogramTarget() {
   const vp = activeViewport();
   if (!vp) return null;
   if (vp.remoteDisplayed) return { remote: true };
   const image = currentImage(vp);
   if (!image) return null;
+  // S48 whole-sprint review, D1. A local waveform commits no grey, so the
+  // drawn gate never opens for it and returning the pair would leave the
+  // previous image's graph standing as current.
+  if (vp.signalDisplayed || vp.signalRequest || Boolean(image.info && image.info.waveform)) return { waveform: true };
   return { vp, image, note: histogramRegionNote(vp, image) };
 }
 
@@ -12550,14 +12574,15 @@ function histogramCaption(reply) {
 }
 
 // The commit check, run immediately before anything is written: the pair is
-// recomputed, the panel generation and the remote state are re-checked, and
-// the drawn marker must still name the reply's image. The `token` is the one
-// captured at the ask, not recomputed here, so a generation bump between the
-// ask and the reply makes the comparison fail. A reply in flight when the
-// remote frame appears is dropped here.
+// recomputed, the panel generation, the remote state and the waveform state
+// are re-checked, and the drawn marker must still name the reply's image.
+// The `token` is the one captured at the ask, not recomputed here, so a
+// generation bump between the ask and the reply makes the comparison fail.
+// A reply in flight when the remote frame appears or a waveform takes the
+// cell is dropped here.
 function histogramCommitTarget(token, image) {
   const target = histogramTarget();
-  if (!target || target.remote) return null;
+  if (!target || target.remote || target.waveform) return null;
   if (histogramToken(target.image, target.note) !== token) return null;
   if (target.vp.drawnKey !== noteKey(image)) return null;
   return target;
@@ -12573,6 +12598,21 @@ function histogramRefuseRemote() {
   histogram.timer = 0;
   histogramClear();
   histogramNote(HISTOGRAM_REMOTE);
+}
+
+// The waveform clear-and-refuse, the local route's own step beside the
+// remote one. It is not a bare return: a waveform commits no grey, so the
+// drawn gate never opens for it and a bare return would leave the previous
+// image's bars, band and caption standing beside the waveform. The
+// generation bump also drops any reply still in flight for the image the
+// waveform replaced, and a return to a drawable image is a fresh trigger
+// that re-asks.
+function histogramRefuseWaveform() {
+  histogram.generation += 1;
+  clearTimeout(histogram.timer);
+  histogram.timer = 0;
+  histogramClear();
+  histogramNote(HISTOGRAM_WAVEFORM);
 }
 
 // The colour refusal. The page decides the sentence from image.info.colour
@@ -12592,13 +12632,17 @@ function histogramRefuseColour() {
 
 // One trigger of the panel: start or reset the settle timer, so scrubbing
 // asks once, after it settles. Nothing is sent while the drawn gate is
-// closed, the panel is hidden, the source is colour or a remote frame owns
-// the cell, and an ask whose token equals the last issued or committed one
-// is skipped entirely.
+// closed, the panel is hidden, the source is colour, a remote frame or a
+// local waveform owns the cell, and an ask whose token equals the last
+// issued or committed one is skipped entirely.
 function scheduleHistogram() {
   const target = histogramTarget();
   if (target && target.remote) {
     histogramRefuseRemote();
+    return;
+  }
+  if (target && target.waveform) {
+    histogramRefuseWaveform();
     return;
   }
   clearTimeout(histogram.timer);
@@ -12609,7 +12653,27 @@ function scheduleHistogram() {
     return;
   }
   const token = histogramToken(target.image, target.note);
-  if (token === histogram.issued || token === histogram.committed) return;
+  if (token === histogram.issued) return;
+  // S48 whole-sprint review, D2. The committed-token early return is where
+  // the panel keeps its graph. Two cells that show one file and frame at
+  // two windows share the token, and neither setActive nor syncControls
+  // draws a grey, so only this repaint moves the band to the newly active
+  // cell's window. The bars stay as they are, they do not depend on the
+  // window, and no ask goes out. The issued match returns without the
+  // repaint, because an ask in flight names a graph the panel is about to
+  // replace or has already cleared.
+  // S48 whole-sprint review, N1. The repaint also corrects a band painted
+  // before adoptGrey set shownWindow: drawGrey repaints the band before
+  // adoptGrey writes the viewport's shown window. The preset commit
+  // clears draftWindow, so dragWindow then reads shownWindow before
+  // overrideWindow, and shownWindow is still the previous window, so the
+  // band is drawn stale and only this repaint moves it in the same task.
+  // Do not narrow this repaint to the cell switch, or that single-cell
+  // lag returns silently.
+  if (token === histogram.committed) {
+    histogramRepaintBand();
+    return;
+  }
   // The drawn gate: the ask is sent only for a frame whose grey has
   // committed to the active viewport, which is why the normal ask is a held
   // hit. Otherwise the ask defers to the draw hook and nothing is sent.
@@ -12625,7 +12689,7 @@ function scheduleHistogram() {
 async function askHistogram() {
   histogram.timer = 0;
   const target = histogramTarget();
-  if (!target || target.remote || document.body.classList.contains("no-inspector")) return;
+  if (!target || target.remote || target.waveform || document.body.classList.contains("no-inspector")) return;
   if (target.image.info && target.image.info.colour) {
     histogramRefuseColour();
     return;

@@ -39,7 +39,8 @@
 //   own folder of synthetic series, starts that explicitly supplied matched
 //   binary with OCELLI_PORT=0, and observes real request and reply headers,
 //   corner lines, viewport records and canvas pixels through a route journal
-//   that records file/frame headers and can hold all preview/inspect requests. Every viewer,
+//   that records file/frame headers and can hold all preview, inspect and
+//   region requests. Every viewer,
 //   browser and route is released in a `finally` of its own.
 //
 // CPU controls qualify pure copy logic. Functional acceptance separately
@@ -949,7 +950,7 @@ export function selftest(pageText) {
 // Functional arm using the explicitly supplied matching release viewer.
 // ---------------------------------------------------------------------------
 
-/** A route journal over /preview and /inspect, with hold and release. */
+/** A route journal over /preview, /inspect and /region, with hold and release. */
 /** Attempt every owned cleanup, preserving the original primary failure. */
 async function cleanupOwned(actions, primary = null) {
   const failures = [];
@@ -978,12 +979,12 @@ function journal(page) {
   };
   const handle = async (route) => {
     const path = new URL(route.request().url()).pathname;
-    if (path !== "/preview" && path !== "/inspect") {
+    if (path !== "/preview" && path !== "/inspect" && path !== "/region") {
       await route.continue();
       return;
     }
     const entry = {
-      kind: path === "/preview" ? "preview" : "inspect",
+      kind: path === "/preview" ? "preview" : path === "/region" ? "region" : "inspect",
       headers: route.request().headers(),
     };
     entries.push(entry);
@@ -998,6 +999,7 @@ function journal(page) {
     async attach() {
       await page.route("**/preview", handle);
       await page.route("**/inspect", handle);
+      await page.route("**/region", handle);
     },
     async hold() {
       open = false;
@@ -1014,6 +1016,7 @@ function journal(page) {
         ...held.splice(0).map(({ route, entry }) => () => pass(route, entry)),
         () => page.unroute("**/preview", handle),
         () => page.unroute("**/inspect", handle),
+        () => page.unroute("**/region", handle),
       ]);
     },
   };
@@ -1206,6 +1209,65 @@ const CASES = [
       const wanted = `WW ${override.width}  WL ${override.center}  manual`;
       if (obs.corner !== wanted) problems.push(`AC4: cell 1 reads ${JSON.stringify(obs.corner)}, wanted ${JSON.stringify(wanted)}`);
       if (obs.sourceCorner !== wanted) problems.push(`AC4: source reads ${JSON.stringify(obs.sourceCorner)}, wanted ${JSON.stringify(wanted)}`);
+      return problems;
+    },
+  },
+  {
+    // S48 whole-sprint review, D3. The region setter is the one window
+    // setter that reaches chooseWindow only after awaits, so its
+    // gesture-time active-cell capture must travel with it. F-280 round 2
+    // ruling D10 and the entry point's own comment say a focus change
+    // between the gesture and the reply cannot drop the copy, and the drag
+    // case above covers the setter that commits synchronously.
+    name: "region-focus-change",
+    folder: "pair",
+    cells: [{ cell: 0, name: "WL-A" }, { cell: 1, name: "WL-B" }],
+    layout: [2, 1],
+    async run(page, ctx) {
+      await page.locator("#tool-wlregion").click();
+      const box = await page.locator('.cell[data-cell="0"] canvas.view').boundingBox();
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      const mark = ctx.journal.entries.length;
+      // The /region round trip is held, so the reply lands after the focus
+      // has moved: applyRegion hangs inside its own await while the focus
+      // change runs, and the release lets it commit under the new focus.
+      await ctx.journal.hold();
+      await page.mouse.move(x - 20, y - 20);
+      await page.mouse.down();
+      await page.mouse.move(x + 20, y + 20, { steps: 4 });
+      await page.mouse.up();
+      for (let tick = 0; tick < 100 && !ctx.journal.entries.slice(mark).some((entry) => entry.kind === "region"); tick += 1) {
+        await page.waitForTimeout(50);
+      }
+      const held = ctx.journal.entries.slice(mark).some((entry) => entry.kind === "region");
+      await page.locator('.cell[data-cell="1"]').click();
+      const released = await ctx.journal.release();
+      await settle(page, { cell: 1, suffix: "  manual" });
+      const id = await fileId(page, "WL-B");
+      const sent = previewSince(ctx, mark, id);
+      return {
+        held,
+        released,
+        source: await cellRecord(page, 0),
+        request: sent.length ? sent[sent.length - 1].headers : null,
+        corner: await cornerLine(page, 1),
+      };
+    },
+    problems(obs) {
+      const problems = [];
+      if (!obs.held) return ["D10: the /region request was never held, so the case did not race the focus change"];
+      if (!obs.released) return problems.concat(["D10: the held /region request was never released"]);
+      const override = obs.source.overrideWindow;
+      if (!override) return problems.concat(["D10: cell 0 committed no region window after the release"]);
+      if (override.from !== "region") problems.push(`D10: cell 0's override reads from ${JSON.stringify(override.from)}, wanted "region"`);
+      if (!obs.request) return problems.concat(["D10: no /preview request left cell 1 after the region release"]);
+      if (String(override.center) !== obs.request["x-ocelli-window-center"] || String(override.width) !== obs.request["x-ocelli-window-width"]) {
+        problems.push(`D10: the copied request carried ${JSON.stringify(obs.request["x-ocelli-window-center"])} over ${JSON.stringify(obs.request["x-ocelli-window-width"])}, wanted the region's ${override.center} over ${override.width}`);
+      }
+      if (obs.request["x-ocelli-window-preset"] != null) problems.push("D10: the copied request carried a preset");
+      const wanted = `WW ${override.width}  WL ${override.center}  manual`;
+      if (obs.corner !== wanted) problems.push(`D10: cell 1 reads ${JSON.stringify(obs.corner)}, wanted ${JSON.stringify(wanted)}`);
       return problems;
     },
   },
@@ -1760,6 +1822,15 @@ function browserConsumerControls() {
     cRecord: { overrideWindow: null, activePreset: null }, cCorner: "WW 1000  WL 500", cFault: "" };
   assert.deepEqual(check("preset-availability", preset), []);
   assert(check("preset-availability", { ...preset, cFault: "fault" }).some((line) => line.startsWith("AC5:")), "skipped target fault must fail");
+  const region = {
+    held: 1, released: 1,
+    source: { overrideWindow: { center: 40, width: 400, fn: "LINEAR_EXACT", from: "region" } },
+    request, corner: reset.corner,
+  };
+  assert.deepEqual(check("region-focus-change", region), []);
+  assert(check("region-focus-change", { ...region, held: 0 }).some((line) => line.startsWith("D10:")), "an unheld region round trip must fail");
+  assert(check("region-focus-change", { ...region, corner: "WW 300  WL 100  Window 1" }).some((line) => line.startsWith("D10:")), "an uncopied target corner must fail");
+  assert(check("region-focus-change", { ...region, request: null }).some((line) => line.startsWith("D10:")), "a dropped copy request must fail");
 }
 
 async function main() {

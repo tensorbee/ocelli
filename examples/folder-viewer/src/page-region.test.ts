@@ -38,6 +38,7 @@ function fixture(monochrome: boolean, colour: boolean) {
   // owns. The fixture's cell is local unless a case marks it remote.
   const remote = new Set<number>();
   const p = page(["applyRegion"], {
+    activeCell: 1,
     remoteOwns: (vp: { cell: number }) => remote.has(vp.cell),
     honourOwedDraw: owed,
     currentImage: () => image,
@@ -62,7 +63,10 @@ describe("F279 actual region-window page route", () => {
     await p.call("applyRegion", p.owner, a, b, p.origin);
     expect(p.fetch).toHaveBeenCalledExactlyOnceWith(p.image, [0.5, 0.5, 2.5, 2.5]);
     expect(p.derive).toHaveBeenCalledExactlyOnceWith([18.596, 117.65]);
-    expect(p.choose).toHaveBeenCalledExactlyOnceWith(p.owner, { override: { center: 68.123, width: 99.054, fn: "LINEAR", from: "region" } });
+    // S48 whole-sprint review, D3. The region setter hands its gesture-time
+    // active-cell capture to the entry point as an option, so the linked
+    // copy survives a focus change during the /region round trip.
+    expect(p.choose).toHaveBeenCalledExactlyOnceWith(p.owner, { override: { center: 68.123, width: 99.054, fn: "LINEAR", from: "region" } }, { wasActive: true });
     expect(p.owner.windowChoice).toBe(3);
   });
   it("refuses a remote-owned cell before any notice, choice bump, library load or request", async () => {

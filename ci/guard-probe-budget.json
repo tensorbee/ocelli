@@ -102,13 +102,13 @@
     },
     "scripts/decode_graph_check.py:DECODE_ALLOWED": {
       "digest": "8885b5dab10f22a1",
-      "tunable": false,
-      "guard": "decode-graph"
+      "guard": "decode-graph",
+      "tunable": false
     },
     "scripts/decode_graph_check.py:DECODE_FEATURES": {
       "digest": "6012555752082a77",
-      "tunable": false,
-      "guard": "decode-graph"
+      "guard": "decode-graph",
+      "tunable": false
     },
     "scripts/decode_graph_check.py:NATIVE_FEATURES": {
       "digest": "409a084b8dbe27eb",
@@ -122,8 +122,8 @@
     },
     "scripts/decode_graph_check.py:VIDEO_ALLOWED": {
       "digest": "01ac9544b7867e2e",
-      "tunable": false,
-      "guard": "decode-graph"
+      "guard": "decode-graph",
+      "tunable": false
     },
     "scripts/decode_graph_check.py:WASM_FEATURES": {
       "digest": "ae2b1cf627a64a04",
@@ -360,7 +360,7 @@
     "oracle.volume": 31,
     "packages": 51,
     "panic-probe": 1,
-    "pins": 103,
+    "pins": 104,
     "populate-corpus": 10,
     "probe-runner": 20,
     "prose": 5,

@@ -77,15 +77,15 @@ owners, atomic upload routes, shared plane conversion, private Folder producer
 and worker, public point and region queries, DICOMweb loading, native metadata
 reads and served module closure. The private page controller, DOM and eight-case
 corpus components now have bounded independent source acceptance. Corpus source
-preserves all133 original manifest rows and adds eight synthetic stream cases.
+preserves all 133 original manifest rows and adds eight synthetic stream cases.
 The actual locked release extractor and host decode audit pass all eight,
-with four native refusal controls. Full physical verification now passes all141
-manifest entries,46 image syntax decode digests and nine native corpus tests.
+with four native refusal controls. Full physical verification now passes all 141
+manifest entries, 46 image syntax decode digests and nine native corpus tests.
 The full reference producer and native candidate comparison passed on the
-recorded63a4 tree:133 views written,74 scored passes,59 declared unmeasured,
-0 failed and0 absent. Seventeen source rows are named unsupported, including
+recorded 63a4 tree: 133 views written, 74 scored passes, 59 declared unmeasured,
+0 failed and 0 absent. Seventeen source rows are named unsupported, including
 the eight video rows at the pinned stack image-loader boundary. This does not
-claim video golden coverage. The composed library Chrome suite passes92
+claim video golden coverage. The composed library Chrome suite passes 92
 controls, including the final cumulative pixel-message census. Independent
 DICOMweb source review is clean. Historical checks retain their own trees.
 
@@ -104,31 +104,31 @@ candidate LLD and feature handoff. These are bounded observations, not full
 F-241 acceptance. Actual Safari automation is unavailable because its remote
 automation setting is disabled. Benchmark acquisitions remain deferred.
 Both GLM benchmark source lanes finished successfully. Their composed source
-passed independent benchmark review after coordinator repairs and438 CPU
-tests, with432 passing and6 explicit opt-in skips. No performance figure was
+passed independent benchmark review after coordinator repairs and 438 CPU
+tests, with 432 passing and 6 explicit opt-in skips. No performance figure was
 acquired. Whole-feature source review found four defects, and the composed
 browser run exposed a fifth, a flush result consumed before its caller read it.
 All five are repaired with independent clean source reviews at the final
-candidate56769be3. The matched library Chrome92, native video-worker227,
-CPU raster26 and Core/Folder page1132 tests pass. The Folder consumer and
+candidate 56769be3. The matched library Chrome 92, native video-worker 227,
+CPU raster 26 and Core/Folder page 1132 tests pass. The Folder consumer and
 60-frame colour comparison pass again. The refreshed native corpus comparison
-passes74 scored views with59 declared unmeasured and none failed or absent.
+passes 74 scored views with 59 declared unmeasured and none failed or absent.
 No feature integration or completion is claimed. External Safari availability,
 deferred measurements and remaining feature acceptance still block completion.
 The active-agent limit remains three including the coordinator. The operator
 explicitly authorized dependent implementation against reviewed F-241/F-245
 providers while external acceptance is deferred. Completion and merging remain
 blocked on required evidence. F-202's shared resolver slice is independently
-reviewed with zero defects and smells after repairs. Its11 resolver and2
+reviewed with zero defects and smells after repairs. Its 11 resolver and 2
 independent narrowing tests pass, with semantic mutation controls. Its remote
-route now passes18 native tests and scoped clippy after transport, multi-frame
+route now passes 18 native tests and scoped clippy after transport, multi-frame
 scratch, pointer-lifetime and encoded-identity repairs. Actual release wasm
-caller checks pass for samples, the complete76-byte facts record, ticket
+caller checks pass for samples, the complete 76-byte facts record, ticket
 ownership, out-of-order steps and functional memory growth. Stage-retention
 review found a remaining native conversion allocation. Its repair is under
 independent review, with the root coordinator holding the serialized native
 build lease. F-274's numeric copy and frame-function provider are implemented
-and source-reviewed clean. Its new12 browser cases, colour25 fixtures,
+and source-reviewed clean. Its new 12 browser cases, colour 25 fixtures,
 automatic-window, window, linked-viewport and preference suites pass. The
 window suite's old cancellation wait was reproduced on the pre-F-274 base and
 repaired with exact request ownership and real completion checks. F-279's
@@ -191,7 +191,9 @@ Browser and GPU work remain serialized.
   F-202's remote route. Until they land every remote frame states that its
   shutter or overlay is not applied.
 - **F-270** Carried to S49 by the operator closing S48 with the ready set.
-  Its AC12 acceptance needs a quiet host.
+  Its AC12 acceptance needs a quiet host. No F-270 code is in the S48 tree.
+  The reviewed candidate is kept on branch work/f-270-candidate for S49 to
+  resume.
 - **F-277** Carried to S49 by the operator closing S48 with the ready set.
   No F-277 code is in the S48 tree. The product prototype under /private/tmp
   no longer exists and its code restarts from the plan, while the amended
@@ -219,7 +221,7 @@ Only a former local one-to-one cell returns to Fit, without cancelling Display
 or propagating zoom. The typed per-frame physical-aspect provider is reviewed
 and passes four shared and ten native controls, with local legacy behavior
 preserved. A deliberate frame-0 fallback fails and the restored provider
-passes. Its bounded32-byte companion transport is independently clean and
+passes. Its bounded 32-byte companion transport is independently clean and
 passes native and worker controls. The native frame-owned presentation
 transaction has clean source review and native checks, including retained
 payload identity after cache eviction and refusal without camera changes.
@@ -228,7 +230,7 @@ the targeted controls, with both restored selections passing. The worker
 hookup has a clean independent review. Fresh matched render/decode WASM and
 native builds pass. The real browser draws each frame at its own nonsquare
 physical aspect, then returns from cache with no additional decode. Its
-literal pixels remain87/128/87. The inherited wasm32 tail-return lint is
+literal pixels remain 87/128/87. The inherited wasm32 tail-return lint is
 repaired and clippy passes. The same-frame choice fence and source-camera
 reset have a clean independent review and pass the matched combined browser.
 Desired camera replay, toolbar routing and pointer ownership have clean
@@ -257,15 +259,15 @@ two inherited charge-lifetime defects, both repaired and independently clean.
 Three charged-reader controls, three native producer controls, two HTTP
 controls and clippy pass. A removed-charge mutant fails its assertion and the
 restored owner passes. The first local page slice has clean source review
-and349 passing module, page and adjacent controls. It commits display only
+and 349 passing module, page and adjacent controls. It commits display only
 after the shared draw reports success, retires refused records and cancels
 old image-wheel work. A matched native/Core browser draws three ECG lanes and
 labels, makes no thumbnail waveform/preview request, loads one record and
 returns to literal ordinary-image pixels. A test-only missing-trace control
 fails while grid and labels remain, and the restored path passes. Local ECG
-controls initially had five reviewed defects. Their repair passes370 scoped
+controls initially had five reviewed defects. Their repair passes 370 scoped
 tests. A matched browser passes channel/grid/line controls, magnitude-based
-wheel zoom, calibrated1s/2mV calipers and ordinary-image return. Independent
+wheel zoom, calibrated 1s/2mV calipers and ordinary-image return. Independent
 repair review is clean. Actual mouse pan and resize controls pass without
 refetching. A real DICOMweb image can cover the ECG and Show local restores
 the same held record, view and load identity with trace pixels intact. Old
@@ -275,24 +277,24 @@ checks. A retained-body mutation fails three lifecycle controls and the
 restored owner passes. Its actual staged record composes with the shared
 JavaScript parser, zero-copy samples, point and caliper literals. Decode
 record ownership and the shared-helper renderer have clean bounded reviews.
-Root's combined selection passes537 controls, lint, types and matched
+Root's combined selection passes 537 controls, lint, types and matched
 native builds. The captured local ECG drag and strict draw-ACK message-kind
 repairs have clean independent reviews. Actual remote ECG first display
 passes through normal workers and native WASM, drawing three traces with one
 parse and restoring the exact held local record, modified view and bitmap on
 Show local. The combined image/RGB and local ECG browser regressions also
-pass. Interactive remote ECG controls and calibrated1s/2mV start-lane calipers
-now pass actual browser tests at DPR1 and2, preserving the exact held local
+pass. Interactive remote ECG controls and calibrated 1s/2mV start-lane calipers
+now pass actual browser tests at DPR 1 and 2, preserving the exact held local
 record and view. Their destructor and negative-difference repairs have clean
 reviews. Shared geometry preflight and the complete controls provider union
-are independently clean. The combined Core/page selection passes1603
+are independently clean. The combined Core/page selection passes 1603
 functional controls. The actual calibration overflow/refetch case passes at
-DPR1 and2, naming the refusal and preserving the exact committed local state.
+DPR 1 and 2, naming the refusal and preserving the exact committed local state.
 Native resize preview and renderer source reviews are clean. Built preview
 checks pass, and the page repair preserves unsent geometry through cell
 switching. Its page/renderer union is independently clean and passes the
 combined functional selection. The full normal-worker resize browser passes
-at DPR1 and2, including restored geometry and a matched worker reply. The
+at DPR 1 and 2, including restored geometry and a matched worker reply. The
 same-pair image to waveform to image handback also passes. A missing redraw
 mutation acknowledges success but fails the pixel control, and the original
 passes again. New local format-refusal and exact readout browsers pass their

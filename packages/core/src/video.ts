@@ -181,8 +181,9 @@ export type VideoSourceOptions = {
   readonly moduleUrl: string;
   /**
    * URL of the built MPEG-2 module's `ocelli_wasm.js`. Required for a
-   * `stream` input whose UID names an MPEG-2 transfer syntax, ignored
-   * for every other input, and refused when present and not a non-empty
+   * `stream` input whose UID names an MPEG-2 transfer syntax. For any
+   * other stream it only tells a later MPEG-2 `open` whether
+   * `moduleUrl` is that build. Refused when present and not a non-empty
    * string.
    */
   readonly mpeg2ModuleUrl?: string;
@@ -436,12 +437,18 @@ export class VideoSource {
   readonly #worker: Worker;
   readonly #ownsWorker: boolean;
   /**
-   * Whether this source's worker was started with the MPEG-2 module. Only
-   * `loadVideo`'s selection decides it, at the one moment a module URL is
-   * chosen, and an MPEG-2 stream opened on any other source refuses by
-   * name instead of posting to a worker that cannot decode it.
+   * The one module fact a source holds, three-valued: whether its worker
+   * was started with the MPEG-2 module (`"mpeg2"`), started with the
+   * plain module (`"plain"`), or started without the load being able to
+   * prove which (`"unknown"`, an instance or DICOMweb load whose syntax
+   * sits inside the Part 10 bytes only the worker parses, or a stream
+   * load on a module URL with no `mpeg2ModuleUrl` supplied to compare it
+   * against). Only `loadVideo`'s selection decides it, at the one moment
+   * a module URL is chosen. A source known to run the plain module
+   * refuses an MPEG-2 stream by name before the post, and an unknown
+   * fact posts, leaving the answer to the worker's own code-3 refusal.
    */
-  readonly #decodesMpeg2: boolean;
+  readonly #moduleFact: "mpeg2" | "plain" | "unknown";
   #state: "opening" | "ready" | "failed" | "closed" = "opening";
   #metadata: VideoMetadata | null = null;
   #nextId = FIRST_ID;
@@ -561,10 +568,14 @@ export class VideoSource {
     readonly anchorPts: number;
   } | null = null;
 
-  constructor(worker: Worker, ownsWorker: boolean, decodesMpeg2 = false) {
+  constructor(
+    worker: Worker,
+    ownsWorker: boolean,
+    moduleFact: "mpeg2" | "plain" | "unknown" = "plain",
+  ) {
     this.#worker = worker;
     this.#ownsWorker = ownsWorker;
-    this.#decodesMpeg2 = decodesMpeg2;
+    this.#moduleFact = moduleFact;
     this.#worker.onmessage = (event: MessageEvent<VideoWorkerResponse>) => {
       this.#receive(event.data);
     };
@@ -670,16 +681,20 @@ export class VideoSource {
    * refuses every non-video transfer syntax by name. MPEG-2 is the one video
    * syntax whose answer depends on the module the worker started with: a
    * source whose worker runs the MPEG-2 module decodes it by the Rust
-   * session in the worker, and any other source refuses an MPEG-2 stream by
-   * name before the post, the same named refusal `loadVideo` gives, because
-   * the module a running worker loaded cannot be exchanged.
+   * session in the worker, a source known to run the plain module refuses
+   * an MPEG-2 stream by name before the post, the same named refusal
+   * `loadVideo` gives, because the module a running worker loaded cannot
+   * be exchanged, and a source whose load could not know the module, an
+   * instance or DICOMweb load or a stream load on a module URL with no
+   * `mpeg2ModuleUrl` to compare it against, posts and leaves the answer
+   * to the worker's own code-3 refusal.
    *
    * # Errors
    *
    * A [`VideoError`] naming the refusal, whose `code` is the route's stable
    * code, or a [`VideoControlRefused`] naming `mpeg2ModuleUrl` for an
-   * MPEG-2 stream this source cannot decode. The last visible frame
-   * survives every one of them.
+   * MPEG-2 stream on a source known to run the plain module. The last
+   * visible frame survives every one of them.
    */
   open(input: VideoStream | { readonly instance: VideoBytes }): Promise<void> {
     // The shared normalizer validates the selected input and snapshots its
@@ -695,15 +710,18 @@ export class VideoSource {
       const message = cause instanceof Error ? cause.message : "the video input was refused";
       return Promise.reject(new VideoError(0, message));
     }
-    // The one module-selection fact a source holds: its worker runs the
-    // MPEG-2 module only when the load started it there, so an MPEG-2
-    // stream on any other source refuses by name before the post, the
-    // same named refusal `loadVideo` gives, instead of the module's own
-    // code-3 sentence from a worker that cannot decode it.
+    // The one module-selection fact a source holds, three-valued. Only a
+    // source known to run the plain module refuses an MPEG-2 stream by
+    // name before the post, the same named refusal `loadVideo` gives,
+    // instead of the module's own code-3 sentence from a worker that
+    // cannot decode it. A source whose load could not know the module, an
+    // instance or DICOMweb load or a stream load on a module URL with no
+    // `mpeg2ModuleUrl` to compare it against, posts and the worker's own
+    // code-3 refusal speaks for a plain module there.
     if (
       normalized.kind === "stream"
       && (VIDEO_MPEG2_TRANSFER_SYNTAX_UIDS as readonly string[]).includes(normalized.uid)
-      && !this.#decodesMpeg2
+      && this.#moduleFact === "plain"
     ) {
       return Promise.reject(
         new VideoControlRefused("mpeg2ModuleUrl", "an MPEG-2 stream needs the built MPEG-2 module's URL"),
@@ -3044,29 +3062,39 @@ export async function loadVideo(options: VideoSourceOptions): Promise<VideoSourc
       throw new VideoControlRefused("input", cause instanceof Error ? cause.message : "the video input was refused");
     }
   }
-  // The shell's one selection point. A stream's UID is caller-supplied
-  // metadata the shell holds before any load, so an MPEG-2 stream starts
-  // the worker with the MPEG-2 module's URL, or refuses by name before
-  // the canvas transfers when that URL is absent. An instance or
-  // dicomweb source's transfer syntax sits inside the Part 10 bytes,
-  // which only the worker's seam parses, so it always starts with the
-  // plain module URL here.
+  // The shell's one selection point, and the one module fact a load can
+  // know. The loader's only handle on module identity is the URL the
+  // caller named: `mpeg2ModuleUrl` is the built MPEG-2 module's URL, and
+  // `moduleUrl` is whatever build the caller serves there. An MPEG-2
+  // stream starts the MPEG-2 module's URL, or refuses by name before the
+  // canvas transfers when that option is absent, so its fact is mpeg2.
+  // Any other stream starts `moduleUrl`, so the name the caller gave
+  // the MPEG-2 module is the only fact the load can check against. The
+  // check compares the URL strings the caller supplied: the same URL is
+  // that module, and a different URL is not it. Under the two-build
+  // contract a different URL makes the fact plain. With no name at all
+  // the load cannot tell the builds apart, so the fact stays unknown
+  // and a later MPEG-2 open is posted for the worker's own code-3
+  // refusal to answer.
+  // An instance or dicomweb source's transfer syntax sits inside the
+  // Part 10 bytes, which only the worker's seam parses, so its fact
+  // stays unknown too.
   let startModuleUrl = moduleUrl;
-  let startedMpeg2 = false;
-  if (
-    normalizedInput !== null &&
-    normalizedInput.kind === "stream" &&
-    (VIDEO_MPEG2_TRANSFER_SYNTAX_UIDS as readonly string[]).includes(normalizedInput.uid)
-  ) {
-    if (mpeg2ModuleUrl === undefined) {
-      throw new VideoControlRefused("mpeg2ModuleUrl", "an MPEG-2 stream needs the built MPEG-2 module's URL");
+  let moduleFact: "mpeg2" | "plain" | "unknown" = "unknown";
+  if (normalizedInput !== null && normalizedInput.kind === "stream") {
+    if ((VIDEO_MPEG2_TRANSFER_SYNTAX_UIDS as readonly string[]).includes(normalizedInput.uid)) {
+      if (mpeg2ModuleUrl === undefined) {
+        throw new VideoControlRefused("mpeg2ModuleUrl", "an MPEG-2 stream needs the built MPEG-2 module's URL");
+      }
+      startModuleUrl = mpeg2ModuleUrl;
+      moduleFact = "mpeg2";
+    } else if (mpeg2ModuleUrl !== undefined) {
+      moduleFact = moduleUrl === mpeg2ModuleUrl ? "mpeg2" : "plain";
     }
-    startModuleUrl = mpeg2ModuleUrl;
-    startedMpeg2 = true;
   }
   const offscreen = canvas.transferControlToOffscreen();
   const worker = workerFactory !== undefined ? workerFactory() : new Worker(new URL("./video.worker.js", import.meta.url), { type: "module" });
-  const source = new VideoSource(worker, ownsWorker, startedMpeg2);
+  const source = new VideoSource(worker, ownsWorker, moduleFact);
   // The constructor's own handler identities, captured now: failure
   // disposal removes exactly these, never a handler the caller replaced
   // on a supplied worker while the load was in flight.

@@ -595,6 +595,142 @@ class WasmPaths(unittest.TestCase):
         self.assertIn("--accept-video", recorded["note"])
         self.assertEqual(self.budget.read_bytes(), render_before)
 
+    def test_video_accept_keeps_the_record_history_and_provenance(self):
+        # S48 review S1. The approved F-241 amendment composed the video
+        # record's history by hand, so an accept carries measured_history
+        # into the new record instead of deleting the chain, with the
+        # outgoing measurement appended to it as its newest entry. S48
+        # review D1: the prior record as a whole becomes previous_record,
+        # and nothing of the old record's own certification is copied to
+        # the top level, where every key describes the new measurement
+        # alone. artifact_sha256 is the digest of the new module, the
+        # same bytes the recorded byte count measured, and ceiling_bytes
+        # is recomputed so it cannot disagree with the ceiling
+        # check_video_size computes from bytes and tolerance.
+        self.plant(b"\0asm", "pkg-video")
+        old_record = {
+            "bytes": 10000,
+            "tolerance": 0.05,
+            "ceiling_bytes": 10500,
+            "cause": "The approved F-241 video-only size record amendment.",
+            "measured_history": [
+                {"record": "before the amendment", "bytes": 2336767},
+            ],
+            "deltas": {"seam_bytes": 613009},
+            "artifact_sha256": "cc8dd3f96723872d4b6e02a4585d1fb0743296cdfafb6d4825b14750aa9b251f",
+            "source_provenance": {"source_checkpoint": "a5b92d40"},
+            "previous_record": {"bytes": 2310913, "tolerance": 0.05},
+        }
+        self.video_budget.write_text(json.dumps(old_record) + "\n")
+        status, output = self.main(["--accept-video"])
+        self.assertEqual(status, 0, output)
+        recorded = json.loads(self.video_budget.read_text())
+        self.assertEqual(recorded["bytes"], len(b"\0asm"))
+        self.assertNotIn("cause", recorded)
+        self.assertNotIn("deltas", recorded)
+        self.assertNotIn("source_provenance", recorded)
+        # The top-level hash certifies the module this accept measured,
+        # not the previous artefact's.
+        self.assertEqual(
+            recorded["artifact_sha256"],
+            hashlib.sha256(b"\0asm").hexdigest())
+        # The history is the old chain plus the outgoing measurement,
+        # taken from the old record, as its newest entry.
+        self.assertEqual(recorded["measured_history"], [
+            {"record": "before the amendment", "bytes": 2336767},
+            {"bytes": 10000,
+             "sha256": "cc8dd3f96723872d4b6e02a4585d1fb0743296cdfafb6d4825b14750aa9b251f"},
+        ])
+        # The prior record as a whole, including the keys the accept does
+        # not otherwise carry, survives under previous_record.
+        self.assertEqual(recorded["previous_record"], old_record)
+        self.assertEqual(
+            recorded["ceiling_bytes"], int(len(b"\0asm") * (1 + 0.05)))
+
+    def test_video_accept_does_not_repeat_the_outgoing_measurement_in_history(self):
+        # S48 review N1. The hand-composed history may already end with
+        # the outgoing measurement, the same bytes and artifact_sha256
+        # the old record certifies at its top level, so the accept
+        # appends nothing and the current measurement is listed once.
+        self.plant(b"\0asm", "pkg-video")
+        old_record = {
+            "bytes": 10000,
+            "tolerance": 0.05,
+            "ceiling_bytes": 10500,
+            "measured_history": [
+                {"record": "remapped video, build 10dc3db1",
+                 "bytes": 2943774,
+                 "sha256": "cc8dd3f96723872d4b6e02a4585d1fb0743296cdfafb6d4825b14750aa9b251f"},
+                {"bytes": 10000,
+                 "sha256": "cc8dd3f96723872d4b6e02a4585d1fb0743296cdfafb6d4825b14750aa9b251f"},
+            ],
+            "artifact_sha256": "cc8dd3f96723872d4b6e02a4585d1fb0743296cdfafb6d4825b14750aa9b251f",
+        }
+        self.video_budget.write_text(json.dumps(old_record) + "\n")
+        status, output = self.main(["--accept-video"])
+        self.assertEqual(status, 0, output)
+        recorded = json.loads(self.video_budget.read_text())
+        # The history is the old chain unchanged: the trailing entry that
+        # already names the outgoing bytes and hash is not duplicated.
+        self.assertEqual(recorded["measured_history"], [
+            {"record": "remapped video, build 10dc3db1",
+             "bytes": 2943774,
+             "sha256": "cc8dd3f96723872d4b6e02a4585d1fb0743296cdfafb6d4825b14750aa9b251f"},
+            {"bytes": 10000,
+             "sha256": "cc8dd3f96723872d4b6e02a4585d1fb0743296cdfafb6d4825b14750aa9b251f"},
+        ])
+        # The prior record as a whole still survives under previous_record.
+        self.assertEqual(recorded["previous_record"], old_record)
+
+    def test_video_accept_appends_when_the_last_history_entry_hashes_differently(self):
+        # S48 review N1. The dedup compares bytes and sha256 together, so
+        # a last history entry with the outgoing byte count but a
+        # different digest is not the outgoing measurement: the accept
+        # appends the outgoing entry and the history grows by one. Under
+        # bytes-only matching this entry would be dropped from the
+        # provenance chain.
+        self.plant(b"\0asm", "pkg-video")
+        old_record = {
+            "bytes": 10000,
+            "tolerance": 0.05,
+            "ceiling_bytes": 10500,
+            "measured_history": [
+                {"bytes": 10000, "sha256": "0" * 64},
+            ],
+            "artifact_sha256": "cc8dd3f96723872d4b6e02a4585d1fb0743296cdfafb6d4825b14750aa9b251f",
+        }
+        self.video_budget.write_text(json.dumps(old_record) + "\n")
+        status, output = self.main(["--accept-video"])
+        self.assertEqual(status, 0, output)
+        recorded = json.loads(self.video_budget.read_text())
+        # The rebuilt module has the same byte count and a different
+        # digest, so the trailing entry does not match and the outgoing
+        # measurement joins the history as its newest entry.
+        self.assertEqual(recorded["measured_history"], [
+            {"bytes": 10000, "sha256": "0" * 64},
+            {"bytes": 10000,
+             "sha256": "cc8dd3f96723872d4b6e02a4585d1fb0743296cdfafb6d4825b14750aa9b251f"},
+        ])
+        # The prior record as a whole still survives under previous_record.
+        self.assertEqual(recorded["previous_record"], old_record)
+
+    def test_video_size_refuses_a_record_whose_ceiling_bytes_disagrees(self):
+        # S48 review S1. ceiling_bytes is a derived copy of the ceiling
+        # the checker computes, so a record whose stored copy disagrees
+        # is refused by name rather than drifting silently. The module is
+        # far under the computed ceiling, so the only problem is the
+        # record's own inconsistency.
+        self.plant(b"\0asm", "pkg-video")
+        self.video_budget.write_text(json.dumps({
+            "bytes": 10000,
+            "tolerance": 0.05,
+            "ceiling_bytes": 9999,
+        }) + "\n")
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("ceiling_bytes is 9,999", output)
+        self.assertIn("not the computed ceiling 10,500", output)
+
     def test_combined_video_accept_and_size_refuse_before_the_write(self):
         # The combined flags: the write is skipped rather than happening
         # before the failing scan, so the video record survives byte for

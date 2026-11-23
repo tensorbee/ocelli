@@ -563,7 +563,7 @@ describe("open", () => {
 
   it("posts an MPEG-2 stream on a source the load started with the MPEG-2 module", async () => {
     const worker = new FakeWorker();
-    const video = new VideoSource(worker as unknown as Worker, false, true);
+    const video = new VideoSource(worker as unknown as Worker, false, "mpeg2");
     await video.open({ uid: "1.2.840.10008.1.2.4.100", bitsStored: 8, bytes: new Uint8Array([1]) });
     const open = worker.requests.find((request) => request.type === "open");
     expect(open).toMatchObject({
@@ -578,7 +578,7 @@ describe("open", () => {
     // open posts and the fake's refusal reaches the verbatim pass-through
     // this test proves. A plain source refuses that stream by name before
     // any post, which the open describe's own refusal test covers.
-    const video = new VideoSource(worker as unknown as Worker, false, true);
+    const video = new VideoSource(worker as unknown as Worker, false, "mpeg2");
     const errors: string[] = [];
     video.onError((event) => errors.push(event.message));
     // The fake refuses every open with the MPEG-2 sentence the Rust open
@@ -2083,6 +2083,35 @@ it("terminates an owned worker whose geometry setup throws, and never terminates
     });
   });
 
+  it("posts an MPEG-2 stream open on a source an instance load started with the MPEG-2 module as its moduleUrl", async () => {
+    await withStubbedWorker(null, async (created) => {
+      const { canvas } = canvasSpy();
+      // The documented instance route: an MPEG-2 instance or DICOMweb
+      // input is opened with the MPEG-2 build as its moduleUrl. The
+      // instance's transfer syntax sits inside the Part 10 bytes only
+      // the worker parses, so the load's module fact is unknown, not
+      // plain, and a later open of an MPEG-2 stream posts to that worker
+      // rather than refusing before the post with a reason that names an
+      // option this route never used. The worker's own code-3 refusal is
+      // the answer when the running module cannot decode it.
+      const video = await loadVideo({
+        canvas,
+        moduleUrl: "/wasm/mpeg2/ocelli_wasm.js",
+        instance: new Uint8Array([1, 2, 3, 4]),
+      });
+      await expect(
+        video.open({ uid: "1.2.840.10008.1.2.4.100", bitsStored: 8, bytes: new Uint8Array([4, 5, 6]) }),
+      ).resolves.toBeUndefined();
+      const opens = created[0]?.requests.filter((request) => request.type === "open") ?? [];
+      expect(opens).toHaveLength(2);
+      const second = opens[1] as Extract<VideoWorkerCommand, { type: "open" }>;
+      expect(second.input.kind).toBe("stream");
+      if (second.input.kind === "stream") {
+        expect(second.input.uid).toBe("1.2.840.10008.1.2.4.100");
+      }
+    });
+  });
+
   it("refuses an MPEG-2 stream by name before the canvas transfers or a worker exists when no mpeg2 module URL is present", async () => {
     await withStubbedWorker(null, async (workers) => {
       const { canvas, transfers } = canvasSpy();
@@ -2099,7 +2128,7 @@ it("terminates an owned worker whose geometry setup throws, and never terminates
     });
   });
 
-  it("starts a stream whose UID is not an MPEG-2 transfer syntax with the plain module URL, the mpeg2 option ignored", async () => {
+  it("starts a stream whose UID is not an MPEG-2 transfer syntax on the plain moduleUrl, the mpeg2 option ignored at the start", async () => {
     await withStubbedWorker(null, async (created) => {
       const { canvas } = canvasSpy();
       await loadVideo({
@@ -2111,6 +2140,92 @@ it("terminates an owned worker whose geometry setup throws, and never terminates
       expect(created).toHaveLength(1);
       const start = created[0]?.requests.find((request) => request.type === "start");
       expect(start).toMatchObject({ type: "start", moduleUrl: "/wasm/ocelli_wasm.js" });
+    });
+  });
+
+  it("refuses an MPEG-2 stream open by name on a source a non-MPEG-2 stream load started on a different moduleUrl, before any open posts", async () => {
+    await withStubbedWorker(null, async (created) => {
+      const { canvas } = canvasSpy();
+      // The documented stream route: the caller names the MPEG-2 module
+      // by the mpeg2ModuleUrl option, and the load starts the worker on
+      // a different moduleUrl. The check compares the URL strings the
+      // caller supplied, so the source is not the named MPEG-2 module
+      // and runs the plain module. A later open of an MPEG-2 stream is
+      // refused by name before the post, with no open reaching the
+      // worker at all.
+      const video = await loadVideo({
+        canvas,
+        moduleUrl: "/wasm/ocelli_wasm.js",
+        mpeg2ModuleUrl: "/wasm/mpeg2/ocelli_wasm.js",
+        stream: { uid: "1.2.840.10008.1.2.4.102", bitsStored: 8, bytes: new Uint8Array([1, 2, 3]) },
+      });
+      await expect(
+        video.open({ uid: "1.2.840.10008.1.2.4.100", bitsStored: 8, bytes: new Uint8Array([4, 5, 6]) }),
+      ).rejects.toMatchObject({
+        name: "VideoControlRefused",
+        control: "mpeg2ModuleUrl",
+        message: "an MPEG-2 stream needs the built MPEG-2 module's URL",
+      });
+      // The only open on the worker is the load's own non-MPEG-2 stream
+      // open. The MPEG-2 open never posted.
+      const opens = created[0]?.requests.filter((request) => request.type === "open") ?? [];
+      expect(opens).toHaveLength(1);
+      const only = opens[0] as Extract<VideoWorkerCommand, { type: "open" }>;
+      if (only.input.kind === "stream") {
+        expect(only.input.uid).toBe("1.2.840.10008.1.2.4.102");
+      }
+    });
+  });
+
+  it("posts an MPEG-2 stream open on a source a non-MPEG-2 stream load started when both options name the same moduleUrl", async () => {
+    await withStubbedWorker(null, async (created) => {
+      const { canvas } = canvasSpy();
+      // S48 review S1, case (a). The caller names the same URL for
+      // moduleUrl and mpeg2ModuleUrl, so the load's module fact is that
+      // the one module it started is the MPEG-2 build, and a later open
+      // of an MPEG-2 stream posts to that worker instead of refusing by
+      // name before the post.
+      const video = await loadVideo({
+        canvas,
+        moduleUrl: "/wasm/ocelli_wasm.js",
+        mpeg2ModuleUrl: "/wasm/ocelli_wasm.js",
+        stream: { uid: "1.2.840.10008.1.2.4.102", bitsStored: 8, bytes: new Uint8Array([1, 2, 3]) },
+      });
+      await expect(
+        video.open({ uid: "1.2.840.10008.1.2.4.100", bitsStored: 8, bytes: new Uint8Array([4, 5, 6]) }),
+      ).resolves.toBeUndefined();
+      const opens = created[0]?.requests.filter((request) => request.type === "open") ?? [];
+      expect(opens).toHaveLength(2);
+      const second = opens[1] as Extract<VideoWorkerCommand, { type: "open" }>;
+      expect(second.input.kind).toBe("stream");
+      if (second.input.kind === "stream") {
+        expect(second.input.uid).toBe("1.2.840.10008.1.2.4.100");
+      }
+    });
+  });
+
+  it("posts an MPEG-2 stream open on a source a non-MPEG-2 stream load started with no mpeg2ModuleUrl option", async () => {
+    await withStubbedWorker(null, async (created) => {
+      const { canvas } = canvasSpy();
+      // S48 review S1, case (b). With no mpeg2ModuleUrl the load cannot
+      // tell the builds apart, so its module fact stays unknown and a
+      // later open of an MPEG-2 stream is posted for the worker's own
+      // code-3 refusal to answer, not refused by name before the post.
+      const video = await loadVideo({
+        canvas,
+        moduleUrl: "/wasm/ocelli_wasm.js",
+        stream: { uid: "1.2.840.10008.1.2.4.102", bitsStored: 8, bytes: new Uint8Array([1, 2, 3]) },
+      });
+      await expect(
+        video.open({ uid: "1.2.840.10008.1.2.4.100", bitsStored: 8, bytes: new Uint8Array([4, 5, 6]) }),
+      ).resolves.toBeUndefined();
+      const opens = created[0]?.requests.filter((request) => request.type === "open") ?? [];
+      expect(opens).toHaveLength(2);
+      const second = opens[1] as Extract<VideoWorkerCommand, { type: "open" }>;
+      expect(second.input.kind).toBe("stream");
+      if (second.input.kind === "stream") {
+        expect(second.input.uid).toBe("1.2.840.10008.1.2.4.100");
+      }
     });
   });
 
