@@ -126,10 +126,11 @@ class RitkVendor(unittest.TestCase):
     def test_a_non_manifest_source_change_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             vendor = self.copy_vendor(directory)
-            # An unpatched published source file. src/lib.rs is one of the
-            # recorded D-31 patches, so its bytes are checked against the
-            # patch record instead of the archive inventory.
-            (vendor / "src" / "jpeg_2000" / "codestream.rs").write_text("changed\n")
+            # An unpatched published source file. src/jpeg_2000/tag_tree.rs is
+            # untouched by every recorded patch (F-270 moved the probe here
+            # from codestream.rs, which it now patches), so its bytes are
+            # checked against the archive inventory.
+            (vendor / "src" / "jpeg_2000" / "tag_tree.rs").write_text("changed\n")
             problems = self.check(vendor)
         self.assertTrue(any("published file changed" in problem
                             for problem in problems), problems)
@@ -138,12 +139,24 @@ class RitkVendor(unittest.TestCase):
         # A patched file is exempt from the archive inventory, so it is held
         # to its own recorded bytes instead, and the refusal names it. F-239
         # records the D-31 colour-decode files, F-243 the D-20 JPEG-LS
-        # files, and F-269 the JPEG-LS context test file, and a planted
-        # byte in each is refused by name.
+        # files, F-269 the JPEG-LS context test file, and F-270 the D-31
+        # dequantisation and geometry files, and a planted byte in each is
+        # refused by name.
         self.assertEqual(sorted(pin_and_size_check.RITK_PATCHED_HASHES), [
+            "src/jpeg_2000/codestream.rs",
+            "src/jpeg_2000/ebcot/decoder.rs",
+            "src/jpeg_2000/ebcot/tests.rs",
             "src/jpeg_2000/image.rs",
             "src/jpeg_2000/mod.rs",
+            "src/jpeg_2000/mq_coder/decoder.rs",
+            "src/jpeg_2000/packet/mod.rs",
             "src/jpeg_2000/packet/reader.rs",
+            "src/jpeg_2000/packet/tests.rs",
+            "src/jpeg_2000/quantization.rs",
+            "src/jpeg_2000/subband.rs",
+            "src/jpeg_2000/tests_codestream.rs",
+            "src/jpeg_2000/wavelet.rs",
+            "src/jpeg_2000/wavelet_9_7.rs",
             "src/jpeg_ls/bitstream.rs",
             "src/jpeg_ls/context/mod.rs",
             "src/jpeg_ls/context/tests.rs",

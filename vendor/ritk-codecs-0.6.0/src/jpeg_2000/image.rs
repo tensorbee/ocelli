@@ -13,8 +13,8 @@ use std::ops::Range;
 
 use super::codestream::{parse_main_header, parse_sot};
 use super::marker;
-use super::packet::reader::decode_tile_planes;
-use super::packet::{decode_tile_part, TileCodingParams, WaveletTransform};
+use super::packet::reader::{decode_tile_part_at, decode_tile_planes_at};
+use super::packet::{TileCodingParams, WaveletTransform};
 use crate::dimensions::{checked_pixel_count, checked_sample_count};
 use crate::PixelLayout;
 
@@ -47,8 +47,12 @@ pub fn decode_j2k_fragment(fragment: &[u8], layout: PixelLayout) -> Result<Vec<f
     let qcd = &header.qcd;
 
     let num_guard_bits = qcd.num_guard_bits();
-    let qcd_exponents = qcd.exponents();
-    let qcd_mantissas = qcd.mantissas();
+    // The per-subband (eps_b, mu_b) pairs: a scalar-derived QCD is expanded
+    // through E-5 once here, so the pass-count surface and the step sizes both
+    // see the derived exponents and mantissas (T.800 E.5, Table F.1).
+    let qcd_pairs = qcd
+        .expanded_pairs(cod.num_decomp_levels)
+        .context("J2K: expand the QCD quantizer pairs")?;
     // The packet reader currently traverses one grayscale LRCP packet stream.
     // Replaying that stream once per component would silently duplicate the
     // first component, so reject the unsupported shape before allocating or
@@ -173,7 +177,16 @@ pub fn decode_j2k_fragment(fragment: &[u8], layout: PixelLayout) -> Result<Vec<f
             .context("J2K: validate SOT tile index")?;
         let tw = bounds.width;
         let th = bounds.height;
-        let tile_comp = decode_tile_part(
+        // The tile-component origin on the reference grid, in exactly one
+        // place: tile_bounds returns image-relative offsets, so the parity
+        // B-15 needs is the reference-grid parity of XOsiz plus the offset.
+        let origin_x =
+            usize::try_from(siz.xo_siz).context("J2K: XOsiz does not fit the address size")?
+                + bounds.x0;
+        let origin_y =
+            usize::try_from(siz.yo_siz).context("J2K: YOsiz does not fit the address size")?
+                + bounds.y0;
+        let tile_comp = decode_tile_part_at(
             &fragment[tile_part.data],
             tw,
             th,
@@ -182,10 +195,11 @@ pub fn decode_j2k_fragment(fragment: &[u8], layout: PixelLayout) -> Result<Vec<f
                 precision: c_prec,
                 num_decomp_levels: cod.num_decomp_levels,
                 num_layers: cod.num_layers,
-                exponents: &qcd_exponents,
-                mantissas: &qcd_mantissas,
+                pairs: &qcd_pairs,
                 transform,
             },
+            origin_x,
+            origin_y,
         )
         .with_context(|| format!("J2K: decode tile {isot} component 0"))?;
 
@@ -197,7 +211,7 @@ pub fn decode_j2k_fragment(fragment: &[u8], layout: PixelLayout) -> Result<Vec<f
                     continue;
                 }
                 let dc_shifted = tile_comp.samples[py * tw + px];
-                let raw = restore_component_sample(dc_shifted, c_prec, c_signed);
+                let raw = restore_clamped_sample(dc_shifted, c_prec, c_signed);
                 let rescaled = raw as f64 * f64::from(layout.rescale_slope)
                     + f64::from(layout.rescale_intercept);
                 let out_idx = (img_y * img_w + img_x) * layout.samples_per_pixel;
@@ -210,26 +224,28 @@ pub fn decode_j2k_fragment(fragment: &[u8], layout: PixelLayout) -> Result<Vec<f
     Ok(out)
 }
 
-fn restore_component_sample(dc_shifted: i32, precision: u32, signed: bool) -> i64 {
+/// Restore one DC-shifted sample to its declared stored range, on the
+/// monochrome and colour paths and for both signednesses.
+///
+/// A lossy reconstruction can leave the range on either path and either
+/// signedness, and a sample outside the declared range is not a value this
+/// decode can hand on. Measured tool behaviour: `opj_decompress` 2.5.4
+/// returns in-range output on every tracked fixture, with its out-of-range
+/// reconstruction piles sitting exactly at the stored minimum and maximum on
+/// `ct12_n1_r8`, `ct12_n4_r30`, `ct16_n4_r30` and `sc16_n1_r8`, and
+/// openjph-core's shift undo behaves likewise per the D-31 record. Unsigned
+/// restored samples clamp to `0 ..= 2^p - 1`; signed restored samples clamp
+/// to `-2^(p-1) ..= 2^(p-1)-1`.
+fn restore_clamped_sample(dc_shifted: i32, precision: u32, signed: bool) -> i64 {
     debug_assert!((1..=i32::BITS).contains(&precision));
     if signed {
-        i64::from(dc_shifted)
+        i64::from(dc_shifted).clamp(
+            -(1i64 << (precision - 1)),
+            (1i64 << (precision - 1)) - 1,
+        )
     } else {
-        i64::from(dc_shifted) + (1i64 << (precision - 1))
+        (i64::from(dc_shifted) + (1i64 << (precision - 1))).clamp(0, (1i64 << precision) - 1)
     }
-}
-
-/// Restore one unsigned colour sample to its declared range.
-///
-/// The DC level shift of a decoded colour sample is limited to the
-/// component's declared range, as the reference decoders do: OpenJPEG clamps
-/// in its DC level-shift step and openjph-core in its shift undo. Lossy
-/// ringing can leave a sample outside the range, and a value outside it is
-/// not a colour this build can hand on.
-fn restore_clamped_colour_sample(dc_shifted: i32, precision: u32) -> i64 {
-    let restored = i64::from(dc_shifted) + (1i64 << (precision - 1));
-    let max = (1i64 << precision) - 1;
-    restored.clamp(0, max)
 }
 
 /// Decode a three-component (colour) DICOM-encapsulated J2K codestream,
@@ -259,8 +275,9 @@ pub fn decode_j2k_fragment_colour(fragment: &[u8], layout: PixelLayout) -> Resul
     let qcd = &header.qcd;
 
     let num_guard_bits = qcd.num_guard_bits();
-    let qcd_exponents = qcd.exponents();
-    let qcd_mantissas = qcd.mantissas();
+    let qcd_pairs = qcd
+        .expanded_pairs(cod.num_decomp_levels)
+        .context("J2K: expand the QCD quantizer pairs")?;
     if siz.csiz != 3 {
         bail!(
             "J2K: colour decode requires exactly three components, Csiz={}",
@@ -372,7 +389,13 @@ pub fn decode_j2k_fragment_colour(fragment: &[u8], layout: PixelLayout) -> Resul
             .context("J2K: validate SOT tile index")?;
         let tw = bounds.width;
         let th = bounds.height;
-        let mut decoded = decode_tile_planes(
+        let origin_x =
+            usize::try_from(siz.xo_siz).context("J2K: XOsiz does not fit the address size")?
+                + bounds.x0;
+        let origin_y =
+            usize::try_from(siz.yo_siz).context("J2K: YOsiz does not fit the address size")?
+                + bounds.y0;
+        let mut decoded = decode_tile_planes_at(
             &fragment[tile_part.data],
             tw,
             th,
@@ -381,12 +404,13 @@ pub fn decode_j2k_fragment_colour(fragment: &[u8], layout: PixelLayout) -> Resul
                 precision: c_prec,
                 num_decomp_levels: cod.num_decomp_levels,
                 num_layers: cod.num_layers,
-                exponents: &qcd_exponents,
-                mantissas: &qcd_mantissas,
+                pairs: &qcd_pairs,
                 transform,
             },
             3,
             cod.mct == 1,
+            origin_x,
+            origin_y,
         )
         .with_context(|| format!("J2K: decode tile {isot} colour components"))?;
 
@@ -399,11 +423,7 @@ pub fn decode_j2k_fragment_colour(fragment: &[u8], layout: PixelLayout) -> Resul
                         continue;
                     }
                     let dc_shifted = plane[py * tw + px];
-                    let raw = if c_signed {
-                        i64::from(dc_shifted)
-                    } else {
-                        restore_clamped_colour_sample(dc_shifted, c_prec)
-                    };
+                    let raw = restore_clamped_sample(dc_shifted, c_prec, c_signed);
                     let rescaled = raw as f64 * f64::from(layout.rescale_slope)
                         + f64::from(layout.rescale_intercept);
                     let out_idx = ((img_y * img_w + img_x) * layout.samples_per_pixel) + component;
@@ -639,13 +659,13 @@ mod tests {
 
     #[test]
     fn unsigned_dc_restoration_covers_complete_32_bit_range() {
-        assert_eq!(restore_component_sample(i32::MIN, 32, false), 0);
+        assert_eq!(restore_clamped_sample(i32::MIN, 32, false), 0);
         assert_eq!(
-            restore_component_sample(i32::MAX, 32, false),
+            restore_clamped_sample(i32::MAX, 32, false),
             i64::from(u32::MAX)
         );
         assert_eq!(
-            restore_component_sample(i32::MIN, 32, true),
+            restore_clamped_sample(i32::MIN, 32, true),
             i64::from(i32::MIN)
         );
     }

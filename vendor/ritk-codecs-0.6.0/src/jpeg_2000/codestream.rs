@@ -237,6 +237,89 @@ impl QcdMarker {
                 .collect()
         }
     }
+
+    /// One (eps_b, mu_b) pair per subband in codestream subband order,
+    /// expanding a scalar-derived QCD through E-5 with Table F.1's n_b.
+    ///
+    /// Styles 0 and 2 carry one entry per subband and return it as a pair,
+    /// style 0 with mantissa 0. Style 1 carries the single (eps_o, mu_o) of
+    /// the N_L LL band and derives every band's exponent through
+    /// `(eps_b, mu_b) = (eps_o - N_L + n_b, mu_o)`, where n_b is the
+    /// decomposition level that generated the band (Table F.1): N_L for the
+    /// LL band and each band's own level for the rest.
+    ///
+    /// # Errors
+    /// When the entry count cannot match the subband count of
+    /// `num_decomp_levels`, when the QCD style is unknown, or when
+    /// `eps_o - N_L + n_b` would underflow the unsigned exponent.
+    pub fn expanded_pairs(&self, num_decomp_levels: u8) -> Result<Vec<(u32, u32)>> {
+        let subbands = usize::from(num_decomp_levels)
+            .checked_mul(3)
+            .and_then(|count| count.checked_add(1))
+            .context("J2K: decomposition level count overflows the subband count")?;
+        let style = self.sqcd & 0x1F;
+        match style {
+            0 => {
+                if self.step_sizes.len() != subbands {
+                    bail!(
+                        "J2K: expounded QCD carries {} exponents for {subbands} subbands",
+                        self.step_sizes.len()
+                    );
+                }
+                Ok(self
+                    .step_sizes
+                    .iter()
+                    .map(|&s| (u32::from(s) >> 3, 0))
+                    .collect())
+            }
+            1 => {
+                if self.step_sizes.len() != 1 {
+                    bail!(
+                        "J2K: scalar-derived QCD carries {} entries; expected the single N_L LL pair",
+                        self.step_sizes.len()
+                    );
+                }
+                let eps_o = u32::from(self.step_sizes[0]) >> 11;
+                let mu_o = u32::from(self.step_sizes[0]) & 0x07FF;
+                let n_l = i32::from(num_decomp_levels);
+                let mut pairs = Vec::with_capacity(subbands);
+                for index in 0..subbands {
+                    // Band 0 is the N_L LL band with n_b = N_L; bands
+                    // 3g + 1..3g + 4 are the HL, LH and HH bands generated at
+                    // level N_L - g, so eps_b = eps_o - g.
+                    let n_b = if index == 0 {
+                        n_l
+                    } else {
+                        n_l - i32::try_from((index - 1) / 3).map_err(|_| {
+                            anyhow::anyhow!("J2K: subband index does not fit the exponent ladder")
+                        })?
+                    };
+                    let eps_b = eps_o as i32 - n_l + n_b;
+                    if eps_b < 0 {
+                        bail!(
+                            "J2K: scalar-derived QCD exponent eps_o {eps_o} underflows at subband {index}"
+                        );
+                    }
+                    pairs.push((eps_b as u32, mu_o));
+                }
+                Ok(pairs)
+            }
+            2 => {
+                if self.step_sizes.len() != subbands {
+                    bail!(
+                        "J2K: scalar-expounded QCD carries {} pairs for {subbands} subbands",
+                        self.step_sizes.len()
+                    );
+                }
+                Ok(self
+                    .step_sizes
+                    .iter()
+                    .map(|&s| (u32::from(s) >> 11, u32::from(s) & 0x07FF))
+                    .collect())
+            }
+            other => bail!("J2K: unknown QCD quantization style {other}"),
+        }
+    }
 }
 
 /// ISO 15444-1 §A.4.2 – Start of Tile-part.
@@ -536,6 +619,17 @@ fn parse_cod(body: &[u8]) -> Result<CodMarker> {
     let num_layers = u16::from_be_bytes([body[2], body[3]]);
     let mct = body[4];
     let num_decomp_levels = body[5];
+    // T.800 (06/2019) Table A.15: the SPcod decomposition-level field runs
+    // 0 to 32. A larger field is refused here, before any subband layout,
+    // precinct or wavelet geometry derives a power of two from it: the
+    // level bound is what makes the signed offsets in `subband.rs` and the
+    // per-level loops in the transforms range-safe. This is a bounded
+    // field refusal, not a claim to detect every malformed codestream.
+    if num_decomp_levels > 32 {
+        bail!(
+            "J2K: COD declares {num_decomp_levels} decomposition levels; the field maximum is 32"
+        );
+    }
     let xcb_o = body[6] & 0x0F;
     let ycb_o = body[7] & 0x0F;
     let cb_style = body[8];

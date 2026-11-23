@@ -88,6 +88,38 @@ LRCP is the vendored reader's own refusal. A `PALETTE COLOR` codestream under
 `.90` stays refused: the palette
 belongs to the colour stage's descriptor path and no row needs it.
 
+### The two checkpoint repairs, and their capability bound
+
+The F-270 checkpoint pass 1 and its two approved plan amendments add two
+bounded behaviors to the vendored decoder, recorded in
+`vendor/ritk-codecs-0.6.0/PATCH-PROVENANCE.md` with the rest of the patch.
+
+A positive-pass code-block supports at most 31 magnitude bit-planes. The
+magnitude buffer is `u32` and the reconstructed samples are `i32`, so 31
+planes bound the largest possible magnitude at `2^31 - 1` and every shift
+and sign conversion fits the declared types. A larger positive-pass budget
+is refused with a named unsupported-domain error before any shift or
+signed conversion, and the refusal is atomic: the caller buffer stays
+untouched and a later valid decode into the same buffer succeeds. This is
+a capability bound of the coefficient representation, not a judgment about
+the codestream. The guard-bit and exponent fields that produce such a
+budget are legal header values, and the zero-pass all-zero shortcut stays
+accepted for any nominal budget because it performs neither operation.
+SIZ's stored precision does not bound these quantizer-derived planes.
+
+Packet presence follows T.800 B-14 and B-16 per resolution: a resolution
+whose reduced tile-component domain has zero extent on either axis
+carries no precincts and no packets, so the reader skips it before
+reading any packet header or checking byte availability. An existing
+precinct whose bands contribute no code-blocks still requires its empty
+packet header under B.6 with B.9, so band or code-block emptiness never
+decides packet presence. The default-precinct boundary refusal and the
+resolution ordering are unchanged. The qualified one-pixel, single-zero
+axis and existing-empty-precinct controls, and the generator that
+records their construction, are tracked beside the matrix fixtures and
+sit outside the fixed 42-case measurement matrix, whose counts and pins
+they do not touch.
+
 A deterministic fixture generator rewrites the tracked reversible fixture's
 expounded QCD segment into a legal scalar-derived segment and asks OpenJPEG
 2.5.4 for the independent reference bytes. The resulting `.91` fixture proves

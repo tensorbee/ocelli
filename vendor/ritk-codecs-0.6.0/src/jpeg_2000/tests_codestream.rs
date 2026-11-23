@@ -158,3 +158,117 @@ fn sot_rejects_reserved_or_too_short_fields() {
         assert!(err.to_string().contains(expected), "got: {err:#}");
     }
 }
+
+#[test]
+fn expanded_pairs_one_level_table() {
+    // T.800 E-5 with Table F.1 at N_L = 1: every band derives eps_o, so the
+    // one-level table cannot distinguish the E-5 sign (round-2 N3's basis).
+    let qcd = QcdMarker {
+        sqcd: (2 << 5) | 1,
+        step_sizes: vec![crate::jpeg_2000::quantization::pack_spqcd(17, 36)],
+    };
+    assert_eq!(
+        qcd.expanded_pairs(1).expect("one level expands"),
+        vec![(17, 36), (17, 36), (17, 36), (17, 36)]
+    );
+}
+
+#[test]
+fn expanded_pairs_five_level_table_rejects_the_backwards_sign() {
+    // E-5 at eps_o = 22, N_L = 5: the LL band and the three level-5 bands
+    // carry 22, then 21, 20, 19 and 18 three times each. The backwards sign
+    // eps_o + N_L - n_b would yield 22, 22, 23, 24, 25 and 26, so this table
+    // is what rejects it (round-2 N3).
+    let qcd = QcdMarker {
+        sqcd: (2 << 5) | 1,
+        step_sizes: vec![crate::jpeg_2000::quantization::pack_spqcd(22, 1824)],
+    };
+    assert_eq!(
+        qcd.expanded_pairs(5).expect("five levels expand"),
+        vec![
+            (22, 1824),
+            (22, 1824),
+            (22, 1824),
+            (22, 1824),
+            (21, 1824),
+            (21, 1824),
+            (21, 1824),
+            (20, 1824),
+            (20, 1824),
+            (20, 1824),
+            (19, 1824),
+            (19, 1824),
+            (19, 1824),
+            (18, 1824),
+            (18, 1824),
+            (18, 1824),
+        ]
+    );
+}
+
+#[test]
+fn expanded_pairs_style_zero_and_two_carry_their_own_entries() {
+    // Style 0 carries 1-byte exponents with mantissa 0; style 2 carries the
+    // per-band pairs as encoded. Both refuse an entry count that cannot
+    // match the subband count.
+    let zero = QcdMarker {
+        sqcd: 2 << 5,
+        step_sizes: vec![8 << 3, 9 << 3, 9 << 3, 10 << 3],
+    };
+    assert_eq!(
+        zero.expanded_pairs(1).expect("style 0 expands"),
+        vec![(8, 0), (9, 0), (9, 0), (10, 0)]
+    );
+    let mut wrong_count = zero.clone();
+    wrong_count.step_sizes.push(8 << 3);
+    assert!(wrong_count.expanded_pairs(1).is_err());
+
+    let two = QcdMarker {
+        sqcd: (2 << 5) | 2,
+        step_sizes: vec![crate::jpeg_2000::quantization::pack_spqcd(8, 5)],
+    };
+    assert_eq!(two.expanded_pairs(0).expect("style 2 expands"), vec![(8, 5)]);
+}
+
+#[test]
+fn expanded_pairs_refuses_an_exponent_underflow() {
+    // A hostile eps_o below the ladder's subtraction refuses instead of
+    // wrapping the unsigned exponent (AC10).
+    let qcd = QcdMarker {
+        sqcd: (2 << 5) | 1,
+        step_sizes: vec![crate::jpeg_2000::quantization::pack_spqcd(1, 0)],
+    };
+    let error = qcd
+        .expanded_pairs(5)
+        .expect_err("eps_o 1 cannot fund a five-level ladder");
+    assert!(
+        format!("{error:#}").contains("underflows"),
+        "got: {error:#}"
+    );
+}
+
+#[test]
+fn cod_refuses_decomposition_levels_above_the_field_maximum() {
+    // T.800 (06/2019) Table A.15 bounds the SPcod decomposition-level
+    // field at 32. A larger field refuses in the marker parser, before
+    // any subband layout, precinct or wavelet geometry derives a power
+    // of two from it, with a named bounded refusal rather than a shift
+    // panic. This is a field-range refusal, not a claim to detect every
+    // malformed codestream.
+    fn cod_body(num_decomp_levels: u8) -> Vec<u8> {
+        // Scod, progression order, num layers, MCT, numdecomp, xcb, ycb,
+        // code-block style, wavelet: the ten body bytes of A.6.1.
+        vec![0, 0, 0, 1, 0, num_decomp_levels, 4, 4, 0, 1]
+    }
+    for levels in [33_u8, 64, 255] {
+        let error = parse_cod(&cod_body(levels))
+            .expect_err(&format!("{levels} decomposition levels must refuse"));
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("the field maximum is 32"),
+            "{levels} levels: unexpected refusal {message}"
+        );
+    }
+    parse_cod(&cod_body(0)).expect("zero decomposition levels parse");
+    parse_cod(&cod_body(32)).expect("the field maximum of 32 parses");
+}

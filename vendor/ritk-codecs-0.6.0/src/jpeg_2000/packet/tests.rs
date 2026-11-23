@@ -11,8 +11,7 @@ fn reversible_coding() -> TileCodingParams<'static> {
         precision: 8,
         num_decomp_levels: 0,
         num_layers: 1,
-        exponents: &[],
-        mantissas: &[],
+        pairs: &[(8, 0)],
         transform: WaveletTransform::Reversible,
     }
 }
@@ -408,7 +407,7 @@ fn openjp2_captured_packet_conformance() {
         reference,
         8,
         8,
-        (9 - msbs) as u8,
+        (9 - msbs) as u32,
         ncp,
         crate::jpeg_2000::ebcot::SubbandOrientation::LlOrLh,
     )
@@ -446,8 +445,7 @@ fn tile_part_round_trip_2x2_one_dwt_level() {
             precision: 8,
             num_decomp_levels: 1,
             num_layers: 1,
-            exponents: &[],
-            mantissas: &[],
+            pairs: &[(8, 0), (9, 0), (9, 0), (10, 0)],
             transform: WaveletTransform::Reversible,
         },
     )
@@ -506,8 +504,7 @@ fn tile_part_encode_decode_round_trip_gradient() {
             precision: 8,
             num_decomp_levels: 0,
             num_layers: 1,
-            exponents: &[],
-            mantissas: &[],
+            pairs: &[(8, 0)],
             transform: WaveletTransform::Reversible,
         },
     )
