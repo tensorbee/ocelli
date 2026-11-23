@@ -839,9 +839,12 @@ pub fn bind_cpu_canvas(
 /// The session accepts or refuses the request before the bitmap changes. An
 /// unchanged device extent does not assign canvas width or height, because
 /// that assignment clears the displayed frame even when the numbers match.
-/// A changed extent replaces the retained image after settlement is invalidated.
+/// A changed extent replaces the retained image after settlement is
+/// invalidated. The result is 1 when the bitmap was re-sized and 0 when the
+/// extent was unchanged, so the video worker can republish the remembered
+/// route over a bitmap the resize itself cleared, D7.
 #[wasm_bindgen(js_name = resizeCpuCanvas)]
-pub fn resize_cpu_canvas(css_width: f64, css_height: f64, dpr: f64) -> Result<(), String> {
+pub fn resize_cpu_canvas(css_width: f64, css_height: f64, dpr: f64) -> Result<u32, String> {
     canvas_is_bound()?;
     let extent = device_extent(css_width, css_height, dpr).map_err(|error| error.to_string())?;
     let device = match with_session(|session| session.resize_cpu(css_width, css_height, dpr)) {
@@ -853,12 +856,13 @@ pub fn resize_cpu_canvas(css_width: f64, css_height: f64, dpr: f64) -> Result<()
         return Err("canvas bitmap and cpu extent disagree".to_owned());
     }
     if bitmap_matches(device)? {
-        return Ok(());
+        return Ok(0);
     }
     let canvas = take_canvas()?;
     canvas.set_width(device[0]);
     canvas.set_height(device[1]);
-    store_canvas(canvas, device)
+    store_canvas(canvas, device)?;
+    Ok(1)
 }
 
 /// Draw the committed monochrome frame into the retained image, blit it, then publish kind 6.
@@ -868,7 +872,7 @@ pub fn resize_cpu_canvas(css_width: f64, css_height: f64, dpr: f64) -> Result<()
 /// There is no pixel getter.
 #[wasm_bindgen(js_name = publishCpuCanvas)]
 pub fn publish_cpu_canvas() -> Result<(), String> {
-    publish_after(stage_committed, true)
+    publish_after(stage_committed, true).map(|_| ())
 }
 
 /// Draw interleaved native RGB when `photometric` is 1.
@@ -886,6 +890,40 @@ pub fn publish_cpu_color(photometric: u32) -> Result<(), String> {
         },
         true,
     )
+    .map(|_| ())
+}
+
+/// Draw the video route's own converted interleaved RGB, the coordinator
+/// amendment of 2026-11-15.
+///
+/// The committed samples are `map_video_planes`' output. No second colour
+/// conversion runs and the final byte sink is the only clip, so a matrix
+/// rounding overshoot past 255 displays as 255 while the cached and readout
+/// values stay above it. The converted shade is remembered, so a later
+/// interaction, settle, source replacement or resize draws the same route.
+///
+/// True means a physical blit and native acceptance completed. False means
+/// no new publication, the no-committed-frame case the coordinator library
+/// grant of 2026-11-17 names, which `stage_converted` answers from the
+/// existing `Session::last_meta` before any draw. The presentation handler
+/// requires this boolean, and an older supplied module that returns
+/// `undefined` is a named code 0 publication error on the shell side. The
+/// other existing publishers keep their unit ABI and discard the helper's
+/// boolean without a forwarding wrapper.
+///
+/// The video-worker build carries this export. The render and decode
+/// modules do not compile the export itself, while `CpuShade::Converted`,
+/// the shared draw dispatch and the converted raster entry are compiled by
+/// every build that shares the seam, so their measured module deltas are
+/// reported separately and no zero shared cost is inferred from this
+/// export's gate, D8.
+///
+/// A refused draw publishes nothing and keeps the last visible frame, the
+/// same transaction [`publishCpuColor`] has.
+#[cfg(feature = "video-worker")]
+#[wasm_bindgen(js_name = publishCpuConvertedRgb)]
+pub fn publish_cpu_converted_rgb() -> Result<bool, String> {
+    publish_after(stage_converted, true)
 }
 
 /// Draw the remembered shade at the reduced extent and publish kind 6.
@@ -895,16 +933,16 @@ pub fn publish_cpu_color(photometric: u32) -> Result<(), String> {
 /// A failed blit publishes nothing.
 #[wasm_bindgen(js_name = publishCpuInteraction)]
 pub fn publish_cpu_interaction() -> Result<(), String> {
-    publish_after(stage_interaction, false)
+    publish_after(stage_interaction, false).map(|_| ())
 }
 
 fn publish_after(
     stage: impl FnOnce(&mut crate::session::Session) -> Result<Option<StagedFrame>, String>,
     accept: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let staged = match with_session(stage) {
         Some(Ok(Some(staged))) => staged,
-        Some(Ok(None)) => return Ok(()),
+        Some(Ok(None)) => return Ok(false),
         Some(Err(error)) => return Err(error),
         None => return Err("session is busy".to_owned()),
     };
@@ -916,7 +954,7 @@ fn publish_after(
             publish_staged(session, &staged)
         }
     }) {
-        Some(result) => result,
+        Some(result) => result.map(|_| true),
         None => Err("session is busy".to_owned()),
     }
 }
@@ -1042,6 +1080,29 @@ fn stage_color(session: &mut crate::session::Session) -> Result<Option<StagedFra
     stage_drawn(session, drawn)
 }
 
+/// The video route's own presentation, the coordinator amendment of
+/// 2026-11-15: the committed samples are already converted display RGB, and
+/// the final byte sink is the only clip.
+///
+/// The committed-frame guard is the existing `Session::last_meta` read, the
+/// no-frame check the coordinator library grant names: with no committed
+/// frame the session draws nothing, no blit runs and nothing is accepted,
+/// so the call returns false and the physical bitmap stays exactly as it
+/// was. A draw whose own bytes are written but whose acceptance loses a
+/// generation race still goes through the blit and the accept, so a false
+/// means no new publication and a true means the blit ran and the native
+/// acceptance completed.
+#[cfg(feature = "video-worker")]
+fn stage_converted(session: &mut crate::session::Session) -> Result<Option<StagedFrame>, String> {
+    if session.last_meta().is_none() {
+        return Ok(None);
+    }
+    let drawn = session
+        .draw_committed_video()
+        .map_err(|error| error.to_string())?;
+    stage_drawn(session, drawn)
+}
+
 fn stage_interaction(session: &mut crate::session::Session) -> Result<Option<StagedFrame>, String> {
     let drawn = session
         .draw_interaction()
@@ -1095,10 +1156,21 @@ fn blit_retained() -> Result<(), String> {
         let Some(publication) = slot.publication.as_ref() else {
             return Err("no cpu canvas is bound".to_owned());
         };
-        publication
+        // The `web_sys_unstable_apis` cfg, which the wasm-video build sets,
+        // resolves `put_image_data` to the integer form. The render build
+        // compiles the float form it has always compiled. The origin is
+        // zero either way.
+        #[cfg(not(web_sys_unstable_apis))]
+        let blitted = publication
             .context
             .put_image_data(&publication.image, 0.0, 0.0)
-            .map_err(js_error)
+            .map_err(js_error);
+        #[cfg(web_sys_unstable_apis)]
+        let blitted = publication
+            .context
+            .put_image_data(&publication.image, 0, 0)
+            .map_err(js_error);
+        blitted
     })
 }
 

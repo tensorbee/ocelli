@@ -91,6 +91,10 @@ pub fn register_jpeg_decoders(registry: &mut Registry) -> Result<(), RegistryErr
                 return Err(RegistryError::AlreadyRegistered { uid });
             }
             crate::Capability::KnownUnavailable => {}
+            // A video syntax is not a frame this family can claim.
+            crate::Capability::Stream => {
+                return Err(RegistryError::StreamTransferSyntax { uid });
+            }
             crate::Capability::Unknown => {
                 return Err(RegistryError::UnknownTransferSyntax { uid });
             }

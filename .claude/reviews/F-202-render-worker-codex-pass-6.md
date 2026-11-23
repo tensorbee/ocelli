@@ -1,0 +1,13 @@
+# F202 render-worker independent source review, pass 6
+
+Verdict: 0 defects, 0 smaller issues, 0 nitpicks. Pass5's remaining orphan-successor test coverage issue is closed. Bounded renderer component source approval only, not feature acceptance.
+
+Reviewed root-authored correction at frozen full tree3baa5c81d98ee7ff1daa34e1e4860b4ade05b294 versus2bb21bb13de13bbeaa71dc8bd98c123b2401618e, `/private/tmp/ocelli-s48-f202-glm`. Delta is only render-worker.test.ts, one orphan-successor test. Final test SHA-256 `22ea0b3dd16714896b77b49b4ce297c2651996dd4972923c6aa07e8c66f06d49`. Identity receipt `/private/tmp/F202-root-orphan-test-correction/identity.json`. Worker production SHA-256 remains `3de00794fe35bc10106c3aad20d44b0488892cd733f064cba46c34b5a6606f75`, unchanged from pass5's accepted narrow production repair.
+
+The test now explicitly distinguishes predecessor sampleBytes from successor21/22/23/24, asserts their bytes differ, sends exactly those two frame messages, and requires the idless orphan frame diagnostic. It then sends only the already-held successor's current derived-odd-id facts and awaits the page show3 decode relay. There is no third frame or deliverDecode call capable of restoring a wrongly discarded successor. Exactly one commit and backing bytes equal to successor prove that valid-overwrite retains B and does not adopt A. Existing fixture/native mock behavior, ownership, response and all other tests are unchanged. This is the desired source-derived regression, not an implementation-output gold.
+
+Production pass5 conclusions remain: failed port validation clears held FIFO without retiring current miss or retained publication, valid successors keep their orphan diagnostic, current facts errors map to page IDs, unowned facts ignore/drop their pair, no raw-port-ID fallback, and settle restates retained intent without F280 ACK gating. The clarified module header is truthful. This test-only correction does not reopen or weaken those paths.
+
+Root is executing renderer66/lint/types for this final source, with earlier decoder18 and reviewed independent controls tied to unchanged executable worker source kept separate. This reviewer performed source/diff/hash and identity reads only, no test execution, tracked edits, browser/native/security/probe/measurement work or subagents. Missing-helper/API failures are not semantic evidence, and no new runtime result is inferred here.
+
+Page sender, serving closure, trap arming, actual worker/decode channel/WASM/browser, page-side direct decoder error associations and complete F202 acceptance remain open. This review closes the bounded source loop, not those remaining implementation and verification obligations.

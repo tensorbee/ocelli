@@ -1,7 +1,7 @@
 # Series open
 
-**F-IDs that contributed:** F-192, F-214
-**Last updated:** 2026-11-10
+**F-IDs that contributed:** F-192, F-214, F-280
+**Last updated:** 2026-11-23
 
 `assemble_display` orders a bag of already parsed frames into display groups. It does not build a volume and it does not scan a directory.
 
@@ -51,5 +51,7 @@ Preferred Playback Sequencing `(0018,1244)` is US. Value 0 is `Loop` and value 1
 ## Example viewer
 
 `POST /series-open` accepts the token `synthetic` or a multipart body of Part 10 objects. The synthetic body is three objects, because two groups and an axial order of two slices do not fit in two objects. The page shows the group count, the order, the timing source, the interval, and a Loop or Bounce control. A shown position is the frame list index and the frame inside that object. A parse failure names the part. An assembly failure names the frame list index. Playback of pixels stays on the folder page.
+
+The folder viewer's pooled series window has a declared failure lifetime. Any definite answer from the process is sticky for the open: a 400 window decision, a 400 with any other error code, a 410 after the re-post rounds are used up, and a malformed body. A rejected fetch or a non-busy 5xx retries once inside the shared job and is then sticky. A series never moves from per-image windows to the pooled window mid-open, and a new open or dropping the cache clears the recorded refusal. Every tile paint site carries the series-window wait guard, including the repaint a per-frame window list triggers, so no tile draws at per-image windows while the pooled answer is on its way.
 
 Pixel Data is not copied into the metadata projection. The projection is the one frame open already uses.

@@ -342,11 +342,14 @@ export type { Segment } from "./crosshair.js";
 
 export {
   MARK_REFUSALS,
+  SPLINE_ADD_DISTANCE_PX,
+  SPLINE_DELETE_DISTANCE_PX,
   arrowMark,
   etdrsMarks,
   etdrsRegion,
   keyImageMark,
   labelMark,
+  nearestControlPointIndex,
 } from "./marks.js";
 export type { EtdrsRegion, MarkRefusal, MarkResult, MarksResult } from "./marks.js";
 
@@ -406,7 +409,58 @@ export type {
   ConformanceSopClassNote,
 } from "./conformance.js";
 
+export {
+  VIDEO_ERROR_CODES,
+  VideoControlRefused,
+  VideoError,
+  VideoSource,
+  loadVideo,
+  readMetadata,
+} from "./video.js";
+export type {
+  VideoIndexPoint,
+  VideoRegion,
+  VideoChannelStatistics,
+  VideoValue,
+  VideoRegionStatistics,
+  VideoErrorCode,
+  VideoErrorEvent,
+  VideoFrameEvent,
+  VideoBytes,
+  VideoDicomwebRequest,
+  VideoMetadata,
+  VideoNamedEvent,
+  VideoPresentationChoice,
+  VideoPresentationResult,
+  VideoPresentationState,
+  VideoSourceOptions,
+  VideoStream,
+} from "./video.js";
+export type { VideoModuleExports, VideoWorkerCommand, VideoWorkerResponse } from "./video-protocol.js";
+
 /** Package version, kept in step with the crate versions by `/release`. */
 export const VERSION = "0.1.0";
 
 export { coreAvailable, loadCore } from "./load.js";
+
+export {
+  WAVEFORM_MAX_SAMPLES,
+  WaveformRecordError,
+  parseWaveformRecord,
+  defaultWaveformView,
+  prepareWaveform,
+  preflightWaveform,
+  drawWaveform,
+  columnExtremes,
+  paperGridPx,
+  timeGridPx,
+  readWaveformPoint,
+  caliperReadout,
+} from "./waveform.js";
+export type {
+  WaveformErrorCode,
+  WaveformChannel,
+  WaveformGridPx,
+  WaveformHeader,
+  WaveformView,
+} from "./waveform.js";

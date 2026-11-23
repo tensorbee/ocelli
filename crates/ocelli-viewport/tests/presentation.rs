@@ -426,3 +426,11 @@ fn a_manual_window_keeps_a_modality_sequence() {
     );
     assert_eq!(presentation, preserved);
 }
+
+#[test]
+fn established_preset_import_is_the_same_relocated_pixel_type() {
+    let old: ocelli_viewport::presentation::WindowPreset = ocelli_pixel::WindowPreset::Lung;
+    let common: ocelli_pixel::WindowPreset = old;
+    assert_eq!(common.center().to_bits(), (-600.0_f32).to_bits());
+    assert_eq!(old.width().to_bits(), (1500.0_f32).to_bits());
+}

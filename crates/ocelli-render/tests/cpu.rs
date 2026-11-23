@@ -7,9 +7,9 @@
 
 use ocelli_core::{Canvas, Pt, Stored};
 use ocelli_pixel::{
-    ColorTransform, DecodedLayout, DecodedPhotometric, LutChain, LutDescriptor, ModalityTransform,
-    PaletteColorLut, PhotometricInterpretation, PixelDataEncoding, PlanarConfiguration,
-    PresentationLutEvidence, SampleLayout, VoiFunction, VoiTransform,
+    ColorTransform, ColourWindow, DecodedLayout, DecodedPhotometric, LutChain, LutDescriptor,
+    ModalityTransform, PaletteColorLut, PhotometricInterpretation, PixelDataEncoding,
+    PlanarConfiguration, PresentationLutEvidence, SampleLayout, VoiFunction, VoiTransform,
 };
 use ocelli_render::{
     CpuRaster, Interpolation, RasterColor, RasterError, RasterGrid, RasterQuality,
@@ -1045,6 +1045,207 @@ fn a_colour_sample_above_255_is_unavailable_and_a_wide_palette_is_scaled() {
 }
 
 #[test]
+fn converted_overshoot_clips_at_the_final_byte_sink_and_negative_reaches_it() {
+    // The coordinator amendment of 2026-11-15. The converted samples are
+    // map_video_planes' own output: PS3.3's rounded partial-range
+    // coefficients give Y 235 as 219 / 0.8588 = 255.0069864927806 and
+    // Y 89 as 85.00232883092687 at neutral chroma, so an overshoot past 255
+    // is the arithmetic's own shape and not a wrong picture. The final byte
+    // sink is the only clip, and a negative finite channel reaches it too.
+    let view = View::new();
+    let mut raster = require_raster(2.0, 1.0, 1.0);
+    assert!(raster.reserve_source(2, 1).is_ok());
+    let samples = stored(&[255.006_99, 85.002_33, 0.0, -3.5, 300.0, 127.5]);
+    let mut frame = [7_u8; 8];
+    let drawn = raster.raster_converted_rgb_into(
+        &view,
+        &ColourWindow::initial(),
+        &samples,
+        RasterGrid {
+            source: [2, 1],
+            target: [2, 1],
+        },
+        RasterQuality::Settled { generation: 0 },
+        &mut frame,
+    );
+    assert!(drawn.is_ok(), "{drawn:?}");
+    // Nearest sampling maps target texel 0 to source texel 0 and target
+    // texel 1 to source texel 1.
+    assert_eq!(frame[0], 255, "the overshooting red clips to 255");
+    assert_eq!(frame[1], 85);
+    assert_eq!(frame[2], 0);
+    assert_eq!(frame[4], 0, "the negative finite channel clips to 0");
+    assert_eq!(frame[5], 255, "the 300 green clips to 255");
+    assert_eq!(frame[6], 128, "127.5 rounds to the even code");
+    assert_eq!(frame[7], 255);
+    // The input slice is the caller's cache: it is read, never rewritten.
+    // The comparison is bitwise, because the assertion is that the raster
+    // changed nothing, not that two literals agree approximately.
+    let bits_at = |index: usize| samples.get(index).map(|sample| sample.0.to_bits());
+    assert_eq!(bits_at(0), Some(255.006_99_f32.to_bits()));
+    assert_eq!(bits_at(3), Some((-3.5_f32).to_bits()));
+    assert_eq!(bits_at(4), Some(300.0_f32.to_bits()));
+}
+
+#[test]
+fn converted_refuses_nonfinite_channels_and_a_wrong_shape_without_drawing() {
+    let view = View::new();
+    let mut raster = require_raster(1.0, 1.0, 1.0);
+    let mut frame = [7_u8; 4];
+    let refused = raster.raster_converted_rgb_into(
+        &view,
+        &ColourWindow::initial(),
+        &stored(&[f32::NAN, 0.0, 0.0]),
+        RasterGrid {
+            source: [1, 1],
+            target: [1, 1],
+        },
+        RasterQuality::Settled { generation: 0 },
+        &mut frame,
+    );
+    assert!(matches!(refused, Err(RasterError::Unavailable)));
+    assert_eq!(frame, [7, 7, 7, 7], "nothing was drawn");
+
+    let refused = raster.raster_converted_rgb_into(
+        &view,
+        &ColourWindow::initial(),
+        &stored(&[f32::INFINITY, 0.0, 0.0]),
+        RasterGrid {
+            source: [1, 1],
+            target: [1, 1],
+        },
+        RasterQuality::Settled { generation: 0 },
+        &mut frame,
+    );
+    assert!(matches!(refused, Err(RasterError::Unavailable)));
+
+    let refused = raster.raster_converted_rgb_into(
+        &view,
+        &ColourWindow::initial(),
+        &stored(&[1.0, 2.0]),
+        RasterGrid {
+            source: [1, 1],
+            target: [1, 1],
+        },
+        RasterQuality::Settled { generation: 0 },
+        &mut frame,
+    );
+    assert!(matches!(refused, Err(RasterError::Length)));
+    assert_eq!(frame, [7, 7, 7, 7], "nothing was drawn");
+}
+
+#[test]
+fn the_owner_window_runs_on_the_scratch_before_the_byte_sink() {
+    // The F-241 window owner of 2026-11-17, through the converted entry's
+    // own bytes. PS3.3 C.11.2.1.2's LINEAR uses c - 0.5 and w - 1, so at
+    // centre 20 and width 40 the ramp is ((x - 19.5) / 39 + 0.5) * 255:
+    // RGB 10, 20, 30 land on 850/13, 1700/13 and 2550/13, which round to
+    // 65, 131 and 196. Those interior values reject LINEAR_EXACT and a
+    // simple inversion of the original RGB. The invert is 255 - y after
+    // the window: 190, 124, 59.
+    let view = View::new();
+    let mut raster = require_raster(1.0, 1.0, 1.0);
+    assert!(raster.reserve_source(1, 1).is_ok());
+    let samples = stored(&[10.0, 20.0, 30.0]);
+    let mut frame = [7_u8; 4];
+    let window = CpuRaster::converted_colour_window(20.0, 40.0, false);
+    assert!(window.is_ok(), "{window:?}");
+    let Ok(window) = window else { return };
+    let drawn = raster.raster_converted_rgb_into(
+        &view,
+        &window,
+        &samples,
+        RasterGrid {
+            source: [1, 1],
+            target: [1, 1],
+        },
+        RasterQuality::Settled { generation: 0 },
+        &mut frame,
+    );
+    assert!(drawn.is_ok(), "{drawn:?}");
+    assert_eq!(frame[0], 65);
+    assert_eq!(frame[1], 131);
+    assert_eq!(frame[2], 196);
+
+    // The same draw, inverted after the window.
+    raster.invalidate();
+    let mut inverted = [7_u8; 4];
+    let inverted_window = CpuRaster::converted_colour_window(20.0, 40.0, true);
+    assert!(inverted_window.is_ok(), "{inverted_window:?}");
+    let Ok(inverted_window) = inverted_window else {
+        return;
+    };
+    let drawn = raster.raster_converted_rgb_into(
+        &view,
+        &inverted_window,
+        &samples,
+        RasterGrid {
+            source: [1, 1],
+            target: [1, 1],
+        },
+        RasterQuality::Settled { generation: 0 },
+        &mut inverted,
+    );
+    assert!(drawn.is_ok(), "{drawn:?}");
+    assert_eq!(inverted[0], 190);
+    assert_eq!(inverted[1], 124);
+    assert_eq!(inverted[2], 59);
+
+    // A cached 300 at centre 300 and width 100 windows to
+    // ((300 - 299.5) / 99 + 0.5) * 255 = 128.79, which the sink rounds to
+    // 129. Clipping the channel to 255 before the window would give 13
+    // instead, so this byte is the proof the window runs before the clip.
+    // The finite negative -3.5 clamps to 0 at the sink, and the cached
+    // samples stay bitwise unclipped.
+    let wide = stored(&[300.0, -3.5, 127.5]);
+    raster.invalidate();
+    let mut widened = [7_u8; 4];
+    let wide_window = CpuRaster::converted_colour_window(300.0, 100.0, false);
+    assert!(wide_window.is_ok(), "{wide_window:?}");
+    let Ok(wide_window) = wide_window else { return };
+    let drawn = raster.raster_converted_rgb_into(
+        &view,
+        &wide_window,
+        &wide,
+        RasterGrid {
+            source: [1, 1],
+            target: [1, 1],
+        },
+        RasterQuality::Settled { generation: 0 },
+        &mut widened,
+    );
+    assert!(drawn.is_ok(), "{drawn:?}");
+    assert_eq!(widened[0], 129, "the window ran before the byte clip");
+    assert_eq!(widened[1], 0);
+    let bits_at = |index: usize| wide.get(index).map(|sample| sample.0.to_bits());
+    assert_eq!(bits_at(0), Some(300.0_f32.to_bits()));
+    assert_eq!(bits_at(1), Some((-3.5_f32).to_bits()));
+}
+
+#[test]
+fn ordinary_native_rgb_overshoot_stays_refused() {
+    // The converted route's own refusal is not a widening of this one: the
+    // existing guard refuses an unconverted stored sample above 255, which
+    // is a different image from the tier that refuses it.
+    let view = View::new();
+    let mut raster = require_raster(1.0, 1.0, 1.0);
+    assert!(raster.reserve_source(1, 1).is_ok());
+    let mut frame = [7_u8; 4];
+    let refused = raster.raster_rgb_into(
+        &view,
+        &stored(&[256.0, 0.0, 0.0]),
+        RasterGrid {
+            source: [1, 1],
+            target: [1, 1],
+        },
+        RasterQuality::Settled { generation: 0 },
+        &mut frame,
+    );
+    assert!(matches!(refused, Err(RasterError::Unavailable)));
+    assert_eq!(frame, [7, 7, 7, 7]);
+}
+
+#[test]
 fn settled_idle_rejects_a_source_that_does_not_match_the_layout() {
     let view = View::new();
     let presentation = passthrough();
@@ -1245,4 +1446,109 @@ fn require_color(
         Ok(value) => value,
         Err(_) => unreachable!("colour transform resolved"),
     }
+}
+
+#[test]
+fn converted_draw_requires_explicit_source_reservation_without_allocating() {
+    let view = View::new();
+    let mut raster = require_raster(1.0, 1.0, 1.0);
+    let window = CpuRaster::converted_colour_window(128.0, 256.0, false)
+        .unwrap_or_else(|error| unreachable!("{error:?}"));
+    let allocations = raster.allocations();
+    let mut output = [77_u8; 4];
+    let result = raster.raster_converted_rgb_into(
+        &view,
+        &window,
+        &stored(&[10.0, 20.0, 30.0]),
+        RasterGrid {
+            source: [1, 1],
+            target: [1, 1],
+        },
+        RasterQuality::Settled { generation: 0 },
+        &mut output,
+    );
+    assert!(
+        matches!(result, Err(RasterError::Extent)),
+        "an unreserved draw must refuse instead of allocating: {result:?}"
+    );
+    assert_eq!(
+        raster.allocations(),
+        allocations,
+        "draw must not fund source scratch behind the caller's reservation contract"
+    );
+    assert_eq!(output, [77; 4]);
+}
+
+#[test]
+fn converted_idle_still_refuses_unreserved_growth_and_linear_scratch() {
+    let view = View::new();
+    let mut raster = require_raster(1.0, 1.0, 1.0);
+    let window = ColourWindow::initial();
+    assert!(raster.reserve_source(1, 1).is_ok());
+    let mut output = [77_u8; 4];
+    let sample = stored(&[10.0, 20.0, 30.0]);
+    let grid = RasterGrid {
+        source: [1, 1],
+        target: [1, 1],
+    };
+    let quality = RasterQuality::Settled { generation: 0 };
+    assert!(
+        raster
+            .raster_converted_rgb_into(&view, &window, &sample, grid, quality, &mut output,)
+            .is_ok()
+    );
+    let before = output;
+    let generation = raster.generation();
+    let refining = raster.refining();
+    let allocations = raster.allocations();
+    let larger = stored(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+    let result = raster.raster_converted_rgb_into(
+        &view,
+        &window,
+        &larger,
+        RasterGrid {
+            source: [2, 1],
+            target: [1, 1],
+        },
+        quality,
+        &mut output,
+    );
+    assert!(matches!(result, Err(RasterError::Extent)), "{result:?}");
+    assert_eq!(output, before);
+    assert_eq!(raster.generation(), generation);
+    assert_eq!(raster.refining(), refining);
+    assert_eq!(raster.allocations(), allocations);
+    assert!(raster.set_interpolation(1).is_ok());
+    let result = raster.raster_converted_rgb_into(
+        &view,
+        &window,
+        &sample,
+        RasterGrid {
+            source: [1, 1],
+            target: [1, 1],
+        },
+        quality,
+        &mut output,
+    );
+    assert!(matches!(result, Err(RasterError::Extent)), "{result:?}");
+    assert_eq!(output, before);
+    assert_eq!(raster.allocations(), allocations);
+    assert!(raster.reserve_source(1, 1).is_ok());
+    let allocations = raster.allocations();
+    assert!(
+        raster
+            .raster_converted_rgb_into(
+                &view,
+                &window,
+                &sample,
+                RasterGrid {
+                    source: [1, 1],
+                    target: [1, 1]
+                },
+                quality,
+                &mut output,
+            )
+            .is_ok()
+    );
+    assert_eq!(raster.allocations(), allocations);
 }

@@ -71,4 +71,21 @@ pub enum PixelError {
     UnsupportedColourDepth,
     /// A sample display scale was asked of a palette frame, whose stored value is an index.
     SampleScaleNotApplicable,
+    /// A video frame was asked of the stored-sample route, or the video
+    /// planes were asked of a transform that is not the 4:2:0 video space.
+    /// The three decoded planes of `VideoPlanes` are the route, PS3.5 8.2.
+    VideoPlanesRequired,
+    /// A stream's colour description was attached to a transform that is not
+    /// the 4:2:0 video space.
+    VideoColourNotApplicable,
+    /// The stream signalled a matrix this build does not convert, F-241 item
+    /// 6. The `matrix_coefficients` value is carried so the caller's refusal
+    /// sentence can name it.
+    UnsupportedMatrixCoefficients(u16),
+    /// The frame's Bits Stored disagrees with the decoded planes' depth, so
+    /// the frame would be converted at one depth and shifted by the other.
+    /// The stream's own bit depth is authoritative, PS3.5 8.2.8.
+    VideoDepthMismatch,
+    /// A caller-owned pixel workspace could not reserve its required capacity.
+    AllocationRefused,
 }

@@ -28,10 +28,6 @@ const MAX_SECTION_LENGTH: usize = 1021;
 /// 2.4.3.7, equation 2-11: the PTS counts a 90 kHz clock modulo 2^33.
 const CLOCK: u32 = 90_000;
 const PTS_MODULUS: i64 = 1 << 33;
-/// Table 2-22 stream_id values whose PES packets carry no optional header:
-/// program_stream_map, padding_stream, private_stream_2, ECM, EMM,
-/// program_stream_directory, DSMCC_stream and H.222.1 type E.
-const NO_HEADER_STREAMS: [u8; 8] = [0xBC, 0xBE, 0xBF, 0xF0, 0xF1, 0xFF, 0xF2, 0xF8];
 /// Table 2-34, the stream_type values of the three video codecs.
 const MPEG2_VIDEO: u8 = 0x02;
 const AVC_VIDEO: u8 = 0x1B;
@@ -231,62 +227,20 @@ struct Stamp {
 }
 
 /// 2.4.3.6 and 2.4.3.7: appends the payload of one PES packet to `es` and
-/// returns its PTS.
+/// returns its PTS. The Table 2-21 parsing is `pes::parse`'s, shared with
+/// the program stream and the bare PES stream, with the unbounded length
+/// that a transport stream packet allows. A video PID's PES packets carry a
+/// stream_id with an optional header, so the no-header streams of Table
+/// 2-22 refuse here.
 fn pes(packet: &[u8], es: &mut Vec<u8>) -> Result<Option<i64>, VideoError> {
-    if packet.get(..3) != Some(&[0, 0, 1][..]) {
-        return Err(malformed("a PES packet without packet_start_code_prefix"));
-    }
-    let stream_id = be_u8(packet, 3, STRUCTURE)?;
-    if NO_HEADER_STREAMS.contains(&stream_id) {
+    let (parsed, _) = super::pes::parse(packet, true)?;
+    if super::pes::NO_HEADER_STREAMS.contains(&parsed.stream_id) {
         return Err(malformed(
             "a video PES packet of a stream_id without a header",
         ));
     }
-    let length = usize::from(be_u16(packet, 4, STRUCTURE)?);
-    let flags = be_u16(packet, 6, STRUCTURE)?;
-    if flags >> 14 != 0b10 {
-        return Err(malformed("a PES header without its '10' marker bits"));
-    }
-    if (flags >> 12) & 0x03 != 0 {
-        return Err(VideoError::Unsupported {
-            feature: "a scrambled PES packet",
-        });
-    }
-    let pts_dts = (flags >> 6) & 0x03;
-    if pts_dts == 0b01 {
-        return Err(malformed("PTS_DTS_flags '01', which is forbidden"));
-    }
-    let header_length = usize::from(be_u8(packet, 8, STRUCTURE)?);
-    let pts = if pts_dts & 0b10 != 0 {
-        Some(timestamp(packet.get(9..14).unwrap_or_default())?)
-    } else {
-        None
-    };
-    let start = 9 + header_length;
-    // PES_packet_length counts the bytes after itself, and 0 is allowed for
-    // video in a transport stream to mean unbounded.
-    let end = if length == 0 {
-        packet.len()
-    } else {
-        6 + length
-    };
-    let payload = packet.get(start..end).ok_or(VideoError::Truncated {
-        structure: "PES packet",
-    })?;
-    es.extend_from_slice(payload);
-    Ok(pts)
-}
-
-/// PTS[32..30], PTS[29..15] and PTS[14..0], each followed by a marker_bit,
-/// behind a four bit prefix, Table 2-21.
-fn timestamp(field: &[u8]) -> Result<i64, VideoError> {
-    let first = be_u8(field, 0, STRUCTURE)?;
-    let middle = be_u16(field, 1, STRUCTURE)?;
-    let last = be_u16(field, 3, STRUCTURE)?;
-    if first & 0x01 == 0 || middle & 0x01 == 0 || last & 0x01 == 0 {
-        return Err(malformed("a PTS without its marker bits"));
-    }
-    Ok(i64::from((first >> 1) & 0x07) << 30 | i64::from(middle >> 1) << 15 | i64::from(last >> 1))
+    es.extend_from_slice(parsed.payload);
+    Ok(parsed.pts)
 }
 
 /// The difference of two 33-bit counts taken modulo 2^33 into
@@ -298,11 +252,18 @@ fn wrapped_step(from: i64, to: i64) -> i64 {
 
 /// Reads the first video stream of the first program.
 pub(crate) fn demux(data: &[u8], codec: VideoCodec) -> Result<SampleTable, VideoError> {
-    if !data.len().is_multiple_of(PACKET) {
-        return Err(VideoError::Truncated {
-            structure: "transport stream packet",
-        });
-    }
+    // PS3.5 A.4's pad byte: the stream of an odd-length video carries exactly
+    // one trailing zero byte after its last complete packet, so a one byte
+    // remainder of zero is dropped. Any other remainder is a truncated packet.
+    let packets = match data.len() % PACKET {
+        0 => data,
+        1 if data.last() == Some(&0) => data.get(..data.len() - 1).unwrap_or_default(),
+        _ => {
+            return Err(VideoError::Truncated {
+                structure: "transport stream packet",
+            });
+        }
+    };
     let mut pat = Section::default();
     let mut pmt = Section::default();
     let mut pmt_pid: Option<u16> = None;
@@ -311,7 +272,7 @@ pub(crate) fn demux(data: &[u8], codec: VideoCodec) -> Result<SampleTable, Video
     let mut stamps: Vec<Stamp> = Vec::new();
     let mut current: Vec<u8> = Vec::new();
     let mut last_counter: Option<u8> = None;
-    for bytes in data.chunks_exact(PACKET) {
+    for bytes in packets.chunks_exact(PACKET) {
         let packet = packet(bytes)?;
         if packet.pid == PAT_PID && pmt_pid.is_none() {
             if let Some(section) = pat.push(&packet)?
@@ -399,12 +360,15 @@ pub(crate) fn demux(data: &[u8], codec: VideoCodec) -> Result<SampleTable, Video
         config: CodecConfig {
             codec_string: info.codec_string,
             description: None,
+            description_has_sps: false,
             sample_format: SampleFormat::StartCodes,
             coded_size: info.coded_size,
             visible_size: info.visible_size,
             colour: info.colour,
+            container_colour: None,
             has_audio,
             interlaced: info.interlaced,
+            reorder_frames: info.reorder_frames,
         },
     })
 }
@@ -439,6 +403,11 @@ fn timestamps(units: Vec<AccessUnit>, stamps: &[Stamp]) -> Result<Vec<Decoded>, 
             key: (0, pts),
             pts: Some(pts),
             random_access: unit.random_access,
+            // The access unit splitter's flag is the stream's own IDR or
+            // IRAP fact, so it is the start rule here too.
+            starts_decode: unit.random_access,
+            no_output_of_prior_pics: unit.no_output_of_prior_pics,
+            no_rasl_output: unit.no_rasl_output,
         });
     }
     Ok(decoded)

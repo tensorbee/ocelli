@@ -1,0 +1,27 @@
+# F-265 remote stage kind design review, pass 2
+
+Result: 0 defects, 0 smells, 0 nitpicks. The corrected bounded clarification is implementable and consistent with Scope6/AC22. Implementation and actual worker acceptance remain open.
+
+Reviewed corrected `/private/tmp/F265-remote-stage-kind-clarification.md`, SHA-256 `db21cf434c457c7eb088c77430a7d4363d62d9228a5875b1453f2c392f1a0dfa`, against canonical F-265 Scope6/AC22 and frozen existing native/worker/shared writer tree `ac5bc856f8dc388ac000d22b9a1acb2219764653`. Pass 1 preserves the original1D finding and its return-value correction.
+
+D1 is closed explicitly: images keep their declared frame-count stage result and successful waveform stages return1 for one kept record. The added private decode-only stage_kind returns0 image or1 waveform only after native stage success. Its no-source staged refusal prevents inferring image from an absent source. It does not overload the sample-kind field of the76-byte image facts, change the existing facts ABI or make the page classify SOP classes. An empty native preset catalogue is consistent with the current mono-CT-only catalogue policy.
+
+## Ownership and feasibility
+
+The source enum must select the branch after the existing bounded parse and requested UID validation but before project_metadata, MultiframeMetadata or prepare_instance. Those image preparations require dimensions that legitimate waveform storage does not supply. The shared is_waveform_storage/read_waveform pair provides classification and named support/refusal without a second classifier table. A classified but unsupported waveform remains a reader refusal, not an image fallback.
+
+An exclusive concrete enum can retain the existing image Staged struct intact and a waveform variant containing only the final WFM1 bytes and expected UID triple. The enum itself owns kind. This avoids placing image parse/cache/buffer fields alongside a waveform record and satisfies the retained-state requirement. The existing native synthetic-address helper can expose the same owned vector address for host tests without a separate byte copy. Native waveform error codes can be carried through the existing private stage error/export boundary without changing worker vocabulary in this slice.
+
+The shared writer takes `Option<NonZeroU32>` for the actual counted parse. Its output is a single fallibly reserved byte vector with a bounded padded header and calibrated f32 bytes. Passing the native stage parse count preserves the actual1 rather than inventing an unrelated counter. The reader's total sample bound plus header is well below the existing64MiB native bulk ceiling. Checking both final length and capacity against that ceiling is feasible. Parsed source, calibrated vector and response kind/boundary can be dropped before installing the final waveform variant. The new stage must not retain them through a convenience wrapper or testing copy.
+
+## Refusal, duplicate stage and pointer lifetime
+
+After waveform commit the body slot is absent, so alloc must explicitly test the enum's held-source state as well as slot presence. This is required because the old image alloc guard relies on its still-held slot. The proposed rule states that prohibition directly. Duplicate native stage against a held waveform refuses without parsing or replacing the variant, even though no body slot remains. It does not recreate the body as a prerequisite to returning the duplicate error. Existing image duplicate and ticket policies remain intact.
+
+A valid-ticket reader/writer refusal after waveform classification must drop the admitted slot and retain no source. Wrong ticket, wrong length or wrong UID never adopts a replacement or disposes a foreign/current held source. The draft does not require changing ordinary image refusal cleanup into the waveform-specific rule. Tests must distinguish these states rather than treating every refusal as interchangeable.
+
+`waveform_staged` rechecks retained identity and returns the existing record length without another parse or writer invocation. Wrong identity refuses while preserving the record, and empty/image sources refuse waveform-none. The pointer belongs to the current held record and is0 on image/empty state. Length must be acquired successfully before the caller reads bytes. A retained-record pointer is not a fresh readiness assertion after a failed identity call, and nothing here authorizes reading it using stale failed-call metadata. The draft's retained-source policy does not require an extra readiness field or a second record. Release drops the variant and any slot, returns1 exactly when something was dropped and0 thereafter. Subsequent getters cannot refer to the released vector, and replacement must use its own current pointer/length.
+
+The proposed controls cover source retention shape, body/boundary retirement, duplicate no-reparse, one counted parse in the actual WFM1 header, literal calibrated sample bytes, getter no-reparse, valid replacement and image/waveform transitions. Existing image catalogue/aspect/facts controls must stay unchanged. Native filtered/decode-target checks can establish this branch before separate worker transport adoption. None of these controls by themselves claims a remote waveform canvas or completes AC22's real-worker transfer requirements.
+
+Read-only design and immutable source review. No product/worktree/index edits, builds, tests, native/browser/security/performance/measurement/GLM execution or nested agents. Only the requested review reports were written.

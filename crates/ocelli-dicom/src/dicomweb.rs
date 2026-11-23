@@ -6,7 +6,8 @@
 
 use std::{cell::Cell, fmt, ops::Range, str::FromStr};
 
-use dicom_core::{PrimitiveValue, VR};
+use dicom_core::{DicomValue, PrimitiveValue, VR};
+use dicom_object::DefaultDicomObject;
 use serde::{
     Deserialize,
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -16,6 +17,7 @@ use uriparse::URIReference;
 
 use crate::{
     MetadataElement, MetadataSet, ParseError, ParseLimits, ParsedDicom, PersonName, Tag,
+    frame_open::{PreparedVideoError, PreparedVideoInstance, prepare_parsed_video_instance},
     parse_part10, parse_part10_with_limits,
 };
 
@@ -174,6 +176,346 @@ pub struct SourceResponseLimits {
     pub max_parts: usize,
     /// Maximum number of QIDO rows.
     pub max_rows: usize,
+}
+
+/// The requested study, series, and instance UIDs for one expected instance.
+///
+/// This is the shared identity definition for every consumer that fetches one
+/// instance by its requested tuple and must prove the parsed object carries
+/// exactly that identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedInstanceIdentity {
+    /// Requested StudyInstanceUID (0020,000D).
+    pub study_uid: String,
+    /// Requested SeriesInstanceUID (0020,000E).
+    pub series_uid: String,
+    /// Requested SOPInstanceUID (0008,0018).
+    pub instance_uid: String,
+}
+
+impl ExpectedInstanceIdentity {
+    /// Builds the requested triple, refusing any member that is not a
+    /// well-formed UID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExpectedIdentityError::InvalidRequest`] when any member
+    /// fails [`is_valid_uid`]. No member value is echoed.
+    pub fn try_new(
+        study_uid: &str,
+        series_uid: &str,
+        instance_uid: &str,
+    ) -> Result<Self, ExpectedIdentityError> {
+        if !is_valid_uid(study_uid) || !is_valid_uid(series_uid) || !is_valid_uid(instance_uid) {
+            return Err(ExpectedIdentityError::InvalidRequest);
+        }
+        Ok(Self {
+            study_uid: study_uid.to_owned(),
+            series_uid: series_uid.to_owned(),
+            instance_uid: instance_uid.to_owned(),
+        })
+    }
+}
+
+/// A requested-instance identity failure with static, patient-safe classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ExpectedIdentityError {
+    /// The requested study, series, or instance UID is not well-formed.
+    #[error("requested instance identity is not well-formed")]
+    InvalidRequest,
+    /// A parsed identity attribute is absent, has the wrong VR or
+    /// multiplicity, is not a valid UID, or disagrees with the request.
+    #[error("parsed instance identity does not match the request")]
+    InvalidValue,
+}
+
+/// PS3.5 9.1 UID syntax, shared by every identity consumer.
+///
+/// Digits and dots, no empty component, no leading zero beyond a lone "0",
+/// and at most 64 characters. One trailing NULL pad is not part of the value
+/// and is removed by `instance_uid_text` before this check runs.
+pub fn is_valid_uid(uid: &str) -> bool {
+    if uid.is_empty() || uid.len() > 64 {
+        return false;
+    }
+    uid.split('.').all(|component| {
+        if component.is_empty() {
+            return false;
+        }
+        let mut chars = component.chars();
+        let first = match chars.next() {
+            Some(c) => c,
+            None => return false,
+        };
+        if !first.is_ascii_digit() {
+            return false;
+        }
+        if first == '0' && chars.next().is_some() {
+            return false;
+        }
+        component.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
+const TAG_STUDY_INSTANCE_UID: Tag = Tag(0x0020, 0x000D);
+const TAG_SERIES_INSTANCE_UID: Tag = Tag(0x0020, 0x000E);
+const TAG_SOP_INSTANCE_UID: Tag = Tag(0x0008, 0x0018);
+
+/// Reads one UID attribute from a parsed Part 10 object. The element must be
+/// present, carry the UI VR, and hold exactly one value. One trailing NULL
+/// pad is removed, then PS3.5 9.1 syntax is required. No value is echoed on
+/// refusal.
+fn instance_uid_text(
+    object: &DefaultDicomObject,
+    tag: Tag,
+) -> Result<String, ExpectedIdentityError> {
+    let element = object
+        .element(tag)
+        .map_err(|_| ExpectedIdentityError::InvalidValue)?;
+    if element.vr() != VR::UI {
+        return Err(ExpectedIdentityError::InvalidValue);
+    }
+    let text: &str = match element.value() {
+        DicomValue::Primitive(PrimitiveValue::Str(value)) => value.as_str(),
+        DicomValue::Primitive(PrimitiveValue::Strs(values)) => {
+            if values.len() != 1 {
+                return Err(ExpectedIdentityError::InvalidValue);
+            }
+            match values.first() {
+                Some(value) => value.as_str(),
+                None => return Err(ExpectedIdentityError::InvalidValue),
+            }
+        }
+        _ => return Err(ExpectedIdentityError::InvalidValue),
+    };
+    let trimmed = match text.strip_suffix('\0') {
+        Some(stripped) => stripped,
+        None => text,
+    };
+    if !is_valid_uid(trimmed) {
+        return Err(ExpectedIdentityError::InvalidValue);
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates a parsed instance's identity against the requested triple.
+///
+/// The parsed StudyInstanceUID, SeriesInstanceUID, and SOPInstanceUID must
+/// each be present with the UI VR and exactly one value, survive the
+/// PS3.5 6.2 one-NULL pad rule and the PS3.5 9.1 syntax rule, and equal the
+/// requested member exactly. The normalized parsed identity is returned so
+/// receipts echo the object rather than the request.
+///
+/// # Errors
+///
+/// Returns [`ExpectedIdentityError::InvalidValue`] for any absent, wrongly
+/// typed, wrongly multiplied, or syntactically invalid parsed member, and
+/// for any disagreement with the request. No payload or requested value is
+/// echoed.
+pub fn requested_instance_identity(
+    object: &DefaultDicomObject,
+    expected: &ExpectedInstanceIdentity,
+) -> Result<ExpectedInstanceIdentity, ExpectedIdentityError> {
+    let study_uid = instance_uid_text(object, TAG_STUDY_INSTANCE_UID)?;
+    let series_uid = instance_uid_text(object, TAG_SERIES_INSTANCE_UID)?;
+    let instance_uid = instance_uid_text(object, TAG_SOP_INSTANCE_UID)?;
+    if study_uid != expected.study_uid
+        || series_uid != expected.series_uid
+        || instance_uid != expected.instance_uid
+    {
+        return Err(ExpectedIdentityError::InvalidValue);
+    }
+    Ok(ExpectedInstanceIdentity {
+        study_uid,
+        series_uid,
+        instance_uid,
+    })
+}
+
+/// The approved 32 MiB encoded-response cap of the DICOMweb video
+/// composition, in bytes. This is the response body ceiling, not the
+/// session's own bulk-ticket ceiling, which is the existing 64 MiB
+/// `MAX_BULK_BYTES`; the composed kind2 input stays below it.
+pub const VIDEO_RESPONSE_ENCODED_MAX: usize = 33_554_432;
+
+/// The decoded data-set cap of the approved DICOMweb video composition, the
+/// existing 64 MiB decoded ceiling in bytes.
+pub const VIDEO_RESPONSE_DECODED_MAX: usize = 67_108_864;
+
+/// The production limits one DICOMweb video composition applies: the encoded
+/// and decoded caps above and exactly one application/dicom part for a
+/// WADO-RS response, PS3.18 8.7.3.
+pub const VIDEO_INSTANCE_LIMITS: SourceResponseLimits = SourceResponseLimits {
+    encoded_body_max: VIDEO_RESPONSE_ENCODED_MAX,
+    decoded_max: VIDEO_RESPONSE_DECODED_MAX,
+    max_parts: 1,
+    max_rows: 0,
+};
+
+/// The explicit representation of one fetched DICOMweb video response, PS3.18
+/// sections 9 and 8.7.3. Rendered and RetrieveFrames representations carry no
+/// usable video instance and have no variant here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoResponseRepresentation {
+    /// A WADO-URI response: one complete Part 10 object.
+    WadoUri,
+    /// A WADO-RS single-instance multipart response, with the boundary the
+    /// response used.
+    WadoRs {
+        /// The multipart boundary of the response.
+        boundary: String,
+    },
+}
+
+/// The request context of one DICOMweb video composition: which
+/// representation the caller fetched and which instance it asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoInstanceRequest {
+    /// The representation of the fetched response.
+    pub representation: VideoResponseRepresentation,
+    /// The requested Study, Series and SOP Instance UID triple.
+    pub expected: ExpectedInstanceIdentity,
+}
+
+/// A patient-safe failure of one DICOMweb video response composition.
+///
+/// Every class is static. No variant retains response bytes, MIME text,
+/// attribute values, instance identifiers, or requested UIDs. The framing and
+/// parse classes are the existing response parser's own, the identity class
+/// is the shared requested-instance provider's own, and preparation keeps
+/// the native [`PreparedVideoError`] unchanged, so a valid still image stays
+/// [`PreparedVideoError::NotVideoTransferSyntax`] and the existing
+/// declaration and colour refusals keep their names, separate from the
+/// malformed, identity and limit classes a boundary maps to its static
+/// request-failure code.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum VideoComposeError {
+    /// The existing response parser refused the framing, media type, part
+    /// count, or encoded size, named by its own static class.
+    #[error(transparent)]
+    Framing(#[from] SourceError),
+    /// The Part 10 payload did not parse, named by the parser's own class.
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+    /// The requested UID triple is not well-formed.
+    #[error("the requested video instance identity is not well-formed")]
+    InvalidRequest,
+    /// The shared requested-instance provider refused the parsed Study,
+    /// Series, or SOP Instance UID.
+    #[error(transparent)]
+    Identity(#[from] ExpectedIdentityError),
+    /// File Meta MediaStorageSOPInstanceUID contradicts the parsed data set
+    /// or the requested instance identity.
+    #[error("File Meta MediaStorageSOPInstanceUID contradicts the requested instance identity")]
+    FileMetaContradiction,
+    /// A WADO-RS part carries an explicit transfer-syntax parameter that
+    /// disagrees with the File Meta transfer syntax. The parameter never
+    /// overrides the body's own syntax.
+    #[error("the part transfer-syntax parameter disagrees with the File Meta transfer syntax")]
+    TransferSyntaxDisagreement,
+    /// Preparation refused the parsed object through the existing video
+    /// gates, unchanged: a valid still image, an unusable declaration, the
+    /// colour policy, or a stream with no extractable bytes.
+    #[error(transparent)]
+    Prepare(#[from] PreparedVideoError),
+}
+
+/// Compose one fetched DICOMweb video response into a prepared video
+/// instance.
+///
+/// The response is a WADO-URI Part 10 object or a WADO-RS single-instance
+/// multipart body. The RS path parses the multipart framing once, borrows the
+/// one `application/dicom` part's byte range in place, and parses that same
+/// object once; the body is never copied merely to strip its MIME headers,
+/// and there is no rendered or frame fallback. Identity is the shared
+/// requested-instance provider: UI VR, exactly one value, at most one
+/// trailing NUL pad, the shared syntax rule, and exact Study, Series and SOP
+/// Instance matches. A File Meta MediaStorageSOPInstanceUID that contradicts
+/// the data set or the request refuses. An RS part may carry an explicit
+/// transfer-syntax parameter through the existing quoted parameter reader; a
+/// disagreement with the File Meta transfer syntax refuses, and the
+/// parameter is never used to override the body's own syntax. Preparation
+/// runs once through [`prepare_parsed_video_instance`], never a second parse.
+///
+/// The caller supplies its own [`SourceResponseLimits`]; the approved
+/// production values are [`VIDEO_INSTANCE_LIMITS`].
+///
+/// # Errors
+///
+/// [`VideoComposeError`] names the static class: the parser's own framing,
+/// media type, limit, or Part 10 refusal, a malformed request triple, the
+/// shared identity refusal, the File Meta contradiction, the RS
+/// transfer-syntax disagreement, or the existing preparation refusal
+/// unchanged.
+pub fn compose_video_instance(
+    raw: &[u8],
+    request: &VideoInstanceRequest,
+    limits: &SourceResponseLimits,
+) -> Result<PreparedVideoInstance, VideoComposeError> {
+    if !is_valid_uid(&request.expected.study_uid)
+        || !is_valid_uid(&request.expected.series_uid)
+        || !is_valid_uid(&request.expected.instance_uid)
+    {
+        return Err(VideoComposeError::InvalidRequest);
+    }
+    // The caller's encoded cap bounds the whole response before any parse,
+    // for both representations, the same check the response consumer
+    // applies.
+    if raw.len() > limits.encoded_body_max {
+        return Err(VideoComposeError::Framing(SourceError::SizeLimit));
+    }
+    let parsed = match &request.representation {
+        VideoResponseRepresentation::WadoUri => parse_part10_with_limits(
+            raw,
+            &ParseLimits {
+                decoded_dataset_max: limits.decoded_max,
+            },
+        )
+        .map_err(VideoComposeError::Parse)?,
+        VideoResponseRepresentation::WadoRs { boundary } => {
+            let parts = parse_multipart(raw, boundary, Some(limits.max_parts))
+                .map_err(VideoComposeError::Framing)?;
+            let [part] = parts.as_slice() else {
+                // The composition requires exactly one part. The framing
+                // parser already refuses zero parts and enforces the part
+                // cap, so this is the loose-limits remainder.
+                return Err(VideoComposeError::Framing(SourceError::InvalidMultipart));
+            };
+            let Some((base, _)) = normalized_media_type(&part.media_type) else {
+                return Err(VideoComposeError::Framing(
+                    SourceError::InvalidPartMediaType { part: 0 },
+                ));
+            };
+            if base != "application/dicom" {
+                return Err(VideoComposeError::Framing(
+                    SourceError::InvalidPartMediaType { part: 0 },
+                ));
+            }
+            let bytes = raw
+                .get(part.range.clone())
+                .ok_or(VideoComposeError::Framing(SourceError::InvalidMultipart))?;
+            let parsed = parse_part10_with_limits(
+                bytes,
+                &ParseLimits {
+                    decoded_dataset_max: limits.decoded_max,
+                },
+            )
+            .map_err(VideoComposeError::Parse)?;
+            if let Some(part_syntax) = media_type_parameter(&part.media_type, "transfer-syntax")
+                && part_syntax != parsed.transfer_syntax().uid()
+            {
+                return Err(VideoComposeError::TransferSyntaxDisagreement);
+            }
+            parsed
+        }
+    };
+    let identity = requested_instance_identity(parsed.object(), &request.expected)?;
+    if parsed.object().meta().media_storage_sop_instance_uid() != identity.instance_uid {
+        return Err(VideoComposeError::FileMetaContradiction);
+    }
+    prepare_parsed_video_instance(&parsed).map_err(VideoComposeError::Prepare)
 }
 
 /// A transport-neutral source of query metadata, instances, and frame bytes.

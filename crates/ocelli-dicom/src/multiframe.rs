@@ -298,7 +298,10 @@ impl<'a> MultiframeMetadata<'a> {
     }
 }
 
-fn parse_frame_count(metadata: &MetadataSet) -> Result<usize, MultiframeError> {
+/// The value parser behind [`MultiframeMetadata::frame_count`], shared with
+/// the video-instance provider, whose PS3.3 C.7.6.6 rule requires a present
+/// usable IS rather than the still-image default of one.
+pub(crate) fn parse_frame_count(metadata: &MetadataSet) -> Result<usize, MultiframeError> {
     let Some(element) = metadata.get(NUMBER_OF_FRAMES) else {
         return Ok(1);
     };

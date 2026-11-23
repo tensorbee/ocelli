@@ -18,7 +18,9 @@ use std::time::Duration;
 use ocelli_cache::{Admission, Budgeted, CacheTier, Lru, Pressure};
 use ocelli_core::Stored;
 
-use crate::preview::{HeldFrame, KeptReplies};
+use crate::video_source::{Mpeg2Photometric, PreparedFolderVideo, SourceError};
+
+use crate::preview::{ConvertedFrame, HeldFrame, HeldPixels, KeptReplies, PreviewError};
 
 #[path = "schedule.rs"]
 mod schedule;
@@ -154,6 +156,9 @@ impl PageToken {
         }
         u128::from_str_radix(text, 16).ok().map(Self)
     }
+    pub(crate) fn header_value(self) -> String {
+        format!("{:032x}", self.0)
+    }
 }
 
 fn has_upper_hex(text: &str) -> bool {
@@ -191,6 +196,8 @@ pub(crate) enum PreviewSource {
     Hit(Arc<CachedFrame>),
     /// Posted bytes, shared with the cache.
     Shared(SharedBytes),
+    /// A prepared source requires a qualified decoded-plane upload, not image decode.
+    VideoRequired,
 }
 
 impl PreviewSource {
@@ -199,7 +206,7 @@ impl PreviewSource {
     pub(crate) fn take_flight(&mut self) -> Option<Flight> {
         match self {
             Self::Shared(shared) => shared.take_flight(),
-            Self::Gone | Self::Hit(_) => None,
+            Self::Gone | Self::Hit(_) | Self::VideoRequired => None,
         }
     }
 }
@@ -253,7 +260,112 @@ enum HeldKey {
 enum Held {
     /// Posted bytes. Shared, so a lookup does not copy the buffer.
     File(Arc<PostedBytes>),
+    VideoSource(Arc<PreparedFolderVideo>),
     Frame(Arc<CachedFrame>),
+}
+
+/// Inflight owner accounting for source leases and temporary controller growth.
+/// Multiple source leases conservatively overcount one shared allocation.
+pub(crate) struct InflightCharge {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+impl InflightCharge {
+    pub(crate) fn empty(counter: Arc<AtomicUsize>) -> Self {
+        Self { counter, bytes: 0 }
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub(crate) fn resize(&mut self, bytes: usize) -> Result<(), SourceError> {
+        if bytes > self.bytes {
+            let extra = bytes - self.bytes;
+            self.counter
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    current.checked_add(extra)
+                })
+                .map_err(|_| SourceError::TooLarge)?;
+        } else {
+            Viewer::release_counter(&self.counter, self.bytes - bytes);
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+    pub(crate) fn new(counter: Arc<AtomicUsize>, bytes: usize) -> Result<Self, SourceError> {
+        counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(bytes)
+            })
+            .map_err(|_| SourceError::TooLarge)?;
+        Ok(Self { counter, bytes })
+    }
+}
+impl Drop for InflightCharge {
+    fn drop(&mut self) {
+        Viewer::release_counter(&self.counter, self.bytes);
+    }
+}
+
+/// The Arc is private. Every source borrow returned by Viewer carries its charge.
+pub(crate) struct SourceLease {
+    source: Arc<PreparedFolderVideo>,
+    _charge: InflightCharge,
+}
+impl SourceLease {
+    fn new(
+        source: Arc<PreparedFolderVideo>,
+        counter: Arc<AtomicUsize>,
+    ) -> Result<Self, SourceError> {
+        let charge = InflightCharge::new(counter, source.charged_bytes())?;
+        Ok(Self {
+            source,
+            _charge: charge,
+        })
+    }
+}
+impl std::ops::Deref for SourceLease {
+    type Target = PreparedFolderVideo;
+    fn deref(&self) -> &Self::Target {
+        &self.source
+    }
+}
+
+/// Narrow metadata snapshot. General file_bytes retains original-file semantics.
+pub(crate) enum MetadataReader {
+    Posted(Arc<PostedBytes>),
+    Prepared(SourceLease),
+}
+impl MetadataReader {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Posted(bytes) => bytes.as_slice(),
+            Self::Prepared(source) => source.metadata_part10(),
+        }
+    }
+
+    /// The original stream's tags were out of order or repeated, which
+    /// [`Self::bytes`] cannot show. Posted bytes are the original stream, so
+    /// a parse of them reports it itself and this answers false. A prepared
+    /// source's metadata Part 10 is rewritten in tag order, so the flag its
+    /// preparation recorded is answered.
+    pub(crate) fn tags_out_of_order(&self) -> bool {
+        match self {
+            Self::Posted(_) => false,
+            Self::Prepared(source) => source.tags_out_of_order(),
+        }
+    }
+}
+
+struct PostedSourceLease {
+    posted: Arc<PostedBytes>,
+    _charge: InflightCharge,
+    id: FileId,
+    page: PageToken,
+}
+
+enum VideoSourceInput {
+    Posted(PostedSourceLease),
+    Ready(SourceLease),
 }
 
 /// Posted bytes, and the worker that should free them.
@@ -281,7 +393,7 @@ impl PostedBytes {
         self.worker
     }
 
-    fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.bytes.capacity()
     }
 }
@@ -338,7 +450,9 @@ impl std::ops::Deref for CachedFrame {
 
 impl Drop for CachedFrame {
     fn drop(&mut self) {
-        let samples = std::mem::take(&mut self.inner.samples);
+        let Some(samples) = self.inner.take_packed_samples() else {
+            return;
+        };
         if samples.capacity() == 0 {
             return;
         }
@@ -356,6 +470,7 @@ impl Budgeted for Held {
     fn bytes(&self) -> usize {
         match self {
             Self::File(bytes) => bytes.capacity(),
+            Self::VideoSource(source) => source.charged_bytes(),
             Self::Frame(frame) => frame.charged_bytes(),
         }
     }
@@ -363,7 +478,109 @@ impl Budgeted for Held {
 
 struct TrackedFrame {
     key: HeldKey,
-    len: usize,
+    len: Option<usize>,
+}
+
+const VIDEO_SLOT_COUNT: usize = 9;
+const MAX_VIDEO_ISSUE: u64 = (1_u64 << 53) - 1;
+
+/// A copied reservation, never a reference into the controller allocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VideoWant {
+    pub(crate) page: PageToken,
+    pub(crate) file: FileId,
+    pub(crate) slot: u32,
+    pub(crate) issue: u64,
+    pub(crate) sample: u32,
+    pub(crate) epoch: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VideoTarget {
+    file: FileId,
+    sample: u32,
+    epoch: u32,
+}
+impl VideoWant {
+    fn target(self) -> VideoTarget {
+        VideoTarget {
+            file: self.file,
+            sample: self.sample,
+            epoch: self.epoch,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct VideoSlot {
+    high_water: u64,
+    /// Distinguish a release retry from an issue whose source was revoked.
+    released: bool,
+    wanted: Option<VideoTarget>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PageVideoSlots {
+    page: PageToken,
+    slots: [VideoSlot; VIDEO_SLOT_COUNT],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VideoWantError {
+    Invalid,
+    Gone,
+    Stale,
+    Quota,
+    Allocation,
+}
+
+/// Whether a source is a MONOCHROME2 MPEG-2 file, whose held frames are
+/// the Y plane's stored values, F-242 plan item 5.
+fn source_is_monochrome(source: &PreparedFolderVideo) -> bool {
+    source
+        .mpeg2()
+        .is_some_and(|native| native.photometric() == Mpeg2Photometric::Monochrome2)
+}
+
+/// The pixels a held video frame may carry: converted RGB, or the packed
+/// MONOCHROME2 samples of a monochrome MPEG-2 source alone.
+fn held_video_pixels(pixels: &HeldPixels, monochrome: bool) -> bool {
+    if monochrome {
+        matches!(pixels, HeldPixels::Packed(_))
+    } else {
+        matches!(pixels, HeldPixels::ConvertedRgb(_))
+    }
+}
+
+fn video_slot_index(slot: u32, issue: u64) -> Result<usize, VideoWantError> {
+    let slot = usize::try_from(slot).map_err(|_| VideoWantError::Invalid)?;
+    if issue == 0 || issue > MAX_VIDEO_ISSUE || slot >= VIDEO_SLOT_COUNT {
+        return Err(VideoWantError::Invalid);
+    }
+    Ok(slot)
+}
+
+/// Field order drops the candidate allocation before releasing its charge.
+struct SlotGrowth {
+    records: Vec<PageVideoSlots>,
+    _charge: InflightCharge,
+}
+impl SlotGrowth {
+    fn new(required: usize, counter: Arc<AtomicUsize>) -> Result<Self, VideoWantError> {
+        let mut records = Vec::new();
+        records
+            .try_reserve_exact(required)
+            .map_err(|_| VideoWantError::Allocation)?;
+        let bytes = records
+            .capacity()
+            .checked_mul(std::mem::size_of::<PageVideoSlots>())
+            .ok_or(VideoWantError::Quota)?;
+        let charge = InflightCharge::new(counter, bytes).map_err(|_| VideoWantError::Quota)?;
+        Ok(Self {
+            records,
+            _charge: charge,
+        })
+    }
 }
 
 struct CacheState {
@@ -393,6 +610,9 @@ struct CacheState {
     /// [`KEPT_INSPECT_CAP`].
     kept: BTreeMap<FileId, Arc<KeptReplies>>,
     kept_bytes: usize,
+    video_slots: Vec<PageVideoSlots>,
+    #[cfg(test)]
+    evict_video_after_reserve: bool,
     #[cfg(test)]
     reused: usize,
     #[cfg(test)]
@@ -989,6 +1209,8 @@ pub struct Viewer {
     #[cfg(test)]
     steps: Mutex<Vec<InflightStep>>,
     #[cfg(test)]
+    upload_hold: Mutex<Option<UploadHold>>,
+    #[cfg(test)]
     preview_calls: AtomicU64,
     /// Series window rounds running now, at most [`SERIES_ROUNDS`].
     rounds: Mutex<usize>,
@@ -1009,7 +1231,54 @@ impl Drop for RoundPermit<'_> {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadStage {
+    Body,
+    Converted,
+    Stream,
+}
+#[cfg(test)]
+struct UploadHold {
+    stage: UploadStage,
+    reached: Arc<std::sync::Barrier>,
+    resume: Arc<std::sync::Barrier>,
+}
+
 impl Viewer {
+    #[cfg(test)]
+    pub(crate) fn evict_video_after_next_reservation(&self) {
+        self.lock_cache().evict_video_after_reserve = true;
+    }
+    #[cfg(test)]
+    pub(crate) fn hold_video_upload(
+        &self,
+        stage: UploadStage,
+    ) -> (Arc<std::sync::Barrier>, Arc<std::sync::Barrier>) {
+        let reached = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        *lock_mutex(&self.upload_hold) = Some(UploadHold {
+            stage,
+            reached: Arc::clone(&reached),
+            resume: Arc::clone(&resume),
+        });
+        (reached, resume)
+    }
+    #[cfg(test)]
+    pub(crate) fn video_upload_step(&self, stage: UploadStage) {
+        let hold = {
+            let mut slot = lock_mutex(&self.upload_hold);
+            if slot.as_ref().is_some_and(|hold| hold.stage == stage) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(hold) = hold {
+            hold.reached.wait();
+            hold.resume.wait();
+        }
+    }
     /// A viewer with the default connection cap of 32.
     ///
     /// Decodes and request bodies run on the caller. The process server uses
@@ -1059,6 +1328,9 @@ impl Viewer {
                     pages: BTreeMap::new(),
                     kept: BTreeMap::new(),
                     kept_bytes: 0,
+                    video_slots: Vec::new(),
+                    #[cfg(test)]
+                    evict_video_after_reserve: false,
                     #[cfg(test)]
                     reused: 0,
                     #[cfg(test)]
@@ -1090,6 +1362,8 @@ impl Viewer {
             #[cfg(test)]
             steps: Mutex::new(Vec::new()),
             #[cfg(test)]
+            upload_hold: Mutex::new(None),
+            #[cfg(test)]
             preview_calls: AtomicU64::new(0),
             rounds: Mutex::new(0),
             rounds_free: Condvar::new(),
@@ -1120,7 +1394,7 @@ impl Viewer {
         let files = state.files;
         let frames = state.frames;
         let free = state.free_bytes;
-        let kept = state.kept_bytes;
+        let kept = state.retained_metadata_bytes();
         drop(state);
         let permits = lock_mutex(&self.permits.idle);
         let mut workspace = self.permits.out.load(Ordering::Relaxed);
@@ -1325,13 +1599,308 @@ impl Viewer {
         state.reserve_for_insert(cost);
         let admission = state.lru.insert(key, Held::File(posted));
         let kept = admission.refused.is_none();
-        state.absorb(key, 0, admission);
+        state.absorb(key, None, admission);
         if kept && let Some(page) = page {
             state.pages.insert(id, page);
             state.sweep_pages();
         }
+        state.prune_video_slots();
         drop(state);
         if kept { Some(id) } else { None }
+    }
+
+    /// Establish authority only after validating every scalar and source fact.
+    pub(crate) fn want_video_frame(&self, want: VideoWant) -> Result<bool, VideoWantError> {
+        let slot = video_slot_index(want.slot, want.issue)?;
+        let mut state = self.lock_cache();
+        state.check_video_source(want)?;
+        let record = state.ensure_video_slots(want.page, Arc::clone(&self.inflight))?;
+        let current = state
+            .video_slots
+            .get_mut(record)
+            .and_then(|record| record.slots.get_mut(slot))
+            .ok_or(VideoWantError::Invalid)?;
+        if want.issue < current.high_water
+            || (want.issue == current.high_water && current.wanted != Some(want.target()))
+        {
+            return Err(VideoWantError::Stale);
+        }
+        *current = VideoSlot {
+            high_water: want.issue,
+            released: false,
+            wanted: Some(want.target()),
+        };
+        let monochrome = matches!(state.lru.get(&HeldKey::File(want.file)),
+            Some(Held::VideoSource(source)) if source_is_monochrome(source));
+        Ok(
+            matches!(state.lru.get(&HeldKey::Frame(want.file, want.sample)),
+            Some(Held::Frame(frame)) if held_video_pixels(&frame.inner.pixels, monochrome)),
+        )
+    }
+
+    /// A first release must create an accounted high-water mark on a live page.
+    pub(crate) fn release_video_slot(
+        &self,
+        page: PageToken,
+        slot: u32,
+        issue: u64,
+    ) -> Result<(), VideoWantError> {
+        let slot = video_slot_index(slot, issue)?;
+        let mut state = self.lock_cache();
+        if !state.page_is_held(page) {
+            return Err(VideoWantError::Gone);
+        }
+        let record = state.ensure_video_slots(page, Arc::clone(&self.inflight))?;
+        let current = state
+            .video_slots
+            .get_mut(record)
+            .and_then(|record| record.slots.get_mut(slot))
+            .ok_or(VideoWantError::Invalid)?;
+        if issue < current.high_water || (issue == current.high_water && !current.released) {
+            return Err(VideoWantError::Stale);
+        }
+        *current = VideoSlot {
+            high_water: issue,
+            released: true,
+            wanted: None,
+        };
+        Ok(())
+    }
+
+    /// Body admission snapshot. C3 must requalify and insert under one lock.
+    pub(crate) fn video_frame_source(
+        &self,
+        want: VideoWant,
+    ) -> Result<SourceLease, VideoWantError> {
+        let mut state = self.lock_cache();
+        state.check_video_want(want)?;
+        match state.lru.get(&HeldKey::File(want.file)) {
+            Some(Held::VideoSource(source)) => {
+                SourceLease::new(Arc::clone(source), Arc::clone(&self.inflight))
+                    .map_err(|_| VideoWantError::Quota)
+            }
+            _ => Err(VideoWantError::Gone),
+        }
+    }
+
+    /// Observation only. This is not an atomic frame-admission operation.
+    #[cfg(test)]
+    pub(crate) fn video_frame_is_current(&self, want: VideoWant, source: &SourceLease) -> bool {
+        self.qualify_video_frame(want, source).is_ok()
+    }
+
+    pub(crate) fn qualify_video_frame(
+        &self,
+        want: VideoWant,
+        source: &SourceLease,
+    ) -> Result<(), VideoWantError> {
+        let mut state = self.lock_cache();
+        state.check_video_want(want)?;
+        if !state.video_source_matches(want, source) {
+            return Err(VideoWantError::Gone);
+        }
+        Ok(())
+    }
+
+    /// Caller holds one of the existing decode permits through preparation.
+    /// This C1 entry activates no HTTP route and creates no decoder.
+    pub(crate) fn prepare_video_source(
+        &self,
+        id: FileId,
+        page: PageToken,
+    ) -> Result<SourceLease, SourceError> {
+        match self.video_source_input(id, page)? {
+            VideoSourceInput::Ready(source) => Ok(source),
+            VideoSourceInput::Posted(origin) => {
+                let prepared = PreparedFolderVideo::prepare(origin.posted.as_slice())?;
+                self.install_video_source(origin, prepared)
+            }
+        }
+    }
+
+    /// Source preparation uses an existing decode worker when scheduled.
+    pub(crate) fn prepare_video_source_permitted(
+        &self,
+        id: FileId,
+        page: PageToken,
+        live: &mut dyn FnMut() -> bool,
+    ) -> Result<SourceLease, SourceError> {
+        if self.schedules() {
+            let permit = self.acquire_decode(None, live).ok_or(SourceError::Cache)?;
+            match self.video_source_input(id, page)? {
+                VideoSourceInput::Ready(source) => Ok(source),
+                VideoSourceInput::Posted(origin) => {
+                    let (origin, prepared) = permit
+                        .call(move || {
+                            #[cfg(test)]
+                            let before = crate::preview::decode_ticks();
+                            let prepared = PreparedFolderVideo::prepare(origin.posted.as_slice());
+                            #[cfg(test)]
+                            assert_eq!(crate::preview::decode_ticks(), before,
+                                "video source preparation entered the native image decoder on its actual worker");
+                            (origin, prepared)
+                        })
+                        .ok_or(SourceError::Cache)?;
+                    self.install_video_source(origin, prepared?)
+                }
+            }
+        } else {
+            let _permit = self.loan_workspace(live).ok_or(SourceError::Cache)?;
+            self.prepare_video_source(id, page)
+        }
+    }
+
+    /// Final qualification, reservation and real admission share this one lock.
+    /// The caller owns a charged frame until this method returns or refuses.
+    pub(crate) fn commit_video_frame(
+        &self,
+        want: VideoWant,
+        source: &SourceLease,
+        _frame_charge: InflightCharge,
+        frame: HeldFrame,
+    ) -> Result<(), VideoWantError> {
+        if frame.frames as usize != source.table().samples().len()
+            || frame.width != source.table().codec_config().visible_size.width
+            || frame.height != source.table().codec_config().visible_size.height
+            || !held_video_pixels(&frame.pixels, source_is_monochrome(source))
+        {
+            return Err(VideoWantError::Invalid);
+        }
+        let value = Arc::new(CachedFrame {
+            inner: frame,
+            worker: None,
+            retire: None,
+            recycle: None,
+        });
+        let cost = value.charged_bytes();
+        let key = HeldKey::Frame(want.file, want.sample);
+        let mut state = self.lock_cache();
+        state.check_video_want(want)?;
+        if !state.video_source_matches(want, source) {
+            return Err(VideoWantError::Gone);
+        }
+        if source
+            .charged_bytes()
+            .checked_add(cost)
+            .is_none_or(|sum| sum > state.limit)
+            || state.limit == 0
+        {
+            return Err(VideoWantError::Quota);
+        }
+        let old_cost = match state.lru.get(&key) {
+            Some(old) => old.bytes(),
+            None => 0,
+        };
+        state.reserve_for_insert(cost.saturating_sub(old_cost));
+        // Functional fault control exercises the final post-reservation owner
+        // recheck without releasing the cache mutex or inventing a live owner.
+        #[cfg(test)]
+        if std::mem::take(&mut state.evict_video_after_reserve) {
+            let source_key = HeldKey::File(want.file);
+            let removed = state.lru.remove(&source_key);
+            state.forget_evicted(&source_key);
+            drop(removed);
+        }
+        if !state.video_source_matches(want, source) {
+            state.prune_video_slots();
+            return Err(VideoWantError::Gone);
+        }
+        let admission = state.lru.insert(key, Held::Frame(Arc::clone(&value)));
+        let admitted = admission.refused.is_none();
+        state.absorb(key, None, admission);
+        let source_live = state.video_source_matches(want, source);
+        let frame_live = matches!(state.lru.get(&key), Some(Held::Frame(current)) if Arc::ptr_eq(current, &value));
+        if !admitted || !source_live || !frame_live {
+            if frame_live {
+                let removed = state.lru.remove(&key);
+                state.forget_evicted(&key);
+                drop(removed);
+            }
+            state.prune_video_slots();
+            return Err(VideoWantError::Quota);
+        }
+        state.prune_video_slots();
+        Ok(())
+    }
+
+    fn video_source_input(
+        &self,
+        id: FileId,
+        page: PageToken,
+    ) -> Result<VideoSourceInput, SourceError> {
+        let mut state = self.lock_cache();
+        if state.pages.get(&id) != Some(&page) {
+            return Err(SourceError::Gone);
+        }
+        match state.lru.get(&HeldKey::File(id)) {
+            Some(Held::File(posted)) => {
+                let charge = InflightCharge::new(Arc::clone(&self.inflight), posted.capacity())?;
+                Ok(VideoSourceInput::Posted(PostedSourceLease {
+                    posted: Arc::clone(posted),
+                    _charge: charge,
+                    id,
+                    page,
+                }))
+            }
+            Some(Held::VideoSource(source)) => {
+                SourceLease::new(Arc::clone(source), Arc::clone(&self.inflight))
+                    .map(VideoSourceInput::Ready)
+            }
+            _ => Err(SourceError::Gone),
+        }
+    }
+
+    fn install_video_source(
+        &self,
+        origin: PostedSourceLease,
+        source: PreparedFolderVideo,
+    ) -> Result<SourceLease, SourceError> {
+        // Allocate/account the outgoing reader before any cache mutation.
+        let lease = SourceLease::new(Arc::new(source), Arc::clone(&self.inflight))?;
+        let charge = lease.charged_bytes();
+        let key = HeldKey::File(origin.id);
+        let mut state = self.lock_cache();
+        if state.pages.get(&origin.id) != Some(&origin.page) {
+            return Err(SourceError::Gone);
+        }
+        match state.lru.get(&key) {
+            Some(Held::File(current)) if Arc::ptr_eq(current, &origin.posted) => {}
+            Some(Held::VideoSource(current)) => {
+                // A concurrent winner for this same non-reused FileId is reusable.
+                return SourceLease::new(Arc::clone(current), Arc::clone(&self.inflight));
+            }
+            None => return Err(SourceError::Gone),
+            _ => return Err(SourceError::Stale),
+        }
+        if charge > state.limit || state.limit == 0 {
+            return Err(SourceError::Cache);
+        }
+        // Replacement adds only the positive difference to the same cache key.
+        let extra = charge.saturating_sub(origin.posted.capacity());
+        state.reserve_for_insert(extra);
+        if state.pages.get(&origin.id) != Some(&origin.page)
+            || !matches!(state.lru.get(&key), Some(Held::File(current)) if Arc::ptr_eq(current, &origin.posted))
+        {
+            state.prune_video_slots();
+            return Err(SourceError::Gone);
+        }
+        let admission = state
+            .lru
+            .insert(key, Held::VideoSource(Arc::clone(&lease.source)));
+        let kept = admission.refused.is_none();
+        state.absorb(key, None, admission);
+        state.prune_video_slots();
+        if !kept {
+            return Err(SourceError::Cache);
+        }
+        // The normal LRU insert may only publish the actual admitted owner.
+        if !matches!(state.lru.get(&key), Some(Held::VideoSource(current)) if Arc::ptr_eq(current, &lease.source))
+        {
+            return Err(SourceError::Gone);
+        }
+        drop(state);
+        drop(origin);
+        Ok(lease)
     }
 
     #[cfg(test)]
@@ -1364,6 +1933,7 @@ impl Viewer {
                         flight: Some(flight),
                     })
                 }
+                Some(Held::VideoSource(_)) => PreviewSource::VideoRequired,
                 Some(Held::Frame(_)) | None => PreviewSource::Gone,
             }
         };
@@ -1371,6 +1941,21 @@ impl Viewer {
         #[cfg(test)]
         self.preview_calls.fetch_add(1, Ordering::Relaxed);
         found
+    }
+
+    /// Foundation insertion: source qualification is a later transport precondition.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "F-241 transport consumes this foundation entry")
+    )]
+    pub(crate) fn store_converted_frame(
+        &self,
+        id: FileId,
+        input: ConvertedFrame,
+    ) -> Result<Arc<CachedFrame>, PreviewError> {
+        let index = input.index;
+        let held = HeldFrame::converted(input)?;
+        Ok(self.store_frame(id, index, held))
     }
 
     pub(crate) fn store_frame(&self, id: FileId, index: u32, held: HeldFrame) -> Arc<CachedFrame> {
@@ -1386,7 +1971,8 @@ impl Viewer {
         retire: Option<Sender<Vec<u8>>>,
     ) -> Arc<CachedFrame> {
         let frames = held.frames;
-        let sample_len = held.samples.len();
+        let sample_len = held.packed_len();
+        let packed = matches!(held.pixels, HeldPixels::Packed(_));
         let charged = held.charged_bytes();
         let value = Arc::new(CachedFrame {
             inner: held,
@@ -1407,11 +1993,12 @@ impl Viewer {
         let admission = state.lru.insert(key, Held::Frame(Arc::clone(&value)));
         let kept = admission.refused.is_none();
         state.absorb(key, sample_len, admission);
-        let removed = if kept {
+        let removed = if kept && packed {
             take_encoded_if_ready(&mut state, id, frames)
         } else {
             None
         };
+        state.prune_video_slots();
         drop(state);
         drop(removed);
         value
@@ -1463,8 +2050,11 @@ impl Viewer {
     pub(crate) fn cached_sample(&self, id: FileId, frame: u32) -> Option<(usize, usize)> {
         let mut state = self.lock_cache();
         match state.lru.get(&HeldKey::Frame(id, frame))? {
-            Held::Frame(arc) => Some((arc.samples.as_ptr().addr(), arc.samples.len())),
-            Held::File(_) => None,
+            Held::Frame(arc) => arc
+                .packed()
+                .ok()
+                .map(|packed| (packed.samples.as_ptr().addr(), packed.samples.len())),
+            Held::File(_) | Held::VideoSource(_) => None,
         }
     }
 
@@ -1535,6 +2125,7 @@ impl Viewer {
         state.forget_frame(&key);
         state.frames = state.frames.saturating_sub(1);
         state.reclaim_held(held);
+        state.prune_video_slots();
         true
     }
 
@@ -1547,10 +2138,11 @@ impl Viewer {
             return;
         }
         let len = replies.bytes();
-        if state.kept_bytes.saturating_add(len) > KEPT_INSPECT_CAP {
+        if state.retained_metadata_bytes().saturating_add(len) > KEPT_INSPECT_CAP {
             state.sweep_kept();
+            state.prune_video_slots();
         }
-        if state.kept_bytes.saturating_add(len) > KEPT_INSPECT_CAP {
+        if state.retained_metadata_bytes().saturating_add(len) > KEPT_INSPECT_CAP {
             return;
         }
         state.kept_bytes = state.kept_bytes.saturating_add(len);
@@ -1576,17 +2168,56 @@ impl Viewer {
         replies.reply(frame)
     }
 
-    /// Bytes the kept-reply pool holds.
+    /// Bytes retained inspect replies and page controller capacity hold.
     #[cfg(test)]
     pub(crate) fn kept_bytes(&self) -> usize {
-        self.lock_cache().kept_bytes
+        self.lock_cache().retained_metadata_bytes()
+    }
+
+    /// Acquire only from an actual live FileKey, with no frame/map resurrection.
+    pub(crate) fn metadata_reader(
+        &self,
+        id: FileId,
+    ) -> Result<Option<MetadataReader>, SourceError> {
+        let mut state = self.lock_cache();
+        match state.lru.get(&HeldKey::File(id)) {
+            Some(Held::File(bytes)) => Ok(Some(MetadataReader::Posted(Arc::clone(bytes)))),
+            Some(Held::VideoSource(source)) => {
+                SourceLease::new(Arc::clone(source), Arc::clone(&self.inflight))
+                    .map(|lease| Some(MetadataReader::Prepared(lease)))
+            }
+            Some(Held::Frame(_)) | None => Ok(None),
+        }
+    }
+
+    /// A metadata borrow funded before the cache lock is released.
+    /// Tuple order retires the bytes before their additional inflight charge.
+    pub(crate) fn charged_metadata_reader(
+        &self,
+        id: FileId,
+    ) -> Result<Option<(MetadataReader, InflightCharge)>, SourceError> {
+        let mut state = self.lock_cache();
+        match state.lru.get(&HeldKey::File(id)) {
+            Some(Held::File(bytes)) => {
+                let charge = InflightCharge::new(Arc::clone(&self.inflight), bytes.capacity())?;
+                Ok(Some((MetadataReader::Posted(Arc::clone(bytes)), charge)))
+            }
+            Some(Held::VideoSource(source)) => {
+                let reader = SourceLease::new(Arc::clone(source), Arc::clone(&self.inflight))?;
+                Ok(Some((
+                    MetadataReader::Prepared(reader),
+                    InflightCharge::empty(Arc::clone(&self.inflight)),
+                )))
+            }
+            Some(Held::Frame(_)) | None => Ok(None),
+        }
     }
 
     pub(crate) fn file_bytes(&self, id: FileId) -> Option<Arc<PostedBytes>> {
         let mut state = self.lock_cache();
         match state.lru.get(&HeldKey::File(id))? {
             Held::File(bytes) => Some(Arc::clone(bytes)),
-            Held::Frame(_) => None,
+            Held::Frame(_) | Held::VideoSource(_) => None,
         }
     }
 
@@ -1711,7 +2342,10 @@ impl CacheHandle {
     /// complete held frame cost excluding sample bytes, prepared before the
     /// claim. A reused buffer is charged by its actual capacity.
     pub(crate) fn claim_sample_buffer(&self, len: usize, overhead: usize) -> Vec<u8> {
-        lock_mutex(&self.inner).claim_buffer(len, overhead)
+        let mut state = lock_mutex(&self.inner);
+        let buffer = state.claim_buffer(len, overhead);
+        state.prune_video_slots();
+        buffer
     }
 
     /// A parked free buffer of `len` bytes, for a decode that stores no frame.
@@ -1748,6 +2382,140 @@ fn frame_sample_cost(len: usize) -> usize {
 }
 
 impl CacheState {
+    fn slot_bytes(&self) -> usize {
+        self.video_slots.capacity() * std::mem::size_of::<PageVideoSlots>()
+    }
+
+    fn retained_metadata_bytes(&self) -> usize {
+        self.kept_bytes.saturating_add(self.slot_bytes())
+    }
+
+    fn page_is_held(&self, page: PageToken) -> bool {
+        self.pages
+            .iter()
+            .any(|(id, owner)| *owner == page && self.holds(*id))
+    }
+
+    /// Called only after complete cache transactions, never during replacement.
+    fn prune_video_slots(&mut self) {
+        let pages = &self.pages;
+        let lru = &self.lru;
+        let frames = &self.frame_order;
+        self.video_slots.retain_mut(|record| {
+            let live = pages.iter().any(|(id, page)| {
+                *page == record.page
+                    && (lru.contains_key(&HeldKey::File(*id))
+                        || frames.iter().any(
+                            |frame| matches!(frame.key, HeldKey::Frame(owner, _) if owner == *id),
+                        ))
+            });
+            if !live {
+                return false;
+            }
+            for slot in &mut record.slots {
+                if let Some(wanted) = slot.wanted
+                    && (pages.get(&wanted.file) != Some(&record.page)
+                        || !lru.contains_key(&HeldKey::File(wanted.file)))
+                {
+                    slot.wanted = None;
+                }
+            }
+            true
+        });
+        if self.video_slots.is_empty() {
+            self.video_slots = Vec::new();
+        }
+    }
+
+    fn ensure_video_slots(
+        &mut self,
+        page: PageToken,
+        counter: Arc<AtomicUsize>,
+    ) -> Result<usize, VideoWantError> {
+        self.prune_video_slots();
+        if let Some(index) = self
+            .video_slots
+            .iter()
+            .position(|record| record.page == page)
+        {
+            return Ok(index);
+        }
+        if !self.page_is_held(page) {
+            return Err(VideoWantError::Gone);
+        }
+        let record = PageVideoSlots {
+            page,
+            slots: [VideoSlot::default(); VIDEO_SLOT_COUNT],
+        };
+        if self.video_slots.len() == self.video_slots.capacity() {
+            self.sweep_kept();
+            let required = self
+                .video_slots
+                .len()
+                .checked_add(1)
+                .ok_or(VideoWantError::Quota)?;
+            let mut growth = SlotGrowth::new(required, counter)?;
+            let bytes = growth
+                .records
+                .capacity()
+                .checked_mul(std::mem::size_of::<PageVideoSlots>())
+                .ok_or(VideoWantError::Quota)?;
+            if self
+                .kept_bytes
+                .checked_add(bytes)
+                .is_none_or(|total| total > KEPT_INSPECT_CAP)
+            {
+                return Err(VideoWantError::Quota);
+            }
+            growth.records.extend_from_slice(&self.video_slots);
+            std::mem::swap(&mut self.video_slots, &mut growth.records);
+            // Drop the old allocation and temporary charge before unlocking.
+            drop(growth);
+        }
+        let index = self.video_slots.len();
+        self.video_slots.push(record);
+        Ok(index)
+    }
+
+    fn check_video_source(&mut self, want: VideoWant) -> Result<(), VideoWantError> {
+        video_slot_index(want.slot, want.issue)?;
+        if self.pages.get(&want.file) != Some(&want.page) {
+            return Err(VideoWantError::Gone);
+        }
+        match self.lru.get(&HeldKey::File(want.file)) {
+            Some(Held::VideoSource(source)) => {
+                if want.sample as usize >= source.table().samples().len() {
+                    return Err(VideoWantError::Invalid);
+                }
+                Ok(())
+            }
+            _ => Err(VideoWantError::Gone),
+        }
+    }
+
+    fn check_video_want(&mut self, want: VideoWant) -> Result<(), VideoWantError> {
+        self.check_video_source(want)?;
+        let slot = video_slot_index(want.slot, want.issue)?;
+        let current = self
+            .video_slots
+            .iter()
+            .find(|record| record.page == want.page)
+            .and_then(|record| record.slots.get(slot))
+            .copied()
+            .ok_or(VideoWantError::Stale)?;
+        if current.high_water != want.issue || current.wanted != Some(want.target()) {
+            return Err(VideoWantError::Stale);
+        }
+        Ok(())
+    }
+
+    /// Future final insertion calls this while retaining this same cache lock.
+    fn video_source_matches(&mut self, want: VideoWant, lease: &SourceLease) -> bool {
+        self.check_video_want(want).is_ok()
+            && matches!(self.lru.get(&HeldKey::File(want.file)), Some(Held::VideoSource(source))
+                if Arc::ptr_eq(source, &lease.source))
+    }
+
     /// Remove each id's posted bytes and frames. Both forget routes come
     /// through here, so the doomed set, the page record and the counts are
     /// kept one way. The posted bytes are returned for the caller to drop
@@ -1787,6 +2555,7 @@ impl CacheState {
                 forgotten.unknown = forgotten.unknown.saturating_add(1);
             }
         }
+        self.prune_video_slots();
         (forgotten, posted)
     }
 
@@ -2025,7 +2794,11 @@ impl CacheState {
             self.discard_held(held);
             return;
         };
-        let cap = arc.samples.capacity();
+        let Ok(packed) = arc.packed() else {
+            self.discard_held(Held::Frame(arc));
+            return;
+        };
+        let cap = packed.samples.capacity();
         if Arc::strong_count(&arc) == 1
             && self.charged().saturating_add(cap).saturating_add(incoming) <= self.limit
         {
@@ -2106,7 +2879,10 @@ impl CacheState {
     }
 
     fn take_oldest_frame_buffer(&mut self, len: usize) -> Option<Vec<u8>> {
-        let position = self.frame_order.iter().position(|frame| frame.len == len)?;
+        let position = self
+            .frame_order
+            .iter()
+            .position(|frame| frame.len == Some(len))?;
         let tracked = self.frame_order.remove(position)?;
         let key = tracked.key;
         let held = self.lru.remove(&key)?;
@@ -2133,7 +2909,12 @@ impl CacheState {
         reclaim_owned(arc)
     }
 
-    fn absorb(&mut self, key: HeldKey, sample_len: usize, admission: Admission<HeldKey, Held>) {
+    fn absorb(
+        &mut self,
+        key: HeldKey,
+        sample_len: Option<usize>,
+        admission: Admission<HeldKey, Held>,
+    ) {
         if admission.refused.is_some() {
             if let Some((_, held)) = admission.refused {
                 self.reclaim_held(held);
@@ -2176,7 +2957,7 @@ impl CacheState {
         }
     }
 
-    fn remember_frame(&mut self, key: HeldKey, len: usize) {
+    fn remember_frame(&mut self, key: HeldKey, len: Option<usize>) {
         self.forget_frame(&key);
         self.frame_order.push_back(TrackedFrame { key, len });
     }
@@ -2198,7 +2979,7 @@ impl CacheState {
 
 fn reclaim_owned(arc: Arc<CachedFrame>) -> Option<Vec<u8>> {
     let mut frame = Arc::try_unwrap(arc).ok()?;
-    let samples = std::mem::take(&mut frame.inner.samples);
+    let samples = frame.inner.take_packed_samples()?;
     frame.recycle.take();
     frame.retire.take();
     Some(samples)
@@ -2355,9 +3136,11 @@ mod tests {
         let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)
             .map_err(|_| "layout was refused".to_owned())?;
         Ok(HeldFrame {
-            samples,
-            description: StoredPixelDescription::new(dimensions, layout, bits),
-            byte_order: ocelli_pixel::ByteOrder::LittleEndian,
+            pixels: HeldPixels::Packed(crate::preview::PackedPixels {
+                samples,
+                description: StoredPixelDescription::new(dimensions, layout, bits),
+                byte_order: ocelli_pixel::ByteOrder::LittleEndian,
+            }),
             recipe: Err(PreviewError::Window),
             facts: Err(PreviewError::Window),
             auto: Err(PreviewError::Window),
@@ -2366,6 +3149,10 @@ mod tests {
             frames: 1,
             width: columns,
             height: rows,
+            // F-247. The values the local route gives an unmasked frame.
+            mask: Ok(None),
+            shutter_absent_value: false,
+            overlay_bits: 0,
         })
     }
 
@@ -2441,7 +3228,7 @@ mod tests {
             .value
             .as_ref()
             .map_err(|error| format!("slice 0 has no value facts: {}", error.code()))?;
-        let expected = frame.samples.capacity()
+        let expected = frame.packed().map_err(|_| "not packed")?.samples.capacity()
             + size_of::<HeldFrame>()
             + size_of::<crate::value::ValueFacts>()
             + facts.unit_capacity();
@@ -2499,11 +3286,11 @@ mod tests {
             return Err("the encoded bytes were still held".to_owned());
         }
         match viewer.lookup_frame(id, 0) {
-            Lookup::Hit(frame) if frame.samples.len() == 2 => {}
+            Lookup::Hit(frame) if frame.packed_len().unwrap_or(0) == 2 => {}
             Lookup::Hit(frame) => {
                 return Err(format!(
                     "the decoded frame held {} bytes",
-                    frame.samples.len()
+                    frame.packed_len().unwrap_or(0)
                 ));
             }
             Lookup::Miss(bytes) => {
@@ -3281,6 +4068,843 @@ mod f239_palette_claim {
             claim,
             "predecode admission must include exact colour box and palette capacities"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod converted_cache_tests {
+    use super::*;
+
+    #[test]
+    fn converted_frame_never_is_a_same_length_integer_reclaim_candidate() -> Result<(), String> {
+        let rgb = vec![ocelli_pixel::Rgb::BLACK; 6];
+        let candidate = crate::preview::ConvertedFrame {
+            index: 0,
+            frames: 1,
+            width: 3,
+            height: 2,
+            rgb,
+            source_icc: false,
+            facts: Err(PreviewError::Attribute),
+            calibration: Err(PreviewError::Attribute),
+        };
+        let cost = size_of::<HeldFrame>() + 6 * size_of::<ocelli_pixel::Rgb>();
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: cost + 16,
+        });
+        let id = viewer.insert_file(vec![7; 8]).ok_or("file not admitted")?;
+        let frame = viewer
+            .store_converted_frame(id, candidate)
+            .map_err(|e| format!("{e:?}"))?;
+        let state = viewer.lock_cache();
+        let tracked = state
+            .frame_order
+            .iter()
+            .find(|entry| entry.key == HeldKey::Frame(id, 0))
+            .ok_or("frame not tracked")?;
+        assert_eq!(
+            tracked.len, None,
+            "float owners cannot enter the integer length-candidate set"
+        );
+        drop(state);
+        assert!(
+            viewer.file_bytes(id).is_some(),
+            "one converted frame retired encoded data"
+        );
+        drop(frame);
+        let buffer = viewer.cache_handle().claim_sample_buffer(72, 0);
+        assert!(buffer.is_empty());
+        assert_eq!(
+            buffer.capacity(),
+            0,
+            "RGB allocation must never become a byte buffer"
+        );
+        let (reused, fresh) = viewer.buffer_claims();
+        assert_eq!((reused, fresh), (0, 1));
+        assert!(viewer.free_sample_ptr(72).is_none());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod video_source_tests {
+    use super::*;
+    use crate::video_source::synthetic_video_instance;
+    const H264: &str = "1.2.840.10008.1.2.4.102";
+    const MP4: &[u8] =
+        include_bytes!("../../../crates/ocelli-codec/tests/fixtures/video/identity/identity.mp4");
+
+    fn page() -> Result<PageToken, String> {
+        PageToken::parse("00000000000000000000000000000001").ok_or_else(|| "page token".to_owned())
+    }
+    fn post(viewer: &Viewer, bytes: Vec<u8>) -> Result<FileId, String> {
+        viewer
+            .insert_posted(bytes, None, None, Some(page()?))
+            .ok_or_else(|| "fixture was not admitted".to_owned())
+    }
+    fn prepared(viewer: &Viewer, id: FileId) -> Result<SourceLease, String> {
+        viewer
+            .with_workspace(|_| {
+                viewer.prepare_video_source(id, page().map_err(|_| SourceError::Gone)?)
+            })
+            .map_err(|e| format!("{e:?}"))
+    }
+    fn origin(viewer: &Viewer, id: FileId) -> Result<PostedSourceLease, String> {
+        match viewer
+            .video_source_input(id, page()?)
+            .map_err(|e| format!("{e:?}"))?
+        {
+            VideoSourceInput::Posted(origin) => Ok(origin),
+            VideoSourceInput::Ready(_) => Err("source already prepared".into()),
+        }
+    }
+
+    #[test]
+    fn charged_metadata_reader_reuses_the_prepared_source_lease_charge() -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 1024 * 1024,
+        });
+        let id = post(&viewer, synthetic_video_instance(MP4, H264, 2)?)?;
+        let source = prepared(&viewer, id)?;
+        let cost = source.charged_bytes();
+        drop(source);
+        assert_eq!(viewer.memory_census().inflight, 0);
+        let reader = viewer
+            .charged_metadata_reader(id)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("prepared metadata absent")?;
+        assert!(matches!(&reader.0, MetadataReader::Prepared(_)));
+        assert_eq!(reader.1.bytes(), 0);
+        assert_eq!(viewer.memory_census().inflight, cost);
+        viewer.forget(&[id]);
+        assert!(!reader.0.bytes().is_empty());
+        assert_eq!(viewer.memory_census().inflight, cost);
+        drop(reader);
+        assert_eq!(viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn same_file_key_changes_owner_once_and_all_source_leases_stay_charged() -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 1024 * 1024,
+        });
+        let id = post(&viewer, synthetic_video_instance(MP4, H264, 2)?)?;
+        let source = prepared(&viewer, id)?;
+        let cost = source.charged_bytes();
+        assert_eq!(viewer.memory_census().pressure.used, cost);
+        assert_eq!(viewer.memory_census().files, 1);
+        assert_eq!(viewer.memory_census().inflight, cost);
+        assert!(viewer.file_bytes(id).is_none());
+        assert_eq!(source.stream(), MP4);
+        let second = prepared(&viewer, id)?;
+        assert!(Arc::ptr_eq(&source.source, &second.source));
+        assert_eq!(viewer.memory_census().inflight, cost * 2);
+        let weak = Arc::downgrade(&source.source);
+        viewer.forget(&[id]);
+        assert_eq!(viewer.memory_census().pressure.used, 0);
+        assert_eq!(viewer.memory_census().inflight, cost * 2);
+        assert!(matches!(
+            viewer.prepare_video_source(id, page()?),
+            Err(SourceError::Gone)
+        ));
+        drop(source);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(viewer.memory_census().inflight, cost);
+        drop(second);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_preparation_and_underbudget_refusal_preserve_the_original_owner()
+    -> Result<(), String> {
+        let invalid = Viewer::new(ViewerConfig {
+            cache_bytes: 1024 * 1024,
+        });
+        let id = post(&invalid, vec![1, 2, 3, 4])?;
+        let before = invalid.file_bytes(id).ok_or("missing original")?;
+        assert!(matches!(
+            invalid.prepare_video_source(id, page()?),
+            Err(SourceError::Instance)
+        ));
+        assert!(Arc::ptr_eq(
+            &before,
+            &invalid.file_bytes(id).ok_or("original removed")?
+        ));
+        assert_eq!(invalid.memory_census().inflight, 0);
+        let bytes = synthetic_video_instance(MP4, H264, 60)?;
+        let cost = PreparedFolderVideo::prepare(&bytes)
+            .map_err(|e| format!("{e:?}"))?
+            .charged_bytes();
+        assert!(cost > bytes.capacity());
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: cost - 1,
+        });
+        let id = post(&viewer, bytes)?;
+        let original = viewer.file_bytes(id).ok_or("missing original")?;
+        assert!(matches!(
+            viewer.prepare_video_source(id, page()?),
+            Err(SourceError::Cache)
+        ));
+        assert!(Arc::ptr_eq(
+            &original,
+            &viewer.file_bytes(id).ok_or("admission removed old owner")?
+        ));
+        assert_eq!(viewer.memory_census().inflight, 0);
+        assert_eq!(viewer.memory_census().files, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn posted_reader_is_charged_and_forget_or_eviction_never_resurrects_it() -> Result<(), String> {
+        for forget in [true, false] {
+            let viewer = Viewer::new(ViewerConfig {
+                cache_bytes: 1024 * 1024,
+            });
+            let id = post(&viewer, synthetic_video_instance(MP4, H264, 60)?)?;
+            let original = origin(&viewer, id)?;
+            let charge = original.posted.capacity();
+            assert_eq!(viewer.memory_census().inflight, charge);
+            let ready = PreparedFolderVideo::prepare(original.posted.as_slice())
+                .map_err(|e| format!("{e:?}"))?;
+            if forget {
+                viewer.forget_page(page()?);
+            } else {
+                let mut state = viewer.lock_cache();
+                let key = HeldKey::File(id);
+                let removed = state.lru.remove(&key);
+                state.forget_evicted(&key);
+                drop(state);
+                drop(removed);
+            }
+            assert!(matches!(
+                viewer.install_video_source(original, ready),
+                Err(SourceError::Gone)
+            ));
+            assert!(matches!(viewer.preview_source(id, 0), PreviewSource::Gone));
+            assert_eq!(viewer.memory_census().files, 0);
+            assert_eq!(viewer.memory_census().inflight, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_posted_arc_and_wrong_page_cannot_install_a_source() -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 1024 * 1024,
+        });
+        let id = post(&viewer, synthetic_video_instance(MP4, H264, 60)?)?;
+        let other = PageToken::parse("00000000000000000000000000000002").ok_or("page")?;
+        assert!(matches!(
+            viewer.prepare_video_source(id, other),
+            Err(SourceError::Gone)
+        ));
+        let original = origin(&viewer, id)?;
+        let ready = PreparedFolderVideo::prepare(original.posted.as_slice())
+            .map_err(|e| format!("{e:?}"))?;
+        let replacement = Arc::new(PostedBytes::plain(vec![8; 16]));
+        let mut state = viewer.lock_cache();
+        let key = HeldKey::File(id);
+        let admission = state.lru.insert(key, Held::File(Arc::clone(&replacement)));
+        state.absorb(key, None, admission);
+        drop(state);
+        assert!(matches!(
+            viewer.install_video_source(original, ready),
+            Err(SourceError::Stale)
+        ));
+        assert!(Arc::ptr_eq(
+            &replacement,
+            &viewer.file_bytes(id).ok_or("replacement removed")?
+        ));
+        assert_eq!(viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_preparation_reuses_only_the_qualified_live_winner() -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 1024 * 1024,
+        });
+        let id = post(&viewer, synthetic_video_instance(MP4, H264, 60)?)?;
+        let first = origin(&viewer, id)?;
+        let second = origin(&viewer, id)?;
+        let first_ready =
+            PreparedFolderVideo::prepare(first.posted.as_slice()).map_err(|e| format!("{e:?}"))?;
+        let second_ready =
+            PreparedFolderVideo::prepare(second.posted.as_slice()).map_err(|e| format!("{e:?}"))?;
+        let winner = viewer
+            .install_video_source(first, first_ready)
+            .map_err(|e| format!("{e:?}"))?;
+        let reused = viewer
+            .install_video_source(second, second_ready)
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(Arc::ptr_eq(&winner.source, &reused.source));
+        assert_eq!(viewer.memory_census().inflight, winner.charged_bytes() * 2);
+        assert_eq!(viewer.memory_census().files, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn converted_hits_survive_source_eviction_and_live_misses_require_upload() -> Result<(), String>
+    {
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 1024 * 1024,
+        });
+        let id = post(&viewer, synthetic_video_instance(MP4, H264, 60)?)?;
+        let source = prepared(&viewer, id)?;
+        let frames = u32::try_from(source.table().samples().len()).map_err(|_| "count")?;
+        assert!(matches!(
+            viewer.preview_source(id, 1),
+            PreviewSource::VideoRequired
+        ));
+        let frame = viewer
+            .store_converted_frame(
+                id,
+                ConvertedFrame {
+                    index: 0,
+                    frames,
+                    width: 1,
+                    height: 1,
+                    rgb: vec![ocelli_pixel::Rgb {
+                        r: 10.0,
+                        g: 20.0,
+                        b: 300.0,
+                    }],
+                    source_icc: source.source_icc(),
+                    facts: Err(PreviewError::Attribute),
+                    calibration: Err(PreviewError::Attribute),
+                },
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let mut state = viewer.lock_cache();
+        let key = HeldKey::File(id);
+        let removed = state.lru.remove(&key);
+        state.forget_evicted(&key);
+        drop(state);
+        drop(removed);
+        drop(source);
+        assert!(matches!(
+            viewer.preview_source(id, 0),
+            PreviewSource::Hit(_)
+        ));
+        assert!(matches!(viewer.preview_source(id, 1), PreviewSource::Gone));
+        let raw =
+            crate::value::value_json(&frame, 0, &[crate::value::ImagePoint { x: 0.5, y: 0.5 }])
+                .map_err(|e| format!("{e:?}"))?;
+        assert!(raw.contains("[10,20,300]"));
+        assert_eq!(viewer.memory_census().files, 0);
+        assert_eq!(viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod video_slot_tests {
+    use super::*;
+    use crate::video_source::synthetic_video_instance;
+    const MP4: &[u8] =
+        include_bytes!("../../../crates/ocelli-codec/tests/fixtures/video/identity/identity.mp4");
+    const H264: &str = "1.2.840.10008.1.2.4.102";
+
+    fn viewer() -> Viewer {
+        Viewer::new(ViewerConfig {
+            cache_bytes: 1024 * 1024,
+        })
+    }
+    fn post(viewer: &Viewer, page: PageToken) -> Result<FileId, String> {
+        viewer
+            .insert_posted(vec![1; 8], None, None, Some(page))
+            .ok_or("post refused".into())
+    }
+    fn source(viewer: &Viewer, page: PageToken) -> Result<FileId, String> {
+        let id = viewer
+            .insert_posted(
+                synthetic_video_instance(MP4, H264, 2)?,
+                None,
+                None,
+                Some(page),
+            )
+            .ok_or("video post refused")?;
+        drop(
+            viewer
+                .prepare_video_source(id, page)
+                .map_err(|e| format!("{e:?}"))?,
+        );
+        Ok(id)
+    }
+    fn want(file: FileId, page: PageToken, slot: u32, issue: u64) -> VideoWant {
+        VideoWant {
+            page,
+            file,
+            slot,
+            issue,
+            sample: 0,
+            epoch: 7,
+        }
+    }
+    fn converted(viewer: &Viewer, file: FileId) -> Result<(), String> {
+        drop(
+            viewer
+                .store_converted_frame(
+                    file,
+                    ConvertedFrame {
+                        index: 0,
+                        frames: 2,
+                        width: 1,
+                        height: 1,
+                        rgb: vec![ocelli_pixel::Rgb {
+                            r: 10.0,
+                            g: 20.0,
+                            b: 300.0,
+                        }],
+                        source_icc: false,
+                        facts: Err(PreviewError::Attribute),
+                        calibration: Err(PreviewError::Attribute),
+                    },
+                )
+                .map_err(|e| format!("{e:?}"))?,
+        );
+        Ok(())
+    }
+    fn evict_source(viewer: &Viewer, file: FileId) {
+        let mut state = viewer.lock_cache();
+        let key = HeldKey::File(file);
+        let removed = state.lru.remove(&key);
+        state.forget_evicted(&key);
+        state.prune_video_slots();
+        drop(state);
+        drop(removed);
+    }
+    fn ok<T>(value: Result<T, VideoWantError>) -> Result<T, String> {
+        value.map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn validation_precedes_authority_and_release_before_want_keeps_high_water() -> Result<(), String>
+    {
+        let viewer = viewer();
+        let page = PageToken(1);
+        let file = source(&viewer, page)?;
+        let base = want(file, page, 0, 41);
+        for bad in [
+            VideoWant { issue: 0, ..base },
+            VideoWant {
+                issue: MAX_VIDEO_ISSUE + 1,
+                ..base
+            },
+            VideoWant { slot: 9, ..base },
+            VideoWant {
+                sample: u32::MAX,
+                ..base
+            },
+            VideoWant {
+                page: PageToken(99),
+                ..base
+            },
+        ] {
+            assert!(viewer.want_video_frame(bad).is_err());
+            assert!(viewer.lock_cache().video_slots.is_empty());
+        }
+        ok(viewer.release_video_slot(page, 0, 42))?;
+        assert_eq!(viewer.want_video_frame(base), Err(VideoWantError::Stale));
+        ok(viewer.release_video_slot(page, 0, 42))?;
+        let later = VideoWant { issue: 43, ..base };
+        assert!(!ok(viewer.want_video_frame(later))?);
+        assert_eq!(
+            viewer.release_video_slot(page, 0, 43),
+            Err(VideoWantError::Stale)
+        );
+        for changed in [
+            VideoWant { epoch: 8, ..later },
+            VideoWant { sample: 1, ..later },
+        ] {
+            assert_eq!(viewer.want_video_frame(changed), Err(VideoWantError::Stale));
+        }
+        assert!(!ok(viewer.want_video_frame(later))?);
+        ok(viewer.release_video_slot(page, 0, MAX_VIDEO_ISSUE))?;
+        assert_eq!(viewer.want_video_frame(later), Err(VideoWantError::Stale));
+        assert_eq!(
+            viewer.release_video_slot(page, 0, MAX_VIDEO_ISSUE + 1),
+            Err(VideoWantError::Invalid)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn two_slots_keep_independent_wants_and_hits_follow_actual_converted_cache()
+    -> Result<(), String> {
+        let viewer = viewer();
+        let page = PageToken(1);
+        let file = source(&viewer, page)?;
+        let first = want(file, page, 0, 1);
+        let second = want(file, page, 8, 1);
+        assert!(!ok(viewer.want_video_frame(first))?);
+        assert!(!ok(viewer.want_video_frame(second))?);
+        let lease = ok(viewer.video_frame_source(second))?;
+        converted(&viewer, file)?;
+        assert!(ok(viewer.want_video_frame(first))?);
+        assert!(viewer.evict_frame_to_free_list(file, 0));
+        assert!(!ok(viewer.want_video_frame(first))?);
+        assert!(viewer.video_frame_is_current(second, &lease));
+        ok(viewer.release_video_slot(page, 0, 2))?;
+        assert!(!viewer.video_frame_is_current(first, &lease));
+        assert!(viewer.video_frame_is_current(second, &lease));
+        assert_eq!(viewer.memory_census().frames, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn other_packed_or_frame_only_file_keeps_page_history_after_source_eviction()
+    -> Result<(), String> {
+        for frame_only in [false, true] {
+            let viewer = viewer();
+            let page = PageToken(1);
+            let file = source(&viewer, page)?;
+            let other = post(&viewer, page)?;
+            if frame_only {
+                converted(&viewer, other)?;
+                evict_source(&viewer, other);
+            }
+            let old = want(file, page, 0, 42);
+            ok(viewer.want_video_frame(old))?;
+            let lease = ok(viewer.video_frame_source(old))?;
+            let weak = Arc::downgrade(&lease.source);
+            drop(lease);
+            evict_source(&viewer, file);
+            assert!(weak.upgrade().is_none(), "slot pinned source");
+            assert_eq!(viewer.lock_cache().video_slots.len(), 1);
+            assert_eq!(
+                viewer.release_video_slot(page, 0, 42),
+                Err(VideoWantError::Stale),
+                "source revocation is not an explicit release retry"
+            );
+            let fresh = source(&viewer, page)?;
+            assert_eq!(
+                viewer.want_video_frame(want(fresh, page, 0, 41)),
+                Err(VideoWantError::Stale)
+            );
+            assert_eq!(
+                viewer.want_video_frame(want(fresh, page, 0, 42)),
+                Err(VideoWantError::Stale)
+            );
+            assert!(!ok(viewer.want_video_frame(want(fresh, page, 0, 43)))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn final_hold_prunes_below_sweep_floor_and_inflight_cannot_recreate_page() -> Result<(), String>
+    {
+        let viewer = viewer();
+        let page = PageToken(1);
+        let file = source(&viewer, page)?;
+        let old = want(file, page, 0, 1);
+        ok(viewer.want_video_frame(old))?;
+        let lease = ok(viewer.video_frame_source(old))?;
+        evict_source(&viewer, file);
+        let state = viewer.lock_cache();
+        assert!(
+            state.pages.contains_key(&file),
+            "control needs lazy stale row"
+        );
+        assert_eq!(state.video_slots.capacity(), 0);
+        drop(state);
+        assert_eq!(
+            viewer.release_video_slot(page, 0, 2),
+            Err(VideoWantError::Gone)
+        );
+        assert!(!viewer.video_frame_is_current(old, &lease));
+        assert!(viewer.lock_cache().video_slots.is_empty());
+        drop(lease);
+        assert_eq!(viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_quota_refusal_is_atomic_existing_slots_work_and_inspect_survives()
+    -> Result<(), String> {
+        let viewer = viewer();
+        let page = PageToken(1);
+        let file = post(&viewer, page)?;
+        ok(viewer.release_video_slot(page, 0, 42))?;
+        let slot_bytes = viewer.lock_cache().slot_bytes();
+        let overhead = KeptReplies::filler(0).bytes();
+        viewer.keep_inspect(
+            file,
+            KeptReplies::filler(KEPT_INSPECT_CAP - slot_bytes - overhead),
+        );
+        assert_eq!(viewer.memory_census().kept, KEPT_INSPECT_CAP);
+        assert!(viewer.kept_reply(file, 0).is_some());
+        let second_page = PageToken(2);
+        post(&viewer, second_page)?;
+        let state = viewer.lock_cache();
+        let before = state.video_slots.clone();
+        let ptr = state.video_slots.as_ptr();
+        let capacity = state.video_slots.capacity();
+        drop(state);
+        assert_eq!(
+            viewer.release_video_slot(second_page, 0, 42),
+            Err(VideoWantError::Quota)
+        );
+        let state = viewer.lock_cache();
+        assert!(state.video_slots == before);
+        assert_eq!(state.video_slots.as_ptr(), ptr);
+        assert_eq!(state.video_slots.capacity(), capacity);
+        drop(state);
+        assert_eq!(viewer.memory_census().inflight, 0);
+        ok(viewer.release_video_slot(page, 0, 43))?;
+        assert_eq!(
+            viewer.release_video_slot(page, 0, 42),
+            Err(VideoWantError::Stale)
+        );
+        viewer.keep_inspect(file, KeptReplies::filler(1));
+        assert_eq!(
+            viewer.memory_census().kept,
+            KEPT_INSPECT_CAP,
+            "live inspect was replaced to make room"
+        );
+        assert!(viewer.kept_reply(file, 0).is_some());
+        assert_eq!(
+            viewer.release_video_slot(second_page, 0, 41),
+            Err(VideoWantError::Quota)
+        );
+        viewer.forget(&[file]);
+        ok(viewer.release_video_slot(second_page, 0, 42))?;
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_and_spare_capacity_have_actual_charges_and_final_page_frees_allocation()
+    -> Result<(), String> {
+        let viewer = viewer();
+        let first = post(&viewer, PageToken(1))?;
+        let second = post(&viewer, PageToken(2))?;
+        ok(viewer.release_video_slot(PageToken(1), 0, 1))?;
+        ok(viewer.release_video_slot(PageToken(2), 0, 1))?;
+        let before = viewer.memory_census().kept;
+        let state = viewer.lock_cache();
+        let growth = ok(SlotGrowth::new(7, Arc::clone(&viewer.inflight)))?;
+        let bytes = growth.records.capacity() * std::mem::size_of::<PageVideoSlots>();
+        assert_eq!(viewer.inflight.load(Ordering::Relaxed), bytes);
+        assert_eq!(state.retained_metadata_bytes(), before);
+        drop(growth);
+        assert_eq!(viewer.inflight.load(Ordering::Relaxed), 0);
+        drop(state);
+        viewer.forget(&[first]);
+        assert_eq!(
+            viewer.memory_census().kept,
+            before,
+            "spare capacity must stay charged"
+        );
+        viewer.forget(&[second]);
+        assert_eq!(viewer.memory_census().kept, 0);
+        assert_eq!(viewer.lock_cache().video_slots.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn copied_tuple_rechecks_after_growth_removal_supersession_and_same_epoch_file_switch()
+    -> Result<(), String> {
+        let viewer = viewer();
+        let page = PageToken(1);
+        let file = source(&viewer, page)?;
+        let original = want(file, page, 0, 1);
+        let other = want(file, page, 1, 1);
+        ok(viewer.want_video_frame(original))?;
+        ok(viewer.want_video_frame(other))?;
+        let lease = ok(viewer.video_frame_source(original))?;
+        for number in 2..12 {
+            post(&viewer, PageToken(number))?;
+            ok(viewer.release_video_slot(PageToken(number), 0, 1))?;
+        }
+        viewer.forget_page(PageToken(2));
+        assert!(viewer.video_frame_is_current(original, &lease));
+        ok(viewer.want_video_frame(VideoWant {
+            issue: 2,
+            sample: 1,
+            ..original
+        }))?;
+        assert!(!viewer.video_frame_is_current(original, &lease));
+        assert!(viewer.video_frame_is_current(other, &lease));
+        let replacement = source(&viewer, page)?;
+        let changed = VideoWant {
+            file: replacement,
+            issue: 3,
+            ..original
+        };
+        ok(viewer.want_video_frame(changed))?;
+        assert!(!viewer.video_frame_is_current(original, &lease));
+        assert!(
+            !viewer.video_frame_is_current(changed, &lease),
+            "wrong source identity accepted"
+        );
+        assert!(viewer.video_frame_is_current(other, &lease));
+        viewer.forget(&[file]);
+        assert!(!viewer.video_frame_is_current(other, &lease));
+        let fresh = ok(viewer.video_frame_source(changed))?;
+        assert!(viewer.video_frame_is_current(changed, &fresh));
+        Ok(())
+    }
+
+    #[test]
+    fn real_cache_evictions_and_frame_claim_prune_at_transaction_end() -> Result<(), String> {
+        let viewer = viewer();
+        let page = PageToken(1);
+        let file = post(&viewer, page)?;
+        ok(viewer.release_video_slot(page, 0, 42))?;
+        post(&viewer, PageToken(2))?;
+        viewer.insert_posted(vec![0; 1024 * 1024], None, None, Some(PageToken(3)));
+        assert!(!viewer.lock_cache().holds(file));
+        assert!(viewer.lock_cache().video_slots.is_empty());
+        let viewer = self::viewer();
+        let file = post(&viewer, page)?;
+        converted(&viewer, file)?;
+        evict_source(&viewer, file);
+        ok(viewer.release_video_slot(page, 0, 42))?;
+        let _ = viewer.cache_handle().claim_sample_buffer(1024 * 1024, 1);
+        assert!(viewer.lock_cache().video_slots.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn exact_source_owner_is_rechecked_even_for_an_unchanged_scalar_tuple() -> Result<(), String> {
+        let viewer = viewer();
+        let page = PageToken(1);
+        let file = source(&viewer, page)?;
+        let wanted = want(file, page, 0, 1);
+        ok(viewer.want_video_frame(wanted))?;
+        let lease = ok(viewer.video_frame_source(wanted))?;
+        let replacement = PreparedFolderVideo::prepare(&synthetic_video_instance(MP4, H264, 2)?)
+            .map_err(|e| format!("{e:?}"))?;
+        let mut state = viewer.lock_cache();
+        let key = HeldKey::File(file);
+        let admission = state
+            .lru
+            .insert(key, Held::VideoSource(Arc::new(replacement)));
+        state.absorb(key, None, admission);
+        state.prune_video_slots();
+        assert!(!state.video_source_matches(wanted, &lease));
+        drop(state);
+        let fresh = ok(viewer.video_frame_source(wanted))?;
+        assert!(viewer.video_frame_is_current(wanted, &fresh));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_encoded_retirement_keeps_history_until_its_last_frame_leaves() -> Result<(), String> {
+        use ocelli_pixel::{
+            ImageDimensions, PhotometricInterpretation, PixelRepresentation, SampleLayout,
+            StoredBits, StoredPixelDescription,
+        };
+        let viewer = viewer();
+        let page = PageToken(1);
+        let file = post(&viewer, page)?;
+        ok(viewer.release_video_slot(page, 0, 42))?;
+        let dimensions = ImageDimensions::new(1, 1).map_err(|_| "dimensions")?;
+        let bits =
+            StoredBits::new(16, 16, 15, PixelRepresentation::Unsigned).map_err(|_| "bits")?;
+        let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)
+            .map_err(|_| "layout")?;
+        let frame = HeldFrame {
+            pixels: HeldPixels::Packed(crate::preview::PackedPixels {
+                samples: vec![0, 0],
+                description: StoredPixelDescription::new(dimensions, layout, bits),
+                byte_order: ocelli_pixel::ByteOrder::LittleEndian,
+            }),
+            recipe: Err(PreviewError::Window),
+            facts: Err(PreviewError::Window),
+            auto: Err(PreviewError::Window),
+            value: Err(PreviewError::Window),
+            calibration: Err(PreviewError::Window),
+            frames: 1,
+            width: 1,
+            height: 1,
+            // F-247. The values the local route gives an unmasked frame.
+            mask: Ok(None),
+            shutter_absent_value: false,
+            overlay_bits: 0,
+        };
+        drop(viewer.store_frame(file, 0, frame));
+        assert!(
+            viewer.file_bytes(file).is_none(),
+            "encoded retirement did not run"
+        );
+        assert_eq!(viewer.lock_cache().video_slots.len(), 1);
+        assert_eq!(
+            viewer.release_video_slot(page, 0, 41),
+            Err(VideoWantError::Stale)
+        );
+        assert!(viewer.evict_frame_to_free_list(file, 0));
+        assert_eq!(viewer.lock_cache().video_slots.capacity(), 0);
+        assert_eq!(
+            viewer.release_video_slot(page, 0, 43),
+            Err(VideoWantError::Gone)
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod charged_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn charged_metadata_reader_keeps_a_forgotten_posted_owner_funded() -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig { cache_bytes: 1024 });
+        let id = viewer
+            .insert_file(vec![7; 32])
+            .ok_or("fixture not admitted")?;
+        let source = viewer
+            .charged_metadata_reader(id)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("reader absent")?;
+        let (weak, capacity) = match &source.0 {
+            MetadataReader::Posted(bytes) => (Arc::downgrade(bytes), bytes.capacity()),
+            MetadataReader::Prepared(_) => return Err("unexpected prepared source".into()),
+        };
+        assert_eq!(viewer.memory_census().inflight, capacity);
+        viewer.forget(&[id]);
+        assert_eq!(viewer.memory_census().pressure.used, 0);
+        assert_eq!(viewer.memory_census().inflight, capacity);
+        assert_eq!(source.0.bytes(), &[7; 32]);
+        assert!(
+            viewer
+                .charged_metadata_reader(id)
+                .map_err(|e| format!("{e:?}"))?
+                .is_none()
+        );
+        drop(source);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn charged_metadata_reader_overflow_refuses_without_leaking_a_borrow() -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig { cache_bytes: 1024 });
+        let id = viewer
+            .insert_file(vec![7; 32])
+            .ok_or("fixture not admitted")?;
+        let original = viewer.file_bytes(id).ok_or("posted owner absent")?;
+        let count = Arc::strong_count(&original);
+        let counter = viewer.inflight_counter();
+        counter.store(usize::MAX, Ordering::Relaxed);
+        assert!(matches!(
+            viewer.charged_metadata_reader(id),
+            Err(SourceError::TooLarge)
+        ));
+        assert_eq!(Arc::strong_count(&original), count);
+        assert_eq!(counter.load(Ordering::Relaxed), usize::MAX);
+        counter.store(0, Ordering::Relaxed);
+        let source = viewer
+            .charged_metadata_reader(id)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("retry absent")?;
+        assert_eq!(viewer.memory_census().inflight, original.capacity());
+        drop(source);
+        assert_eq!(viewer.memory_census().inflight, 0);
         Ok(())
     }
 }

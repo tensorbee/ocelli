@@ -1,0 +1,17 @@
+# F-202 physical aspect browser independent source preflight
+
+Result: 0 defects, 0 smells, 0 nitpicks. Suitable for the coordinator's matched normal-browser execution.
+
+Reviewed immutable tree `aac16637b9f3ae457cb65fb44fb8c18a1af5ffce` over `679b901b96bf32546ee697bfc321e57e840ef3b1`. Sole delta is tests/browser/remote-display.mjs, blob `432d7a41c1103dcb4a7b193cb6c304543dcc870f`. No production source changed.
+
+The enhanced fixture refactor preserves the original C construction when called with its defaults. uid defaults to C, aspect is false, both added spacing spreads are empty, and existing element order/content and functional-group bytes remain the same. D has its own SOP instance identity and adds Pixel Measures Sequence (0028,9110) with Pixel Spacing2/1 then1/2, plus conflicting top-level9/9. Its stored samples, per-frame rescale/VOI and scalar87/128 expectations retain the already reviewed literal derivation. There is no new DICOM arithmetic in product code or inferred expectation from candidate aspect metadata.
+
+The new context explicitly fixes DPR1 and observes real decode-worker postMessage before page boot, forwarding original arguments, receiver and transfers. It selects D through the actual DICOMweb list and Display action. A fresh bind avoids claiming resize/rebinding behavior. The test requires actual canvas backing dimensions equal current CSS cell dimensions and both discriminating letterbox margins to exist under this fixed viewport profile.
+
+Expected shape is independently formed from64 columns/64rows and literal physical64x128 then128x64 input extents. It does not read worker aspect or View state to compute expected Fit. Actual scratch-canvas RGBA at two interior points must be87,128,87 with alpha255, and a selected expected margin point must be opaque black. This combines scalar arithmetic with physical placement rather than accepting a status or metadata-only answer. The fixed profile and explicit margin assertions bound this test's geometry scope. It is not a complete pixel outline measurement or arbitrary-layout/DPR acceptance claim.
+
+Real range End and page ArrowLeft drive cold0, cold1 and resident0. Each observation waits for the intended published frame without failure, requires parseCount1 and exact decode history [0], [0,1], [0,1]. Wrong preceding-frame aspect on the return paints into its expected margin, while a redundant decode fails the observer assertion. Current rendered pixels, published ownership and native cache behavior must cooperate for these controls to pass.
+
+Existing A/B inversion/identity, nondefault local model preservation, exact held renderer-WASM cancellation, original C87/128/87, native invalid-LINEAR-width refusal and valid resident retry controls retain their golds. Outer cleanup now uses nested finally blocks, ensuring browser-close failure cannot skip relay, viewer or upstream cleanup. The aspect context also retains its own finally close.
+
+Read coordinator matched-build receipts: core build, native viewer, render release and decode release each record own_exit0 at679b. Those are coordinator builds, not reviewer executions. The browser addition remains unexecuted at this preflight. No native/compiler/browser/security/measurement/GLM execution, worktree/index edits or nested agents by this reviewer. Actual matched browser observations and whole F-202 acceptance remain separate obligations.

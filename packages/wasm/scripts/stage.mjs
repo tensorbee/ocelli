@@ -24,6 +24,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -40,6 +41,11 @@ for (const command of ["wasm", "wasm-decode"]) {
     stdio: "inherit",
   });
 }
+
+// Validate the bytes that will ship before touching an existing dist.
+execFileSync(process.env.OCELLI_PYTHON ?? "python3", [
+  path.join(root, "scripts", "pin_and_size_check.py"), "--scan-wasm-paths",
+], { cwd: root, env: { ...process.env, PWD: root }, stdio: "inherit" });
 
 // The four files wasm-pack emits per module. The glue and its types travel
 // with the module they load, and both land beside each other, so the glue's

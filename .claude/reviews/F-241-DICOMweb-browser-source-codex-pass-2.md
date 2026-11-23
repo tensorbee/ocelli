@@ -1,0 +1,11 @@
+# F-241 DICOMweb, oracle and CI source review pass2
+
+Result: 0 defects, 0 smaller issues, 0 nitpicks within the previously reviewed six-path scope and this repair.
+
+Reviewer: Codex folder_browser_harness. Author: Codex root. Reviewed frozen cf58c7dc876dbab1163cd41003fcb2b436cdd769 in /private/tmp/ocelli-s48-f241-final-review-union against immutable63a4a0b3e21b861579fb8c981a06c7b9791eb129. The original review remains /private/tmp/F241-root-DW-oracle-CI-independent-review.md, result1D0S0N. Benchmark changes elsewhere in the composed tree are outside this verdict.
+
+D1 is closed in source. packages/core/browser/video.mjs:13021 adds a final AC26 census immediately after all DICOMweb rows and their finally cleanup, before error classification and outer browser/server cleanup. It reads the same persistent passive probe and rejects both VideoFrame and ImageBitmap anywhere in that cumulative record. The earlier standing-stream census remains intact. A forbidden object recorded only during a later remote row is now subject to this final assertion instead of merely being recorded after the last boundary test.
+
+Read-only source qualification confirmed that removing exactly the seven added lines restores the entire prior Core browser file byte-for-byte. There is exactly one persistent window.__probe assignment and no reset before the final census. Node syntax checking returned own0. The final Core browser source SHA256 isc97121c0658994c5a3188e08ae9d376c512848461955a2aaa17d6b52b527a9a4. /private/tmp/F241-root-DW-oracle-CI-pass2-source-hashes.json records all six scoped file identities. The other five files are byte-identical to their reviewed63a4 versions, preserving the exact refusal records, factual plan correction, encoder description, npm registrations and dedicated CI job.
+
+This is a source verdict. Root's planned late-ImageBitmap-transfer negative and restored92-control Chrome run remain separate runtime evidence until executed. The old91-control receipt and prior full141 reference and133 native candidate comparison results retain their original source identities and limitations. No full feature readiness, benchmark figure, Safari observation or broader reference coverage is supplied by this review. No browser, GPU, Cargo, performance acquisition, security check, product edit or canonical document edit was performed by this reviewer.

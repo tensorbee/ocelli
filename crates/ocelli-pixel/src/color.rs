@@ -13,6 +13,8 @@
 //! [`PixelError::ColorTransformNotApplicable`]. A frame therefore reaches
 //! exactly one of the two, never both and never neither.
 
+use alloc::vec::Vec;
+
 use ocelli_core::Stored;
 
 use glam::Vec2;
@@ -346,10 +348,20 @@ impl DisplayScale {
         if self.shift == 0 {
             return value;
         }
-        let divisor = f32::from(1_u16 << self.shift);
         // `ocelli-pixel` is `no_std`, where scalar `f32::floor` is not
         // available. glam's libm backend is the one `lut.rs` already uses.
-        Vec2::splat(value / divisor).floor().x
+        Vec2::splat(self.divide(value)).floor().x
+    }
+
+    /// `value / 2^shift` with no floor, the video route's scale after the
+    /// matrix, the F-241 lead amendment of 2026-11-12. F-239's truncating
+    /// shift is for integer stored samples and does not apply to fractional
+    /// matrix output, so the 10-bit converted value is the 8-bit one exactly.
+    fn divide(self, value: f32) -> f32 {
+        if self.shift == 0 {
+            return value;
+        }
+        value / f32::from(1_u16 << self.shift)
     }
 }
 
@@ -503,6 +515,11 @@ enum ColorSpace {
     YbrFull,
     YbrFull422,
     YbrPartial422,
+    /// The 4:2:0 video space, F-241. PS3.5 8.2 forbids a native encoding of
+    /// `YBR_PARTIAL_420`, so its samples never arrive as stored values: the
+    /// three decoded planes of [`VideoPlanes`] are the route, and the
+    /// stored-sample entry points refuse this space by name.
+    YbrPartial420,
 }
 
 impl ColorSpace {
@@ -510,17 +527,24 @@ impl ColorSpace {
     ///
     /// Two for a 4:2:2 space, because PS3.3 C.7.6.3.1.2 subsamples the chroma
     /// two to one horizontally and stores each pair of pixels as `Y1 Y2 Cb Cr`.
-    /// A frame is `Rows * Columns * 2` and not `* 3`.
+    /// A frame is `Rows * Columns * 2` and not `* 3`. The 4:2:0 video space
+    /// has no stored form at all, PS3.5 8.2, and [`Self::YbrPartial420`]
+    /// answers Samples per Pixel's 3 only to stay total, which
+    /// [`ColorTransform::accept_source`] refuses before the count is read.
     const fn stored_samples_per_pixel(self) -> usize {
         match self {
             Self::Palette => 1,
             Self::Rgb | Self::YbrFull => 3,
             Self::YbrFull422 | Self::YbrPartial422 => 2,
+            Self::YbrPartial420 => 3,
         }
     }
 
     const fn is_subsampled(self) -> bool {
-        matches!(self, Self::YbrFull422 | Self::YbrPartial422)
+        matches!(
+            self,
+            Self::YbrFull422 | Self::YbrPartial422 | Self::YbrPartial420
+        )
     }
 }
 
@@ -533,10 +557,316 @@ pub struct ColorTransform {
     palette: Option<PaletteColorLut>,
     /// F-239's display scale for every stored sample entering a non-palette
     /// space. [`DisplayScale::IDENTITY`] unless [`Self::with_sample_scale`].
+    /// On the video route it is the display shift applied after the matrix,
+    /// F-241 item 8.
     sample_scale: DisplayScale,
     /// F-240's profile transform, attached once per held frame by
     /// [`Self::with_icc`]. `None` keeps the routes below byte for byte.
     icc: Option<IccTransform>,
+    /// F-279. The device depths the attached transform normalises by,
+    /// computed once at [`Self::with_icc`] from the frame's own scale or
+    /// palette, ruling R1 included, and read by `pixel`'s palette arm
+    /// instead of a per-pixel recompute. Unused while no profile is
+    /// attached, with a neutral default of `[8, 8, 8]`.
+    icc_depths: [u16; 3],
+    /// F-241's video matrix and range. [`VideoMatrix::PartialRangeBt601`],
+    /// PS3.3's equations, until [`Self::with_video_colour`] selects from the
+    /// stream's own description.
+    video_matrix: VideoMatrix,
+}
+
+/// The inverse matrix and range a video frame converts through, F-241 item 6.
+///
+/// `matrix_coefficients` 1 selects BT.709, 5 and 6 select BT.601, and 2, the
+/// unspecified code point, selects PS3.3's equations, as does an absent
+/// description. A full-range flag of 1 selects the full-range form of the
+/// signalled matrix, PS3.5 8.2.8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoMatrix {
+    /// The inverse of PS3.3 C.7.6.3.1.2's `YBR_PARTIAL_422` equations, the
+    /// studio-range form of BT.601.
+    PartialRangeBt601,
+    /// The inverse of PS3.3 C.7.6.3.1.2's `YBR_FULL` equations, the
+    /// full-range form of BT.601.
+    FullRangeBt601,
+    /// The studio-range form of BT.709, Rec. ITU-T H.273 `matrix_coefficients`
+    /// 1 quantised per ITU-R BT.709 Part 4.
+    PartialRangeBt709,
+    /// The full-range form of BT.709.
+    FullRangeBt709,
+}
+
+impl VideoMatrix {
+    /// The matrix and range, from the stream's colour description. `None` is
+    /// an absent description, which selects PS3.3's equations.
+    fn select(colour: Option<VideoColour>) -> Result<Self, PixelError> {
+        let matrix = match colour.map(|description| description.matrix_coefficients) {
+            // The unspecified code point and an absent description take
+            // PS3.3's equations, which are the studio form of BT.601.
+            None | Some(2) | Some(5) | Some(6) => Self::PartialRangeBt601,
+            Some(1) => Self::PartialRangeBt709,
+            // Any other value, BT.2020 among them, is refused with the value
+            // in the sentence rather than drawn through a matrix it does not
+            // signal.
+            Some(other) => return Err(PixelError::UnsupportedMatrixCoefficients(other)),
+        };
+        if colour.is_some_and(|description| description.full_range) {
+            return Ok(match matrix {
+                Self::PartialRangeBt601 => Self::FullRangeBt601,
+                Self::PartialRangeBt709 => Self::FullRangeBt709,
+                other => other,
+            });
+        }
+        Ok(matrix)
+    }
+
+    fn matrix(self) -> &'static YbrMatrix {
+        match self {
+            Self::PartialRangeBt601 => &PARTIAL_RANGE,
+            Self::FullRangeBt601 => &FULL_RANGE,
+            Self::PartialRangeBt709 => &PARTIAL_RANGE_BT709,
+            Self::FullRangeBt709 => &FULL_RANGE_BT709,
+        }
+    }
+}
+
+/// The colour description a video stream signals, reduced to the two fields
+/// stage 4 reads.
+///
+/// `ocelli-codec`'s demuxer reports the full description with the source of
+/// each field, and this is the part the conversion consumes, kept in this
+/// crate because the two crates do not depend on each other. The raw code
+/// points are carried so a refusal can name the value, F-241 item 6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoColour {
+    /// `matrix_coefficients`, as the stream signalled it.
+    pub matrix_coefficients: u16,
+    /// `video_full_range_flag`, as the stream signalled it.
+    pub full_range: bool,
+}
+
+/// The tight decoded-plane formats shared by the browser and native video routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoPlaneFormat {
+    /// Separate 8-bit luma, Cb and Cr planes.
+    I420,
+    /// 8-bit luma followed by interleaved Cb, Cr pairs.
+    Nv12,
+    /// Separate little-endian 16-bit words with 10 meaningful bits.
+    I420P10,
+}
+
+/// An exclusive byte range in a copied video frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoPlaneRange {
+    /// First byte.
+    pub start: usize,
+    /// One past the last byte.
+    pub end: usize,
+}
+
+impl VideoPlaneRange {
+    /// Borrow this range, returning an empty slice when it is out of bounds.
+    #[must_use]
+    pub fn slice(self, copy: &[u8]) -> &[u8] {
+        copy.get(self.start..self.end).unwrap_or(&[])
+    }
+}
+
+/// Checked tight plane offsets, with no stored pixel or colour conversion.
+///
+/// Geometry policy belongs to the caller. In particular, the library retains
+/// its later even-grid conversion check, while native HTTP admission checks
+/// that grid and the exact payload length before collecting the payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoPlaneLayout {
+    /// Luma bytes.
+    pub luma: VideoPlaneRange,
+    /// Cb bytes, or interleaved Cb/Cr bytes for NV12.
+    pub chroma: VideoPlaneRange,
+    /// Cr bytes for the separate-plane formats.
+    pub cr: Option<VideoPlaneRange>,
+}
+
+impl VideoPlaneLayout {
+    /// Required byte count, excluding any caller-permitted trailing bytes.
+    #[must_use]
+    pub fn required_bytes(self) -> usize {
+        self.cr.unwrap_or(self.chroma).end
+    }
+}
+
+/// Compute tight offsets using the WebCodecs default plane layout.
+///
+/// Chroma has half the columns and rows. No positivity or even-grid policy is
+/// applied here, so extraction does not change the library's validation order.
+///
+/// # Errors
+///
+/// [`PixelError::LengthOverflow`] when any plane length or offset overflows.
+pub fn video_plane_layout(
+    format: VideoPlaneFormat,
+    columns: usize,
+    rows: usize,
+) -> Result<VideoPlaneLayout, PixelError> {
+    let luma = columns
+        .checked_mul(rows)
+        .ok_or(PixelError::LengthOverflow)?;
+    let chroma = (columns / 2)
+        .checked_mul(rows / 2)
+        .ok_or(PixelError::LengthOverflow)?;
+    let bytes_per_sample = if format == VideoPlaneFormat::I420P10 {
+        2
+    } else {
+        1
+    };
+    let luma = luma
+        .checked_mul(bytes_per_sample)
+        .ok_or(PixelError::LengthOverflow)?;
+    let chroma = chroma
+        .checked_mul(bytes_per_sample)
+        .ok_or(PixelError::LengthOverflow)?;
+    let second = if format == VideoPlaneFormat::Nv12 {
+        chroma.checked_mul(2).ok_or(PixelError::LengthOverflow)?
+    } else {
+        chroma
+    };
+    let second_end = luma.checked_add(second).ok_or(PixelError::LengthOverflow)?;
+    let cr = if format == VideoPlaneFormat::Nv12 {
+        None
+    } else {
+        Some(VideoPlaneRange {
+            start: second_end,
+            end: second_end
+                .checked_add(chroma)
+                .ok_or(PixelError::LengthOverflow)?,
+        })
+    };
+    Ok(VideoPlaneLayout {
+        luma: VideoPlaneRange {
+            start: 0,
+            end: luma,
+        },
+        chroma: VideoPlaneRange {
+            start: luma,
+            end: second_end,
+        },
+        cr,
+    })
+}
+
+/// Borrow the planes of one copied frame, assembling 10-bit words safely.
+///
+/// Eight-bit planes borrow `copy` without changing `words`. Ten-bit planes
+/// borrow the reused word buffer after fallible admission and little-endian
+/// assembly. Trailing bytes remain permitted for the existing library caller.
+/// A native caller first compares [`VideoPlaneLayout::required_bytes`] with
+/// its exact declared payload and validates its even grid.
+///
+/// # Errors
+///
+/// [`PixelError::LengthOverflow`] for overflowing offsets,
+/// [`PixelError::SourceLength`] for a short copy and
+/// [`PixelError::AllocationRefused`] when the word buffer cannot grow.
+pub fn video_planes_from_copy<'a>(
+    words: &'a mut Vec<u16>,
+    copy: &'a [u8],
+    format: VideoPlaneFormat,
+    columns: usize,
+    rows: usize,
+) -> Result<VideoPlanes<'a>, PixelError> {
+    let layout = video_plane_layout(format, columns, rows)?;
+    if layout.required_bytes() > copy.len() {
+        return Err(PixelError::SourceLength);
+    }
+    match (format, layout.cr) {
+        (VideoPlaneFormat::I420, Some(cr)) => Ok(VideoPlanes::I420 {
+            y: layout.luma.slice(copy),
+            cb: layout.chroma.slice(copy),
+            cr: cr.slice(copy),
+        }),
+        (VideoPlaneFormat::Nv12, None) => Ok(VideoPlanes::Nv12 {
+            y: layout.luma.slice(copy),
+            interleaved_chroma: layout.chroma.slice(copy),
+        }),
+        (VideoPlaneFormat::I420P10, Some(cr)) => {
+            let needed = copy.len() / 2;
+            if words.capacity() < needed {
+                words
+                    .try_reserve_exact(needed - words.len())
+                    .map_err(|_| PixelError::AllocationRefused)?;
+            }
+            words.clear();
+            words.extend(copy.chunks_exact(2).map(|pair| {
+                u16::from_le_bytes([
+                    pair.first().copied().unwrap_or(0),
+                    pair.get(1).copied().unwrap_or(0),
+                ])
+            }));
+            Ok(VideoPlanes::I420P10 {
+                y: words
+                    .get(layout.luma.start / 2..layout.luma.end / 2)
+                    .ok_or(PixelError::SourceLength)?,
+                cb: words
+                    .get(layout.chroma.start / 2..layout.chroma.end / 2)
+                    .ok_or(PixelError::SourceLength)?,
+                cr: words
+                    .get(cr.start / 2..cr.end / 2)
+                    .ok_or(PixelError::SourceLength)?,
+            })
+        }
+        _ => Err(PixelError::SourceLength),
+    }
+}
+
+/// One decoded video frame's planes, in the layout the decoder reported.
+///
+/// The three variants are the WebCodecs `VideoPixelFormat` values the worker
+/// bridge copies, F-241. Any other format is refused by the bridge by name
+/// and never mapped onto one of these.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VideoPlanes<'planes> {
+    /// Three separate 8-bit planes: luma, then Cb, then Cr.
+    I420 {
+        /// Luma, rows times columns samples.
+        y: &'planes [u8],
+        /// Blue-difference chroma, half resolution in each dimension.
+        cb: &'planes [u8],
+        /// Red-difference chroma, half resolution in each dimension.
+        cr: &'planes [u8],
+    },
+    /// An 8-bit luma plane and one plane of interleaved Cb, Cr pairs.
+    Nv12 {
+        /// Luma, rows times columns samples.
+        y: &'planes [u8],
+        /// Chroma pairs, half resolution in each dimension.
+        interleaved_chroma: &'planes [u8],
+    },
+    /// Three separate planes of 16-bit words with 10 meaningful bits. The
+    /// studio offsets and excursion scale by `2^(n - 8)`, F-241 item 8, and
+    /// a full-range stream quantises by H.273 8.3 instead, which
+    /// [`ColorTransform::map_video_planes`] applies.
+    I420P10 {
+        /// Luma words.
+        y: &'planes [u16],
+        /// Blue-difference chroma words.
+        cb: &'planes [u16],
+        /// Red-difference chroma words.
+        cr: &'planes [u16],
+    },
+}
+
+impl VideoPlanes<'_> {
+    /// The quantisation depth of the samples. The studio offsets scale by
+    /// `2^(n - 8)`, ITU-R BT.709 Part 4 and BT.601, and the full-range
+    /// chroma offset `128 * 2^(n - 8)` is exactly H.273 8.3's `2^(n - 1)`,
+    /// so one scale serves both ranges.
+    const fn depth(&self) -> u32 {
+        match self {
+            Self::I420 { .. } | Self::Nv12 { .. } => 8,
+            Self::I420P10 { .. } => 10,
+        }
+    }
 }
 
 impl ColorTransform {
@@ -613,6 +943,7 @@ impl ColorTransform {
                 PhotometricInterpretation::YbrFull => ColorSpace::YbrFull,
                 PhotometricInterpretation::YbrFull422 => ColorSpace::YbrFull422,
                 PhotometricInterpretation::YbrPartial422 => ColorSpace::YbrPartial422,
+                PhotometricInterpretation::YbrPartial420 => ColorSpace::YbrPartial420,
             },
         };
 
@@ -638,7 +969,31 @@ impl ColorTransform {
             palette,
             sample_scale: DisplayScale::IDENTITY,
             icc: None,
+            icc_depths: [8, 8, 8],
+            video_matrix: VideoMatrix::PartialRangeBt601,
         })
+    }
+
+    /// Select the video matrix and range from the stream's own colour
+    /// description, PS3.5 8.2.8 and F-241 item 6.
+    ///
+    /// `None` is an absent description, which selects PS3.3's equations.
+    /// `matrix_coefficients` 1 selects BT.709, 5 and 6 select BT.601, and 2,
+    /// the unspecified code point, selects PS3.3's equations. A full-range
+    /// flag of 1 selects the full-range form of the signalled matrix. Any
+    /// other code point is refused with the value in the sentence.
+    ///
+    /// # Errors
+    ///
+    /// [`PixelError::VideoColourNotApplicable`] when this transform is not
+    /// the 4:2:0 video space, and [`PixelError::UnsupportedMatrixCoefficients`]
+    /// for a code point this build does not convert.
+    pub fn with_video_colour(mut self, colour: Option<VideoColour>) -> Result<Self, PixelError> {
+        if self.space != ColorSpace::YbrPartial420 {
+            return Err(PixelError::VideoColourNotApplicable);
+        }
+        self.video_matrix = VideoMatrix::select(colour)?;
+        Ok(self)
     }
 
     /// Scale every stored sample by `scale` before stage 4, F-239 item 11.
@@ -646,7 +1001,9 @@ impl ColorTransform {
     /// The shift happens at the one place a sample enters stage 4, so the
     /// 8-bit YCbCr matrix and its `+ 128` offset of PS3.3 C.7.6.3.1.2 meet an
     /// 8-bit value. [`Self::resolve`] leaves the identity, which is every
-    /// 8-bit frame.
+    /// 8-bit frame. On the 4:2:0 video route the same scale is the display
+    /// shift applied after the matrix, F-241 item 8, because that matrix
+    /// runs at the planes' own depth.
     ///
     /// # Errors
     ///
@@ -678,8 +1035,17 @@ impl ColorTransform {
     /// TRC tables are built here, once, for a sample or palette space. A YBR
     /// route keeps the curves, because its device values leave the matrix
     /// fractional and no table of codes covers them.
+    ///
+    /// The 4:2:0 video space keeps no profile: its matrix and range are the
+    /// stream's own description, [`Self::with_video_colour`], and F-240's
+    /// device-profile subset does not attach to it. [`Self::icc`] answers
+    /// `None` there after this call, which is how the caller names the
+    /// omission instead of it staying quiet, D-30.
     #[must_use]
     pub fn with_icc(mut self, icc: IccTransform) -> Self {
+        if self.space == ColorSpace::YbrPartial420 {
+            return self;
+        }
         let depths = match self.space {
             // A palette transform always has its palette, `resolve` guaranteed
             // it, so the fallback depth here is unreachable.
@@ -688,14 +1054,36 @@ impl ColorTransform {
                 let depth = u16::from(self.sample_scale.shift()) + 8;
                 [depth, depth, depth]
             }
-            ColorSpace::YbrFull | ColorSpace::YbrFull422 | ColorSpace::YbrPartial422 => [8, 8, 8],
+            // Unreachable for the 4:2:0 video space, returned above, because
+            // no profile attaches to it. The three stored-sample YBR spaces
+            // consume 8-bit samples and return 8-bit device RGB.
+            ColorSpace::YbrFull
+            | ColorSpace::YbrFull422
+            | ColorSpace::YbrPartial422
+            | ColorSpace::YbrPartial420 => [8, 8, 8],
         };
         let icc = match self.space {
-            ColorSpace::YbrFull | ColorSpace::YbrFull422 | ColorSpace::YbrPartial422 => icc,
+            ColorSpace::YbrFull
+            | ColorSpace::YbrFull422
+            | ColorSpace::YbrPartial422
+            | ColorSpace::YbrPartial420 => icc,
             _ => icc.tabulated(&depths),
         };
+        // F-279. The depths were computed once above, so keep them for the
+        // palette arm to read per pixel instead of recomputing.
+        self.icc_depths = depths;
         self.icc = Some(icc);
         self
+    }
+
+    /// The attached profile transform, when the space took one.
+    ///
+    /// D-30's rule makes a profile that was not applied observable rather
+    /// than quiet. The 4:2:0 video space keeps none, so after
+    /// [`Self::with_icc`] this is `None` there and the caller states it.
+    #[must_use]
+    pub fn icc(&self) -> Option<&IccTransform> {
+        self.icc.as_ref()
     }
 
     /// Map one frame of stored samples into caller-provided RGB storage.
@@ -736,17 +1124,22 @@ impl ColorTransform {
     ///
     /// # Errors
     ///
-    /// [`PixelError::SourceLength`] when the source is not exactly one frame
-    /// for the resolved space. [`PixelError::SubsampledChromaAlignment`] when
-    /// a 4:2:2 space is asked for an odd number of pixels or an odd column
-    /// count. [`PixelError::LengthOverflow`] when the expected sample count
-    /// overflows.
+    /// [`PixelError::VideoPlanesRequired`] when the resolved space is the
+    /// 4:2:0 video space, whose samples never arrive as stored values,
+    /// PS3.5 8.2. [`PixelError::SourceLength`] when the source is not exactly
+    /// one frame for the resolved space. [`PixelError::SubsampledChromaAlignment`]
+    /// when a subsampled space is asked for an odd number of pixels or an odd
+    /// column count. [`PixelError::LengthOverflow`] when the expected sample
+    /// count overflows.
     pub fn accept_source(
         &self,
         source: &[Stored],
         pixels: usize,
         columns: usize,
     ) -> Result<(), PixelError> {
+        if self.space == ColorSpace::YbrPartial420 {
+            return Err(PixelError::VideoPlanesRequired);
+        }
         if self.space.is_subsampled()
             && (columns == 0 || !columns.is_multiple_of(2) || !pixels.is_multiple_of(2))
         {
@@ -757,6 +1150,132 @@ impl ColorTransform {
             .ok_or(PixelError::LengthOverflow)?;
         if source.len() != expected {
             return Err(PixelError::SourceLength);
+        }
+        Ok(())
+    }
+
+    /// Convert one decoded video frame's three planes into caller-provided
+    /// RGB storage, PS3.3 C.7.6.3.1.2 with the matrix and range
+    /// [`Self::with_video_colour`] selected.
+    ///
+    /// The chroma sample of each 2 by 2 block is replicated across the block,
+    /// as F-030 replicates a 4:2:2 pair, because PS3.3 names no filter. The
+    /// matrix runs at the planes' own depth, with the offsets of both ranges
+    /// scaled by `2^(n - 8)`, ITU-R BT.709 Part 4 and BT.601. The display
+    /// normalisation is the range's own. Studio range applies F-239's
+    /// display scale to the result, so a 10-bit studio frame is converted at
+    /// 10 bits and scaled back to 8 by an exact division. Full range
+    /// quantises by Rec. ITU-T H.273 (V4) 8.3, equations 36 to 38:
+    /// `Y = (2^n - 1) E'y` and `Cb, Cr = (2^n - 1) E'pb,pr + 2^(n - 1)`, so
+    /// the n-bit matrix output is normalised by the excursion's own gain
+    /// `255 / (2^n - 1)`, which only equals the display scale's division at
+    /// 8 bits, where both are 1. The frame's Bits Stored
+    /// must agree with the planes' depth, PS3.5 8.2.8, because the stream's
+    /// own bit depth is authoritative.
+    ///
+    /// `columns` is the frame's column count and `destination.len()` its
+    /// pixel count. Both dimensions must be even, because the chroma planes
+    /// are sampled at half rate in each. No ICC transform is applied: the
+    /// video matrix is the stream's own description, and F-240's profiles do
+    /// not attach to it.
+    ///
+    /// # Errors
+    ///
+    /// [`PixelError::VideoPlanesRequired`] when this transform is not the
+    /// 4:2:0 video space. [`PixelError::VideoDepthMismatch`] when the frame's
+    /// Bits Stored disagrees with the planes' depth. [`PixelError::SubsampledChromaAlignment`]
+    /// for a zero or odd column count, an odd row count, or a destination that is
+    /// not a whole number of rows. [`PixelError::SourceLength`] when a
+    /// plane's length does not match the frame.
+    pub fn map_video_planes(
+        &self,
+        planes: &VideoPlanes<'_>,
+        columns: usize,
+        destination: &mut [Rgb],
+    ) -> Result<(), PixelError> {
+        if self.space != ColorSpace::YbrPartial420 {
+            return Err(PixelError::VideoPlanesRequired);
+        }
+        let pixels = destination.len();
+        if columns == 0 || !columns.is_multiple_of(2) || !pixels.is_multiple_of(columns) {
+            return Err(PixelError::SubsampledChromaAlignment);
+        }
+        let rows = pixels / columns;
+        if !rows.is_multiple_of(2) {
+            return Err(PixelError::SubsampledChromaAlignment);
+        }
+        // `depth` is 8 or 10 for the formats this type holds, so the
+        // conversion to `u16` cannot fail.
+        let depth = u16::try_from(planes.depth()).map_err(|_| PixelError::VideoDepthMismatch)?;
+        if u16::from(self.sample_scale.shift()) + 8 != depth {
+            return Err(PixelError::VideoDepthMismatch);
+        }
+        check_video_plane_lengths(planes, pixels)?;
+        let blocks_per_row = columns / 2;
+        let scale = self.sample_scale;
+        let matrix = self.video_matrix.matrix();
+        // The 8-bit offsets scale by 2^(n - 8) in both ranges: the studio
+        // rule of ITU-R BT.709 Part 4 and BT.601, and the full-range
+        // chroma offset 128 * 2^(n - 8) is exactly H.273 8.3's 2^(n - 1).
+        // The power of two is exact in f32, and so is the multiplication,
+        // for every depth this type holds.
+        let depth_scale = f32::from(1_u16 << (planes.depth() - 8));
+        // The display normalisation of the matrix output. Studio range
+        // returns to 8 bits by the display scale's exact division, the
+        // F-241 lead amendment of 2026-11-12. Full range quantises by
+        // Rec. ITU-T H.273 (V4) 8.3, equations 36 to 38, whose n-bit
+        // excursion is `2^n - 1` and not `255 * 2^(n - 8)`, so the output
+        // is normalised by the excursion's reciprocal gain
+        // `255 / (2^n - 1)`, which only equals the display scale's division
+        // at 8 bits, where both are 1.
+        let normalise = match self.video_matrix {
+            VideoMatrix::FullRangeBt601 | VideoMatrix::FullRangeBt709 => {
+                // `(1 << n) - 1` is at most 1,023 for the two depths this
+                // type holds, so the conversion to `f32` is exact.
+                Some(255.0 / f32::from((1_u16 << planes.depth()) - 1))
+            }
+            VideoMatrix::PartialRangeBt601 | VideoMatrix::PartialRangeBt709 => None,
+        };
+        let chroma_index =
+            |index: usize| (index / columns / 2) * blocks_per_row + (index % columns) / 2;
+        let luma_at = |index: usize| match planes {
+            VideoPlanes::I420 { y, .. } | VideoPlanes::Nv12 { y, .. } => {
+                f32::from(y.get(index).copied().unwrap_or(0))
+            }
+            VideoPlanes::I420P10 { y, .. } => f32::from(y.get(index).copied().unwrap_or(0)),
+        };
+        let cb_at = |block: usize| match planes {
+            VideoPlanes::I420 { cb, .. } => f32::from(cb.get(block).copied().unwrap_or(0)),
+            VideoPlanes::Nv12 {
+                interleaved_chroma, ..
+            } => f32::from(interleaved_chroma.get(block * 2).copied().unwrap_or(0)),
+            VideoPlanes::I420P10 { cb, .. } => f32::from(cb.get(block).copied().unwrap_or(0)),
+        };
+        let cr_at = |block: usize| match planes {
+            VideoPlanes::I420 { cr, .. } => f32::from(cr.get(block).copied().unwrap_or(0)),
+            VideoPlanes::Nv12 {
+                interleaved_chroma, ..
+            } => f32::from(interleaved_chroma.get(block * 2 + 1).copied().unwrap_or(0)),
+            VideoPlanes::I420P10 { cr, .. } => f32::from(cr.get(block).copied().unwrap_or(0)),
+        };
+        for (index, output) in destination.iter_mut().enumerate() {
+            let block = chroma_index(index);
+            let rgb = ybr_to_rgb(
+                (luma_at(index), cb_at(block), cr_at(block)),
+                matrix,
+                depth_scale,
+            );
+            let (r, g, b) = match normalise {
+                // H.273 8.3's full-range normalisation of the n-bit output.
+                Some(gain) => (rgb.r * gain, rgb.g * gain, rgb.b * gain),
+                // Studio range: the display scale's exact division.
+                None => (
+                    scale.divide(rgb.r),
+                    scale.divide(rgb.g),
+                    scale.divide(rgb.b),
+                ),
+            };
+            *output = Rgb { r, g, b };
         }
         Ok(())
     }
@@ -821,7 +1340,11 @@ impl ColorTransform {
                             g: palette.green.values().get(entry).copied().unwrap_or(0.0),
                             b: palette.blue.values().get(entry).copied().unwrap_or(0.0),
                         };
-                        icc.apply(device, palette_icc_depths(palette))
+                        // The depths `with_icc` computed once for this
+                        // frame, F-279. The field is guaranteed coherent
+                        // here, because a palette's `with_icc` derives it
+                        // from this same palette.
+                        icc.apply(device, self.icc_depths)
                     }
                     None => palette.lookup(stored),
                 }
@@ -839,23 +1362,28 @@ impl ColorTransform {
                 }
             },
             ColorSpace::YbrFull => {
-                let rgb = ybr_to_rgb(triple(self.planar), &FULL_RANGE);
+                let rgb = ybr_to_rgb(triple(self.planar), &FULL_RANGE, 1.0);
                 self.icc
                     .as_ref()
                     .map_or(rgb, |icc| icc.apply(rgb, [8, 8, 8]))
             }
             ColorSpace::YbrFull422 => {
-                let rgb = ybr_to_rgb(subsampled_triple(), &FULL_RANGE);
+                let rgb = ybr_to_rgb(subsampled_triple(), &FULL_RANGE, 1.0);
                 self.icc
                     .as_ref()
                     .map_or(rgb, |icc| icc.apply(rgb, [8, 8, 8]))
             }
             ColorSpace::YbrPartial422 => {
-                let rgb = ybr_to_rgb(subsampled_triple(), &PARTIAL_RANGE);
+                let rgb = ybr_to_rgb(subsampled_triple(), &PARTIAL_RANGE, 1.0);
                 self.icc
                     .as_ref()
                     .map_or(rgb, |icc| icc.apply(rgb, [8, 8, 8]))
             }
+            // Unreachable: `accept_source` refuses the 4:2:0 video space
+            // before `pixel` is called, because PS3.5 8.2 gives it no stored
+            // form and `map_video_planes` is its route. The fallback mirrors
+            // the palette arm's, for the same reason of last defence.
+            ColorSpace::YbrPartial420 => Rgb::BLACK,
         }
     }
 }
@@ -946,15 +1474,92 @@ const PARTIAL_RANGE: YbrMatrix = YbrMatrix {
     blue: (1.164_415_5, 2.017_290_6, -0.000_135_273),
 };
 
+/// Inverse of the studio-range BT.709 matrix, F-241 item 6.
+///
+/// No DICOM section states a BT.709 forward, so the stated matrix is Rec.
+/// ITU-T H.273 `matrix_coefficients` 1, Kr 0.2126, Kg 0.7152 and Kb 0.0722,
+/// quantised per ITU-R BT.709 Part 4: `Y = 16 + 219/255 E'y`, chroma `128 +
+/// 224/255 E'`, with `E'cb = 0.5 (B - E'y) / (1 - Kb)` and `E'cr = 0.5 (R -
+/// E'y) / (1 - Kr)`. The luma gain is the inverse of the 219/255 excursion,
+/// 255/219, because studio white `Y' = 219` with neutral chroma must come
+/// back 255 on every channel. PS3.5 8.2.8 gives the stream's own
+/// characteristics control, which is what selects this matrix when the
+/// stream signals it.
+///
+/// Inverse coefficients shown rounded to nine decimal places for review:
+///
+/// ```text
+/// R = 1.164383562 Y' + 1.792741071 Cr'
+/// G = 1.164383562 Y' - 0.213248614 Cb' - 0.532909329 Cr'
+/// B = 1.164383562 Y' + 2.112401786 Cb'
+/// ```
+///
+/// Each literal rounds the exact rational inverse once to the nearest `f32`.
+const PARTIAL_RANGE_BT709: YbrMatrix = YbrMatrix {
+    offset: (16.0, 128.0, 128.0),
+    red: (1.164_383_5, 0.0, 1.792_741_1),
+    green: (1.164_383_5, -0.213_248_61, -0.532_909_33),
+    blue: (1.164_383_5, 2.112_401_7, 0.0),
+};
+
+/// Inverse of the full-range BT.709 matrix, F-241 item 6's full-range form.
+///
+/// The stated matrix is H.273 `matrix_coefficients` 1 with
+/// `video_full_range_flag` 1: `Y = 255 E'y` and chroma `128 + 255 E'`, so the
+/// inverse coefficients are the ratios `2 (1 - Kr)` and `2 Kb (1 - Kb) / Kg`
+/// without a quantisation factor. Inverse coefficients shown rounded to nine
+/// decimal places for review:
+///
+/// ```text
+/// R = 1.000000000 Y + 1.574800000 Cr'
+/// G = 1.000000000 Y - 0.187324273 Cb' - 0.468124273 Cr'
+/// B = 1.000000000 Y + 1.855600000 Cb'
+/// ```
+const FULL_RANGE_BT709: YbrMatrix = YbrMatrix {
+    offset: (0.0, 128.0, 128.0),
+    red: (1.0, 0.0, 1.574_8),
+    green: (1.0, -0.187_324_27, -0.468_124_27),
+    blue: (1.0, 1.855_6, 0.0),
+};
+
+/// The plane lengths the frame's pixel count requires, checked before any
+/// write so a short plane is a refusal and not a silent zero fill.
+fn check_video_plane_lengths(planes: &VideoPlanes<'_>, pixels: usize) -> Result<(), PixelError> {
+    let chroma_samples = pixels / 4;
+    let ok = match planes {
+        VideoPlanes::I420 { y, cb, cr } => {
+            y.len() == pixels && cb.len() == chroma_samples && cr.len() == chroma_samples
+        }
+        VideoPlanes::I420P10 { y, cb, cr } => {
+            y.len() == pixels && cb.len() == chroma_samples && cr.len() == chroma_samples
+        }
+        VideoPlanes::Nv12 {
+            y,
+            interleaved_chroma,
+        } => y.len() == pixels && interleaved_chroma.len() == chroma_samples * 2,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(PixelError::SourceLength)
+    }
+}
+
 /// PS3.3 C.7.6.3.1.2, applied in the decode direction.
 ///
-/// No clamping to `[0, 255]`. The standard's rounded forward matrix is not
-/// exactly normalised, so a saturated primary encodes to `Cb = 255.5`, and a
-/// stage that clamped would hide that rather than report it.
-fn ybr_to_rgb(ybr: (f32, f32, f32), matrix: &YbrMatrix) -> Rgb {
-    let y = ybr.0 - matrix.offset.0;
-    let cb = ybr.1 - matrix.offset.1;
-    let cr = ybr.2 - matrix.offset.2;
+/// `depth_scale` is `2^(n - 8)` for an `n`-bit frame, which scales the input
+/// offsets while the coefficients stay ratios, ITU-R BT.709 Part 4 and
+/// BT.601. The offsets of both ranges scale the same way, H.273 8.3's
+/// full-range chroma offset being `2^(n - 1)`, and the caller owns the
+/// range's output normalisation. It is 1.0 for the 8-bit stored-sample
+/// routes. No clamping to
+/// `[0, 255]`. The standard's rounded forward matrix is not exactly
+/// normalised, so a saturated primary encodes to `Cb = 255.5`, and a stage
+/// that clamped would hide that rather than report it.
+fn ybr_to_rgb(ybr: (f32, f32, f32), matrix: &YbrMatrix, depth_scale: f32) -> Rgb {
+    let y = ybr.0 - matrix.offset.0 * depth_scale;
+    let cb = ybr.1 - matrix.offset.1 * depth_scale;
+    let cr = ybr.2 - matrix.offset.2 * depth_scale;
     let apply = |row: (f32, f32, f32)| row.0 * y + row.1 * cb + row.2 * cr;
     Rgb {
         r: apply(matrix.red),
@@ -972,6 +1577,7 @@ mod tests {
     };
     use crate::{
         PixelError,
+        icc::{IccProfile, IccTransform},
         lut::LutDescriptor,
         stored_pixel::{PhotometricInterpretation, PlanarConfiguration, SampleLayout},
     };
@@ -1077,5 +1683,184 @@ mod tests {
             resolved.map_into(&[Stored(1.0), Stored(2.0)], &mut destination, 2),
             Err(PixelError::SubsampledChromaAlignment)
         );
+    }
+
+    /// An `XYZType` payload, ICC.1:2022 10.31 Table 85. Four reserved bytes
+    /// and one s15Fixed16Number triple, big-endian. The same standard-derived
+    /// construction the icc suite's builder in `tests/icc.rs` uses.
+    fn xyz(value: [u32; 3]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20);
+        out.extend_from_slice(b"XYZ ");
+        out.extend_from_slice(&[0; 4]);
+        for word in value {
+            out.extend_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    /// A `curveType` payload, ICC.1:2022 10.6 Table 35, whose entry count of
+    /// zero is the identity response.
+    fn identity_curv() -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(b"curv");
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&0_u32.to_be_bytes());
+        out
+    }
+
+    /// A minimal six-tag matrix profile: the ICC.1:2022 7.2 header over the
+    /// 7.3 tag table, sorted by signature, each payload at its four-byte
+    /// boundary and the size field written last. The colourants are the
+    /// s15Fixed16 identity columns, which parse reads and this test never
+    /// applies.
+    fn identity_profile() -> Vec<u8> {
+        let tags = [
+            (*b"bTRC", identity_curv()),
+            (*b"bXYZ", xyz([0, 0, 0x1_0000])),
+            (*b"gTRC", identity_curv()),
+            (*b"gXYZ", xyz([0, 0x1_0000, 0])),
+            (*b"rTRC", identity_curv()),
+            (*b"rXYZ", xyz([0x1_0000, 0, 0])),
+        ];
+        // 7.2.4 version 4.4.0.0, 7.2.5 a display class, 7.2.6 an RGB device
+        // side, 7.2.7 the XYZ PCS and 7.2.9 the file signature.
+        let mut out = vec![0_u8; 128];
+        out.get_mut(8..12)
+            .unwrap_or_default()
+            .copy_from_slice(&[4, 0x40, 0, 0]);
+        out.get_mut(12..16)
+            .unwrap_or_default()
+            .copy_from_slice(b"mntr");
+        out.get_mut(16..20)
+            .unwrap_or_default()
+            .copy_from_slice(b"RGB ");
+        out.get_mut(20..24)
+            .unwrap_or_default()
+            .copy_from_slice(b"XYZ ");
+        out.get_mut(36..40)
+            .unwrap_or_default()
+            .copy_from_slice(b"acsp");
+        // 7.3.1: the count, then one 12-byte entry per tag. 7.3.3: every
+        // payload offset is a four-byte boundary.
+        let mut table = Vec::new();
+        table.extend_from_slice(&u32::try_from(tags.len()).unwrap_or(0).to_be_bytes());
+        let mut offset = 128 + 4 + tags.len() * 12;
+        for (signature, payload) in &tags {
+            table.extend_from_slice(signature);
+            table.extend_from_slice(&u32::try_from(offset).unwrap_or(u32::MAX).to_be_bytes());
+            table.extend_from_slice(
+                &u32::try_from(payload.len())
+                    .unwrap_or(u32::MAX)
+                    .to_be_bytes(),
+            );
+            offset += payload.len();
+            offset = offset.div_ceil(4) * 4;
+        }
+        out.extend_from_slice(&table);
+        for (_signature, payload) in &tags {
+            out.extend_from_slice(payload);
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+        }
+        // 7.2.2: the size field is the exact profile size.
+        let size = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        out.get_mut(0..4)
+            .unwrap_or_default()
+            .copy_from_slice(&size.to_be_bytes());
+        out
+    }
+
+    /// The palette route for descriptors declaring one depth, with the
+    /// parsed profile attached. One sample per pixel, which is what
+    /// PALETTE COLOR is, PS3.3 C.7.6.3.1.5.
+    fn palette_with_icc(
+        bits: u8,
+        top: f32,
+        parsed: IccProfile,
+    ) -> Result<ColorTransform, PixelError> {
+        let red = LutDescriptor::new(2, 0, bits, vec![0.0, top])?;
+        let green = LutDescriptor::new(2, 0, bits, vec![0.0, top - 1.0])?;
+        let blue = LutDescriptor::new(2, 0, bits, vec![0.0, top - 2.0])?;
+        let palette = PaletteColorLut::new(red, green, blue)?;
+        let layout = SampleLayout::new(1, PhotometricInterpretation::PaletteColor, None)?;
+        let resolved = ColorTransform::resolve(
+            layout,
+            PixelDataEncoding::Native,
+            DecodedPhotometric::Preserved,
+            DecodedLayout::Preserved,
+            Some(palette),
+        )?;
+        Ok(resolved.with_icc(IccTransform::from(parsed)))
+    }
+
+    /// AC6, ruling R1's shift-plus-8 rule. A palette whose descriptors
+    /// declare 16-bit entries, with entries above 255 so the read-as-8-bit
+    /// fallback does not fire, normalises its profile by shift plus 8, which
+    /// is 16 per channel. The depths are the cached field set once at
+    /// `with_icc`, not a per-pixel recompute, which is the review-only half
+    /// of the claim stated in the design.
+    #[test]
+    fn a_palette_declared_16_bit_profiles_by_its_declared_depth() {
+        let parsed = IccProfile::parse(&identity_profile());
+        assert!(parsed.is_ok(), "{parsed:?}");
+        let Ok(parsed) = parsed else { return };
+        let transform = palette_with_icc(16, 65_535.0, parsed);
+        assert!(transform.is_ok(), "{transform:?}");
+        let Ok(transform) = transform else { return };
+        assert_eq!(transform.icc_depths, [16, 16, 16]);
+    }
+
+    /// AC6. An 8-bit palette's shift is 0, so shift plus 8 is 8 and the
+    /// cached depths are `[8, 8, 8]`. Ruling R1's fallback is not involved,
+    /// because no channel is declared above 8.
+    #[test]
+    fn a_palette_declared_8_bit_profiles_by_eight() {
+        let parsed = IccProfile::parse(&identity_profile());
+        assert!(parsed.is_ok(), "{parsed:?}");
+        let Ok(parsed) = parsed else { return };
+        let transform = palette_with_icc(8, 255.0, parsed);
+        assert!(transform.is_ok(), "{transform:?}");
+        let Ok(transform) = transform else { return };
+        assert_eq!(transform.icc_depths, [8, 8, 8]);
+    }
+
+    /// AC6, ruling R1's fallback through the cache. A palette declared 16
+    /// bits whose every entry fits in 8 is read as 8-bit, so the identity
+    /// scale keeps the shift at 0 and the depths stay 8, exactly as the
+    /// behavioural row `a_palette_read_as_8_bit_normalises_by_255` in
+    /// `tests/icc.rs` pins the output.
+    #[test]
+    fn a_palette_read_as_8_bit_profiles_by_eight() {
+        let red = LutDescriptor::new(2, 0, 16, vec![0.0, 255.0]);
+        assert!(red.is_ok(), "{red:?}");
+        let Ok(red) = red else { return };
+        let green = LutDescriptor::new(2, 0, 16, vec![0.0, 255.0]);
+        assert!(green.is_ok(), "{green:?}");
+        let Ok(green) = green else { return };
+        let blue = LutDescriptor::new(2, 0, 16, vec![0.0, 128.0]);
+        assert!(blue.is_ok(), "{blue:?}");
+        let Ok(blue) = blue else { return };
+        let palette = PaletteColorLut::with_entry_bits(red, green, blue, [16, 16, 16]);
+        assert!(palette.is_ok(), "{palette:?}");
+        let Ok(palette) = palette else { return };
+        assert!(palette.entries_read_as_8_bit());
+        let layout = SampleLayout::new(1, PhotometricInterpretation::PaletteColor, None);
+        assert!(layout.is_ok(), "{layout:?}");
+        let Ok(layout) = layout else { return };
+        let resolved = ColorTransform::resolve(
+            layout,
+            PixelDataEncoding::Native,
+            DecodedPhotometric::Preserved,
+            DecodedLayout::Preserved,
+            Some(palette),
+        );
+        assert!(resolved.is_ok(), "{resolved:?}");
+        let Ok(resolved) = resolved else { return };
+        let parsed = IccProfile::parse(&identity_profile());
+        assert!(parsed.is_ok(), "{parsed:?}");
+        let Ok(parsed) = parsed else { return };
+        let transform = resolved.with_icc(IccTransform::from(parsed));
+        assert_eq!(transform.icc_depths, [8, 8, 8]);
     }
 }

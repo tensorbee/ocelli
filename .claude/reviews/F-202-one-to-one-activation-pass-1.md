@@ -1,0 +1,15 @@
+# F-202 one-to-one activation independent review
+
+Result: 0 defects, 0 smells, 0 nitpicks.
+
+Reviewed immutable tree `5af388a470889983095a4780fbdb6a9973ff2a0e` over `136650f5629b4f47e59cdf53e1a8849d6a2eaf7b`. Exactly page.html and page-remote.test.ts differ. Product blob is `5253ca119e06cf4fecccb22ada8fea66b09e5d65`, test blob `af8fa360771f03b91e143e3d4a2a32180158e91b`. Authority is the approved source-catalogue/remote-controls clarification's narrowed AC35 policy.
+
+The actual fitView call occurs only when showRemoteFrame first activates a cell whose local zoomMode is one. It runs before remoteDisplayed becomes true, so layoutViewport's existing remoteOwns guard does not suppress the real local transition. The internal remoteActivation option bypasses the pending Display cancellation in remoteLocalAction, and propagate:false prevents copyZoom from changing linked cells. The call changes local one mode to fit through the existing layout provider, rather than manually approximating its scale or pan.
+
+Existing ordinary Fit callers remain the button's zero-option call and the keyboard's zero-option call. Both still execute remoteLocalAction and normal copyZoom propagation. There is only one caller passing remoteActivation, under the first-activation and one-mode predicate. Neither existing ordinary caller forwards an event as an options object or bypasses published remote ownership. Repeated publication while remoteDisplayed is already true cannot invoke this fit again.
+
+Free local cameras do not enter the new branch. Window, selected image/series/index, rotation and flips are not modified by fitView. The existing layoutViewport fit branch only recomputes this cell's scale and zeroes its pan, which is the approved former-one-mode transition. Other cells are not passed to layoutViewport and propagation is disabled. Existing remotePrepareActivation still retires pending local transactions and gestures after the flag is set. Show local retains the normal local restoration path, so the former one mode remains fit.
+
+The three new actual-inline-function controls meaningfully distinguish the seam: first activation calls the real fitView before the flag, keeps pending Display ownership and suppresses linked zoom, leaves a free camera unchanged, and retains ordinary Fit's gate and propagation. The first also checks a subsequent showRemoteFrame call does not repeat the layout transition and preserves local window/rotation/flips/index. Layout itself is a spy in these CPU controls, so they establish routing/order/model ownership, not physical local fit pixels or integrated AC35 completion. Source inspection supplies the connection to existing layoutViewport semantics.
+
+The coordinator reports the old-source semantic failure and repaired three-control pass, with adjacent checks ongoing. No results.json was present at the named control directory during this review, so no additional receipt pass is independently asserted here. No test, native, browser, measurement, security or GLM execution, product/worktree/index edit or nested agents. This approves the bounded source seam, not actual-browser or whole F-202 acceptance.

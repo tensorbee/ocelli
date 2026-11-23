@@ -275,9 +275,9 @@ fn await_map(
                 }
             }
         }
-        return Err(Section183Error::Readback(
+        Err(Section183Error::Readback(
             "map callback did not run".to_owned(),
-        ));
+        ))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

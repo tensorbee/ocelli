@@ -1,7 +1,7 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245
-**Last updated:** 2026-11-11
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249
+**Last updated:** 2026-11-23
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
 authentication injection, status handling, content negotiation, and
@@ -203,10 +203,89 @@ frozen and carries the nested `Readonly` `InstanceIdentity`, `rawBodySha256`,
 `wado-rs-instances` and the validated boundary. `takeStagedInstance(expected)`
 deep-compares every field against the caller's expected receipt and returns
 the owned body once, and stale, missing or already taken state returns null.
-A new intent or a cancel releases the staged body only. The fixed product
-status is that the instance is fetched and validated, remote image display is
-not available yet, and the local image is unchanged. F-202 owns remote
-display, and no decode or render runs on this path.
+A new intent or a cancel releases the staged body only. The fetch path itself
+still runs no decode or render, and F-202's Display, still in progress, then
+draws the staged body in the active cell through the browser workers.
+
+F-249 gives the Headers sheet the staged instance's rows. At stage time
+`StagedDecode::stage_body` in `crates/ocelli-wasm/src/remote.rs` copies the
+frame bytes it decodes from, then calls `ParsedDicom::empty_pixel_data`, so
+the kept parse holds the top-level Pixel Data header, its tag and VR, with an
+empty value, and a `RecordedPixel` beside it taken before the edit: the value
+length of a native value or the fragment sum of an encapsulated one, the
+figure the walk's byte-count note shows. The parse's out-of-order flag is
+unchanged. Three decode-module exports serve the sheet. `metadata(study,
+series, instance)` refuses `not-staged` with nothing staged, `not-image` for a
+staged waveform, which keeps no parsed object, and `wrong-uid` for another
+triple, each before the walk and with no row buffer held, then
+writes `metadata_rows_json_parsed_with_pixel_lengths` of the kept parse into
+one `String` sized by a counting pass and refreshes the facts record's parse
+count at offset 68 from the live counter. No parse runs. `metadata_ptr` gives
+the buffer's address and `release_metadata` frees it. The decode worker's
+`metadata { kind, id, requestToken, generation, decodeGeneration, study,
+series, instance }` message follows the waveform replies' two generations:
+`generation` is the page's remote generation token, echoed untouched, and
+`decodeGeneration` is the worker's per-stage counter, refused `InvalidValue`
+on a mismatch before any export. It copies the rows out through
+`exportDecodedFrame`, calls `release_metadata` after the copy, also when the
+copy fails, reads the parse count from the live record after the walk, and
+replies `{ kind, id, requestToken, generation, decodeGeneration, study,
+series, instance, parseCount, rows }` with the rows as JSON text and no
+transfer list. `id` is the worker's correlation id, the only field a refusal
+shares with its request. A
+poisoned worker answers with the plain trap and calls no export. The rows
+carry patient values and are never logged. For one instance the decode
+route's JSON is byte-identical to the local route's, which
+`crates/ocelli-wasm/src/remote.rs` asserts for a native and an encapsulated
+instance in ascending and out-of-order streams.
+
+`openHeaders` hands a remote-owned active cell to `openRemoteHeaders`, which
+sets `remoteHeadersSheet = { token, vp, painted }` and posts one `metadata`
+message with `id`, `requestToken`, `generation`, `decodeGeneration` and the
+triple from `owner.identity`, `painted` turning true when the remote rows
+paint. `remoteHeadersReply` checks the reply in order. The `id` must name the
+pending request, else the reply is dropped. A wrong `requestToken` on that id
+shows the D6 sentence and settles. The page-side token, `headerToken` against
+the current sheet token, must match, else dropped. `generation` must equal
+`remoteEpoch`, `decodeGeneration` the owner's, the triple `owner.identity`,
+and the cell must still show its remote frame, any failure painting nothing.
+Refusals `{ kind: "status", ok: false, code, id }` arrive through the pending
+map by `id`. `not-staged`, `not-image` and `wrong-uid` show their registered
+sentences, every other code the D6 sentence, "the rows could not be read.
+Display again and reopen the sheet.", and `Object.hasOwn` gives a code named
+like an inherited property, `constructor`, D6. `remoteHeadersSettle()` at the
+top of `remoteRelease` shows D6 at once for a pending request and drops a late
+reply. When the open sheet shows remote rows, `remoteRelease` empties
+`headerRows`, shows D6 in their place, points Checks at the cell's local file
+and returns the badge through `syncChecksBadge`, so no remote row stays over a
+cell that is now local. A trap on the owner's pair runs `remoteRelease`, so an
+open sheet shows D6, Headers opened afterwards paints its local rows and posts
+nothing to the decode worker, and the next Display respawns the pair, the
+sheet showing remote rows again. `closeModal` clears `remoteHeadersSheet` and
+so does the local `openHeaders`. The token check in `remoteHeadersRelease` is
+kept, so a release never acts on a sheet record from an earlier sheet: a trap
+on another cell's pair leaves an open local sheet and its Checks unchanged.
+The page keeps no trap flag, because
+`remoteStillOwner` already refuses a dead pair. `remoteCanvasFault` calls
+`remoteHeadersRelease(false)`, the sheet half of that path, so a pending
+request settles with D6 while the failure card, the owner and the remote cell
+stay, Checks keeping its remote sentence, because the cell is still remote.
+While an owner exists,
+`remoteDisplay` returns without acting with "Show local before displaying
+another remote instance.", so the one-pair invariant no longer rests on the
+button's disabled state. `paintRemoteChecks` writes the Checks refusal
+sentence for a remote cell and `syncChecksBadge` hides the Checks badge while
+the active cell is remote, and a release restores both to the local cell's.
+A released remote cell with no local image never reads "Checking." but
+returns Checks to its state before any file was shown, with no rows, the
+table hidden and scope, modules and message empty. The new state
+`headerSentence` is set by `showHeaderMessage` and reset by both openers.
+`paintHeaderRows` shows it again when `headerRows` is empty, so typing in
+the filter or clearing it keeps the sheet's sentence on the local and the
+remote route alike. The page never logs the rows and never writes a value
+with `innerHTML`. The
+sheet's functions use no GPU API, and the remote sheet paints the same rows
+with WebGPU and WebGL2 taken away from the page.
 
 The native viewer serves `GET /dicweb/config` with the two full URLs when the
 pair of `OCELLI_VIEWER_STUDIES_SERVICE_URL` and `OCELLI_VIEWER_WADO_URI_URL`

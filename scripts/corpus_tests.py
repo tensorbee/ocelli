@@ -70,6 +70,8 @@ VENV_PYTHON = ROOT / ".venv" / "bin" / "python"
 # What the generator suite needs beyond the standard library.
 REQUIRED_MODULES = ("pydicom", "numpy")
 REQUIRED_TOOLS = {
+    "ffmpeg": "host-only synthetic video encoding and native-depth gold",
+    "ffprobe": "independent synthetic video stream facts",
     "dcmcjpeg": "DCMTK, for the four JPEG syntaxes pydicom cannot encode",
     "ojph_compress": "OpenJPH, for the three HTJ2K syntaxes",
     "opj_compress": "OpenJPEG, for the two JPEG 2000 colour syntaxes",
@@ -244,6 +246,11 @@ def main() -> int:
     verdicts.append(verdict)
     failed |= not ok
 
+    if interpreter is not None:
+        for pattern in ("test_video_synth.py", "test_video_corpus.py"):
+            ok, verdict = run_suite(interpreter, pattern)
+            verdicts.append(verdict)
+            failed |= not ok
     absent = missing_tools()
     if interpreter is None:
         skipped = True

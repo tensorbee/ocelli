@@ -14,15 +14,93 @@ workspace = true
 [dependencies]
 # The exact f32 integer decomposition is shared with NIfTI offsets.
 ocelli-core = { path = "../ocelli-core" }
-jpeg-decoder.workspace = true
-oxideav-core.workspace = true
-oxideav-mjpeg.workspace = true
-openjph-core.workspace = true
-ritk-codecs.workspace = true
-jxl-oxide.workspace = true
-jxl-render.workspace = true
-jxl-bitstream.workspace = true
-jxl-oxide-common.workspace = true
+# The image decoders are optional behind the `image` feature, F-241's R5, so
+# a build that wants only the video demuxer names `default-features = false,
+# features = ["video"]` and none of these crates enters its graph.
+jpeg-decoder = { workspace = true, optional = true }
+oxideav-core = { workspace = true, optional = true }
+oxideav-mjpeg = { workspace = true, optional = true }
+openjph-core = { workspace = true, optional = true }
+ritk-codecs = { workspace = true, optional = true }
+jxl-oxide = { workspace = true, optional = true }
+jxl-render = { workspace = true, optional = true }
+jxl-bitstream = { workspace = true, optional = true }
+jxl-oxide-common = { workspace = true, optional = true }
+
+[features]
+# F-241's R5. `image` carries every image decoder this crate registers and
+# is on by default, so every existing consumer is unchanged. `video` gates
+# the stream demuxer and its own registry mapping, and carries no external
+# dependency, so `default-features = false, features = ["video"]` is the
+# demuxer alone. Both are on by default because `cargo test -p
+# ocelli-codec` builds the default set and both test suites must run.
+default = ["image", "video"]
+image = [
+  "dep:jpeg-decoder",
+  "dep:oxideav-core",
+  "dep:oxideav-mjpeg",
+  "dep:openjph-core",
+  "dep:ritk-codecs",
+  "dep:jxl-oxide",
+  "dep:jxl-render",
+  "dep:jxl-bitstream",
+  "dep:jxl-oxide-common",
+]
+video = []
 
 [dev-dependencies]
 sha2.workspace = true
+
+# F-241's phase 2 pass 2 nitpick. Every example and every test suite below
+# names an image decoder, so each requires the `image` feature, and a build
+# of the demuxer alone, `--no-default-features --features video`, skips them
+# instead of failing to compile them. `video_demux`, `native`
+# and `rle` build without it.
+[[example]]
+name = "decode_frame"
+required-features = ["image"]
+
+[[example]]
+name = "decode_htj2k"
+required-features = ["image"]
+
+[[example]]
+name = "decode_jpeg2000"
+required-features = ["image"]
+
+[[example]]
+name = "decode_jpegls"
+required-features = ["image"]
+
+[[example]]
+name = "verify_htj2k"
+required-features = ["image"]
+
+[[example]]
+name = "verify_jpeg2000"
+required-features = ["image"]
+
+[[test]]
+name = "htj2k"
+required-features = ["image"]
+
+[[test]]
+name = "jpeg"
+required-features = ["image"]
+
+[[test]]
+name = "jpeg2000"
+required-features = ["image"]
+
+[[test]]
+name = "jpegls"
+required-features = ["image"]
+
+[[test]]
+name = "jpegxl"
+required-features = ["image"]
+
+[[test]]
+name = "registry"
+required-features = ["image"]
+

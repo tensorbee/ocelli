@@ -10,7 +10,7 @@ Repository bootstrap. Nothing is published.
 
 ### Added
 
-- The React viewer example, when built and served by a static host, reaches its bundled wasm core through that host alone, and no emitted file spells the checkout path or a `/@fs` route. The wasm module still carries the cargo registry paths of its panic locations, which F-281 removes.
+- The React viewer example, when built and served by a static host, reaches its bundled wasm core through that host alone, and no emitted file spells the checkout path or a `/@fs` route. The wasm builds remap checkout, registry and toolchain paths, and package and release tooling reject unremapped builder paths before publication.
 - The embedding Content Security Policy is documented and browser-proven, and the local folder viewer serves strict page-specific script and style hashes.
 - Release tooling packages the wasm module and its notice files separately as `@ocelli/wasm`, alongside the matching `@ocelli/core` version.
 - Folder viewer colour frames draw through the library colour stage with per-channel window and invert and named refusals.
@@ -19,7 +19,7 @@ Repository bootstrap. Nothing is published.
 - The local folder viewer has a one-to-one zoom mode, the `\` key or the One to one button, in which one stored pixel is one device pixel: it draws into a backing sized to the cell in device pixels, as cornerstone3D 5.8.2 does, verified byte for byte in screenshots under emulated device pixel ratios 1, 1.25, 1.5 and 2, labels non-square pixels `Zoom 1:1 rows`, and refuses a frame smaller than the device pixel ratio by name.
 - The local folder viewer keeps its mouse profile, play rate, side columns and a default CT window preset in one versioned, validated browser record for the same address, names every stored value it refuses and every choice it could not keep, applies a default preset once per series load with no second window drawn, and stores nothing about a patient or a folder.
 - The GPU's modality stage, stage 1, now gives the bits of `ocelli_pixel::modality` on a backend that fuses multiply and add: integer frames read a folded modality table it computes, and other frames pre-apply the rescale before upload. The window functions keep their measured divergence from the CPU chain, at most two f32 ULP at 255 in one recorded sweep on a Metal tier A adapter, recorded in `docs/lld/pixel-pipeline.md`.
-- The folder viewer has a DICOMweb source that browses studies, series and instances through a configured service, and `@ocelli/core` exports `DicomwebProvider` and its types for it. Remote images are not displayed yet.
+- The folder viewer has a DICOMweb source that browses studies, series and instances through a configured service, and `@ocelli/core` exports `DicomwebProvider` and its types for it.
 
 - On an enhanced multiframe CT or MR the local folder viewer's corners show the shown frame's own slice thickness, kVp, mAs, TR and TE from its functional groups, with the top-level attribute first when it carries a usable value.
 - Compressed DICOM files with an empty Basic Offset Table open, including frames spanning fragments when their JPEG or JPEG 2000 markers prove the boundaries.
@@ -726,6 +726,18 @@ Repository bootstrap. Nothing is published.
   `AutoWindowPool`, `auto_window` and `AutoWindow`. cornerstone3D 5.8.2 takes
   each image's own minimum and maximum instead, so this is not a parity row.
 - Corrected nine public Rust documentation reference lines across seven files and added a workspace gate denying `rustdoc::private_intra_doc_links` and `rustdoc::broken_intra_doc_links` for default and native public docs.
+- The folder viewer has an image and region histogram panel that draws bin counts from the held frame with a modality-unit caption, window band edges per VOI LUT function, and named refusals for colour frames, remote frames, padding-only data and walks above the 4096 by 4096 limit.
+- The folder viewer's Headers sheet is a searchable recursive metadata browser that walks nested sequences in order with VR, keyword and value multiplicity, names its depth and row caps with marker rows, reports every character set the decoder did not apply as declared, and serves the same rows for a staged DICOMweb instance without a second parse.
+- The folder viewer compares the metadata of two locally held instances side by side in a Compare section of the Headers sheet, marks each tag equal, changed, absent or not compared, and copies a tag, one side's value or the whole comparison to the clipboard.
+- The folder viewer adds circle, height, spline and livewire measurement tools with an ETDRS grid and a drag probe, and saves and loads the new mark kinds in measurement documents, with the plain angle mark refusing to save by name.
+- The folder viewer opens single-group ECG waveforms as labelled, calibrated traces with channel visibility, zoom and pan controls, a sample-snapped caliper and readout, and refuses malformed or unsupported waveforms by name instead of drawing them.
+- In the local folder viewer, turning on window link copies the outlined viewport's own window centre, width and VOI function to the linked viewports, and a source whose record names no window sends nothing, so series whose files carry different windows show the same values.
+- In the local folder viewer, a changed file no longer recomputes or contributes to a series' already pooled automatic window for the open session, a reply that would carry the changed file's old bytes is thrown away and the window is asked again without it, and opening the folder again computes it again from the files as they are then.
+- In the local folder viewer, a linked region window reads `manual` in the target, a region drag on a colour image windows all three channels by one Rec. 709 luminance window over the rectangle, and frames whose buffers disagree with their description are refused by name at open and at commit.
+- In the local folder viewer, every window change, including W/L drags, Reset, linked copies and stored defaults, routes through one per-viewport commit, so a refused window leaves the image and window as they were and a late reply never paints over a newer choice.
+- DICOM video playback is integrated in `@ocelli/core` and the folder viewer. H.264 and supported HEVC in MP4 and MPEG-TS play through the browser's `VideoDecoder`, and MPEG-2 Main profile decodes in Rust, in `@ocelli/core` through a separate lazily loaded MPEG-2 module named by the `mpeg2ModuleUrl` or `moduleUrl` option, and in the folder viewer in the local process. Unsupported browsers, output formats, colour declarations and MPEG-2 forms, including a profile other than Main, are refused by name. Safari runtime, timing and memory acceptance remain unperformed. A MONOCHROME2 MPEG-2 file does not yet display in the folder viewer. These stories are still in progress.
+- The folder viewer draws the file's DICOM overlay planes and display shutter on the local route through one toolbar toggle, described on the More page. The remote display does not yet apply display shutters or overlay planes, and a remote frame says so on screen. This story is still in progress.
+- The folder viewer displays a fetched remote DICOMweb instance in the active cell through the browser decode and render workers, and the local study, its marks, documents and checks stay as they are. This story is still in progress.
 
 ### Changed
 
@@ -764,6 +776,8 @@ Repository bootstrap. Nothing is published.
   server. A server with validators answers an unchanged object with 304.
 
 ### Fixed
+
+- Drawable layers on a shared render target redraw together, with ordered clear and load operations.
 
 - Files whose sequence nesting exceeds this build's supported depth are refused before recursive parsing, keeping the local viewer process available for the next request.
 - The example viewer builds again from a clean clone with no

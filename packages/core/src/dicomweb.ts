@@ -392,7 +392,8 @@ export class DicomwebClient {
   async #get(url: URL, accept: string, signal?: AbortSignal): Promise<Response> {
     let response: Response;
     try {
-      response = await this.#fetch(url, {
+      const fetcher = this.#fetch;
+      response = await fetcher(url, {
         method: "GET",
         headers: { Accept: accept },
         cache: this.#cache,
@@ -619,7 +620,14 @@ function validCacheMode(value: string): boolean {
   return CACHE_MODES.some((mode) => mode === value);
 }
 
-function validDicomUid(value: string): boolean {
+/**
+ * Whether one string is a syntactically valid DICOM UID, PS3.5's digit and
+ * dot form capped at 64 characters. Exported for the video route's own
+ * request normalization only: the client's request gates keep their own
+ * `DicomwebError` policy, and this helper ships from this module, never
+ * from the package index.
+ */
+export function validDicomUid(value: string): boolean {
   return (
     value.length <= 64 &&
     /^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))*$/u.test(value)

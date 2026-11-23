@@ -9,8 +9,8 @@ use alloc::vec::Vec;
 
 use ocelli_core::{Canvas, Pt};
 use ocelli_pixel::{
-    LutChain, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence, VoiFunction,
-    VoiTransform,
+    LutChain, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence,
+    PresentationLutShape, VoiFunction, VoiTransform,
 };
 
 use crate::boundary::{
@@ -109,6 +109,12 @@ enum Parsed {
 }
 
 /// One stack viewport the command channel mutates.
+///
+/// `video` is the private policy identity of the F-241 coordinator amendment
+/// of 2026-11-17. It distinguishes a converted-video viewport from a generic
+/// one for command validation and snapshot restore, and it is not a second
+/// centre, width or invert: the stored [`Presentation`] is the only window
+/// choice either policy has.
 #[derive(Debug, Clone)]
 pub struct StackViewport {
     id: u16,
@@ -123,6 +129,7 @@ pub struct StackViewport {
     loading: bool,
     error: bool,
     generation: u32,
+    video: bool,
 }
 
 impl StackViewport {
@@ -169,7 +176,60 @@ impl StackViewport {
             loading: false,
             error: false,
             generation: 0,
+            video: false,
         }
+    }
+
+    /// The converted-video viewport's explicit constructor, the F-241
+    /// coordinator amendment of 2026-11-17.
+    ///
+    /// The presentation starts at LINEAR centre 128, width 256, output
+    /// `0..=255`, invert off and Grey, and the video policy is set once, here.
+    /// Its identity modality and nominal Monochrome2 are a parameter container
+    /// for that window and nothing else: they are not the video's DICOM
+    /// photometric declaration. The chain is never run on converted
+    /// channels, and [`ocelli_pixel::LutChain`] still cannot be constructed
+    /// for RGB, but a MONOCHROME2 video's committed Y plane, mpeg2 build,
+    /// draws its stored values through this chain, so the window decides
+    /// the display the way it does for a stored monochrome image. A caller
+    /// that wants a video viewport must name this constructor; the
+    /// dedicated wasm video factory chooses it exactly once, before any
+    /// allocation or command.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::Unavailable`] when that chain is refused. The inputs
+    /// are inside the documented domain, so a refusal is a constructor change.
+    pub fn try_video(id: u16) -> Result<Self, CommandError> {
+        let modality = ModalityTransform::new(None, Some(1.0), Some(0.0))
+            .map_err(|_| CommandError::Unavailable)?;
+        let voi = VoiTransform::new(None, &[128.0], &[256.0], 0, VoiFunction::Linear, 0.0, 255.0)
+            .map_err(|_| CommandError::Unavailable)?;
+        let chain = LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        )
+        .map_err(|_| CommandError::Unavailable)?;
+        let presentation = Presentation::new(
+            chain,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+            Colormap::Grey,
+        );
+        let mut viewport = Self::new(id, presentation, StackSequence::new(&[]));
+        viewport.video = true;
+        Ok(viewport)
+    }
+
+    /// Whether this viewport carries the converted-video policy.
+    ///
+    /// The dedicated video constructor set it, and nothing restores or
+    /// replaces it: a snapshot restore keeps the policy marker.
+    #[must_use]
+    pub const fn is_video(&self) -> bool {
+        self.video
     }
 
     /// The viewport id carried in every command header.
@@ -263,6 +323,15 @@ impl StackViewport {
 
     /// Apply every command, or apply none.
     ///
+    /// A video viewport validates every staged intermediate in command
+    /// order, after each command's own staged application: the first failing
+    /// command of the batch decides the error, an existing width refusal
+    /// stays [`CommandError::InvalidWindow`] even when an unsupported choice
+    /// follows it, a same-command unsupported window with width 0 keeps that
+    /// existing [`CommandError::InvalidWindow`], and a successfully applied
+    /// unsupported choice stays [`CommandError::Unavailable`] even when a
+    /// valid one follows.
+    ///
     /// # Errors
     ///
     /// A structural or semantic [`CommandError`]. The stored view, presentation
@@ -289,9 +358,12 @@ impl StackViewport {
                 command,
                 &mut view,
                 &mut presentation,
-                &mut scroll,
+                Some(&mut scroll),
                 &mut fitted,
             )?;
+            if self.video {
+                validate_video_candidate(command)?;
+            }
         }
         self.view = view;
         self.presentation = presentation;
@@ -301,6 +373,94 @@ impl StackViewport {
         self.css_width = fitted.css_width;
         self.css_height = fitted.css_height;
         u32::try_from(count).map_err(|_| CommandError::Overflow)
+    }
+
+    /// Apply an actual selected-frame presentation batch with its own aspect.
+    /// Selection stays on the normal transaction. No source-sized stack clone
+    /// or new command/LUT arithmetic is introduced here.
+    ///
+    /// # Errors
+    /// Existing command refusals. Geometry/selection scope refuses Unavailable.
+    /// Every refusal preserves camera, presentation and fitted fields.
+    pub fn apply_frame_commands_with_aspect(
+        &mut self,
+        bytes: &[u8],
+        columns: u32,
+        rows: u32,
+        row_step: f64,
+        column_step: f64,
+    ) -> Result<u32, CommandError> {
+        if bytes.len() > MAX_COMMAND_BYTES {
+            return Err(CommandError::Limit);
+        }
+        let (parsed, count) = parse_all(bytes, self.id)?;
+        if count == 0 {
+            return Ok(0);
+        }
+        if columns == 0
+            || rows == 0
+            || !row_step.is_finite()
+            || row_step <= 0.0
+            || !column_step.is_finite()
+            || column_step <= 0.0
+        {
+            return Err(CommandError::Unavailable);
+        }
+        // Remote input refuses LUT sequences before entering this route.
+        // Retain that precondition here, before cloning a scalar candidate.
+        if self.presentation.chain().modality().lut().is_some()
+            || self.presentation.chain().voi().lut().is_some()
+        {
+            return Err(CommandError::Unavailable);
+        }
+        let mut view = self.view;
+        view.set_spacing(column_step, row_step);
+        view.set_index_shift(0.0, 0.0);
+        let mut presentation = self.presentation.clone();
+        let mut fitted = Fitted {
+            columns: self.columns,
+            rows: self.rows,
+            css_width: self.css_width,
+            css_height: self.css_height,
+        };
+        for command in parsed.iter().take(count).copied() {
+            if let Parsed::Fit {
+                width,
+                height,
+                columns: fit_columns,
+                rows: fit_rows,
+            } = command
+            {
+                if fit_columns != columns || fit_rows != rows {
+                    return Err(CommandError::Unavailable);
+                }
+                view.validate_fit(width, height, columns, rows)
+                    .map_err(|_| CommandError::Unavailable)?;
+            }
+            apply_one(command, &mut view, &mut presentation, None, &mut fitted)?;
+            if self.video {
+                validate_video_candidate(command)?;
+            }
+        }
+        if fitted.columns != columns
+            || fitted.rows != rows
+            || !fitted.css_width.is_finite()
+            || fitted.css_width <= 0.0
+            || !fitted.css_height.is_finite()
+            || fitted.css_height <= 0.0
+        {
+            return Err(CommandError::Unavailable);
+        }
+        view.checked_camera_matrix(columns, rows)
+            .map_err(|_| CommandError::Unavailable)?;
+        let applied = u32::try_from(count).map_err(|_| CommandError::Overflow)?;
+        self.view = view;
+        self.presentation = presentation;
+        self.columns = fitted.columns;
+        self.rows = fitted.rows;
+        self.css_width = fitted.css_width;
+        self.css_height = fitted.css_height;
+        Ok(applied)
     }
 
     /// Copy section 17.4 into `out`.
@@ -354,13 +514,20 @@ impl StackViewport {
     ///
     /// Scroll, flags, generation and the viewport id stay. A refusal assigns
     /// nothing. The chain is rebuilt through [`ocelli_pixel::LutChain::new`].
+    /// A video viewport decodes first, then validates the complete candidate
+    /// before assigning anything, and the policy marker is never restored.
     ///
     /// # Errors
     ///
     /// A [`crate::snapshot::SnapshotError`]. The stored view and presentation
-    /// are unchanged.
+    /// are unchanged. A video viewport refuses an otherwise valid generic
+    /// shape with [`crate::snapshot::SnapshotError::ChainUnavailable`];
+    /// structural decode errors keep their own codes.
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), crate::snapshot::SnapshotError> {
         let decoded = crate::snapshot::decode(bytes)?;
+        if self.video && !video_candidate_is_compatible(&decoded.presentation) {
+            return Err(crate::snapshot::SnapshotError::ChainUnavailable);
+        }
         self.view = decoded.view;
         self.presentation = decoded.presentation;
         self.columns = decoded.columns;
@@ -371,6 +538,49 @@ impl StackViewport {
     }
 }
 
+/// The complete compatible snapshot candidate of a video viewport, the F-241
+/// coordinator amendment of 2026-11-17.
+///
+/// Identity rescale 1/0, no modality or VOI LUT sequence, a finite LINEAR
+/// width of at least 1, output range `0..=255`, nominal Monochrome2, Grey,
+/// and absent or explicit Identity/Inverse presentation evidence. Every other
+/// valid generic shape refuses with
+/// [`crate::snapshot::SnapshotError::ChainUnavailable`]; the decode's own
+/// structural errors are the caller's, before this runs. Restoring never
+/// replaces the policy marker, because the marker is not part of the record.
+fn video_candidate_is_compatible(presentation: &Presentation) -> bool {
+    let chain = presentation.chain();
+    let modality = chain.modality();
+    if modality.lut().is_some() || modality.rescale() != Some((1.0, 0.0)) {
+        return false;
+    }
+    let voi = chain.voi();
+    if voi.lut().is_some() {
+        return false;
+    }
+    let Some((_, width, VoiFunction::Linear)) = voi.window() else {
+        return false;
+    };
+    if !width.is_finite() || width < 1.0 {
+        return false;
+    }
+    if voi.output_range() != (0.0, 255.0) {
+        return false;
+    }
+    if presentation.photometric() != PhotometricInterpretation::Monochrome2 {
+        return false;
+    }
+    if presentation.colormap() != Colormap::Grey {
+        return false;
+    }
+    matches!(
+        presentation.evidence(),
+        PresentationLutEvidence::Absent
+            | PresentationLutEvidence::Shape(PresentationLutShape::Identity)
+            | PresentationLutEvidence::Shape(PresentationLutShape::Inverse)
+    )
+}
+
 struct Fitted {
     columns: u32,
     rows: u32,
@@ -378,11 +588,39 @@ struct Fitted {
     css_height: f64,
 }
 
+/// The policy refusal of one staged command of a video batch, the F-241
+/// coordinator amendment of 2026-11-17.
+///
+/// Known `LINEAR_EXACT` and `SIGMOID` windows and the `Stops` colormap are
+/// unsupported video choices and refuse with
+/// [`CommandError::Unavailable`]. The check runs once per staged command,
+/// in command order and AFTER that command's own staged application, so a
+/// successfully applied unsupported choice refuses immediately and no later
+/// LINEAR or Grey operation can launder it, while a command whose existing
+/// semantics already refuse keeps that error: a SIGMOID or `LINEAR_EXACT`
+/// window with width 0 is [`CommandError::InvalidWindow`] from the existing
+/// presentation domain check, not [`CommandError::Unavailable`]. The
+/// existing width, finite-narrowing and structural refusals keep their own
+/// errors and run where they always ran. Nothing is assigned live until the
+/// whole batch has passed. The three presets are numeric LINEAR windows and
+/// stay allowed.
+fn validate_video_candidate(command: Parsed) -> Result<(), CommandError> {
+    match command {
+        Parsed::SetWindow { function, .. } if !matches!(function, VoiFunction::Linear) => {
+            Err(CommandError::Unavailable)
+        }
+        Parsed::SetColormap { colormap } if !matches!(colormap, Colormap::Grey) => {
+            Err(CommandError::Unavailable)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn apply_one(
     command: Parsed,
     view: &mut View,
     presentation: &mut Presentation,
-    scroll: &mut StackSequence,
+    scroll: Option<&mut StackSequence>,
     fitted: &mut Fitted,
 ) -> Result<(), CommandError> {
     match command {
@@ -424,7 +662,7 @@ fn apply_one(
                 .map_err(CommandError::from)?;
         }
         Parsed::SetColormap { colormap } => presentation.set_colormap(colormap),
-        Parsed::Scroll { step } => scroll.scroll_by(step),
+        Parsed::Scroll { step } => scroll.ok_or(CommandError::Unavailable)?.scroll_by(step),
     }
     Ok(())
 }

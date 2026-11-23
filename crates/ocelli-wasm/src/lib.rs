@@ -28,6 +28,12 @@
 //! compile `canvas` or `session`.
 //! F-101's session is `session`. `coreAvailable()` in the package stays false
 //! until a built module is loaded.
+//!
+//! F-202 adds `src/remote`, compiled only with `decode-worker`. It stages one
+//! bounded WADO-RS instance body, parses it once, and decodes named frames
+//! into pre-sized sample and facts buffers. The decode-worker build compiles
+//! neither `canvas` nor `session`, so the route mirrors the session's slot
+//! rules rather than linking them.
 
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -36,11 +42,27 @@
 #[cfg(all(target_arch = "wasm32", feature = "render-worker"))]
 mod canvas;
 
+// F-265. Pure future-extent preview belongs only to the render module.
+// The separate video/decode modules do not acquire this export or record.
+#[cfg(all(
+    feature = "render-worker",
+    not(feature = "video-worker"),
+    any(test, target_arch = "wasm32")
+))]
+mod cpu_resize;
+
 // Host clippy does not compile `canvas`, so the label helpers would be dead
 // there. Keep them with `render-worker`, for its tests and for wasm32.
 // `decode-worker` does not link `ocelli-render`.
 #[cfg(all(feature = "render-worker", any(test, target_arch = "wasm32")))]
 mod tier_label;
+
+// F-241. The video source of the video worker, AC21's third module. The
+// pure state machine is testable on the host, the web-sys glue is wasm32
+// only. The render and decode workers compile neither, because the bridge
+// lives in the video worker only.
+#[cfg(all(feature = "video-worker", any(test, target_arch = "wasm32")))]
+mod video;
 
 pub mod panic;
 
@@ -49,6 +71,13 @@ mod session;
 
 #[cfg(feature = "render-worker")]
 pub use session::{FrameMeta, MAX_BULK_BYTES, Session, SessionError};
+
+// F-202. The staged remote decode route. Pure Rust, host-testable without
+// the wasm exports, exactly like the video module's state machine.
+#[cfg(feature = "decode-worker")]
+pub mod remote;
+#[cfg(feature = "decode-worker")]
+mod remote_waveform;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;

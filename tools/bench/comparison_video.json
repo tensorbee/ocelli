@@ -1,0 +1,75 @@
+{
+  "$about": [
+    "The video comparison mode's definitions, fixed now so the story that lands the run cannot move an endpoint. F-241 AC25.",
+    "The mode is --compare-cornerstone --video in tools/bench/run.mjs, and this file is what it reads: the two sides, the two clip workloads and the four metrics with their units, trial counts and cold and warm availability.",
+    "The mode is deliberately NOT a row in subjects.json, for the reason comparison.json's header states: it carries two sides, trials per side, and inputs that exist where the corpus producer ran. It writes no baseline and refuses --compare and --accept.",
+    "Every metric names the viewer.video_playback subject in subjects.json it mirrors, and loadVideoComparison refuses a metric whose unit disagrees with the code's table.",
+    "No figure is recorded here and none ever will be. An identical repeated run produces a new record, because each run is a new observation."
+  ],
+  "sides": ["ocelli", "cornerstone"],
+  "workloads": [
+    {
+      "id": "video-hd",
+      "rule": "the corpus producer's hd benchmark clip: 1920 by 1080 H.264 High 4.1, 300 frames at 30 per second, group of 30"
+    },
+    {
+      "id": "video-sd",
+      "rule": "the corpus producer's sd benchmark clip: 720 by 576, 250 frames at 25 per second, group of 30"
+    }
+  ],
+  "metrics": [
+    {
+      "id": "first_frame",
+      "mirrors": "viewer.video_playback",
+      "unit": "ms",
+      "n": 5,
+      "workloads": ["video-hd", "video-sd"],
+      "cold": { "state": "yes" },
+      "warm": {
+        "state": "unavailable",
+        "reason": "a warm page load measures the browser cache, not either library"
+      },
+      "start": "Ocelli: the page's first POST /file of the clip. cornerstone3D: the video element's src assignment inside setVideoURL",
+      "end": "The physical paint of the video's first frame on the visible canvas: Ocelli's first putImageData commit on the active viewport's canvas after the file post, cornerstone3D's first drawImage of video frame data on the viewport canvas after the src assignment"
+    },
+    {
+      "id": "presented_fps",
+      "mirrors": "viewer.video_playback",
+      "unit": "frames_per_second",
+      "n": 3,
+      "workloads": ["video-hd", "video-sd"],
+      "cold": {
+        "state": "unavailable",
+        "reason": "cine is measured after the first frame"
+      },
+      "warm": { "state": "yes" },
+      "start": "The side's own play entry: Ocelli togglePlay, cornerstone3D VideoViewport play through the page's play control",
+      "end": "Ten seconds later, bounded by the page's pause control. Reports physical frame changes per second against the stream's rate, and the late samples each side's own late signal shows"
+    },
+    {
+      "id": "peak_memory",
+      "mirrors": "viewer.video_playback",
+      "unit": "bytes",
+      "n": 3,
+      "workloads": ["session"],
+      "cold": { "state": "yes" },
+      "warm": { "state": "n/a" },
+      "start": "Session start, before the page loads",
+      "end": "Session end: open the clip, first frame, ten seconds of cine, fifty seeded seeks, in one page per session. The reported peak is the sampled peak of that session's own window from the accepted ps RSS provider, never a whole-lifetime figure"
+    },
+    {
+      "id": "frame_identity",
+      "mirrors": "viewer.video_playback",
+      "unit": "identity_misses",
+      "n": 3,
+      "workloads": ["video-hd", "video-sd"],
+      "cold": {
+        "state": "unavailable",
+        "reason": "the seek battery is measured after the first frame"
+      },
+      "warm": { "state": "yes" },
+      "start": "Each seek: Ocelli showIndex(n), cornerstone3D setFrameNumber(n + 1)",
+      "end": "The visible canvas presents the requested embedded identity, or the bounded wait records the identity it actually shows. The value is the count of misses in the fifty-seek battery, and every miss is recorded with its cause"
+    }
+  ]
+}

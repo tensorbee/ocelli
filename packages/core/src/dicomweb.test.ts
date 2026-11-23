@@ -121,6 +121,26 @@ function optionsWith(
 }
 
 describe("DicomwebClient, DICOM PS3.18 2026c", () => {
+  it("calls a receiver-sensitive browser transport bare in both delivery modes", async () => {
+    const fetcher: typeof fetch = async function (this: unknown, input, init) {
+      expect(this).toBeUndefined();
+      expect(String(input)).toBe("https://example.test/dicomweb/studies");
+      expect(init?.method).toBe("GET");
+      return ok("[]", "application/dicom+json");
+    };
+    const legacy = makeClient(fetcher);
+    await legacy.client.searchStudies();
+    expect(legacy.fixture.commits).toHaveLength(1);
+    const received: ResponseCommit[] = [];
+    const bounded = new DicomwebClient({
+      studiesServiceUrl: "https://example.test/dicomweb/", wadoUriUrl: "https://example.test/wado",
+      fetch: fetcher, maxResponseBytes: 16,
+      receive: async (bytes: Uint8Array, kind: DicomwebResponseKind) => { received.push({ bytes, kind }); },
+    });
+    await bounded.searchStudies();
+    expect(received).toHaveLength(1);
+    expect(Array.from(oneCommit(received).bytes)).toEqual([91, 93]);
+  });
   it("constructs QIDO levels with unique filters, UID lists, and repeated includefield", async () => {
     const urls: string[] = [];
     const fetcher: typeof fetch = async (input) => {

@@ -5,13 +5,45 @@
 //! Image Position Patient gap. PixelSpacing is row then column, so index 0
 //! of `Volume::spacing` is the column step and index 1 is the row step.
 
-use ocelli_cache::DecodedFrame;
+use ocelli_cache::{DecodedFrame, ShapeError, ShapeRejection};
 use ocelli_pixel::{
     ImageDimensions, ImageOrientationPatient, ImagePlane, ImagePositionPatient,
-    PhotometricInterpretation, PixelRepresentation, PixelSpacing, SampleLayout, StoredBits,
-    StoredPixelDescription,
+    PhotometricInterpretation, PixelError, PixelRepresentation, PixelSpacing, SampleLayout,
+    StoredBits, StoredPixelDescription,
 };
 use ocelli_volume::{FrameOfReferenceUid, SliceEvidence, Volume, VolumeCandidate, VolumeError};
+
+/// Why a fixture frame or its attributes were refused, named for the failure
+/// output.
+enum FixtureError {
+    /// A description, layout or plane helper refused its own attributes.
+    Pixel(PixelError),
+    /// The constructor refused the assembled frame.
+    Shape(ShapeError),
+}
+
+// The test harness reads these payloads through Debug. An explicit formatter
+// retains both underlying reasons without a dead-code lint allowance.
+impl core::fmt::Debug for FixtureError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Pixel(error) => f.debug_tuple("Pixel").field(error).finish(),
+            Self::Shape(error) => f.debug_tuple("Shape").field(error).finish(),
+        }
+    }
+}
+
+impl From<PixelError> for FixtureError {
+    fn from(error: PixelError) -> Self {
+        Self::Pixel(error)
+    }
+}
+
+impl From<ShapeRejection> for FixtureError {
+    fn from(rejection: ShapeRejection) -> Self {
+        Self::Shape(rejection.error)
+    }
+}
 
 fn frame(
     position: [f64; 3],
@@ -19,7 +51,7 @@ fn frame(
     column_cosine: [f64; 3],
     spacing: [f64; 2],
     samples: Vec<u8>,
-) -> Result<DecodedFrame, ocelli_pixel::PixelError> {
+) -> Result<DecodedFrame, FixtureError> {
     let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)?;
     let bits = StoredBits::new(8, 8, 7, PixelRepresentation::Unsigned)?;
     let dimensions = ImageDimensions::new(2, 2)?;
@@ -30,7 +62,7 @@ fn frame(
         PixelSpacing::new(spacing[0], spacing[1])?,
         dimensions,
     )?;
-    Ok(DecodedFrame::new(description, plane, samples))
+    Ok(DecodedFrame::new(description, plane, samples)?)
 }
 
 fn candidate(
@@ -46,7 +78,7 @@ fn candidate(
     )
 }
 
-fn axial_stack() -> Result<VolumeCandidate, ocelli_pixel::PixelError> {
+fn axial_stack() -> Result<VolumeCandidate, FixtureError> {
     // Arrival order is z = 6, 0, 3. Projected order is z = 0, 3, 6.
     // Row spacing 0.5 multiplies the column cosine. Column spacing 1.0
     // multiplies the row cosine. The gap is 3, not a tag of 5.
@@ -77,7 +109,7 @@ fn axial_stack() -> Result<VolumeCandidate, ocelli_pixel::PixelError> {
 }
 
 #[test]
-fn construct_places_samples_in_projected_order() -> Result<(), ocelli_pixel::PixelError> {
+fn construct_places_samples_in_projected_order() -> Result<(), FixtureError> {
     let volume = Volume::construct(axial_stack()?);
     assert!(volume.is_ok());
     let Ok(volume) = volume else {
@@ -110,7 +142,7 @@ fn construct_places_samples_in_projected_order() -> Result<(), ocelli_pixel::Pix
 }
 
 #[test]
-fn construct_sorts_oblique_stack_by_projection() -> Result<(), ocelli_pixel::PixelError> {
+fn construct_sorts_oblique_stack_by_projection() -> Result<(), FixtureError> {
     // Row (1, 0, 0) cross column (0, -0.6, -0.8) is (0, 0.8, -0.6).
     // A 3 mm step is (0, 2.4, -1.8). Arrival order is k = 2, 1, 0.
     // Ascending z is that same arrival order, so a z sort would place
@@ -160,7 +192,7 @@ fn construct_sorts_oblique_stack_by_projection() -> Result<(), ocelli_pixel::Pix
 }
 
 #[test]
-fn construct_spacing_is_the_projected_gap() -> Result<(), ocelli_pixel::PixelError> {
+fn construct_spacing_is_the_projected_gap() -> Result<(), FixtureError> {
     // Positions 0, 3, 6. A Spacing Between Slices tag would say 5.0, and
     // these frames carry no such tag, so a tag reader cannot pass.
     let mut frames = Vec::new();
@@ -183,7 +215,7 @@ fn construct_spacing_is_the_projected_gap() -> Result<(), ocelli_pixel::PixelErr
 }
 
 #[test]
-fn construct_spacing_follows_a_four_millimetre_gap() -> Result<(), ocelli_pixel::PixelError> {
+fn construct_spacing_follows_a_four_millimetre_gap() -> Result<(), FixtureError> {
     // Arrivals at z = 10, 2, 6. The projected gap is 4 mm, so a writer that
     // forces spacing[2] to 3 cannot pass. The bytes inside each slice differ,
     // so repeating the first byte cannot pass either. Row 0.7, column 1.3.
@@ -243,7 +275,7 @@ fn construct_spacing_follows_a_four_millimetre_gap() -> Result<(), ocelli_pixel:
 }
 
 #[test]
-fn construct_refuses_shear() -> Result<(), ocelli_pixel::PixelError> {
+fn construct_refuses_shear() -> Result<(), FixtureError> {
     // The second position steps 3 along the normal and 5 laterally.
     // No tilt tag exists on a decoded frame, so only the geometry can refuse.
     let frames = vec![
@@ -270,7 +302,7 @@ fn construct_refuses_shear() -> Result<(), ocelli_pixel::PixelError> {
 }
 
 #[test]
-fn construct_refuses_non_uniform_spacing() -> Result<(), ocelli_pixel::PixelError> {
+fn construct_refuses_non_uniform_spacing() -> Result<(), FixtureError> {
     let mut frames = Vec::new();
     for z in [0.0, 3.0, 6.0, 13.0, 16.0] {
         frames.push(frame(
@@ -295,7 +327,7 @@ fn construct_refuses_non_uniform_spacing() -> Result<(), ocelli_pixel::PixelErro
 }
 
 #[test]
-fn construct_refuses_duplicate_and_singleton() -> Result<(), ocelli_pixel::PixelError> {
+fn construct_refuses_duplicate_and_singleton() -> Result<(), FixtureError> {
     let mut frames = Vec::new();
     for z in [0.0, 3.0, 3.0] {
         frames.push(frame(
@@ -325,7 +357,17 @@ fn construct_refuses_duplicate_and_singleton() -> Result<(), ocelli_pixel::Pixel
 }
 
 #[test]
-fn construct_refuses_a_short_slice() -> Result<(), ocelli_pixel::PixelError> {
+fn construct_refuses_a_short_slice() -> Result<(), FixtureError> {
+    // F-279: the checked constructor refuses a disagreeing buffer before any
+    // volume exists, so a short slice can no longer be built as a frame.
+    // The reachable SliceSizeMismatch is a direct place of a wrong-length
+    // slice through the public place, which checks the length before it
+    // writes. The decoder's internal SliceSizeMismatch branches are
+    // unreachable through this typed route: the constructor refuses a frame
+    // whose buffer disagrees with its description, prepare refuses
+    // InconsistentDimensions when frames disagree, and place checks the
+    // length before writing, so the store only ever holds slices of the
+    // grid's own length.
     let frames = vec![
         frame(
             [0.0, 0.0, 0.0],
@@ -339,11 +381,16 @@ fn construct_refuses_a_short_slice() -> Result<(), ocelli_pixel::PixelError> {
             [1.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [1.0, 1.0],
-            vec![2, 2, 2],
+            vec![2, 2, 2, 2],
         )?,
     ];
+    let volume = Volume::construct(candidate([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], frames));
+    assert!(volume.is_ok());
+    let Ok(mut volume) = volume else {
+        unreachable!("two agreeing slices with one spacing construct")
+    };
     assert_eq!(
-        Volume::construct(candidate([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], frames)),
+        volume.place(0, &[2, 2, 2]),
         Err(VolumeError::SliceSizeMismatch {
             expected: 4,
             actual: 3,
@@ -353,7 +400,7 @@ fn construct_refuses_a_short_slice() -> Result<(), ocelli_pixel::PixelError> {
 }
 
 #[test]
-fn assemble_stays_cleared_when_construct_fills() -> Result<(), ocelli_pixel::PixelError> {
+fn assemble_stays_cleared_when_construct_fills() -> Result<(), FixtureError> {
     let assembled = Volume::assemble(axial_stack()?);
     assert!(assembled.is_ok());
     let Ok(assembled) = assembled else {
@@ -373,7 +420,7 @@ fn assemble_stays_cleared_when_construct_fills() -> Result<(), ocelli_pixel::Pix
 }
 
 #[test]
-fn construct_refuses_a_multi_sample_layout() -> Result<(), ocelli_pixel::PixelError> {
+fn construct_refuses_a_multi_sample_layout() -> Result<(), FixtureError> {
     let layout = SampleLayout::new(
         3,
         PhotometricInterpretation::Rgb,
@@ -389,7 +436,7 @@ fn construct_refuses_a_multi_sample_layout() -> Result<(), ocelli_pixel::PixelEr
             PixelSpacing::new(1.0, 1.0)?,
             ImageDimensions::new(3, 4)?,
         )?;
-        frames.push(DecodedFrame::new(description, plane, vec![0_u8; 36]));
+        frames.push(DecodedFrame::new(description, plane, vec![0_u8; 36])?);
     }
     assert_eq!(
         Volume::construct(candidate([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], frames)),

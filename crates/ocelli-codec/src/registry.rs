@@ -14,9 +14,15 @@ use std::{
 
 /// Transfer Syntax UIDs covered by the repository's codec surface.
 ///
-/// These nineteen UIDs are the PS3.5 Annex A membership this catalogue carries,
-/// together with the corpus manifest. Membership means the syntax is known. It
-/// does not mean a decoder is registered or that this build can decode it.
+/// These UIDs are the PS3.5 Annex A membership this catalogue carries,
+/// together with the corpus manifest and the sixteen video syntaxes of
+/// PS3.6 Table A-1. Membership means the syntax is known. It does not mean a
+/// decoder is registered or that this build can decode it.
+///
+/// The sixteen video syntaxes are known and refused by [`Registry::decode`]
+/// with [`CodecError::StreamSyntax`]: a video frame depends on earlier frames
+/// of its group of pictures, so no frame of one decodes alone, PS3.5 8.2.
+/// They are served through the stream interface instead.
 pub const KNOWN_TRANSFER_SYNTAXES: &[&str] = &[
     "1.2.840.10008.1.2",
     "1.2.840.10008.1.2.1",
@@ -37,7 +43,44 @@ pub const KNOWN_TRANSFER_SYNTAXES: &[&str] = &[
     "1.2.840.10008.1.2.4.110",
     "1.2.840.10008.1.2.4.111",
     "1.2.840.10008.1.2.4.112",
+    // PS3.6 Table A-1, read at dicom.nema.org on 2026-11-07. MPEG-2 MP@ML
+    // and MP@HL, the five H.264 profiles and their fragmentable forms, and
+    // HEVC Main and Main 10. HEVC has no fragmentable form.
+    "1.2.840.10008.1.2.4.100",
+    "1.2.840.10008.1.2.4.100.1",
+    "1.2.840.10008.1.2.4.101",
+    "1.2.840.10008.1.2.4.101.1",
+    "1.2.840.10008.1.2.4.102",
+    "1.2.840.10008.1.2.4.102.1",
+    "1.2.840.10008.1.2.4.103",
+    "1.2.840.10008.1.2.4.103.1",
+    "1.2.840.10008.1.2.4.104",
+    "1.2.840.10008.1.2.4.104.1",
+    "1.2.840.10008.1.2.4.105",
+    "1.2.840.10008.1.2.4.105.1",
+    "1.2.840.10008.1.2.4.106",
+    "1.2.840.10008.1.2.4.106.1",
+    "1.2.840.10008.1.2.4.107",
+    "1.2.840.10008.1.2.4.108",
 ];
+
+/// The video transfer syntaxes, PS3.6 Table A-1, are carried by
+/// [`crate::video::codec_for_transfer_syntax`], which the capability and
+/// refusal paths below consult. A build without the `video` feature has no
+/// stream route, so no UID is a video one there and the same callers report
+/// the plain capability instead.
+///
+/// The membership is that mapping's, so the capability table and the stream
+/// route cannot disagree.
+#[cfg(feature = "video")]
+fn is_video_transfer_syntax(transfer_syntax: &str) -> bool {
+    crate::video::codec_for_transfer_syntax(transfer_syntax).is_some()
+}
+
+#[cfg(not(feature = "video"))]
+fn is_video_transfer_syntax(_transfer_syntax: &str) -> bool {
+    false
+}
 
 /// Whether a transfer syntax is usable by this registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,6 +89,10 @@ pub enum Capability {
     Available,
     /// The UID is known but no decoder is registered in this build.
     KnownUnavailable,
+    /// The UID is a video transfer syntax, PS3.6 Table A-1. It is refused by
+    /// [`Registry::decode`] and served through the stream interface, because
+    /// no frame of a video decodes alone, PS3.5 8.2.
+    Stream,
     /// The UID is outside this registry's explicit catalogue.
     Unknown,
 }
@@ -367,6 +414,9 @@ pub enum CodecError {
     UnsupportedPixelFormat,
     /// A concrete decoder failed.
     DecoderFailure,
+    /// The requested syntax is a video stream, PS3.6 Table A-1, which no
+    /// single frame decodes. The stream interface owns it.
+    StreamSyntax,
     /// A JPEG-LS preset parameter this decoder does not apply.
     UnsupportedPreset(JpegLsPreset),
 }
@@ -382,6 +432,10 @@ impl fmt::Display for CodecError {
             Self::FrameMismatch => "encoded frame does not match its DICOM description",
             Self::UnsupportedPixelFormat => "decoder output pixel format is unsupported",
             Self::DecoderFailure => "registered DICOM decoder failed",
+            Self::StreamSyntax => {
+                "the transfer syntax is a video stream, which decodes through \
+                 the stream interface and never as one frame"
+            }
             Self::UnsupportedPreset(preset) => {
                 return write!(
                     formatter,
@@ -455,6 +509,9 @@ pub enum RegistryError {
     RepeatedTransferSyntax { uid: &'static str },
     /// The decoder claimed a UID outside the registry's known catalogue.
     UnknownTransferSyntax { uid: &'static str },
+    /// The decoder claimed a video transfer syntax, which no frame decoder
+    /// can serve and the stream interface owns.
+    StreamTransferSyntax { uid: &'static str },
     /// Another decoder is already registered for the UID.
     AlreadyRegistered { uid: &'static str },
 }
@@ -469,6 +526,10 @@ impl fmt::Display for RegistryError {
             }
             Self::UnknownTransferSyntax { .. } => {
                 "decoder declares a transfer syntax outside the known catalogue"
+            }
+            Self::StreamTransferSyntax { .. } => {
+                "decoder declares a video transfer syntax, which decodes \
+                 through the stream interface and registers no frame decoder"
             }
             Self::AlreadyRegistered { .. } => {
                 "a decoder is already registered for the transfer syntax"
@@ -521,9 +582,15 @@ impl Registry {
     }
 
     /// Report exact-UID capability without assuming a common syntax.
+    ///
+    /// A video transfer syntax reports [`Capability::Stream`] whether or not
+    /// anything is registered, so a caller of [`Self::decode`] can name the
+    /// refusal before it happens.
     #[must_use]
     pub fn capability(&self, transfer_syntax: &str) -> Capability {
-        if self.by_ts.contains_key(transfer_syntax) {
+        if is_video_transfer_syntax(transfer_syntax) {
+            Capability::Stream
+        } else if self.by_ts.contains_key(transfer_syntax) {
             Capability::Available
         } else if self.known.contains(transfer_syntax) {
             Capability::KnownUnavailable
@@ -560,6 +627,9 @@ impl Registry {
             if !self.known.contains(uid) {
                 return Err(RegistryError::UnknownTransferSyntax { uid });
             }
+            if is_video_transfer_syntax(uid) {
+                return Err(RegistryError::StreamTransferSyntax { uid });
+            }
             if self.by_ts.contains_key(uid) {
                 return Err(RegistryError::AlreadyRegistered { uid });
             }
@@ -575,9 +645,12 @@ impl Registry {
     ///
     /// # Errors
     ///
-    /// Returns distinct errors for an unknown syntax and a known syntax with
-    /// no decoder in this build.
+    /// Returns distinct errors for a video syntax, an unknown syntax and a
+    /// known syntax with no decoder in this build.
     pub fn decoder(&self, transfer_syntax: &str) -> Result<&dyn Decoder, CodecError> {
+        if is_video_transfer_syntax(transfer_syntax) {
+            return Err(CodecError::StreamSyntax);
+        }
         if let Some(decoder) = self.by_ts.get(transfer_syntax) {
             return Ok(decoder.as_ref());
         }

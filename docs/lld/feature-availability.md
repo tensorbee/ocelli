@@ -1,7 +1,7 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245
-**Last updated:** 2026-11-11
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265
+**Last updated:** 2026-11-23
 
 The contract every tier-gated feature declares, and the distinction between a
 working primary path, a declared fallback and an unavailable feature. This is
@@ -30,11 +30,16 @@ of any of them.
 | `DeviceState` and `GpuContext::recover` | F-037 in `ocelli-render` | A lost device is an OBSERVED state rather than a later call failing, so a feature can report unavailable for the right reason while a rebuild is pending |
 | `VoiParams::from_chain` | F-041 in `ocelli-render` | The first feature-level refusal of this shape: a chain driven by a Modality LUT Sequence or a VOI LUT Sequence has no HLD section 18.4 uniform to be expressed in, so the GPU path is `Unavailable` and tier C is `Available` through `LutChain::map_into`. The two error variants name WHICH stage, because a caller reporting the feature unavailable has to say |
 | `CpuRaster` | F-X003 in `ocelli-render` | Tier C stack drawing. Monochrome uses `LutChain` and the preset tables. Palette and RGB use `ColorTransform` for a supported space. The native CPU colour path supports F-240's matrix/TRC ICC subset. `RenderGraph::new` still returns `TierCUnavailable`. Representative-host interactive and idle acceptance remains unmeasured |
+| Overlay planes and display shutters | F-193 and F-247 in `ocelli-dicom`, `ocelli-pixel` and `ocelli-render` | The reader and the frame's display mask are tier-independent. The mask applies after the whole LUT chain through the same CPU raster and the same preview post-pass on tiers A, B and C, so the answer is identical and there is no GPU mask pass. The remote route exists and applies no shutter or overlay yet, and F-247's remote half is carried to S49. cornerstone3D 5.8.2 parses the overlay plane module as metadata and draws neither overlays nor shutters, which is a named divergence and not a parity claim. The six viewer subjects of `tools/bench/subjects.json` are not yet re-measured after the decode and render paths changed, so the before-and-after bench rows stay open until an idle-host run |
 | `RenderGraph::show_fusion` | F-056 in `ocelli-render` | Two volumes that share a frame of reference. Tier A and tier B draw them when a preserving float sample format and the `Rgba16Float` window target can be bound. Otherwise the bind returns `FusionError::Unavailable` and writes no CPU image. Tier C returns `FusionError::TierCUnavailable` before a sample is read and writes no CPU image |
 | Volume ray `VOLUME_3D` | F-X005 in `ocelli-render` | Tier A and tier B run the existing fragment ray. Tier C returns `TierCUnavailable` from `volume_ray_admission` before a sample is read and writes no colour buffer. There is no CPU ray |
 | CPU MPR `present_cpu_plane` | F-X004 in `ocelli-render` | Tier C copies `Volume::reslice` and `Volume::reslice_oblique` samples into `CpuRaster`. An absent sample or a raster refusal writes nothing. Tier A and tier B stay on `present_plane`. A linear stack mode is refused before the plane is read and is not drawn as nearest. Selecting linear after a nearest orthographic upload is refused, the mode stays nearest, and the lane is not written. There is no second interpolant and no CPU ray. A missing SIMD measurement is not a passed timing row |
 | Composite `SegOverlay` | F-063, F-064, F-065 and F-066 in `ocelli-seg` and `ocelli-render` | Tier A and tier B upload `present_labelmap`, `present_contour` or `present_surface` bytes and a copy shader draws them. The viewport stores one representation. A new overlay starts as labelmap. A mismatch uploads nothing. Tier C is those presenters and the enum. `show_labelmap`, `show_contour`, `show_surface` and `RenderGraph::new` return unavailable before a GPU image. The contour stroke does not fill and it keeps the LUT alpha. The surface covers pixel centres and keeps the LUT alpha |
 | Labelmap edge projection | F-067 in `ocelli-seg` and `ocelli-render` | Tier A and tier B compile `SegOverlay` plus `LabelmapEdgeProjection` on the existing labelmap copy shader. `show_labelmap` uploads outline without fill. `intersect_contour` runs on every tier and cuts one contour by a patient Z plane. Tier C `show_labelmap` returns unavailable before the grid is read. Slab, volume and stack have no edge body and do not draw composite in its place. `show_contour` and `show_surface` return unavailable for this blend |
+
+Metadata compare and copy are attribute-only workflows. They read no
+pixels, so the tier makes no difference to them, and they are available
+identically on every tier.
 
 The detailed resolver and evidence rules remain in
 [tier-resolution.md](tier-resolution.md). This file begins after that one
@@ -192,12 +197,38 @@ The F-245 DICOMweb source path declares the same answer in every tier. QIDO
 search, the WADO-RS instance fetch, bounded Part 10 UID reading and staging
 run identically on the native parser in tier A, tier B and tier C, because the
 path adds no pixel, geometry or render arithmetic and resolves no adapter.
-Remote display is `Unavailable` in all three tiers until F-202, and the fixed
-product status says so rather than showing a substitute. The existing local
+Remote display is integrated through F-202's remote route in all three
+tiers, and its acceptance is carried with F-202 to S49. The existing local
 render path is unchanged, so its tier rows are whatever they were before this
 story. No GPU fallback is introduced and no claim is made about unrunnable
 hardware. The viewer's configured `connect-src` is an origin policy question,
 not a tier question, and it is identical in every tier.
+
+F-263 phase 1's measurement controls declare the same answer in every tier.
+The circle ROI, height, spline ROI, livewire contour, ETDRS grid and drag
+probe tools, and the saved kinds they add, run in the native process over
+`ocelli-geom` and the held frame, so they resolve no adapter and are
+available identically on tier A, tier B and tier C. The named unavailable
+and refused answers: the plain angle's save is refused by name until a
+cited plain angle code exists, the ETDRS grid and the drag probe are not
+saved, spline and livewire save their evaluated ring and reload as freeform
+marks, the B-spline refuses control point add and delete, and the
+bidirectional group's withheld ruling stands, so on an image whose patient
+spacing gate withholds the axes no group is written and the mark is counted
+unsaved. The livewire cost follows the reference's rules. The P1-AC4 node
+comparison against the pinned LivewireScissors was run and recorded in
+`geometry.md`, and the queue and snapped-anchor divergence stays named, D14,
+not measured.
+
+The F-265 waveform route declares the same answer in every tier. The local
+route reads and calibrates in the native process and draws on the page's 2D
+canvas. The remote route, which waited on F-202 and is delivered, stages the
+WFM1 record through the decode worker and draws the same way in the render
+worker. Neither path resolves an adapter, requests a GPU device or runs a
+compute shader, so ECG display is available on tier A, tier B and tier C
+alike, and the GPU-less CI browser job draws the same traces as an equipped
+host. A waveform that the reader refuses is a named `waveform-` refusal,
+not a tier answer.
 
 ## What this contract does not build
 

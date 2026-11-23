@@ -13,7 +13,7 @@
 use dicom_core::Tag;
 use ocelli_core::{Index, Pt, Stored, exact_f32_integer};
 use ocelli_dicom::{
-    DefaultDicomObject, MetadataSet, MultiframeMetadata, PaddingRange, read_padding,
+    DefaultDicomObject, MetadataSet, MultiframeMetadata, PaddingRange, read_padding, resolved_text,
 };
 use ocelli_pixel::{
     ImageDimensions, ModalityTransform, PixelRepresentation, StoredPixelDescription,
@@ -22,7 +22,7 @@ use ocelli_viewport::view::f32_from_f64;
 
 use crate::preview::{
     HeldFrame, MODALITY, PIXEL_VALUE_TRANSFORMATION, PreviewError, decode_held, json_string,
-    optional_text, push_field, resolved_text,
+    optional_text, push_field,
 };
 
 const RESCALE_TYPE: Tag = Tag(0x0028, 0x1054);
@@ -416,10 +416,11 @@ fn cell_index(coordinate: f64, extent: u32) -> Option<u32> {
 /// extended from its sign bit, the High Bit, which C.7.6.3.3 makes
 /// `BitsStored - 1`.
 pub(crate) fn stored_at(held: &HeldFrame, column: u32, row: u32) -> Result<Stored, PreviewError> {
+    let packed = held.packed()?;
     let width = usize::try_from(held.width).map_err(|_| PreviewError::Attribute)?;
     let column = usize::try_from(column).map_err(|_| PreviewError::Point)?;
     let row = usize::try_from(row).map_err(|_| PreviewError::Point)?;
-    let bytes_per_sample = usize::from(held.description.bits.bits_allocated() / 8);
+    let bytes_per_sample = usize::from(packed.description.bits.bits_allocated() / 8);
     if bytes_per_sample == 0 {
         return Err(PreviewError::Attribute);
     }
@@ -431,12 +432,13 @@ pub(crate) fn stored_at(held: &HeldFrame, column: u32, row: u32) -> Result<Store
     let end = start
         .checked_add(bytes_per_sample)
         .ok_or(PreviewError::Decode)?;
-    let container = held.samples.get(start..end).ok_or(PreviewError::Decode)?;
+    let container = packed.samples.get(start..end).ok_or(PreviewError::Decode)?;
     let one = ImageDimensions::new(1, 1).map_err(|_| PreviewError::Attribute)?;
-    let single = StoredPixelDescription::new(one, held.description.layout, held.description.bits);
+    let single =
+        StoredPixelDescription::new(one, packed.description.layout, packed.description.bits);
     let mut out = [Stored(0.0)];
     single
-        .unpack(container, held.byte_order, &mut out)
+        .unpack(container, packed.byte_order, &mut out)
         .map_err(|_| PreviewError::Decode)?;
     let [stored] = out;
     Ok(stored)

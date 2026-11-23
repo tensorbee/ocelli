@@ -1,7 +1,7 @@
 # Build targets
 
-**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204
-**Last updated:** 2026-11-13
+**F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265
+**Last updated:** 2026-11-23
 
 The wasm build pipeline, the size budget, and the invariants that keep the
 core target-agnostic. This describes what the code does today.
@@ -65,7 +65,7 @@ is a different number.
 
 `crates/ocelli-wasm/pkg/` is generated and gitignored.
 
-When the pkg is PRESENT, the build uses a decoded /@fs specifier during Rollup compilation and Rollup rewrites it into a bundled emitted chunk. The story's promise is narrowed to no checkout-root or /@fs reach in any emitted file: the viewer build check refuses a PRESENT dist whose emitted files spell the temporary build base or the real checkout root, raw or URL-encoded, matched as a path prefix with a boundary, or carry the standalone /@fs marker. The boundary is byte-level. A root preceded by relative dots, the `.` and `..` segments a sourcemap's relative sources spell through the symlinked packages, is a left boundary. A root glued to a host name's last letter or digit, as in an `http://localhost:5173/...` or `file://localhost/...` spelling of the checkout, is accepted rather than refused: bytes alone cannot tell that host prefix from the github URL name the boundary must not fire on. It bans no other absolute path. The check builds with the stand-in pkg and never scans the real `ocelli_wasm_bg.wasm`, which carries Rust panic location strings with absolute cargo registry paths under the builder home directory. F-281 removes those registry paths. When ABSENT, the build keeps the encoded /@fs specifier as an external runtime import. Dev uses the encoded URL in both states. Dev fs.allow is the decoded checkout root. A rejected import or default-init failure leaves core not built.
+When the pkg is PRESENT, the build uses a decoded /@fs specifier during Rollup compilation and Rollup rewrites it into a bundled emitted chunk. The story's promise is narrowed to no checkout-root or /@fs reach in any emitted file: the viewer build check refuses a PRESENT dist whose emitted files spell the temporary build base or the real checkout root, raw or URL-encoded, matched as a path prefix with a boundary, or carry the standalone /@fs marker. The boundary is byte-level. A root preceded by relative dots, the `.` and `..` segments a sourcemap's relative sources spell through the symlinked packages, is a left boundary. A root glued to a host name's last letter or digit, as in an `http://localhost:5173/...` or `file://localhost/...` spelling of the checkout, is accepted rather than refused: bytes alone cannot tell that host prefix from the github URL name the boundary must not fire on. It bans no other absolute path. The viewer check builds with the stand-in pkg and does not inspect the real `ocelli_wasm_bg.wasm`. The separate wasm package scan below checks the real module and its generated files for literal builder prefixes. Rust panic locations retain canonical `/cargo`, `/checkout` and `/rustc/<commit>` paths. When ABSENT, the build keeps the encoded /@fs specifier as an external runtime import. Dev uses the encoded URL in both states. Dev fs.allow is the decoded checkout root. A rejected import or default-init failure leaves core not built.
 
 `bin/ocelli.sh wasm-decode` builds the same crate with
 `--no-default-features --features decode-worker` into
@@ -74,8 +74,87 @@ module does not depend on `ocelli-render`, `ocelli-viewport` or `wgpu`.
 `eslint.config.js` ignores `**/pkg/**` and `**/pkg-decode/**`. Both are
 generated wasm-bindgen glue, and the floor lint walks the tree.
 `ci/wasm-decode-size.json` records its measured size and is not the render
-budget. The default feature is `render-worker`. `canvas` and `session`
+budget. The recorded size has re-baselined twice since F-110's 16455-byte
+first measurement: F-202's approved decode-worker edges took it to 2204235
+bytes, measured on 2026-11-20, and F-249's metadata walk took it to the
+recorded 2410896 bytes, measured on 2026-11-21. F-265's waveform stages add
+the two decode exports `waveform_staged` and `waveform_ptr`, which hand the
+staged WFM1 record's length and pointer to the decode worker, and the
+reader and writer they link are F-202's `ocelli-dicom` edge, so they add no
+crate to the recorded graph. Those edges reach
+`ocelli-dicom`, `ocelli-codec` and the image codecs, inside D-35's recorded
+allowlist, which `scripts/decode_graph_check.py` holds each wasm module's
+graph to. The default feature is `render-worker`. `canvas` and `session`
 compile only with that feature.
+
+F-265 adds the viewer's `POST /waveform` route beside `POST /preview`. It
+takes a raw Part 10 body or an `X-Ocelli-File` id, never both, reads the
+instance through `ocelli-dicom`'s waveform reader, and answers the WFM1
+record `packages/core/src/waveform.ts` parses. The route shares the preview
+route's body home and native decode schedule, so a waveform body waits on
+the same decode scheduler slot as a preview, one of the two decode workers,
+and a busy server answers the same 503.
+The page loads the shared parser through `GET /lib/ocelli-core/waveform.js`,
+whose `LIBRARY_FILES` closure in `examples/folder-viewer/src/serve.rs`
+gains the `waveform` entry, updated together with the `packages/core/src`
+export per that constant's own test.
+
+### Builder paths and publication
+
+`wasm_remap_config` supplies one target-specific TOML array through
+`--config target.wasm32-unknown-unknown.rustflags=[...]` to the five current
+wasm-pack callers: `wasm`, `wasm-decode`, `wasm-video`, `wasm-mpeg2` and
+`gate panic`. Its ordered
+`--remap-path-prefix` arguments map the logical checkout, and its physical
+spelling when different, to `/checkout`, the whole cargo home to `/cargo`,
+and rustc's source tree to `/rustc/<commit>`. Cargo and rustc prefixes come
+last because the last matching remap wins. Paths containing spaces remain
+single compiler arguments. Source identities are resolved to reject root
+or replacement namespaces without changing the literal remap spellings.
+An uncreated cargo home is accepted. Unusable TOML path characters and an
+unavailable rustc identity refuse before compilation.
+
+`RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` refuse even when set to empty,
+because Cargo gives them precedence over this target configuration.
+Target-scoped and `CARGO_BUILD_RUSTFLAGS` settings remain allowed. No remap
+is installed in workspace configuration or exported to native builds.
+The fresh native compilation proof observed actual rustc invocations
+without a remap flag. Panic records retain their source suffix, line and
+column under the canonical namespace.
+
+`scripts/pin_and_size_check.py --scan-wasm-paths` discovers every `pkg*`
+directory beneath `crates/ocelli-wasm` that contains a recursive `.wasm`
+file and scans every file in each discovered directory. Render `pkg` and
+`pkg-decode` outputs are required. The video build arm has landed as
+`bin/ocelli.sh wasm-video`, which calls the shared remap helper, builds
+`pkg-video` with the video-worker feature and is judged against its
+recorded video size record, and the lazy MPEG-2 arm has landed as
+`bin/ocelli.sh wasm-mpeg2`, which builds `pkg-mpeg2` the same way against
+its own record. Both outputs are optional: they are scanned when present
+and quiet when absent, but a present `pkg-video` or `pkg-mpeg2` directory
+without a `.wasm` is refused by name and names the build arm to run
+first, never passed over quietly. The operator's separate lazy video
+module decision remains in force.
+
+The current package contract refuses configured and resolved HOME and
+cargo-home spellings, known rustc-source and checkout prefixes, and the generic
+`.cargo/registry` and `.rustup/toolchains` markers. Ordinary text uses the
+literal path-boundary matcher shared with `viewer_build_check.py`. Binary
+WASM strings need no left delimiter and retain the right name boundary,
+so packed prefixes refuse while longer names remain valid. This literal
+policy does not decode percent-encoded URLs or JSON-escaped paths and is
+not a claim to remove every absolute path. Scan-only mode needs no build
+toolchain or vendor checks. Missing rustc omits only the sysroot pattern
+and names that omission, while the other patterns remain active.
+
+`--with-size` appends path, ceiling and licence failures. `--accept-size`
+refuses a leak before rewriting its measurement. The real package stage
+scans after both builds and before removing or copying `dist`.
+`release_wasm.py` scans the cold checkout after building and before hashing,
+with `PWD` set to that checkout for both builds and the scan. Release
+preflight retains redistribution validation first and runs scan-only
+separately. These checks refuse publication of leaking artifacts, including
+artifacts made outside the wrapper.
 
 ### The generated package carries both licence grants
 
@@ -116,7 +195,10 @@ F-101 adds `alloc`, `bulk_ticket`, `release_bulk`, `apply_commands`,
 `commit_frame`, `configure_stack`, `commit_selected_frame`, `copy_state`,
 `drain_events` and `ring_capacity` on wasm32, plus the CPU canvas set
 `bindCpuCanvas`, `resizeCpuCanvas`, `publishCpuCanvas`, `publishCpuColor` and
-`publishCpuInteraction`. F-198 adds `resolvedTier`. F-231 adds the session
+`publishCpuInteraction`. F-265 adds the private render-only
+`previewCpuCanvasResize`, returning a fixed8-byte future extent pointer without
+changing a session or canvas. The separate video and decode builds omit it.
+F-198 adds `resolvedTier`. F-231 adds the session
 frame cache's seven, `set_frame_budget`, `commit_cached_frame`,
 `frame_resident`, `show_resident`, `release_series`, `request_frame_pressure`
 and `content_id`, every one in `session.rs`'s `mod bind` and returning a
@@ -449,6 +531,25 @@ native and `wasm32-unknown-unknown`. The shipped result contains only a
 `Transform<Index, World>` after conversion to DICOM LPS. `wasm-bindgen`
 remains absent from `ocelli-dicom`.
 
+### F-242 AC12: the Rust MPEG-2 decoder adds no dependency
+
+Measured 2026-11-22 with cargo 1.97.1, `cargo tree -e normal --prefix none`,
+crate names deduplicated, for `ocelli-codec`, `ocelli-native`, and
+`ocelli-wasm` on `wasm32-unknown-unknown` with all features. The baseline is
+the S48 composition tree 604ea598, which carries F-202's approved
+decode-worker edges and F-242 through slice 4a. The F-242 tip is tree
+b87186f4, all decoder slices through the session.
+
+`ocelli-codec` names 42 crates at the baseline and 42 at the tip, added none.
+`ocelli-native` names 72 at committed HEAD 6134e92e and 72 at the tip, added
+none. `ocelli-wasm` on `wasm32-unknown-unknown` with `--all-features` names
+134 at the baseline and 134 at the tip, added none. Against committed HEAD
+6134e92e the wasm set is 76 crates, and the 58 more are F-202's decode-worker
+edges (`ocelli-dicom`, dicom-rs, the image codecs), which F-202's own record
+covers, not F-242.
+
+No crate was added.
+
 ## The size budget
 
 `ci/wasm-size-budget.json` holds a recorded measurement and a 5% tolerance.
@@ -458,18 +559,18 @@ first measurement would be either meaningless or immediately wrong.
 
 **First measurement: 14,104 bytes**, on 2026-09-04.
 
-**Current baseline: 2,151,196 bytes**, re-baselined by F-050 on 2026-10-27.
-`bin/ocelli.sh wasm` measured `crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm` at
-that size, 2.05 MiB. The previous recorded baseline was 1,999,061 bytes, from
-F-039 on 2026-10-18. The delta against that recorded number is 152,135 bytes.
-`ci/wasm-size-budget.json` carries the same from, to and cause. F-039's own
-record stays in that file under `previous`.
+**Current baseline: 2,207,285 bytes**, measured for F-281 with rustc 1.97.1,
+wasm-pack 0.15.0 and wasm-opt 125. The unchanged 5 percent tolerance gives
+a 2,317,649 byte ceiling. The reviewed implementation's actual release
+rebuilds preserve the same artifact bytes after the path-identity repairs.
 
-**What the delta is** is `serde_json` entering the shipped module. F-050 stores
-the camera inputs, the display area and the presentation as JSON. The operator
-chose that record on 2026-10-27. F-039 remains the first edge from
-`ocelli-wasm` to `ocelli-render`, which pulled in wgpu and Naga and moved the
-budget from 16,388 bytes to 1,999,061.
+The render record's total growth from F-050's 2,151,196 bytes is 56,089.
+On the same implementation base, accumulated tree growth contributes
+60,629 bytes and the target-only remap removes 4,540 bytes. The recorded
+commit range identifies the tree growth without assigning per-commit
+byte costs. The full F-050 and F-039 records remain under `previous` in
+`ci/wasm-size-budget.json`. No cold-start observation was acquired, so
+these size measurements do not close A4.
 
 F-110 measured the same render artefact at 2,171,133 bytes on 2026-11-03.
 That is inside the 5 percent ceiling of the 2,151,196 byte baseline, so the
@@ -905,6 +1006,107 @@ unchanged browser command with required OS permission passed. Those are
 checker/setup diagnostics, not product failures. Source and physical index
 remained unchanged throughout.
 
+### F-241: the third module, and the measurement that took it
+
+F-241's bridge, demuxer and 4:2:0 conversion live in a third wasm module,
+`video-worker`, built by `bin/ocelli.sh wasm-video` into
+`crates/ocelli-wasm/pkg-video/` and budgeted by `ci/wasm-video-size.json`.
+The `web_sys_unstable_apis` cfg that the WebCodecs bindings need is a target
+`RUSTFLAGS` on that build only, so the render and decode modules compile
+exactly as before, and the WebCodecs web-sys features ride the
+`video-worker` feature rather than the wasm32 target table.
+
+F-242's Rust MPEG-2 decoder lives in a fourth wasm module, `mpeg2-worker`,
+built by `bin/ocelli.sh wasm-mpeg2` into `crates/ocelli-wasm/pkg-mpeg2/` and
+budgeted by `ci/wasm-mpeg2-size.json`. The feature implies `video-worker`
+and adds no dependency edge, so the resolved graph and the lock do not move,
+and the same `web_sys_unstable_apis` cfg applies. The plain video build
+refuses an MPEG-2 source by name with code 3 and a message that names the
+MPEG-2 module. The built pkg-video measures 3087206 bytes against the
+recorded 2943774, which leaves 3756 bytes under the record's 3090962
+ceiling. The growth arrived with F-241 and F-242's shared demuxer work, and
+no record attributes it by symbol, because a release build strips names.
+The mpeg2 record's
+measured size is 3177941 bytes, recorded with `--accept-mpeg2`, which writes
+that file and nothing else.
+
+**The measurement that took the branch, corrected.** The video-in-render
+variant was measured on 2026-11-12 before the split. Its render module was
+2310914 bytes over a real base of 2206200, a delta of 104714 bytes. That is
+inside the 5 per cent tolerance of the real base, but over the render gate's
+recorded ceiling of 2258755, because the gate compares against its recorded
+2151196 baseline and the tree had grown toward it without a re-baseline, so
+the variant could not ship there. An earlier note recorded this delta as
+159718 bytes against a 107560 tolerance, which compared the variant against a
+baseline that was already stale. The true figures are the ones above.
+
+**The two modules at the correction, 2026-11-12.** The render module built
+from the tree without the video edges measures 2206200 bytes, byte for byte
+the base size, and the decode module 16455. The third module measured
+2310913 at its first build and 2307026 after the phase 2 review's fixes,
+both under its recorded baseline and ceiling of 2426458.
+
+**The third module at the phase 2 pass 2 round's head, 2026-11-13.**
+`bin/ocelli.sh gate wasm` at commit `750ac44e` measures the video module at
+2318786 bytes, against the 2315826 the pass 2 review measured at `46739e10`
+and the recorded ceiling of 2426458. The render module measures 2206200 and
+the decode module 16455, each its base size, and neither budget file was
+edited.
+
+**The third module at the phase 2 pass 3 round's head, 2026-11-13.**
+`bin/ocelli.sh wasm-video` on this round's head measures the video module
+at 2323266 bytes, 4480 over the pass 2 figure, for the backstop's timer and
+flush path, the frame duration reader and the depth raise. The ceiling of
+2426458 still holds and no budget file was edited. The render module
+measures 2206200 and the decode module 16455, each its base size.
+
+**The third module at the phase 2 pass 5 round's head, 2026-11-13.**
+`bin/ocelli.sh gate wasm` on this round's head measures the video module at
+2326716 bytes, 3450 over the pass 3 figure, for the shared backstop clock,
+the flush step's drained guard, the feed's own start index and the h265
+walk change that reads each picture's end of sequence facts and slice
+header flag, not the two crafted HEVC fixtures, which are test inputs no
+build carries. The backstop ceiling's coverage premise is a decode at the
+stream's real-time rate, one chunk per frame duration, and real groups are
+often over fifteen frames, which take the ceiling flush mid-drain. The
+render module measures 2206200 and the decode module 16455, each its base
+size, and the recorded ceiling of 2426458 holds with no budget file edited.
+
+**The third module at the phase 2 pass 6 round's head, 2026-11-14.**
+`bin/ocelli.sh gate wasm` on this round's head measures the video module at
+2328253 bytes, 1537 over the pass 5 figure, for the hvcC record scan that
+marks an MP4 HEVC stream's discarding pictures and the sample walk marks
+beside it. The render module measures 2206200 and the decode module 16455,
+each its base size, and the recorded ceiling of 2426458 holds with no
+budget file edited.
+
+**Where the video route's bytes are, from `twiggy top`.** The listing below
+is the third module built unstripped by the S46 method, `strip=none` on the
+final crate only with names retained through the pinned optimizer flags, so
+the sizes are encoded item sizes of that analysis build and not the shipping
+artefact. The video route's own symbols sum to 88399 bytes over 237 items:
+
+| Symbol | Encoded bytes |
+|---|---:|
+| `ocelli_codec::video::demux` | 16411 |
+| `ocelli_codec::video::h265::parse_sps` | 11305 |
+| `ocelli_codec::video::h264::access_units` | 7718 |
+| `ocelli_codec::video::h264::parse_sps` | 5586 |
+| `ocelli_codec::video::h265::access_units` | 3479 |
+| `ocelli_codec::video::mpeg2::access_units` | 3407 |
+| the `video_open` promise glue | 2284 |
+| the `video_show` promise glue | 1972 |
+| `<VideoSource>::open` | 1276 |
+| `video_glue::on_output` | 1113 |
+| `ColorTransform::map_video_planes` | 923 |
+| `video_glue::queue` | 895 |
+
+The remaining 191 video items are the parsers' helpers, the refusal
+sentences and the session paths the video worker shares with the render
+surface it implies. The 104714 byte delta that took the branch is this set
+plus the link-order and descriptor cost of carrying it inside the render
+module, which the shipping profile does not name.
+
 ## The F-245 npm dev launcher, and the viewer browser suite
 
 F-245 adds `bin/folder-viewer-dev.mjs`. The root `npm run dev` runs it. It
@@ -957,6 +1159,18 @@ the `viewer-browser` gate's module list last, after `preferences.mjs`.
 suite's in-page globals, `crypto`, `sessionDocuments`, `cacheGeneration` and
 `remoteProvider`, added where the browser context requires them, with no rule
 disabled and no allowlist widened. `fetch` was already a browser global there.
+
+`examples/folder-viewer/tests/browser/overlays.mjs` is the F-247 browser
+suite. It builds wholly synthetic masked monochrome fixtures with overlay
+groups and display shutters, opens them through the real page's folder
+input, and reads the real canvas bytes the drawn replies paint. It asserts
+the `X-Ocelli-Overlay-Bits` and `X-Ocelli-Shutter` reply headers, the
+bottom-right corner's absent-value and refusal notices, frame stepping on
+multi-frame overlays, the toggle in single and tile mode against the grey
+cache key, and the invert toggle's untouched mask byte. The remote route
+exists and applies no shutter or overlay yet, and F-247's remote half is
+carried to S49. It is registered in the `viewer-browser` gate's module
+list after `colour.mjs`.
 
 `examples/folder-viewer/tests/browser/one-to-one.mjs` is the F-204 browser
 suite. It writes seven wholly synthetic identity fixtures into a temporary

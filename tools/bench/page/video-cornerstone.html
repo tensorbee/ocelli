@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Ocelli video bench, cornerstone3D 5.8.2 comparator</title>
+    <style>
+      /* The page is never looked at by a person. The harness drives it
+         through `window.__videoBench` and the #viewport element. The
+         enabled element starts 300 by 150 and is resized by the page's own
+         open step to the video's pixel dimensions, so the canvas pixel grid
+         is the video pixel grid and the embedded marker reads back
+         directly. */
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: #000;
+      }
+      #viewport {
+        position: fixed;
+        top: 0;
+        left: 0;
+        box-sizing: content-box;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="viewport"></div>
+    <script type="module" src="./video-cornerstone.js"></script>
+  </body>
+</html>

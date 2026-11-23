@@ -14,9 +14,9 @@ use super::{
 };
 
 /// 7.4.2.1.1, seq_parameter_set_id is 0 to 31.
-const SPS_IDS: usize = 32;
+pub(crate) const SPS_IDS: usize = 32;
 /// 7.4.2.2, pic_parameter_set_id is 0 to 255.
-const PPS_IDS: usize = 256;
+pub(crate) const PPS_IDS: usize = 256;
 /// 7.4.2.1.1, log2_max_frame_num_minus4 and log2_max_pic_order_cnt_lsb_minus4
 /// are 0 to 12.
 const MAX_LOG2_MINUS4: u32 = 12;
@@ -94,6 +94,9 @@ pub(crate) struct Sps {
     pub(crate) visible_size: FrameSize,
     /// The VUI video signal type, E.1.1.
     pub(crate) signal: Option<SignalType>,
+    /// max_num_reorder_frames, from the VUI's bitstream restriction. None
+    /// when the stream signals no bound.
+    max_num_reorder_frames: Option<u32>,
 }
 
 /// video_signal_type_present_flag's fields, E.1.1, shared with H.265.
@@ -143,6 +146,7 @@ impl Sps {
             // 7.4.2.1.1: frame_mbs_only_flag 0 says coded pictures may be
             // coded fields or coded frames.
             interlaced: !self.frame_mbs_only,
+            reorder_frames: self.max_num_reorder_frames,
         }
     }
 }
@@ -243,10 +247,15 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
     } else {
         [0; 4]
     };
-    let signal = if bits.flag()? {
-        vui_signal_type(&mut bits)?
+    let (signal, signalled_reorder) = if bits.flag()? {
+        let signal = vui_signal_type(&mut bits)?;
+        // The rest of the VUI is read for its bitstream restriction. A VUI
+        // that ends early is refused by name rather than falling back to
+        // the inferred bound, because a bound read from a truncated VUI is
+        // neither the stream's nor the inferred one.
+        (signal, vui_reorder(&mut bits)?)
     } else {
-        None
+        (None, None)
     };
 
     // 7-13 to 7-18: PicWidthInSamplesL = PicWidthInMbs * 16 and
@@ -289,6 +298,10 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
         width: cropped(coded_size.width, crop_x * (left + right))?,
         height: cropped(coded_size.height, crop_y * (top + bottom))?,
     };
+    // The bound is the stream's own signal. R11: the bridge starts from the
+    // sample table's own measured reorder depth and raises it to a signalled
+    // VUI or SPS bound only, so E.2.1's inference is no starting value.
+    let max_num_reorder_frames = signalled_reorder;
     let id = super::bits::to_usize(id, "H.264 sequence parameter set")?;
     Ok((
         id,
@@ -308,6 +321,7 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
             coded_size,
             visible_size,
             signal,
+            max_num_reorder_frames,
         },
     ))
 }
@@ -380,9 +394,70 @@ fn vui_signal_type(bits: &mut Bits<'_>) -> Result<Option<SignalType>, VideoError
     }))
 }
 
+/// E.1.1 after the video signal type, up to max_num_reorder_frames.
+///
+/// [`vui_signal_type`] stops at chroma_loc_info_present_flag whether or not
+/// the signal type was present, so this reader starts there. None when
+/// bitstream_restriction_flag is 0.
+fn vui_reorder(bits: &mut Bits<'_>) -> Result<Option<u32>, VideoError> {
+    if bits.flag()? {
+        // chroma_sample_loc_type_top_field and _bottom_field, 0 to 5.
+        bits.ue_max(5, "chroma_sample_loc_type_top_field over 5")?;
+        bits.ue_max(5, "chroma_sample_loc_type_bottom_field over 5")?;
+    }
+    if bits.flag()? {
+        // num_units_in_tick, time_scale and fixed_frame_rate_flag.
+        bits.skip(64)?;
+        bits.flag()?;
+    }
+    let nal_hrd = bits.flag()?;
+    if nal_hrd {
+        skip_hrd(bits)?;
+    }
+    let vcl_hrd = bits.flag()?;
+    if vcl_hrd {
+        skip_hrd(bits)?;
+    }
+    if nal_hrd || vcl_hrd {
+        bits.flag()?; // low_delay_hrd_flag
+    }
+    bits.flag()?; // pic_struct_present_flag
+    if !bits.flag()? {
+        return Ok(None);
+    }
+    bits.flag()?; // motion_vectors_over_pic_boundaries_flag
+    bits.ue_max(16, "max_bytes_per_pic_denom over 16")?;
+    bits.ue_max(16, "max_bits_per_mb_denom over 16")?;
+    bits.ue_max(16, "log2_max_mv_length_horizontal over 16")?;
+    bits.ue_max(16, "log2_max_mv_length_vertical over 16")?;
+    // E.2.1: max_num_reorder_frames is 0 to max_dec_frame_buffering, which
+    // is at most MaxDpbFrames, itself at most 16.
+    let reorder = bits.ue_max(MAX_DPB_FRAMES, "max_num_reorder_frames over 16")?;
+    let buffering = bits.ue_max(MAX_DPB_FRAMES, "max_dec_frame_buffering over 16")?;
+    if reorder > buffering {
+        return Err(bits.malformed("max_num_reorder_frames over max_dec_frame_buffering"));
+    }
+    Ok(Some(reorder))
+}
+
+/// E.1.2, hrd_parameters, read only for its length.
+fn skip_hrd(bits: &mut Bits<'_>) -> Result<(), VideoError> {
+    let cpb_cnt = bits.ue_max(31, "cpb_cnt_minus1 over 31")?;
+    // bit_rate_scale and cpb_size_scale.
+    bits.skip(8)?;
+    for _ in 0..=cpb_cnt {
+        bits.ue_max(u32::MAX - 1, "bit_rate_value_minus1 over 2^32 - 2")?;
+        bits.ue_max(u32::MAX - 1, "cpb_size_value_minus1 over 2^32 - 2")?;
+        bits.flag()?; // cbr_flag
+    }
+    // initial_cpb_removal_delay_length_minus1, cpb_removal_delay_length_minus1,
+    // dpb_output_delay_length_minus1 and time_offset_length, five bits each.
+    bits.skip(20)
+}
+
 /// The fields of one picture parameter set this module uses, 7.3.2.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Pps {
+pub(crate) struct Pps {
     sps_id: usize,
     bottom_field_pic_order_in_frame_present: bool,
     num_ref_idx_l0_default: u32,
@@ -393,7 +468,7 @@ struct Pps {
     redundant_pic_cnt_present: bool,
 }
 
-fn parse_pps(nal: &[u8]) -> Result<(usize, Pps), VideoError> {
+pub(crate) fn parse_pps(nal: &[u8]) -> Result<(usize, Pps), VideoError> {
     let mut bits = Bits::rbsp(
         nal.get(1..).unwrap_or_default(),
         "H.264 picture parameter set",
@@ -449,9 +524,9 @@ fn parse_pps(nal: &[u8]) -> Result<(usize, Pps), VideoError> {
 
 /// The slice header fields 7.4.1.2.4 compares and 8.2.1 needs, 7.3.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Slice {
+pub(crate) struct Slice {
     nal_ref_idc: u8,
-    idr: bool,
+    pub(crate) idr: bool,
     pps_id: usize,
     frame_num: u32,
     idr_pic_id: u32,
@@ -460,6 +535,10 @@ struct Slice {
     delta_poc: [i32; 2],
     redundant_pic_cnt: u32,
     mmco5: bool,
+    /// no_output_of_prior_pics_flag of the IDR's dec_ref_pic_marking,
+    /// 7.3.3.3. Decoding the IDR mid-sequence discards the pictures
+    /// waiting before it instead of outputting them, C.4.4.
+    pub(crate) no_output_of_prior_pics: bool,
 }
 
 /// Table 7-6, slice_type modulo 5.
@@ -469,7 +548,7 @@ const I: u32 = 2;
 const SP: u32 = 3;
 const SI: u32 = 4;
 
-fn parse_slice(
+pub(crate) fn parse_slice(
     nal: &[u8],
     sps_table: &[Option<Sps>],
     pps_table: &[Option<Pps>],
@@ -603,10 +682,15 @@ fn parse_slice(
         )?;
     }
     let mut mmco5 = false;
+    let mut no_output_of_prior_pics = false;
     if nal_ref_idc != 0 {
         // 7.3.3.3, dec_ref_pic_marking.
         if idr {
-            bits.skip(2)?; // no_output_of_prior_pics_flag, long_term_reference_flag
+            // no_output_of_prior_pics_flag then long_term_reference_flag.
+            // The flag decides whether the pictures waiting before the IDR
+            // are output or discarded, C.4.4, so it is read, not skipped.
+            no_output_of_prior_pics = bits.flag()?;
+            bits.flag()?;
         } else if bits.flag()? {
             // Table 7-9 operations, with the fields of 7.4.3.3.
             loop {
@@ -651,6 +735,7 @@ fn parse_slice(
         delta_poc,
         redundant_pic_cnt,
         mmco5,
+        no_output_of_prior_pics,
     })
 }
 
@@ -1051,6 +1136,11 @@ fn close(
         // An IDR picture is where 8.2.1 and the decoded reference picture
         // marking restart, so decoding may begin there.
         random_access: slice.idr,
+        // C.4.4: the flag 1 of the IDR's own dec_ref_pic_marking discards
+        // the pictures waiting before it when the decode reaches it
+        // mid-sequence.
+        no_output_of_prior_pics: slice.idr && slice.no_output_of_prior_pics,
+        no_rasl_output: false,
     });
     Ok(())
 }
@@ -1086,7 +1176,30 @@ mod tests {
                 height: 16,
             },
             signal: None,
+            max_num_reorder_frames: None,
         }
+    }
+
+    /// C.4.4's flag reaches the access unit: an IDR whose dec_ref_pic_marking
+    /// carries no_output_of_prior_pics_flag 1 marks its access unit, and
+    /// the flag 0 does not. The flag is read from the IDR's own slice
+    /// header, R11.
+    #[test]
+    fn an_idrs_no_output_flag_reaches_its_access_unit() -> Result<(), VideoError> {
+        let marked = Craft {
+            idr_no_output: true,
+            ..Craft::default()
+        };
+        let (units, _) = access_units(&marked.stream())?;
+        assert_eq!(units.len(), 2);
+        let marked_idr = units.first().map(|unit| unit.no_output_of_prior_pics);
+        let marked_p = units.get(1).map(|unit| unit.no_output_of_prior_pics);
+        assert_eq!(marked_idr, Some(true), "the IDR carries the flag");
+        assert_eq!(marked_p, Some(false));
+        let (units, _) = access_units(&Craft::default().stream())?;
+        let plain_idr = units.first().map(|unit| unit.no_output_of_prior_pics);
+        assert_eq!(plain_idr, Some(false));
+        Ok(())
     }
 
     /// A frame's slice with the fields 8.2.1 reads.
@@ -1102,6 +1215,7 @@ mod tests {
             delta_poc: [0; 2],
             redundant_pic_cnt: 0,
             mmco5: false,
+            no_output_of_prior_pics: false,
         }
     }
 
@@ -1374,7 +1488,8 @@ mod tests {
     /// E.1.1: aspect_ratio_idc 255, Extended_SAR in Table E-1, is followed by
     /// 16-bit sar_width and sar_height, then the video signal type. The
     /// colour code points 5, 1, 6 and the full range flag read back only if
-    /// all 32 bits were skipped.
+    /// all 32 bits were skipped. The VUI continues to its end, so a cut
+    /// after the signal type would be a refusal rather than this read.
     #[test]
     fn extended_sar_is_skipped_before_the_signal_type() -> Result<(), VideoError> {
         let mut w = Writer::default();
@@ -1398,6 +1513,12 @@ mod tests {
             .u(8, 5)
             .u(8, 1)
             .u(8, 6);
+        w.flag(false) // chroma_loc_info_present_flag
+            .flag(false) // timing_info_present_flag
+            .flag(false) // nal_hrd_parameters_present_flag
+            .flag(false) // vcl_hrd_parameters_present_flag
+            .flag(false) // pic_struct_present_flag
+            .flag(false); // bitstream_restriction_flag
         let (_, sps) = parse_sps(&w.nal(&[0x67]))?;
         let signal = sps.signal.ok_or(VideoError::Empty)?;
         assert!(signal.full_range);
@@ -1432,6 +1553,119 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    /// E.1.1 and E.1.2 by hand: an SPS whose VUI carries chroma sample
+    /// location and NAL HRD parameters and ends in a bitstream restriction
+    /// reads its signalled bound only if every skipped bit is counted. The
+    /// VUI after the picture header is, bit for bit, chroma_loc 1 with top
+    /// field 1 and bottom field 3, timing absent, nal_hrd 1 with one CPB
+    /// entry, bit_rate_value_minus1 17 and cpb_size_value_minus1 811, and a
+    /// bitstream restriction whose max_num_reorder_frames is 2. A skip_hrd
+    /// short or long by one bit, or a missing chroma_loc bottom field,
+    /// shifts the restriction, so the bound is no longer the signalled 2
+    /// and the assertion is red.
+    #[test]
+    fn a_vui_with_chroma_loc_and_hrd_reads_its_signalled_bound() -> Result<(), VideoError> {
+        let mut w = Writer::default();
+        w.u(8, 100)
+            .u(8, 0)
+            .u(8, 40)
+            .ue(0)
+            .ue(1)
+            .ue(0)
+            .ue(0)
+            .flag(false);
+        w.flag(false);
+        w.ue(0).ue(0).ue(0).ue(1).flag(false);
+        w.ue(0).ue(0).flag(true).flag(true).flag(false).flag(true);
+        // vui_parameters_present_flag
+        w.flag(false); // aspect_ratio_info_present_flag
+        w.flag(false); // overscan_info_present_flag
+        w.flag(false); // video_signal_type_present_flag
+        w.flag(true).ue(1).ue(3); // chroma_loc_info and the two fields
+        w.flag(false); // timing_info_present_flag
+        w.flag(true); // nal_hrd_parameters_present_flag
+        w.ue(0); // cpb_cnt_minus1
+        w.u(4, 0).u(4, 0); // bit_rate_scale, cpb_size_scale
+        w.ue(17).ue(811).flag(true); // the one SchedSelIdx entry
+        w.u(5, 0).u(5, 0).u(5, 0).u(5, 0); // the four length fields
+        w.flag(false); // vcl_hrd_parameters_present_flag
+        w.flag(true); // low_delay_hrd_flag
+        w.flag(false); // pic_struct_present_flag
+        w.flag(true); // bitstream_restriction_flag
+        w.flag(false); // motion_vectors_over_pic_boundaries_flag
+        w.ue(3).ue(5).ue(7).ue(9); // the four denoms and lengths
+        w.ue(2).ue(4); // max_num_reorder_frames, max_dec_frame_buffering
+        let (_, sps) = parse_sps(&w.nal(&[0x67]))?;
+        assert_eq!(sps.max_num_reorder_frames, Some(2));
+        Ok(())
+    }
+
+    /// The same VUI without a bitstream restriction signals no bound at
+    /// all, so the bridge starts from the sample table's own measured
+    /// reorder depth and raises it to a signalled bound only, R11. The
+    /// parsed 2 of the fixture above and this None are distinct.
+    #[test]
+    fn a_vui_without_bitstream_restriction_signals_no_bound() -> Result<(), VideoError> {
+        let mut w = Writer::default();
+        w.u(8, 100)
+            .u(8, 0)
+            .u(8, 40)
+            .ue(0)
+            .ue(1)
+            .ue(0)
+            .ue(0)
+            .flag(false);
+        w.flag(false);
+        w.ue(0).ue(0).ue(0).ue(1).flag(false);
+        w.ue(0).ue(0).flag(true).flag(true).flag(false).flag(true);
+        // vui_parameters_present_flag
+        w.flag(false); // aspect_ratio_info_present_flag
+        w.flag(false); // overscan_info_present_flag
+        w.flag(false); // video_signal_type_present_flag
+        w.flag(true).ue(1).ue(3); // chroma_loc_info and the two fields
+        w.flag(false); // timing_info_present_flag
+        w.flag(true); // nal_hrd_parameters_present_flag
+        w.ue(0); // cpb_cnt_minus1
+        w.u(4, 0).u(4, 0); // bit_rate_scale, cpb_size_scale
+        w.ue(17).ue(811).flag(true); // the one SchedSelIdx entry
+        w.u(5, 0).u(5, 0).u(5, 0).u(5, 0); // the four length fields
+        w.flag(false); // vcl_hrd_parameters_present_flag
+        w.flag(true); // low_delay_hrd_flag
+        w.flag(false); // pic_struct_present_flag
+        w.flag(false); // bitstream_restriction_flag
+        let (_, sps) = parse_sps(&w.nal(&[0x67]))?;
+        assert_eq!(sps.max_num_reorder_frames, None);
+        Ok(())
+    }
+
+    /// A VUI that ends inside its HRD parameters is a named refusal, not a
+    /// silent fall back to no bound, S2. The bound of a truncated VUI is
+    /// neither the stream's nor an absent one.
+    #[test]
+    fn a_truncated_vui_is_refused_by_name() {
+        let mut w = Writer::default();
+        w.u(8, 100)
+            .u(8, 0)
+            .u(8, 40)
+            .ue(0)
+            .ue(1)
+            .ue(0)
+            .ue(0)
+            .flag(false);
+        w.flag(false);
+        w.ue(0).ue(0).ue(0).ue(1).flag(false);
+        w.ue(0).ue(0).flag(true).flag(true).flag(false).flag(true);
+        // vui_parameters_present_flag
+        w.flag(false).flag(false).flag(false); // the three leading flags
+        w.flag(true); // chroma_loc_info_present_flag with no fields after it
+        assert_eq!(
+            parse_sps(&w.nal(&[0x67])).err(),
+            Some(VideoError::Truncated {
+                structure: "H.264 sequence parameter set",
+            })
+        );
     }
 
     /// 7.4.2.1.1.1: delta_scale is -128 to +127. An SPS whose first scaling
@@ -2915,7 +3149,7 @@ mod tests {
                     ..five()
                 },
             ),
-            // Operation 5 has no field of its own, Table 7-9. After its
+            // Operation 5 has no field of its own, 7.3.3.3. After its
             // operation 0 comes slice_qp_delta 4, codeNum 7 by Table 9-3, so a
             // reader that took a field for operation 5 would read 0 there
             // and then 7 as a further operation, which is refused.

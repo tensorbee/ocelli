@@ -1545,9 +1545,10 @@ class CaseSelector(unittest.TestCase):
         # and are named by SYNTAX_CASES rather than by CATEGORIES.
         synthetic = {name for name in corpus_synth.case_callables(Path("."))
                      if name not in ("syntax", "colour_syntax", "jpegls_rgb8",
-                                     "jpegls_banded", "jpegxl", "empty_bot")}
+                                     "jpegls_banded", "jpegxl", "empty_bot", "video")}
         recorded = {Path(path).stem for path in corpus_synth.CATEGORIES}
         recorded |= set(corpus_synth.SERIES_CATEGORY)
+        recorded |= {Path(case["name"]).stem for case in corpus_synth.VIDEO_CASES}
         self.assertEqual(synthetic - recorded, set())
 
 

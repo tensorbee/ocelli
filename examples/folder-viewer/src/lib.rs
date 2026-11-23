@@ -10,6 +10,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod colour;
+mod compare;
 mod corners;
 mod dicomweb;
 mod link;
@@ -24,23 +25,34 @@ mod held;
 mod series_window;
 #[cfg(not(target_arch = "wasm32"))]
 mod serve;
+#[cfg(not(target_arch = "wasm32"))]
+mod video_source;
+#[cfg(not(target_arch = "wasm32"))]
+mod video_upload;
+#[cfg(not(target_arch = "wasm32"))]
+mod waveform;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod csp;
 
 pub use colour::ColourUnavailableReason;
+pub use compare::{CompareError, compare_json};
 pub use corners::{
     age_text, dicom_date_text, dicom_time_text, exposure_mas, fd_text, patient_orientation_letters,
     person_name_text,
 };
 pub use link::plane_from_token;
 pub use measure::{
-    FREEFORM_POINT_CAP, MeasureShape, RegionExtent, measure_frame, region_extent_frame,
+    FREEFORM_POINT_CAP, HistogramRefusal, LivewireBody, LivewireFunction, LivewireRefusal,
+    MeasureShape, RegionExtent, SplineBody, histogram_frame, histogram_region_frame,
+    livewire_frame, measure_frame, parse_livewire_body, parse_spline_body, region_extent_frame,
+    spline_frame,
 };
+pub use ocelli_geom::SplineType;
 pub use preview::{
     AutoSource, CornerTokens, FRAME_LIST_CAP, FrameFacts, FrameRequest, Preview, PreviewError,
-    conformance_json, headers_json, inspect_json, plane_token, preview_first_frame, preview_frame,
-    window_function_from_token, window_preset_from_token,
+    ShutterState, conformance_json, headers_json, inspect_json, plane_token, preview_first_frame,
+    preview_frame, window_function_from_token, window_preset_from_token,
 };
 pub use synthetic::{SLICES, slice};
 pub use value::{ImagePoint, value_frame};

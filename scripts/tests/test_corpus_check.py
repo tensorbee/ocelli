@@ -53,6 +53,9 @@ def complete_rows() -> list[str]:
                     "real, mono16, burned-in-unchecked"))
     rows.append(row("real/us/1.dcm", "US", "1.2.840.10008.1.2.1",
                     "real, us, burned-in-unchecked"))
+    from video_synth import VIDEO_CASES, case_photometric
+    rows.extend(row("synthetic/" + case["name"], "OT", case["syntax"],
+                    f"synthetic, {'mono8' if case_photometric(case) == 'MONOCHROME2' else 'colour'}, video, {case['codec']}-{case['container']}-{case['depth']}bit" + (", iod-depth-conflict" if case["gaps"] else "")) for case in VIDEO_CASES)
     return rows
 
 
@@ -184,12 +187,12 @@ class CoverageMode(unittest.TestCase):
         covered, so only this arm speaks. It is the arm that catches a typo on
         the documented `--add` path."""
         rows = complete_rows()
-        rows.append(row("synthetic/typo.dcm", "CT", "1.2.840.10008.1.2.4.100",
+        rows.append(row("synthetic/typo.dcm", "CT", "1.2.840.10008.1.2.4.999",
                         "synthetic, mono16"))
         status, text = self.coverage(rows)
         self.assertEqual(status, 1)
         self.assertIn("not in the registry", text)
-        self.assertIn("1.2.840.10008.1.2.4.100", text)
+        self.assertIn("1.2.840.10008.1.2.4.999", text)
 
     def test_a_real_layer_with_no_chroma_is_reported_and_does_not_fail(self) -> None:
         """HLD 25.1 names chroma subsampling and YBR conversion as the REASON

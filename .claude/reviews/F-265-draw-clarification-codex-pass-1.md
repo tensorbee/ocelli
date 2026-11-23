@@ -1,0 +1,29 @@
+# F-265 draw preparation and placement design review, pass1
+
+Reviewed root-authored final canonical section `Coordinator draw preparation and placement clarification` in `.claude/plans/F-265-design.md` against existing Scope3/item8/S8/AC15/18/29 and accepted shared module tree405c291dd48def0fc86a32224d3e0c6b5df9b464. Initial proposal SHA256c47d0f4216ddad962adc1affb76e6399a5c81ccbd013d68d6cf5d8b3a206835a. Final reread SHA256 **824d3be2c72396a2ae19c7d275ba61f194a4cccb74cb84bd2dd28c1951a0159c**.
+
+**Current disposition: 0 defects, 0 smaller issues, 0 nitpicks.** Three material ambiguities/conflicts and one allocation qualification raised during this review are resolved in the final bytes. The final design is concrete enough for bounded sliceA authoring. This is independent design review, not implementation or feature acceptance. No code edits, tests, browser/builds, measurements, security gates or execution probes by this reviewer.
+
+## Findings and final resolutions
+
+D1 resolved: the initial proposal expanded each flat-zero/all-padding lane to[-1,1] before group union. That changed the earlier group-result fallback policy. A same-unit nonflat lane[-0.2,0.2] plus zero lane would grow from floored group range1 to range2, halving gain and grid pitch. Final text unions unexpanded zero-inclusive finite extrema, uses[0,0] for empty/all-padding contribution, applies[-1,1] only to a flat GROUP and then floors its range. The separate own-lane minimum-1 placement fallback never expands that group. This preserves both fixed-unit group fitting and S8 placement intent.
+
+D2 resolved: the original prepared-font mismatch refusal did not identify an actionable comparison. Ambient caller ctx.font is valid independent state, while underlying font-environment changes cannot be detected from that string alone. Final text measures explicit14px monospace during preparation with saved/restored state, sets the same font during draw with save/restore, excludes ambient font from identity guards and requires owner-triggered reprepare for font-environment changes. Missing preparation or sample/header mismatch still throws structural waveform-record before touching canvas. No autodetection is promised.
+
+D3 resolved: zero visible lanes was not explicitly separated from invalid/no-op views, allowing a hide-last-channel path to leave stale traces or divide by zero. Final text makes it a valid clearing draw: black background plus optional viewport time grid, with no lane trace, baseline, label or amplitude grid and no visible-count division. This is an actual required visibility consumer edge, not an extra rendering feature.
+
+N1 resolved: throwing a structural Error may allocate. Final text scopes application allocation freedom to successfully prepared draws and explicitly permits refusal error allocation, without claiming measured heap behavior inside canvas.
+
+## Remaining contract assessment
+
+Optional showGrid/lineWidth preserves old five-field WaveformView callers, while defaults/reset explicitly restoretrue/1. Trace width is finite positive device pixels, baseline remains2 and grid1, with no DPR multiplication. Invalid view/dimension/style returns before touching canvas. This gives sliceA an explicit style/control state rather than a page-only shadow value.
+
+Preparation performs actual finite statistics, group assignment, label strings/metrics and bounded scratch creation outside the animation-frame path. Weak original-header ownership and weak context entries prevent a long-lived canvas-only owner from pinning a replaced16MiB record. Samples/header remain immutable while installed, changed identity requires reprepare and no full sample copy is allowed. Both planned actual consumers, local page and render worker, can establish this same boundary. No generic framework or extra renderer adapter is required.
+
+Caller-owned optional output storage is a compatible extension for existing tuple/object-return helpers. Existing no-storage calls preserve fresh results/arithmetic. Prepared draw storage avoids per-column extrema tuples and per-draw grid result objects. Scalar loops and prebuilt labels avoid filter/map/string assembly and measureText during valid draws. Visibility mutation changes scalar lane placement without refitting groups or allocating new membership arrays. Actual implementation still needs source and recording-context proof of these obligations.
+
+The explicit equal-lane baseline is now authoritative rather than an assumed centred zero. At150px/group1000uV the0.12 scale gives own minimum-500 baseline90, endpoints150/30. minimum-100 baseline138, endpoints150/102. Amplitude scale2 leaves zero90 and maps value500 to-30. Positive amplitudeOffset10 moves zero to80. No extra lane gap or per-lane clipping is introduced. These independently recomputed values reject a centred baseline or reuse of the group's minimum for every lane.
+
+Closed UCUM normalization and hidden-inclusive group union remain as approved. Raw UNCALIBRATED does not join voltage despite its code, and readout/caliper units remain unchanged. Time positions use relative trace arithmetic and absolute-origin time grid, with bounded finite iteration. The later AC18 component retains ordered extrema, one singleton, at most two selected vertices per column and actual NaN gaps. It is explicitly separate from sliceA full-resolution source, so no early decimation or browser acceptance is implied.
+
+No threshold, tolerance, benchmark policy, serving/public export or producer obligation changes. Root owns implementation dispatch and independent replay. The future implementation must still prove prepared identity refusals, caller-state restoration, zero-visible clearing, group/fallback cases, exact coordinates and allocation discipline. Recording contexts establish command contracts, not actual pixels, DPR or memory measurements.

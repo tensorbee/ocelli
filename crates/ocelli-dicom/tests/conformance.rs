@@ -2809,3 +2809,31 @@ fn binary_length_follows_the_parser() {
         }
     }
 }
+
+#[test]
+fn an_empty_ob_element_raises_no_finding() {
+    // Round 2's S2, the shared VM function with the zero-length row first.
+    // PS3.5 6.4: zero length is VM 0, binary included. The checker skips a
+    // blank primitive before `value_count` runs, and `check_vm` refuses a
+    // measured 0, so an empty OB raises no finding today and the shared
+    // function still answers 0 for it.
+    let fixture = fix(
+        "empty-ob",
+        SC_UID,
+        vec![
+            ui((0x0008, 0x0016), SC_UID),
+            ui((0x0008, 0x0018), "2.25.1"),
+            blank((0x0042, 0x0011), *b"OB"),
+        ],
+    );
+    let parsed = require(parse_part10(&encode(&fixture)));
+    let report = check_conformance(&parsed);
+    assert!(
+        report
+            .findings()
+            .iter()
+            .all(|finding| finding.tag != Tag(0x0042, 0x0011)),
+        "{}",
+        describe(&report)
+    );
+}

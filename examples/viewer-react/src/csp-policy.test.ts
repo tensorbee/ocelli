@@ -208,16 +208,10 @@ describe("every document quotes the one policy", () => {
 });
 
 describe("the wasm module still decodes nothing", () => {
-  it("no normal dependency edge of ocelli-wasm under every feature names ocelli-codec", () => {
-    // The resolved graph, not the manifest text, so a dotted key, a renamed
-    // dependency, a `[dependencies.ocelli-codec]` table and a transitive
-    // edge through another crate all link the codec into the module all the
-    // same. The scope is normal edges only, with every feature enabled:
-    // `decode-worker` is the build `bin/ocelli.sh wasm-decode` names, so an
-    // optional edge that feature enables is exactly the one that must fail
-    // here, while a dev-dependency links nothing into the module and must
-    // stay green. An empty result, no codec edge anywhere in the tree, is
-    // clean.
+  // The resolved graph, not the manifest text, so a dotted key, a renamed
+  // dependency, a `[dependencies.ocelli-codec]` table and a transitive edge
+  // through another crate all link the codec into the module all the same.
+  function walkWasmGraph(extraFeatures: string[]): string {
     const probe = spawnSync(
       "cargo",
       [
@@ -228,7 +222,13 @@ describe("the wasm module still decodes nothing", () => {
         "wasm32-unknown-unknown",
         "-e",
         "normal",
-        "--all-features",
+        "--format",
+        "{p}|{f}",
+        // No tree prefix, so one codec edge reads as the same line at any
+        // depth of the walk and only its package and features compare.
+        "--prefix",
+        "none",
+        ...extraFeatures,
         "--locked",
       ],
       { cwd: ROOT, encoding: "utf8" },
@@ -246,16 +246,61 @@ describe("the wasm module still decodes nothing", () => {
         `the AC9 guard could not resolve the wasm graph: ${(probe.stderr ?? "").trim()}`,
       );
     }
-    const edges = (probe.stdout ?? "")
+    return probe.stdout ?? "";
+  }
+
+  // The codec lines of one walk, `ocelli-codec v...|features` per edge, so a
+  // second codec edge with a different feature set reads as a different
+  // line.
+  function codecLines(graph: string): string[] {
+    return graph
       .split("\n")
-      .filter((line) => /(^|\s)ocelli-codec v/.test(line));
-    if (edges.length === 0) {
-      return;
+      .filter((line) => /(^|\s)ocelli-codec v/.test(line))
+      .sort();
+  }
+
+  it("the shipping module names no codec edge under any feature but the video and decode routes'", () => {
+    // The scope is every feature at once, restored by the phase 2 review's
+    // R6, so a new feature naming dep:ocelli-codec fails the walk and not
+    // only the default one. F-202's AC10 adds the one deliberate exception,
+    // the decode worker's image forward: the every-feature walk must name the
+    // codec with exactly the feature set the combined video-worker and
+    // decode-worker walk resolves, so a third feature that widens the set
+    // turns the walk red. A third feature that activates the codec with a set
+    // already inside the combined one is invisible to the resolved walk, and
+    // scripts/decode_graph_check.py's manifest check refuses it. Each module
+    // is then checked on its own: the render worker names no codec, the video
+    // worker names the demuxer alone, and the decode worker names the image
+    // registry. The per-module crate allowlists are
+    // scripts/decode_graph_check.py's. A dev-dependency links nothing into
+    // the module and must stay green.
+    const walk = (features: string) => codecLines(walkWasmGraph(["--no-default-features", "--features", features]));
+    const all = codecLines(walkWasmGraph(["--all-features"]));
+    const combined = walk("video-worker,decode-worker");
+    const features = (lines: string[]) => lines.map((line) => line.slice(line.lastIndexOf("|") + 1));
+    if (all.length === 0) {
+      throw new Error(
+        "F-228's design plan item 5 and AC9. The wasm module names no ocelli-codec edge under any feature, so the csp probe has no worker decode case to measure when the video route lands its shell. The resolved normal-edge graph of ocelli-wasm under every feature should name the codec through the video-worker feature, AC21's measured branch:\n" +
+          walkWasmGraph(["--all-features"]),
+      );
     }
-    throw new Error(
-      "F-228's design plan item 5 and AC9. The wasm module decodes nothing today, so the csp probe has no worker decode case to measure. The resolved normal-edge graph of ocelli-wasm, with every feature enabled, names ocelli-codec, so the codec is linked into the module. Extend examples/viewer-react/csp-probe.mjs to decode one frame in the worker under the policy before that dependency lands:\n" +
-        probe.stdout,
-    );
+    if (all.length !== 1) {
+      throw new Error(
+        "F-241's phase 2 review ruling R6. The resolved normal-edge graph of ocelli-wasm under every feature names more than one ocelli-codec edge, so a second codec route left the video and decode workers:\n" +
+          walkWasmGraph(["--all-features"]),
+      );
+    }
+    if (all.join("\n") !== combined.join("\n")) {
+      throw new Error(
+        "F-241's R6 and F-202's AC10. The ocelli-codec edge the every-feature walk resolves is not the combined video-worker and decode-worker edge, so a third feature names the codec. The every-feature walk names:\n" +
+          all.join("\n") +
+          "\nand the combined walk names:\n" +
+          combined.join("\n"),
+      );
+    }
+    expect(walk("render-worker"), "F-202's AC10. The standalone render worker stays codec-free.").toEqual([]);
+    expect(features(walk("video-worker")), "F-241's R5. The standalone video worker names the demuxer alone.").toEqual(["video"]);
+    expect(features(walk("decode-worker"))[0]?.split(","), "F-202's AC10. The standalone decode worker enables the image registry.").toContain("image");
   });
 });
 

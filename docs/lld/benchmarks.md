@@ -1,7 +1,7 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245
-**Last updated:** 2026-11-11
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241
+**Last updated:** 2026-11-23
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
 instrument:
@@ -974,6 +974,65 @@ This mode writes ignored `colour-comparison.json`, `colour-comparison.md` and
 trials and the complete process receipts remain in the JSON, with separate
 memory bounds. No equipped comparison or cost conclusion follows from the
 fake-tool contract tests or bounded functional smoke checks.
+
+### Video comparison mode, F-241
+
+`bin/ocelli.sh bench --compare-cornerstone --video --video-dir <root>` runs
+the same comparison route over the corpus producer's synthetic clips. The
+root is what the producer's `--benchmark-video` command wrote, and both
+clips must validate against the producer's gold records before anything
+launches, so one clip's absence refuses the whole input. The mode runs no
+image workload and no pixel precondition, and it is deliberately not a row
+in subjects.json.
+
+Both sides run Google Chrome's stable channel through Playwright's
+`channel: 'chrome'`, the channel the evidence decision requires because the
+bundled Chromium decodes no H.264. Each side's actual browser version is
+recorded in the report, and the record claims no hardware decode from any
+hint. The Ocelli side is the complete Folder page against the release
+native process: the page posts the clip, a page worker demuxes the stream
+through its Rust module and decodes it with the browser's WebCodecs
+decoder, the decoded planes are uploaded to the native process, which
+converts the colour once and returns the preview raster the page draws. The
+reference side is a page bundled from the pinned @cornerstonejs/core 5.8.2
+install with the oracle's own browser shims, whose VideoViewport plays the
+same clip from a fixtures URL the harness serves. Every library name it
+uses is grounded in the installed source: `Enums.ViewportType.VIDEO`, the
+viewport's own `setVideoURL`, `setProperties`, `setFrameRange` and one-based
+`setFrameNumber`, and no invented method names. The actual bundler builds
+that page before any run, so an invented export or a missing helper graph
+refuses the run instead of the browser.
+
+Frame identity on both sides is the embedded eight-block code of the frame
+each side's visible canvas actually shows, read from canvas pixels through
+the accepted metric, which refuses a blank or transparent canvas and
+requires the neutral witness beside the marker. Neither `currentTime` nor a
+reported frame index is trusted on either side. The four metrics are the
+four the `viewer.video_playback` subject declares, and N is per side
+everywhere. First frame runs five fresh pages per side per clip, from each
+side's own declared start to the physical paint of the clip's first frame.
+Sustained rate runs three ten-second cines per side per clip over each
+side's own play entry, bounded by each side's own pause, and reports
+physical frame changes per second, never redraws or commands. Peak memory
+runs three sessions per side over the accepted `ps` RSS provider sampled
+every 20 ms across the owned browser family plus the native process, each
+session one page over both clips, and the reported peak is that session's
+own sampled window, never a whole-lifetime figure. Frame identity runs
+three fifty-seek batteries per side per clip through each side's own seek
+entry, where a wrong physical frame is a miss with its cause and never a
+faster success.
+
+Every trial that does not complete, and every presented identity that does
+not qualify, becomes a miss row with its cause and an invalid summary cell.
+The summary carries no threshold and no pass or fail. The mode writes
+ignored `video-comparison.json` and `video-comparison.txt`, the text
+rendered by the video record's own renderer rather than the image report's.
+One attempt owns only its own mode's artifact names, so a video attempt
+never removes the image and colour reports and a failed image or colour
+attempt never removes the video reports. Video actors register in the
+comparison context before any resource is acquired, a failed startup rolls
+its browser and native process back while preserving the primary error, and
+a failing cleanup marks the run so it cannot read green.
 
 ## Measured largest colour frames, F-239 and F-240
 

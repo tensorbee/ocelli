@@ -1,0 +1,41 @@
+# F-202 render worker independent review, pass2
+
+Verdict: 2 defects, 1 protocol-coverage smell, 0 nitpicks in this bounded repair. Original packed transport, source-generation mapping, initial-selection and counter findings are substantially repaired. Publication/command intent ownership remains incomplete. No integration approval.
+
+Reviewed frozen full tree `ff1d25b4bfb028e92f6cfd580939a27ac4bffdad` against `abe9ca58d988e27911bc8fe91dfcaa33374ce4ab`. Exactly render-worker.js and its tests change, +796/-289. ESLint and decode worker remain unchanged. Read all changed functions, new stateful fixture and handshake controls, author handoff and actual native command/stack contracts. No live source edits or execution were performed.
+
+## D1: Standalone commands are not owned by a source or intent
+
+REQUEST_KEYS.commands permits only kind/id/buffer, and runCommands checks only sourceActive before applyPackedBatch. The repaired settle token cannot prevent an old command batch from changing the current native window first. Concrete schedule: sourceA emits packed SetWindow but it is delayed. SourceB stages/commits the same frame index. The old batch arrives and applies to B because both phases are merely sourceActive. Its eventual stale settle is refused, but the old window is already in B's native state, and B's valid settle can publish it. A newer same-source intent has the analogous stale window/invert/camera mutation.
+
+Require the packed batch's explicit current source/intent authorization before any native apply or prestack retention. The page must obtain/bind the needed owner at a defined point, including the selection batch sent before show. Do not silently equate independent decode/render generation counters, and do not rely on correlation id alone. Add old-source same-index and older-intent packed SetWindow controls with zero apply_commands as the desired negative, plus a current owned positive and physical publication when equipped. This is the remaining part of original D3: moving commands out of settle has bypassed that new guard.
+
+## D2: The global decodeIntent misassociates late same-source replies
+
+commitHeld assigns the mutable latest decodeIntent to every arriving pair, rather than associating that pair with the show/request which asked for it. Facts carry a correlation id but it is only echoed, not matched to the decode intent. Two same-frame misses can therefore label the older response with the newer intent. A later resident hit can also be overwritten by an older outstanding response.
+
+A reachable interleaving is two outstanding same-frame0 misses under intentsI2/I3, then the first response commits/cache-populates0 and relays I3. A newer resident show0 establishes pendingI4. Then the second outstanding frame0 response arrives. It passes source generation and the actual native selected0 commit. It overwrites pendingPublish with stale decodeIntentI3, and the valid I4 settle is refused. Different-frame native selection checks do not protect this same-index case. This can also occur through return-to0 while an earlier0 request is still outstanding.
+
+Bind the actual requested frame/correlation to its requesting source and intent, and reject obsolete replies before configure/commit/pending-state mutation. Do not infer response ownership from whichever show last updated a global. Keep the valid latest resident pending untouched when an obsolete pair arrives. Test same-frame duplicate/outstanding response and resident-hit combinations, not only old source generations and a late different-index native Selection refusal. If the page protocol prevents duplicate outstanding requests, that invariant must be explicit and enforced rather than assumed by the worker's current generic acceptance contract.
+
+## S1: Post-publication interaction handshake is not established
+
+runSettle consumes pendingPublish even when refine=true. After an initial full publish, commands plus settle/refine using its previous token therefore cannot repaint. A refined publish likewise cannot be followed by its final settle under the same token. Existing tests start with a fresh pending decode and exercise one publisher only, so they do not qualify continuous window/pan/invert interaction and final settlement.
+
+This is not a claim every interaction is impossible: show of the current cached frame can rearm a fresh intent with stored facts and no new decode/commit. But the intended page handshake must explicitly choose and test this route or retain a suitable published-source authorization for subsequent owned command batches. Preserve the user's manual window when re-relaying the same frame's file facts. Require actual sequence initial publish, repeated owned view changes/refine, then settle, without unnecessary decode or application of old fact windows. The current handoff's at-most-one commands followed by show OR settle does not explain that full lifecycle or test its positives.
+
+## Verified repairs and non-findings
+
+Original D1 packed transport closes at the message/byte level. The worker accepts the page's ArrayBuffer and hands exact bytes to the landed writer. The header walk uses generated command ids/payload lengths, unsigned lengths, viewport1, complete records and64-command bound. It does not duplicate payload numeric/enum semantics, and native apply remains transactional. Unknown inner JSON commands are no longer an alternative accepted transport.
+
+Original D2 stale-source mapping closes for the declared handshake: every activating stage binds explicit decode generation, port facts preserve and check it before stack configure/commit/relay, and no comparison assumes equal local worker counters. Old complete pairs after replace/reactivation are rejected. The failed-stage retry unit controls demonstrate deliberately unequal render/decode numbers, but simulate the page's declared association rather than execute a real failed decode worker stage. That remains an integration qualification.
+
+Original D4 is repaired in source by retaining exact prestack batches and replaying after the first real stack install. Stateful tests now model empty-stack Scroll as no-op, configure selection reset0 and selected-index commit refusal. They cover first nonzero and scrub before initial completion. Actual Zoom and Pan are absolute setters, so replay does not demonstrate doubled zoom/pan. Root's actual1/2/2/2 disproof is explicitly preserved, and no such finding is reported. The actual first-selection provider1/0/1/1 contract remains independently qualified. Prestack arrays retain command buffers until installation, so no bounded queue/memory-cost claim follows from an individual64-command cap.
+
+Both previous smells close: counters are module-owned, the test supplies fresh OffscreenCanvas prototypes instead of production re-evaluation markers, and high-bit dropped counts use unsigned conversion. New timer tests actually invoke captured callbacks, verify drain/rearm and stop-on-release rather than only recording handles. CPU-only publishers, RGB photometric1, strict outer F230 fields, no sample buffer to page, required export guards and permanent no-export-after-trap paths remain intact in the changed source. No actual WASM/browser/trap transport observation is inferred from mocked exports.
+
+The original stale-settle tests now reject older frame and reused-index tokens before publisher calls. That is useful but does not close D1's separately applied mutation or D2's late same-source association. Native atomic command handling is not misreported as partial application. Existing full source/refusal/tier claims remain bounded by the actual provider contract, not mock success alone.
+
+## Evidence limits
+
+Author reports48 render units plus scoped lint/types green. Root's direct66 combined worker/scoped checks are separate execution evidence. No execution was performed by this reviewer. The prior three original diagnostic REDs remain their old-tree observations, not a final current runtime result. No new gate, browser/server/native/Cargo/npm/security/CSP/probe, encoding, memory or performance task ran here. No source/index/canonical edit or subagent occurred. Future page sender, serving, real workers/WASM, trap builds and external acceptance remain open. A repaired immutable source and exact checks are required before integration.

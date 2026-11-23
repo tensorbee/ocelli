@@ -13,6 +13,7 @@ use std::{
 
 const DEFAULT_SCRATCH_CAPACITY: usize = 64 * 1024;
 
+use dicom_core::{DataElement, PrimitiveValue};
 use dicom_encoding::transfer_syntax::{Codec, TransferSyntax};
 use dicom_object::{
     DefaultDicomObject, DicomCollectorOptions, FileMetaTable, InMemDicomObject, Tag,
@@ -24,6 +25,8 @@ use dicom_parser::dataset::{
     lazy_read::{LazyDataSetReader, LazyDataSetReaderOptions},
 };
 use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
+
+use crate::metadata_rows::RecordedPixel;
 
 const PART10_PREFIX_END: usize = 132;
 const PREAMBLE_LENGTH: u64 = 128;
@@ -65,6 +68,9 @@ enum DataSetContainer {
     },
     Item {
         end: Option<u64>,
+        /// The tag of the item's previous element, for the PS3.5 7.1 order
+        /// check.
+        last_tag: Option<Tag>,
     },
     PixelSequence {
         has_basic_offset_table: bool,
@@ -154,6 +160,7 @@ impl TransferSyntaxInfo {
 pub struct ParsedDicom {
     object: DefaultDicomObject,
     transfer_syntax: TransferSyntaxInfo,
+    tags_out_of_order: bool,
 }
 
 impl ParsedDicom {
@@ -174,6 +181,64 @@ impl ParsedDicom {
     pub const fn transfer_syntax(&self) -> TransferSyntaxInfo {
         self.transfer_syntax
     }
+
+    /// True when the data set, or any sequence item in it, held an element
+    /// whose tag is not above the tag of the element before it in the same
+    /// container: out of order or repeated. PS3.5 7.1 requires ascending
+    /// order with each tag once, but the parse accepts such a stream, as
+    /// cornerstone3D does. The object keeps each container's elements in tag
+    /// order with the last of a repeated tag, so the order dicom-rs read them
+    /// in, and the character set it read each one under, is not recoverable
+    /// from the object.
+    #[must_use]
+    pub const fn tags_out_of_order(&self) -> bool {
+        self.tags_out_of_order
+    }
+
+    /// Empty the top-level Pixel Data value in place and return the record
+    /// of what it held, for the decode route's kept object.
+    ///
+    /// The element's header stays, its tag and VR, with a zero-length value,
+    /// so the metadata walk still finds the row. The record is taken from the
+    /// element before the value is replaced: the byte count is the figure the
+    /// walk's byte-count note shows, the value length of a native value or
+    /// the fragment sum of an encapsulated one, and the value multiplicity
+    /// is 0 for an originally empty value and 1 otherwise, PS3.5 6.4. The
+    /// out-of-order flag is the parse's and is unchanged, so
+    /// [`crate::metadata_rows_json_parsed_with_pixel_lengths`] over the
+    /// emptied parse with this record is the local route's JSON of the full
+    /// parse. A Pixel Data inside a sequence item is never touched.
+    ///
+    /// Nothing changes when the data set holds no top-level Pixel Data, or
+    /// when the note would show no byte count, which a record cannot carry.
+    pub fn empty_pixel_data(&mut self) -> PixelDataEdit {
+        let Some(element) = self.object.get(PIXEL_DATA) else {
+            return PixelDataEdit::Absent;
+        };
+        let Some(recorded) = crate::metadata_rows::recorded_pixel(element) else {
+            return PixelDataEdit::Unrecorded;
+        };
+        let vr = element.vr();
+        // The replaced element, and with it the pixel value, drops here.
+        drop(
+            self.object
+                .put(DataElement::new(PIXEL_DATA, vr, PrimitiveValue::Empty)),
+        );
+        PixelDataEdit::Emptied(recorded)
+    }
+}
+
+/// What [`ParsedDicom::empty_pixel_data`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PixelDataEdit {
+    /// The data set holds no top-level Pixel Data. Nothing changed.
+    Absent,
+    /// The value was emptied and this record of it is kept beside it.
+    Emptied(RecordedPixel),
+    /// The note would show no byte count, an overflowed fragment sum or an
+    /// omitted value, so nothing changed.
+    Unrecorded,
 }
 
 /// A patient-safe parser failure.
@@ -297,7 +362,7 @@ fn parse_part10_inner(
         .get(data_set_start..)
         .ok_or(ParseError::InvalidDataSet)?;
     let mut data_set = adapt_data_set(encoded_data_set, transfer_syntax, decoded_dataset_max)?;
-    validate_data_set_structure(&data_set, transfer_syntax)?;
+    let tags_out_of_order = validate_data_set_structure(&data_set, transfer_syntax)?;
     append_completion_sentinel(&mut data_set, info.dispatch_path());
 
     let mut collector = DicomCollectorOptions::new()
@@ -320,6 +385,7 @@ fn parse_part10_inner(
     Ok(ParsedDicom {
         object,
         transfer_syntax: info,
+        tags_out_of_order,
     })
 }
 
@@ -475,10 +541,15 @@ fn validate_deflated_stream_end(encoded: &[u8], consumed: u64) -> Result<(), Par
 /// a top-level group 0002 element here reserves one valid Explicit VR element
 /// as an out-of-band completion marker without relying on private-element
 /// allocation or a finite search through untrusted value bytes.
+///
+/// The answer is true when some container, the data set or a sequence item,
+/// held a tag not above its predecessor, which PS3.5 7.1 does not allow. The
+/// stream is still accepted, because cornerstone3D accepts it, and the answer
+/// is kept for the metadata rows to say so.
 fn validate_data_set_structure(
     data_set: &[u8],
     transfer_syntax: &'static TransferSyntax,
-) -> Result<(), ParseError> {
+) -> Result<bool, ParseError> {
     let mut options = LazyDataSetReaderOptions::default();
     options.odd_length = OddLengthStrategy::Fail;
     let position = Rc::new(Cell::new(0));
@@ -491,6 +562,8 @@ fn validate_data_set_structure(
     let mut containers = Vec::new();
     let mut sequence_depth = 0_usize;
     let encapsulated = transfer_syntax.is_encapsulated_pixel_data();
+    let mut root_last_tag = None;
+    let mut out_of_order = false;
 
     loop {
         let position_before = position.get();
@@ -512,6 +585,7 @@ fn validate_data_set_structure(
                 {
                     return Err(ParseError::InvalidDataSet);
                 }
+                out_of_order |= note_tag(&mut containers, &mut root_last_tag, header.tag);
             }
             LazyDataToken::SequenceStart { tag, len } => {
                 if matches!(containers.last(), Some(DataSetContainer::Sequence { .. }))
@@ -527,6 +601,7 @@ fn validate_data_set_structure(
                 if sequence_depth >= MAX_SEQUENCE_DEPTH {
                     return Err(ParseError::SequenceTooDeep);
                 }
+                out_of_order |= note_tag(&mut containers, &mut root_last_tag, tag);
                 sequence_depth += 1;
                 containers.push(DataSetContainer::Sequence {
                     end: container_end(position_after, len.0)?,
@@ -539,6 +614,7 @@ fn validate_data_set_structure(
                     return Err(ParseError::InvalidDataSet);
                 }
                 validate_encapsulated_pixel_data_header(data_set, position_before, position_after)?;
+                out_of_order |= note_tag(&mut containers, &mut root_last_tag, PIXEL_DATA);
                 containers.push(DataSetContainer::PixelSequence {
                     has_basic_offset_table: false,
                     has_fragment: false,
@@ -579,6 +655,7 @@ fn validate_data_set_structure(
                 let container = match containers.last().copied() {
                     Some(DataSetContainer::Sequence { .. }) => DataSetContainer::Item {
                         end: container_end(position_after, len.0)?,
+                        last_tag: None,
                     },
                     Some(DataSetContainer::PixelSequence {
                         has_basic_offset_table,
@@ -611,7 +688,7 @@ fn validate_data_set_structure(
             }
             LazyDataToken::ItemEnd => {
                 let pixel_item_kind = match containers.last().copied() {
-                    Some(DataSetContainer::Item { end }) => {
+                    Some(DataSetContainer::Item { end, .. }) => {
                         validate_container_end(data_set, end, position_before, position_after)?;
                         None
                     }
@@ -646,10 +723,30 @@ fn validate_data_set_structure(
     }
 
     if containers.is_empty() {
-        Ok(())
+        Ok(out_of_order)
     } else {
         Err(ParseError::TruncatedDataSet)
     }
+}
+
+/// Record one element's tag against the previous tag of the container it
+/// sits in, the data set when no container is open and the innermost item
+/// otherwise. True when the tag is not above that previous tag, which is out
+/// of order or repeated under PS3.5 7.1. A sequence or an encapsulated pixel
+/// container holds items rather than elements, so it records nothing.
+fn note_tag(
+    containers: &mut [DataSetContainer],
+    root_last_tag: &mut Option<Tag>,
+    tag: Tag,
+) -> bool {
+    let previous = match containers.last_mut() {
+        None => root_last_tag,
+        Some(DataSetContainer::Item { last_tag, .. }) => last_tag,
+        Some(_) => return false,
+    };
+    let out_of_order = previous.is_some_and(|last| tag <= last);
+    *previous = Some(tag);
+    out_of_order
 }
 
 fn validate_encapsulated_pixel_data_header(

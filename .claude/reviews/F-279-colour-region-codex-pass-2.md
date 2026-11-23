@@ -1,0 +1,19 @@
+# F-279 colour region independent review, pass2
+
+Verdict: 0 defects, 0 smells, 0 nitpicks in the bounded repaired slice. All three pass1 findings are addressed. This does not approve the whole feature.
+
+Reviewed immutable full tree `1bfe7c3aefdf3f296ec77d4f3d4d143f4791f06c` against previously reviewed `c9504b53f6bb581d8137a2a3ce53c861598e8a8a`. The complete delta contains only `examples/folder-viewer/src/measure.rs` and `examples/folder-viewer/tests/colour_region.rs`. Reads used immutable Git objects from `/private/tmp/ocelli-s48-f279-region-review`, independently of GLM's other mutable worktree.
+
+S1 closes. The production colour helper now explicitly attributes this fold's domain and excluded transforms to project D29 policy, without saying PS3.3 places VOI after colour. The noisy fixture has the corresponding accurate policy explanation. Public RegionExtent documentation now distinguishes monochrome modality extrema with excluded padding from colour luminance extrema with every contained centre counted. These changes match the actual caller behavior and preserve the normative chain.
+
+S2 closes. The three one-row bands now contain low RGB(10,20,30), high RGB(200,100,50), and final middle RGB(50,50,50). The expected min18.596, max117.65 and count120000 are unchanged and remain independently computed literals. The coefficients sum to one, so the neutral final row has luminance50, strictly between both extrema. Resetting least at every band would return50 instead of18.596, and independently resetting greatest would return50 instead of117.65. The test is therefore now source-demonstrably sensitive to both lost-extreme errors. This is mathematical/source review, not a claim that either mutant has already executed.
+
+S3 closes at source. Both fixed initial element prefixes use vec! initialization. Comparison of each old push prefix with its new literal shows the same tags, VRs, values and order. Later conditional elements, common bit-depth loops, sort/write logic and payloads are unchanged. There is no lint allowance or production workaround. Actual clippy success remains root's execution obligation until its receipt is available.
+
+The only production-file changes are comments. An independent source comparison after removing line comments found the entire non-comment production source identical between these two frozen trees. Thus pass1's reviewed arithmetic, geometry, owner/lifetime checks, row-band offset, count bound, error mapping and colour recipe composition carry over unchanged. Tests retain their public region_extent_frame path and literal extrema, and there is no tolerance, policy or baseline relaxation.
+
+The original handoff's false claim that a large fixture distinguishes per-pixel binary32 rounding from rounding extrema is explicitly superseded by root's source-inspection-only qualification. Monotone rounding commutes with finite min/max. Retaining that original author handoff as historical evidence does not make it valid mutation evidence. The production implementation continues to narrow only the final f64 extrema as specified.
+
+Applied ICC, PALETTE COLOR and the other colour recipe variants still lack dedicated public route fixtures in this slice. Reuse of their shared mapper was reviewed but is not presented as executed route coverage. Page integration, browser gold, existing monochrome regression execution and whole-feature acceptance remain separate.
+
+No Cargo, rustc, browser, guard/security, encoding, memory or performance acquisition was run by this reviewer. No tracked file, index or canonical record was edited. Root's planned exact-tree targeted tests, existing measure suite, clippy and independent least/greatest/Rec601 mutants were not yet supplied as completed receipts when this source verdict was written. This verdict is source closure of the three findings, not pre-approval of those future runs.

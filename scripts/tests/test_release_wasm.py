@@ -21,6 +21,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -205,6 +207,9 @@ class StageRecordedIdentity(unittest.TestCase):
             json.dumps({"name": "@ocelli/wasm", "version": "0.1.0"}) + "\n")
         shutil.copy2(ROOT / ".." / "packages" / "wasm" / "scripts" /
                      "stage.mjs", package / "scripts" / "stage.mjs")
+        (root / "scripts").mkdir()
+        for name in ("pin_and_size_check.py", "viewer_build_check.py"):
+            shutil.copy2(ROOT / name, root / "scripts" / name)
         (root / "README.md").write_text("tracked\n")
         self.git(root, "add", "-A", "-f")
         self.git(root, "commit", "-q", "-m", "base")
@@ -240,6 +245,79 @@ class StageRecordedIdentity(unittest.TestCase):
             return package_check.wasm_identity_from_tarball(tarball, "0.1.0")
         finally:
             package_check.ROOT = saved
+
+    def test_leaking_stage_refuses_before_touching_existing_dist(self):
+        root = self.scratch_repository()
+        module = root / "crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm"
+        module.write_bytes(b"\0asm /other/.cargo/registry/src/leak.rs")
+        dist = root / "packages/wasm/dist"
+        dist.mkdir()
+        marker = dist / "preserve.txt"
+        marker.write_text("last usable package")
+        done = subprocess.run(["node", str(root / "packages/wasm/scripts/stage.mjs")],
+                              cwd=root, capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("wasm path", done.stdout + done.stderr)
+        self.assertEqual(marker.read_text(), "last usable package")
+
+    def test_logical_home_stage_refuses_before_touching_existing_dist(self):
+        root = self.scratch_repository()
+        homes = tempfile.TemporaryDirectory(prefix="f281-stage-homes-")
+        self.addCleanup(homes.cleanup)
+        physical = Path(homes.name) / "physical home"
+        physical.mkdir()
+        physical = physical.resolve()
+        logical = Path(homes.name) / "configured home"
+        logical.symlink_to(physical, target_is_directory=True)
+        module = root / "crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm"
+        dist = root / "packages/wasm/dist"
+        dist.mkdir()
+        marker = dist / "preserve.txt"
+        marker.write_text("last usable package")
+        for spelling in (logical, physical):
+            with self.subTest(spelling=spelling):
+                dist.mkdir(exist_ok=True)
+                marker.write_text("last usable package")
+                module.write_bytes(b"\0asm" + str(spelling).encode() + b"/private-source/lib.rs")
+                done = subprocess.run(["node", str(root / "packages/wasm/scripts/stage.mjs")],
+                                      cwd=root, env=dict(os.environ, HOME=str(logical)),
+                                      capture_output=True, text=True)
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("wasm path", done.stdout + done.stderr)
+                self.assertEqual(marker.read_text(), "last usable package")
+        module.write_bytes(b"\0asm" + str(logical).encode() + b"x/source "
+                           + str(physical).encode() + b"x/source /cargo /checkout")
+        done = subprocess.run(["node", str(root / "packages/wasm/scripts/stage.mjs")],
+                              cwd=root, env=dict(os.environ, HOME=str(logical)),
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_cold_build_scan_precedes_hashing_and_sets_checkout_pwd(self):
+        for leaking in (False, True):
+            with self.subTest(leaking=leaking):
+                root = self.scratch_repository()
+                if leaking:
+                    (root / "crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm").write_bytes(
+                        b"\0asm /other/.cargo/registry/src/leak.rs")
+                    self.git(root, "add", "-A")
+                    self.git(root, "commit", "-q", "-m", "synthetic leaking input")
+                with tempfile.TemporaryDirectory() as directory:
+                    work = Path(directory)
+                    real_run = subprocess.run
+                    observed = []
+                    def run(command, **kwargs):
+                        if command[0] == "bin/ocelli.sh" or "--scan-wasm-paths" in command:
+                            observed.append(kwargs.get("env", {}).get("PWD"))
+                        return real_run(command, **kwargs)
+                    with mock.patch.object(release_wasm, "ROOT", root), mock.patch.object(release_wasm.subprocess, "run", side_effect=run):
+                        if leaking:
+                            with mock.patch.object(release_wasm, "sha256", side_effect=AssertionError("leaking bytes must not be hashed")):
+                                with self.assertRaisesRegex(RuntimeError, "wasm path scan"):
+                                    release_wasm.cold_digests("HEAD", work)
+                        else:
+                            self.assertEqual(release_wasm.cold_digests("HEAD", work), COLD)
+                    self.assertEqual(observed, [str(work / "checkout")] * 3)
 
     def test_a_staged_change_records_and_the_gate_takes_it(self) -> None:
         root = self.scratch_repository()

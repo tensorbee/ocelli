@@ -7,16 +7,16 @@
 //! Annex A profiles does.
 
 use super::{
-    FrameSize, VideoError,
+    FrameSize, SampleFormat, VideoError,
     bits::{Bits, to_usize, units},
     h264::{SignalType, cropped, dimension},
     table::{AccessUnit, StreamInfo},
 };
 
 /// 7.4.3.2.1, sps_seq_parameter_set_id is 0 to 15.
-const SPS_IDS: usize = 16;
+pub(crate) const SPS_IDS: usize = 16;
 /// 7.4.3.3.1, pps_pic_parameter_set_id is 0 to 63.
-const PPS_IDS: usize = 64;
+pub(crate) const PPS_IDS: usize = 64;
 /// 7.4.3.2.1, num_short_term_ref_pic_sets is 0 to 64 and
 /// num_long_term_ref_pics_sps is 0 to 32.
 const MAX_SHORT_TERM_SETS: u32 = 64;
@@ -128,6 +128,8 @@ pub(crate) struct Sps {
     visible_size: FrameSize,
     signal: Option<SignalType>,
     field_seq: bool,
+    /// sps_max_num_reorder_pics of the highest sub-layer, 7.4.3.2.1.
+    max_num_reorder_pics: u32,
 }
 
 impl Sps {
@@ -145,6 +147,7 @@ impl Sps {
             // general_interlaced_source_flag 1 says the source is interlaced.
             interlaced: self.field_seq
                 || (self.profile.interlaced_source() && !self.profile.progressive_source()),
+            reorder_frames: Some(self.max_num_reorder_pics),
         }
     }
 }
@@ -366,6 +369,9 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
         MAX_DPB_SIZE
     };
     let mut max_dec_pic_buffering_minus1 = 0;
+    // The loop's last pass is the highest sub-layer, HighestTid, whose
+    // reorder bound applies to a decode of every layer.
+    let mut max_num_reorder_pics = 0;
     for _ in first_layer..=sub_layers_minus1 {
         // 7.4.3.2.1: sps_max_dec_pic_buffering_minus1 is 0 to MaxDpbSize - 1,
         // and A.4.2 gives MaxDpbSize by A-2, at most 16, except at level 8.5,
@@ -377,7 +383,7 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
             dpb_limit - 1,
             "sps_max_dec_pic_buffering_minus1 over MaxDpbSize - 1",
         )?;
-        bits.ue_max(
+        max_num_reorder_pics = bits.ue_max(
             max_dec_pic_buffering_minus1,
             "sps_max_num_reorder_pics over sps_max_dec_pic_buffering_minus1",
         )?;
@@ -487,6 +493,7 @@ pub(crate) fn parse_sps(nal: &[u8]) -> Result<(usize, Sps), VideoError> {
             visible_size,
             signal,
             field_seq,
+            max_num_reorder_pics,
         },
     ))
 }
@@ -526,13 +533,13 @@ fn vui(bits: &mut Bits<'_>) -> Result<(Option<SignalType>, bool), VideoError> {
 
 /// The fields of 7.3.2.3.1 a slice segment header needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Pps {
+pub(crate) struct Pps {
     sps_id: usize,
     output_flag_present: bool,
     num_extra_slice_header_bits: u32,
 }
 
-fn parse_pps(nal: &[u8]) -> Result<(usize, Pps), VideoError> {
+pub(crate) fn parse_pps(nal: &[u8]) -> Result<(usize, Pps), VideoError> {
     let mut bits = Bits::rbsp(
         nal.get(2..).unwrap_or_default(),
         "HEVC picture parameter set",
@@ -553,13 +560,18 @@ fn parse_pps(nal: &[u8]) -> Result<(usize, Pps), VideoError> {
 }
 
 /// 7.3.6.1 up to slice_pic_order_cnt_lsb, for the first slice segment of a
-/// picture. Returns None for any later slice segment.
-fn first_slice_poc_lsb(
+/// picture. Returns the picture's `no_output_of_prior_pics_flag` with the
+/// order count inputs, and `None` for any later slice segment. The flag is
+/// present for the IRAP picture types 16 to 23 and absent otherwise, and it
+/// is the header bit itself: 7.4.7.1 gives it its meaning for an IDR or BLA
+/// only, so a caller derives a CRA's own `NoOutputOfPriorPicsFlag` from the
+/// picture's `NoRaslOutputFlag`, C.5.2.2.
+pub(crate) fn first_slice_poc_lsb(
     nal: &[u8],
     kind: u8,
     sps_table: &[Option<Sps>],
     pps_table: &[Option<Pps>],
-) -> Result<Option<(u32, u8)>, VideoError> {
+) -> Result<Option<(u32, u8, bool)>, VideoError> {
     let mut bits = Bits::rbsp(
         nal.get(2..).unwrap_or_default(),
         "HEVC slice segment header",
@@ -567,9 +579,11 @@ fn first_slice_poc_lsb(
     if !bits.flag()? {
         return Ok(None); // first_slice_segment_in_pic_flag
     }
-    if (nal::BLA_W_LP..=nal::RSV_IRAP_23).contains(&kind) {
-        bits.flag()?; // no_output_of_prior_pics_flag
-    }
+    let no_output_of_prior_pics = if (nal::BLA_W_LP..=nal::RSV_IRAP_23).contains(&kind) {
+        bits.flag()? // no_output_of_prior_pics_flag
+    } else {
+        false
+    };
     let pps_id = to_usize(
         bits.ue_max(63, "slice_pic_parameter_set_id over 63")?,
         "HEVC slice segment header",
@@ -603,7 +617,7 @@ fn first_slice_poc_lsb(
     } else {
         bits.bits(sps.log2_max_poc_lsb)?
     };
-    Ok(Some((lsb, sps.log2_max_poc_lsb)))
+    Ok(Some((lsb, sps.log2_max_poc_lsb, no_output_of_prior_pics)))
 }
 
 /// The state 8.3.1 carries from picture to picture.
@@ -619,6 +633,12 @@ struct PocState {
     /// Whether the last IRAP picture began with NoRaslOutputFlag 1 and can
     /// have RASL pictures, which are then not output.
     rasl_skipped: bool,
+    /// Whether that IRAP picture was the stream's first picture, so its
+    /// RASL leading pictures can never be output by any decode: no random
+    /// access point exists before it. An IRAP picture past the stream's
+    /// first picture has one, and its own RASL pictures are the bridge's
+    /// named refusal instead, R16.
+    opens_discarding: bool,
 }
 
 impl Default for PocState {
@@ -630,6 +650,7 @@ impl Default for PocState {
             first_picture: true,
             after_end_of_sequence: false,
             rasl_skipped: false,
+            opens_discarding: false,
         }
     }
 }
@@ -643,14 +664,15 @@ impl PocState {
 
     /// The output position (coded video sequence, PicOrderCntVal) of one
     /// picture, 8.3.1, from its nal_unit_type, TemporalId and
-    /// slice_pic_order_cnt_lsb.
+    /// slice_pic_order_cnt_lsb, with the picture's own NoRaslOutputFlag,
+    /// 8.1.3.
     fn next(
         &mut self,
         kind: u8,
         temporal_id: u8,
         lsb: u32,
         log2_max_lsb: u8,
-    ) -> Result<(u32, i64), VideoError> {
+    ) -> Result<((u32, i64), bool), VideoError> {
         let irap = (nal::BLA_W_LP..=nal::RSV_IRAP_23).contains(&kind);
         // 3.31 NOTE: NoRaslOutputFlag is 1 for IDR and BLA pictures, and for
         // a CRA picture first in the stream or first after an end of sequence
@@ -665,10 +687,13 @@ impl PocState {
                 })?;
             }
             self.rasl_skipped = kind == nal::CRA || (nal::BLA_W_LP..=nal::BLA_N_LP).contains(&kind);
+            self.opens_discarding = self.first_picture;
         } else if irap {
             self.rasl_skipped = false;
+            self.opens_discarding = false;
         }
-        if self.rasl_skipped && (nal::RASL_N..=nal::RASL_R).contains(&kind) {
+        if self.rasl_skipped && self.opens_discarding && (nal::RASL_N..=nal::RASL_R).contains(&kind)
+        {
             return Err(VideoError::Unsupported {
                 feature: "an HEVC stream opening with RASL pictures that are never output",
             });
@@ -696,7 +721,7 @@ impl PocState {
             self.prev_msb = msb;
             self.prev_lsb = lsb;
         }
-        Ok((self.segment, msb + lsb))
+        Ok(((self.segment, msb + lsb), no_rasl_output))
     }
 }
 
@@ -705,6 +730,20 @@ impl PocState {
 fn reserved_vcl(kind: u8) -> bool {
     (nal::RSV_VCL_N10..=nal::RSV_VCL_R15).contains(&kind)
         || (nal::RSV_IRAP_22..=nal::VCL_LAST).contains(&kind)
+}
+
+/// The output position and the IRAP facts of the picture an access unit
+/// walk has open.
+struct OpenPicture {
+    order: (u32, i64),
+    irap: bool,
+    /// The picture's own NoRaslOutputFlag, 8.1.3.
+    no_rasl_output: bool,
+    /// Whether the pictures waiting before this picture are not output: the
+    /// slice header's own `no_output_of_prior_pics_flag` for an IDR or BLA,
+    /// 7.3.6.1, and NoRaslOutputFlag 1 for a CRA, which C.5.2.2 makes
+    /// NoOutputOfPriorPicsFlag 1.
+    no_output_of_prior_pics: bool,
 }
 
 /// Splits an HEVC byte stream into access units, 7.4.2.4.4, with the output
@@ -718,7 +757,7 @@ pub(crate) fn access_units(es: &[u8]) -> Result<(Vec<AccessUnit>, StreamInfo), V
     // The open access unit: first byte, start code position, its output
     // position and whether it is an IRAP picture.
     let mut open: Option<(usize, usize)> = None;
-    let mut picture: Option<((u32, i64), bool)> = None;
+    let mut picture: Option<OpenPicture> = None;
     let mut after_vcl = false;
     let mut last_end = 0usize;
     let mut poc = PocState::default();
@@ -780,7 +819,7 @@ pub(crate) fn access_units(es: &[u8]) -> Result<(Vec<AccessUnit>, StreamInfo), V
                 // such a unit neither starts nor ends a picture.
                 kind if reserved_vcl(kind) => {}
                 0..=nal::VCL_LAST => {
-                    if let Some((lsb, log2_max_lsb)) =
+                    if let Some((lsb, log2_max_lsb, slice_no_output)) =
                         first_slice_poc_lsb(nal, kind, &sps_table, &pps_table)?
                     {
                         if picture.is_some() {
@@ -788,8 +827,21 @@ pub(crate) fn access_units(es: &[u8]) -> Result<(Vec<AccessUnit>, StreamInfo), V
                             open = Some((unit.start, prefix));
                         }
                         let irap = (nal::BLA_W_LP..=nal::RSV_IRAP_23).contains(&kind);
-                        let order = poc.next(kind, temporal_id, lsb, log2_max_lsb)?;
-                        picture = Some((order, irap));
+                        let (order, no_rasl_output) =
+                            poc.next(kind, temporal_id, lsb, log2_max_lsb)?;
+                        picture = Some(OpenPicture {
+                            order,
+                            irap,
+                            no_rasl_output,
+                            // C.5.2.2: an IDR's or BLA's own slice header flag
+                            // is its NoOutputOfPriorPicsFlag, and a CRA
+                            // picture with NoRaslOutputFlag 1 makes
+                            // NoOutputOfPriorPicsFlag 1 whatever its own flag
+                            // says, 7.4.7.1 giving the header bit its meaning
+                            // for an IDR or BLA only.
+                            no_output_of_prior_pics: (slice_no_output && kind != nal::CRA)
+                                || (kind == nal::CRA && no_rasl_output),
+                        });
                     }
                 }
                 _ => {}
@@ -812,20 +864,46 @@ pub(crate) fn access_units(es: &[u8]) -> Result<(Vec<AccessUnit>, StreamInfo), V
     Ok((found, info))
 }
 
+/// Where an end of sequence NAL unit sits in one sample, as the sample's
+/// first VCL NAL unit divides it: `(before the picture, after the
+/// picture)`. An end of sequence NAL unit before a CRA picture gives that
+/// CRA `NoRaslOutputFlag` 1, H.265 8.1.3, whether it shares the CRA's own
+/// access unit or closes the previous one, so the MP4 demuxer, which reads
+/// no access unit walk of its own, takes both facts from the samples.
+pub(crate) fn end_of_sequence_facts(sample: &[u8], format: SampleFormat) -> (bool, bool) {
+    let mut seen_picture = false;
+    let mut before = false;
+    let mut after = false;
+    for nal in super::nal_units(sample, format) {
+        let kind = (u16::from(nal.first().copied().unwrap_or(0)) >> 1) & 0x3F;
+        if kind == u16::from(nal::EOS) {
+            if seen_picture {
+                after = true;
+            } else {
+                before = true;
+            }
+        }
+        if kind <= u16::from(nal::VCL_LAST) {
+            seen_picture = true;
+        }
+    }
+    (before, after)
+}
+
 fn close(
     found: &mut Vec<AccessUnit>,
     open: &mut Option<(usize, usize)>,
-    picture: &mut Option<((u32, i64), bool)>,
+    picture: &mut Option<OpenPicture>,
     end: usize,
 ) -> Result<(), VideoError> {
     let (start, anchor) = open.take().ok_or(VideoError::Malformed {
         structure: "HEVC byte stream",
         reason: "an access unit without a start",
     })?;
-    let ((order, irap), range) =
+    let (picture, range) =
         picture
             .take()
-            .map(|value| (value, start..end))
+            .map(|picture| (picture, start..end))
             .ok_or(VideoError::Malformed {
                 structure: "HEVC byte stream",
                 reason: "an access unit without a coded picture",
@@ -833,20 +911,31 @@ fn close(
     found.push(AccessUnit {
         range,
         anchor,
-        order,
+        order: picture.order,
         // An IRAP picture, IDR, CRA or BLA, is where decoding may begin, as
         // the WebCodecs HEVC registration also takes a key chunk to be.
-        random_access: irap,
+        random_access: picture.irap,
+        // The slice header's own flag for an IDR or BLA, 7.3.6.1, and a CRA
+        // with NoRaslOutputFlag 1, which C.5.2.2 makes
+        // NoOutputOfPriorPicsFlag 1.
+        no_output_of_prior_pics: picture.no_output_of_prior_pics,
+        // A CRA that is first in the stream or follows an end of sequence
+        // NAL unit has NoRaslOutputFlag 1, 8.1.3, and drops its RASL
+        // leading pictures in every decode.
+        no_rasl_output: picture.no_rasl_output,
     });
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PocState, access_units, nal, parse_sps, profile_tier_level};
+    use super::{
+        PocState, access_units, end_of_sequence_facts, nal, parse_sps, profile_tier_level,
+    };
+    use crate::video::VideoCodec;
     use crate::video::{
-        VideoError,
-        bits::{Bits, Writer},
+        SampleFormat, VideoError,
+        bits::{Bits, Writer, annex_b},
         table::AccessUnit,
     };
 
@@ -863,8 +952,33 @@ mod tests {
     ) -> Result<Vec<(u32, i64)>, VideoError> {
         pictures
             .iter()
-            .map(|&(kind, temporal_id, lsb)| state.next(kind, temporal_id, lsb, 4))
+            .map(|&(kind, temporal_id, lsb)| {
+                state
+                    .next(kind, temporal_id, lsb, 4)
+                    .map(|(order, _)| order)
+            })
             .collect()
+    }
+
+    /// The end of sequence facts of one sample, R11: an end of sequence NAL
+    /// unit before the picture marks the before fact, one after it the
+    /// after fact, and a sample with neither marks neither. The NAL units
+    /// are a TRAIL_N, nal_unit_type 0, header bytes 0x00 0x01, and the end
+    /// of sequence unit, type 36, header bytes 0x48 0x01.
+    #[test]
+    fn the_end_of_sequence_facts_follow_the_picture_divide() {
+        let eos = vec![0x48_u8, 0x01];
+        let picture = vec![0x00_u8, 0x01, 0x55];
+        let (before, after) = end_of_sequence_facts(
+            &annex_b(&[eos.clone(), picture.clone()]),
+            SampleFormat::StartCodes,
+        );
+        assert!(before && !after);
+        let (before, after) =
+            end_of_sequence_facts(&annex_b(&[picture.clone(), eos]), SampleFormat::StartCodes);
+        assert!(!before && after);
+        let (before, after) = end_of_sequence_facts(&annex_b(&[picture]), SampleFormat::StartCodes);
+        assert!(!before && !after);
     }
 
     /// 3.31 NOTE: a CRA picture after an end of sequence NAL unit has
@@ -891,6 +1005,29 @@ mod tests {
             ],
         )?;
         assert_eq!(found, [(0, 0), (0, 3), (0, 1), (0, 2)]);
+        Ok(())
+    }
+
+    /// 8.1.3 through the state: a CRA that follows an end of sequence NAL
+    /// unit returns NoRaslOutputFlag 1, and the same CRA inside the
+    /// stream's own sequence returns 0.
+    #[test]
+    fn no_rasl_output_follows_the_end_of_sequence_rule() -> Result<(), VideoError> {
+        let mut state = PocState::default();
+        let _ = state.next(nal::IDR_W_RADL, 0, 0, 4)?;
+        let flag = state.next(nal::CRA, 0, 1, 4)?.1;
+        assert!(
+            !flag,
+            "a CRA in the stream's own sequence keeps its RASL pictures"
+        );
+        let mut state = PocState::default();
+        let _ = state.next(nal::IDR_W_RADL, 0, 0, 4)?;
+        state.end_of_sequence();
+        let flag = state.next(nal::CRA, 0, 1, 4)?.1;
+        assert!(
+            flag,
+            "a CRA after an end of sequence NAL unit drops its RASL pictures"
+        );
         Ok(())
     }
 
@@ -1268,6 +1405,201 @@ mod tests {
         }
     }
 
+    const VISUAL_ENTRY_FIXED: usize = 78;
+
+    fn box_of(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = u32::try_from(payload.len() + 8)
+            .unwrap_or(u32::MAX)
+            .to_be_bytes()
+            .to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn full_box(kind: &[u8; 4], payload: Vec<u8>) -> Vec<u8> {
+        let mut inner = vec![0_u8; 4];
+        inner.extend_from_slice(&payload);
+        box_of(kind, &inner)
+    }
+
+    /// A minimal HEVC MP4 built around the Segments units, so the MP4
+    /// path's own end of sequence facts are executed: each sample is one
+    /// access unit of the walk, length prefixed, and the hvcC record
+    /// carries the builder's SPS behind a four byte length. The boxes are
+    /// the sample table the demuxer reads, no others.
+    fn hevc_mp4(samples: &[Vec<Vec<u8>>]) -> Vec<u8> {
+        let length_prefixed = |unit: &Vec<u8>| {
+            let mut out = u32::try_from(unit.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes()
+                .to_vec();
+            out.extend_from_slice(unit);
+            out
+        };
+        let mdat_payload: Vec<u8> = samples
+            .iter()
+            .flat_map(|sample| sample.iter().map(length_prefixed))
+            .flatten()
+            .collect();
+        let lengths: Vec<usize> = samples
+            .iter()
+            .map(|sample| sample.iter().map(|unit| 4 + unit.len()).sum())
+            .collect();
+        let record = {
+            let sps = Segments::default().sps.nal();
+            let mut body = vec![0_u8; 21];
+            body.push(0xFF); // lengthSizeMinusOne 3, four byte lengths
+            body.push(1); // numOfArrays
+            body.push(0x80 | 33); // array completeness, nal_unit_type 33
+            body.extend_from_slice(&1_u16.to_be_bytes());
+            body.extend_from_slice(&u16::try_from(sps.len()).unwrap_or(u16::MAX).to_be_bytes());
+            body.extend_from_slice(&sps);
+            body
+        };
+        let entry = {
+            let mut body = vec![0_u8; VISUAL_ENTRY_FIXED];
+            body.extend(box_of(b"hvcC", &record));
+            box_of(b"hvc1", &body)
+        };
+        let count = u32::try_from(samples.len()).unwrap_or(u32::MAX);
+        let stsd = full_box(b"stsd", {
+            let mut body = 1_u32.to_be_bytes().to_vec();
+            body.extend(entry);
+            body
+        });
+        let stts = full_box(b"stts", {
+            let mut body = 1_u32.to_be_bytes().to_vec();
+            body.extend_from_slice(&count.to_be_bytes());
+            body.extend_from_slice(&512_u32.to_be_bytes());
+            body
+        });
+        let stsz = full_box(b"stsz", {
+            let mut body = 0_u32.to_be_bytes().to_vec();
+            body.extend_from_slice(&count.to_be_bytes());
+            for length in &lengths {
+                body.extend_from_slice(&u32::try_from(*length).unwrap_or(u32::MAX).to_be_bytes());
+            }
+            body
+        });
+        let stsc = full_box(b"stsc", {
+            let mut body = 1_u32.to_be_bytes().to_vec();
+            body.extend_from_slice(&1_u32.to_be_bytes());
+            body.extend_from_slice(&count.to_be_bytes());
+            body.extend_from_slice(&1_u32.to_be_bytes());
+            body
+        });
+        let stco = |offset: u32| {
+            full_box(b"stco", {
+                let mut body = 1_u32.to_be_bytes().to_vec();
+                body.extend_from_slice(&offset.to_be_bytes());
+                body
+            })
+        };
+        let mdhd = full_box(b"mdhd", {
+            let mut body = vec![0_u8; 8];
+            body.extend_from_slice(&12800_u32.to_be_bytes());
+            body.extend_from_slice(&0_u32.to_be_bytes());
+            body.extend_from_slice(&[0; 4]);
+            body
+        });
+        let hdlr = full_box(b"hdlr", {
+            let mut body = vec![0_u8; 4];
+            body.extend_from_slice(b"vide");
+            body.extend_from_slice(&[0; 12]);
+            body
+        });
+        // The chunk offset changes no box length, so the tree is built
+        // twice: once to measure the moov, once with the real offset.
+        let build = |offset: u32| {
+            let stbl = box_of(
+                b"stbl",
+                &[
+                    stsd.clone(),
+                    stts.clone(),
+                    stsz.clone(),
+                    stsc.clone(),
+                    stco(offset),
+                ]
+                .concat(),
+            );
+            let minf = box_of(b"minf", &stbl);
+            let mdia = box_of(b"mdia", &[mdhd.clone(), hdlr.clone(), minf].concat());
+            box_of(b"moov", &box_of(b"trak", &mdia))
+        };
+        let mut moov = build(0);
+        let mdat_at = u32::try_from(moov.len() + 8).unwrap_or(u32::MAX);
+        moov = build(mdat_at);
+        let mut out = moov;
+        out.extend_from_slice(
+            &u32::try_from(8 + mdat_payload.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        out.extend_from_slice(b"mdat");
+        out.extend_from_slice(&mdat_payload);
+        out
+    }
+
+    /// The MP4 path's end of sequence facts, R11: the access units of the
+    /// Segments walk become the samples, so a CRA whose sample the end of
+    /// sequence NAL unit precedes, or whose previous sample ends with one,
+    /// carries NoRaslOutputFlag 1 in its table row, and the same CRA
+    /// without one does not. An IDR or a BLA carries NoRaslOutputFlag 1
+    /// wherever it sits, 8.1.3, so their rows are marked in every stream.
+    /// The MP4 path reads no access unit walk, so the facts come from the
+    /// samples.
+    #[test]
+    fn the_mp4_path_marks_a_cra_after_end_of_sequence() -> Result<(), VideoError> {
+        let segments = Segments::default();
+        let eos: Vec<u8> = vec![0x48, 0x01];
+        // The walk's access units: the parameter sets and the IDR, the two
+        // TRAIL_R segments of one picture, the CRA, the BLA, and the rest.
+        let units = segments.units();
+        let range = |range: std::ops::Range<usize>| {
+            units
+                .get(range)
+                .map(|units| units.to_vec())
+                .unwrap_or_default()
+        };
+        let plain: Vec<Vec<Vec<u8>>> = vec![
+            range(0..3),
+            range(3..5),
+            range(5..6),
+            range(6..7),
+            range(7..8),
+            range(8..9),
+            range(9..10),
+        ];
+        let mut after = plain.clone();
+        if let Some(sample) = after.get_mut(1) {
+            sample.push(eos.clone());
+        }
+        let mut before = plain.clone();
+        if let Some(sample) = before.get_mut(2) {
+            sample.insert(0, eos);
+        }
+        // The presentation order is the IDR, the TRAIL_R, the CRA, the BLA,
+        // the TRAIL_R, the IDR_N_LP and the TRAIL_R, so the rows of the
+        // IDR, the BLA and the IDR_N_LP carry the flag 1 in every stream,
+        // and the CRA only with an end of sequence NAL unit before it.
+        for (stream, expected) in [
+            (plain, vec![true, false, false, true, false, true, false]),
+            (after, vec![true, false, true, true, false, true, false]),
+            (before, vec![true, false, true, true, false, true, false]),
+        ] {
+            let table = crate::video::mp4::demux(&hevc_mp4(&stream), VideoCodec::H265)?;
+            assert_eq!(table.samples().len(), 7);
+            let flags: Vec<bool> = table
+                .samples()
+                .iter()
+                .map(|sample| sample.no_rasl_output)
+                .collect();
+            assert_eq!(flags, expected);
+        }
+        Ok(())
+    }
+
     /// 7.4.2.4.4: after the last VCL NAL unit of a picture, the first NAL
     /// unit with nuh_layer_id 0 of type RSV_NVCL41 to RSV_NVCL44, among
     /// others, starts the next access unit. Types 45 to 47 are not in that
@@ -1276,9 +1608,11 @@ mod tests {
     /// `Segments::stream`. A starter opens the CRA's access unit, which then
     /// begins at the starter and grows by its length. Any other unit joins
     /// the TRAIL_R's access unit, as a reserved VCL unit does. The output
-    /// positions and random access flags do not change either way.
+    /// positions and random access flags do not change either way. The
+    /// UNSPEC48 to UNSPEC55 types of the same list start one too.
     #[test]
-    fn reserved_non_vcl_41_to_44_start_an_access_unit_at_layer_0() -> Result<(), VideoError> {
+    fn reserved_non_vcl_41_to_44_and_unspec_48_to_55_start_an_access_unit_at_layer_0()
+    -> Result<(), VideoError> {
         let segments = Segments::default();
         let (plain, _) = access_units(&segments.stream())?;
         for (kind, layer, starts) in [
@@ -1287,6 +1621,8 @@ mod tests {
             (45, 0, false),
             (41, 1, false),
             (44, 1, false),
+            (48, 0, true),
+            (55, 0, true),
         ] {
             let mut units = segments.units();
             let unit =
@@ -1497,6 +1833,14 @@ mod tests {
         };
         let rows: Vec<(&str, Sps, Option<&str>)> = vec![
             ("base", base(), None),
+            // 7.4.3.2.1: sps_seq_parameter_set_id is 0 to 15, and 16 is a
+            // refusal rather than a silent drop.
+            ("sps id 15", Sps { id: 15, ..base() }, None),
+            (
+                "sps id 16",
+                Sps { id: 16, ..base() },
+                Some("sps_seq_parameter_set_id over 15"),
+            ),
             // 7.4.3.2.1: bit depths 0 to 8.
             (
                 "bit depth 8",

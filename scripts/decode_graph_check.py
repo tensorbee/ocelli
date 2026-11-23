@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """F-110. The decode build does not link wgpu or Naga.
 
-The render build still does. wasm-opt stays a flag list. On wasm32 the
-wgpu feature set is the one D-27 records.
+F-202 gives it the Part 10 parser and the image codecs, pinned by name.
+
+The render build still does. F-241's video worker links the renderer beside
+the demuxer and is measured by its own budget. wasm-opt stays a flag list.
+On wasm32 the wgpu feature set is the one D-27 records.
 """
 
 from __future__ import annotations
@@ -29,7 +32,86 @@ NATIVE_FEATURES = {
 SHIPPED_NATIVE_FEATURES = NATIVE_FEATURES - {"metal"}
 NATIVE_CFG = 'cfg(not(target_arch = "wasm32"))'
 WASM_CFG = 'cfg(target_arch = "wasm32")'
-PACKAGE = re.compile(r"(?:^|\s)(wgpu|naga|ocelli-render) v")
+# D-27, F-110. The decode graph names none of these, which covers every
+# wgpu crate as well as the renderer and its viewport. F-241's video bridge
+# lives in its own `video-worker` module, which the video graph check below
+# pins to the demuxer and the conversion. F-202 gives the decode module the
+# codec crate for its image decoders, and the pinned set below bounds it.
+DECODE_PACKAGE = re.compile(
+    r"(?:^|\s)(wgpu(?:-[a-z]+)*|naga|ocelli-render|ocelli-viewport) v")
+# F-202. The decode worker is the remote route's decoder: it parses the
+# Part 10 instance and decodes its frame, so it carries the parser and the
+# image codecs, and still no wgpu, Naga or renderer. The feature is pinned
+# to the approved exact set, the four entries F-202's plan names.
+DECODE_FEATURES = {
+    "dep:ocelli-dicom", "dep:ocelli-codec", "dep:ocelli-pixel",
+    "ocelli-codec/image",
+}
+# F-202, operator ruling of 2026-11-20. Every package the decode graph
+# names, measured with `cargo tree -p ocelli-wasm --target
+# wasm32-unknown-unknown --no-default-features --features decode-worker -e
+# normal` on 2026-11-20. The whole set is pinned by name rather than its
+# difference from the render graph, so a crate the render graph later gains
+# does not widen what the decode module may link, and a later codec or
+# parser dependency names a package outside this list and turns the guard
+# red.
+DECODE_ALLOWED = {
+    "adler2", "alloc-no-stdlib", "alloc-stdlib", "anyhow",
+    "brotli-decompressor", "bumpalo", "bytemuck", "bytemuck_derive",
+    "byteorder", "byteordered", "cfg-if", "chrono", "crc32fast",
+    "dicom-core", "dicom-dictionary-std", "dicom-encoding", "dicom-object",
+    "dicom-parser", "dicom-transfer-syntax-registry", "either", "encoding",
+    "encoding-index-japanese", "encoding-index-korean",
+    "encoding-index-simpchinese", "encoding-index-singlebyte",
+    "encoding-index-tradchinese", "encoding_index_tests", "flate2", "fnv",
+    "futures-core", "futures-task", "futures-util", "glam", "heck",
+    "itertools", "itoa", "jpeg-decoder", "js-sys", "jxl-bitstream",
+    "jxl-coding", "jxl-color", "jxl-frame", "jxl-grid", "jxl-image",
+    "jxl-jbr", "jxl-modular", "jxl-oxide", "jxl-oxide-common", "jxl-render",
+    "jxl-threadpool", "jxl-vardct", "lazy_static", "libm", "memchr",
+    "miniz_oxide", "num-traits", "ocelli-cache", "ocelli-codec",
+    "ocelli-core", "ocelli-dicom", "ocelli-pixel", "ocelli-wasm",
+    "once_cell", "openjph-core", "oxideav-core", "oxideav-mjpeg",
+    "pin-project-lite", "proc-macro2", "quote", "ritk-codecs",
+    "safe-transmute", "serde", "serde_core", "serde_derive", "serde_json",
+    "simd-adler32", "slab", "smallvec", "snafu", "snafu-derive", "syn",
+    "thiserror", "thiserror-impl", "tracing", "tracing-attributes",
+    "tracing-core", "unicode-ident", "uriparse", "wasm-bindgen",
+    "wasm-bindgen-futures", "wasm-bindgen-macro",
+    "wasm-bindgen-macro-support", "wasm-bindgen-shared", "web-sys", "zmij",
+}
+# F-241's R5. The packages the video graph may name beyond the render
+# graph's own: the demuxer, the conversion, the local Part 10 input
+# seam's parser provider, and the query engine's own local geometry
+# provider. The parser set is PINNED by name, not exempted as a whole
+# edge: these 34 packages are the actual additions the reviewed
+# `dep:ocelli-dicom` edge carries into the wasm32 normal video graph
+# (`cargo tree -p ocelli-wasm --target wasm32-unknown-unknown --features
+# video-worker --no-default-features -e normal`), measured 2026-11-16
+# against the render graph and the demuxer's own `video`-feature graph. A
+# later parser dependency growth names a package outside this list and
+# turns the guard red, which is the same ratchet the image decoders sit
+# behind: `jxl-oxide`, `jpeg-decoder`, `openjph-core`, `ritk-codecs` and
+# their carriers are none of these names and stay refused. `ocelli-geom`
+# is not part of that parser set: it is this workspace's own local
+# geometry provider, added by the approved graph change (root
+# root-geom-graph-approved, video normal graph 112 to 113, only
+# `ocelli-geom 0.1.0` added, no external package or version growth,
+# Cargo.lock unchanged) so the promoted query engine can compile, and it
+# is pinned here as that exact architecture, not as an exemption.
+VIDEO_ALLOWED = {
+    "ocelli-codec", "ocelli-pixel",
+    "adler2", "byteorder", "byteordered", "chrono", "crc32fast",
+    "dicom-core", "dicom-dictionary-std", "dicom-encoding", "dicom-object",
+    "dicom-parser", "dicom-transfer-syntax-registry", "either", "encoding",
+    "encoding-index-japanese", "encoding-index-korean",
+    "encoding-index-simpchinese", "encoding-index-singlebyte",
+    "encoding-index-tradchinese", "encoding_index_tests", "flate2", "fnv",
+    "heck", "itertools", "lazy_static", "miniz_oxide", "ocelli-dicom",
+    "ocelli-geom",
+    "safe-transmute", "simd-adler32", "snafu", "snafu-derive", "tracing",
+    "tracing-attributes", "tracing-core", "uriparse",
+}
 
 
 def load(path: Path) -> dict:
@@ -65,16 +147,114 @@ def check_features(manifest: dict) -> list[str]:
         problems.append("the default feature must be render-worker only")
     if "decode-worker" not in features:
         problems.append("decode-worker is not a feature")
-    elif features["decode-worker"] not in ([], None):
-        problems.append("decode-worker must not enable a dependency")
+    elif set(features["decode-worker"] or []) != DECODE_FEATURES:
+        problems.append(
+            "decode-worker must enable exactly the F-202 decode edges "
+            "ocelli-dicom, ocelli-codec, ocelli-pixel and ocelli-codec/image, "
+            "and nothing else")
     render = features.get("render-worker")
     if not isinstance(render, list):
         problems.append("render-worker is not a feature list")
     else:
+        # F-241. AC21's measure-first verdict moved the video bridge to the
+        # third `video-worker` module, so the render set is exactly what
+        # F-110 recorded again. Any dependency outside it is refused.
         needed = {"dep:ocelli-render", "dep:ocelli-viewport", "dep:wgpu"}
         if set(render) != needed:
             problems.append(
-                "render-worker must enable ocelli-render, ocelli-viewport and wgpu")
+                "render-worker must enable ocelli-render, ocelli-viewport "
+                "and wgpu, and nothing else")
+    video = features.get("video-worker")
+    if not isinstance(video, list):
+        problems.append("video-worker is not a feature list")
+    else:
+        # F-241. The video worker is the render surface beside the decoder
+        # and the 4:2:0 conversion's wasm entry, and nothing else. The
+        # web-sys entries are the bridge's own WebCodecs bindings, which
+        # ride this feature so the render and decode modules enable none of
+        # them. The local Part 10 input seam adds the parser provider
+        # ocelli-dicom, the reviewed third edge: the render worker enables
+        # none of it, the decode worker reaches it only through F-202's
+        # exact set above, and the loop below still refuses the
+        # demuxer named from any feature outside this route. The approved
+        # graph change adds the workspace's own local geometry provider
+        # ocelli-geom as the fourth edge, which the promoted query engine
+        # compiles against: again video-worker only, render and decode
+        # enable none of it, and it is the named architecture pin above,
+        # not a widened route.
+        needed = {
+            "render-worker", "dep:ocelli-codec", "dep:ocelli-pixel",
+            "dep:ocelli-dicom",
+            # F-241's owned kind2 DICOMweb context codec. Both are already
+            # resolved in the video and render graphs at the lock's own
+            # versions, so the resolved package set does not move. The edge
+            # names them here so only this feature links them from
+            # ocelli-wasm itself.
+            "dep:serde", "dep:serde_json",
+            "dep:ocelli-geom",
+            "web-sys/VideoDecoder",
+            "web-sys/VideoDecoderConfig",
+            "web-sys/VideoDecoderInit",
+            "web-sys/VideoDecoderSupport",
+            "web-sys/EncodedVideoChunk",
+            "web-sys/EncodedVideoChunkInit",
+            "web-sys/EncodedVideoChunkType",
+            "web-sys/VideoFrame",
+            "web-sys/VideoPixelFormat",
+            "web-sys/PlaneLayout",
+            "web-sys/DomRectReadOnly",
+        }
+        if set(video) != needed:
+            problems.append(
+                "video-worker must enable render-worker, the F-241 video "
+                "edges ocelli-codec, ocelli-pixel and ocelli-dicom, the "
+                "approved local geometry edge ocelli-geom and the bridge's "
+                "web-sys bindings, and nothing else")
+    # F-242. The MPEG-2 module is the video build plus the decoder, so the
+    # feature implies video-worker and enables nothing of its own: no
+    # dependency edge moves, and the demuxer-naming loop below counts the
+    # video route as exactly two names.
+    mpeg2 = features.get("mpeg2-worker")
+    if mpeg2 is None:
+        problems.append("mpeg2-worker is not a feature")
+    elif mpeg2 != ["video-worker"]:
+        problems.append(
+            "mpeg2-worker must enable video-worker and nothing else")
+    # A feature outside the video route naming the demuxer or the Part 10
+    # parser is refused, so a new `extras = ["dep:ocelli-codec"]` cannot
+    # re-link either from a second feature. The forms are graph-identical
+    # under the declaration's own default-features off, which no resolved
+    # walk can see, so the manifest is where they are watched. The weak
+    # forms `ocelli-codec?/image` and `ocelli-dicom?/serde` widen the edge
+    # only when the video route already enabled it, so a walk without both
+    # features never sees them either, and they are refused here the same
+    # way.
+    for name, enabled in features.items():
+        # The decode worker's exact set is checked above, so its four
+        # entries are the only codec and parser names outside the video
+        # route that are not refused here. F-242's mpeg2-worker is the
+        # video route's second name beside video-worker, so a future
+        # `extras` feature still cannot re-link the demuxer. The
+        # exact-set assertion above keeps mpeg2-worker itself from
+        # enabling anything of its own.
+        if name in ("video-worker", "decode-worker", "mpeg2-worker"):
+            continue
+        for entry in enabled or []:
+            # A feature that names a worker feature enables that worker's
+            # codec and parser edges from outside both routes.
+            if entry in ("decode-worker", "video-worker"):
+                problems.append(
+                    f"feature {name} enables {entry} from outside its route")
+            if entry == "dep:ocelli-codec" or entry.startswith(
+                ("ocelli-codec/", "ocelli-codec?/")
+            ):
+                problems.append(
+                    f"feature {name} names ocelli-codec outside the video route")
+            if entry == "dep:ocelli-dicom" or entry.startswith(
+                ("ocelli-dicom/", "ocelli-dicom?/")
+            ):
+                problems.append(
+                    f"feature {name} names ocelli-dicom outside the video route")
     return problems
 
 
@@ -223,14 +403,24 @@ def classify_graph(decode_code: int, decode: str,
     if decode_code != 0:
         problems.append("decode-worker graph did not resolve")
     else:
-        hit = sorted(set(PACKAGE.findall(decode)))
+        hit = sorted(set(DECODE_PACKAGE.findall(decode)))
         if hit:
             problems.append(
                 "decode-worker still links " + ", ".join(hit))
+        # F-202. The resolved walk is bounded by the pinned set, so a
+        # dependency added anywhere the decode build reaches cannot ride
+        # past the manifest scan.
+        extra = sorted(_package_names(decode) - DECODE_ALLOWED)
+        if extra:
+            problems.append(
+                "the decode graph links crates outside the reviewed "
+                "route: " + ", ".join(extra))
     if render_code != 0:
         problems.append("render-worker graph did not resolve")
     elif "wgpu v" not in render:
         problems.append("the default wasm graph does not link wgpu")
+    elif "ocelli-dicom v" in render:
+        problems.append("the default wasm graph links ocelli-dicom")
     return problems
 
 
@@ -239,7 +429,55 @@ def graphs() -> list[str]:
         "--no-default-features", "--features", "decode-worker",
     ])
     render_code, render = cargo_tree([])
-    return classify_graph(decode_code, decode, render_code, render)
+    video_code, video = cargo_tree([
+        "--no-default-features", "--features", "video-worker",
+    ])
+    return classify_graph(decode_code, decode, render_code, render) + [
+        f"video graph: {problem}"
+        for problem in classify_video_graph(video_code, video,
+                                            render_code, render)
+    ]
+
+
+def classify_video_graph(video_code: int, video: str,
+                         render_code: int, render: str) -> list[str]:
+    """F-241's third module keeps the renderer and names the demuxer.
+
+    The graph is also bounded: it may name nothing the render graph does
+    not, except the reviewed video edges. An image decoder the demuxer's
+    default features would drag in links a package the render graph lacks
+    and is refused by name.
+    """
+    problems = []
+    if video_code != 0:
+        problems.append("video-worker graph did not resolve")
+        return problems
+    if "wgpu v" not in video:
+        problems.append("the video graph does not link wgpu")
+    if "ocelli-codec v" not in video:
+        problems.append("the video graph does not link the demuxer")
+    if render_code == 0:
+        render_packages = _package_names(render)
+        video_packages = _package_names(video)
+        extra = sorted(video_packages - render_packages - VIDEO_ALLOWED)
+        if extra:
+            problems.append(
+                "the video graph links crates outside the reviewed route: "
+                + ", ".join(extra))
+    return problems
+
+
+def _package_names(tree: str) -> set[str]:
+    """The package names of one `cargo tree --prefix none` output.
+
+    The indentation still carries the tree's graphics characters, so they
+    are stripped before the name is taken.
+    """
+    return {
+        line.strip(" │├└─").split(" v")[0]
+        for line in tree.splitlines()
+        if line.strip(" │├└─")
+    }
 
 
 def main() -> int:

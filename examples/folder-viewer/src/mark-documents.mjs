@@ -22,7 +22,21 @@ import { readKeyObjects, readTid1500Groups, writeKeyObjects, writeTid1500Groups 
 export const TRACKING_PREFIX = "ocelli-folder-viewer:";
 
 /** The mark kinds a save writes. The others are counted and named as not saved. */
-export const SAVED_KINDS = Object.freeze(["contour", "rect", "ellipse", "length", "text"]);
+export const SAVED_KINDS = Object.freeze([
+  "contour",
+  "rect",
+  "ellipse",
+  "length",
+  "text",
+  "circle",
+  "height",
+  "cobb",
+  "bidirectional",
+  "arrow",
+  "probe",
+  "spline",
+  "livewire",
+]);
 
 /** The SOP classes the page reads as documents rather than as images. */
 export const DOCUMENT_CLASSES = Object.freeze([
@@ -39,6 +53,82 @@ const IMAGE_REGION = { scheme: "DCM", value: "111030", meaning: "Image Region" }
 const SOURCE = { scheme: "DCM", value: "121112", meaning: "Source of Measurement" };
 const LENGTH = { scheme: "SCT", value: "410668003", meaning: "Length" };
 const COMMENT = { scheme: "DCM", value: "121106", meaning: "Comment" };
+// F-263 phase 1. The measurement codes are dcmjs 0.52.0's own, read from
+// `build/dcmjs.es.js` this session: the measurement codes at 17150 to
+// 17199 in the circle builder's order, the bidirectional writer at
+// 17380 to 17428, the probe's Center in `Point$1` at 18031 to 18075, and
+// the Cobb angle at 22070 to 22088.
+const PERIMETER = { scheme: "SCT", value: "131191004", meaning: "Perimeter" };
+const AREA = { scheme: "SCT", value: "42798000", meaning: "Area" };
+const RADIUS = { scheme: "SCT", value: "131190003", meaning: "Radius" };
+const MAXIMUM = { scheme: "SCT", value: "56851009", meaning: "Maximum" };
+const MINIMUM = { scheme: "SCT", value: "255605001", meaning: "Minimum" };
+const MEAN = { scheme: "SCT", value: "373098007", meaning: "Mean" };
+const STANDARD_DEVIATION = { scheme: "SCT", value: "386136009", meaning: "Standard Deviation" };
+const COBB_ANGLE = { scheme: "SCT", value: "285285000", meaning: "Cobb angle" };
+const LONG_AXIS = { scheme: "SCT", value: "103339001", meaning: "Long Axis" };
+const SHORT_AXIS = { scheme: "SCT", value: "103340004", meaning: "Short Axis" };
+const CENTER = { scheme: "DCM", value: "111010", meaning: "Center" };
+
+/**
+ * The UCUM codes of the units this page writes, dcmjs 0.52.0's
+ * `unitCodeMap`, transcribed from the pinned `build/dcmjs.es.js`.
+ * `knownUnits`, 16803 to 16926, holds twenty-three entries, each
+ * CodingSchemeDesignator UCUM with CodingSchemeVersion 1.4, by code value
+ * and meaning: mm (mm), mm2 (mm2), [hnsf'U] (Hounsfield unit), {counts}
+ * (Counts), {counts}/s (Counts per second), {propcounts} (Proportional
+ * to counts), {propcounts}/s (Proportional to counts per second), cm2
+ * (cm2), cm2/ml (cm2/ml), % (Percent), Bq/ml (Becquerels/milliliter),
+ * mg/min/ml (Milligrams/minute/milliliter), umol/min/ml
+ * (Micromole/minute/milliliter), ml/min/g (Milliliter/minute/gram), ml/g
+ * (Milliliter/gram), /cm (/Centimeter), umol/ml (Micromole/milliliter),
+ * g/ml{SUVbw} (Standardized Uptake Value body weight), g/ml{SUVlbm}
+ * (Standardized Uptake Value lean body mass (James)),
+ * g/ml{SUVlbm(James128)} (Standardized Uptake Value lean body mass
+ * (James 128 multiplier)), g/ml{SUVlbm(Janma)} (Standardized Uptake
+ * Value lean body mass (Janma)), cm2/ml{SUVbsa} (Standardized Uptake
+ * Value body surface area) and g/ml{SUVibw} (Standardized Uptake Value
+ * ideal body weight). The reference's map, 16928 to 16954, keys one
+ * entry per code value above and adds the aliases px, px², HU and mm².
+ * This page keys the reply's unit text one entry per code value, beside
+ * the reference's own mm² alias and the Cobb writer's degree. Anything
+ * else, and the empty unit of a frame with no modality unit, rides the
+ * probe writer's own `(1, UCUM, "no units")` of `Point$1` at 18031 to
+ * 18075, which is the probe's shape alone, review S5: a statistics NUM
+ * whose unit has no code here is refused, not written with it.
+ */
+const UNIT_CODES = {
+  "mm": { code: "mm", meaning: "mm" },
+  "mm2": { code: "mm2", meaning: "mm2" },
+  "mm²": { code: "mm2", meaning: "mm2" },
+  "[hnsf'U]": { code: "[hnsf'U]", meaning: "Hounsfield unit" },
+  "HU": { code: "[hnsf'U]", meaning: "Hounsfield unit" },
+  "{counts}": { code: "{counts}", meaning: "Counts" },
+  "{counts}/s": { code: "{counts}/s", meaning: "Counts per second" },
+  "{propcounts}": { code: "{propcounts}", meaning: "Proportional to counts" },
+  "{propcounts}/s": { code: "{propcounts}/s", meaning: "Proportional to counts per second" },
+  "cm2": { code: "cm2", meaning: "cm2" },
+  "cm2/ml": { code: "cm2/ml", meaning: "cm2/ml" },
+  "%": { code: "%", meaning: "Percent" },
+  "Bq/ml": { code: "Bq/ml", meaning: "Becquerels/milliliter" },
+  "mg/min/ml": { code: "mg/min/ml", meaning: "Milligrams/minute/milliliter" },
+  "umol/min/ml": { code: "umol/min/ml", meaning: "Micromole/minute/milliliter" },
+  "ml/min/g": { code: "ml/min/g", meaning: "Milliliter/minute/gram" },
+  "ml/g": { code: "ml/g", meaning: "Milliliter/gram" },
+  "/cm": { code: "/cm", meaning: "/Centimeter" },
+  "umol/ml": { code: "umol/ml", meaning: "Micromole/milliliter" },
+  "g/ml{SUVbw}": { code: "g/ml{SUVbw}", meaning: "Standardized Uptake Value body weight" },
+  "g/ml{SUVlbm}": { code: "g/ml{SUVlbm}", meaning: "Standardized Uptake Value lean body mass (James)" },
+  "g/ml{SUVlbm(James128)}": { code: "g/ml{SUVlbm(James128)}", meaning: "Standardized Uptake Value lean body mass (James 128 multiplier)" },
+  "g/ml{SUVlbm(Janma)}": { code: "g/ml{SUVlbm(Janma)}", meaning: "Standardized Uptake Value lean body mass (Janma)" },
+  "cm2/ml{SUVbsa}": { code: "cm2/ml{SUVbsa}", meaning: "Standardized Uptake Value body surface area" },
+  "g/ml{SUVibw}": { code: "g/ml{SUVibw}", meaning: "Standardized Uptake Value ideal body weight" },
+  "°": { code: "deg", meaning: "°" },
+};
+
+function unitCode(unit) {
+  return UNIT_CODES[unit] || { code: "1", meaning: "no units" };
+}
 
 /**
  * The calibration sources of the local process's `/measure` reply whose
@@ -63,7 +153,11 @@ function pair(point) {
 /** The SCOORD of one mark, as the Graphic Type and its points. */
 function graphicOf(mark) {
   const points = mark.points;
-  if (mark.type === "contour" && points.length >= 3) {
+  if ((mark.type === "contour" || mark.type === "spline" || mark.type === "livewire") && points.length >= 3) {
+    // PS3.3 C.18.6.1.2: a POLYLINE is closed when the first and last
+    // vertices are the same. The spline and livewire save the evaluated
+    // ring, closed, like the freeform, and the control points and
+    // anchors are not written to the document.
     const first = points[0];
     return { graphic: "POLYLINE", points: [...points.map(pair), pair(first)] };
   }
@@ -85,7 +179,17 @@ function graphicOf(mark) {
       : [{ x: cx, y: y0 }, { x: cx, y: y1 }, { x: x0, y: cy }, { x: x1, y: cy }];
     return { graphic: "ELLIPSE", points: axes.map(pair) };
   }
-  if (mark.type === "length" && points.length === 2) {
+  if (
+    (mark.type === "length" || mark.type === "height" || mark.type === "arrow") &&
+    points.length === 2
+  ) {
+    // The height and the arrow save the two points as a POLYLINE, like
+    // the length. The arrow's barbs are display geometry and are not
+    // written.
+    return { graphic: "POLYLINE", points: points.map(pair) };
+  }
+  if (mark.type === "cobb" && points.length === 4) {
+    // The four points in line order, first line then second line.
     return { graphic: "POLYLINE", points: points.map(pair) };
   }
   if (mark.type === "text" && points.length === 1) {
@@ -107,28 +211,231 @@ function imageItem(image, relationship) {
   return image.frames > 1 ? { ...item, frame: image.frame + 1 } : item;
 }
 
-/** The mark's length NUM from its own `/measure` reply, or null when the reply is not a patient length. */
+/**
+ * The mark's patient millimetre number from its own `/measure` reply, or
+ * null when the reply is not one. The length and the height ride the same
+ * rule, F-263 phase 1: the reply's calibration source must be a patient
+ * spacing and the unit mm. The Cobb angle rides the same gate with its
+ * own degree unit.
+ */
 function lengthNumber(mark) {
   const reply = mark.result;
-  if (mark.type !== "length" || !reply || !reply.calibration || !reply.length) return null;
-  if (!PATIENT_MM.has(reply.calibration.source) || reply.length.unit !== "mm") return null;
-  const value = Number(reply.length.value);
+  if (!reply || !reply.calibration) return null;
+  const number = reply.length || reply.height;
+  if (!number) return null;
+  if (!PATIENT_MM.has(reply.calibration.source) || number.unit !== "mm") return null;
+  const value = Number(number.value);
   if (!Number.isFinite(value)) return null;
   // DS holds at most 16 characters, PS3.5 6.2. Twelve significant digits fit.
   return Number(value.toPrecision(12));
 }
 
+/** The Cobb angle in degrees from the reply, under the same patient gate. */
+function cobbNumber(mark) {
+  const reply = mark.result;
+  if (!reply || !reply.calibration || !reply.angle) return null;
+  if (!PATIENT_MM.has(reply.calibration.source)) return null;
+  const value = Number(reply.angle.value);
+  if (!Number.isFinite(value)) return null;
+  return Number(value.toPrecision(12));
+}
+
+/**
+ * Whether the mark's geometry numbers are withheld under the patient
+ * gate, P1-AC9, the `withoutNumber` rule the length already rode. For
+ * the circle it also answers when no number survives at all, review S4:
+ * a reply whose statistics never arrive, or whose statistics unit has
+ * no code, leaves the group with the Image Region alone.
+ */
+function geometryWithheld(mark) {
+  const reply = mark.result;
+  const patient = Boolean(reply && reply.calibration && PATIENT_MM.has(reply.calibration.source));
+  if (mark.type === "length" || mark.type === "height") return lengthNumber(mark) === null;
+  if (mark.type === "cobb") return cobbNumber(mark) === null;
+  if (mark.type === "bidirectional") return !(patient && reply.length && reply.length.unit === "mm");
+  if (mark.type === "circle") {
+    if (!(patient && reply.radius && reply.radius.unit === "mm")) return true;
+    const nums = circleNumbers(mark);
+    return nums === null || nums.length === 0;
+  }
+  return false;
+}
+
+/**
+ * How many of the circle's statistics NUMs the uncoded-unit refusal
+ * dropped, review S5: the statistics a finite reply carries whose unit
+ * has no code in `UNIT_CODES`. The geometry NUMs may survive, so
+ * `geometryWithheld` answers false and `withoutNumber` stays silent;
+ * `buildDocuments` counts these dropped NUMs in `uncodedStats` and the
+ * status line names the refusal instead of the four values vanishing.
+ */
+function withheldStatistics(mark) {
+  if (mark.type !== "circle") return 0;
+  const reply = mark.result;
+  if (!reply || !reply.stats) return 0;
+  if (UNIT_CODES[reply.stats.unit] !== undefined) return 0;
+  return [reply.stats.max, reply.stats.min, reply.stats.mean, reply.stats.sd]
+    .filter((value) => value !== undefined && value !== null && Number.isFinite(Number(value)))
+    .length;
+}
+
+/** One CONTAINS NUM item with the UCUM code of `unit`. */
+function numberItem(concept, value, unit, children = []) {
+  const coded = unitCode(unit);
+  return {
+    relationship: "CONTAINS",
+    valueType: "NUM",
+    concept,
+    number: value,
+    unit: coded.code,
+    unitMeaning: coded.meaning,
+    children,
+  };
+}
+
+/** The INFERRED FROM SCOORD of one graphic, with the image it names. */
+function inferredGraphic(graphic, points, image) {
+  return {
+    relationship: "INFERRED_FROM",
+    valueType: "SCOORD",
+    concept: IMAGE_REGION,
+    graphic,
+    points,
+    children: [imageItem(image, "SELECTED_FROM")],
+  };
+}
+
+/**
+ * The circle's NUM items, dcmjs's circle writer order of 17868 to 17896:
+ * Perimeter, Area, Radius, Maximum, Minimum, Mean, Standard Deviation.
+ * The geometry numbers ride the patient gate. The Perimeter and the
+ * Radius are lengths in the calibration unit mm; the Area is pi times
+ * the radius squared, so its unit is that length squared, the coded mm2,
+ * review D3. The statistics are modality values in the modality's own
+ * unit and do not depend on the calibration, P1-AC9. The Perimeter is
+ * `2 * PI * r`, which the true circle gives exactly.
+ */
+function circleNumbers(mark) {
+  const reply = mark.result;
+  if (!reply || !reply.stats) return null;
+  const patient = reply.calibration && PATIENT_MM.has(reply.calibration.source);
+  const radius = reply.radius ? Number(reply.radius.value) : null;
+  const area = reply.area ? Number(reply.area.value) : null;
+  const geometryUnit = patient && reply.radius && reply.radius.unit === "mm" ? "mm" : null;
+  const statsUnit = reply.stats.unit;
+  // Review S5: a statistics unit outside the coded units has no
+  // UCUM form, so the statistics NUMs are refused rather than written
+  // with the probe's quietly wrong `(1, UCUM, "no units")`. The mark
+  // then counts in withoutNumber when no number survives, the count the
+  // status line names.
+  const statsCoded = UNIT_CODES[statsUnit] !== undefined;
+  const stat = (concept, value) =>
+    value === null || !Number.isFinite(value) || !statsCoded
+      ? null
+      : numberItem(concept, Number(value.toPrecision(12)), statsUnit);
+  const nums = [];
+  if (geometryUnit !== null && radius !== null && Number.isFinite(radius)) {
+    nums.push(numberItem(PERIMETER, Number((2 * Math.PI * radius).toPrecision(12)), geometryUnit));
+  }
+  if (geometryUnit !== null && area !== null && Number.isFinite(area)) {
+    // The area arrives in mm2, pi times the radius squared, so its unit
+    // is the coded mm2 and not the calibration length the Perimeter and
+    // the Radius ride, review D3.
+    nums.push(numberItem(AREA, Number(area.toPrecision(12)), "mm2"));
+  }
+  if (geometryUnit !== null && radius !== null && Number.isFinite(radius)) {
+    nums.push(numberItem(RADIUS, Number(radius.toPrecision(12)), geometryUnit));
+  }
+  nums.push(stat(MAXIMUM, reply.stats.max === undefined ? null : Number(reply.stats.max)));
+  nums.push(stat(MINIMUM, reply.stats.min === undefined ? null : Number(reply.stats.min)));
+  nums.push(stat(MEAN, reply.stats.mean === undefined ? null : Number(reply.stats.mean)));
+  nums.push(stat(STANDARD_DEVIATION, reply.stats.sd === undefined ? null : Number(reply.stats.sd)));
+  return nums.filter((item) => item !== null);
+}
+
 /** One TID 1410 Measurement Group for one mark, or null for a kind this page does not save. */
 export function markToGroup(mark, image) {
   if (!SAVED_KINDS.includes(mark.type)) return null;
-  const region = graphicOf(mark);
-  if (region === null) return null;
   const children = [
     { relationship: "HAS_OBS_CONTEXT", valueType: "TEXT", concept: TRACKING, text: TRACKING_PREFIX + mark.type, children: [] },
   ];
   if (mark.tracking) {
     children.push({ relationship: "HAS_OBS_CONTEXT", valueType: "UIDREF", concept: TRACKING_UID, uid: mark.tracking, children: [] });
   }
+  // The probe is dcmjs's own `Point$1` shape, 18031 to 18075: one NUM
+  // (111010, DCM, "Center") whose value is 0 with the unit
+  // (1, UCUM, "no units"), the POINT riding the NUM as its INFERRED FROM
+  // child. The live modality value is not written as a NUM.
+  if (mark.type === "probe" && mark.points.length === 1) {
+    children.push(
+      numberItem(CENTER, 0, "1", [inferredGraphic("POINT", [pair(mark.points[0])], image)]),
+    );
+    return { relationship: null, valueType: "CONTAINER", concept: GROUP, children };
+  }
+  // The bidirectional group is dcmjs's own shape, 17380 to 17428: two
+  // NUMs, Long Axis then Short Axis, each with an INFERRED FROM POLYLINE
+  // of its two endpoints. No ELLIPSE is written and no group-level Image
+  // Region, which makes the group a TID 1501 group. When the patient
+  // gate withholds the axes, the group is withheld whole, review D6's
+  // ruling: TID 1410 row 5 permits one Image Region and the two
+  // polylines would need two, so the conservative form writes nothing
+  // TID 1410 forbids and invents no purpose code the plan does not
+  // name. buildDocuments counts the withheld mark beside its not-saved
+  // kinds and the status line names the gate. This is a plan amendment
+  // the coordinator carries to the operator at completion.
+  if (mark.type === "bidirectional" && mark.points.length === 4) {
+    const axes = [
+      ["length", LONG_AXIS, [pair(mark.points[0]), pair(mark.points[1])]],
+      ["width", SHORT_AXIS, [pair(mark.points[2]), pair(mark.points[3])]],
+    ];
+    const reply = mark.result;
+    const patient = reply && reply.calibration && PATIENT_MM.has(reply.calibration.source);
+    for (const [side, concept, points] of axes) {
+      const number = reply && reply[side] && patient && reply[side].unit === "mm"
+        ? Number(Number(reply[side].value).toPrecision(12))
+        : null;
+      if (number === null) return null;
+      const graphic = inferredGraphic("POLYLINE", points, image);
+      children.push(numberItem(concept, number, "mm", [graphic]));
+    }
+    return { relationship: null, valueType: "CONTAINER", concept: GROUP, children };
+  }
+  // The circle is a TID 1501 group of NUMs whose CIRCLE SCOORD rides the
+  // first NUM as its INFERRED FROM child, dcmjs 17908, when the row and
+  // column spacing are equal, and rides as an ELLIPSE with the major axis
+  // endpoints first otherwise. The CIRCLE graphic is the centre then the
+  // rim, C.18.6.1.2.
+  if (mark.type === "circle" && mark.points.length === 2) {
+    const graphicPoints = [pair(mark.points[0]), pair(mark.points[1])];
+    const nums = circleNumbers(mark);
+    const anisotropic = mark.result && mark.result.calibration
+      && mark.result.calibration.row_mm !== undefined
+      && mark.result.calibration.row_mm !== mark.result.calibration.column_mm;
+    const graphic = anisotropic
+      ? { graphic: "ELLIPSE", points: ellipseGraphicPoints(mark) }
+      : { graphic: "CIRCLE", points: graphicPoints };
+    if (nums && nums.length) {
+      nums[0].children.push(inferredGraphic(graphic.graphic, graphic.points, image));
+      children.push(...nums);
+      return { relationship: null, valueType: "CONTAINER", concept: GROUP, children };
+    }
+    // Review S4: a circle whose reply has no statistics, or whose
+    // statistics unit has no code, writes the CIRCLE or ELLIPSE as the
+    // group's own Image Region, which TID 1410 row 5 permits one of,
+    // instead of being dropped from every count. buildDocuments counts
+    // it in withoutNumber.
+    children.push({
+      relationship: "CONTAINS",
+      valueType: "SCOORD",
+      concept: IMAGE_REGION,
+      graphic: graphic.graphic,
+      points: graphic.points,
+      children: [imageItem(image, "SELECTED_FROM")],
+    });
+    return { relationship: null, valueType: "CONTAINER", concept: GROUP, children };
+  }
+  const region = graphicOf(mark);
+  if (region === null) return null;
   children.push({
     relationship: "CONTAINS",
     valueType: "SCOORD",
@@ -142,10 +449,48 @@ export function markToGroup(mark, image) {
     // CID 7460 gives the meaning of (mm, UCUM).
     children.push({ relationship: "CONTAINS", valueType: "NUM", concept: LENGTH, number: length, unit: "mm", unitMeaning: "millimeter", children: [] });
   }
-  if (mark.type === "text") {
+  const angle = cobbNumber(mark);
+  if (mark.type === "cobb" && angle !== null) {
+    // dcmjs's Cobb writer, 22070 to 22088: the angle in degrees with the
+    // UCUM deg unit. The CodingSchemeVersion 1.4 the reference writes
+    // rides the MeasurementUnitsCodeSequence version, a field the
+    // content tree's NUM item does not carry and `sr.ts` is outside this
+    // write set, so it is a named gap and P1-AC8 stays open.
+    children.push({ relationship: "CONTAINS", valueType: "NUM", concept: COBB_ANGLE, number: angle, unit: "deg", unitMeaning: "°", children: [] });
+  }
+  if (mark.type === "text" || mark.type === "arrow") {
     children.push({ relationship: "CONTAINS", valueType: "TEXT", concept: COMMENT, text: String(mark.text || ""), children: [] });
   }
   return { relationship: null, valueType: "CONTAINER", concept: GROUP, children };
+}
+
+/**
+ * The ELLIPSE graphic points of a circle on anisotropic spacing: the
+ * major axis endpoints first, C.18.6.1.2. The axes are the index-space
+ * ellipse the reply's `draw` names in page pixels, because the rim point
+ * alone carries only the column radius. Without a draw the rim's own
+ * offset is the only radius the mark carries.
+ */
+function ellipseGraphicPoints(mark) {
+  const draw = mark.result && mark.result.draw;
+  const [centre] = mark.points;
+  const rx = draw && Number.isFinite(draw.rx) ? draw.rx : Math.abs(mark.points[1].x - centre.x);
+  const ry = draw && Number.isFinite(draw.ry) ? draw.ry : Math.abs(mark.points[1].y - centre.y);
+  const cx = draw && Number.isFinite(draw.cx) ? draw.cx : centre.x;
+  const cy = draw && Number.isFinite(draw.cy) ? draw.cy : centre.y;
+  return rx >= ry
+    ? [
+        { x: cx - rx, y: cy },
+        { x: cx + rx, y: cy },
+        { x: cx, y: cy - ry },
+        { x: cx, y: cy + ry },
+      ].map(pair)
+    : [
+        { x: cx, y: cy - ry },
+        { x: cx, y: cy + ry },
+        { x: cx - rx, y: cy },
+        { x: cx + rx, y: cy },
+      ].map(pair);
 }
 
 function same(a, b) {
@@ -165,8 +510,26 @@ function near(value, want) {
 function markOf(graphic, points, kind) {
   const xy = (point) => ({ x: point[0], y: point[1] });
   if (graphic === "POINT" && points.length === 1) return { type: "text", points: [xy(points[0])] };
+  if (graphic === "CIRCLE" && points.length === 2 && kind === "circle") {
+    // PS3.3 C.18.6.1.2: the first point is the central pixel, the second
+    // a pixel on the perimeter, which is the page's own circle shape.
+    // The reversal is by the kind suffix: a CIRCLE region in a group the
+    // tracking identifier does not mark as a circle is a region this
+    // page does not draw, because the page's measured circle rides the
+    // first NUM's INFERRED FROM child, and the group-level CIRCLE is the
+    // numberless form review S4 adds.
+    return { type: "circle", points: points.map(xy) };
+  }
   if (graphic === "POLYLINE" && points.length === 2 && !same(points[0], points[1])) {
-    return { type: "length", points: points.map(xy) };
+    // The height and the arrow reload by their kind suffix, F-263
+    // phase 1; a length is the default two-point polyline.
+    const type = kind === "height" ? "height" : kind === "arrow" ? "arrow" : "length";
+    return { type, points: points.map(xy) };
+  }
+  if (graphic === "POLYLINE" && points.length === 4 && !same(points[0], points[3])) {
+    // The Cobb angle saves its four points in line order.
+    if (kind === "cobb") return { type: "cobb", points: points.map(xy) };
+    return null;
   }
   if (graphic === "POLYLINE" && points.length >= 4 && same(points[0], points[points.length - 1])) {
     const open = points.slice(0, -1);
@@ -175,6 +538,8 @@ function markOf(graphic, points, kind) {
     if (kind === "rect" && square) {
       return { type: "rect", points: [{ x: Math.min(a[0], c[0]), y: Math.min(a[1], c[1]) }, { x: Math.max(a[0], c[0]), y: Math.max(a[1], c[1]) }] };
     }
+    // A spline or livewire ring comes back as the freeform it measures
+    // like, F-263 phase 1.
     return { type: "contour", points: open.map(xy) };
   }
   if (graphic === "ELLIPSE" && points.length === 4) {
@@ -194,10 +559,30 @@ function markOf(graphic, points, kind) {
   return null;
 }
 
+/** The IMAGE a SCOORD names, or undefined. */
+function imageOf(scoord) {
+  return scoord && scoord.children
+    ? scoord.children.find((item) => item.valueType === "IMAGE" && item.relationship === "SELECTED_FROM")
+    : undefined;
+}
+
+function referenceOfImage(image) {
+  return image.frame === undefined
+    ? { sopInstance: image.sopInstance }
+    : { sopInstance: image.sopInstance, frame: image.frame };
+}
+
 /**
  * One group as a page mark and the image it names, or `{ reason }`.
  * `geometry` is a group with no image region, such as the NUM-only F-097
  * shape, and `graphic` is a region this page does not draw.
+ *
+ * F-263 phase 1 adds the TID 1501 shapes whose graphic rides a NUM's
+ * INFERRED FROM child instead of a group-level region: the circle, the
+ * probe, and the bidirectional's two axes, which stood as the group's
+ * own CONTAINS children when the numbers were withheld under the
+ * patient gate. Since review D6's ruling the writer withholds that
+ * group whole, and the reader keeps answering the shape.
  */
 export function groupToMark(group) {
   if (!group || group.valueType !== "CONTAINER") return { reason: "geometry" };
@@ -205,6 +590,8 @@ export function groupToMark(group) {
   let tracking = "";
   let text = "";
   let region = null;
+  const numbers = [];
+  const graphics = [];
   for (const item of group.children) {
     if (item.valueType === "TEXT" && item.concept.value === TRACKING.value && item.text.startsWith(TRACKING_PREFIX)) {
       kind = item.text.slice(TRACKING_PREFIX.length);
@@ -212,18 +599,81 @@ export function groupToMark(group) {
       tracking = item.uid;
     } else if (item.valueType === "TEXT" && item.concept.value === COMMENT.value) {
       text = item.text;
-    } else if (item.valueType === "SCOORD" && region === null) {
-      region = item;
+    } else if (item.valueType === "NUM") {
+      numbers.push(item);
+    } else if (item.valueType === "SCOORD") {
+      if (region === null) region = item;
+      else graphics.push(item);
     }
   }
-  const image = region ? region.children.find((item) => item.valueType === "IMAGE" && item.relationship === "SELECTED_FROM") : undefined;
-  if (!region || !image) return { reason: "geometry" };
-  const mark = markOf(region.graphic, region.points, kind);
-  if (!mark || (mark.type === "text" && text === "")) return { reason: "graphic" };
-  if (mark.type === "text") mark.text = text;
-  mark.tracking = tracking;
-  const reference = image.frame === undefined ? { sopInstance: image.sopInstance } : { sopInstance: image.sopInstance, frame: image.frame };
-  return { mark, reference };
+  // The bidirectional: the two axis NUMs carry their INFERRED FROM
+  // polylines, or the two polylines stand alone when the numbers were
+  // withheld under the patient gate, P1-AC9. The writer withholds the
+  // whole group in that case since review D6's ruling, so a group of
+  // two bare polylines is one a foreign writer held, and the reader
+  // still answers it. Long axis first, then short.
+  if (kind === "bidirectional") {
+    const axes = [];
+    for (const item of numbers) {
+      const graphic = (item.children || []).find((child) => child.valueType === "SCOORD");
+      if (graphic && graphic.graphic === "POLYLINE" && graphic.points.length === 2) axes.push(graphic);
+    }
+    for (const graphic of region === null ? graphics : [region, ...graphics]) {
+      if (graphic.graphic === "POLYLINE" && graphic.points.length === 2) axes.push(graphic);
+    }
+    if (axes.length !== 2) return { reason: "graphic" };
+    const image = imageOf(axes[0]);
+    if (!image) return { reason: "geometry" };
+    const mark = {
+      type: "bidirectional",
+      points: [
+        { x: axes[0].points[0][0], y: axes[0].points[0][1] },
+        { x: axes[0].points[1][0], y: axes[0].points[1][1] },
+        { x: axes[1].points[0][0], y: axes[1].points[0][1] },
+        { x: axes[1].points[1][0], y: axes[1].points[1][1] },
+      ],
+    };
+    mark.tracking = tracking;
+    return { mark, reference: referenceOfImage(image) };
+  }
+  if (region) {
+    const image = imageOf(region);
+    if (!image) return { reason: "geometry" };
+    const mark = markOf(region.graphic, region.points, kind);
+    if (!mark || (mark.type === "text" && text === "")) return { reason: "graphic" };
+    if (mark.type === "text") mark.text = text;
+    mark.tracking = tracking;
+    return { mark, reference: referenceOfImage(image) };
+  }
+  // The circle: the first NUM carries the CIRCLE or ELLIPSE graphic as
+  // its INFERRED FROM child, dcmjs 17908. An ELLIPSE reloads as the
+  // ellipse box mark, because the millimetre radius of an anisotropic
+  // circle needs the spacing the group does not carry.
+  if (kind === "circle") {
+    for (const item of numbers) {
+      const graphic = (item.children || []).find((child) => child.valueType === "SCOORD");
+      const image = imageOf(graphic);
+      if (!graphic || !image) continue;
+      const mark = markOf(graphic.graphic, graphic.points, kind);
+      if (!mark) return { reason: "graphic" };
+      mark.tracking = tracking;
+      return { mark, reference: referenceOfImage(image) };
+    }
+    return { reason: "graphic" };
+  }
+  // The probe: the Center NUM carries the POINT graphic, `Point$1` 18074.
+  if (kind === "probe") {
+    for (const item of numbers) {
+      const graphic = (item.children || []).find((child) => child.valueType === "SCOORD");
+      const image = imageOf(graphic);
+      if (!graphic || !image || graphic.graphic !== "POINT" || graphic.points.length !== 1) continue;
+      const mark = { type: "probe", points: [{ x: graphic.points[0][0], y: graphic.points[0][1] }] };
+      mark.tracking = tracking;
+      return { mark, reference: referenceOfImage(image) };
+    }
+    return { reason: "graphic" };
+  }
+  return { reason: "geometry" };
 }
 
 /**
@@ -278,6 +728,9 @@ export function buildDocuments(state) {
   const unsaved = {};
   let noUid = 0;
   let withoutNumber = 0;
+  // Review S5: the statistics NUMs an uncoded statistics unit dropped,
+  // counted per NUM, the count the status remark names.
+  let uncodedStats = 0;
   const saved = { marks: 0, keyImages: 0 };
   for (const entry of state.entries) {
     const image = entry.image;
@@ -296,8 +749,22 @@ export function buildDocuments(state) {
     }
     for (const mark of savable) {
       const group = markToGroup(mark, image);
-      if (group === null) continue;
-      if (mark.type === "length" && lengthNumber(mark) === null) withoutNumber += 1;
+      if (group === null) {
+        // Review D6's ruling: the patient gate withholds the
+        // bidirectional's axes, so its group is withheld whole and the
+        // mark is counted as not saved, by kind, with the status line
+        // naming the gate.
+        if (mark.type === "bidirectional") count(unsaved, mark.type);
+        continue;
+      }
+      // The geometry numbers the patient gate withholds, P1-AC9: the
+      // length's and the height's length, the Cobb angle and the
+      // circle's Perimeter, Area and Radius, and since review S4 a
+      // circle whose statistics never survive. The bidirectional is not
+      // saved at all, review D6's ruling above. The circle's statistics
+      // are modality values and are written regardless.
+      if (geometryWithheld(mark)) withoutNumber += 1;
+      uncodedStats += withheldStatistics(mark);
       study.groups.push(group);
       study.groupEvidence.push(referenceOf(image));
       saved.marks += 1;
@@ -356,7 +823,7 @@ export function buildDocuments(state) {
   let index = 0;
   let cleared = 0;
   let unchanged = 0;
-  const failed = (kind) => ({ documents: [], saved, unsaved, noUid, withoutNumber, cleared: 0, unflagged, kept, unchanged, failed: kind });
+  const failed = (kind) => ({ documents: [], saved, unsaved, noUid, withoutNumber, uncodedStats, cleared: 0, unflagged, kept, unchanged, failed: kind });
   for (const [uid, study] of studies) {
     if (unchangedStudy(uid)) {
       unchanged += 1;
@@ -396,7 +863,7 @@ export function buildDocuments(state) {
       });
     }
   }
-  return { documents, saved, unsaved, noUid, withoutNumber, cleared, unflagged, kept, unchanged, failed: "" };
+  return { documents, saved, unsaved, noUid, withoutNumber, uncodedStats, cleared, unflagged, kept, unchanged, failed: "" };
 }
 
 /** One file's bytes as a TID 1500 or Key Object document, or null. */

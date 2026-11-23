@@ -170,12 +170,18 @@ def cold_digests(tag_sha: str, work: Path) -> dict[str, str]:
         raise RuntimeError(
             "untarring the tagged source failed: "
             f"{extract.stderr.decode(errors='replace').strip()}")
+    build_env = dict(os.environ, CARGO_TARGET_DIR=str(work / "target"),
+                     PWD=str(source))
     for command in (["bin/ocelli.sh", "wasm"], ["bin/ocelli.sh", "wasm-decode"]):
-        built = subprocess.run(command, cwd=source, env=dict(
-            os.environ, CARGO_TARGET_DIR=str(work / "target")))
+        built = subprocess.run(command, cwd=source, env=build_env)
         if built.returncode != 0:
             raise RuntimeError(f"{' '.join(command)} failed in the "
                                f"temporary checkout")
+    scanned = subprocess.run(
+        [sys.executable, "scripts/pin_and_size_check.py", "--scan-wasm-paths"],
+        cwd=source, env=build_env)
+    if scanned.returncode != 0:
+        raise RuntimeError("wasm path scan failed in the temporary checkout")
     digests: dict[str, str] = {}
     for name, relative in (
             ("dist/ocelli_wasm_bg.wasm",

@@ -17,7 +17,11 @@
     "dev": "bin/folder-viewer-dev.mjs",
     "dev:boundary-demo": "bin/example-dev.sh",
     "bench": "node tools/bench/run.mjs",
-    "oracle": "node tools/oracle/run.mjs"
+    "oracle": "node tools/oracle/run.mjs",
+    "test:video:cpu": "node examples/folder-viewer/tests/browser/video.mjs --self-test && node examples/folder-viewer/tests/browser/video-colour.mjs --self-test",
+    "test:video:library": "node packages/core/browser/video.mjs",
+    "test:video:folder": "node examples/folder-viewer/tests/browser/video.mjs",
+    "test:video:colour": "node examples/folder-viewer/tests/browser/video-colour.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.2",

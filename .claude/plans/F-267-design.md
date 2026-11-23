@@ -954,3 +954,22 @@ Time row. No open question remains.
 ## Lead design approval, 2026-11-11
 
 Approved after four GLM design rounds and the coordinator amendment, on a final independent check with no defect and no smell. The operator's S47 design round settled nothing in this plan, and the multi-echo Echo Time rule is decided by the story row.
+
+## Coordinator publication compatibility amendment, 2026-11-18
+
+The later F-241 shared publication contract retains a successfully painted
+ordinary image as well as video while a new request is pending. During that
+interval the corner identifies the retained painted file/frame and uses its
+matching committed facts. AC11's pending scan-metadata expectation applies
+when no matching committed paint exists. It must not relabel visible retained
+pixels with the pending selection. After publication the new file/frame and
+its own facts replace the old ones together.
+
+The existing `corners.mjs` held-frame setup does not establish this lifecycle:
+it holds every preview, guesses prefetch completion with sleeps and never
+observes the exact held tuple or painted identity. Repair it with exact
+file/frame request admission, explicit selected versus painted identities,
+a physical retained-canvas witness and owned release/cleanup. Preserve the
+classic scan-metadata and enhanced CT/MR per-frame value assertions. No
+quantity, parser precedence or pixel tolerance changes. Independent review of
+this amendment precedes changing the browser expectations.

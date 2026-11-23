@@ -15,7 +15,7 @@ use ocelli_cache::{
 };
 use ocelli_core::Stored;
 use ocelli_render::{CpuRaster, RasterError, RasterGrid, RasterQuality, RasterResult};
-use ocelli_viewport::commands::{STATE_BYTES, StackViewport};
+use ocelli_viewport::commands::{CommandError, STATE_BYTES, StackViewport};
 use ocelli_viewport::ring::EventRing;
 use ocelli_viewport::scroll::StackSequence;
 
@@ -35,6 +35,21 @@ pub struct FrameMeta {
     pub generation: u32,
 }
 
+/// Exact identity of the currently adopted selected payload, not cache residency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramePayloadIdentity {
+    /// Selected stack index.
+    pub index: u32,
+    /// Current opaque stack epoch, compared for equality only.
+    pub epoch: u32,
+    /// Content identity supplied by qualified cache admission.
+    pub content: u64,
+    /// Actual committed columns.
+    pub columns: u32,
+    /// Actual committed rows.
+    pub rows: u32,
+}
+
 /// Why a commit wrote nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionError {
@@ -42,6 +57,8 @@ pub enum SessionError {
     Stale,
     /// The length is not the outstanding buffer's length.
     Length,
+    /// The buffer is neither one nor three f32 samples per extent pixel.
+    Shape,
     /// [`FrameMeta::viewport`] is not this session's viewport.
     Viewport,
     /// A frame names a stale stack epoch or a different selected index.
@@ -58,11 +75,13 @@ struct Bulk {
 /// Shade used by a draw that does not name one.
 ///
 /// Monochrome is the default. RGB is remembered only after an interleaved RGB
-/// draw returns Ok. A refused request leaves this value unchanged.
+/// draw returns Ok. Converted is remembered only after a video draw returns
+/// Ok. A refused request leaves this value unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CpuShade {
     Mono,
     Rgb,
+    Converted,
 }
 
 /// The stack viewport, its one bulk slot, and its event ring.
@@ -76,6 +95,7 @@ pub struct Session {
     last_frame: Vec<u8>,
     stored_samples: Vec<Stored>,
     last_meta: Option<FrameMeta>,
+    adopted_payload: Option<FramePayloadIdentity>,
     ring: EventRing,
     cpu: Option<CpuRaster>,
     shade: CpuShade,
@@ -116,6 +136,7 @@ impl Session {
             last_frame: Vec::new(),
             stored_samples: Vec::new(),
             last_meta: None,
+            adopted_payload: None,
             ring: EventRing::new(),
             cpu: None,
             shade: CpuShade::Mono,
@@ -128,6 +149,24 @@ impl Session {
             counters: TierCounters::default(),
             stack_keys: Vec::new(),
         }
+    }
+
+    /// The dedicated video session factory, the F-241 coordinator amendment
+    /// of 2026-11-17.
+    ///
+    /// This is the initializer the actual wasm export path selects for the
+    /// `video-worker` build: the bind module's `new_bind_session` calls
+    /// exactly this constructor when its slot is empty, so the explicit
+    /// video owner is chosen once, before any allocation or command, and a
+    /// refusal here leaves no session rather than falling back to the
+    /// generic identity owner. Native tests use the same entry.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::Unavailable`] when the video constructor's nominal
+    /// chain is refused, which its documented-domain inputs never cause.
+    pub fn open_video(id: u16) -> Result<Self, CommandError> {
+        Ok(Self::new(StackViewport::try_video(id)?))
     }
 
     /// The viewport commands mutate.
@@ -146,6 +185,38 @@ impl Session {
     #[must_use]
     pub const fn last_meta(&self) -> Option<FrameMeta> {
         self.last_meta
+    }
+
+    /// Whether this video source has committed samples for its selected
+    /// frame: the converted route's RGB triples, and, in the mpeg2 build,
+    /// a MONOCHROME2 video's one-sample Y plane. Scroll and source
+    /// replacement clear this state independently of decoder history.
+    #[cfg(all(feature = "video-worker", any(target_arch = "wasm32", test)))]
+    pub(crate) fn has_committed_video_frame(&self, index: u32, epoch: u32) -> bool {
+        if epoch == 0 || epoch != self.stack_epoch || self.viewport.scroll().index() != Some(index)
+        {
+            return false;
+        }
+        let Some(meta) = self.last_meta else {
+            return false;
+        };
+        let pixels = usize::try_from(meta.columns).ok().and_then(|columns| {
+            usize::try_from(meta.rows)
+                .ok()
+                .and_then(|rows| columns.checked_mul(rows))
+        });
+        // Slice D, mpeg2 build only: a one-sample payload is a MONOCHROME2
+        // video frame's committed Y plane, one exact f32 per pixel, and it
+        // counts as committed, so the held-frame shortcut and the query
+        // adapter qualify it the way every colour source is qualified. The
+        // plain build compiles HEAD's three-sample predicate alone below.
+        #[cfg(feature = "mpeg2-worker")]
+        if pixels.is_some_and(|pixels| pixels > 0 && self.stored_samples.len() == pixels) {
+            return meta.viewport == u32::from(self.viewport.id());
+        }
+        let samples = pixels.and_then(|pixels| pixels.checked_mul(3));
+        meta.viewport == u32::from(self.viewport.id())
+            && samples.is_some_and(|count| count > 0 && self.stored_samples.len() == count)
     }
 
     /// Reserve `len` bytes and return the write address.
@@ -203,7 +274,7 @@ impl Session {
     /// # Errors
     ///
     /// [`SessionError::Stale`], [`SessionError::Length`], or
-    /// [`SessionError::Viewport`].
+    /// [`SessionError::Viewport`], or [`SessionError::Shape`].
     pub fn commit_frame(
         &mut self,
         ticket: u32,
@@ -294,6 +365,7 @@ impl Session {
     }
 
     fn clear_selected_source(&mut self) {
+        self.adopted_payload = None;
         self.last_meta = None;
         self.last_frame.clear();
         self.stored_samples.clear();
@@ -322,6 +394,21 @@ impl Session {
         if meta.viewport != u32::from(self.viewport.id()) {
             return Err(SessionError::Viewport);
         }
+        // Two u32 dimensions have a product that fits u64. Check each
+        // f32 byte product separately before narrowing to this host's usize.
+        // This also refuses a non-multiple-of-four payload at admission.
+        let pixels = u64::from(meta.columns) * u64::from(meta.rows);
+        let mono_bytes = pixels
+            .checked_mul(4)
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        let rgb_bytes = pixels
+            .checked_mul(12)
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        let actual = Some(bulk.bytes.len());
+        if actual != mono_bytes && actual != rgb_bytes {
+            return Err(SessionError::Shape);
+        }
+        self.adopted_payload = None;
         self.remember_frame(&bulk.bytes);
         self.last_meta = Some(meta);
         self.viewport.set_loading(false);
@@ -383,6 +470,13 @@ impl Session {
     ) -> Result<(), SessionError> {
         self.commit_selected_frame(ticket, len, meta, index, epoch)?;
         self.cache_committed_frame(index, meta, content);
+        self.adopted_payload = Some(FramePayloadIdentity {
+            index,
+            epoch,
+            content,
+            columns: meta.columns,
+            rows: meta.rows,
+        });
         Ok(())
     }
 
@@ -510,6 +604,13 @@ impl Session {
         };
         if shown {
             self.adopt_cpu_source(0);
+            self.adopted_payload = Some(FramePayloadIdentity {
+                index,
+                epoch,
+                content,
+                columns,
+                rows,
+            });
             Ok(1)
         } else {
             Ok(0)
@@ -673,6 +774,67 @@ impl Session {
         applied
     }
 
+    /// Apply a native frame-owned aspect/presentation transaction.
+    /// A foreign bulk ticket is retained. Every own-ticket refusal consumes
+    /// it and changes no camera/presentation/runtime state. Cache eviction
+    /// alone cannot retire an independently adopted current payload.
+    #[must_use]
+    pub fn apply_frame_commands_with_aspect(
+        &mut self,
+        ticket: u32,
+        len: u32,
+        identity: FramePayloadIdentity,
+        row_step: f64,
+        column_step: f64,
+    ) -> u32 {
+        if !self.ticket_is_current(ticket) {
+            return 0;
+        }
+        let Some(bulk) = self.bulk.take() else {
+            return 0;
+        };
+        if usize::try_from(len).ok() != Some(bulk.bytes.len())
+            || self.adopted_payload != Some(identity)
+            || identity.epoch == 0
+            || identity.epoch != self.stack_epoch
+            || self.viewport.scroll().index() != Some(identity.index)
+            || !self.last_meta.is_some_and(|meta| {
+                meta.viewport == u32::from(self.viewport.id())
+                    && meta.columns == identity.columns
+                    && meta.rows == identity.rows
+            })
+            || self.stored_samples.is_empty()
+        {
+            return 0;
+        }
+        let applied = self
+            .viewport
+            .apply_frame_commands_with_aspect(
+                &bulk.bytes,
+                identity.columns,
+                identity.rows,
+                row_step,
+                column_step,
+            )
+            .unwrap_or_default();
+        if applied > 0 {
+            self.note_command_changed();
+        }
+        applied
+    }
+
+    /// Take the outstanding bytes when `ticket` is current, and drop the
+    /// slot. The video open consumes the stream this way, so a large file
+    /// is never copied once into the source and once beside it. A foreign
+    /// ticket leaves the slot.
+    #[must_use]
+    pub fn take_bulk(&mut self, ticket: u32) -> Option<Vec<u8>> {
+        if !self.ticket_is_current(ticket) {
+            return None;
+        }
+        self.bulk.take().map(|bulk| bulk.bytes)
+    }
+
     /// Drop the outstanding slot when `ticket` is current.
     ///
     /// A foreign ticket leaves the slot. Nothing is published and the last
@@ -772,11 +934,19 @@ impl Session {
     /// Restore a snapshot. Zero is success. Any other value is
     /// [`ocelli_viewport::snapshot::SnapshotError::number`].
     ///
-    /// A refusal leaves the viewport unchanged.
+    /// A refusal leaves the viewport unchanged. A successful restore of a
+    /// video session's viewport invalidates the retained draw, so the next
+    /// settled frame redraws with the restored choice without any decode or
+    /// video_show. Generic restore behavior is unchanged.
     #[must_use]
     pub fn restore_snapshot(&mut self, bytes: &[u8]) -> u32 {
         match self.viewport.restore(bytes) {
-            Ok(()) => 0,
+            Ok(()) => {
+                if self.viewport.is_video() {
+                    self.cpu.as_mut().map(CpuRaster::invalidate);
+                }
+                0
+            }
             Err(error) => error.number(),
         }
     }
@@ -811,12 +981,7 @@ impl Session {
     ) -> Result<[u32; 2], RasterError> {
         let raster = CpuRaster::open(css_width, css_height, dpr)?;
         let device = raster.device();
-        let width = usize::try_from(device[0]).map_err(|_| RasterError::Extent)?;
-        let height = usize::try_from(device[1]).map_err(|_| RasterError::Extent)?;
-        let bytes = width
-            .checked_mul(height)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or(RasterError::Extent)?;
+        let bytes = rgba_len(device)?;
         self.cpu_rgba = vec![0_u8; bytes];
         self.cpu_present = vec![0_u8; bytes];
         self.cpu = Some(raster);
@@ -945,6 +1110,72 @@ impl Session {
         Ok(outcome)
     }
 
+    /// Draw converted video samples through the presentation seam, the
+    /// coordinator amendment of 2026-11-15, under the F-241 window owner of
+    /// 2026-11-17. Shape and finite-channel validation are the raster entry's
+    /// own, and the final byte sink is the only clip.
+    ///
+    /// Converted drawing requires the explicit video owner: a session whose
+    /// viewport is not the video constructor's refuses with
+    /// [`RasterError::Unavailable`] before anything is drawn, and there is no
+    /// generic 40/1 or identity fallback. The window is the current owner's
+    /// own at draw time, read from its stored presentation and handed to the
+    /// raster entry as D-29's transient colour window, so a replacement, a
+    /// refused command, a scroll and a retained redraw all read the same
+    /// current choice.
+    fn draw_cpu_converted(
+        &mut self,
+        stored: &[Stored],
+        source: [u32; 2],
+        target: [u32; 2],
+        quality: RasterQuality,
+    ) -> Result<RasterResult, RasterError> {
+        let needed = rgba_len(target)?;
+        let (outcome, refining, generation) = {
+            let Self {
+                viewport,
+                cpu,
+                cpu_rgba,
+                ..
+            } = self;
+            if !viewport.is_video() {
+                return Err(RasterError::Unavailable);
+            }
+            let Some((centre, width, _)) = viewport.presentation().chain().voi().window() else {
+                return Err(RasterError::Unavailable);
+            };
+            let window = CpuRaster::converted_colour_window(
+                centre,
+                width,
+                viewport.presentation().explicit_inverse(),
+            )?;
+            let view = *viewport.view();
+            let Some(raster) = cpu.as_mut() else {
+                return Err(RasterError::Canvas);
+            };
+            let Some(slot) = cpu_rgba.get_mut(..needed) else {
+                return Err(RasterError::Extent);
+            };
+            CpuRaster::accept_converted_source(stored, source)?;
+            raster.reserve_source(source[0], source[1])?;
+            let outcome = raster.raster_converted_rgb_into(
+                &view,
+                &window,
+                stored,
+                RasterGrid { source, target },
+                quality,
+                slot,
+            )?;
+            (outcome, raster.refining(), raster.generation())
+        };
+        if outcome.wrote {
+            self.viewport.set_refining(refining);
+            self.viewport.set_generation(generation);
+            self.record_presentation(outcome.extent)?;
+        }
+        Ok(outcome)
+    }
+
     /// Publish kind 6 for a frame that was already drawn into the session.
     ///
     /// This does not read the pixels back to the caller.
@@ -985,6 +1216,51 @@ impl Session {
         Ok(drawn)
     }
 
+    /// Draw the last committed samples as the video route's own converted
+    /// interleaved RGB, the coordinator amendment of 2026-11-15.
+    ///
+    /// The samples are `map_video_planes`' output, kept unclipped in the
+    /// cache and the readout. The final byte sink is the only clip, so the
+    /// matrix's own rounding overshoot past 255 displays as 255 while the
+    /// stored value stays above it. The converted shade is remembered like
+    /// the other two, so a later interaction, settle, source replacement or
+    /// resize draws the same route and never falls back to the native
+    /// device-code guard.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError`] from the draw. A refusal leaves the remembered shade
+    /// unchanged.
+    pub fn draw_committed_video(&mut self) -> Result<RasterResult, RasterError> {
+        // Slice D, mpeg2 build only: a one-sample commit is a MONOCHROME2
+        // video frame, and it draws through the monochrome CPU route so
+        // the window decides the display, the chain a stored monochrome
+        // image takes. The converted route refuses a one-sample payload,
+        // so the plain build compiles the tail below unchanged and never
+        // reaches the branch.
+        #[cfg(feature = "mpeg2-worker")]
+        if self.committed_video_is_mono() {
+            let drawn = self.draw_requested(CpuShade::Mono)?;
+            self.shade = CpuShade::Mono;
+            return Ok(drawn);
+        }
+        let drawn = self.draw_requested(CpuShade::Converted)?;
+        self.shade = CpuShade::Converted;
+        Ok(drawn)
+    }
+
+    /// Whether the last commit carries exactly one `f32` sample per
+    /// extent pixel, the shape only a MONOCHROME2 video commit writes,
+    /// slice D. No commit at all is not mono, so the caller falls through
+    /// to the converted route's own canvas refusal.
+    #[cfg(feature = "mpeg2-worker")]
+    fn committed_video_is_mono(&self) -> bool {
+        self.last_meta.is_some_and(|meta| {
+            let pixels = u64::from(meta.columns) * u64::from(meta.rows);
+            u64::try_from(self.stored_samples.len()).unwrap_or(u64::MAX) == pixels
+        })
+    }
+
     /// Accept photometric code 1 as the interleaved native RGB route.
     ///
     /// Code 0 and every other code return [`RasterError::Unavailable`].
@@ -1003,8 +1279,11 @@ impl Session {
 
     /// Draw the committed frame at the full device extent for the current generation.
     ///
-    /// The shade is the one a successful [`Self::draw_committed_mono`] or
-    /// [`Self::draw_committed_rgb`] remembered. This entry has no generation
+    /// The shade is the one a successful [`Self::draw_committed_mono`],
+    /// [`Self::draw_committed_rgb`] or [`Self::draw_committed_video`]
+    /// remembered: the video draw settles on the monochrome route for a
+    /// MONOCHROME2 video's Y plane, mpeg2 build, and on the converted
+    /// route for every other video source. This entry has no generation
     /// argument, so a caller cannot name a stale generation.
     ///
     /// # Errors
@@ -1166,7 +1445,9 @@ impl Session {
         let source = [meta.columns, meta.rows];
         match self.shade {
             CpuShade::Mono => CpuRaster::accept_mono_source(&self.stored_samples, source),
-            CpuShade::Rgb => CpuRaster::accept_rgb_source(&self.stored_samples, source),
+            CpuShade::Rgb | CpuShade::Converted => {
+                CpuRaster::accept_rgb_source(&self.stored_samples, source)
+            }
         }
     }
 
@@ -1184,6 +1465,7 @@ impl Session {
         let drawn = match shade {
             CpuShade::Mono => self.draw_cpu_mono(&stored, source, target, quality),
             CpuShade::Rgb => self.draw_cpu_rgb(&stored, source, target, quality),
+            CpuShade::Converted => self.draw_cpu_converted(&stored, source, target, quality),
         };
         self.stored_samples = stored;
         drawn
@@ -1210,12 +1492,7 @@ impl Session {
             return Err(RasterError::Canvas);
         };
         let device = raster.device();
-        let width = usize::try_from(device[0]).map_err(|_| RasterError::Extent)?;
-        let height = usize::try_from(device[1]).map_err(|_| RasterError::Extent)?;
-        let bytes = width
-            .checked_mul(height)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or(RasterError::Extent)?;
+        let bytes = rgba_len(device)?;
         if self.cpu_rgba.len() != bytes {
             self.cpu_rgba = vec![0_u8; bytes];
         }
@@ -1269,7 +1546,7 @@ fn reduced_extent(device: [u32; 2]) -> Result<[u32; 2], RasterError> {
     Ok([(device[0] / 2).max(1), (device[1] / 2).max(1)])
 }
 
-fn rgba_len(extent: [u32; 2]) -> Result<usize, RasterError> {
+pub(crate) fn rgba_len(extent: [u32; 2]) -> Result<usize, RasterError> {
     let width = usize::try_from(extent[0]).map_err(|_| RasterError::Extent)?;
     let height = usize::try_from(extent[1]).map_err(|_| RasterError::Extent)?;
     width
@@ -1345,13 +1622,40 @@ fn empty_bulk() -> &'static u8 {
     &EMPTY_BULK
 }
 
+/// The one lazy initializer of the actual export path, the F-241 repair of
+/// 2026-11-17.
+///
+/// `bind::with_session` calls exactly this function when its slot is empty,
+/// and the host tests call the same body, so the tested selection is the
+/// factory's own choice. The existing `video-worker` feature is the
+/// dedicated video module's policy: with it, the explicit video owner is
+/// chosen once through [`Session::open_video`] before any allocation or
+/// command, and a video-constructor refusal yields no session, so there is
+/// no generic fallback. Without it, including the shipping render and
+/// decode modules and every generic build, the identity owner and its
+/// failure behaviour stay exactly as they were.
+///
+/// Not compiled on a non-test host build, where `bind` does not exist and
+/// no export path can call it.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn new_bind_session() -> Option<Session> {
+    if cfg!(feature = "video-worker") {
+        Session::open_video(1).ok()
+    } else {
+        let Ok(viewport) = StackViewport::try_identity(1) else {
+            return None;
+        };
+        Some(Session::new(viewport))
+    }
+}
+
 /// Wasm exports. Native tests call [`Session`] directly.
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod bind {
     use std::cell::RefCell;
 
     use ocelli_viewport::boundary::{EVENT_HEADER_BYTES, EVENT_STRIDE};
-    use ocelli_viewport::commands::{STATE_BYTES, StackViewport};
+    use ocelli_viewport::commands::STATE_BYTES;
     use ocelli_viewport::ring::RING_CAPACITY;
     use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -1367,10 +1671,7 @@ pub(crate) mod bind {
                 return None;
             };
             if session.is_none() {
-                let Ok(viewport) = StackViewport::try_identity(1) else {
-                    return None;
-                };
-                *session = Some(Session::new(viewport));
+                *session = super::new_bind_session();
             }
             session.as_mut().map(body)
         })
@@ -1389,6 +1690,41 @@ pub(crate) mod bind {
     #[wasm_bindgen(js_name = apply_commands)]
     pub fn apply_commands(ticket: u32, len: u32) -> u32 {
         with_session(|session| session.apply_commands(ticket, len)).unwrap_or(0)
+    }
+
+    /// Private flat ABI keeps ownership and row/column units explicit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the private wasm ABI passes the five selected payload identity fields and two spacing steps explicitly beside bulk ticket/length"
+    )]
+    #[wasm_bindgen(js_name = apply_frame_commands_with_aspect)]
+    pub fn apply_frame_commands_with_aspect(
+        ticket: u32,
+        len: u32,
+        index: u32,
+        epoch: u32,
+        content: u64,
+        columns: u32,
+        rows: u32,
+        row_step: f64,
+        column_step: f64,
+    ) -> u32 {
+        with_session(|session| {
+            session.apply_frame_commands_with_aspect(
+                ticket,
+                len,
+                super::FramePayloadIdentity {
+                    index,
+                    epoch,
+                    content,
+                    columns,
+                    rows,
+                },
+                row_step,
+                column_step,
+            )
+        })
+        .unwrap_or(0)
     }
 
     #[wasm_bindgen(js_name = commit_frame)]
@@ -1470,6 +1806,11 @@ pub(crate) mod bind {
 
     /// Commit the selected frame and cache it under `content`. 1 committed,
     /// 0 refused as `commit_selected_frame` refuses.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a wasm-bindgen export takes the frame's metadata as flat numbers, as \
+                  commit_selected_frame does, and the content id is the eighth"
+    )]
     #[wasm_bindgen(js_name = commit_cached_frame)]
     pub fn commit_cached_frame(
         ticket: u32,
@@ -1589,12 +1930,12 @@ mod tests {
         PresentationLutEvidence, VoiFunction, VoiTransform, lut_descriptor_clones,
     };
     use ocelli_render::{RasterError, RasterQuality};
-    use ocelli_viewport::commands::StackViewport;
+    use ocelli_viewport::commands::{STATE_BYTES, StackViewport};
     use ocelli_viewport::presentation::{Colormap, Presentation};
     use ocelli_viewport::ring::KIND_PRESENTED;
     use ocelli_viewport::scroll::StackSequence;
 
-    use super::{FrameMeta, Session, SessionError};
+    use super::{FrameMeta, FramePayloadIdentity, Session, SessionError};
 
     use std::sync::Mutex;
 
@@ -1644,6 +1985,25 @@ mod tests {
         (address, session.bulk_ticket())
     }
 
+    /// Install a stack of one 16-byte key per index, the video open's own
+    /// composition, and return the new epoch.
+    fn configure_video_stack(session: &mut Session, count: u32) -> u32 {
+        let len = count * 16;
+        let (address, ticket) = slot(session, len);
+        let Some(buffer) = session.bulk_mut(address) else {
+            unreachable!("address was just allocated");
+        };
+        for (index, key) in buffer.chunks_exact_mut(16).enumerate() {
+            if let Some(frame) = key.get_mut(12..16) {
+                frame.copy_from_slice(&u32::try_from(index).unwrap_or(0).to_le_bytes());
+            }
+        }
+        match session.configure_stack(ticket, len) {
+            Ok(epoch) => epoch,
+            Err(_) => unreachable!("the test's own keys fit the bulk slot"),
+        }
+    }
+
     #[test]
     fn alloc_commit_and_a_duplicate_commit_keeps_the_accepted_bytes() {
         let mut session = Session::new(require_viewport(7));
@@ -1656,8 +2016,8 @@ mod tests {
         fill(&mut session, held, &[9, 8, 7, 6]);
         let meta = FrameMeta {
             viewport: 7,
-            columns: 2,
-            rows: 4,
+            columns: 1,
+            rows: 1,
             generation: 3,
         };
         assert_eq!(session.commit_frame(ticket, 4, meta), Ok(()));
@@ -1679,6 +2039,36 @@ mod tests {
         );
         assert_eq!(session.bulk_ticket(), again_ticket);
         assert_eq!(session.commit_frame(again_ticket, 4, meta), Ok(()));
+    }
+
+    /// The epoch advance is wrapping addition mapping zero to one, so the
+    /// accepted source's epoch is an opaque equality identity: it never
+    /// reads as an unbounded counter and never orders by greater than. The
+    /// video open's outcome copies whatever the install returned, and this
+    /// is the whole law the value obeys.
+    #[test]
+    fn the_epoch_advance_maps_zero_to_one() {
+        assert_eq!(super::next_nonzero(0), 1);
+        assert_eq!(super::next_nonzero(1), 2);
+        assert_eq!(super::next_nonzero(u32::MAX), 1);
+    }
+
+    #[test]
+    fn take_bulk_moves_the_slot_once() {
+        let mut session = Session::new(require_viewport(3));
+        let (held, ticket) = slot(&mut session, 4);
+        fill(&mut session, held, &[1, 2, 3, 4]);
+        // A foreign ticket and ticket 0 leave the slot, so a second alloc
+        // is refused while one is outstanding.
+        assert_eq!(session.take_bulk(0), None);
+        assert_eq!(session.take_bulk(ticket + 1), None);
+        assert_eq!(session.alloc(4), 0);
+        // The current ticket takes the bytes and drops the slot, so the
+        // video open's stack keys fit in the slot the stream left.
+        assert_eq!(session.take_bulk(ticket), Some(vec![1, 2, 3, 4]));
+        assert_eq!(session.take_bulk(ticket), None, "the slot is gone");
+        let (again, _) = slot(&mut session, 4);
+        assert_ne!(again, 0, "the slot is free for the next allocation");
     }
 
     #[test]
@@ -3327,11 +3717,10 @@ mod tests {
         }
 
         #[test]
-        fn a_non_multiple_of_four_and_a_contentless_commit_are_not_cached() {
-            // AC9. A commit whose length is not a multiple of 4 has no
-            // stored samples and is displayed as today, not cached. A commit
-            // through commit_selected_frame carries no content id and is not
-            // cached either. Neither emits an event.
+        fn a_shape_refusal_and_a_contentless_commit_are_not_cached() {
+            // F-279 refuses a partial f32 payload before it becomes a
+            // displayed or cached frame. A valid contentless selected commit
+            // still displays without caching. Neither emits a cache event.
             let (mut session, epoch) = cached_session(&[key(5, 0)]);
             with_budget(&mut session, 64);
             let meta = FrameMeta {
@@ -3344,9 +3733,12 @@ mod tests {
             fill(&mut session, address, &[1, 2, 3]);
             assert_eq!(
                 session.commit_cached_frame(ticket, 3, meta, 0, epoch, CONTENTS[0]),
-                Ok(())
+                Err(SessionError::Shape)
             );
             assert!(session.stored_samples().is_empty());
+            assert!(session.last_frame().is_empty());
+            assert_eq!(session.last_meta(), None);
+            assert_eq!(session.bulk_ticket(), 0);
             assert_eq!(session.frame_cache_pressure().used, 0);
             assert_eq!(drain(&mut session).len(), 16);
 
@@ -3610,5 +4002,952 @@ mod tests {
             assert_eq!(session.frame_cache_pressure().used, FRAME_BYTES);
             assert_eq!(kinds(&drain(&mut session)).len(), 1);
         }
+    }
+
+    /// The coordinator amendment of 2026-11-15. The video route's converted
+    /// samples are f32 display RGB whose matrix rounding may overshoot 255,
+    /// so the draw clips at the final byte sink while the cached value stays
+    /// above it, and the converted shade is remembered through interaction.
+    #[test]
+    fn video_converted_draw_clips_at_the_sink_and_keeps_the_cache_unclipped() {
+        let built = Session::open_video(3);
+        assert!(built.is_ok());
+        let Ok(mut session) = built else {
+            return;
+        };
+        // Two samples: the second source is what a scrolled command shows.
+        let epoch = configure_video_stack(&mut session, 2);
+        // PS3.3 C.7.6.3.1.2's rounded partial-range coefficients sum to
+        // 0.8588, so neutral chroma gives (Y - 16) / 0.8588: Y 235 is
+        // 255.0069864927806 and Y 89 is 85.00232883092687. The literals are
+        // computed, not restated, so the fixture and the comment agree.
+        let overshoot = 219.0_f32 / 0.8588_f32;
+        let mid = 73.0_f32 / 0.8588_f32;
+        let pixels: [f32; 3] = [overshoot, mid, 0.0];
+        let mut bytes = Vec::new();
+        for value in pixels {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let len = u32::try_from(bytes.len()).map_err(|_| ()).unwrap_or(0);
+        assert_ne!(len, 0);
+        let (held, ticket) = slot(&mut session, len);
+        fill(&mut session, held, &bytes);
+        let meta = FrameMeta {
+            viewport: u32::from(session.viewport().id()),
+            columns: 1,
+            rows: 1,
+            generation: 0,
+        };
+        assert_eq!(
+            session.commit_selected_frame(ticket, len, meta, 0, epoch),
+            Ok(())
+        );
+        assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
+        let drawn = session.draw_committed_video();
+        assert!(drawn.is_ok(), "{drawn:?}");
+        // The final byte sink clipped the overshoot; the cached sample is
+        // the matrix's own unclipped output, compared bitwise because the
+        // assertion is that the draw changed nothing.
+        let cached_at = |index: usize| session.stored_samples().get(index).map(|s| s.0.to_bits());
+        assert_eq!(cached_at(0), Some(overshoot.to_bits()));
+        assert_eq!(cached_at(2), Some(0.0_f32.to_bits()));
+        let presented = session.presented_frame();
+        assert_eq!(presented.first().copied(), Some(255));
+        // The converted shade survives the interaction route.
+        let interaction = session.draw_interaction();
+        assert!(interaction.is_ok(), "{interaction:?}");
+        // And the settled route after it.
+        let settled = session.draw_settled_committed();
+        assert!(settled.is_ok(), "{settled:?}");
+
+        // A real command changes the presented pixels: scroll to sample 1,
+        // whose committed value is a distinct mid grey, and draw again.
+        let mut scroll = Vec::new();
+        scroll.extend_from_slice(&11_u16.to_le_bytes());
+        scroll.extend_from_slice(&session.viewport().id().to_le_bytes());
+        scroll.extend_from_slice(&4_u32.to_le_bytes());
+        scroll.extend_from_slice(&1_i32.to_le_bytes());
+        let scroll_len = u32::try_from(scroll.len()).map_err(|_| ()).unwrap_or(0);
+        assert_ne!(scroll_len, 0);
+        let (address, ticket) = slot(&mut session, scroll_len);
+        fill(&mut session, address, &scroll);
+        assert_eq!(session.apply_commands(ticket, scroll_len), 1);
+        let second: [f32; 3] = [60.0, 60.0, 60.0];
+        let mut bytes = Vec::new();
+        for value in second {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let len = u32::try_from(bytes.len()).map_err(|_| ()).unwrap_or(0);
+        assert_ne!(len, 0);
+        let (held, ticket) = slot(&mut session, len);
+        fill(&mut session, held, &bytes);
+        let meta = FrameMeta {
+            viewport: u32::from(session.viewport().id()),
+            columns: 1,
+            rows: 1,
+            generation: 0,
+        };
+        assert_eq!(
+            session.commit_selected_frame(ticket, len, meta, 1, epoch),
+            Ok(())
+        );
+        assert!(session.draw_committed_video().is_ok());
+        assert_eq!(session.presented_frame().first().copied(), Some(60));
+    }
+
+    #[test]
+    fn a_refused_video_draw_leaves_the_previous_shade() {
+        let built = Session::open_video(3);
+        assert!(built.is_ok());
+        let Ok(mut session) = built else {
+            return;
+        };
+        let epoch = configure_video_stack(&mut session, 2);
+        // Frame 0: one monochrome sample. Frame 1: converted RGB with a
+        // non-finite channel, which the converted entry refuses.
+        let (held, ticket) = slot(&mut session, 4);
+        fill(&mut session, held, &40.0_f32.to_le_bytes());
+        let meta = FrameMeta {
+            viewport: u32::from(session.viewport().id()),
+            columns: 1,
+            rows: 1,
+            generation: 0,
+        };
+        assert_eq!(
+            session.commit_selected_frame(ticket, 4, meta, 0, epoch),
+            Ok(())
+        );
+        assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
+        assert!(session.draw_committed_mono().is_ok());
+        // The video owner's own initial VOI is C 128, W 256, LINEAR, so the
+        // stored 40.0 sits inside the window and displays 40 by PS3.3
+        // C.11.2.1.2: ((40 - 127.5) / 255 + 0.5) * 255 = 40. That known
+        // value is the visible canvas the refusal must preserve, not a
+        // default the test happens to like.
+        let visible: Vec<u8> = session.presented_frame().to_vec();
+        assert_eq!(visible.first().copied(), Some(40));
+        let mut converted = Vec::new();
+        for value in [1.0, 2.0, f32::NAN] {
+            converted.extend_from_slice(&value.to_le_bytes());
+        }
+        // The selection moves before the converted slot is taken, so the
+        // commit's own precondition holds and the refusal below is the
+        // draw's, not the commit's.
+        let mut scroll = Vec::new();
+        scroll.extend_from_slice(&11_u16.to_le_bytes());
+        scroll.extend_from_slice(&session.viewport().id().to_le_bytes());
+        scroll.extend_from_slice(&4_u32.to_le_bytes());
+        scroll.extend_from_slice(&1_i32.to_le_bytes());
+        let scroll_len = u32::try_from(scroll.len()).map_err(|_| ()).unwrap_or(0);
+        assert_ne!(scroll_len, 0);
+        let (address, ticket) = slot(&mut session, scroll_len);
+        fill(&mut session, address, &scroll);
+        assert_eq!(session.apply_commands(ticket, scroll_len), 1);
+        let converted_len = u32::try_from(converted.len()).map_err(|_| ()).unwrap_or(0);
+        assert_ne!(converted_len, 0);
+        let (held, ticket) = slot(&mut session, converted_len);
+        fill(&mut session, held, &converted);
+        let meta = FrameMeta {
+            viewport: u32::from(session.viewport().id()),
+            columns: 1,
+            rows: 1,
+            generation: 0,
+        };
+        assert_eq!(
+            session.commit_selected_frame(ticket, converted_len, meta, 1, epoch),
+            Ok(())
+        );
+        assert!(session.draw_committed_video().is_err());
+        // The refused draw leaves the remembered shade and the visible
+        // pixels: the presentation is byte for byte the mono draw's.
+        assert_eq!(session.presented_frame(), visible.as_slice());
+        // The replacement is the caller's own transaction: a valid converted
+        // frame under the same sample draws and changes the presentation.
+        let replacement: [f32; 3] = [80.0, 80.0, 80.0];
+        let mut bytes = Vec::new();
+        for value in replacement {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let len = u32::try_from(bytes.len()).map_err(|_| ()).unwrap_or(0);
+        assert_ne!(len, 0);
+        let (held, ticket) = slot(&mut session, len);
+        fill(&mut session, held, &bytes);
+        let meta = FrameMeta {
+            viewport: u32::from(session.viewport().id()),
+            columns: 1,
+            rows: 1,
+            generation: 0,
+        };
+        assert_eq!(
+            session.commit_selected_frame(ticket, len, meta, 1, epoch),
+            Ok(())
+        );
+        assert!(session.draw_committed_video().is_ok());
+        assert_eq!(session.presented_frame().first().copied(), Some(80));
+    }
+
+    fn window_command(id: u16, centre: f64, width: f64, function: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&7_u16.to_le_bytes());
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&17_u32.to_le_bytes());
+        out.extend_from_slice(&centre.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.push(function);
+        out
+    }
+
+    fn invert_command(id: u16, invert: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&9_u16.to_le_bytes());
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&1_u32.to_le_bytes());
+        out.push(u8::from(invert));
+        out
+    }
+
+    fn colormap_command(id: u16, stops: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&10_u16.to_le_bytes());
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&1_u32.to_le_bytes());
+        out.push(u8::from(stops));
+        out
+    }
+
+    fn preset_command(id: u16, preset: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&8_u16.to_le_bytes());
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&1_u32.to_le_bytes());
+        out.push(preset);
+        out
+    }
+
+    fn scroll_command(id: u16, step: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&11_u16.to_le_bytes());
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&4_u32.to_le_bytes());
+        out.extend_from_slice(&step.to_le_bytes());
+        out
+    }
+
+    fn apply(session: &mut Session, bytes: &[u8]) -> u32 {
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        assert_ne!(len, 0);
+        let (address, ticket) = slot(session, len);
+        fill(session, address, bytes);
+        session.apply_commands(ticket, len)
+    }
+
+    /// Section 17.4's centre, width and flag byte of the readback state.
+    fn state_window(session: &Session) -> (u32, u32, u32) {
+        let mut out = [0_u8; STATE_BYTES];
+        assert_eq!(
+            session.copy_state(&mut out),
+            u32::try_from(STATE_BYTES).unwrap_or(0)
+        );
+        let f32_at = |at: usize| {
+            let mut buf = [0_u8; 4];
+            buf.copy_from_slice(out.get(at..at + 4).unwrap_or(&[0; 4]));
+            f32::from_le_bytes(buf)
+        };
+        let flags = u32::from_le_bytes(
+            out.get(80..84)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        (f32_at(64).to_bits(), f32_at(68).to_bits(), flags & 1)
+    }
+
+    /// The F-241 native evidence of 2026-11-17, through real commands and the
+    /// Session's own converted draw. The owner's pair 20/40 reaches the
+    /// converted sink as PS3.3 C.11.2.1.2's LINEAR per channel, so RGB
+    /// 10, 20, 30 land on 850/13, 1700/13 and 2550/13, which round to 65,
+    /// 131 and 196, and the invert gives 255 - y: 190, 124, 59. The cached
+    /// samples stay bitwise unclipped.
+    #[test]
+    fn the_video_owner_window_reaches_the_converted_sink_and_invert_follows() {
+        let built = Session::open_video(3);
+        assert!(built.is_ok());
+        let Ok(mut session) = built else {
+            return;
+        };
+        let epoch = configure_video_stack(&mut session, 1);
+        let id = session.viewport().id();
+        let mut bytes = Vec::new();
+        for value in [10.0_f32, 20.0, 30.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        assert_ne!(len, 0);
+        let (held, ticket) = slot(&mut session, len);
+        fill(&mut session, held, &bytes);
+        let meta = FrameMeta {
+            viewport: u32::from(id),
+            columns: 1,
+            rows: 1,
+            generation: 0,
+        };
+        assert_eq!(
+            session.commit_selected_frame(ticket, len, meta, 0, epoch),
+            Ok(())
+        );
+        assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
+        assert_eq!(apply(&mut session, &window_command(id, 20.0, 40.0, 0)), 1);
+        assert!(session.draw_committed_video().is_ok());
+        assert_eq!(
+            session.presented_frame().get(..3).unwrap_or(&[]),
+            &[65, 131, 196],
+            "LINEAR per converted channel"
+        );
+        assert_eq!(apply(&mut session, &invert_command(id, true)), 1);
+        assert!(session.draw_committed_video().is_ok());
+        assert_eq!(
+            session.presented_frame().get(..3).unwrap_or(&[]),
+            &[190, 124, 59],
+            "the invert runs after the window"
+        );
+        let bits_at = |index: usize| session.stored_samples().get(index).map(|s| s.0.to_bits());
+        assert_eq!(bits_at(0), Some(10.0_f32.to_bits()));
+        assert_eq!(bits_at(2), Some(30.0_f32.to_bits()));
+
+        // A generic session has no video owner. The converted draw refuses
+        // with no hidden 40/1 or identity fallback, and its own pixels are
+        // untouched.
+        let mut generic = Session::new(require_viewport(7));
+        let generic_epoch = configure_video_stack(&mut generic, 1);
+        let generic_id = generic.viewport().id();
+        let (held, ticket) = slot(&mut generic, len);
+        fill(&mut generic, held, &bytes);
+        let meta = FrameMeta {
+            viewport: u32::from(generic_id),
+            columns: 1,
+            rows: 1,
+            generation: 0,
+        };
+        assert_eq!(
+            generic.commit_selected_frame(ticket, len, meta, 0, generic_epoch),
+            Ok(())
+        );
+        assert!(generic.bind_cpu(1.0, 1.0, 1.0).is_ok());
+        let refused = generic.draw_committed_video();
+        assert!(matches!(refused, Err(RasterError::Unavailable)));
+    }
+
+    /// The cached 300 of the coordinator evidence. At the owner's pair
+    /// 300/100 the window gives ((300 - 299.5) / 99 + 0.5) * 255 = 128.79,
+    /// which the sink rounds to 129. A channel clipped to 255 before the
+    /// window would display 13 instead, so this byte is the proof the
+    /// window runs on the unclipped scratch.
+    #[test]
+    fn a_cached_300_windows_to_129_through_the_real_command_path() {
+        let built = Session::open_video(3);
+        assert!(built.is_ok());
+        let Ok(mut session) = built else {
+            return;
+        };
+        let epoch = configure_video_stack(&mut session, 1);
+        let id = session.viewport().id();
+        assert_eq!(apply(&mut session, &window_command(id, 300.0, 100.0, 0)), 1);
+        let mut bytes = Vec::new();
+        for value in [300.0_f32, -3.5, 300.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        assert_ne!(len, 0);
+        let (held, ticket) = slot(&mut session, len);
+        fill(&mut session, held, &bytes);
+        let meta = FrameMeta {
+            viewport: u32::from(id),
+            columns: 1,
+            rows: 1,
+            generation: 0,
+        };
+        assert_eq!(
+            session.commit_selected_frame(ticket, len, meta, 0, epoch),
+            Ok(())
+        );
+        assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
+        assert!(session.draw_committed_video().is_ok());
+        assert_eq!(
+            session.presented_frame().get(..3).unwrap_or(&[]),
+            &[129, 0, 129],
+            "300 windows to 129 and the finite negative clamps at the sink"
+        );
+        let bits_at = |index: usize| session.stored_samples().get(index).map(|s| s.0.to_bits());
+        assert_eq!(bits_at(0), Some(300.0_f32.to_bits()));
+        assert_eq!(bits_at(1), Some((-3.5_f32).to_bits()));
+    }
+
+    /// The initializer that `bind::with_session` actually calls, under both
+    /// of its feature selections. The shipping default keeps the generic
+    /// identity owner, its 40/1 window and no video policy, and the
+    /// dedicated video-worker build chooses the explicit video owner
+    /// 128/256/off before any allocation or command, with no generic owner
+    /// in between. The host feature run exercises the same function body
+    /// the wasm32 video factory calls; this controls the selection itself
+    /// and is not an observed browser execution.
+    #[test]
+    fn the_bind_initializer_selects_the_owner_of_its_own_feature() {
+        let built = super::new_bind_session();
+        assert!(built.is_some());
+        let Some(session) = built else {
+            return;
+        };
+        assert_eq!(session.viewport().id(), 1);
+        if cfg!(feature = "video-worker") {
+            assert!(session.viewport().is_video());
+            assert_eq!(
+                state_window(&session),
+                (128.0_f32.to_bits(), 256.0_f32.to_bits(), 0)
+            );
+        } else {
+            assert!(!session.viewport().is_video());
+            assert_eq!(
+                state_window(&session),
+                (40.0_f32.to_bits(), 1.0_f32.to_bits(), 0)
+            );
+        }
+    }
+
+    /// Every native choice writer of the amendment. The initial 128/256/off
+    /// choice is visible before any frame, a choice is accepted without a
+    /// decode or an invented publication, an unsupported intermediate
+    /// refuses the whole batch even when a LINEAR follows it, Stops is
+    /// refused, Scroll and a refused window command keep the choice, the
+    /// native reset is the atomic 128/256/LINEAR plus invert-off batch, and
+    /// a preset stays a numeric LINEAR window that preserves the invert. A
+    /// policy refusal advances no generation. A refused window command is
+    /// not a refused source replacement; the source-refusal controls are
+    /// the configure_stack test below.
+    #[test]
+    fn video_choices_validate_every_intermediate_and_preserve_the_owner() {
+        let built = Session::open_video(7);
+        assert!(built.is_ok());
+        let Ok(mut session) = built else {
+            return;
+        };
+        let id = session.viewport().id();
+        // Native initial, before the first frame.
+        assert_eq!(
+            state_window(&session),
+            (128.0_f32.to_bits(), 256.0_f32.to_bits(), 0)
+        );
+        // A valid choice with no committed frame is stored without decoding
+        // or inventing a publication.
+        assert_eq!(apply(&mut session, &window_command(id, 20.0, 40.0, 0)), 1);
+        assert_eq!(apply(&mut session, &invert_command(id, true)), 1);
+        assert_eq!(
+            state_window(&session),
+            (20.0_f32.to_bits(), 40.0_f32.to_bits(), 1)
+        );
+        assert!(session.last_meta().is_none());
+        assert!(session.cpu_frame().is_empty());
+        let generation = session.viewport().generation();
+        // SIGMOID then LINEAR in one batch is an atomic refusal: the later
+        // LINEAR cannot launder the unsupported intermediate.
+        let mut laundered = window_command(id, 30.0, 50.0, 2);
+        laundered.extend_from_slice(&window_command(id, 20.0, 40.0, 0));
+        assert_eq!(apply(&mut session, &laundered), 0);
+        assert_eq!(
+            state_window(&session),
+            (20.0_f32.to_bits(), 40.0_f32.to_bits(), 1)
+        );
+        // LINEAR_EXACT alone and Stops are refused the same way.
+        assert_eq!(apply(&mut session, &window_command(id, 10.0, 20.0, 1)), 0);
+        assert_eq!(apply(&mut session, &colormap_command(id, true)), 0);
+        assert_eq!(
+            state_window(&session),
+            (20.0_f32.to_bits(), 40.0_f32.to_bits(), 1)
+        );
+        assert_eq!(session.viewport().generation(), generation);
+        // Scroll keeps the choice. So does a refused window command, which
+        // is a presentation refusal and not a source replacement.
+        configure_video_stack(&mut session, 2);
+        assert_eq!(apply(&mut session, &scroll_command(id, 1)), 1);
+        assert_eq!(session.viewport().scroll().index(), Some(1));
+        assert_eq!(
+            state_window(&session),
+            (20.0_f32.to_bits(), 40.0_f32.to_bits(), 1)
+        );
+        assert_eq!(apply(&mut session, &window_command(id, 10.0, 20.0, 2)), 0);
+        assert_eq!(
+            state_window(&session),
+            (20.0_f32.to_bits(), 40.0_f32.to_bits(), 1)
+        );
+        assert_eq!(session.viewport().generation(), generation);
+        // The native reset is the existing atomic batch, and the source and
+        // selection survive it.
+        let mut reset = window_command(id, 128.0, 256.0, 0);
+        reset.extend_from_slice(&invert_command(id, false));
+        assert_eq!(apply(&mut session, &reset), 2);
+        assert_eq!(
+            state_window(&session),
+            (128.0_f32.to_bits(), 256.0_f32.to_bits(), 0)
+        );
+        assert_eq!(session.viewport().scroll().index(), Some(1));
+        // A preset is a numeric LINEAR window that preserves the invert.
+        assert_eq!(apply(&mut session, &invert_command(id, true)), 1);
+        assert_eq!(apply(&mut session, &preset_command(id, 0)), 1);
+        assert_eq!(
+            state_window(&session),
+            (40.0_f32.to_bits(), 400.0_f32.to_bits(), 1)
+        );
+    }
+
+    /// Real source replacement through the production `configure_stack`
+    /// seam, accepted and refused, under a nondefault video window and
+    /// invert. The accepted replacement retires the old committed frame
+    /// normally and preserves the owner's choice, and the new source draws
+    /// with that same owner. A refused replacement is distinct from a
+    /// refused window command: a foreign ticket retains its slot, an owned
+    /// invalid length consumes it, and either refusal preserves the policy,
+    /// pair, invert, accepted source, selection, epoch and generation while
+    /// the retained draw keeps working.
+    #[test]
+    fn configure_stack_replacement_refuses_and_accepts_under_a_video_choice() {
+        let built = Session::open_video(3);
+        assert!(built.is_ok());
+        let Ok(mut session) = built else {
+            return;
+        };
+        let id = session.viewport().id();
+        let epoch = configure_video_stack(&mut session, 2);
+        // A nondefault choice before any frame, so the owner choice is the
+        // only thing carrying through.
+        assert_eq!(apply(&mut session, &window_command(id, 20.0, 40.0, 0)), 1);
+        assert_eq!(apply(&mut session, &invert_command(id, true)), 1);
+        assert_eq!(
+            state_window(&session),
+            (20.0_f32.to_bits(), 40.0_f32.to_bits(), 1)
+        );
+        // Accept one source and draw it through the owner's choice.
+        let mut bytes = Vec::new();
+        for value in [10.0_f32, 20.0, 30.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        assert_ne!(len, 0);
+        let meta = FrameMeta {
+            viewport: u32::from(id),
+            columns: 1,
+            rows: 1,
+            generation: 0,
+        };
+        let (held, ticket) = slot(&mut session, len);
+        fill(&mut session, held, &bytes);
+        assert_eq!(
+            session.commit_selected_frame(ticket, len, meta, 0, epoch),
+            Ok(())
+        );
+        assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
+        assert!(session.draw_committed_video().is_ok());
+        assert_eq!(
+            session.presented_frame().get(..3).unwrap_or(&[]),
+            &[190, 124, 59],
+            "the nondefault pair with the invert reaches the sink"
+        );
+        let generation = session.viewport().generation();
+
+        // A foreign ticket retains its slot and changes nothing.
+        let (held, ticket) = slot(&mut session, 32);
+        fill(&mut session, held, &[0_u8; 32]);
+        assert_eq!(
+            session.configure_stack(ticket.wrapping_add(1), 32),
+            Err(SessionError::Stale)
+        );
+        assert_eq!(session.bulk_ticket(), ticket);
+        // An owned invalid length consumes the slot and changes nothing.
+        assert_eq!(
+            session.configure_stack(ticket, 17),
+            Err(SessionError::Length)
+        );
+        assert_eq!(session.bulk_ticket(), 0);
+        assert_eq!(session.stack_epoch, epoch);
+        assert_eq!(
+            state_window(&session),
+            (20.0_f32.to_bits(), 40.0_f32.to_bits(), 1)
+        );
+        assert_eq!(session.viewport().scroll().index(), Some(0));
+        assert_eq!(session.last_meta(), Some(meta));
+        assert_eq!(session.viewport().generation(), generation);
+        let bits_at = |session: &Session, index: usize| {
+            session.stored_samples().get(index).map(|s| s.0.to_bits())
+        };
+        assert_eq!(bits_at(&session, 0), Some(10.0_f32.to_bits()));
+        assert_eq!(bits_at(&session, 2), Some(30.0_f32.to_bits()));
+        // The accepted source is still there and still draws.
+        assert!(session.draw_committed_video().is_ok());
+        assert_eq!(
+            session.presented_frame().get(..3).unwrap_or(&[]),
+            &[190, 124, 59]
+        );
+
+        // A real accepted replacement retires the old frame normally and
+        // keeps the owner's choice.
+        let next = configure_video_stack(&mut session, 2);
+        assert_ne!(epoch, next);
+        assert_eq!(session.last_meta(), None);
+        assert!(session.last_frame().is_empty());
+        assert!(session.stored_samples().is_empty());
+        assert_eq!(
+            state_window(&session),
+            (20.0_f32.to_bits(), 40.0_f32.to_bits(), 1)
+        );
+        // The same owner commits and draws a valid new source.
+        let (held, ticket) = slot(&mut session, len);
+        fill(&mut session, held, &bytes);
+        assert_eq!(
+            session.commit_selected_frame(ticket, len, meta, 0, next),
+            Ok(())
+        );
+        assert!(session.draw_committed_video().is_ok());
+        assert_eq!(
+            session.presented_frame().get(..3).unwrap_or(&[]),
+            &[190, 124, 59],
+            "the replacement source draws under the preserved choice"
+        );
+        assert_eq!(bits_at(&session, 1), Some(20.0_f32.to_bits()));
+    }
+
+    /// A compatible restore keeps Scroll and source identity, commits the
+    /// restored choice and invalidates the retained draw, so the next
+    /// settled frame redraws without a decode: the stored samples are the
+    /// same bits and no video_show ran. A valid generic shape that is not a
+    /// compatible video candidate refuses with code 8 and leaves the
+    /// retained draw alone, and a structural refusal keeps its own code.
+    #[test]
+    fn a_video_restore_redraws_retained_and_a_refusal_draws_nothing() {
+        let built = Session::open_video(3);
+        assert!(built.is_ok());
+        let Ok(mut session) = built else {
+            return;
+        };
+        let epoch = configure_video_stack(&mut session, 1);
+        let id = session.viewport().id();
+        let mut bytes = Vec::new();
+        for value in [10.0_f32, 20.0, 30.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        assert_ne!(len, 0);
+        let (held, ticket) = slot(&mut session, len);
+        fill(&mut session, held, &bytes);
+        let meta = FrameMeta {
+            viewport: u32::from(id),
+            columns: 1,
+            rows: 1,
+            generation: 0,
+        };
+        assert_eq!(
+            session.commit_selected_frame(ticket, len, meta, 0, epoch),
+            Ok(())
+        );
+        assert!(session.bind_cpu(1.0, 1.0, 1.0).is_ok());
+        assert_eq!(apply(&mut session, &window_command(id, 20.0, 40.0, 0)), 1);
+        assert!(session.draw_committed_video().is_ok());
+        assert_eq!(
+            session.presented_frame().get(..3).unwrap_or(&[]),
+            &[65, 131, 196]
+        );
+        let snapshot = session.snapshot();
+        assert!(!snapshot.is_empty());
+        let stored_bits: Vec<u32> = session
+            .stored_samples()
+            .iter()
+            .map(|sample| sample.0.to_bits())
+            .collect();
+
+        // Move the choice away, so a redraw after the restore can only be
+        // the restored one.
+        assert_eq!(apply(&mut session, &invert_command(id, true)), 1);
+        assert!(session.draw_committed_video().is_ok());
+        assert_eq!(
+            session.presented_frame().get(..3).unwrap_or(&[]),
+            &[190, 124, 59]
+        );
+
+        // The compatible restore invalidates the retained draw and the next
+        // settled draw rewrites it, without any decode: the stored samples
+        // are the same bits.
+        assert_eq!(session.restore_snapshot(&snapshot), 0);
+        assert!(
+            session.viewport().is_video(),
+            "the marker is never restored"
+        );
+        assert_eq!(session.viewport().scroll().index(), Some(0));
+        let restored_bits: Vec<u32> = session
+            .stored_samples()
+            .iter()
+            .map(|sample| sample.0.to_bits())
+            .collect();
+        assert_eq!(restored_bits, stored_bits);
+        let redrawn = session.draw_settled_committed();
+        assert!(redrawn.is_ok(), "{redrawn:?}");
+        assert!(redrawn.map(|drawn| drawn.wrote).unwrap_or(false));
+        assert_eq!(
+            session.presented_frame().get(..3).unwrap_or(&[]),
+            &[65, 131, 196]
+        );
+
+        // A valid generic shape that is not a compatible video candidate:
+        // rescale slope 2. Refusal code 8, nothing assigned, and the
+        // retained frame is not invalidated.
+        let presentation = Presentation::new(
+            LutChain::new(
+                ModalityTransform::new(None, Some(2.0), Some(0.0))
+                    .unwrap_or_else(|_| unreachable!("slope 2 is in domain")),
+                VoiTransform::new(None, &[40.0], &[400.0], 0, VoiFunction::Linear, 0.0, 255.0)
+                    .unwrap_or_else(|_| unreachable!("window is in domain")),
+                PhotometricInterpretation::Monochrome2,
+                PresentationLutEvidence::Absent,
+            )
+            .unwrap_or_else(|_| unreachable!("chain is in domain")),
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+            Colormap::Grey,
+        );
+        let generic = StackViewport::new(1, presentation, StackSequence::new(&[]));
+        let incompatible = match generic.snapshot() {
+            Ok(bytes) => bytes,
+            Err(_) => unreachable!("a generic rescale snapshot encodes"),
+        };
+        assert!(!incompatible.is_empty());
+        let before: Vec<u8> = session.presented_frame().to_vec();
+        assert_eq!(session.restore_snapshot(&incompatible), 8);
+        assert_eq!(session.presented_frame(), before.as_slice());
+        let idle = session.draw_settled_committed();
+        assert!(idle.is_ok(), "{idle:?}");
+        assert!(!idle.map(|drawn| drawn.wrote).unwrap_or(true));
+        // Structural errors keep their own codes. A valid record whose
+        // magic is wrong is a BadMagic; bytes that are not one JSON value
+        // are a Json.
+        let text = String::from_utf8(snapshot.clone()).unwrap_or_default();
+        let corrupted = if text.contains("\"OCS1\"") {
+            text.replacen("\"OCS1\"", "\"OCS2\"", 1)
+        } else {
+            unreachable!("the snapshot names its own magic");
+        };
+        assert_eq!(session.restore_snapshot(corrupted.as_bytes()), 4);
+        assert_eq!(session.restore_snapshot(b"[]"), 3);
+        assert_eq!(session.presented_frame(), before.as_slice());
+    }
+
+    fn aspect_source() -> (Session, FramePayloadIdentity) {
+        let mut session = Session::new(require_viewport(7));
+        assert_eq!(session.bind_cpu(400.0, 400.0, 1.0), Ok([400, 400]));
+        let epoch = configure_video_stack(&mut session, 2);
+        assert_eq!(session.set_frame_budget(1024), 1);
+        let bytes = [1.0_f32; 16]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let (address, ticket) = slot(&mut session, 64);
+        fill(&mut session, address, &bytes);
+        let meta = FrameMeta {
+            viewport: 7,
+            columns: 4,
+            rows: 4,
+            generation: 9,
+        };
+        assert_eq!(
+            session.commit_cached_frame(ticket, 64, meta, 0, epoch, 55),
+            Ok(())
+        );
+        (
+            session,
+            FramePayloadIdentity {
+                index: 0,
+                epoch,
+                content: 55,
+                columns: 4,
+                rows: 4,
+            },
+        )
+    }
+
+    fn aspect_packet() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&7_u16.to_le_bytes());
+        bytes.extend_from_slice(&24_u32.to_le_bytes());
+        bytes.extend_from_slice(&400.0_f64.to_le_bytes());
+        bytes.extend_from_slice(&400.0_f64.to_le_bytes());
+        bytes.extend_from_slice(&4_u32.to_le_bytes());
+        bytes.extend_from_slice(&4_u32.to_le_bytes());
+        bytes
+    }
+
+    fn apply_aspect(session: &mut Session, bytes: &[u8], identity: FramePayloadIdentity) -> u32 {
+        let len = u32::try_from(bytes.len()).unwrap_or_default();
+        let (address, ticket) = slot(session, len);
+        fill(session, address, bytes);
+        session.apply_frame_commands_with_aspect(ticket, len, identity, 2.0, 1.0)
+    }
+
+    #[test]
+    fn aspect_transaction_qualifies_actual_adopted_payload_not_cache_residency() {
+        let (mut session, identity) = aspect_source();
+        let bytes = aspect_packet();
+        assert_eq!(apply_aspect(&mut session, &bytes, identity), 1);
+        let actual = session.viewport().view().image_to_canvas(0.0, 0.0, 4, 4);
+        assert_eq!(
+            (actual.0.to_bits(), actual.1.to_bits()),
+            (100.0_f64.to_bits(), 0.0_f64.to_bits())
+        );
+        assert!(session.frame_resident(0, identity.epoch, 55, 4, 4));
+        assert_eq!(session.set_frame_budget(0), 1);
+        assert!(!session.frame_resident(0, identity.epoch, 55, 4, 4));
+        // The independently held selected samples remain usable after cache eviction.
+        assert_eq!(apply_aspect(&mut session, &bytes, identity), 1);
+        let before = session.viewport().snapshot().ok();
+        for wrong in [
+            FramePayloadIdentity {
+                index: 1,
+                ..identity
+            },
+            FramePayloadIdentity {
+                epoch: identity.epoch + 1,
+                ..identity
+            },
+            FramePayloadIdentity {
+                content: 56,
+                ..identity
+            },
+            FramePayloadIdentity {
+                columns: 5,
+                ..identity
+            },
+            FramePayloadIdentity {
+                rows: 5,
+                ..identity
+            },
+        ] {
+            assert_eq!(apply_aspect(&mut session, &bytes, wrong), 0);
+            assert_eq!(session.viewport().snapshot().ok(), before);
+        }
+        assert_eq!(apply(&mut session, &scroll_command(7, 1)), 1);
+        assert_eq!(apply_aspect(&mut session, &bytes, identity), 0);
+        assert_eq!(apply(&mut session, &scroll_command(7, -1)), 1);
+        // Returning the selection cannot resurrect the cleared adopted payload.
+        assert_eq!(apply_aspect(&mut session, &bytes, identity), 0);
+        assert_eq!(session.show_resident(0, identity.epoch, 55, 4, 4), Ok(0));
+        assert_eq!(apply_aspect(&mut session, &bytes, identity), 0);
+    }
+
+    #[test]
+    fn shape_refusal_of_a_later_commit_keeps_the_adopted_payload() {
+        // F-279 refuses a commit whose byte count is neither 4 nor 12 per
+        // pixel, and docs/lld/cache.md says that refusal preserves the
+        // visible output. F-202 clears the adopted payload identity on a
+        // successful commit. The refusal must run first, so a refused commit
+        // leaves the identity the aspect transaction still qualifies on.
+        let (mut session, identity) = aspect_source();
+        let epoch = identity.epoch;
+        let old_pixels = session.cpu_frame().to_vec();
+        // 60 bytes for a 4 by 4 frame is 15 f32 samples, one short of mono.
+        let (address, ticket) = slot(&mut session, 60);
+        fill(&mut session, address, &[0_u8; 60]);
+        let meta = FrameMeta {
+            viewport: 7,
+            columns: 4,
+            rows: 4,
+            generation: 10,
+        };
+        assert_eq!(
+            session.commit_cached_frame(ticket, 60, meta, 0, epoch, 56),
+            Err(SessionError::Shape)
+        );
+        assert_eq!(session.cpu_frame(), old_pixels);
+        let bytes = aspect_packet();
+        assert_eq!(apply_aspect(&mut session, &bytes, identity), 1);
+    }
+
+    #[test]
+    fn aspect_transaction_ticket_and_legacy_commit_refusals_preserve_the_current_camera() {
+        let (mut session, identity) = aspect_source();
+        let bytes = aspect_packet();
+        assert_eq!(apply_aspect(&mut session, &bytes, identity), 1);
+        assert!(
+            matches!(session.draw_committed_mono(), Ok(result) if result.wrote && result.extent == [400, 400])
+        );
+        let old_pixels = session.cpu_frame().to_vec();
+        let before = session.viewport().snapshot().ok();
+        let generation = session.viewport().generation();
+        let flags = session.viewport().flags();
+        let (address, ticket) = slot(&mut session, u32::try_from(bytes.len()).unwrap_or_default());
+        fill(&mut session, address, &bytes);
+        assert_eq!(
+            session.apply_frame_commands_with_aspect(ticket + 1, 32, identity, 2.0, 1.0),
+            0
+        );
+        assert_eq!(session.bulk_ticket(), ticket);
+        assert_eq!(
+            session.apply_frame_commands_with_aspect(ticket, 31, identity, 2.0, 1.0),
+            0
+        );
+        assert_eq!(session.bulk_ticket(), 0);
+        assert_eq!(session.viewport().snapshot().ok(), before);
+        assert_eq!(session.viewport().generation(), generation);
+        assert_eq!(session.viewport().flags(), flags);
+        assert_eq!(session.cpu_frame(), old_pixels);
+        let mut bad_map = aspect_packet();
+        for range in [8..16, 16..24] {
+            if let Some(field) = bad_map.get_mut(range) {
+                field.copy_from_slice(&1e50_f64.to_le_bytes());
+            }
+        }
+        for invalid in [
+            window_command(7, 40.0, 0.0, 0),
+            bad_map,
+            scroll_command(7, 0),
+        ] {
+            assert_eq!(apply_aspect(&mut session, &invalid, identity), 0);
+            assert_eq!(session.viewport().snapshot().ok(), before);
+            assert_eq!(session.viewport().generation(), generation);
+            assert_eq!(session.viewport().flags(), flags);
+            assert_eq!(session.cpu_frame(), old_pixels);
+        }
+        assert_eq!(apply_aspect(&mut session, &[], identity), 0);
+        assert_eq!(session.viewport().snapshot().ok(), before);
+        assert_eq!(session.viewport().generation(), generation);
+        assert_eq!(session.viewport().flags(), flags);
+        // A successful legacy selected commit has no content identity authority.
+        let (address, ticket) = slot(&mut session, 64);
+        fill(&mut session, address, &[0; 64]);
+        let meta = FrameMeta {
+            viewport: 7,
+            columns: 4,
+            rows: 4,
+            generation: 10,
+        };
+        assert_eq!(
+            session.commit_selected_frame(ticket, 64, meta, 0, identity.epoch),
+            Ok(())
+        );
+        assert_eq!(apply_aspect(&mut session, &bytes, identity), 0);
+    }
+    #[test]
+    fn aspect_identity_is_reestablished_only_by_actual_resident_adoption() {
+        let (mut session, identity) = aspect_source();
+        let bytes = aspect_packet();
+        assert_eq!(apply(&mut session, &scroll_command(7, 1)), 1);
+        assert_eq!(apply(&mut session, &scroll_command(7, -1)), 1);
+        assert_eq!(apply_aspect(&mut session, &bytes, identity), 0);
+        assert_eq!(session.show_resident(0, identity.epoch, 55, 4, 4), Ok(1));
+        assert_eq!(apply_aspect(&mut session, &bytes, identity), 1);
+        let new_epoch = configure_video_stack(&mut session, 2);
+        assert_ne!(new_epoch, identity.epoch);
+        assert_eq!(apply_aspect(&mut session, &bytes, identity), 0);
+        // Even a real cache entry and updated epoch do not adopt samples.
+        let current = FramePayloadIdentity {
+            epoch: new_epoch,
+            ..identity
+        };
+        assert_eq!(apply_aspect(&mut session, &bytes, current), 0);
+        assert_eq!(session.show_resident(0, new_epoch, 55, 4, 4), Ok(1));
+        assert_eq!(apply_aspect(&mut session, &bytes, current), 1);
     }
 }

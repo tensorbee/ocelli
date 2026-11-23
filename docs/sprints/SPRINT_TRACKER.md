@@ -234,6 +234,18 @@ Otherwise record `not measured` rather than inventing a capacity input.
 | F-235 | VOI shader stage 1 matches LutChain on every tier | S47 | 2w | not measured | 2026-11-12 |
 | F-205 | Validated shared preferences in the single showcase viewer | S47 | 3w | not measured | 2026-11-13 |
 | F-204 | One stored pixel per device pixel in the single showcase viewer | S47 | 2w | not measured | 2026-11-13 |
+| F-271 | ICC PCS to sRGB inverse measured both ways | S48 | 2w | not measured | 2026-11-15 |
+| F-282 | Dirty layers recompose on a shared render target | S48 | 1w | not measured | 2026-11-15 |
+| F-281 | Shipped wasm carries no build-machine path | S48 | 1w | not measured | 2026-11-16 |
+| F-248 | Image and region histograms in the showcase | S48 | 3w | not measured | 2026-11-23 |
+| F-249 | Searchable recursive metadata browser in the showcase | S48 | 4w | not measured | 2026-11-23 |
+| F-250 | Metadata comparison and copy in the showcase | S48 | 2w | not measured | 2026-11-23 |
+| F-263 | Additional ROI tools and measurement document save/load in the showcase | S48 | 6w | not measured | 2026-11-23 |
+| F-265 | Bounded ECG waveform reading and display in the single showcase viewer | S48 | 6w | not measured | 2026-11-23 |
+| F-274 | Window link sends the numeric window | S48 | 2w | not measured | 2026-11-23 |
+| F-275 | Pooled series window after a file changes | S48 | 1w | not measured | 2026-11-23 |
+| F-279 | S46 review hygiene | S48 | 1w | not measured | 2026-11-23 |
+| F-280 | Viewer window has one owner | S48 | 1w | not measured | 2026-11-23 |
 
 ## S46 acceptance status correction, 2026-11-09
 

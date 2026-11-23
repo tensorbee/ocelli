@@ -1,0 +1,23 @@
+# F-241 private folder upload helper independent review pass 1
+
+Result: **1 defect, 0 suggestions, 0 nitpicks. Not ready for acceptance.**
+
+Reviewed immutable candidate `c9ea6be4e52b575270df6b89d7c7b9746e3db8a3` against accepted union `a035acb36b4e5d1f255628a8f9842e2e588c7b53`. The exact diff contains only `packages/core/src/video-folder.ts` and `packages/core/src/video-folder.test.ts`. Authority is canonical F-241 FV14, FV15 and FV16, source/planes transport proposal and native exact 48-byte envelope. Plan SHA-256 at review is `10fb0625f6a2ef5c00d5b0299d695154887f99eedd270c6fe12b1a173265b457`.
+
+## D1: Cancellation settles the public race but leaves its acknowledgement reader alive
+
+`video-folder.ts:104-117` obtains a response-body reader and waits for `reader.read()`. Cancellation and timeout at lines 158-168 only reject the separate stopped promise and abort the fetch controller. For the explicitly supported transport that ignores abort, an already delivered response with a held body never exits that pending read. Its reader lock, 512-byte scratch allocation and asynchronous continuation remain owned indefinitely. The promise race settles the public result but does not cancel that body reader. The `finally` cleanup at lines 115-118 cannot execute until the read resolves or rejects.
+
+There is also a late-response version: line 186 calls `readAcknowledgement` unconditionally even when stop has already marked the operation finished. A transport resolving after cancellation can therefore create a new reader and retain it indefinitely on another held body. Although this cannot overwrite the already settled result or native authority, it creates fresh acknowledgement work after the owning operation has ended. This falls short of the required per-operation cancellation cleanup and ignored late completion contract.
+
+The current held-acknowledgement test proves settlement only. After timeout it manually enqueues the acknowledgement and closes the stream, masking the missing cancellation. The late-success tests supply complete acknowledgement bodies, so they do not expose the late held-reader path either.
+
+Required fix: make the operation explicitly own and cancel its current acknowledgement reader in its terminal cleanup, independent of fetch respecting AbortSignal. Do not await an underlying cancellation promise before settling. Repeated cleanup must be harmless, and the read continuation must release its lock without producing adoption after cancellation. Before acquiring a reader for any late response, check that the operation is still active and cancel or discard the response body instead of starting acknowledgement parsing. Clear the terminal observer reference as part of owned cleanup if it otherwise remains retained by the returned cancel closure.
+
+Required controls: use a response body with an observable cancel callback and never enqueue or close it yourself. Test both explicit cancel and deadline after body-reader admission, then require cancellation and one settled result with no timer. Also cancel before fetch resolves, subsequently resolve it with another held response, and require no reader acquisition or body consumption, no second timeout notification and no result change. Include repeated cancel and a throwing timeout observer in these cleanup cases.
+
+## Checked without further findings
+
+The exact supplied prefixed ArrayBuffer is posted once without a payload clone or Blob concatenation. Envelope offsets total 48 bytes and agree with the approved native fields, including little-endian safe positive u64 issue, scalar header echoes and reserved zero. Accepted plane formats have exact tight lengths, even positive dimensions, width bound and the existing RGB-derived pixel ceiling. File and page tokens use their established distinct encodings. Tuple snapshots are immutable and compare file, page, slot, issue, sample and epoch. Native refusals use static errors and do not expose response bodies. Acknowledgement collection has a 512-byte copied-byte limit and exact expected scalar keys/values, with fatal UTF-8 decoding. Stop marks terminal state before dispatching abort, preserving repeated-cancel behavior and bounding result settlement even if abort itself does not stop transport. Timeout observer exceptions are caught.
+
+No actual worker/page/native HTTP integration is included or claimed. No edits, native Cargo, test execution, browser/GPU, performance or memory acquisition, security suite or broad gate was performed for this read-only review. Author test claims were inspected as scope context, not independently rerun or recertified.

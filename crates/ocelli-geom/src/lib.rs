@@ -24,6 +24,15 @@
 //! to a region when its centre, the index point, is inside or on the
 //! boundary, and the polygon rule is the F-085 rule of `ocelli-seg`.
 //! [`polygon_crosses_itself`] finds where a ring crosses or touches itself.
+//! F-241 adds [`polygon_crosses_itself_with_scratch`], the same refusal into
+//! caller-owned scratch, for the query path that must not allocate.
+//! F-263 phase 1 adds [`closed_spline_ring`] and the [`SplineType`]
+//! families over the F-076 [`spline_point`], and the reference's livewire
+//! cost and 8-connected search beside the F-077 pair: [`livewire_costs`]
+//! settles the whole padded window and [`livewire_search`] answers one
+//! path, both over the `LivewireScissors.js` transcription in
+//! `.claude/plans/F-263-design.md`. [`livewire_path`] keeps its F-077
+//! contract unchanged.
 
 #![doc(test(attr(forbid(unsafe_code))))]
 #![cfg_attr(not(test), no_std)]
@@ -41,15 +50,20 @@ pub use calibration::{
     Calibration, CalibrationRequest, CalibrationSource, SpacingMm, contour_volume, length_ratio,
     select_calibration,
 };
-pub use livewire::{livewire_mask, livewire_path};
+pub use livewire::{
+    LIVEWIRE_BYTE_CAP, LivewireField, LivewireWindow, livewire_costs, livewire_mask, livewire_path,
+    livewire_search,
+};
 pub use measure::{
-    Bidirectional, Circle, GeomError, Rectangle, SegmentProjection, angle_at, bidirectional,
-    circle, cobb, distance, ellipse, height, hit_segment, length, polygon_area, polyline_length,
-    project_onto_plane, project_onto_segment, rectangle, spline_point,
+    Bidirectional, Circle, GeomError, Rectangle, SPLINE_CHORDS, SegmentProjection, SplineType,
+    angle_at, bidirectional, circle, closed_spline_ring, cobb, distance, ellipse, height,
+    hit_segment, length, polygon_area, polyline_length, project_onto_plane, project_onto_segment,
+    rectangle, spline_point,
 };
 pub use redact::{Direction, Redaction, redact_rect, ultrasound_direction};
 pub use region::{
-    IndexBounds, RegionShape, polygon_crosses_itself, region_bounds, region_contains,
+    IndexBounds, RegionShape, polygon_crosses_itself, polygon_crosses_itself_with_scratch,
+    region_bounds, region_contains,
 };
 pub use stats::{
     Histogram, RoiStats, SuvActivity, SuvError, SuvInputs, histogram, roi_statistics, suv_bsa,

@@ -1,5 +1,5 @@
 {
-  "bytes": 16455,
+  "bytes": 2410896,
   "tolerance": 0.05,
-  "note": "F-110 decode-worker release module measured by bin/ocelli.sh wasm-decode on 2026-11-03 as crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm. The module does not link wgpu or Naga. This file is not the render budget."
+  "note": "F-249 remote metadata decode-worker release module measured by bin/ocelli.sh wasm-decode on 2026-11-21 as crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm, 1032615 bytes gzip -9. Deliberate re-baseline approved by the operator on 2026-11-21 under F-249's decision D9 and AC14, after the remote slice's review closed, not a tolerance change. The cause is F-249's metadata walk in the decode module: the exports metadata, metadata_ptr and release_metadata and the ocelli-dicom metadata row walker they link, 206661 bytes above F-202's record of 2204235 measured on 2026-11-20 for F-202's approved decode-worker edges. The module still does not link wgpu, Naga or ocelli-render, which scripts/decode_graph_check.py enforces. This file is not the render budget."
 }

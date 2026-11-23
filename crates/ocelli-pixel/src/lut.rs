@@ -517,6 +517,7 @@ impl PresentationTransform {
             | PhotometricInterpretation::YbrFull
             | PhotometricInterpretation::YbrFull422
             | PhotometricInterpretation::YbrPartial422
+            | PhotometricInterpretation::YbrPartial420
             | PhotometricInterpretation::YbrIct
             | PhotometricInterpretation::YbrRct
             | PhotometricInterpretation::Xyb => {
@@ -913,5 +914,44 @@ mod tests {
             modality(Stored(5.0), 2.0, -3.0).0.to_bits(),
             7.0_f32.to_bits()
         );
+    }
+}
+
+/// The three named windows. Each one is `LINEAR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPreset {
+    /// Centre 40, width 400. HLD section 18.3.
+    SoftTissue,
+    /// Centre -600, width 1500. A plan number, not a clinical standard.
+    Lung,
+    /// Centre 300, width 1500. A plan number, not a clinical standard.
+    Bone,
+}
+
+impl WindowPreset {
+    /// Centre in modality units.
+    ///
+    /// Soft tissue is 40, from HLD section 18.3. Lung and bone are the
+    /// plan numbers on this enum. The page must not keep a second copy.
+    #[must_use]
+    pub const fn center(self) -> f32 {
+        match self {
+            Self::SoftTissue => 40.0,
+            Self::Lung => -600.0,
+            Self::Bone => 300.0,
+        }
+    }
+
+    /// Width in modality units.
+    ///
+    /// Soft tissue is 400, from HLD section 18.3. Lung and bone are the
+    /// plan numbers on this enum.
+    #[must_use]
+    pub const fn width(self) -> f32 {
+        match self {
+            Self::SoftTissue => 400.0,
+            Self::Lung => 1500.0,
+            Self::Bone => 1500.0,
+        }
     }
 }

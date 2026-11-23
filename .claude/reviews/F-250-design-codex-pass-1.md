@@ -1,0 +1,51 @@
+# F-250 design independent review, Codex pass 1
+
+Reviewed plan: `/private/tmp/ocelli-s48-design/.claude/plans/F-250-design.md`.
+SHA-256: `ab6fe95f54a06beebea1e902c8f968d5100fcdee49909c6e06989eaedc8c0619`.
+Source base: `0f6e455843abd6e35ed82b0da1fd1242adba009a`.
+Review date: 2026-11-14. Verdict: revisions required. Counts: 5 defects, 3 smells, 2 nitpicks.
+
+## Defects
+
+1. **D1, the concrete name and merge providers contradict the private-key contract.** The wire section still defines name as `dict.by_tag(tag).alias()`, copying the old `push_row`. F-249 explicitly bypasses dictionary lookup for private groups, so this would call `(6001,0010)` OverlayRows rather than PrivateCreator and manufacture public names for private payloads. Approach step 2 still says merged iteration by tag, while the equality section correctly requires creator-aware keys at every path segment. Minimum fix: define the merge as an index of F-249 element rows by the frozen canonical key, preserve each side's raw path for original-element lookup, and take names and creator disclosure from those rows. State deterministic output order and the displayed path when two equal private keys have different raw addresses. Add swapped creator and private payload assertions, including the repeating overlay group collision and nested private sequence case.
+
+2. **D2, capped and undecoded sides have no honest comparison result.** The equality section inherits cap and notice markers but only says not to compare or copy those rows. Approach says results are computed regardless of the cap. There is no rule for a row visible on A whose matching B row falls beyond B's cap, or for the undecoded charset side advertised by F-249 contract point 8. A simple row merge calls the first absent-b, although the source contains it. Minimum fix: name the coverage boundary and refuse or mark not comparable when an absent conclusion is not established by a complete walk. Define the notice-side behavior explicitly. Add asymmetric cap and nested charset notice fixtures that would fail an implementation which simply discards all marker rows and continues reporting ordinary equal or absent results.
+
+3. **D3, sequence parent equality can disagree with the declared child policy.** Approach step 2 computes sequence results from typed items regardless of the row cap. The rule otherwise compares ordinary child values by trimmed row text and private elements by creator-aware addresses. Raw dicom-object or MetadataValue sequence equality sees differently padded DS children or swapped private reservations as different even when every child result is equal. Minimum fix: choose and state recursive sequence equality consistent with the child policy, or explicitly declare and explain a distinct parent meaning. Add a same-length sequence with padded DS children and a swapped private block inside an item, not only the existing two-item versus one-item case. If uncapped descendant comparison is retained, state how it reuses the row projection without inventing a second formatter or bypassing caps silently.
+
+4. **D4, the comparator's concrete input and test target remain contradictory.** The revised rule consumes MetadataRow plus original dicom-object values for clipped and bulk cases. The specification gap section and Tests unit row still define the named rule over MetadataValue, including unreachable carriers. The invariant still says both views use one `dataset_text` and results use full typed values regardless of the cap. F-249 removes that old private formatter and publishes its own walker. Minimum fix: give the actual pure comparator signature and how it obtains original values by raw path, update the invariant, and make unit tests exercise that production signature. Remove obsolete MetadataValue arms if unused. If MetadataValue conversion is deliberately retained, show its actual production caller and bounded role. Explicitly pin NaN and signed-zero expected results for that chosen representation rather than merely asking future tests to document unspecified behavior.
+
+5. **D5, dependencies reopen the contract already settled in the introduction.** The declared dependency section says the engine, route and copy controls do not read F-249 code and could be built first. The revised engine directly consumes F-249 MetadataRow and public caps. It also retains a direct F-202 dependency and says F-202 can land in either position for AC9, although the introduction and recovered ruling require the dependency only through completed F-249. Minimum fix: rewrite the dependency and shared-writer sections around the actual order F-249 then F-250, naming its public exports and source identity as required inputs. Keep AC9 as comparison-only refusal over F-249's remote workflow.
+
+## Smells
+
+1. **S1, the exact write set still contains four unnamed old visibility widenings.** `preview.rs` item 3 says four widenings without names. With F-249's public walker, `HeaderRow`, `capped`, `clip_text` and `dataset_text` are obsolete providers. Name each actually needed helper and its purpose, or remove this write. Reuse the already crate-visible JSON helpers if appropriate, without widening unrelated functions.
+
+2. **S2, the consumer map still permits a stale table on refusal.** Its first row says refusals keep the prior table, while the revised state algorithm correctly clears rows and disables Copy on every selection change. Update that row to the current policy. The current AC3 held-reply sentinel is a good control and should remain.
+
+3. **S3, three repaired refusal and retry behaviors are stated but not pinned.** No named AC explicitly proves compare-unheld after X-Ocelli-Held:0, FILE_CHANGED after a changed selection, or that a single 410 clears both cached ids and re-ensures each selected file exactly once. Existing `ensureFile` at `page.html:2072` returns cached ids immediately, so calling it again without deleting both entries cannot repair retirement. Minimum fix: state both cache deletions and add the three cases with observed requests and fixed refusal sentences. Existing generic 400 and 410 route coverage is insufficient for this client retry behavior.
+
+## Nitpicks
+
+1. **N1, the wire example is still not ascending.** `(0028,1050)` precedes `(0008,0080)` and `(0008,0090)`, contrary to the sentence immediately before it. This recovered N2 repair is missed.
+2. **N2, the route-pattern citation still points at the page-policy test.** AC4 now correctly names `handle_connection_with`, but `tests/preview.rs:8440` remains a CSP and page GET test. The Tests fixture row also says private `compare_route` directly. Name the socket-exchange test pattern which reaches the route through `handle_connection_with` at `serve.rs:382`. Keep page-policy evidence separate.
+
+## Recovered brief audit
+
+The metadata_element_text requirement is correctly superseded by F-249's removal. Row types, caps, kinds, paths, clipped and bulk flags, separate painter and filter reuse are now named. The remaining contradictions are D1, D2, D4 and D5 above.
+
+D1 and OQ1's trimmed ordinary text, full-value exceptions, present-empty distinction and numeric DS spelling policy are settled. D2's even-length 400-space versus 400-three-spaces fixture is legal at 4 and 6 bytes. D3's LT and same-length OB controls are present, but AC1's rejected-implementation sentence still falsely says a headers diff cannot distinguish empty from absent. The rejected alternative below correctly says it can. Revise AC1 to rely on its actual LT and bulk controls. D4's chosen unheld refusal and both-side retry are stated, with missing evidence recorded as S3. D5's clear and disabled-copy lifecycle, D6's FILE_CHANGED wording, D7's private keys and UN mismatch choice, D8's one-file picker and D10's no-log and clipboard disclosure controls landed. Concrete private lookup remains D1.
+
+S2's non-exhaustive not-comparable policy and unreachable carriers are stated, but production signature alignment remains D4. S3's DS40 versus DS40.0 choice is stated. S4's TSV escaping order is explicit. S5's F-249-owned remote Headers rule landed in scope and AC9, with obsolete dependency wording as D5. S6's folder and viewport lifecycle is now stated and included in AC4. S7 explicitly denies via CDP and holds a real call-through clipboard promise. S8 restores the A/B asymmetric swap.
+
+N1's painter citation is corrected. N2 and N4 are not fully corrected as above. N5 names all three pixel tags as not compared. It inherits F-249's unresolved floating recorded-length carrier, but this story's local comparison must still emit the declared byte notes. N6 states the depth 64 and row 4096 caps, with missing comparison semantics as D2.
+
+## Bounded evidence
+
+Read the full revised plan and rechecked the final changed plan's comparison, route, invariant, dependency, acceptance and write-set clauses before pinning the final hash, recovered round-2 brief, full previous independent review and F-249's frozen contract. Checked `page.html:2050` to `:2162` for old-open identity, ensureFile, unheld behavior and 410 cache invalidation, `held.rs:1585` for shared held-byte ownership, `serve.rs:2150` to `:2166` for X-Ocelli-Held, `serve.rs:382` for the public socket entry point, `tests/preview.rs:8436` onward for the incorrect route-pattern citation, and current preview helper visibility. `MetadataValue` is non-exhaustive and derives PartialEq at `crates/ocelli-dicom/src/metadata.rs:289` onward, so naming its future wildcard without aligning the actual runtime comparator is not proof of the row rule.
+
+The 4-byte and 6-byte DS spellings and 1025-character LT plus one pad are even length. The explicit tab, CR, LF and backslash escaping is reversible when backslash is escaped first. No pixel formula is introduced by this story. No implementation, fixture, browser clipboard, gate or runtime permission probe was run. Existing external package observations are historical, not remeasured by this review. No patient data or restricted F-273 plan was opened.
+
+## Unresolved decisions
+
+No new operator decision is needed. The coordinator can resolve the concrete coverage, comparator, merge and dependency contracts before approval. Runtime evidence remains implementation work.

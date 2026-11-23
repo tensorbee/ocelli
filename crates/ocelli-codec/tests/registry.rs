@@ -7,6 +7,7 @@ use std::{
     },
 };
 
+use ocelli_codec::video::{VideoCodec, codec_for_transfer_syntax};
 use ocelli_codec::{
     Capability, CodecError, DecodePhotometricInterpretation, DecodeSampleLayout, Decoder,
     FrameDesc, FrameDescError, FrameDescInput, KNOWN_TRANSFER_SYNTAXES, PixelDataVr,
@@ -88,19 +89,153 @@ fn decoder(
     })
 }
 
+/// One video transfer syntax, for the refusal and registration fixtures.
+const ONE_VIDEO: &[&str] = &["1.2.840.10008.1.2.4.102"];
+
 #[test]
-fn built_in_catalogue_starts_known_but_unavailable() {
+fn built_in_catalogue_starts_known_but_not_decodable() {
     let registry = Registry::new();
     let distinct: HashSet<_> = KNOWN_TRANSFER_SYNTAXES.iter().copied().collect();
 
     assert_eq!(KNOWN_TRANSFER_SYNTAXES.len(), KNOWN_SYNTAX_COUNT);
     assert_eq!(distinct.len(), KNOWN_TRANSFER_SYNTAXES.len());
     assert!(KNOWN_TRANSFER_SYNTAXES.iter().all(|uid| !uid.is_empty()));
+    // The image syntaxes stay known and unavailable until a decoder registers.
+    // The video syntaxes report the stream capability instead, because no
+    // frame of a video decodes alone, PS3.5 8.2.
+    assert_eq!(
+        KNOWN_TRANSFER_SYNTAXES
+            .iter()
+            .filter(|uid| !VIDEO_SYNTAXES.contains(uid))
+            .count(),
+        IMAGE_SYNTAX_COUNT
+    );
     assert!(
         KNOWN_TRANSFER_SYNTAXES
             .iter()
+            .filter(|uid| !VIDEO_SYNTAXES.contains(uid))
             .all(|uid| registry.capability(uid) == Capability::KnownUnavailable)
     );
+    assert!(
+        VIDEO_SYNTAXES
+            .iter()
+            .all(|uid| registry.capability(uid) == Capability::Stream)
+    );
+}
+
+/// AC1, F-241. The sixteen UIDs of PS3.6 Table A-1 are known, report the
+/// stream capability, and refuse frame decode by name. A video frame depends
+/// on earlier frames of its group of pictures, so no frame decodes alone.
+#[test]
+fn a_video_transfer_syntax_refuses_frame_decode_by_name() -> TestResult {
+    let registry = Registry::new();
+    assert_eq!(VIDEO_SYNTAXES.len(), VIDEO_SYNTAX_COUNT);
+    for uid in VIDEO_SYNTAXES {
+        assert_eq!(registry.capability(uid), Capability::Stream, "{uid}");
+        assert_eq!(
+            registry.decoder(uid).err(),
+            Some(CodecError::StreamSyntax),
+            "{uid}"
+        );
+        let mut out = vec![0_u8; 4];
+        let result = registry.decode(uid, &[1, 2, 3], &frame_desc()?, &mut out);
+        assert_eq!(result, Err(CodecError::StreamSyntax), "{uid}");
+    }
+    // The refusal is a sentence a page can show, naming the stream route.
+    let Some(first_video) = VIDEO_SYNTAXES.first() else {
+        return Err("the video table is empty".into());
+    };
+    let refusal = match registry.decoder(first_video) {
+        Err(error) => error,
+        Ok(_) => return Err("a video syntax answered a frame decoder".into()),
+    };
+    assert_eq!(
+        refusal.to_string(),
+        "the transfer syntax is a video stream, which decodes through the \
+         stream interface and never as one frame"
+    );
+    Ok(())
+}
+
+/// A frame decoder claiming a video UID is refused at registration, so the
+/// capability invariant of AC1 cannot be broken by a later registration.
+#[test]
+fn registering_a_decoder_for_a_video_transfer_syntax_is_refused() -> TestResult {
+    let Some(uid) = ONE_VIDEO.first() else {
+        return Err("the one-video fixture is empty".into());
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = Registry::new();
+    let result = registry.register(decoder(ONE_VIDEO, 0, calls));
+    assert!(
+        matches!(result, Err(RegistryError::StreamTransferSyntax { .. })),
+        "{result:?}"
+    );
+    // The registry is unchanged, D-19, and the UID still reports the stream.
+    assert_eq!(registry.capability(uid), Capability::Stream);
+    Ok(())
+}
+
+/// PS3.6 Table A-1, read at dicom.nema.org on 2026-11-07. Each UID names one
+/// codec, in the table's own order: the MPEG-2 pair at 100 and 101, the five
+/// H.264 profiles at 102 to 106, and the two HEVC profiles at 107 and 108.
+/// Every fragmentable `.1` form names the same codec as its base.
+#[test]
+fn the_uid_table_names_its_codec_per_row() -> TestResult {
+    let mpeg2 = [
+        "1.2.840.10008.1.2.4.100",
+        "1.2.840.10008.1.2.4.100.1",
+        "1.2.840.10008.1.2.4.101",
+        "1.2.840.10008.1.2.4.101.1",
+    ];
+    let h264 = [
+        "1.2.840.10008.1.2.4.102",
+        "1.2.840.10008.1.2.4.102.1",
+        "1.2.840.10008.1.2.4.103",
+        "1.2.840.10008.1.2.4.103.1",
+        "1.2.840.10008.1.2.4.104",
+        "1.2.840.10008.1.2.4.104.1",
+        "1.2.840.10008.1.2.4.105",
+        "1.2.840.10008.1.2.4.105.1",
+        "1.2.840.10008.1.2.4.106",
+        "1.2.840.10008.1.2.4.106.1",
+    ];
+    let hevc = ["1.2.840.10008.1.2.4.107", "1.2.840.10008.1.2.4.108"];
+    assert_eq!(mpeg2.len() + h264.len() + hevc.len(), VIDEO_SYNTAX_COUNT);
+    for uid in mpeg2 {
+        assert_eq!(
+            codec_for_transfer_syntax(uid),
+            Some(VideoCodec::Mpeg2),
+            "{uid}"
+        );
+    }
+    for uid in h264 {
+        assert_eq!(
+            codec_for_transfer_syntax(uid),
+            Some(VideoCodec::H264),
+            "{uid}"
+        );
+    }
+    for uid in hevc {
+        assert_eq!(
+            codec_for_transfer_syntax(uid),
+            Some(VideoCodec::H265),
+            "{uid}"
+        );
+    }
+    // Every video UID in the catalogue maps, and the catalogue holds no other
+    // UID that maps, so the capability table and the stream route agree.
+    for uid in KNOWN_TRANSFER_SYNTAXES {
+        assert_eq!(
+            codec_for_transfer_syntax(uid).is_some(),
+            VIDEO_SYNTAXES.contains(uid),
+            "{uid}"
+        );
+    }
+    // The image syntaxes and an unknown arc name no codec.
+    assert_eq!(codec_for_transfer_syntax(EXPLICIT_VR_LE), None);
+    assert_eq!(codec_for_transfer_syntax(TS_UNKNOWN), None);
+    Ok(())
 }
 
 #[test]
@@ -430,7 +565,32 @@ fn high_bit_must_equal_bits_stored_minus_one() {
 const DEFLATED: &str = "1.2.840.10008.1.2.1.99";
 
 /// PS3.5 Annex A membership this catalogue carries.
-const KNOWN_SYNTAX_COUNT: usize = 19;
+const KNOWN_SYNTAX_COUNT: usize = 35;
+/// The sixteen video syntaxes of PS3.6 Table A-1, read at dicom.nema.org on
+/// 2026-11-07. HEVC has no fragmentable form, which is why the table has
+/// fourteen `.1` UIDs and two HEVC UIDs without one.
+const VIDEO_SYNTAX_COUNT: usize = 16;
+/// The image syntaxes, known and unavailable until a decoder registers.
+const IMAGE_SYNTAX_COUNT: usize = 19;
+/// The sixteen video UIDs, in the table's order.
+const VIDEO_SYNTAXES: [&str; 16] = [
+    "1.2.840.10008.1.2.4.100",
+    "1.2.840.10008.1.2.4.100.1",
+    "1.2.840.10008.1.2.4.101",
+    "1.2.840.10008.1.2.4.101.1",
+    "1.2.840.10008.1.2.4.102",
+    "1.2.840.10008.1.2.4.102.1",
+    "1.2.840.10008.1.2.4.103",
+    "1.2.840.10008.1.2.4.103.1",
+    "1.2.840.10008.1.2.4.104",
+    "1.2.840.10008.1.2.4.104.1",
+    "1.2.840.10008.1.2.4.105",
+    "1.2.840.10008.1.2.4.105.1",
+    "1.2.840.10008.1.2.4.106",
+    "1.2.840.10008.1.2.4.106.1",
+    "1.2.840.10008.1.2.4.107",
+    "1.2.840.10008.1.2.4.108",
+];
 /// Syntaxes a fully registered build can decode.
 const AVAILABLE_SYNTAX_COUNT: usize = 17;
 /// Syntaxes that stay known and unregistered.
@@ -574,21 +734,28 @@ fn every_decoder_family_registers_into_one_registry_without_collision() -> TestR
 
     let mut available = Vec::new();
     let mut unavailable = Vec::new();
+    let mut stream = Vec::new();
     for uid in KNOWN_TRANSFER_SYNTAXES {
         match registry.capability(uid) {
             Capability::Available => available.push(*uid),
             Capability::KnownUnavailable => unavailable.push(*uid),
+            Capability::Stream => stream.push(*uid),
             Capability::Unknown => return Err(format!("{uid} is not known").into()),
         }
     }
 
     // Seventeen available. Two stay known and unregistered. The names are
-    // asserted, because a count alone would hide which one moved.
+    // asserted, because a count alone would hide which one moved. The sixteen
+    // video syntaxes report the stream capability and name themselves.
     assert_eq!(KNOWN_TRANSFER_SYNTAXES.len(), KNOWN_SYNTAX_COUNT);
     assert_eq!(available.len(), AVAILABLE_SYNTAX_COUNT);
     assert_eq!(unavailable.len(), UNAVAILABLE_SYNTAX_COUNT);
     assert_eq!(unavailable, vec![DEFLATED, JPEGXL_RECOMPRESSION]);
-    assert_eq!(available.len() + unavailable.len(), KNOWN_SYNTAX_COUNT);
+    assert_eq!(
+        available.len() + unavailable.len() + stream.len(),
+        KNOWN_SYNTAX_COUNT
+    );
+    assert_eq!(stream.as_slice(), VIDEO_SYNTAXES.as_slice());
 
     // Deflated Explicit VR Little Endian is unavailable by design. PS3.5 A.5
     // deflates the whole data set rather than a frame, so it is a parser

@@ -341,3 +341,112 @@ Made by the sprint lead on 2026-11-07. The implementer measured in Chromium that
 - **AC15 is restated.** A 3,400-file synthetic folder sends exactly one beacon on `pagehide`, under 1 KiB, after which `GET /held` counts none of that page's files, while a second page's held files are unchanged. Sending one beacon per id goes red, and so does forgetting by token without matching the token.
 - **The token is not trusted for more than its own files.** A malformed token is refused with `400 forget`. An unknown token forgets nothing and answers four zeros.
 - **Content type.** `/forget` replies with the same JSON content type as the other JSON routes.
+
+## Lead amendment on the late case, 2026-11-20
+
+The operator ruled on 2026-11-20 that the late case accepts the page's own
+abort beside 410. On the S48 composition the page cancels its own in-flight
+preview of folder A when folder B opens, so the held request ends as
+`failed net::ERR_ABORTED` rather than reaching the process. A cancelled
+request carries no pixel of A, and zero re-posts of A's file still prove A
+is not revived. `forgetProblems` accepts exactly that failure text through
+`LATE_ABORT` and still refuses any other, and a failure that follows a
+recorded answer keeps the answer in front, so a wrong status the page then
+aborts is not read as the abort alone. The new probe
+`viewer-browser.forget-late-status` feeds `failed net::ERR_FAILED` and is red
+for its declared reason.
+
+The re-post count changed with it. The page posts a File body, which
+Playwright does not expose, so the earlier search of each post's bytes for
+A's tag could never match and its zero was vacuous. The case now counts every
+`/file` post from the moment B is chosen and subtracts B's fixture count, so
+a re-post made in reaction to the abort is seen.
+
+## Lead amendment on the back/forward cache, 2026-11-20
+
+The operator ruled on 2026-11-20 that a page the browser restores from its
+back/forward cache re-opens what it was showing. `readFolder` keeps the
+source this page last began reading, the mode its opener set and the File
+list, and resolves true only when its open drew its series and is still the
+current one. `pagehide` now bumps the open generation, so neither a
+`readFolder` the beacon cut short nor an `openSynthetic` still fetching its
+slices posts after the beacon or draws. On a `pageshow` with `persisted` true
+the page calls `remoteRelease`, as both local openers do, takes a new page
+token as a new page load would, reopens the folder video client that
+`pagehide` closed for good under that token, and re-opens that source
+through the same steps its opener took, so a folder or the synthetic
+study is posted again, counted held and drawn as a fresh open would draw it.
+The synthetic study's status line is written by the one `labelSynthetic`,
+after a fresh open and a restore alike, and only when that open is still
+current. A `pageshow` without `persisted` does nothing. `openFiles` and
+`openIds` stay the one fact for a page that has left. A fresh open draws the
+largest series and starts marks, selection, frame and window afresh, and so
+does a restore.
+
+The restore found a page defect older than it. `pagehide` aborts each
+viewport's main signal through `closeFolderVideo` without renewing it, and
+empties `openFiles`. A draw in flight then failed with an AbortError, and
+`pumpMain` answered an AbortError by asking again. The next ask rejected at
+once, at `requestGrey`'s superseded check, before any request went out, so
+the loop ran on settled promises and never yielded the thread: the page
+stopped answering, which a closing page never shows and a restored one does.
+The evidence was a suite run on tree f415bb76 that started at 22:31 and
+had written nothing since its leave case when it was stopped at 05:23
+(`p5/receipts.txt` and `p5/fixed.log`), a capped repeat that hung at the
+pagehide dispatch, and a renderer observed by hand at 101.8% CPU
+(`p5/repeat.txt`). `pumpMain` now stops when
+the image's file is no longer open or its signal is spent, and a persisted
+`pageshow`'s re-open draws the viewport afresh. Review pass 6 found the same
+shape in two more places, now closed. `pumpChecks` stops for a file the page
+has left, so a checks reply in flight at `pagehide` no longer re-posts the
+file to `/conformance` after the beacon. `ensureFile` refuses a left page
+before returning a posted id, so a late asker is refused rather than handed
+an id to post against. And a restored folder's video files came back as
+"could not be read", because nothing reopened the video client `pagehide`
+closed. Review pass 7 found the reopened client's issue counters started at
+zero under the old token, which the server's high-water marks would refuse
+as stale if the beacon had not pruned them, so the restore takes a new token
+and its video no longer depends on a delivered beacon.
+
+The `restore` case dispatches both events with `persisted` true on a page
+holding a two-file folder beside a second page holding B, then opens the
+synthetic study and restores it the same way, holding every synthetic
+preview across that `pagehide` and letting them through after the beacon.
+Each dispatch is raced against five seconds, so a page that stops answering
+is a reported failure, not a run that never ends. It requires no `/file`
+post between either pair, both beacons answered, exactly the folder's two
+posts after its `pageshow`, the held count back to the second page's plus
+two, the shown image drawn again, the page still answering after the held
+previews, and every slice of the synthetic study posted again under its own
+status line. The folder counts come from the fixture and the slice count
+from the process's `/synthetic` record. The probe
+`viewer-browser.forget-synthetic-restore` drives the status branch red.
+
+Receipts on composition tree 96a032b4, run one after another, each on a
+release binary rebuilt from the page it names and checked for the source
+lines that tell the pages apart (`p8/receipts.txt`). The fixed page passed
+twice, binary b498c5bf, with the late case answered by the abort and 0 posts
+of A after B opened, and the restore re-posting 2 files and 12 of 12 slices.
+Without the `pumpMain` stop the case was red with the page no longer
+answering after the cut-short draw. With the re-open removed from the
+listener it was red on the synthetic slices. With the restore calling
+`readFolder` directly it was red on the synthetic status line. A coordinator
+probe outside the suite restored a folder holding one corpus H.264 file: on
+the fixed page it drew again under its fresh open's line "1 series.", and
+without the video client reopen it read "No DICOM series in that folder. 1
+files could not be read." The suite holds no video file, because its folders
+are written by the script and the video files are corpus data.
+
+Five limits stand. A beacon that is lost at a restore's `pagehide` is not
+covered by a later one, because the later beacon names the new token, so the
+old token's files are reclaimed only by the cache's own eviction and page
+sweep, which bound them as they bound any page that left without its beacon. The zero posts between the events is an observation, not
+a refusal any mutation has driven red, and a `pagehide` that interrupts the
+synthetic open before it reaches `readFolder` is not observed. The video
+restore is observed by the coordinator probe only, not by the suite. No case
+observes the checks loop's stop, `ensureFile`'s ordering or the new token,
+and the pump mutation removes both arms of its stop together, so neither arm
+is shown to be needed on its own. The page is
+served with `Cache-Control: no-store`, which Chromium may treat as a reason
+not to keep it, and a real back/forward cache restore was not observed,
+since the case dispatches the two events itself.

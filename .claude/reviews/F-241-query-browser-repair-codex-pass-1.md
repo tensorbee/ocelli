@@ -1,0 +1,11 @@
+# F-241 query browser harness repair review
+
+Result: **0 defects, 0 smaller issues, 0 nitpicks**. The narrow test repair is approvable. This is an independent source review, not a Chrome execution result.
+
+Reviewed immutable full candidate `87789866e115f3640ad1d6654dd9a19b57638ea8` against `3376bf9`, including intermediate acknowledgement-only candidate `22800ac80b84704a7f6ec7e3c67419a5a4a270a4`. The entire delta is one file, `packages/core/browser/video.mjs`, four added and three removed lines. No product, fixture, threshold or tolerance changed.
+
+The actual diagnostic worker sends rqarmed for rqarm and rqreleased for rqrelease, echoing the original request nonce in both cases. rqAsk previously waited for request-operation names that were never emitted. Its two-entry reply-name mapping now matches the actual protocol while retaining exact nonce equality, installing the wait before posting, and preserving the timeout. The other four diagnostic operations still reply with their request name and use the unchanged fallback. Release still separately checks hadHold and the retained holdNonce. No arbitrary held result can satisfy the acknowledgement.
+
+The direct native wrong-epoch expectation is correctly16, not21. The candidate plan's lines2677-2680 reserve16 for stale source/target and21 for query unavailable. `query_engine.rs` checks active_epoch before committed_frame and maps those distinct branches to Superseded16 versus QueryUnavailable21. The existing `a_stale_epoch_refuses_16_and_a_missing_frame_refuses_21` control covers both point and region requests. The browser's private rqdirect probe deliberately supplies the wrong epoch, so changing only that title/assertion preserves the approved distinction. The separate missing-frame code21 observation and all no-state-change assertions remain unchanged.
+
+The coordinator reports that the original Chrome run failed the held-query controls, and the acknowledgement-only rerun isolated this contract-expectation error. Those are coordinator-owned observations, not executions performed by this reviewer. The final matched Chrome rerun remains the coordinator's evidence. No Cargo, Chrome, GPU, performance or memory acquisition was run in this review.

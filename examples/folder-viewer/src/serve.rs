@@ -17,20 +17,26 @@ use crate::held::{
     GreyWaiter, KEPT_INSPECT_CAP, PageToken, PreviewSource, SharedBytes, Viewer, ViewerConfig,
     Workspace, detach_grey, retire_bytes, with_decode_workspace,
 };
+use crate::held::{InflightCharge, SourceLease};
 use crate::link::{CELLS, COUNT_FIELD_CHARS, SOURCE_WORD, TARGET_WORD, TOKEN_MAX_CHARS, link_json};
 use crate::measure::{
-    FREEFORM_POINT_CAP, MeasureShape, measure_json_with_scratch, region_extent, region_json,
+    FREEFORM_POINT_CAP, HistogramForm, HistogramRefusal, LivewireRefusal, MeasureShape,
+    histogram_json, livewire_json_with_scratch, measure_json_with_scratch, parse_livewire_body,
+    parse_spline_body, region_extent, region_json, spline_json_with_scratch,
 };
 use crate::preview::{
-    CornerTokens, decode_held, decode_ticks, inspect_post, merge_worker_phases, note_lookup,
-    note_write, phases, profiling, render_held, reset_phases, validate_frame_request,
+    CornerTokens, ShutterState, decode_held, decode_ticks, headers_json_with_recorded_order,
+    inspect_post, merge_worker_phases, note_lookup, note_write, phases, profiling, render_held,
+    reset_phases, validate_frame_request,
 };
 use crate::preview::{FRAME_LIST_CAP, UID_MAX_CHARS};
 use crate::series_window::{Folded, SeriesRefusal, fold, series_window};
 use crate::value::value_json_with_scratch;
+use crate::video_upload::{self, OwnedBuffer};
 use crate::{
-    FrameRequest, ImagePoint, Preview, PreviewError, SLICES, conformance_json, headers_json,
-    inspect_json, preview_frame, slice, window_function_from_token, window_preset_from_token,
+    CompareError, FrameRequest, ImagePoint, Preview, PreviewError, SLICES, compare_json,
+    conformance_json, headers_json, inspect_json, preview_frame, slice, window_function_from_token,
+    window_preset_from_token,
 };
 
 const HEADER_CAP: usize = 16 * 1024;
@@ -48,6 +54,11 @@ const USE_PAGE: &str = include_str!("use.html");
 /// page's import map sends to `/lib/`, and is loaded only by Save marks and
 /// by a folder or file that holds a document.
 const MARK_DOCUMENTS: &str = include_str!("mark-documents.mjs");
+/// The two worker scripts, served as fixed GET routes from the checked-in
+/// sources. `include_str!` makes the served bytes the tracked files
+/// themselves, never a copy that can drift.
+const RENDER_WORKER: &str = include_str!("render-worker.js");
+const DECODE_WORKER: &str = include_str!("decode-worker.js");
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bytes read and discarded after a 503 so a raw client can finish the response.
@@ -73,6 +84,7 @@ struct Request {
     region: Option<String>,
     /// Typed metadata for the two native DICOMweb POST routes, else `None`.
     dicweb: Option<DicwebRequestHeaders>,
+    video_reply: Option<Reply>,
     close: bool,
     /// Capacity charged to inflight for this body.
     body_charge: usize,
@@ -147,6 +159,11 @@ struct Grey {
     channels: u8,
     palette_fallback: bool,
     icc: bool,
+    /// Set overlay bits the drawn frame's mask carried, F-247.
+    overlay_bits: u32,
+    /// The drawn shutter outcome, F-247. The header writes the state's
+    /// token, and a refusal writes `refused-<token>`.
+    shutter_state: ShutterState,
 }
 
 #[derive(Clone, Copy)]
@@ -176,6 +193,31 @@ struct Reply {
     file_id: Option<String>,
     held_flag: Option<u8>,
     html_page: Option<HtmlPage>,
+    /// The worker policy is served on the two worker script responses only.
+    worker_policy: bool,
+    owner: Option<Box<ReplyOwner>>,
+}
+
+/// One concrete delivery owner. JSON and waveform bodies keep their
+/// collected capacity charged, while video streams borrow their allocation
+/// through the existing source lease.
+enum ReplyOwner {
+    Stream(SourceLease),
+    Body {
+        _charge: InflightCharge,
+    },
+    UnsupportedMatrix(u16),
+    /// The static structure name an MPEG-2 decode refused, F-242.
+    Mpeg2Reason(&'static str),
+}
+impl Reply {
+    fn bytes(&self) -> &[u8] {
+        if let Some(ReplyOwner::Stream(source)) = self.owner.as_deref() {
+            source.stream()
+        } else {
+            &self.body
+        }
+    }
 }
 
 enum ReadStop {
@@ -446,10 +488,19 @@ fn connection_session(
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(read_timeout))?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let mut pending = Vec::new();
+    let mut pending = PendingRead {
+        bytes: Vec::new(),
+        charge: InflightCharge::empty(viewer.inflight_counter()),
+    };
     let mut handled = 0_usize;
     loop {
-        let request = match read_request(&mut stream, &mut pending, handled, viewer) {
+        let request = match read_request_charged(
+            &mut stream,
+            &mut pending.bytes,
+            handled,
+            viewer,
+            &mut pending.charge,
+        ) {
             Ok(request) => request,
             Err(ReadStop::CleanClose) => return Ok(()),
             Err(ReadStop::Io(error)) => return Err(error),
@@ -525,10 +576,13 @@ fn connection_session(
 
 fn route(
     viewer: &Viewer,
-    request: Request,
+    mut request: Request,
     stream: Option<&TcpStream>,
     charge: &mut BodyCharge<'_>,
 ) -> (Reply, Option<GreyHome>) {
+    if let Some(reply) = request.video_reply.take() {
+        return (reply, None);
+    }
     if request.method == "POST" && request.body.len() > BODY_CAP {
         retire_request_body(charge, request.body);
         return (
@@ -543,6 +597,7 @@ fn route(
             (reply, None)
         }
         ("POST", "/preview") => preview_route(viewer, request, stream, charge),
+        ("POST", "/waveform") => (waveform_route(viewer, request, stream, charge), None),
         ("POST", "/file") => (file_route(viewer, request, charge), None),
         ("POST", "/value") => {
             let reply = value_route(viewer, &request, stream);
@@ -551,6 +606,11 @@ fn route(
         }
         ("POST", "/measure") => {
             let reply = measure_route(viewer, &request, stream);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
+        ("POST", "/histogram") => {
+            let reply = histogram_route(viewer, &request, stream);
             retire_request_body(charge, request.body);
             (reply, None)
         }
@@ -571,6 +631,11 @@ fn route(
         }
         ("POST", "/headers") => {
             let reply = headers_route(viewer, &request);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
+        ("POST", "/metadata/compare") => {
+            let reply = compare_route(viewer, &request);
             retire_request_body(charge, request.body);
             (reply, None)
         }
@@ -755,6 +820,12 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
             MARK_DOCUMENTS.as_bytes().to_vec(),
         );
     }
+    if request.path == "/render-worker.js" {
+        return worker_script_reply(RENDER_WORKER);
+    }
+    if request.path == "/decode-worker.js" {
+        return worker_script_reply(DECODE_WORKER);
+    }
     if request.path.starts_with("/lib/") {
         return library_reply(&library_root(), &request.path);
     }
@@ -767,10 +838,25 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     text_reply(404, None, "not found")
 }
 
+/// `GET /render-worker.js` and `GET /decode-worker.js`.
+///
+/// The two fixed worker scripts, each the checked-in source itself through
+/// its `include_str!` constant, with the worker policy attached to these two
+/// responses and to no others.
+fn worker_script_reply(source: &'static str) -> Reply {
+    let mut reply = bare(
+        200,
+        "text/javascript; charset=utf-8",
+        source.as_bytes().to_vec(),
+    );
+    reply.worker_policy = true;
+    reply
+}
+
 /// The built `@ocelli/core` modules the page may load, by name.
 ///
-/// This is the relative runtime import closure of `packages/core/src/index.ts`
-/// without its tests, which `library_files_match_the_index_closure` reads
+/// The relative runtime closure of index, video.worker and video-folder-page,
+/// without tests, which `library_files_match_the_runtime_roots_closure` reads
 /// from the tracked sources. `import type` and `export type` edges emit no
 /// import the browser follows, so they are not counted.
 const LIBRARY_FILES: &[&str] = &[
@@ -824,7 +910,17 @@ const LIBRARY_FILES: &[&str] = &[
     "tid1500",
     "tid2010",
     "tools",
+    "video",
+    "video-dicomweb",
+    "video-folder",
+    "video-folder-page",
+    "video-folder.worker",
+    "video-outcome",
+    "video-protocol",
+    "video-query",
+    "video.worker",
     "viewport",
+    "waveform",
 ];
 
 /// The repository root this crate was built in. `/lib/` reads under it at
@@ -838,30 +934,73 @@ fn library_root() -> std::path::PathBuf {
 /// The first serves `packages/core/dist/<name>.js` only when `<name>` is in
 /// [`LIBRARY_FILES`], and the file read is named by the listed constant, not
 /// by the request. The second serves dcmjs's ES build, which the SR modules
-/// of `@ocelli/core` import. Any other path under `/lib/` is 404. A listed
-/// file that is not on disk is 404 with `X-Ocelli-Error: library`, which is
-/// how the page knows the library build is missing.
+/// of `@ocelli/core` import. Four fixed build assets are also read by their
+/// literal paths: the render module from `crates/ocelli-wasm/pkg` and the
+/// decode module from `crates/ocelli-wasm/pkg-decode`, each as its
+/// `ocelli_wasm.js` glue and `ocelli_wasm_bg.wasm` binary. Any other path
+/// under `/lib/` is 404. A listed file that is not on disk is 404 with
+/// `X-Ocelli-Error: library`, and a missing module build with
+/// `X-Ocelli-Error: wasm`, which is how the page knows what is missing.
 fn library_reply(root: &std::path::Path, path: &str) -> Reply {
-    let (file, missing) = if path == "/lib/dcmjs.js" {
-        (
+    let (file, content_type, code, missing) = match path {
+        "/lib/ocelli-wasm/ocelli_wasm.js" => (
+            Some(root.join("crates/ocelli-wasm/pkg/ocelli_wasm.js")),
+            "text/javascript; charset=utf-8",
+            "wasm",
+            "the render module build is not on disk. Run bin/ocelli.sh wasm in the repository",
+        ),
+        "/lib/ocelli-wasm/ocelli_wasm_bg.wasm" => (
+            Some(root.join("crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm")),
+            "application/wasm",
+            "wasm",
+            "the render module build is not on disk. Run bin/ocelli.sh wasm in the repository",
+        ),
+        "/lib/ocelli-wasm-decode/ocelli_wasm.js" => (
+            Some(root.join("crates/ocelli-wasm/pkg-decode/ocelli_wasm.js")),
+            "text/javascript; charset=utf-8",
+            "wasm",
+            "the decode module build is not on disk. Run bin/ocelli.sh wasm-decode in the repository",
+        ),
+        "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm" => (
+            Some(root.join("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm")),
+            "application/wasm",
+            "wasm",
+            "the decode module build is not on disk. Run bin/ocelli.sh wasm-decode in the repository",
+        ),
+        "/lib/ocelli-video/ocelli_wasm.js" => (
+            Some(root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm.js")),
+            "text/javascript; charset=utf-8",
+            "library",
+            "the video module build is not on disk. Run bin/ocelli.sh wasm-video in the repository",
+        ),
+        "/lib/ocelli-video/ocelli_wasm_bg.wasm" => (
+            Some(root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm")),
+            "application/wasm",
+            "library",
+            "the video module build is not on disk. Run bin/ocelli.sh wasm-video in the repository",
+        ),
+        "/lib/dcmjs.js" => (
             Some(root.join("node_modules/dcmjs/build/dcmjs.es.js")),
+            "text/javascript; charset=utf-8",
+            "library",
             "dcmjs is not installed. Run npm ci in the repository",
-        )
-    } else {
-        (
+        ),
+        _ => (
             path.strip_prefix("/lib/ocelli-core/")
                 .and_then(|rest| rest.strip_suffix(".js"))
                 .and_then(|asked| LIBRARY_FILES.iter().find(|name| **name == asked))
                 .map(|name| root.join("packages/core/dist").join(format!("{name}.js"))),
+            "text/javascript; charset=utf-8",
+            "library",
             "the library build is not on disk. Run npm run build -w @ocelli/core in the repository",
-        )
+        ),
     };
     let Some(file) = file else {
         return text_reply(404, None, "not found");
     };
     match std::fs::read(file) {
-        Ok(bytes) => bare(200, "text/javascript; charset=utf-8", bytes),
-        Err(_) => text_reply(404, Some("library"), missing),
+        Ok(bytes) => bare(200, content_type, bytes),
+        Err(_) => text_reply(404, Some(code), missing),
     }
 }
 
@@ -900,6 +1039,94 @@ fn html_page(page: HtmlPage) -> Reply {
     );
     reply.html_page = Some(page);
     reply
+}
+
+/// A waveform uses the same body home and native decode schedule as preview.
+/// Its WFM1 output retains its own charge until the Reply is delivered or drops.
+fn waveform_route(
+    viewer: &Viewer,
+    request: Request,
+    stream: Option<&TcpStream>,
+    charge: &mut BodyCharge<'_>,
+) -> Reply {
+    if request.file_id.is_some() && !request.body.is_empty() {
+        retire_request_body(charge, request.body);
+        return text_reply(
+            400,
+            Some("header"),
+            "a file id and a body cannot be sent together",
+        );
+    }
+    if let Some(id) = request.file_id {
+        return waveform_held(viewer, id, stream);
+    }
+    let body = request.body;
+    if !viewer.schedules() {
+        let result = crate::waveform::prepare(&body, viewer.inflight_counter());
+        retire_request_body(charge, body);
+        return waveform_reply(result, "body");
+    }
+    let home = charge.slot.as_ref().map(BodyPermit::worker);
+    let mut live = || stream.is_none_or(peer_open);
+    let Some(permit) = viewer.acquire_decode(home, &mut live) else {
+        retire_request_body(charge, body);
+        return busy_reply();
+    };
+    let body = BodyHome {
+        body: Some(body),
+        retire: charge.slot.as_ref().map(BodyPermit::retire),
+    };
+    let inflight = viewer.inflight_counter();
+    let Some(result) = permit.call(move || crate::waveform::prepare(body.as_slice(), inflight))
+    else {
+        return busy_reply();
+    };
+    waveform_reply(result, "body")
+}
+
+fn waveform_held(viewer: &Viewer, id: FileId, stream: Option<&TcpStream>) -> Reply {
+    // Keep one ordered owner through permit cancellation, worker dispatch
+    // and execution. The reader retires before its charge on every path.
+    let source = match viewer.charged_metadata_reader(id) {
+        Ok(Some(source)) => source,
+        Ok(None) => return gone(),
+        Err(_) => return busy_reply(),
+    };
+    if !viewer.schedules() {
+        let result = crate::waveform::prepare(source.0.bytes(), viewer.inflight_counter());
+        drop(source);
+        return waveform_reply(result, "held");
+    }
+    let mut live = || stream.is_none_or(peer_open);
+    let Some(permit) = viewer.acquire_decode(None, &mut live) else {
+        return busy_reply();
+    };
+    let inflight = viewer.inflight_counter();
+    let Some(result) = permit.call(move || {
+        let result = crate::waveform::prepare(source.0.bytes(), inflight);
+        drop(source);
+        result
+    }) else {
+        return busy_reply();
+    };
+    waveform_reply(result, "held")
+}
+
+fn waveform_reply(
+    result: Result<crate::waveform::WaveformRecord, ocelli_dicom::WaveformError>,
+    source: &'static str,
+) -> Reply {
+    match result {
+        Ok(record) => {
+            let mut reply = bare(200, "application/octet-stream", record.bytes);
+            reply.owner = Some(Box::new(ReplyOwner::Body {
+                _charge: record.charge,
+            }));
+            reply.source = Some(source);
+            reply
+        }
+        Err(error) => text_reply(400, Some(error.code()), &error.to_string()),
+    }
 }
 
 fn preview_route(
@@ -989,12 +1216,12 @@ fn preview_route(
             // their samples.
             drop(permit);
             let Some(claim) = wait_for_grey(&gate, place, stream) else {
-                settle(Some(held.samples));
+                settle(held.into_packed_samples());
                 return (grey_busy_reply(), None);
             };
             // From here an early return drops `claim`, which releases it.
             let Some(permit) = viewer.acquire_decode(None, &mut live) else {
-                settle(Some(held.samples));
+                settle(held.into_packed_samples());
                 return (busy_reply(), None);
             };
             let job_gate = Arc::clone(&gate);
@@ -1007,7 +1234,7 @@ fn preview_route(
                 return (busy_reply(), None);
             };
             merge_worker_phases(phase);
-            settle(Some(held.samples));
+            settle(held.into_packed_samples());
             let Capped::Rendered(done) = rendered else {
                 // The claim already covered this grey, so the cap cannot
                 // refuse it. Nothing is held either way.
@@ -1116,7 +1343,9 @@ fn pooled_body_preview(
                     }));
                 }
             };
-            samples = held.samples;
+            if let Some(buffer) = held.into_packed_samples() {
+                samples = buffer;
+            }
             if sample_charge > 0 {
                 Viewer::release_counter(inflight, sample_charge);
             }
@@ -1458,6 +1687,9 @@ fn preview_held_on_worker(
             PreviewSource::Hit(frame) => frame.worker(),
             PreviewSource::Shared(bytes) => bytes.worker(),
             PreviewSource::Gone => return (gone(), None),
+            PreviewSource::VideoRequired => {
+                return (error_reply(PreviewError::VideoFrameRequired), None);
+            }
         };
         let Some(permit) = viewer.acquire_decode(home, &mut live) else {
             return (busy_reply(), None);
@@ -1558,11 +1790,16 @@ fn pooled_preview(
 ) -> PooledOutcome {
     let before = decode_ticks();
     match found {
-        PreviewSource::Gone => {
+        unavailable @ (PreviewSource::Gone | PreviewSource::VideoRequired) => {
             drop(claim);
+            let gone = matches!(unavailable, PreviewSource::Gone);
             PooledOutcome::Ready(Box::new(PooledWork {
-                gone: true,
-                preview: Err(PreviewError::Frame),
+                gone,
+                preview: Err(if gone {
+                    PreviewError::Frame
+                } else {
+                    PreviewError::VideoFrameRequired
+                }),
                 claim: None,
                 fresh: false,
                 phase: phases(),
@@ -1678,6 +1915,9 @@ fn preview_held(
     let workspace = &mut loan.workspace;
     let preview = match found {
         PreviewSource::Gone => return (gone(), None),
+        PreviewSource::VideoRequired => {
+            return (error_reply(PreviewError::VideoFrameRequired), None);
+        }
         PreviewSource::Hit(held) => render_held(
             &held,
             request,
@@ -1748,12 +1988,12 @@ fn preview_held(
 
 /// Colour reads borrow reusable, counted conversion storage. Monochrome
 /// retains its existing route without acquiring an additional permit.
-fn with_colour_workspace(
+fn with_colour_workspace<E>(
     viewer: &Viewer,
     held: &crate::preview::HeldFrame,
     stream: Option<&TcpStream>,
-    read: impl FnOnce(&mut crate::colour::ColourScratch) -> Result<String, PreviewError>,
-) -> Option<Result<String, PreviewError>> {
+    read: impl FnOnce(&mut crate::colour::ColourScratch) -> Result<String, E>,
+) -> Option<Result<String, E>> {
     if held.channels() == 1 {
         return Some(read(&mut crate::colour::ColourScratch::default()));
     }
@@ -1794,6 +2034,7 @@ fn value_route(viewer: &Viewer, request: &Request, stream: Option<&TcpStream>) -
     };
     let (result, source) = match viewer.preview_source(id, frame) {
         PreviewSource::Gone => return gone(),
+        PreviewSource::VideoRequired => return error_reply(PreviewError::VideoFrameRequired),
         PreviewSource::Hit(held) => (read(&held), "held"),
         PreviewSource::Shared(bytes) => match decode_for_value(viewer, id, frame, bytes, stream) {
             Ok(Some(held)) => (read(&held), "decoded"),
@@ -1824,11 +2065,17 @@ fn measure_route(viewer: &Viewer, request: &Request, stream: Option<&TcpStream>)
     let Some(shape) = request.shape.as_deref().and_then(MeasureShape::from_token) else {
         return text_reply(400, Some("header"), "a measure request names one shape");
     };
+    let frame = request.frame.frame;
+    // F-263 phase 1. The spline and livewire bodies carry their own spec
+    // token, D2, so those two shapes read a different grammar through
+    // `spec_measure_route`. Everything else reads the point list.
+    if shape == MeasureShape::Spline || shape == MeasureShape::Livewire {
+        return spec_measure_route(viewer, id, frame, shape, request, stream);
+    }
     let points = match parse_measure_points(&request.body) {
         Some(points) if shape.accepts(points.len()) => points,
         _ => return text_reply(400, Some("points"), "the point list is not usable"),
     };
-    let frame = request.frame.frame;
     let read = |held: &crate::preview::HeldFrame| {
         with_colour_workspace(viewer, held, stream, |scratch| {
             measure_json_with_scratch(held, frame, shape, &points, scratch)
@@ -1836,6 +2083,7 @@ fn measure_route(viewer: &Viewer, request: &Request, stream: Option<&TcpStream>)
     };
     let (result, source) = match viewer.preview_source(id, frame) {
         PreviewSource::Gone => return gone(),
+        PreviewSource::VideoRequired => return error_reply(PreviewError::VideoFrameRequired),
         PreviewSource::Hit(held) => (read(&held), "held"),
         PreviewSource::Shared(bytes) => match decode_for_value(viewer, id, frame, bytes, stream) {
             Ok(Some(held)) => (read(&held), "decoded"),
@@ -1851,6 +2099,193 @@ fn measure_route(viewer: &Viewer, request: &Request, stream: Option<&TcpStream>)
         }
         Some(Err(error)) => error_reply(error),
         None => busy_reply(),
+    }
+}
+
+/// One refusal of the spline and livewire bodies of `/measure`: the four
+/// named livewire sentences ride their own codes, and the shared
+/// vocabulary rides `PreviewError`, so the route's sentence set stays
+/// closed.
+enum SpecRefusal {
+    Preview(PreviewError),
+    Named(&'static str, String),
+}
+
+/// The spline and livewire bodies of `/measure`, F-263 phase 1.
+///
+/// The spline body is `<type> x,y ...` and the livewire body is
+/// `<centre>,<width>,<FUNCTION> <mode> x,y ...`, D2. Both are parsed
+/// before any decode, the way `measure_route` validates its point list,
+/// the read goes through the same held-frame path `measure_route` uses,
+/// and a named livewire refusal answers its own code and sentence while a
+/// shared refusal answers through `error_reply`.
+fn spec_measure_route(
+    viewer: &Viewer,
+    id: FileId,
+    frame: u32,
+    shape: MeasureShape,
+    request: &Request,
+    stream: Option<&TcpStream>,
+) -> Reply {
+    let unusable = || text_reply(400, Some("points"), "the point list is not usable");
+    let spline = if shape == MeasureShape::Spline {
+        match parse_spline_body(&request.body) {
+            Some(body) => Some((body.kind, body.points)),
+            None => return unusable(),
+        }
+    } else {
+        None
+    };
+    let livewire = if shape == MeasureShape::Livewire {
+        match parse_livewire_body(&request.body) {
+            Some(body) => Some(body),
+            None => return unusable(),
+        }
+    } else {
+        None
+    };
+    let read = |held: &crate::preview::HeldFrame| {
+        with_colour_workspace(viewer, held, stream, |scratch| match (&spline, &livewire) {
+            (Some((kind, points)), _) => {
+                spline_json_with_scratch(held, frame, *kind, points, scratch)
+                    .map_err(SpecRefusal::Preview)
+            }
+            (_, Some(body)) => {
+                livewire_json_with_scratch(held, frame, body, scratch).map_err(|refusal| {
+                    match refusal {
+                        LivewireRefusal::Preview(error) => SpecRefusal::Preview(error),
+                        other => SpecRefusal::Named(other.code(), other.sentence()),
+                    }
+                })
+            }
+            _ => Err(SpecRefusal::Preview(PreviewError::Degenerate)),
+        })
+    };
+    let (result, source) = match viewer.preview_source(id, frame) {
+        PreviewSource::Gone => return gone(),
+        PreviewSource::VideoRequired => return error_reply(PreviewError::VideoFrameRequired),
+        PreviewSource::Hit(held) => (read(&held), "held"),
+        PreviewSource::Shared(bytes) => match decode_for_value(viewer, id, frame, bytes, stream) {
+            Ok(Some(held)) => (read(&held), "decoded"),
+            Ok(None) => return busy_reply(),
+            Err(error) => return error_reply(error),
+        },
+    };
+    match result {
+        Some(Ok(json)) => {
+            let mut reply = bare(200, "application/json; charset=utf-8", json.into_bytes());
+            reply.source = Some(source);
+            reply
+        }
+        Some(Err(SpecRefusal::Preview(error))) => error_reply(error),
+        Some(Err(SpecRefusal::Named(code, sentence))) => text_reply(400, Some(code), &sentence),
+        None => busy_reply(),
+    }
+}
+
+/// `POST /histogram`: the 256-bin modality histogram of one frame or region.
+///
+/// The image form is an empty body beside the id. The region form names
+/// `X-Ocelli-Shape` and carries the same point list `/measure` reads, so no
+/// new tracked header is needed. The shape is validated before any decode,
+/// the read goes through the same held-frame path `/value` and `/measure`
+/// use, and the reply's `X-Ocelli-Source` marks it `held` or `decoded` as
+/// `measure_route` does. The walk's own refusals answer through
+/// `error_reply`, and the histogram's colour and padding refusals answer
+/// 400 with their own codes and the literal sentences the design plan
+/// states.
+fn histogram_route(viewer: &Viewer, request: &Request, stream: Option<&TcpStream>) -> Reply {
+    let Some(id) = request.file_id else {
+        return text_reply(400, Some("header"), "a histogram request names a file id");
+    };
+    // The image form is an empty body. A shape token that is not a region,
+    // or one the vocabulary refuses, is a header refusal before any decode.
+    let form = match request.shape.as_deref() {
+        None => {
+            if !request.body.is_empty() {
+                return text_reply(
+                    400,
+                    Some("header"),
+                    "a file id and a body cannot be sent together",
+                );
+            }
+            None
+        }
+        Some(token) => {
+            let Some(shape) = MeasureShape::from_token(token).filter(|shape| {
+                matches!(
+                    shape,
+                    MeasureShape::Rectangle | MeasureShape::Ellipse | MeasureShape::Freeform
+                )
+            }) else {
+                return text_reply(
+                    400,
+                    Some("header"),
+                    "a histogram request names a region shape",
+                );
+            };
+            let points = match parse_measure_points(&request.body) {
+                Some(points) if shape.accepts(points.len()) => points,
+                _ => return text_reply(400, Some("points"), "the point list is not usable"),
+            };
+            Some((shape, points))
+        }
+    };
+    let frame = request.frame.frame;
+    let read = |held: &crate::preview::HeldFrame| -> Result<String, Reply> {
+        match histogram_json(
+            held,
+            frame,
+            match &form {
+                None => HistogramForm::Image,
+                Some((shape, points)) => HistogramForm::Region(*shape, points),
+            },
+        ) {
+            Ok(json) => Ok(json),
+            Err(HistogramRefusal::Walk(error)) => Err(error_reply(error)),
+            Err(HistogramRefusal::Colour) => Err(text_reply(
+                400,
+                Some("histogram-colour"),
+                "a colour frame has no modality histogram",
+            )),
+            Err(HistogramRefusal::Padding) => Err(padding_reply(form.is_some())),
+        }
+    };
+    let (result, source) = match viewer.preview_source(id, frame) {
+        PreviewSource::Gone => return gone(),
+        PreviewSource::VideoRequired => return error_reply(PreviewError::VideoFrameRequired),
+        PreviewSource::Hit(held) => (read(&held), "held"),
+        PreviewSource::Shared(bytes) => match decode_for_value(viewer, id, frame, bytes, stream) {
+            Ok(Some(held)) => (read(&held), "decoded"),
+            Ok(None) => return busy_reply(),
+            Err(error) => return error_reply(error),
+        },
+    };
+    match result {
+        Ok(json) => {
+            let mut reply = bare(200, "application/json; charset=utf-8", json.into_bytes());
+            reply.source = Some(source);
+            reply
+        }
+        Err(reply) => reply,
+    }
+}
+
+/// The all-padding refusal, sentence per form. The route parsed the form, so
+/// the route picks the sentence and the refusal type stays form-free.
+fn padding_reply(region: bool) -> Reply {
+    if region {
+        text_reply(
+            400,
+            Some("histogram"),
+            "every sample of this region is a padding value, so there is no histogram",
+        )
+    } else {
+        text_reply(
+            400,
+            Some("histogram"),
+            "every sample of this frame is a padding value, so there is no histogram",
+        )
     }
 }
 
@@ -1930,6 +2365,7 @@ fn fold_for_window(
 ) -> (Option<AutoWindowPool>, Folded) {
     let (home, source) = match viewer.preview_source(id, frame) {
         PreviewSource::Gone => return (Some(pool), Folded::Gone),
+        PreviewSource::VideoRequired => return (Some(pool), Folded::Skipped),
         PreviewSource::Hit(held) => (held.worker(), WindowSource::Cached(held)),
         PreviewSource::Shared(mut bytes) => {
             let flight = bytes.take_flight();
@@ -2011,7 +2447,9 @@ impl WindowJob {
         let folded = match decoded {
             Ok(held) => {
                 let folded = fold(pool, &held, &mut workspace.scratch);
-                samples = held.samples;
+                if let Some(buffer) = held.into_packed_samples() {
+                    samples = buffer;
+                }
                 folded
             }
             Err(_) => Folded::Skipped,
@@ -2191,9 +2629,10 @@ fn inspect_route(viewer: &Viewer, request: &Request) -> Reply {
         if let Some(reply) = viewer.kept_reply(id, request.frame.frame) {
             return bare(200, "application/json; charset=utf-8", reply.into_bytes());
         }
-        return match viewer.file_bytes(id) {
-            Some(bytes) => json_or_error(inspect_json(bytes.as_slice(), request.frame.frame)),
-            None => gone(),
+        return match viewer.metadata_reader(id) {
+            Ok(Some(reader)) => json_or_error(inspect_json(reader.bytes(), request.frame.frame)),
+            Ok(None) => gone(),
+            Err(_) => busy_reply(),
         };
     }
     json_or_error(inspect_json(&request.body, request.frame.frame))
@@ -2222,6 +2661,7 @@ fn region_route(viewer: &Viewer, request: &Request, stream: Option<&TcpStream>) 
     let frame = request.frame.frame;
     let (result, source) = match viewer.preview_source(id, frame) {
         PreviewSource::Gone => return gone(),
+        PreviewSource::VideoRequired => return error_reply(PreviewError::VideoFrameRequired),
         PreviewSource::Hit(held) => (region_extent(&held, rect), "held"),
         PreviewSource::Shared(bytes) => match decode_for_value(viewer, id, frame, bytes, stream) {
             Ok(Some(held)) => (region_extent(&held, rect), "decoded"),
@@ -2265,7 +2705,92 @@ fn parse_region(text: &str) -> Option<[f64; 4]> {
 }
 
 fn headers_route(viewer: &Viewer, request: &Request) -> Reply {
-    held_or_body_json(viewer, request, headers_json)
+    if let Some(id) = request.file_id {
+        if !request.body.is_empty() {
+            return text_reply(
+                400,
+                Some("header"),
+                "a file id and a body cannot be sent together",
+            );
+        }
+        // A prepared video source's metadata Part 10 is rewritten in tag
+        // order, so its parse alone cannot raise F-249's out-of-order notice.
+        // The flag the preparation recorded raises it for the original
+        // stream's order, as /metadata/compare's refusal does. A posted body
+        // is the original stream, so its parse reports the order itself.
+        return match viewer.metadata_reader(id) {
+            Ok(Some(reader)) => json_or_error(headers_json_with_recorded_order(
+                reader.bytes(),
+                reader.tags_out_of_order(),
+            )),
+            Ok(None) => gone(),
+            Err(_) => busy_reply(),
+        };
+    }
+    json_or_error(headers_json(&request.body))
+}
+
+/// `POST /metadata/compare`: the metadata comparison of two held files.
+///
+/// The body is JSON naming two held file ids, `a` and `b`. Anything else is
+/// refused with one fixed sentence that names no value. Each side is read
+/// through the held metadata reader, as `/headers` reads it. An id the
+/// process no longer holds is 410, and a reader that cannot be acquired is
+/// the busy 503. A side that is not Part 10 gets the refusal `/headers`
+/// gives, and an incomplete comparison is 400 `compare-incomplete`. The
+/// row JSON is the reply and is never logged.
+fn compare_route(viewer: &Viewer, request: &Request) -> Reply {
+    let refused = || text_reply(400, Some("compare"), "the body must name two held file ids");
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+        return refused();
+    };
+    let Some(fields) = body.as_object() else {
+        return refused();
+    };
+    let Some(a) = fields.get("a").and_then(serde_json::Value::as_str) else {
+        return refused();
+    };
+    let Some(b) = fields.get("b").and_then(serde_json::Value::as_str) else {
+        return refused();
+    };
+    let Some(a) = FileId::parse(a) else {
+        return refused();
+    };
+    let Some(b) = FileId::parse(b) else {
+        return refused();
+    };
+    // Each side is read as /headers reads it, so a posted video that has
+    // since been prepared as a video source is compared through its
+    // metadata Part 10 rather than answered gone while it is still held.
+    let a_reader = match viewer.metadata_reader(a) {
+        Ok(Some(reader)) => reader,
+        Ok(None) => return gone(),
+        Err(_) => return busy_reply(),
+    };
+    let b_reader = match viewer.metadata_reader(b) {
+        Ok(Some(reader)) => reader,
+        Ok(None) => return gone(),
+        Err(_) => return busy_reply(),
+    };
+    // A prepared side's metadata Part 10 is rewritten in tag order, so its
+    // parse cannot raise F-249's out-of-order notice. The flag preparation
+    // recorded refuses a comparison that would otherwise publish, as that
+    // notice would. It is read after the parse, so a side that is not Part
+    // 10 is refused the same way before and after the other side is
+    // prepared.
+    let incomplete = || {
+        text_reply(
+            400,
+            Some("compare-incomplete"),
+            &CompareError::Incomplete.to_string(),
+        )
+    };
+    match compare_json(a_reader.bytes(), b_reader.bytes()) {
+        Ok(_) if a_reader.tags_out_of_order() || b_reader.tags_out_of_order() => incomplete(),
+        Ok(rows) => bare(200, "application/json; charset=utf-8", rows.into_bytes()),
+        Err(CompareError::Parse(error)) => error_reply(error),
+        Err(CompareError::Incomplete) => incomplete(),
+    }
 }
 
 /// One JSON reply over a held file's bytes or the posted body.
@@ -2499,12 +3024,16 @@ fn from_preview(result: Result<Preview, PreviewError>) -> Reply {
                     channels: preview.channels,
                     palette_fallback: preview.palette_fallback,
                     icc: preview.icc,
+                    overlay_bits: preview.overlay_bits,
+                    shutter_state: preview.shutter_state,
                 })),
                 body: preview.grey,
                 source: None,
                 file_id: None,
                 held_flag: None,
                 html_page: None,
+                worker_policy: false,
+                owner: None,
             }
         }
         Err(error) => error_reply(error),
@@ -2513,7 +3042,12 @@ fn from_preview(result: Result<Preview, PreviewError>) -> Reply {
 
 fn error_reply(error: PreviewError) -> Reply {
     let message = error.to_string();
-    text_reply(400, Some(error.code()), &message)
+    let status = if error == PreviewError::VideoFrameRequired {
+        409
+    } else {
+        400
+    };
+    text_reply(status, Some(error.code()), &message)
 }
 
 fn gone() -> Reply {
@@ -2542,6 +3076,8 @@ fn bare(status: u16, content_type: &'static str, body: Vec<u8>) -> Reply {
         file_id: None,
         held_flag: None,
         html_page: None,
+        worker_policy: false,
+        owner: None,
     }
 }
 
@@ -2663,7 +3199,7 @@ fn write_reply_by(
         status = reply.status,
         reason = reason(reply.status),
         ctype = reply.content_type,
-        len = reply.body.len(),
+        len = reply.bytes().len(),
     );
     if let Some(page) = reply.html_page {
         head.push_str("Content-Security-Policy: ");
@@ -2674,10 +3210,32 @@ fn write_reply_by(
         }
         head.push_str("\r\n");
     }
+    if reply.worker_policy {
+        head.push_str("Content-Security-Policy: ");
+        head.push_str(crate::csp::worker_policy());
+        head.push_str("\r\n");
+    }
     if let Some(code) = reply.error {
         head.push_str("X-Ocelli-Error: ");
         head.push_str(code);
         head.push_str("\r\n");
+    }
+    if let Some(ReplyOwner::UnsupportedMatrix(matrix)) = reply.owner.as_deref() {
+        head.push_str("X-Ocelli-Video-Matrix: ");
+        head.push_str(&matrix.to_string());
+        head.push_str("\r\n");
+    }
+    if let Some(ReplyOwner::Mpeg2Reason(reason)) = reply.owner.as_deref() {
+        // A name this build wrote, never stream bytes. Anything that is not
+        // printable ASCII is not sent, so no header can be split.
+        if reason
+            .bytes()
+            .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+        {
+            head.push_str("X-Ocelli-Video-Reason: ");
+            head.push_str(reason);
+            head.push_str("\r\n");
+        }
     }
     if let Some(source) = reply.source {
         head.push_str("X-Ocelli-Source: ");
@@ -2692,6 +3250,13 @@ fn write_reply_by(
     if let Some(flag) = reply.held_flag {
         head.push_str("X-Ocelli-Held: ");
         head.push_str(&flag.to_string());
+        head.push_str("\r\n");
+    }
+    if let Some(ReplyOwner::Stream(source)) = reply.owner.as_deref() {
+        head.push_str("X-Ocelli-Video-Uid: ");
+        head.push_str(source.uid());
+        head.push_str("\r\nX-Ocelli-Video-Bits-Stored: ");
+        head.push_str(&source.bits_stored().to_string());
         head.push_str("\r\n");
     }
     if let Some(grey) = reply.grey.as_deref() {
@@ -2779,21 +3344,35 @@ fn write_reply_by(
                 "X-Ocelli-Calibration-Row: {row}\r\nX-Ocelli-Calibration-Column: {column}\r\n"
             ));
         }
+        // F-247. The drawn frame's mask outcome. A refusal names its token,
+        // so the page's notice can repeat it.
+        head.push_str("X-Ocelli-Overlay-Bits: ");
+        head.push_str(&grey.overlay_bits.to_string());
+        head.push_str("\r\nX-Ocelli-Shutter: ");
+        match grey.shutter_state {
+            ShutterState::Refused(token) => {
+                head.push_str("refused-");
+                head.push_str(token);
+            }
+            state => head.push_str(state.token()),
+        }
+        head.push_str("\r\n");
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(&reply.body)?;
+    stream.write_all(reply.bytes())?;
     Ok(())
 }
 
 fn read_header_bytes(stream: &mut TcpStream, pending: &mut Vec<u8>) -> Result<usize, ReadStop> {
-    read_header_bytes_after(stream, pending, 0)
+    read_header_bytes_after(stream, pending, 0, None)
 }
 
 fn read_header_bytes_after(
     stream: &mut TcpStream,
     pending: &mut Vec<u8>,
     handled: usize,
+    mut charge: Option<&mut InflightCharge>,
 ) -> Result<usize, ReadStop> {
     let native_first_line = |pending: &[u8]| -> bool {
         let limit = match pending.iter().position(|&b| b == b'\r' || b == b'\n') {
@@ -2850,16 +3429,53 @@ fn read_header_bytes_after(
             )));
         };
         pending.extend_from_slice(got);
+        let first_end = pending
+            .iter()
+            .position(|byte| *byte == b'\r' || *byte == b'\n')
+            .unwrap_or(pending.len());
+        let is_video = pending
+            .get(..first_end)
+            .and_then(|line| std::str::from_utf8(line).ok())
+            .and_then(video_upload::route)
+            .is_some();
+        if is_video && let Some(charge) = &mut charge {
+            charge
+                .resize(pending.capacity())
+                .map_err(|_| ReadStop::Reply(video_refusal(video_upload::BUSY)))?;
+        }
     }
 }
 
+struct PendingRead {
+    bytes: Vec<u8>,
+    charge: InflightCharge,
+}
+
+#[cfg(test)]
 fn read_request(
     stream: &mut TcpStream,
     pending: &mut Vec<u8>,
     handled: usize,
     viewer: &Viewer,
 ) -> Result<Request, ReadStop> {
-    let header_end = read_header_bytes_after(stream, pending, handled)?;
+    let mut charge = InflightCharge::empty(viewer.inflight_counter());
+    read_request_charged(stream, pending, handled, viewer, &mut charge)
+}
+
+fn read_request_charged(
+    stream: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    handled: usize,
+    viewer: &Viewer,
+    pending_charge: &mut InflightCharge,
+) -> Result<Request, ReadStop> {
+    if pending.is_empty() && pending_charge.bytes() > 0 {
+        *pending = Vec::new();
+        pending_charge
+            .resize(0)
+            .map_err(|_| ReadStop::Reply(video_refusal(video_upload::BUSY)))?;
+    }
+    let header_end = read_header_bytes_after(stream, pending, handled, Some(pending_charge))?;
     let native;
     let header = {
         let Some(header_bytes) = pending.get(..header_end) else {
@@ -2895,6 +3511,36 @@ fn read_request(
             }
         }
     };
+    if video_upload::route(&header).is_some() {
+        pending_charge
+            .resize(pending.capacity())
+            .map_err(|_| ReadStop::Reply(video_refusal(video_upload::BUSY)))?;
+        if header_end > HEADER_CAP {
+            return Err(ReadStop::Reply(video_refusal(video_upload::INVALID)));
+        }
+        let headers =
+            video_upload::parse(&header).map_err(|error| ReadStop::Reply(video_refusal(error)))?;
+        let close = headers.close;
+        let reply = native_video_route(stream, pending, header_end, viewer, &headers)
+            .map_err(|error| ReadStop::Reply(video_refusal(error)))?;
+        return Ok(Request {
+            method: "POST".into(),
+            path: String::new(),
+            body: Vec::new(),
+            frame: FrameRequest::default(),
+            file_id: None,
+            page: None,
+            points: PointsHeader::Absent,
+            shape: None,
+            region: None,
+            dicweb: None,
+            video_reply: Some(reply),
+            close,
+            body_charge: 0,
+            body_counted: false,
+            body_slot: None,
+        });
+    }
     let parsed = match parse_header(&header) {
         Ok(parsed) => parsed,
         Err(reply) => {
@@ -2950,7 +3596,10 @@ fn read_request(
                 "the series list is too long",
             )));
         }
-        Some(value) if parsed.path == "/measure" && value > MEASURE_BODY_CAP => {
+        Some(value)
+            if (parsed.path == "/measure" || parsed.path == "/histogram")
+                && value > MEASURE_BODY_CAP =>
+        {
             return Err(ReadStop::Reply(text_reply(
                 400,
                 Some("points"),
@@ -3038,6 +3687,14 @@ fn read_request(
     } else if final_charge < entered {
         viewer.leave_inflight(entered - final_charge);
     }
+    if pending_charge.bytes() > 0 {
+        if pending.is_empty() {
+            *pending = Vec::new();
+        }
+        pending_charge
+            .resize(pending.capacity())
+            .map_err(|_| ReadStop::Reply(video_refusal(video_upload::BUSY)))?;
+    }
     Ok(Request {
         method: parsed.method,
         path: parsed.path,
@@ -3049,11 +3706,216 @@ fn read_request(
         shape: parsed.shape,
         region: parsed.region,
         dicweb,
+        video_reply: None,
         close: parsed.close,
         body_charge: final_charge,
         body_counted: counted,
         body_slot,
     })
+}
+
+fn video_refusal(error: video_upload::Refusal) -> Reply {
+    let mut reply = if let Some(matrix) = error.matrix {
+        text_reply(
+            error.status,
+            Some(error.code),
+            &format!("matrix_coefficients {matrix} is unsupported"),
+        )
+    } else {
+        text_reply(
+            error.status,
+            Some(error.code),
+            "the folder video request was refused",
+        )
+    };
+    reply.owner = error
+        .matrix
+        .map(|value| Box::new(ReplyOwner::UnsupportedMatrix(value)))
+        .or_else(|| {
+            error
+                .reason
+                .map(|reason| Box::new(ReplyOwner::Mpeg2Reason(reason)))
+        });
+    reply
+}
+
+fn video_json(viewer: &Viewer, value: &serde_json::Value) -> Result<Reply, video_upload::Refusal> {
+    let mut output = OwnedBuffer::new(0, viewer.inflight_counter())?;
+    serde_json::to_writer(&mut output, value).map_err(|_| video_upload::BUSY)?;
+    let mut reply = bare(200, "application/json", output.value);
+    reply.owner = Some(Box::new(ReplyOwner::Body {
+        _charge: output.charge,
+    }));
+    Ok(reply)
+}
+
+/// Consume only this body's bytes. Existing read-ahead for a later request
+/// remains in the same connection-owned, charged pending allocation.
+fn video_read_exact(
+    stream: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    target: &mut [u8],
+) -> Result<(), video_upload::Refusal> {
+    let copied = target.len().min(pending.len());
+    let (prefix, rest) = target.split_at_mut(copied);
+    prefix.copy_from_slice(pending.get(..copied).ok_or(video_upload::INVALID)?);
+    pending.drain(..copied);
+    stream.read_exact(rest).map_err(|_| video_upload::INVALID)
+}
+
+fn native_video_route(
+    stream: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    header_end: usize,
+    viewer: &Viewer,
+    headers: &video_upload::Headers,
+) -> Result<Reply, video_upload::Refusal> {
+    use video_upload::{BUSY, INVALID, Route};
+    pending.drain(..header_end);
+    match headers.route {
+        Route::Source | Route::Stream => {
+            let file = headers.file.ok_or(INVALID)?;
+            let source = viewer
+                .prepare_video_source_permitted(file, headers.page, &mut || peer_open(stream))?;
+            if headers.route == Route::Stream {
+                // An MPEG-2 source is decoded here, so its stream stays here.
+                if source.mpeg2().is_some() {
+                    return Err(crate::video_source::SourceError::NativeProducer.into());
+                }
+                #[cfg(test)]
+                viewer.video_upload_step(crate::held::UploadStage::Stream);
+                let mut reply = bare(200, "application/octet-stream", Vec::new());
+                reply.owner = Some(Box::new(ReplyOwner::Stream(source)));
+                Ok(reply)
+            } else {
+                let output = video_upload::source_json(
+                    &source,
+                    file,
+                    headers.page,
+                    viewer.inflight_counter(),
+                )?;
+                let mut reply = bare(200, "application/json", output.value);
+                reply.owner = Some(Box::new(ReplyOwner::Body {
+                    _charge: output.charge,
+                }));
+                Ok(reply)
+            }
+        }
+        Route::Want => {
+            let want = headers.want.ok_or(INVALID)?;
+            let mut hit = viewer.want_video_frame(want)?;
+            if !hit {
+                // F-242: an MPEG-2 source is decoded in this process on its
+                // want, under a decode permit, and the frame is held before
+                // the reply, so the page draws it as any held video frame.
+                let source = viewer.video_frame_source(want)?;
+                if source.mpeg2().is_some() {
+                    let counter = viewer.inflight_counter();
+                    let decoded = if viewer.schedules() {
+                        let permit = viewer
+                            .acquire_decode(None, &mut || peer_open(stream))
+                            .ok_or(BUSY)?;
+                        viewer.qualify_video_frame(want, &source)?;
+                        permit
+                            .call(move || video_upload::decode_native(source, want, counter))
+                            .ok_or(BUSY)??
+                    } else {
+                        let _permit = viewer
+                            .loan_workspace(&mut || peer_open(stream))
+                            .ok_or(BUSY)?;
+                        viewer.qualify_video_frame(want, &source)?;
+                        video_upload::decode_native(source, want, counter)?
+                    };
+                    viewer.commit_video_frame(
+                        want,
+                        &decoded.source,
+                        decoded.charge,
+                        decoded.frame,
+                    )?;
+                    hit = true;
+                }
+            }
+            let mut value = video_upload::tuple(want);
+            value
+                .as_object_mut()
+                .ok_or(INVALID)?
+                .insert("hit".into(), serde_json::Value::Bool(hit));
+            video_json(viewer, &value)
+        }
+        Route::Release => {
+            viewer.release_video_slot(headers.page, headers.slot, headers.issue)?;
+            video_json(
+                viewer,
+                &serde_json::json!({ "page": headers.page.header_value(),
+                "slot": headers.slot, "issue": headers.issue }),
+            )
+        }
+        Route::Frame => {
+            let want = headers.want.ok_or(INVALID)?;
+            let source = viewer.video_frame_source(want)?;
+            // F-242 lead ruling S1: a source this process decodes takes no
+            // planes from the page, so its frames have one producer.
+            if source.mpeg2().is_some() {
+                return Err(crate::video_source::SourceError::NativeProducer.into());
+            }
+            let mut fixed = [0_u8; video_upload::HEADER_BYTES];
+            video_read_exact(stream, pending, &mut fixed)?;
+            let envelope = video_upload::envelope(&fixed, headers, &source)?;
+            let mut live = || peer_open(stream);
+            let body_permit = if viewer.schedules() {
+                Some(viewer.acquire_body(&mut live).ok_or(BUSY)?)
+            } else {
+                None
+            };
+            let counter = viewer.inflight_counter();
+            let count = envelope.payload;
+            let mut payload = if let Some(permit) = &body_permit {
+                permit
+                    .call(move || OwnedBuffer::new(count, counter))
+                    .ok_or(BUSY)??
+            } else {
+                OwnedBuffer::new(count, counter)?
+            };
+            if payload.value.capacity() > video_upload::BODY_CAP - video_upload::HEADER_BYTES {
+                return Err(BUSY);
+            }
+            payload.value.resize(count, 0);
+            #[cfg(test)]
+            viewer.trace_inflight("video-payload");
+            #[cfg(test)]
+            viewer.video_upload_step(crate::held::UploadStage::Body);
+            video_read_exact(stream, pending, &mut payload.value)?;
+            let counter = viewer.inflight_counter();
+            let converted = if viewer.schedules() {
+                let permit = viewer
+                    .acquire_decode(body_permit.as_ref().map(BodyPermit::worker), &mut || {
+                        peer_open(stream)
+                    })
+                    .ok_or(BUSY)?;
+                viewer.qualify_video_frame(want, &source)?;
+                permit
+                    .call(move || video_upload::convert(source, want, envelope, payload, counter))
+                    .ok_or(BUSY)??
+            } else {
+                let _permit = viewer
+                    .loan_workspace(&mut || peer_open(stream))
+                    .ok_or(BUSY)?;
+                viewer.qualify_video_frame(want, &source)?;
+                video_upload::convert(source, want, envelope, payload, counter)?
+            };
+            #[cfg(test)]
+            viewer.trace_inflight("video-converted");
+            #[cfg(test)]
+            viewer.video_upload_step(crate::held::UploadStage::Converted);
+            viewer.commit_video_frame(
+                want,
+                &converted.source,
+                converted.charge,
+                converted.frame,
+            )?;
+            video_json(viewer, &video_upload::tuple(want))
+        }
+    }
 }
 
 fn read_pooled_body(
@@ -3753,6 +4615,7 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
     let mut seen_index = false;
     let mut seen_series = false;
     let mut seen_page = false;
+    let mut seen_overlays = false;
     let mut page = None;
     let mut shape = None;
     let mut region = None;
@@ -3838,6 +4701,14 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
             once(&mut seen_preset)?;
             frame.window_preset =
                 Some(window_preset_from_token(text).map_err(|_| window_unusable())?);
+        } else if name.eq_ignore_ascii_case("x-ocelli-overlays") {
+            // F-247. `0` hides the mask, absence or `1` draws it.
+            once(&mut seen_overlays)?;
+            frame.hide_presentation_mask = match text {
+                "0" => true,
+                "1" => false,
+                _ => return Err(header_unusable()),
+            };
         }
     }
     Ok(HeaderParts {
@@ -4941,6 +5812,7 @@ mod tests {
                 shape: None,
                 region: None,
                 dicweb: None,
+                video_reply: None,
                 close: true,
                 body_charge: capacity,
                 body_counted: false,
@@ -5258,6 +6130,270 @@ mod tests {
         checked
     }
 
+    #[test]
+    fn native_c4_library_routes_include_video_closure_and_fixed_video_pair() -> Result<(), String> {
+        let root = library_root("video-artifacts")?;
+        let checked = (|| {
+            for name in [
+                "video",
+                "video-dicomweb",
+                "video-folder",
+                "video-folder-page",
+                "video-folder.worker",
+                "video-outcome",
+                "video-protocol",
+                "video-query",
+                "video.worker",
+            ] {
+                let bytes = format!("// synthetic native routing fixture {name}\n");
+                std::fs::write(
+                    root.join("packages/core/dist").join(format!("{name}.js")),
+                    &bytes,
+                )
+                .map_err(|e| e.to_string())?;
+                let reply = library_reply(&root, &format!("/lib/ocelli-core/{name}.js"));
+                assert_eq!(reply.status, 200);
+                assert_eq!(reply.content_type, "text/javascript; charset=utf-8");
+                assert_eq!(reply.body, bytes.as_bytes());
+            }
+            let video = root.join("crates/ocelli-wasm/pkg-video");
+            std::fs::create_dir_all(&video).map_err(|e| e.to_string())?;
+            for (name, mime, bytes) in [
+                (
+                    "ocelli_wasm.js",
+                    "text/javascript; charset=utf-8",
+                    b"// synthetic video glue route fixture".as_slice(),
+                ),
+                (
+                    "ocelli_wasm_bg.wasm",
+                    "application/wasm",
+                    b"synthetic binary route fixture".as_slice(),
+                ),
+            ] {
+                let path = format!("/lib/ocelli-video/{name}");
+                let missing = library_reply(&root, &path);
+                assert_eq!(missing.status, 404);
+                assert_eq!(missing.error, Some("library"));
+                assert!(
+                    String::from_utf8_lossy(&missing.body).contains("bin/ocelli.sh wasm-video")
+                );
+                std::fs::write(video.join(name), bytes).map_err(|e| e.to_string())?;
+                let reply = library_reply(&root, &path);
+                assert_eq!(reply.status, 200);
+                assert_eq!(reply.content_type, mime);
+                assert_eq!(reply.body, bytes);
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|e| e.to_string())?;
+        checked
+    }
+
+    /// A plain GET request for one fixed route, no headers the routes read.
+    fn f202_worker_get_request(path: &str) -> Request {
+        Request {
+            method: "GET".to_owned(),
+            path: path.to_owned(),
+            body: Vec::new(),
+            frame: FrameRequest::default(),
+            file_id: None,
+            page: None,
+            points: PointsHeader::Absent,
+            shape: None,
+            region: None,
+            dicweb: None,
+            video_reply: None,
+            close: true,
+            body_charge: 0,
+            body_counted: false,
+            body_slot: None,
+        }
+    }
+
+    /// A root holding synthetic render and decode module builds under their
+    /// fixed pkg directories. Plain non-DICOM fixture bytes only.
+    fn f202_worker_asset_root(name: &str, built: bool) -> Result<std::path::PathBuf, String> {
+        let root = std::env::temp_dir().join(format!(
+            "ocelli-f202-worker-assets-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        if built {
+            let render = root.join("crates/ocelli-wasm/pkg");
+            let decode = root.join("crates/ocelli-wasm/pkg-decode");
+            std::fs::create_dir_all(&render).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&decode).map_err(|error| error.to_string())?;
+            std::fs::write(
+                render.join("ocelli_wasm.js"),
+                b"// synthetic render glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                render.join("ocelli_wasm_bg.wasm"),
+                b"synthetic render binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                decode.join("ocelli_wasm.js"),
+                b"// synthetic decode glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                decode.join("ocelli_wasm_bg.wasm"),
+                b"synthetic decode binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(root)
+    }
+
+    #[test]
+    fn f202_worker_asset_worker_routes_serve_the_checked_in_source_bytes() -> Result<(), String> {
+        // The two fixed worker routes serve the checked-in scripts through
+        // their include_str! constants, so the served bytes are the tracked
+        // files themselves.
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 8 * 1024 * 1024,
+        });
+        for (path, source) in [
+            ("/render-worker.js", RENDER_WORKER),
+            ("/decode-worker.js", DECODE_WORKER),
+        ] {
+            let reply = get_reply(&viewer, &f202_worker_get_request(path));
+            if reply.status != 200
+                || reply.content_type != "text/javascript; charset=utf-8"
+                || reply.body != source.as_bytes()
+            {
+                return Err(format!("{path} answered {}", reply.status));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f202_worker_asset_normal_build_assets_serve_their_fixed_pairs() -> Result<(), String> {
+        // The four fixed build assets are read from the two pkg directories
+        // by their literal paths, with the glue and binary content types.
+        let root = f202_worker_asset_root("built", true)?;
+        let checked = (|| {
+            for (path, bytes, mime) in [
+                (
+                    "/lib/ocelli-wasm/ocelli_wasm.js",
+                    b"// synthetic render glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-wasm/ocelli_wasm_bg.wasm",
+                    b"synthetic render binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/ocelli-wasm-decode/ocelli_wasm.js",
+                    b"// synthetic decode glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm",
+                    b"synthetic decode binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+            ] {
+                let reply = library_reply(&root, path);
+                if reply.status != 200
+                    || reply.content_type != mime
+                    || reply.body != bytes
+                    || reply.error.is_some()
+                {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn f202_worker_asset_missing_build_answers_wasm_and_keeps_the_old_codes() -> Result<(), String>
+    {
+        // A missing module build is 404 with `X-Ocelli-Error: wasm` and a
+        // message naming its actual build prerequisite. The existing library
+        // and video missing codes are unchanged by the new match arms.
+        let root = f202_worker_asset_root("missing", false)?;
+        let checked = (|| {
+            for (path, command) in [
+                ("/lib/ocelli-wasm/ocelli_wasm.js", "bin/ocelli.sh wasm"),
+                ("/lib/ocelli-wasm/ocelli_wasm_bg.wasm", "bin/ocelli.sh wasm"),
+                (
+                    "/lib/ocelli-wasm-decode/ocelli_wasm.js",
+                    "bin/ocelli.sh wasm-decode",
+                ),
+                (
+                    "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm",
+                    "bin/ocelli.sh wasm-decode",
+                ),
+            ] {
+                let reply = library_reply(&root, path);
+                if reply.status != 404 || reply.error != Some("wasm") {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+                if !String::from_utf8_lossy(&reply.body).contains(command) {
+                    return Err(format!("{path} did not name {command}"));
+                }
+            }
+            // The old codes where the match tuple changed beside them.
+            let listed = LIBRARY_FILES
+                .iter()
+                .find(|name| **name != "index")
+                .ok_or_else(|| "the list has one name".to_owned())?;
+            let library = library_reply(&root, &format!("/lib/ocelli-core/{listed}.js"));
+            if library.status != 404 || library.error != Some("library") {
+                return Err(format!("a missing module answered {}", library.status));
+            }
+            let video = library_reply(&root, "/lib/ocelli-video/ocelli_wasm.js");
+            if video.status != 404 || video.error != Some("library") {
+                return Err(format!("a missing video build answered {}", video.status));
+            }
+            let unlisted = library_reply(&root, "/lib/other.js");
+            if unlisted.status != 404 || unlisted.error.is_some() {
+                return Err(format!("an unlisted path answered {}", unlisted.status));
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn native_c4_kept_inspection_preserves_the_video_family_marker_per_frame() -> Result<(), String>
+    {
+        // Deliberately incompatible ordinary pixel declarations under a video
+        // syntax prove that this is a family fact, not a decoder-validity claim.
+        let native = crate::preview::tests::per_frame_file_as(3, "2.25.241004");
+        let mut object = ocelli_dicom::parse_part10(&native)
+            .map_err(|e| e.to_string())?
+            .into_object();
+        object.update_meta(|meta| {
+            meta.transfer_syntax = "1.2.840.10008.1.2.4.102".into();
+            meta.media_storage_sop_class_uid = "1.2.840.10008.5.1.4.1.1.7".into();
+            meta.media_storage_sop_instance_uid = "2.25.241004".into();
+        });
+        object.remove_element(dicom_core::Tag(0x7fe0, 0x0010));
+        let mut bytes = Vec::new();
+        object.write_all(&mut bytes).map_err(|e| e.to_string())?;
+        let (reply, kept) = inspect_post(&bytes, 0, KEPT_INSPECT_CAP);
+        let first = reply.map_err(|e| e.to_string())?;
+        assert!(first.contains("\"videoTransferSyntax\":true"));
+        let kept = kept.ok_or("per-frame inspect replies absent")?;
+        for frame in 0..3 {
+            let expected = inspect_json(&bytes, frame).map_err(|e| e.to_string())?;
+            let actual = kept.reply(frame).ok_or("kept frame absent")?;
+            assert_eq!(actual, expected);
+            assert!(actual.contains("\"videoTransferSyntax\":true"));
+        }
+        Ok(())
+    }
+
     /// The runtime relative imports of one module: `import` and `export`
     /// statements naming `./<name>.js`, without `import type` and `export
     /// type`, which emit nothing the browser loads.
@@ -5294,13 +6430,21 @@ mod tests {
     }
 
     #[test]
-    fn library_files_match_the_index_closure() -> Result<(), String> {
+    fn library_files_match_the_runtime_roots_closure() -> Result<(), String> {
         // AC16. The allowlist is the relative runtime import closure of
-        // `packages/core/src/index.ts`, read from the tracked sources, so a
+        // `index.ts`, `video.worker.ts` and `video-folder-page.ts`, read from
+        // tracked sources, so a
         // module added to the package without a name here is caught here.
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/core/src");
         let mut seen: Vec<String> = Vec::new();
-        let mut pending = vec!["index".to_owned()];
+        // new URL("./video.worker.js", import.meta.url) is a worker entry,
+        // not a static import edge from index. The page's private client is
+        // dynamically imported from HTML. All three are explicit roots.
+        let mut pending = vec![
+            "index".to_owned(),
+            "video.worker".to_owned(),
+            "video-folder-page".to_owned(),
+        ];
         while let Some(name) = pending.pop() {
             if seen.contains(&name) {
                 continue;
@@ -5421,6 +6565,7 @@ mod tests {
                 shape: None,
                 region: None,
                 dicweb: None,
+                video_reply: None,
                 close: true,
                 body_charge: capacity,
                 body_counted: false,
@@ -5486,14 +6631,34 @@ mod tests {
                 decoding.inflight, decoding.files, decoding.frames, decoding.used
             ));
         }
+        // Not twice means the frame step holds the decoded frame's own charge
+        // and nothing else, so neither the body nor the encoded file is still
+        // counted beside it. F-247 grew `HeldFrame` by three inline fields,
+        // the mask result, the shutter absent value and the overlay bits, so
+        // the frame's charge no longer sits below this fixture's file length
+        // and the older comparison with the cached file stopped holding. The
+        // floor is independent of `charged_bytes`: the 96 by 128 samples at
+        // two bytes each and the struct itself, so a frame that under-charges
+        // its own pixels is red as well.
+        let PreviewSource::Hit(held) = viewer.preview_source(id, 0) else {
+            return Err("the decoded frame was not held".to_owned());
+        };
+        let frame_charge = held.charged_bytes();
+        let frame_floor = sample_floor + std::mem::size_of::<crate::preview::HeldFrame>();
         if frame.inflight != 0
             || frame.files != 0
             || frame.frames != 1
-            || frame.used >= cached_step.used
+            || frame.used != frame_charge
+            || frame.used < frame_floor
         {
             return Err(format!(
-                "the frame step was inflight {} files {} frames {} used {}, cached used {}",
-                frame.inflight, frame.files, frame.frames, frame.used, cached_step.used
+                "the frame step was inflight {} files {} frames {} used {}, frame charge {}, cached used {}",
+                frame.inflight,
+                frame.files,
+                frame.frames,
+                frame.used,
+                frame_charge,
+                cached_step.used
             ));
         }
         Ok(())
@@ -5878,7 +7043,7 @@ mod tests {
         // A reply is reading frame A: the Arc a render holds while it works.
         let reading = match viewer.preview_source(id_a, 0) {
             PreviewSource::Hit(frame) => frame,
-            PreviewSource::Shared(_) | PreviewSource::Gone => {
+            PreviewSource::Shared(_) | PreviewSource::Gone | PreviewSource::VideoRequired => {
                 return Err("frame A was not cached after its preview".to_owned());
             }
         };
@@ -6019,7 +7184,7 @@ mod tests {
         let id_a = previewed(&viewer, file_a, "A")?;
         let reading = match viewer.preview_source(id_a, 0) {
             PreviewSource::Hit(frame) => frame,
-            PreviewSource::Shared(_) | PreviewSource::Gone => {
+            PreviewSource::Shared(_) | PreviewSource::Gone | PreviewSource::VideoRequired => {
                 return Err("frame A was not cached after its preview".to_owned());
             }
         };
@@ -6076,7 +7241,7 @@ mod tests {
         let id_a = previewed(&viewer, file_a, "A")?;
         let reading = match viewer.preview_source(id_a, 0) {
             PreviewSource::Hit(frame) => frame,
-            PreviewSource::Shared(_) | PreviewSource::Gone => {
+            PreviewSource::Shared(_) | PreviewSource::Gone | PreviewSource::VideoRequired => {
                 return Err("frame A was not cached after its preview".to_owned());
             }
         };
@@ -6142,7 +7307,7 @@ mod tests {
         }
         let reading = match viewer.preview_source(id_a, 0) {
             PreviewSource::Hit(frame) => frame,
-            PreviewSource::Shared(_) | PreviewSource::Gone => {
+            PreviewSource::Shared(_) | PreviewSource::Gone | PreviewSource::VideoRequired => {
                 return Err("frame A was not cached after its preview".to_owned());
             }
         };
@@ -7629,8 +8794,11 @@ mod tests {
         .map_err(|error| format!("the frame did not decode: {error}"))?;
         // Half the samples pass every check before the grey is sized, then
         // the per-sample map refuses them.
-        let half = held.samples.len() / 2;
-        held.samples.truncate(half);
+        let crate::preview::HeldPixels::Packed(packed) = &mut held.pixels else {
+            return Err("expected packed fixture".to_owned());
+        };
+        let half = packed.samples.len() / 2;
+        packed.samples.truncate(half);
         let gate = Arc::new(GreyGate::new(GREY_CAP));
         let worker_gate = Arc::clone(&gate);
         // A fresh thread has an empty workspace, as a new worker does.
@@ -8802,6 +9970,2718 @@ mod f239_palette_admission {
             after,
             "repeated palette refusal must reuse its held preparation"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod video_source_consumer_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn prepared_video_misses_name_upload_requirement_on_existing_native_consumers()
+    -> Result<(), String> {
+        let viewer = Arc::new(Viewer::new(crate::ViewerConfig {
+            cache_bytes: 1024 * 1024,
+        }));
+        let page = PageToken::parse("00000000000000000000000000000001").ok_or("page")?;
+        let mp4 = include_bytes!(
+            "../../../crates/ocelli-codec/tests/fixtures/video/identity/identity.mp4"
+        );
+        let file =
+            crate::video_source::synthetic_video_instance(mp4, "1.2.840.10008.1.2.4.102", 60)?;
+        let id = viewer
+            .insert_posted(file, None, None, Some(page))
+            .ok_or("file")?;
+        let source = viewer
+            .with_workspace(|_| viewer.prepare_video_source(id, page))
+            .map_err(|e| format!("{e:?}"))?;
+        for (path, headers, body) in [
+            ("/preview", "", ""),
+            ("/value", "X-Ocelli-Points: 0.5,0.5\r\n", ""),
+            ("/measure", "X-Ocelli-Shape: rectangle\r\n", "0,0 1,1"),
+            ("/region", "X-Ocelli-Region: 0,0,1,1\r\n", ""),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+            let address = listener.local_addr().map_err(|e| e.to_string())?;
+            let server_viewer = Arc::clone(&viewer);
+            let server = std::thread::spawn(move || -> Result<u64, String> {
+                let (stream, _) = listener.accept().map_err(|e| e.to_string())?;
+                let before = decode_ticks();
+                handle_connection_with(stream, &server_viewer).map_err(|e| e.to_string())?;
+                Ok(decode_ticks().saturating_sub(before))
+            });
+            let mut client = TcpStream::connect(address).map_err(|e| e.to_string())?;
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .map_err(|e| e.to_string())?;
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nX-Ocelli-File: {}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                id.header_value(),
+                body.len()
+            );
+            client
+                .write_all(request.as_bytes())
+                .map_err(|e| e.to_string())?;
+            let mut reply = String::new();
+            client
+                .read_to_string(&mut reply)
+                .map_err(|e| e.to_string())?;
+            let decodes = server.join().map_err(|_| "server panic")??;
+            assert_eq!(decodes, 0, "{path} entered the native image decoder");
+            assert!(reply.starts_with("HTTP/1.1 409"), "{path}: {reply}");
+            assert!(reply.contains("video-frame-required"), "{path}: {reply}");
+        }
+        drop(source);
+        assert_eq!(viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod video_http_tests {
+    use super::*;
+    use crate::held::{UploadStage, VideoWant};
+    use crate::video_source::{ordered_video_instance, synthetic_video_instance};
+    const PAGE_TOKEN: &str = "00000000000000000000000000000001";
+    const MP4: &[u8] =
+        include_bytes!("../../../crates/ocelli-codec/tests/fixtures/video/identity/identity.mp4");
+    const TEN: &[u8] =
+        include_bytes!("../../../crates/ocelli-codec/tests/fixtures/video/hevc_main10.mp4");
+    const MPEG2_MP_ML: &str = "1.2.840.10008.1.2.4.100";
+    /// F-241's twelve frame, 64 by 64 MPEG-2 clip, F-242's playback fixture.
+    const MPEG2_GOP4: &[u8] =
+        include_bytes!("../../../crates/ocelli-codec/tests/fixtures/video/mpeg2_gop4.m2v");
+    /// The same clip in an MP4 sample entry, whose `colr` box carries
+    /// matrix 6.
+    const MPEG2_MP4: &[u8] =
+        include_bytes!("../../../crates/ocelli-codec/tests/fixtures/video/mpeg2_gop4.mp4");
+    const MPEG2_CONTAINERS: [(&str, &[u8]); 5] = [
+        ("Mpeg2Es", MPEG2_GOP4),
+        ("Mp4", MPEG2_MP4),
+        (
+            "MpegTs",
+            include_bytes!("../../../crates/ocelli-codec/tests/fixtures/video/mpeg2_gop4.m2t"),
+        ),
+        (
+            "ProgramStream",
+            include_bytes!("../../../crates/ocelli-codec/tests/fixtures/video/mpeg2_gop4.mpg"),
+        ),
+        (
+            "BarePes",
+            include_bytes!("../../../crates/ocelli-codec/tests/fixtures/video/mpeg2_gop4.pes"),
+        ),
+    ];
+
+    struct Fixture {
+        viewer: Arc<Viewer>,
+        file: FileId,
+        page: PageToken,
+    }
+    fn fixture(bits: u16, budget: usize, scheduled: bool) -> Result<Fixture, String> {
+        let config = ViewerConfig {
+            cache_bytes: budget,
+        };
+        let viewer = Arc::new(if scheduled {
+            Viewer::server(config)
+        } else {
+            Viewer::new(config)
+        });
+        let page = PageToken::parse(PAGE_TOKEN).ok_or("page")?;
+        let mut bytes = synthetic_video_instance(
+            if bits == 10 { TEN } else { MP4 },
+            if bits == 10 {
+                "1.2.840.10008.1.2.4.107"
+            } else {
+                "1.2.840.10008.1.2.4.102"
+            },
+            2,
+        )?;
+        if bits == 10 {
+            for (element, value) in [(0x00_u8, 16_u16), (0x01, 10), (0x02, 9)] {
+                let pattern = [0x28, 0, element, 1, b'U', b'S', 2, 0];
+                let offset = bytes
+                    .windows(8)
+                    .position(|row| row == pattern)
+                    .ok_or("depth field")?
+                    + 8;
+                bytes
+                    .get_mut(offset..offset + 2)
+                    .ok_or("depth range")?
+                    .copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let file = viewer
+            .insert_posted(bytes, None, None, Some(page))
+            .ok_or("post")?;
+        Ok(Fixture { viewer, file, page })
+    }
+    struct Session {
+        client: TcpStream,
+        server: std::thread::JoinHandle<Result<u64, String>>,
+    }
+    fn session(viewer: &Arc<Viewer>) -> Result<Session, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let address = listener.local_addr().map_err(|e| e.to_string())?;
+        let viewer = Arc::clone(viewer);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().map_err(|e| e.to_string())?;
+            let before = decode_ticks();
+            handle_connection_with(stream, &viewer).map_err(|e| e.to_string())?;
+            Ok(decode_ticks().saturating_sub(before))
+        });
+        let client = TcpStream::connect(address).map_err(|e| e.to_string())?;
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        Ok(Session { client, server })
+    }
+    fn finish(session: Session) -> Result<Vec<u8>, String> {
+        finish_with_decodes(session, 0)
+    }
+    fn finish_with_decodes(mut session: Session, expected: u64) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        let mut scratch = [0; 8192];
+        loop {
+            match session.client.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(count) => bytes.extend_from_slice(scratch.get(..count).ok_or("read range")?),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ConnectionReset && !bytes.is_empty() =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        assert_eq!(
+            session.server.join().map_err(|_| "server panic")??,
+            expected,
+            "connection-thread native image decoder count differs"
+        );
+        Ok(bytes)
+    }
+    fn headers(f: &Fixture, path: &str, length: usize, extra: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {length}\r\nX-Ocelli-File: {}\r\nX-Ocelli-Page: {}\r\n{extra}\r\n",
+            f.file.header_value(),
+            f.page.header_value()
+        )
+    }
+    fn ask(f: &Fixture, path: &str, extra: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        let mut session = session(&f.viewer)?;
+        session
+            .client
+            .write_all(headers(f, path, body.len(), extra).as_bytes())
+            .map_err(|e| e.to_string())?;
+        session.client.write_all(body).map_err(|e| e.to_string())?;
+        finish(session)
+    }
+    fn status(reply: &[u8]) -> Result<u16, String> {
+        std::str::from_utf8(
+            reply
+                .get(
+                    ..reply
+                        .iter()
+                        .position(|b| *b == b'\n')
+                        .ok_or("status line")?,
+                )
+                .ok_or("status bytes")?,
+        )
+        .map_err(|e| e.to_string())?
+        .split_whitespace()
+        .nth(1)
+        .ok_or("status")?
+        .parse()
+        .map_err(|_| "status number".into())
+    }
+    fn body(reply: &[u8]) -> Result<&[u8], String> {
+        let end = reply
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .ok_or("response header")?
+            + 4;
+        reply.get(end..).ok_or("response body".into())
+    }
+    fn tuple(f: &Fixture, slot: u32, issue: u64) -> VideoWant {
+        VideoWant {
+            page: f.page,
+            file: f.file,
+            slot,
+            issue,
+            sample: 2,
+            epoch: 7,
+        }
+    }
+    fn tuple_headers(want: VideoWant) -> String {
+        format!(
+            "X-Ocelli-Video-Slot: {}\r\nX-Ocelli-Video-Issue: {}\r\nX-Ocelli-Frame: {}\r\nX-Ocelli-Video-Epoch: {}\r\n",
+            want.slot, want.issue, want.sample, want.epoch
+        )
+    }
+    fn prepare(f: &Fixture) -> Result<(), String> {
+        let reply = ask(f, "/video-source", "", &[])?;
+        if status(&reply)? != 200 {
+            return Err(String::from_utf8_lossy(&reply).into_owned());
+        }
+        Ok(())
+    }
+    fn reserve(f: &Fixture, want: VideoWant) -> Result<(), String> {
+        let reply = ask(f, "/video-want", &tuple_headers(want), &[])?;
+        assert_eq!(status(&reply)?, 200, "{}", String::from_utf8_lossy(&reply));
+        Ok(())
+    }
+    fn planes(f: &Fixture, want: VideoWant, format: u32) -> Result<Vec<u8>, String> {
+        let source = f
+            .viewer
+            .prepare_video_source(f.file, f.page)
+            .map_err(|e| format!("{e:?}"))?;
+        let visible = source.table().codec_config().visible_size;
+        let pixels = visible.width as usize * visible.height as usize;
+        let payload = pixels * 3 / if format == 3 { 1 } else { 2 };
+        let mut bytes = vec![0_u8; 48 + payload];
+        for (offset, value) in [
+            (0, 0x3146564f),
+            (4, 1),
+            (16, want.slot),
+            (20, want.sample),
+            (24, format),
+            (28, visible.width),
+            (32, visible.height),
+            (36, u32::try_from(payload).map_err(|_| "payload length")?),
+            (40, want.epoch),
+        ] {
+            bytes
+                .get_mut(offset..offset + 4)
+                .ok_or("envelope field")?
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+            .get_mut(8..16)
+            .ok_or("issue")?
+            .copy_from_slice(&want.issue.to_le_bytes());
+        // Y=235, Cb=128, Cr=255 produces an unclipped red component above255.
+        // The ten-bit copy uses Y940/Cb512/Cr1020 in explicit little endian.
+        let data = bytes.get_mut(48..).ok_or("planes")?;
+        if format == 3 {
+            for (index, pair) in data.chunks_exact_mut(2).enumerate() {
+                let value: u16 = if index < pixels {
+                    940
+                } else if index < pixels + pixels / 4 {
+                    512
+                } else {
+                    1020
+                };
+                pair.copy_from_slice(&value.to_le_bytes());
+            }
+        } else {
+            for (index, byte) in data.iter_mut().enumerate() {
+                *byte = if index < pixels {
+                    235
+                } else if format == 2 {
+                    if (index - pixels).is_multiple_of(2) {
+                        128
+                    } else {
+                        255
+                    }
+                } else if index < pixels + pixels / 4 {
+                    128
+                } else {
+                    255
+                };
+            }
+        }
+        Ok(bytes)
+    }
+    fn upload(f: &Fixture, want: VideoWant, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        ask(
+            f,
+            "/video-frame",
+            &format!(
+                "Content-Type: application/octet-stream\r\n{}",
+                tuple_headers(want)
+            ),
+            bytes,
+        )
+    }
+
+    #[test]
+    fn native_source_stream_want_release_and_exact_ack_compose_with_existing_consumers()
+    -> Result<(), String> {
+        for scheduled in [false, true] {
+            let f = fixture(8, 1024 * 1024, scheduled)?;
+            let source = ask(&f, "/video-source", "", &[])?;
+            assert_eq!(status(&source)?, 200);
+            let facts: serde_json::Value =
+                serde_json::from_slice(body(&source)?).map_err(|e| e.to_string())?;
+            assert!(
+                facts
+                    .pointer("/samples")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or("samples")?
+                    > 2
+            );
+            assert_eq!(
+                facts.pointer("/diagnostics/frameCountDisagrees"),
+                Some(&serde_json::Value::Bool(true))
+            );
+            let stream = ask(&f, "/video-stream", "", &[])?;
+            assert_eq!(body(&stream)?, MP4);
+            assert!(
+                String::from_utf8_lossy(&stream)
+                    .contains("X-Ocelli-Video-Uid: 1.2.840.10008.1.2.4.102")
+            );
+            assert!(String::from_utf8_lossy(&stream).contains("X-Ocelli-Video-Bits-Stored: 8"));
+            let wanted = tuple(&f, 0, (1_u64 << 40) + 41);
+            reserve(&f, wanted)?;
+            let wire = planes(&f, wanted, 1)?;
+            let reply = upload(&f, wanted, &wire)?;
+            assert_eq!(status(&reply)?, 200, "{}", String::from_utf8_lossy(&reply));
+            let ack: serde_json::Value =
+                serde_json::from_slice(body(&reply)?).map_err(|e| e.to_string())?;
+            assert_eq!(ack, video_upload::tuple(wanted));
+            assert!(body(&reply)?.len() < 512);
+            let retry = ask(&f, "/video-want", &tuple_headers(wanted), &[])?;
+            let retry: serde_json::Value =
+                serde_json::from_slice(body(&retry)?).map_err(|e| e.to_string())?;
+            assert_eq!(retry.pointer("/hit"), Some(&serde_json::Value::Bool(true)));
+            let frame_header = "X-Ocelli-Frame: 2\r\n";
+            let preview = ask(&f, "/preview", frame_header, &[])?;
+            assert_eq!(
+                status(&preview)?,
+                200,
+                "{}",
+                String::from_utf8_lossy(&preview)
+            );
+            assert_eq!(body(&preview)?.first(), Some(&255));
+            let raw = ask(
+                &f,
+                "/value",
+                &format!("{frame_header}X-Ocelli-Points: 0.5,0.5\r\n"),
+                &[],
+            )?;
+            assert_eq!(status(&raw)?, 200);
+            let text = String::from_utf8_lossy(body(&raw)?);
+            assert!(text.contains("rgb"), "{text}");
+            let raw_json: serde_json::Value =
+                serde_json::from_slice(body(&raw)?).map_err(|e| e.to_string())?;
+            let red = raw_json
+                .pointer("/points/0/rgb/0")
+                .and_then(serde_json::Value::as_f64)
+                .ok_or("raw red")?;
+            assert!(red > 255.0, "raw RGB was clipped: {text}");
+            let region = ask(
+                &f,
+                "/region",
+                &format!("{frame_header}X-Ocelli-Region: 0,0,1,1\r\n"),
+                &[],
+            )?;
+            // F-279's operator decision of 2026-11-14 windows a colour
+            // region through luminance rather than refusing it, and its
+            // `POST /region` row answers `{"min":..,"max":..,"count":..}`
+            // with luminance extremes for colour. Every converted pixel of
+            // this frame is the same colour, so the extremes agree.
+            assert_eq!(
+                status(&region)?,
+                200,
+                "{}",
+                String::from_utf8_lossy(&region)
+            );
+            let extent: serde_json::Value =
+                serde_json::from_slice(body(&region)?).map_err(|e| e.to_string())?;
+            let least = extent
+                .pointer("/min")
+                .and_then(serde_json::Value::as_f64)
+                .ok_or("region min")?;
+            let greatest = extent
+                .pointer("/max")
+                .and_then(serde_json::Value::as_f64)
+                .ok_or("region max")?;
+            let count = extent
+                .pointer("/count")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or("region count")?;
+            // One pixel centre lies in the 0,0,1,1 rectangle. Y 235, Cb 128
+            // and Cr 255 invert through PS3.3 C.7.6.3.1.2's partial range
+            // matrix, solved exactly, to R 457.699, G 151.754 and B 254.990,
+            // unclipped as F-241 AC14 keeps converted video, and F-279's Rec.
+            // 709 weights 0.2126, 0.7152 and 0.0722 give 224.2517865709613.
+            // The reply carries f32 extremes, so the bound is one f32 ulp at
+            // 224, 2 to the power -16. Clipped RGB answers near 181.16 and
+            // Rec. 601 weights near 255.0, and both are red.
+            let luminance = 224.251_786_570_961_3_f64;
+            let ulp = 1.0 / 65_536.0;
+            assert_eq!(count, 1, "the colour region's pixel count: {extent}");
+            assert!(
+                (least - luminance).abs() <= ulp && (greatest - luminance).abs() <= ulp,
+                "a uniform colour frame's luminance extremes: {extent}"
+            );
+            let unavailable = ask(
+                &f,
+                "/measure",
+                &format!("{frame_header}X-Ocelli-Shape: rectangle\r\n"),
+                b"0,0 2,2",
+            )?;
+            assert_eq!(
+                status(&unavailable)?,
+                400,
+                "out-of-declaration calibration was fabricated"
+            );
+            let first = VideoWant {
+                sample: 0,
+                issue: wanted.issue + 1,
+                ..wanted
+            };
+            reserve(&f, first)?;
+            assert_eq!(status(&upload(&f, first, &planes(&f, first, 1)?)?)?, 200);
+            let measured = ask(
+                &f,
+                "/measure",
+                "X-Ocelli-Frame: 0\r\nX-Ocelli-Shape: rectangle\r\n",
+                b"0,0 2,2",
+            )?;
+            assert_eq!(
+                status(&measured)?,
+                200,
+                "{}",
+                String::from_utf8_lossy(&measured)
+            );
+            let measured: serde_json::Value =
+                serde_json::from_slice(body(&measured)?).map_err(|e| e.to_string())?;
+            assert!(
+                measured
+                    .pointer("/stats/channels/r/mean")
+                    .and_then(serde_json::Value::as_f64)
+                    .ok_or_else(|| format!("missing ROI red: {measured}"))?
+                    > 255.0
+            );
+            let released = ask(
+                &f,
+                "/video-release",
+                &format!(
+                    "X-Ocelli-Video-Slot: 0\r\nX-Ocelli-Video-Issue: {}\r\n",
+                    wanted.issue + 2
+                ),
+                &[],
+            )?;
+            assert_eq!(status(&released)?, 200);
+            assert_eq!(status(&upload(&f, wanted, &wire)?)?, 409);
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_three_tight_formats_and_little_endian_ten_bit_are_real_native_uploads()
+    -> Result<(), String> {
+        for (bits, format) in [(8, 1), (8, 2), (10, 3)] {
+            let f = fixture(bits, 1024 * 1024, false)?;
+            prepare(&f)?;
+            let wanted = tuple(&f, 8, 1);
+            reserve(&f, wanted)?;
+            let reply = upload(&f, wanted, &planes(&f, wanted, format)?)?;
+            assert_eq!(status(&reply)?, 200, "{}", String::from_utf8_lossy(&reply));
+            let raw = ask(
+                &f,
+                "/value",
+                "X-Ocelli-Frame: 2\r\nX-Ocelli-Points: 0.5,0.5\r\n",
+                &[],
+            )?;
+            assert_eq!(status(&raw)?, 200);
+            let raw: serde_json::Value =
+                serde_json::from_slice(body(&raw)?).map_err(|e| e.to_string())?;
+            for (path, expected) in [
+                ("/points/0/rgb/0", 458.0_f64),
+                ("/points/0/rgb/1", 152.0),
+                ("/points/0/rgb/2", 255.0),
+            ] {
+                assert_eq!(
+                    raw.pointer(path)
+                        .and_then(serde_json::Value::as_f64)
+                        .ok_or("RGB channel")?
+                        .round()
+                        .to_bits(),
+                    expected.to_bits()
+                );
+            }
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn header_only_refusals_precede_body_or_conversion_and_never_advance_a_want()
+    -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        prepare(&f)?;
+        let wanted = tuple(&f, 0, 1);
+        reserve(&f, wanted)?;
+        let regular = format!(
+            "Content-Type: application/octet-stream\r\n{}",
+            tuple_headers(wanted)
+        );
+        for (length, extra, expected) in [
+            (video_upload::BODY_CAP + 1, regular.clone(), 413),
+            (
+                48,
+                regular.replace("X-Ocelli-Video-Issue: 1", "X-Ocelli-Video-Issue: 2"),
+                409,
+            ),
+            (48, format!("{regular}X-Ocelli-Video-Issue: 1\r\n"), 400),
+            (
+                48,
+                regular.replace("X-Ocelli-Video-Issue: 1", "X-Ocelli-Video-Issue: 01"),
+                400,
+            ),
+            (
+                48,
+                regular.replace("X-Ocelli-Video-Epoch: 7", "X-Ocelli-Video-Epoch: 0"),
+                400,
+            ),
+            (48, format!("{regular}Content-Length: 48\r\n"), 400),
+            (48, regular.replace("X-Ocelli-Frame: 2\r\n", ""), 400),
+            (48, format!("{regular}Transfer-Encoding: chunked\r\n"), 400),
+        ] {
+            let mut session = session(&f.viewer)?;
+            session
+                .client
+                .write_all(headers(&f, "/video-frame", length, &extra).as_bytes())
+                .map_err(|e| e.to_string())?;
+            assert_eq!(status(&finish(session)?)?, expected);
+            assert_eq!(f.viewer.memory_census().frames, 0);
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+            assert!(
+                !f.viewer
+                    .inflight_steps()
+                    .iter()
+                    .any(|step| step.label == "video-payload" || step.label == "video-converted"),
+                "header-only refusal allocated or converted plane owners"
+            );
+        }
+        let gone = Fixture {
+            viewer: Arc::clone(&f.viewer),
+            file: FileId {
+                generation: f.file.generation,
+                serial: u64::MAX,
+            },
+            page: f.page,
+        };
+        let mut session = session(&f.viewer)?;
+        session
+            .client
+            .write_all(headers(&gone, "/video-frame", 48, &regular).as_bytes())
+            .map_err(|e| e.to_string())?;
+        assert_eq!(status(&finish(session)?)?, 410);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_fixed_header_refuses_while_payload_is_held_without_payload_allocation()
+    -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        prepare(&f)?;
+        let wanted = tuple(&f, 0, 1);
+        reserve(&f, wanted)?;
+        let valid = planes(&f, wanted, 1)?;
+        for (offset, value) in [
+            (0, 0),
+            (4, 2),
+            (16, 1),
+            (20, 1),
+            (24, 4),
+            (28, 0),
+            (28, 3),
+            (28, 2),
+            (32, 0),
+            (36, 1),
+            (40, 8),
+            (44, 1),
+        ] {
+            let mut fixed = valid.get(..48).ok_or("fixed")?.to_vec();
+            fixed
+                .get_mut(offset..offset + 4)
+                .ok_or("mutant")?
+                .copy_from_slice(&u32::to_le_bytes(value));
+            let mut session = session(&f.viewer)?;
+            session
+                .client
+                .write_all(
+                    headers(
+                        &f,
+                        "/video-frame",
+                        valid.len(),
+                        &format!(
+                            "Content-Type: application/octet-stream\r\n{}",
+                            tuple_headers(wanted)
+                        ),
+                    )
+                    .as_bytes(),
+                )
+                .map_err(|e| e.to_string())?;
+            session
+                .client
+                .write_all(&fixed)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(status(&finish(session)?)?, 400);
+            assert_eq!(f.viewer.memory_census().frames, 0);
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+            assert!(
+                !f.viewer
+                    .inflight_steps()
+                    .iter()
+                    .any(|step| step.label == "video-payload" || step.label == "video-converted"),
+                "invalid fixed envelope allocated or converted payload"
+            );
+        }
+        let wrong_depth = planes(&f, wanted, 3)?;
+        let reply = upload(&f, wanted, &wrong_depth)?;
+        assert_eq!(status(&reply)?, 400);
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert_eq!(status(&upload(&f, wanted, &trailing)?)?, 400);
+        Ok(())
+    }
+
+    #[test]
+    fn actual_body_and_converted_frame_late_races_cannot_resurrect_or_replace_newer_authority()
+    -> Result<(), String> {
+        for stage in [UploadStage::Body, UploadStage::Converted] {
+            for operation in [
+                "supersede",
+                "switch",
+                "epoch",
+                "release",
+                "forget",
+                "page",
+                "evict",
+            ] {
+                let f = fixture(8, 1024 * 1024, true)?;
+                prepare(&f)?;
+                let wanted = tuple(&f, 0, 1);
+                reserve(&f, wanted)?;
+                let other = VideoWant { slot: 1, ..wanted };
+                reserve(&f, other)?;
+                let wire = planes(&f, wanted, 1)?;
+                let (reached, resume) = f.viewer.hold_video_upload(stage);
+                let mut session = session(&f.viewer)?;
+                session
+                    .client
+                    .write_all(
+                        headers(
+                            &f,
+                            "/video-frame",
+                            wire.len(),
+                            &format!(
+                                "Content-Type: application/octet-stream\r\n{}",
+                                tuple_headers(wanted)
+                            ),
+                        )
+                        .as_bytes(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                session.client.write_all(&wire).map_err(|e| e.to_string())?;
+                reached.wait();
+                assert!(f.viewer.memory_census().inflight > 0);
+                match operation {
+                    "supersede" => reserve(
+                        &f,
+                        VideoWant {
+                            issue: 2,
+                            sample: 3,
+                            ..wanted
+                        },
+                    )?,
+                    "switch" => {
+                        let file = f
+                            .viewer
+                            .insert_posted(
+                                synthetic_video_instance(MP4, "1.2.840.10008.1.2.4.102", 2)?,
+                                None,
+                                None,
+                                Some(f.page),
+                            )
+                            .ok_or("replacement")?;
+                        let replacement = Fixture {
+                            viewer: Arc::clone(&f.viewer),
+                            file,
+                            page: f.page,
+                        };
+                        prepare(&replacement)?;
+                        reserve(
+                            &replacement,
+                            VideoWant {
+                                file,
+                                issue: 2,
+                                ..wanted
+                            },
+                        )?;
+                    }
+                    "epoch" => reserve(
+                        &f,
+                        VideoWant {
+                            epoch: 8,
+                            issue: 2,
+                            ..wanted
+                        },
+                    )?,
+                    "release" => {
+                        f.viewer
+                            .release_video_slot(f.page, 0, 2)
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    "forget" => {
+                        f.viewer.forget(&[f.file]);
+                    }
+                    "page" => {
+                        f.viewer.forget_page(f.page);
+                    }
+                    "evict" => {
+                        f.viewer.insert_file(vec![0; 1024 * 1024]);
+                    }
+                    _ => return Err("operation".into()),
+                }
+                resume.wait();
+                let reply = finish(session)?;
+                assert_eq!(
+                    status(&reply)?,
+                    if matches!(operation, "supersede" | "switch" | "epoch" | "release") {
+                        409
+                    } else {
+                        410
+                    },
+                    "{}",
+                    String::from_utf8_lossy(&reply)
+                );
+                assert_eq!(f.viewer.memory_census().frames, 0);
+                assert_eq!(f.viewer.memory_census().inflight, 0);
+                if matches!(operation, "supersede" | "switch" | "epoch" | "release") {
+                    let response = upload(&f, other, &planes(&f, other, 1)?)?;
+                    assert_eq!(status(&response)?, 200, "unrelated slot was revoked");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_and_frame_must_coexist_not_just_a_response_local_frame() -> Result<(), String> {
+        let original = fixture(8, 1024 * 1024, false)?;
+        prepare(&original)?;
+        let source = original
+            .viewer
+            .prepare_video_source(original.file, original.page)
+            .map_err(|e| format!("{e:?}"))?;
+        let source_cost = source.charged_bytes();
+        let visible = source.table().codec_config().visible_size;
+        let frame_cost = visible.width as usize * visible.height as usize * 12
+            + size_of::<crate::preview::HeldFrame>();
+        drop(source);
+        let budget = source_cost.max(frame_cost) + 1;
+        assert!(source_cost + frame_cost > budget);
+        let f = fixture(8, budget, false)?;
+        prepare(&f)?;
+        let wanted = tuple(&f, 0, 1);
+        reserve(&f, wanted)?;
+        let reply = upload(&f, wanted, &planes(&f, wanted, 1)?)?;
+        assert_eq!(status(&reply)?, 503, "{}", String::from_utf8_lossy(&reply));
+        assert_eq!(f.viewer.memory_census().frames, 0);
+        assert_eq!(f.viewer.memory_census().files, 1);
+        assert_eq!(f.viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+    #[test]
+    fn short_payload_releases_actual_body_and_source_owners_without_conversion()
+    -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        prepare(&f)?;
+        let wanted = tuple(&f, 0, 1);
+        reserve(&f, wanted)?;
+        let wire = planes(&f, wanted, 1)?;
+        let mut session = session(&f.viewer)?;
+        session
+            .client
+            .write_all(
+                headers(
+                    &f,
+                    "/video-frame",
+                    wire.len(),
+                    &format!(
+                        "Content-Type: application/octet-stream\r\n{}",
+                        tuple_headers(wanted)
+                    ),
+                )
+                .as_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
+        session
+            .client
+            .write_all(wire.get(..49).ok_or("short payload")?)
+            .map_err(|e| e.to_string())?;
+        session
+            .client
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(status(&finish(session)?)?, 400);
+        let steps = f.viewer.inflight_steps();
+        assert!(steps.iter().any(|step| step.label == "video-payload"));
+        assert!(!steps.iter().any(|step| step.label == "video-converted"));
+        assert_eq!(f.viewer.memory_census().inflight, 0);
+        assert_eq!(f.viewer.memory_census().frames, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn coalesced_keepalive_body_preserves_the_following_request_and_releases_read_ahead_charge()
+    -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        prepare(&f)?;
+        let wanted = tuple(&f, 0, 1);
+        reserve(&f, wanted)?;
+        let wire = planes(&f, wanted, 1)?;
+        let mut session = session(&f.viewer)?;
+        let header = headers(
+            &f,
+            "/video-frame",
+            wire.len(),
+            &format!(
+                "Content-Type: application/octet-stream\r\n{}",
+                tuple_headers(wanted)
+            ),
+        )
+        .replace("Connection: close", "Connection: keep-alive");
+        let mut combined = header.into_bytes();
+        combined.extend(&wire);
+        combined.extend(headers(&f, "/video-want", 0, &tuple_headers(wanted)).as_bytes());
+        session
+            .client
+            .write_all(&combined)
+            .map_err(|e| e.to_string())?;
+        let reply = finish(session)?;
+        assert_eq!(
+            reply
+                .windows(12)
+                .filter(|bytes| *bytes == b"HTTP/1.1 200")
+                .count(),
+            2
+        );
+        assert!(String::from_utf8_lossy(&reply).contains("\"hit\":true"));
+        assert_eq!(f.viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+    #[test]
+    fn streamed_encoded_reply_lease_survives_forget_and_drops_after_actual_delivery()
+    -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, true)?;
+        prepare(&f)?;
+        let cost = f.viewer.memory_census().pressure.used;
+        let (reached, resume) = f.viewer.hold_video_upload(UploadStage::Stream);
+        let mut session = session(&f.viewer)?;
+        session
+            .client
+            .write_all(headers(&f, "/video-stream", 0, "").as_bytes())
+            .map_err(|e| e.to_string())?;
+        reached.wait();
+        f.viewer.forget(&[f.file]);
+        assert_eq!(f.viewer.memory_census().pressure.used, 0);
+        assert!(
+            f.viewer.memory_census().inflight >= cost,
+            "actual stream reader was uncharged"
+        );
+        resume.wait();
+        let reply = finish(session)?;
+        assert_eq!(status(&reply)?, 200);
+        assert_eq!(body(&reply)?, MP4);
+        assert_eq!(f.viewer.memory_census().inflight, 0);
+        assert_eq!(f.viewer.memory_census().files, 0);
+        Ok(())
+    }
+    #[test]
+    fn source_eviction_at_the_actual_reservation_boundary_refuses_before_frame_insertion()
+    -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        prepare(&f)?;
+        let wanted = tuple(&f, 0, 1);
+        reserve(&f, wanted)?;
+        let wire = planes(&f, wanted, 1)?;
+        f.viewer.evict_video_after_next_reservation();
+        let reply = upload(&f, wanted, &wire)?;
+        assert_eq!(status(&reply)?, 410);
+        assert_eq!(f.viewer.memory_census().files, 0);
+        assert_eq!(f.viewer.memory_census().frames, 0);
+        assert_eq!(f.viewer.memory_census().inflight, 0);
+        assert!(
+            f.viewer
+                .inflight_steps()
+                .iter()
+                .any(|step| step.label == "video-converted" && step.inflight > 0)
+        );
+        Ok(())
+    }
+    #[test]
+    fn unavailable_source_or_body_permits_refuse_before_payload_allocation() -> Result<(), String> {
+        let unavailable = fixture(8, 1024 * 1024, true)?;
+        unavailable.viewer.shut_decode_workers();
+        let reply = ask(&unavailable, "/video-source", "", &[])?;
+        assert_eq!(status(&reply)?, 503);
+        assert_eq!(unavailable.viewer.memory_census().inflight, 0);
+        let f = fixture(8, 1024 * 1024, true)?;
+        prepare(&f)?;
+        let wanted = tuple(&f, 0, 1);
+        reserve(&f, wanted)?;
+        let wire = planes(&f, wanted, 1)?;
+        f.viewer.shut_decode_workers();
+        let mut session = session(&f.viewer)?;
+        session
+            .client
+            .write_all(
+                headers(
+                    &f,
+                    "/video-frame",
+                    wire.len(),
+                    &format!(
+                        "Content-Type: application/octet-stream\r\n{}",
+                        tuple_headers(wanted)
+                    ),
+                )
+                .as_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
+        session
+            .client
+            .write_all(wire.get(..48).ok_or("fixed envelope")?)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(status(&finish(session)?)?, 503);
+        assert!(
+            !f.viewer
+                .inflight_steps()
+                .iter()
+                .any(|step| step.label == "video-payload" || step.label == "video-converted")
+        );
+        assert_eq!(f.viewer.memory_census().inflight, 0);
+        assert_eq!(f.viewer.memory_census().frames, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn source_refusals_distinguish_nonvideo_and_mpeg2_without_echoing_input() -> Result<(), String>
+    {
+        let f = fixture(8, 1024 * 1024, false)?;
+        // F-242: bytes in no container under an MPEG-2 syntax now reach the
+        // demuxer, and a 4:2:2 sequence, Table 6-5's chroma_format 10, is
+        // the session's own named refusal.
+        let mut four_two_two = MPEG2_GOP4.to_vec();
+        let extension = four_two_two
+            .windows(5)
+            .position(|bytes| {
+                bytes.get(..4) == Some(&[0, 0, 1, 0xB5][..])
+                    && bytes.get(4).is_some_and(|b| b >> 4 == 1)
+            })
+            .ok_or("sequence extension")?;
+        let byte = four_two_two
+            .get_mut(extension + 5)
+            .ok_or("extension byte")?;
+        *byte = (*byte & !0b0000_0110) | 0b0000_0100;
+        for (bytes, code) in [
+            (b"not a video".to_vec(), "video-instance"),
+            (
+                synthetic_video_instance(b"not MPEG2 ", MPEG2_MP_ML, 2)?,
+                "video-demux",
+            ),
+            (
+                synthetic_video_instance(&four_two_two, MPEG2_MP_ML, 2)?,
+                "video-mpeg2",
+            ),
+        ] {
+            let file = f
+                .viewer
+                .insert_posted(bytes, None, None, Some(f.page))
+                .ok_or("post")?;
+            let target = Fixture {
+                viewer: Arc::clone(&f.viewer),
+                file,
+                page: f.page,
+            };
+            let reply = ask(&target, "/video-source", "", &[])?;
+            assert_eq!(status(&reply)?, 400);
+            assert_eq!(reply_header(&reply, "X-Ocelli-Error"), Some(code));
+            assert_eq!(body(&reply)?, b"the folder video request was refused");
+            // Q4: the MPEG-2 refusal names its structure, a name this build
+            // wrote, and no other refusal carries one.
+            let reason = reply_header(&reply, "X-Ocelli-Video-Reason");
+            if code == "video-mpeg2" {
+                assert!(
+                    reason.is_some_and(|name| name.contains("MPEG-2")),
+                    "{reason:?}"
+                );
+            } else {
+                assert_eq!(reason, None);
+            }
+            assert!(
+                f.viewer.file_bytes(file).is_some(),
+                "invalid preparation discarded original"
+            );
+        }
+        assert_eq!(f.viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+    fn mpeg2_fixture(stream: &[u8], monochrome: bool, scheduled: bool) -> Result<Fixture, String> {
+        let config = ViewerConfig {
+            cache_bytes: 64 * 1024 * 1024,
+        };
+        let viewer = Arc::new(if scheduled {
+            Viewer::server(config)
+        } else {
+            Viewer::new(config)
+        });
+        let page = PageToken::parse(PAGE_TOKEN).ok_or("page")?;
+        let bytes =
+            crate::video_source::synthetic_video_instance_as(stream, MPEG2_MP_ML, 12, monochrome)?;
+        let file = viewer
+            .insert_posted(bytes, None, None, Some(page))
+            .ok_or("post")?;
+        Ok(Fixture { viewer, file, page })
+    }
+
+    /// One want, answered by a decode in this process, F-242 Q1.
+    fn want_sample(f: &Fixture, sample: u32, issue: u64) -> Result<Vec<u8>, String> {
+        let want = VideoWant {
+            page: f.page,
+            file: f.file,
+            slot: 0,
+            issue,
+            sample,
+            epoch: 1,
+        };
+        ask(f, "/video-want", &tuple_headers(want), &[])
+    }
+
+    fn json(reply: &[u8]) -> Result<serde_json::Value, String> {
+        serde_json::from_slice(body(reply)?).map_err(|e| e.to_string())
+    }
+
+    /// F-242 Approach step 7, natively: an MPEG-2 file plays in the local
+    /// process. The source says the process produces its frames and keeps
+    /// its stream, each want decodes and holds the frame before it answers
+    /// a hit, and the page's draw of frame n is the same bytes whatever
+    /// order the frames were asked for in and whichever container carried
+    /// the stream. AC7's frame codes are step 8's, on the identity clips.
+    #[test]
+    fn mpeg2_plays_in_the_local_process_in_any_order_and_container() -> Result<(), String> {
+        let orders: [&[u32]; 2] = [
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            &[9, 2, 11, 0, 6, 3, 10, 1, 7, 4, 8, 5],
+        ];
+        let mut reference: Option<Vec<Vec<u8>>> = None;
+        for (index, (container, stream)) in MPEG2_CONTAINERS.iter().enumerate() {
+            let f = mpeg2_fixture(stream, false, index % 2 == 1)?;
+            let source = ask(&f, "/video-source", "", &[])?;
+            assert_eq!(
+                status(&source)?,
+                200,
+                "{}",
+                String::from_utf8_lossy(&source)
+            );
+            let facts = json(&source)?;
+            assert_eq!(
+                facts.pointer("/producer").and_then(|v| v.as_str()),
+                Some("native")
+            );
+            assert_eq!(
+                facts.pointer("/photometric").and_then(|v| v.as_str()),
+                Some("YBR_PARTIAL_420")
+            );
+            assert_eq!(
+                facts.pointer("/container").and_then(|v| v.as_str()),
+                Some(*container)
+            );
+            assert_eq!(
+                facts
+                    .pointer("/samples")
+                    .and_then(serde_json::Value::as_u64),
+                Some(12)
+            );
+            let stream_reply = ask(&f, "/video-stream", "", &[])?;
+            assert_eq!(status(&stream_reply)?, 400);
+            assert_eq!(
+                reply_header(&stream_reply, "X-Ocelli-Error"),
+                Some("video-producer")
+            );
+            let order = orders.get(index % 2).ok_or("order")?;
+            let mut drawn = vec![Vec::new(); 12];
+            for (issue, &sample) in (1_u64..).zip(order.iter()) {
+                let reply = want_sample(&f, sample, issue)?;
+                assert_eq!(status(&reply)?, 200, "{}", String::from_utf8_lossy(&reply));
+                assert_eq!(
+                    json(&reply)?.pointer("/hit"),
+                    Some(&serde_json::Value::Bool(true))
+                );
+                let preview = ask(
+                    &f,
+                    "/preview",
+                    &format!("X-Ocelli-Frame: {sample}\r\n"),
+                    &[],
+                )?;
+                assert_eq!(
+                    status(&preview)?,
+                    200,
+                    "{}",
+                    String::from_utf8_lossy(&preview)
+                );
+                *drawn
+                    .get_mut(usize::try_from(sample).map_err(|_| "sample")?)
+                    .ok_or("sample")? = body(&preview)?.to_vec();
+            }
+            // A held frame answers its next want without a decode.
+            let again = want_sample(&f, 4, 100)?;
+            assert_eq!(
+                json(&again)?.pointer("/hit"),
+                Some(&serde_json::Value::Bool(true))
+            );
+            assert_ne!(
+                drawn.first(),
+                drawn.get(5),
+                "the clip's frames are not distinct"
+            );
+            match &reference {
+                None => reference = Some(drawn),
+                Some(first) => assert_eq!(first, &drawn, "{container} drew different frames"),
+            }
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+        }
+        Ok(())
+    }
+
+    /// Plan item 5 through the route: a MONOCHROME2 MPEG-2 file is held as
+    /// its Y plane's stored values, so the readout at a pixel is the stored
+    /// Y sample there, and the source names its photometric for the page's
+    /// chroma-not-drawn sentence.
+    #[test]
+    fn a_monochrome2_mpeg2_file_reads_its_stored_y_values() -> Result<(), String> {
+        let f = mpeg2_fixture(MPEG2_GOP4, true, false)?;
+        let source = ask(&f, "/video-source", "", &[])?;
+        assert_eq!(
+            json(&source)?
+                .pointer("/photometric")
+                .and_then(|v| v.as_str()),
+            Some("MONOCHROME2")
+        );
+        // Lead ruling S3: the expected value is the colour file's own Y,
+        // the first plane of its I420 copy through the colour path, so the
+        // monochrome branch is not compared with itself.
+        let expected = crate::video_source::PreparedFolderVideo::prepare(
+            &crate::video_source::synthetic_video_instance_as(MPEG2_GOP4, MPEG2_MP_ML, 12, false)?,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let native = expected.mpeg2().ok_or("no session")?;
+        for (issue, sample) in (1_u64..).zip([5_u32, 0, 11]) {
+            let reply = want_sample(&f, sample, issue)?;
+            assert_eq!(status(&reply)?, 200, "{}", String::from_utf8_lossy(&reply));
+            let luma = native
+                .decode(sample, 64, 64, |bytes| {
+                    Ok::<_, crate::video_source::SourceError>(bytes.to_vec())
+                })
+                .map_err(|e| e.to_string())?;
+            // Pixel (row 10, column 20) is luma index 10 * 64 + 20.
+            let stored = f64::from(*luma.get(10 * 64 + 20).ok_or("luma")?);
+            let value = ask(
+                &f,
+                "/value",
+                &format!("X-Ocelli-Frame: {sample}\r\nX-Ocelli-Points: 20.5,10.5\r\n"),
+                &[],
+            )?;
+            assert_eq!(status(&value)?, 200, "{}", String::from_utf8_lossy(&value));
+            assert_eq!(
+                json(&value)?
+                    .pointer("/points/0/value")
+                    .and_then(serde_json::Value::as_f64),
+                Some(stored),
+                "{}",
+                String::from_utf8_lossy(&value)
+            );
+            let preview = ask(
+                &f,
+                "/preview",
+                &format!("X-Ocelli-Frame: {sample}\r\n"),
+                &[],
+            )?;
+            assert_eq!(
+                status(&preview)?,
+                200,
+                "{}",
+                String::from_utf8_lossy(&preview)
+            );
+        }
+        Ok(())
+    }
+
+    /// Lead ruling S4 through the routes: a 63 by 63 colour file is refused
+    /// at `/video-source`, and the MONOCHROME2 file of the same stream plays,
+    /// its bottom right visible sample the colour clip's Y at row 62,
+    /// column 62, because the coded frame is unchanged.
+    #[test]
+    fn an_odd_mpeg2_size_plays_only_as_monochrome2() -> Result<(), String> {
+        use crate::video_source::mpeg2_fixtures::with_size;
+        let odd = with_size(MPEG2_GOP4, 63, 63);
+        let colour = mpeg2_fixture(&odd, false, false)?;
+        let refused = ask(&colour, "/video-source", "", &[])?;
+        assert_eq!(status(&refused)?, 400);
+        assert_eq!(
+            reply_header(&refused, "X-Ocelli-Error"),
+            Some("video-mpeg2")
+        );
+        let mono = mpeg2_fixture(&odd, true, false)?;
+        assert_eq!(status(&ask(&mono, "/video-source", "", &[])?)?, 200);
+        let reply = want_sample(&mono, 7, 1)?;
+        assert_eq!(status(&reply)?, 200, "{}", String::from_utf8_lossy(&reply));
+        let full = crate::video_source::PreparedFolderVideo::prepare(
+            &crate::video_source::synthetic_video_instance(MPEG2_GOP4, MPEG2_MP_ML, 12)?,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let stored = full
+            .mpeg2()
+            .ok_or("no session")?
+            .decode(7, 64, 64, |bytes| {
+                Ok::<_, crate::video_source::SourceError>(bytes.get(62 * 64 + 62).copied())
+            })
+            .map_err(|e| e.to_string())?
+            .ok_or("luma")?;
+        let value = ask(
+            &mono,
+            "/value",
+            "X-Ocelli-Frame: 7\r\nX-Ocelli-Points: 62.5,62.5\r\n",
+            &[],
+        )?;
+        assert_eq!(status(&value)?, 200, "{}", String::from_utf8_lossy(&value));
+        assert_eq!(
+            json(&value)?
+                .pointer("/points/0/value")
+                .and_then(serde_json::Value::as_f64),
+            Some(f64::from(stored))
+        );
+        Ok(())
+    }
+
+    /// Lead ruling S1: a source this process decodes takes no planes from
+    /// the page. `/video-frame` refuses it as `video-producer` for a colour
+    /// and a MONOCHROME2 file, after the want has decoded and held the frame.
+    #[test]
+    fn a_natively_decoded_mpeg2_source_refuses_posted_planes() -> Result<(), String> {
+        for monochrome in [false, true] {
+            let f = mpeg2_fixture(MPEG2_GOP4, monochrome, false)?;
+            assert_eq!(status(&ask(&f, "/video-source", "", &[])?)?, 200);
+            let want = VideoWant {
+                page: f.page,
+                file: f.file,
+                slot: 0,
+                issue: 1,
+                sample: 2,
+                epoch: 1,
+            };
+            assert_eq!(status(&want_sample(&f, 2, 1)?)?, 200);
+            let reply = upload(&f, want, &planes(&f, want, 1)?)?;
+            assert_eq!(status(&reply)?, 400, "{}", String::from_utf8_lossy(&reply));
+            assert_eq!(
+                reply_header(&reply, "X-Ocelli-Error"),
+                Some("video-producer")
+            );
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+        }
+        Ok(())
+    }
+
+    /// The held frame of an MPEG-2 source has one kind: converted RGB for a
+    /// colour file and the packed Y plane for a MONOCHROME2 file. A frame of
+    /// the other kind is refused at commit, M4 and M4b of review pass 1.
+    #[test]
+    fn an_mpeg2_held_frame_must_be_the_kind_its_photometric_draws() -> Result<(), String> {
+        for monochrome in [false, true] {
+            let f = mpeg2_fixture(MPEG2_GOP4, monochrome, false)?;
+            assert_eq!(status(&ask(&f, "/video-source", "", &[])?)?, 200);
+            let want = VideoWant {
+                page: f.page,
+                file: f.file,
+                slot: 0,
+                issue: 1,
+                sample: 3,
+                epoch: 1,
+            };
+            assert_eq!(status(&want_sample(&f, 3, 1)?)?, 200);
+            let lease = f
+                .viewer
+                .video_frame_source(want)
+                .map_err(|e| format!("{e:?}"))?;
+            let packed = crate::preview::held_from_video_luma(
+                lease.metadata_part10(),
+                3,
+                12,
+                64,
+                64,
+                vec![16; 64 * 64],
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let converted = crate::preview::HeldFrame::converted(crate::preview::ConvertedFrame {
+                index: 3,
+                frames: 12,
+                width: 64,
+                height: 64,
+                rgb: vec![ocelli_pixel::Rgb::BLACK; 64 * 64],
+                source_icc: false,
+                facts: Err(crate::preview::PreviewError::Frame),
+                calibration: Err(crate::preview::PreviewError::Frame),
+            })
+            .map_err(|e| format!("{e:?}"))?;
+            let (wrong, right) = if monochrome {
+                (converted, packed)
+            } else {
+                (packed, converted)
+            };
+            let counter = f.viewer.inflight_counter();
+            assert!(
+                f.viewer
+                    .commit_video_frame(
+                        want,
+                        &lease,
+                        InflightCharge::empty(Arc::clone(&counter)),
+                        wrong
+                    )
+                    .is_err(),
+                "a frame of the other kind was held, monochrome {monochrome}"
+            );
+            assert!(
+                f.viewer
+                    .commit_video_frame(want, &lease, InflightCharge::empty(counter), right)
+                    .is_ok(),
+                "the frame of its own kind was refused, monochrome {monochrome}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The readout `/value` gives at row 0, column 16 of sample 0 of
+    /// `mpeg2_gop4`, whose stored Y, Cb and Cr there the test reads from the
+    /// codec's own I420 copy and pins.
+    fn mpeg2_rgb_at(stream: &[u8]) -> Result<[f64; 3], String> {
+        let source = crate::video_source::PreparedFolderVideo::prepare(
+            &crate::video_source::synthetic_video_instance(stream, MPEG2_MP_ML, 12)?,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let ybr = source
+            .mpeg2()
+            .ok_or("no session")?
+            .decode(0, 64, 64, |bytes| {
+                // Luma at 0 * 64 + 16, chroma at 0 * 32 + 8 in each plane.
+                Ok::<_, crate::video_source::SourceError>([
+                    bytes.get(16).copied(),
+                    bytes.get(4_096 + 8).copied(),
+                    bytes.get(5_120 + 8).copied(),
+                ])
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            ybr,
+            [Some(156), Some(58), Some(24)],
+            "the clip's sample moved"
+        );
+        let f = mpeg2_fixture(stream, false, false)?;
+        assert_eq!(status(&ask(&f, "/video-source", "", &[])?)?, 200);
+        assert_eq!(status(&want_sample(&f, 0, 1)?)?, 200);
+        let value = ask(
+            &f,
+            "/value",
+            "X-Ocelli-Frame: 0\r\nX-Ocelli-Points: 16.5,0.5\r\n",
+            &[],
+        )?;
+        assert_eq!(status(&value)?, 200, "{}", String::from_utf8_lossy(&value));
+        let value = json(&value)?;
+        let mut rgb = [0.0; 3];
+        for (channel, slot) in rgb.iter_mut().enumerate() {
+            *slot = value
+                .pointer(&format!("/points/0/rgb/{channel}"))
+                .and_then(serde_json::Value::as_f64)
+                .ok_or("rgb")?;
+        }
+        Ok(rgb)
+    }
+
+    /// Lead ruling S2: the matrix and the chroma order, pinned by hand.
+    ///
+    /// H.262 (02/2000) 6.3.6 quantises Y = 219 E'Y + 16, Cb = 224 E'PB + 128
+    /// and Cr = 224 E'PR + 128, so the stored 156, 58 and 24 are E'Y = 140 /
+    /// 219, E'PB = -70 / 224 and E'PR = -104 / 224. Solving Table 6-9's
+    /// three forward equations for E'R, E'G and E'B, and scaling by 255:
+    ///
+    /// - matrix 1, BT.709, E'Y = 0.7154 E'G + 0.0721 E'B + 0.2125 E'R,
+    ///   E'PB = -0.386 E'G + 0.500 E'B - 0.115 E'R and E'PR = -0.454 E'G -
+    ///   0.046 E'B + 0.500 E'R, gives R -23.531, G 233.309, B 15.327.
+    /// - no description, PS3.3's BT.601 by plan item 4, Table 6-9's 5 and 6,
+    ///   E'Y = 0.587 E'G + 0.114 E'B + 0.299 E'R, E'PB = -0.331 E'G + 0.500
+    ///   E'B - 0.169 E'R and E'PR = -0.419 E'G - 0.081 E'B + 0.500 E'R,
+    ///   gives R -2.862, G 274.954, B 21.677.
+    ///
+    /// Table 6-9 prints its chroma rows to three decimals, and the build's
+    /// matrices are H.273's for BT.709 and PS3.3's for BT.601, so the two
+    /// differ by at most 0.1814 of 255 at this pixel, measured divergence
+    /// under D14. The 0.25 tolerance admits that and nothing near the
+    /// other matrix, 20 or more apart, or swapped chroma.
+    #[test]
+    fn mpeg2_rgb_follows_the_stream_matrix_by_hand() -> Result<(), String> {
+        use crate::video_source::mpeg2_fixtures::{
+            M2V, with_display_matrix, without_display_extension,
+        };
+        let cases: [(&str, Vec<u8>, [f64; 3]); 2] = [
+            (
+                "BT.709",
+                with_display_matrix(M2V, 1),
+                [-23.531, 233.309, 15.327],
+            ),
+            (
+                "BT.601, no description",
+                without_display_extension(M2V),
+                [-2.862, 274.954, 21.677],
+            ),
+        ];
+        for (name, stream, expected) in cases {
+            let rgb = mpeg2_rgb_at(&stream)?;
+            for (channel, (got, want)) in rgb.iter().zip(expected).enumerate() {
+                assert!(
+                    (got - want).abs() <= 0.25,
+                    "{name} channel {channel}: {got} for {want}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Review pass 2's smell, through the route: an MPEG-2 source's facts
+    /// name the stream as the colour source, never the container box. The
+    /// committed MP4's stream says matrix 6, so its facts carry the
+    /// stream's own description and the page reads BT.601 and the studio
+    /// range from the stream. With the display extension stripped, the rule
+    /// chooses nothing, so the facts carry no colour and the page names the
+    /// PS3.3 default the stream's silence gives, never ColrBox.
+    #[test]
+    fn mpeg2_facts_name_the_stream_as_the_colour_source() -> Result<(), String> {
+        use crate::video_source::mpeg2_fixtures::without_display_extension;
+        let f = mpeg2_fixture(MPEG2_MP4, false, false)?;
+        let reply = ask(&f, "/video-source", "", &[])?;
+        assert_eq!(status(&reply)?, 200, "{}", String::from_utf8_lossy(&reply));
+        let facts = json(&reply)?;
+        assert_eq!(
+            facts
+                .pointer("/colour/codePointSource")
+                .and_then(|v| v.as_str()),
+            Some("SequenceDisplayExtension")
+        );
+        assert_eq!(
+            facts
+                .pointer("/colour/rangeSource")
+                .and_then(|v| v.as_str()),
+            Some("SequenceDisplayExtension")
+        );
+        assert_eq!(
+            facts
+                .pointer("/colour/matrixCoefficients")
+                .and_then(serde_json::Value::as_u64),
+            Some(6)
+        );
+        assert_eq!(
+            facts
+                .pointer("/colour/fullRange")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        let bare = mpeg2_fixture(&without_display_extension(MPEG2_MP4), false, false)?;
+        let reply = ask(&bare, "/video-source", "", &[])?;
+        assert_eq!(status(&reply)?, 200, "{}", String::from_utf8_lossy(&reply));
+        assert_eq!(
+            json(&reply)?.pointer("/colour"),
+            Some(&serde_json::Value::Null)
+        );
+        assert!(
+            !String::from_utf8_lossy(body(&reply)?).contains("ColrBox"),
+            "the facts name the container box"
+        );
+        Ok(())
+    }
+
+    /// AC10 through the route: a corrupt slice refuses its frame by name,
+    /// holds nothing for it, and every frame held before it stays held.
+    #[test]
+    fn a_corrupt_mpeg2_slice_is_refused_by_name_and_keeps_held_frames() -> Result<(), String> {
+        let mut stream = MPEG2_GOP4.to_vec();
+        let pictures: Vec<usize> = stream
+            .windows(4)
+            .enumerate()
+            .filter(|(_, bytes)| *bytes == [0, 0, 1, 0])
+            .map(|(at, _)| at)
+            .collect();
+        let last = *pictures.last().ok_or("pictures")?;
+        let slice = stream
+            .windows(4)
+            .skip(last)
+            .position(|bytes| bytes == [0, 0, 1, 1])
+            .ok_or("slice")?
+            + last;
+        for byte in stream.get_mut(slice + 6..slice + 14).ok_or("slice bytes")? {
+            *byte = 0xFF;
+        }
+        let f = mpeg2_fixture(&stream, false, false)?;
+        assert_eq!(status(&ask(&f, "/video-source", "", &[])?)?, 200);
+        let mut refused = Vec::new();
+        let mut held = Vec::new();
+        for (issue, sample) in (1_u64..).zip(0_u32..12) {
+            let reply = want_sample(&f, sample, issue)?;
+            match status(&reply)? {
+                200 => held.push(sample),
+                400 => {
+                    assert_eq!(reply_header(&reply, "X-Ocelli-Error"), Some("video-mpeg2"));
+                    assert!(reply_header(&reply, "X-Ocelli-Video-Reason").is_some());
+                    assert_eq!(body(&reply)?, b"the folder video request was refused");
+                    let preview = ask(
+                        &f,
+                        "/preview",
+                        &format!("X-Ocelli-Frame: {sample}\r\n"),
+                        &[],
+                    )?;
+                    assert_ne!(status(&preview)?, 200, "a refused frame was drawn");
+                    refused.push(sample);
+                }
+                other => return Err(format!("sample {sample} gave {other}")),
+            }
+        }
+        assert!(!refused.is_empty(), "the corrupt slice decoded");
+        assert!(
+            !held.is_empty(),
+            "no frame before the corrupt slice decoded"
+        );
+        for (issue, &sample) in (200_u64..).zip(&held) {
+            let reply = want_sample(&f, sample, issue)?;
+            assert_eq!(
+                json(&reply)?.pointer("/hit"),
+                Some(&serde_json::Value::Bool(true))
+            );
+        }
+        assert_eq!(f.viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+
+    fn ordinary_rgb_instance() -> Result<Vec<u8>, String> {
+        use dicom_core::{DataElement, Tag, VR, value::PrimitiveValue};
+        let palette = crate::colour::palette_admission_fixture(false)?;
+        let mut object = ocelli_dicom::parse_part10(&palette)
+            .map_err(|e| e.to_string())?
+            .into_object();
+        object.put(DataElement::new(
+            Tag(0x0028, 0x0002),
+            VR::US,
+            PrimitiveValue::from(3_u16),
+        ));
+        object.put(DataElement::new(
+            Tag(0x0028, 0x0006),
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        object.put(DataElement::new(
+            Tag(0x0028, 0x0004),
+            VR::CS,
+            PrimitiveValue::from("RGB"),
+        ));
+        object.put(DataElement::new(
+            Tag(0x7fe0, 0x0010),
+            VR::OB,
+            PrimitiveValue::from(vec![10_u8, 20, 30, 200, 100, 50]),
+        ));
+        let mut rgb = Vec::new();
+        object.write_all(&mut rgb).map_err(|e| e.to_string())?;
+        Ok(rgb)
+    }
+
+    #[test]
+    fn ordinary_images_are_distinct_from_malformed_genuine_video_before_fallback()
+    -> Result<(), String> {
+        let rgb = ordinary_rgb_instance()?;
+        let mono = crate::synthetic::slice(0).ok_or("ordinary mono fixture")?;
+        for (bytes, expected_rgb) in [(mono, false), (rgb, true)] {
+            let f = fixture(8, 1024 * 1024, false)?;
+            let file = f
+                .viewer
+                .insert_posted(bytes, None, None, Some(f.page))
+                .ok_or("ordinary post")?;
+            // The ordinary image must be the sole live owner of this page.
+            // Otherwise the fixture video could mask a lost page association.
+            f.viewer.forget(&[f.file]);
+            assert_eq!(f.viewer.memory_census().files, 1);
+            assert_eq!(f.viewer.memory_census().frames, 0);
+            let ordinary = Fixture {
+                viewer: Arc::clone(&f.viewer),
+                file,
+                page: f.page,
+            };
+            let original = f.viewer.file_bytes(file).ok_or("ordinary bytes")?;
+            let before = f.viewer.memory_census();
+            let reply = ask(&ordinary, "/video-source", "", &[])?;
+            assert_eq!(status(&reply)?, 400);
+            assert!(
+                String::from_utf8_lossy(&reply).contains("X-Ocelli-Error: video-not-video\r\n")
+            );
+            assert_eq!(body(&reply)?, b"the folder video request was refused");
+            let still_live = f
+                .viewer
+                .file_bytes(file)
+                .ok_or("ordinary bytes disappeared")?;
+            assert!(Arc::ptr_eq(&original, &still_live));
+            assert_eq!(f.viewer.memory_census().pressure.used, before.pressure.used);
+            assert_eq!(f.viewer.memory_census().files, before.files);
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+            let release = ask(
+                &ordinary,
+                "/video-release",
+                "X-Ocelli-Video-Slot: 0\r\nX-Ocelli-Video-Issue: 1\r\n",
+                &[],
+            )?;
+            assert_eq!(status(&release)?, 200, "ordinary page ownership was lost");
+            let mut session = session(&f.viewer)?;
+            session
+                .client
+                .write_all(headers(&ordinary, "/preview", 0, "").as_bytes())
+                .map_err(|e| e.to_string())?;
+            let preview = finish_with_decodes(session, 1)?;
+            assert_eq!(
+                status(&preview)?,
+                200,
+                "ordinary image preview policy changed"
+            );
+            if expected_rgb {
+                assert_eq!(body(&preview)?, &[10, 20, 30, 200, 100, 50]);
+            }
+        }
+        let f = fixture(8, 1024 * 1024, false)?;
+        let mut broken = synthetic_video_instance(MP4, "1.2.840.10008.1.2.4.102", 2)?;
+        let needle = [0x28, 0, 2, 0, b'U', b'S', 2, 0];
+        let offset = broken
+            .windows(8)
+            .position(|bytes| bytes == needle)
+            .ok_or("video sample declaration")?
+            + 8;
+        broken
+            .get_mut(offset..offset + 2)
+            .ok_or("video declaration bytes")?
+            .copy_from_slice(&1_u16.to_le_bytes());
+        let file = f
+            .viewer
+            .insert_posted(broken, None, None, Some(f.page))
+            .ok_or("broken video post")?;
+        let target = Fixture {
+            viewer: Arc::clone(&f.viewer),
+            file,
+            page: f.page,
+        };
+        let original = f.viewer.file_bytes(file).ok_or("broken video bytes")?;
+        let reply = ask(&target, "/video-source", "", &[])?;
+        assert_eq!(status(&reply)?, 400);
+        assert!(String::from_utf8_lossy(&reply).contains("X-Ocelli-Error: video-instance\r\n"));
+        assert!(!String::from_utf8_lossy(&reply).contains("video-not-video"));
+        assert!(Arc::ptr_eq(
+            &original,
+            &f.viewer
+                .file_bytes(file)
+                .ok_or("broken video disappeared")?
+        ));
+        assert_eq!(f.viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+    fn post_original_body(
+        f: &Fixture,
+        path: &str,
+        bytes: &[u8],
+        image_decodes: u64,
+    ) -> Result<Vec<u8>, String> {
+        let mut session = session(&f.viewer)?;
+        let header = format!(
+            "POST {path} HTTP/1.1\r\nHost: local\r\nConnection: close\r\nX-Ocelli-Page: {}\r\nContent-Length: {}\r\n\r\n",
+            f.page.header_value(),
+            bytes.len()
+        );
+        session
+            .client
+            .write_all(header.as_bytes())
+            .map_err(|e| e.to_string())?;
+        session.client.write_all(bytes).map_err(|e| e.to_string())?;
+        finish_with_decodes(session, image_decodes)
+    }
+    fn reply_header<'a>(reply: &'a [u8], name: &str) -> Option<&'a str> {
+        let text = std::str::from_utf8(reply).ok()?;
+        text.split("\r\n").find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    #[test]
+    fn native_c4_scan_classifies_existing_resolved_syntax_even_when_unheld() -> Result<(), String> {
+        let mono = crate::synthetic::slice(0).ok_or("mono")?;
+        let rgb = ordinary_rgb_instance()?;
+        let video = synthetic_video_instance(MP4, "1.2.840.10008.1.2.4.102", 2)?;
+        let malformed =
+            synthetic_video_instance(b"not a container ", "1.2.840.10008.1.2.4.102", 2)?;
+        let mut malformed_declaration = video.clone();
+        let pattern = [0x28, 0, 2, 0, b'U', b'S', 2, 0];
+        let offset = malformed_declaration
+            .windows(8)
+            .position(|bytes| bytes == pattern)
+            .ok_or("video declaration")?
+            + 8;
+        malformed_declaration
+            .get_mut(offset..offset + 2)
+            .ok_or("video declaration value")?
+            .copy_from_slice(&1_u16.to_le_bytes());
+        let mpeg = synthetic_video_instance(b"not MPEG2 ", "1.2.840.10008.1.2.4.100", 2)?;
+        let hevc = synthetic_video_instance(TEN, "1.2.840.10008.1.2.4.107", 2)?;
+        for budget in [0, 1024 * 1024] {
+            let f = Fixture {
+                viewer: Arc::new(Viewer::new(ViewerConfig {
+                    cache_bytes: budget,
+                })),
+                file: FileId {
+                    generation: 0,
+                    serial: 0,
+                },
+                page: PageToken::parse(PAGE_TOKEN).ok_or("page")?,
+            };
+            for (bytes, is_video) in [
+                (&mono, false),
+                (&rgb, false),
+                (&video, true),
+                (&malformed, true),
+                (&malformed_declaration, true),
+                (&mpeg, true),
+                (&hevc, true),
+            ] {
+                let reply = post_original_body(&f, "/file", bytes, 0)?;
+                assert_eq!(status(&reply)?, 200);
+                let info: serde_json::Value =
+                    serde_json::from_slice(body(&reply)?).map_err(|e| e.to_string())?;
+                assert_eq!(
+                    info.get("videoTransferSyntax"),
+                    Some(&serde_json::Value::Bool(is_video))
+                );
+                assert_eq!(
+                    reply_header(&reply, "X-Ocelli-Held"),
+                    Some(if budget == 0 { "0" } else { "1" })
+                );
+                assert_eq!(reply_header(&reply, "X-Ocelli-File").is_some(), budget != 0);
+                let direct = post_original_body(&f, "/inspect", bytes, 0)?;
+                assert_eq!(status(&direct)?, 200);
+                let direct: serde_json::Value =
+                    serde_json::from_slice(body(&direct)?).map_err(|e| e.to_string())?;
+                assert_eq!(
+                    direct.get("videoTransferSyntax"),
+                    Some(&serde_json::Value::Bool(is_video))
+                );
+                if budget == 0 && !is_video {
+                    assert_eq!(
+                        status(&post_original_body(&f, "/preview", bytes, 1)?)?,
+                        200,
+                        "ordinary held0 body fallback changed"
+                    );
+                }
+            }
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_c4_prepared_metadata_keeps_live_identity_and_declared_frame_policy()
+    -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        let original = f.viewer.file_bytes(f.file).ok_or("original")?;
+        let conformance = ask(&f, "/conformance", "", &[])?;
+        assert_eq!(status(&conformance)?, 200);
+        for path in ["/headers", "/inspect"] {
+            assert_eq!(status(&ask(&f, path, "", &[])?)?, 200);
+        }
+        prepare(&f)?;
+        let source = f
+            .viewer
+            .prepare_video_source(f.file, f.page)
+            .map_err(|e| format!("{e:?}"))?;
+        let wanted = tuple(&f, 0, 1);
+        reserve(&f, wanted)?;
+        let baseline = f.viewer.memory_census();
+        assert!(
+            f.viewer.file_bytes(f.file).is_none(),
+            "general original-file API changed"
+        );
+        let headers = ask(&f, "/headers", "", &[])?;
+        assert_eq!(status(&headers)?, 200);
+        let text = String::from_utf8_lossy(body(&headers)?);
+        assert!(text.contains("1.2.840.10008.1.2.4.102"));
+        assert!(
+            !text.contains("7FE0,0010")
+                && !text.contains("7FE0,0008")
+                && !text.contains("7FE0,0009")
+        );
+        let inspection = ask(&f, "/inspect", "", &[])?;
+        assert_eq!(status(&inspection)?, 200);
+        let info: serde_json::Value =
+            serde_json::from_slice(body(&inspection)?).map_err(|e| e.to_string())?;
+        assert_eq!(
+            info.get("videoTransferSyntax"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            info.get("frames").and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+        assert!(source.table().samples().len() > 2);
+        assert_eq!(
+            status(&ask(&f, "/inspect", "X-Ocelli-Frame: 2\r\n", &[])?)?,
+            400,
+            "metadata declaration bound was replaced by table count"
+        );
+        assert_eq!(f.viewer.memory_census().files, 1);
+        assert_eq!(
+            f.viewer.memory_census().pressure.used,
+            baseline.pressure.used
+        );
+        assert_eq!(f.viewer.memory_census().inflight, baseline.inflight);
+        assert!(
+            f.viewer.video_frame_is_current(wanted, &source),
+            "metadata read replaced live source identity"
+        );
+        // Conformance keeps its original-file contract. The page's truthful
+        // browser-File body retry is separate from source metadata and /file.
+        assert_eq!(status(&ask(&f, "/conformance", "", &[])?)?, 410);
+        let retried = post_original_body(&f, "/conformance", original.as_slice(), 0)?;
+        assert_eq!(status(&retried)?, 200);
+        assert_eq!(body(&retried)?, body(&conformance)?);
+        assert!(f.viewer.video_frame_is_current(wanted, &source));
+        assert_eq!(f.viewer.memory_census().files, 1);
+        drop(source);
+        assert_eq!(f.viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn native_c4_metadata_reader_owns_its_charge_after_forget_or_eviction_but_never_authority()
+    -> Result<(), String> {
+        for forget in [false, true] {
+            let f = fixture(8, 1024 * 1024, false)?;
+            prepare(&f)?;
+            let cost = f.viewer.memory_census().pressure.used;
+            let reader = f
+                .viewer
+                .metadata_reader(f.file)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("reader")?;
+            let second = f
+                .viewer
+                .metadata_reader(f.file)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("second reader")?;
+            assert_eq!(
+                reader.bytes().as_ptr(),
+                second.bytes().as_ptr(),
+                "metadata bytes were cloned"
+            );
+            assert_eq!(f.viewer.memory_census().inflight, 2 * cost);
+            drop(second);
+            if forget {
+                f.viewer.forget(&[f.file]);
+            } else {
+                f.viewer.insert_file(vec![0; 1024 * 1024]);
+            }
+            assert_eq!(f.viewer.memory_census().inflight, cost);
+            let info = inspect_json(reader.bytes(), 0).map_err(|e| e.to_string())?;
+            assert!(info.contains("\"videoTransferSyntax\":true"));
+            for path in ["/headers", "/inspect"] {
+                assert_eq!(status(&ask(&f, path, "", &[])?)?, 410);
+            }
+            assert!(
+                f.viewer
+                    .metadata_reader(f.file)
+                    .map_err(|e| format!("{e:?}"))?
+                    .is_none()
+            );
+            assert_eq!(f.viewer.memory_census().inflight, cost);
+            drop(reader);
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_c4_surviving_converted_frame_is_not_metadata_source_authority() -> Result<(), String>
+    {
+        let f = fixture(8, 1024 * 1024, false)?;
+        prepare(&f)?;
+        let source_cost = f.viewer.memory_census().pressure.used;
+        let wanted = tuple(&f, 0, 1);
+        reserve(&f, wanted)?;
+        assert_eq!(status(&upload(&f, wanted, &planes(&f, wanted, 1)?)?)?, 200);
+        let frame_cost = f
+            .viewer
+            .memory_census()
+            .pressure
+            .used
+            .checked_sub(source_cost)
+            .ok_or("frame cost")?;
+        f.viewer.insert_file(vec![0; 1024 * 1024 - frame_cost]);
+        assert!(matches!(
+            f.viewer.preview_source(f.file, wanted.sample),
+            PreviewSource::Hit(_)
+        ));
+        assert!(
+            f.viewer
+                .metadata_reader(f.file)
+                .map_err(|e| format!("{e:?}"))?
+                .is_none()
+        );
+        for path in ["/headers", "/inspect"] {
+            assert_eq!(status(&ask(&f, path, "", &[])?)?, 410);
+        }
+        assert_eq!(f.viewer.memory_census().inflight, 0);
+        Ok(())
+    }
+    #[test]
+    fn native_matrix_refusal_keeps_the_actual_numeric_colour_fact() -> Result<(), String> {
+        let original =
+            include_bytes!("../../../crates/ocelli-codec/tests/fixtures/video/h264_colr.mp4");
+        let marker = original
+            .windows(4)
+            .position(|bytes| bytes == b"nclx")
+            .ok_or("nclx fixture")?;
+        for matrix in [1_u16, 2, 5, 6, 9, 65535] {
+            let mut stream = original.to_vec();
+            stream
+                .get_mut(marker + 8..marker + 10)
+                .ok_or("matrix field")?
+                .copy_from_slice(&matrix.to_be_bytes());
+            let table = ocelli_codec::video::demux(&stream, ocelli_codec::video::VideoCodec::H264)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(
+                table
+                    .codec_config()
+                    .colour
+                    .ok_or("colour")?
+                    .matrix_coefficients,
+                matrix
+            );
+            let file = synthetic_video_instance(&stream, "1.2.840.10008.1.2.4.102", 2)?;
+            let f = Fixture {
+                viewer: Arc::new(Viewer::new(ViewerConfig {
+                    cache_bytes: 1024 * 1024,
+                })),
+                file: FileId {
+                    generation: 0,
+                    serial: 0,
+                },
+                page: PageToken::parse(PAGE_TOKEN).ok_or("page")?,
+            };
+            let id = f
+                .viewer
+                .insert_posted(file, None, None, Some(f.page))
+                .ok_or("fixture admission")?;
+            let f = Fixture { file: id, ..f };
+            let reply = ask(&f, "/video-source", "", &[])?;
+            if matches!(matrix, 1 | 2 | 5 | 6) {
+                assert_eq!(status(&reply)?, 200);
+                assert_eq!(reply_header(&reply, "X-Ocelli-Video-Matrix"), None);
+            } else {
+                assert_eq!(status(&reply)?, 400);
+                assert_eq!(reply_header(&reply, "X-Ocelli-Error"), Some("video-colour"));
+                assert_eq!(
+                    reply_header(&reply, "X-Ocelli-Video-Matrix"),
+                    Some(matrix.to_string().as_str())
+                );
+                assert_eq!(
+                    body(&reply)?,
+                    format!("matrix_coefficients {matrix} is unsupported").as_bytes()
+                );
+            }
+            assert_eq!(f.viewer.memory_census().inflight, 0);
+        }
+        Ok(())
+    }
+
+    /// A minimal Part 10 instance. With `out_of_order` the data set writes
+    /// (0010,0010) before (0008,0080), which PS3.5 7.1 forbids and F-249's
+    /// parsed walk names, so a comparison over it is Incomplete. Without it
+    /// the elements ascend, as the success case needs.
+    fn compare_instance(out_of_order: bool) -> Result<Vec<u8>, String> {
+        fn element(
+            tag: (u16, u16),
+            vr: &[u8; 2],
+            value: &[u8],
+            long: bool,
+        ) -> Result<Vec<u8>, String> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&tag.0.to_le_bytes());
+            out.extend_from_slice(&tag.1.to_le_bytes());
+            out.extend_from_slice(vr);
+            if long {
+                out.extend_from_slice(&[0, 0]);
+                out.extend_from_slice(
+                    &u32::try_from(value.len())
+                        .map_err(|_| "fixture length")?
+                        .to_le_bytes(),
+                );
+            } else {
+                out.extend_from_slice(
+                    &u16::try_from(value.len())
+                        .map_err(|_| "fixture length")?
+                        .to_le_bytes(),
+                );
+            }
+            out.extend_from_slice(value);
+            Ok(out)
+        }
+        fn padded(text: &str, pad: u8) -> Vec<u8> {
+            let mut text = text.as_bytes().to_vec();
+            if !text.len().is_multiple_of(2) {
+                text.push(pad);
+            }
+            text
+        }
+        let mut meta = element((2, 1), b"OB", &[0, 1], true)?;
+        for (tag, value) in [
+            ((2, 2), "1.2.840.10008.5.1.4.1.1.7"),
+            ((2, 3), "2.25.241001"),
+            ((2, 0x10), "1.2.840.10008.1.2.1"),
+            ((2, 0x12), "2.25.241"),
+        ] {
+            meta.extend(element(tag, b"UI", &padded(value, 0), false)?);
+        }
+        let mut bytes = vec![0_u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        bytes.extend(element(
+            (2, 0),
+            b"UL",
+            &u32::try_from(meta.len())
+                .map_err(|_| "meta length")?
+                .to_le_bytes(),
+            false,
+        )?);
+        bytes.extend(meta);
+        bytes.extend(element(
+            (0x08, 0x16),
+            b"UI",
+            &padded("1.2.840.10008.5.1.4.1.1.7", 0),
+            false,
+        )?);
+        bytes.extend(element(
+            (0x08, 0x18),
+            b"UI",
+            &padded("2.25.241001", 0),
+            false,
+        )?);
+        let name = element((0x10, 0x10), b"PN", &padded("A^B", b' '), false)?;
+        let institution = element((0x08, 0x80), b"LO", &padded("C", b' '), false)?;
+        if out_of_order {
+            bytes.extend(name);
+            bytes.extend(institution);
+        } else {
+            bytes.extend(institution);
+            bytes.extend(name);
+        }
+        Ok(bytes)
+    }
+
+    /// `compare_instance(false)` with a 16-byte native OB Pixel Data last,
+    /// long form, so the instance stays in ascending tag order.
+    fn compare_pixel_instance() -> Result<Vec<u8>, String> {
+        let mut bytes = compare_instance(false)?;
+        bytes.extend_from_slice(&0x7FE0_u16.to_le_bytes());
+        bytes.extend_from_slice(&0x0010_u16.to_le_bytes());
+        bytes.extend_from_slice(b"OB");
+        bytes.extend_from_slice(&[0, 0]);
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&[0_u8; 16]);
+        Ok(bytes)
+    }
+
+    fn compare_body(a: FileId, b: FileId) -> String {
+        format!(
+            "{{\"a\":\"{}\",\"b\":\"{}\"}}",
+            a.header_value(),
+            b.header_value()
+        )
+    }
+
+    /// One request written exactly as given, so a test controls every
+    /// header, the absent X-Ocelli-File header included.
+    fn ask_raw(f: &Fixture, head: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        let mut session = session(&f.viewer)?;
+        session
+            .client
+            .write_all(head.as_bytes())
+            .map_err(|e| e.to_string())?;
+        session.client.write_all(body).map_err(|e| e.to_string())?;
+        finish(session)
+    }
+
+    /// A compare request with no X-Ocelli-File header, the shape the page
+    /// sends, because the two ids travel in the body.
+    fn ask_compare_without_file_header(f: &Fixture, body: &[u8]) -> Result<Vec<u8>, String> {
+        let head = format!(
+            "POST /metadata/compare HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: {}\r\nX-Ocelli-Page: {}\r\n\r\n",
+            body.len(),
+            f.page.header_value()
+        );
+        ask_raw(f, &head, body)
+    }
+
+    fn rows_of_reply(reply: &[u8]) -> Result<Vec<serde_json::Value>, String> {
+        let rows: serde_json::Value =
+            serde_json::from_slice(body(reply)?).map_err(|e| e.to_string())?;
+        rows.as_array()
+            .cloned()
+            .ok_or_else(|| "the compare reply is the row array".to_owned())
+    }
+
+    #[test]
+    fn compare_route_serves_the_row_json_for_two_held_files() -> Result<(), String> {
+        // The video fixture's own instance writes its elements out of order,
+        // which F-249 names, so both sides here are conforming instances.
+        let f = fixture(8, 1024 * 1024, false)?;
+        let first = f
+            .viewer
+            .insert_posted(compare_instance(false)?, None, None, Some(f.page))
+            .ok_or("first post")?;
+        let second = f
+            .viewer
+            .insert_posted(compare_instance(false)?, None, None, Some(f.page))
+            .ok_or("second post")?;
+        let before = f.viewer.memory_census().inflight;
+        let wanted = compare_body(first, second);
+        let reply = ask_compare_without_file_header(&f, wanted.as_bytes())?;
+        assert_eq!(status(&reply)?, 200);
+        assert_eq!(
+            reply_header(&reply, "Content-Type"),
+            Some("application/json; charset=utf-8")
+        );
+        // Two identical conforming instances: the four data set elements,
+        // in ascending tag order, every one equal.
+        let rows = rows_of_reply(&reply)?;
+        let tags: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row.get("tag").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(
+            tags,
+            ["(0008,0016)", "(0008,0018)", "(0008,0080)", "(0010,0010)"]
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.get("result").and_then(serde_json::Value::as_str) == Some("equal"))
+        );
+        // No reader and no request body charge outlives the reply, so the
+        // census is back where it started. It cannot observe where a pooled
+        // body's bytes are freed, which no census records.
+        assert_eq!(f.viewer.memory_census().inflight, before);
+        Ok(())
+    }
+
+    /// The Pixel Data rows of a compare reply, by the three pixel tags.
+    /// Encapsulated Pixel Data Value Total Length (7FE0,0003) survives a
+    /// source's stripping as an ordinary element and is not among them.
+    fn pixel_rows(rows: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        rows.iter()
+            .filter(|row| {
+                row.get("tag")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|tag| matches!(tag, "(7FE0,0008)" | "(7FE0,0009)" | "(7FE0,0010)"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compare_route_refuses_an_out_of_order_video_before_and_after_prepare() -> Result<(), String>
+    {
+        // The fixture's video instance writes (0028,0004) after (0028,0103),
+        // so its parse is flagged out of order and F-249's walk names it.
+        // Preparing it rewrites the metadata in tag order, and the flag the
+        // preparation recorded keeps the same id refused, in either order.
+        let f = fixture(8, 1024 * 1024, false)?;
+        let other = f
+            .viewer
+            .insert_posted(compare_pixel_instance()?, None, None, Some(f.page))
+            .ok_or("second post")?;
+        // A side that is not Part 10 is refused by the parse first, so the
+        // video paired with it answers not-part10, before and after prepare.
+        let broken = f
+            .viewer
+            .insert_posted(b"not a part 10 file".to_vec(), None, None, Some(f.page))
+            .ok_or("broken post")?;
+        let sentence = "the comparison is incomplete, so no rows are reported".as_bytes();
+        let refused = |f: &Fixture| -> Result<(), String> {
+            for wanted in [compare_body(f.file, other), compare_body(other, f.file)] {
+                let reply = ask(f, "/metadata/compare", "", wanted.as_bytes())?;
+                assert_eq!(status(&reply)?, 400);
+                assert_eq!(
+                    reply_header(&reply, "X-Ocelli-Error"),
+                    Some("compare-incomplete")
+                );
+                assert_eq!(body(&reply)?, sentence);
+            }
+            for wanted in [compare_body(f.file, broken), compare_body(broken, f.file)] {
+                let reply = ask(f, "/metadata/compare", "", wanted.as_bytes())?;
+                assert_eq!(status(&reply)?, 400);
+                assert_eq!(reply_header(&reply, "X-Ocelli-Error"), Some("not-part10"));
+            }
+            Ok(())
+        };
+        refused(&f)?;
+        prepare(&f)?;
+        let _source = f
+            .viewer
+            .prepare_video_source(f.file, f.page)
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(f.viewer.file_bytes(f.file).is_none());
+        refused(&f)
+    }
+
+    #[test]
+    fn headers_route_keeps_an_out_of_order_video_notice_after_prepare() -> Result<(), String> {
+        // The fixture's video instance writes (0028,0004) after (0028,0103),
+        // so its posted parse is flagged and /headers carries F-249's notice
+        // before preparation. Preparing it rewrites the metadata Part 10 in
+        // tag order, and the flag the preparation recorded keeps the notice
+        // in the reply, which the parse of the rewritten bytes could no
+        // longer raise.
+        let f = fixture(8, 1024 * 1024, false)?;
+        let notice = "out of tag order";
+        let reply = ask(&f, "/headers", "", &[])?;
+        assert_eq!(status(&reply)?, 200);
+        assert!(
+            String::from_utf8_lossy(body(&reply)?).contains(notice),
+            "{}",
+            String::from_utf8_lossy(body(&reply)?)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(body(&reply)?)
+                .matches("\"kind\":\"notice\"")
+                .count(),
+            1,
+            "{}",
+            String::from_utf8_lossy(body(&reply)?)
+        );
+        prepare(&f)?;
+        let _source = f
+            .viewer
+            .prepare_video_source(f.file, f.page)
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(f.viewer.file_bytes(f.file).is_none());
+        let reply = ask(&f, "/headers", "", &[])?;
+        assert_eq!(status(&reply)?, 200);
+        assert!(
+            String::from_utf8_lossy(body(&reply)?).contains(notice),
+            "{}",
+            String::from_utf8_lossy(body(&reply)?)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(body(&reply)?)
+                .matches("\"kind\":\"notice\"")
+                .count(),
+            1,
+            "{}",
+            String::from_utf8_lossy(body(&reply)?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn headers_route_adds_no_notice_to_an_ordered_video() -> Result<(), String> {
+        // An ascending video instance is not flagged when it is posted, and
+        // its preparation records no flag, so /headers carries no notice
+        // before or after the metadata Part 10 is rewritten.
+        let f = fixture(8, 1024 * 1024, false)?;
+        let video = f
+            .viewer
+            .insert_posted(
+                ordered_video_instance(MP4, "1.2.840.10008.1.2.4.102", 2)?,
+                None,
+                None,
+                Some(f.page),
+            )
+            .ok_or("video post")?;
+        let notice = "out of tag order";
+        let head = |id: FileId| -> String {
+            format!(
+                "POST /headers HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: 0\r\nX-Ocelli-File: {}\r\nX-Ocelli-Page: {}\r\n\r\n",
+                id.header_value(),
+                f.page.header_value()
+            )
+        };
+        let reply = ask_raw(&f, &head(video), &[])?;
+        assert_eq!(status(&reply)?, 200);
+        assert!(
+            !String::from_utf8_lossy(body(&reply)?).contains(notice),
+            "{}",
+            String::from_utf8_lossy(body(&reply)?)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(body(&reply)?)
+                .matches("\"kind\":\"notice\"")
+                .count(),
+            0,
+            "{}",
+            String::from_utf8_lossy(body(&reply)?)
+        );
+        let _source = f
+            .viewer
+            .prepare_video_source(video, f.page)
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(f.viewer.file_bytes(video).is_none());
+        let reply = ask_raw(&f, &head(video), &[])?;
+        assert_eq!(status(&reply)?, 200);
+        assert!(
+            !String::from_utf8_lossy(body(&reply)?).contains(notice),
+            "{}",
+            String::from_utf8_lossy(body(&reply)?)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(body(&reply)?)
+                .matches("\"kind\":\"notice\"")
+                .count(),
+            0,
+            "{}",
+            String::from_utf8_lossy(body(&reply)?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn headers_route_adds_no_notice_to_an_ascending_body() -> Result<(), String> {
+        // A posted body is the original stream, so its parse reports the
+        // order itself and no recorded flag is added. An ascending body
+        // carries no notice row in the reply.
+        let f = fixture(8, 1024 * 1024, false)?;
+        let notice = "out of tag order";
+        let reply = post_original_body(
+            &f,
+            "/headers",
+            &ordered_video_instance(MP4, "1.2.840.10008.1.2.4.102", 2)?,
+            0,
+        )?;
+        assert_eq!(status(&reply)?, 200);
+        let text = String::from_utf8_lossy(body(&reply)?);
+        assert!(!text.contains(notice), "{text}");
+        assert_eq!(text.matches("\"kind\":\"notice\"").count(), 0, "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn compare_route_reads_a_prepared_video_source_through_its_metadata() -> Result<(), String> {
+        // An ascending video instance, prepared as a video source, is no
+        // longer general file bytes but is still held. Its metadata Part 10
+        // is the data set rewritten in tag order with the three pixel tags
+        // removed, so the prepared side has no Pixel Data row. The other side
+        // holds a 16-byte Pixel Data, which is not compared: a null result,
+        // a null prepared cell and the byte-count note, mirrored by order.
+        let f = fixture(8, 1024 * 1024, false)?;
+        let video = f
+            .viewer
+            .insert_posted(
+                ordered_video_instance(MP4, "1.2.840.10008.1.2.4.102", 2)?,
+                None,
+                None,
+                Some(f.page),
+            )
+            .ok_or("video post")?;
+        let _source = f
+            .viewer
+            .prepare_video_source(video, f.page)
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(f.viewer.file_bytes(video).is_none());
+        let other = f
+            .viewer
+            .insert_posted(compare_pixel_instance()?, None, None, Some(f.page))
+            .ok_or("second post")?;
+        let note = serde_json::json!({"vr": "OB", "value": "16 bytes"});
+        for (wanted, video_side, other_side) in [
+            (compare_body(video, other), "a", "b"),
+            (compare_body(other, video), "b", "a"),
+        ] {
+            let before = f.viewer.memory_census().inflight;
+            let reply = ask(&f, "/metadata/compare", "", wanted.as_bytes())?;
+            assert_eq!(status(&reply)?, 200, "{}", String::from_utf8_lossy(&reply));
+            let rows = rows_of_reply(&reply)?;
+            let pixels = pixel_rows(&rows);
+            assert_eq!(pixels.len(), 1, "only the other side's Pixel Data row");
+            let pixel = pixels.first().ok_or("pixel row")?;
+            assert_eq!(
+                pixel.get("tag").and_then(serde_json::Value::as_str),
+                Some("(7FE0,0010)")
+            );
+            assert!(pixel.get("result").is_some_and(serde_json::Value::is_null));
+            assert!(
+                pixel
+                    .get(video_side)
+                    .is_some_and(serde_json::Value::is_null)
+            );
+            assert_eq!(pixel.get(other_side), Some(&note));
+            // The video's Photometric Interpretation is read from the
+            // prepared metadata, on the video's own side.
+            let photometric = rows
+                .iter()
+                .find(|row| {
+                    row.get("tag").and_then(serde_json::Value::as_str) == Some("(0028,0004)")
+                })
+                .ok_or("photometric row")?;
+            assert_eq!(
+                photometric.get(video_side),
+                Some(&serde_json::json!({"vr": "CS", "value": "YBR_PARTIAL_420"}))
+            );
+            assert!(
+                photometric
+                    .get(other_side)
+                    .is_some_and(serde_json::Value::is_null)
+            );
+            // The prepared side's lease is released with the reply, so the
+            // census returns to the test's own held lease alone.
+            assert_eq!(f.viewer.memory_census().inflight, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compare_route_answers_gone_for_an_id_the_process_no_longer_holds() -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        let missing = FileId {
+            generation: f.file.generation,
+            serial: f.file.serial + 1,
+        };
+        for wanted in [compare_body(f.file, missing), compare_body(missing, f.file)] {
+            let reply = ask(&f, "/metadata/compare", "", wanted.as_bytes())?;
+            assert_eq!(status(&reply)?, 410);
+            assert_eq!(reply_header(&reply, "X-Ocelli-Error"), Some("file-gone"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compare_route_refuses_a_body_that_names_no_two_file_ids() -> Result<(), String> {
+        let f = fixture(8, 1024 * 1024, false)?;
+        let held = f.file.header_value();
+        for wanted in [
+            Vec::from(&b"{}"[..]),
+            Vec::from(&b"{\"a\":1,\"b\":2}"[..]),
+            Vec::from(b"not json"),
+            format!("{{\"a\":\"zz\",\"b\":\"{held}\"}}").into_bytes(),
+            format!("{{\"a\":\"{held}\",\"b\":\"zz\"}}").into_bytes(),
+        ] {
+            let reply = ask(&f, "/metadata/compare", "", &wanted)?;
+            assert_eq!(status(&reply)?, 400);
+            assert_eq!(reply_header(&reply, "X-Ocelli-Error"), Some("compare"));
+            assert_eq!(
+                body(&reply)?,
+                "the body must name two held file ids".as_bytes()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compare_route_gives_the_headers_refusal_for_a_side_that_is_not_part10() -> Result<(), String>
+    {
+        let f = fixture(8, 1024 * 1024, false)?;
+        let instance = f
+            .viewer
+            .insert_posted(compare_instance(false)?, None, None, Some(f.page))
+            .ok_or("instance post")?;
+        let other = f
+            .viewer
+            .insert_posted(b"not a part 10 file".to_vec(), None, None, Some(f.page))
+            .ok_or("other post")?;
+        let head = format!(
+            "POST /headers HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: 0\r\nX-Ocelli-File: {}\r\nX-Ocelli-Page: {}\r\n\r\n",
+            other.header_value(),
+            f.page.header_value()
+        );
+        let headers = ask_raw(&f, &head, &[])?;
+        assert_eq!(status(&headers)?, 400);
+        assert_eq!(reply_header(&headers, "X-Ocelli-Error"), Some("not-part10"));
+        for wanted in [compare_body(instance, other), compare_body(other, instance)] {
+            let reply = ask(&f, "/metadata/compare", "", wanted.as_bytes())?;
+            assert_eq!(status(&reply)?, 400);
+            assert_eq!(reply_header(&reply, "X-Ocelli-Error"), Some("not-part10"));
+            assert_eq!(body(&reply)?, body(&headers)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compare_route_refuses_an_incomplete_comparison_by_name() -> Result<(), String> {
+        // A is conforming, so the refusal comes from B's out-of-order data set
+        // and from nothing on the A side.
+        let f = fixture(8, 1024 * 1024, false)?;
+        let first = f
+            .viewer
+            .insert_posted(compare_instance(false)?, None, None, Some(f.page))
+            .ok_or("first post")?;
+        let second = f
+            .viewer
+            .insert_posted(compare_instance(true)?, None, None, Some(f.page))
+            .ok_or("second post")?;
+        let wanted = compare_body(first, second);
+        let reply = ask(&f, "/metadata/compare", "", wanted.as_bytes())?;
+        assert_eq!(status(&reply)?, 400);
+        assert_eq!(
+            reply_header(&reply, "X-Ocelli-Error"),
+            Some("compare-incomplete")
+        );
+        let text = String::from_utf8_lossy(body(&reply)?);
+        assert_eq!(
+            text,
+            "the comparison is incomplete, so no rows are reported"
+        );
+        // Neither planted value, the name A^B nor the institution C, leaks.
+        assert!(!text.contains("A^B") && !text.contains('C'));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod waveform_route_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn ask(viewer: &Arc<Viewer>, path: &str, extra: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| "synthetic listener failed")?;
+        let address = listener
+            .local_addr()
+            .map_err(|_| "synthetic address failed")?;
+        let owned = Arc::clone(viewer);
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept()?;
+            handle_connection_with(stream, &owned)
+        });
+        let mut client = TcpStream::connect(address).map_err(|_| "synthetic connection failed")?;
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|_| "client timeout setup failed")?;
+        let headers = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+            body.len()
+        );
+        client
+            .write_all(headers.as_bytes())
+            .map_err(|_| "synthetic headers failed")?;
+        client
+            .write_all(body)
+            .map_err(|_| "synthetic body failed")?;
+        let mut reply = Vec::new();
+        client
+            .read_to_end(&mut reply)
+            .map_err(|_| "synthetic reply failed")?;
+        worker
+            .join()
+            .map_err(|_| "synthetic server thread failed")?
+            .map_err(|_| "synthetic server failed")?;
+        assert_eq!(viewer.inflight_counter().load(Ordering::Relaxed), 0);
+        Ok(reply)
+    }
+    fn body(reply: &[u8]) -> Result<&[u8], String> {
+        let offset = reply
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("reply header missing")?
+            + 4;
+        reply.get(offset..).ok_or("reply body missing".to_owned())
+    }
+    fn header(reply: &[u8], name: &str) -> Result<String, String> {
+        let end = reply
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("reply header missing")?;
+        let text = std::str::from_utf8(reply.get(..end).ok_or("reply header bytes")?)
+            .map_err(|_| "reply header encoding")?;
+        text.lines()
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(key, value)| {
+                key.eq_ignore_ascii_case(name)
+                    .then(|| value.trim().to_owned())
+            })
+            .ok_or("reply field missing".to_owned())
+    }
+    #[track_caller]
+    fn assert_status(reply: &[u8], status: u16) {
+        let line = reply
+            .split(|byte| *byte == b'\n')
+            .next()
+            .unwrap_or_default();
+        assert!(
+            reply.starts_with(format!("HTTP/1.1 {status} ").as_bytes()),
+            "expected {status}, got {}",
+            String::from_utf8_lossy(line)
+        );
+    }
+    #[test]
+    fn waveform_http_body_and_held_routes_serialize_the_same_record() -> Result<(), String> {
+        for scheduled in [false, true] {
+            let config = ViewerConfig {
+                cache_bytes: 8 * 1024 * 1024,
+            };
+            let viewer = Arc::new(if scheduled {
+                Viewer::server(config)
+            } else {
+                Viewer::new(config)
+            });
+            let file = crate::waveform::tests::file("II", false, false);
+            let direct = ask(&viewer, "/waveform", "", &file)?;
+            assert_status(&direct, 200);
+            assert_eq!(header(&direct, "Content-Type")?, "application/octet-stream");
+            assert_eq!(header(&direct, "X-Ocelli-Source")?, "body");
+            let record = body(&direct)?;
+            assert_eq!(record.get(..4), Some(b"WFM1".as_slice()));
+            assert_eq!(
+                record.get(
+                    record
+                        .len()
+                        .checked_sub(16)
+                        .ok_or("short waveform payload")?..
+                ),
+                Some([0, 0, 0, 63, 0, 0, 32, 192, 0, 0, 224, 64, 0, 0, 16, 193].as_slice())
+            );
+            let posted = ask(&viewer, "/file", "", &file)?;
+            assert_status(&posted, 200);
+            let json: serde_json::Value =
+                serde_json::from_slice(body(&posted)?).map_err(|_| "synthetic inspect JSON")?;
+            assert_eq!(json.get("waveform"), Some(&serde_json::Value::Bool(true)));
+            let id = header(&posted, "X-Ocelli-File")?;
+            let extra = format!("X-Ocelli-File: {id}\r\n");
+            let held = ask(&viewer, "/waveform", &extra, &[])?;
+            assert_status(&held, 200);
+            assert_eq!(header(&held, "X-Ocelli-Source")?, "held");
+            assert_eq!(body(&held)?, record);
+            let conflict = ask(&viewer, "/waveform", &extra, &file)?;
+            assert_status(&conflict, 400);
+            assert_eq!(header(&conflict, "X-Ocelli-Error")?, "header");
+            assert_eq!(body(&ask(&viewer, "/waveform", &extra, &[])?)?, record);
+            let forgotten = ask(&viewer, "/forget", "", id.as_bytes())?;
+            assert_status(&forgotten, 200);
+            assert_status(&ask(&viewer, "/waveform", &extra, &[])?, 410);
+            assert_eq!(body(&ask(&viewer, "/waveform", "", &file)?)?, record);
+        }
+        Ok(())
+    }
+    #[test]
+    fn waveform_http_refusals_release_the_body_and_allow_valid_retry() -> Result<(), String> {
+        let viewer = Arc::new(Viewer::server(ViewerConfig {
+            cache_bytes: 8 * 1024 * 1024,
+        }));
+        let refused = ask(&viewer, "/waveform", "", b"not a Part10 file")?;
+        assert_status(&refused, 400);
+        assert_eq!(header(&refused, "X-Ocelli-Error")?, "waveform-record");
+        let image = crate::slice(0).ok_or("synthetic image missing")?;
+        let refused = ask(&viewer, "/waveform", "", &image)?;
+        assert_status(&refused, 400);
+        assert_eq!(header(&refused, "X-Ocelli-Error")?, "waveform-class");
+        let file = crate::waveform::tests::file("II", false, false);
+        assert_status(&ask(&viewer, "/waveform", "", &file)?, 200);
         Ok(())
     }
 }

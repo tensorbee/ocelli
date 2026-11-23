@@ -4715,7 +4715,7 @@ impl RenderGraph {
                 None => FrameOutcome::Noop,
             };
         }
-        self.mark_shared_targets_stale();
+        self.mark_shared_targets();
         self.acquire_dirty_surfaces();
         self.encode_frame(ctx, first_unavailable)
     }
@@ -4726,27 +4726,42 @@ impl RenderGraph {
         }
     }
 
-    /// Mark every viewport rendering into a stale target dirty for this frame.
+    /// Mark every viewport rendering into a recompositing target dirty for
+    /// this frame.
     ///
-    /// The shared-target stale rule, from the lead amendment after
-    /// implementation review pass 2: when any viewport rendering into a
-    /// target is stale on a frame, every viewport rendering into that
-    /// target is marked dirty, so the frame recomposites. The first pass
-    /// encoded into the target then clears it, the fresh viewports redraw
-    /// beneath the stale one, and the stale pass itself draws nothing.
-    /// Without the marking, a viewport that is alone dirty on the target
-    /// would clear or load against a composite a stale viewport must stop
-    /// holding.
+    /// The story row's rule: dirt on one layer of a shared render target
+    /// reaches every layer. For every texture that more than one grouped
+    /// viewport renders into, every grouped viewport rendering into it is
+    /// marked when any grouped viewport on the texture is stale, or is
+    /// dirty and encodable. The frame then redraws every layer of the
+    /// texture in index order, and the load op's grouped branch makes the
+    /// first pass encoded into it clear while every later pass loads, so a
+    /// fresh slab is never wiped by a base layer that clears beneath it.
+    /// Dirt alone on a viewport that cannot encode triggers no mark, so a
+    /// never-ready co-viewport cannot re-mark its clean neighbours on
+    /// frames that cannot use it. Staleness remains a separate trigger: a
+    /// stale viewport on the texture marks the target whether or not that
+    /// viewport can itself encode, the existing unavailable Mip-stack case
+    /// the stale branch already serves.
     ///
     /// A surface-bound viewport is skipped both ways. It draws into the
     /// texture it acquires, which no other viewport renders into, so its
-    /// staleness marks no co-target, and no co-target's staleness marks it.
+    /// dirt marks no co-target, and no co-target's state marks it.
     ///
     /// This runs after the frame is known to encode and before the surface
     /// textures are acquired. A tick that returns before the encode marks
-    /// nothing.
-    fn mark_shared_targets_stale(&mut self) {
-        let RenderGraph { registry, gpu, .. } = self;
+    /// nothing. The single pass is correct because a mark written during
+    /// the pass only lands on slots of the same texture, and a texture
+    /// with no initial dirt or staleness never gains one.
+    fn mark_shared_targets(&mut self) {
+        let tier = self.tier;
+        let RenderGraph {
+            registry,
+            gpu,
+            pipelines,
+            keys,
+            ..
+        } = self;
         for index in 0..gpu.len() {
             if gpu.get(index).and_then(Option::as_ref).is_none() {
                 continue;
@@ -4759,7 +4774,9 @@ impl RenderGraph {
             if bound {
                 continue;
             }
-            if !target_is_stale(registry, gpu, index) {
+            let recomposites = target_is_stale(registry, gpu, index)
+                || target_has_encodable_dirt(registry, gpu, pipelines, keys, tier, index);
+            if !recomposites {
                 continue;
             }
             if let Some(state) = registry.states.get_mut(index).and_then(Option::as_mut) {
@@ -4868,18 +4885,23 @@ impl RenderGraph {
             // The grouping answers belong to the registered texture. A bound
             // viewport draws into the texture it acquires, which no other
             // viewport renders into, so the grouping answers nothing for it
-            // and the bound branch of the load op decides alone.
+            // and the bound branch of the load op decides alone. A grouped
+            // target recomposites on every encoding frame: the first pass
+            // encoded into it clears and every later pass loads, whether or
+            // not any viewport on it is stale, so a fresh layer is never
+            // wiped by a base layer that clears beneath it.
             let load = if bound {
                 frame_load_op(true, false, false, key.pass)
             } else {
+                let texture = slot.target.texture();
                 let stale_target = target_is_stale(registry, gpu, index);
+                let grouped = slots_on_texture(registry, gpu, texture).count() > 1;
                 let first_into_target = {
-                    let texture = slot.target.texture();
                     !slots_on_texture(registry, gpu, texture)
                         .take_while(|other| *other < index)
                         .any(|other| frame_passes.get(other).copied().unwrap_or(false))
                 };
-                frame_load_op(false, stale_target, first_into_target, key.pass)
+                frame_load_op(false, stale_target || grouped, first_into_target, key.pass)
             };
             let has_surface = surfaces.get(index).and_then(Option::as_ref).is_some();
             let surface_view = frame_textures
@@ -5134,6 +5156,29 @@ fn target_is_stale(registry: &Registry, gpu: &[Option<GpuSlot>], index: usize) -
     };
     let texture = slot.target.texture();
     slots_on_texture(registry, gpu, texture).any(|other| viewport_is_stale(registry, gpu, other))
+}
+
+/// Whether any viewport that renders into `texture` through a registered
+/// view is dirty and encodable on the frame now encoding. A surface-bound
+/// viewport is never returned by the grouping, so its dirt reaches no
+/// co-target. `viewport_encodable` requires the viewport's own dirt, so
+/// this is the encodable-dirt route of the marking rule: dirt that the
+/// frame can actually draw marks the co-viewports, dirt it cannot draw
+/// marks nothing.
+fn target_has_encodable_dirt(
+    registry: &Registry,
+    gpu: &[Option<GpuSlot>],
+    pipelines: &[wgpu::RenderPipeline],
+    keys: &[CompiledKey],
+    tier: Tier,
+    index: usize,
+) -> bool {
+    let Some(slot) = gpu.get(index).and_then(Option::as_ref) else {
+        return false;
+    };
+    let texture = slot.target.texture();
+    slots_on_texture(registry, gpu, texture)
+        .any(|other| viewport_encodable(registry, gpu, pipelines, keys, tier, other))
 }
 
 /// The load op for one frame pass, from the decisions the frame computed.

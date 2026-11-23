@@ -48,6 +48,12 @@ panic = "deny"
 # files, which it audits.
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# F-241. The video bridge's WebCodecs bindings sit behind the
+# `web_sys_unstable_apis` cfg, which the wasm-video build sets through a
+# target RUSTFLAGS and no other build sets. Declaring it here keeps cargo's
+# own check-cfg lint from refusing the one cfg the build arms name, without
+# widening the lint for anything else.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(web_sys_unstable_apis)'] }
 
 # HLD section 15.2's dependency list, no longer verbatim. Section 15.2 gives
 # five entries and this block has more.

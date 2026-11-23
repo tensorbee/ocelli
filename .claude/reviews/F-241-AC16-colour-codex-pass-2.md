@@ -1,0 +1,21 @@
+# F-241 AC16 colour harness independent review pass2
+
+Result: 0 defects, 0 smaller issues, 0 nitpicks within the bounded harness-source scope.
+
+Reviewer: Codex folder_browser_harness. Author: Codex root. Reviewed the complete new examples/folder-viewer/tests/browser/video-colour.mjs at tree8140fc129403f6abdd1b7c6f765dcd82d6c9beab over096a9ad8a581d63be397798d51639aba6428fa93, followed by the complete CLI-only bridge to finalb28f62e51d5587c03652b351fc8f565c208fb0ea. Final file SHA256 is863de9d36345de0e5ed4075c6f1033dff32ffec9ec2a5887f75467b13b4bfab3. Exact final snapshot is /private/tmp/F241-AC16-review-pass2-source.mjs. No product source changes are included.
+
+Pass1 was0 defects,1 smaller issue,0 nitpicks, preserved in /private/tmp/F241-AC16-colour-independent-review-pass1.md. S1 is closed. The standalone CLI now requires OCELLI_VIDEO_COLOUR_REPORT before calling observeColour. Missing-report execution fails at that assertion before creating the input directory, viewer or browser. The actual own1 diagnostic is retained at /private/tmp/F241-AC16-missing-report-control.log. The programmatic function can still return its figures to a caller that explicitly owns publication. A successful standalone observation therefore has a required report destination, while write failures invalidate success through the shared cleanup provider.
+
+## Reviewed acceptance boundaries
+
+Approved AC16 asks for the same frame through Chrome HTML video and the Ocelli converted frame, recording largest and mean per-channel differences without a scored limit. D14 forbids interpreting this as bit-exact reproducibility. This harness uses real Folder publication and the same encoded MP4 served at the browser's same-origin URL. Part10, gold and native audit stream/input digests bind those two inputs. No alternate decoder or rendering implementation is substituted.
+
+The browser currentTime expression is a seek stimulus only. Every pair independently decodes its actual pixel marker and must equal the current loop index. Both sides require exactly64x64 RGBA. Ocelli also requires its physical primary canvas to be visible and its painted image to name the same index. Alpha and neutral-patch qualification reject transparent or opaque blank frame0. A later stale bitmap cannot pass the advancing0..59 identity sequence. Each copied candidate is retained while the corresponding HTML video seek and draw complete, so this compares the same two captured frames rather than unqualified reported indices.
+
+The arithmetic is correct. For each channel it accumulates absolute byte differences and the maximum difference over every pixel. Whole-clip mean is the sum of channel totals divided by the summed pixel count, not the total sample count across three channels or an unweighted mean of frame means. The hand-worked two-pixel control has channel totals15,20,15 and maxima10,20,10. Byte-domain and alpha assertions qualify the samples and add no colour tolerance or acceptance threshold. All differences remain observations.
+
+The selected source has a varying luma identity marker and neutral chroma. Its figures describe that exact audited input. They do not establish general agreement of signalled chromatic conversion or chroma interpolation. Existing matrix/chroma fixtures remain separate evidence. No broader colour or full-feature claim is supplied by this source review.
+
+The comparison creates its own native viewer, Chrome instance, input folder and same-origin reference element. The owned cleanup uses the previously reviewed finishVideoRun provider, which attempts every owner independently, records failures, preserves a primary failure and invalidates an otherwise green result. Browser-context load and seek deadlines are correctness bounds and do not acquire elapsed-time figures. Runtime output records browser version, exact source/instance/harness digests, per-frame counts and unscored channel figures. Native/Core/binary provenance remains the root's matched-build receipt responsibility.
+
+This reviewer ran no browser, GPU, Cargo, colour acquisition or performance measurement and changed no product or canonical document. Actual runtime comparison and report publication remain root work.

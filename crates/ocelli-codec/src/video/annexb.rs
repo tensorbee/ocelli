@@ -29,6 +29,11 @@ pub(crate) fn demux(
             key: unit.order,
             pts: None,
             random_access: unit.random_access,
+            // The access unit splitter's flag is the stream's own IDR or
+            // IRAP fact, so it is the start rule here too.
+            starts_decode: unit.random_access,
+            no_output_of_prior_pics: unit.no_output_of_prior_pics,
+            no_rasl_output: unit.no_rasl_output,
         })
         .collect();
     let (samples, timescale) = presentation_order(decoded, None)?;
@@ -40,12 +45,15 @@ pub(crate) fn demux(
         config: CodecConfig {
             codec_string: info.codec_string,
             description: None,
+            description_has_sps: false,
             sample_format: SampleFormat::StartCodes,
             coded_size: info.coded_size,
             visible_size: info.visible_size,
             colour: info.colour,
+            container_colour: None,
             has_audio: false,
             interlaced: info.interlaced,
+            reorder_frames: info.reorder_frames,
         },
     })
 }

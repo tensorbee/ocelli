@@ -1234,6 +1234,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "uriparse",
 ]
@@ -1378,10 +1379,15 @@ version = "0.1.0"
 dependencies = [
  "js-sys",
  "ocelli-cache",
+ "ocelli-codec",
  "ocelli-core",
+ "ocelli-dicom",
+ "ocelli-geom",
  "ocelli-pixel",
  "ocelli-render",
  "ocelli-viewport",
+ "serde",
+ "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

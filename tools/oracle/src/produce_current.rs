@@ -764,11 +764,9 @@ fn endpoint_grid(slices: &[SliceEvidence]) -> Result<Vec<SliceEvidence>, &'stati
             plane.dimensions(),
         )
         .map_err(|_| "volume-spacing-refused")?;
-        placed.push(SliceEvidence::new(DecodedFrame::new(
-            frame.description(),
-            moved,
-            frame.samples().to_vec(),
-        )));
+        let moved_frame = DecodedFrame::new(frame.description(), moved, frame.samples().to_vec())
+            .map_err(|_| "volume-frame-refused")?;
+        placed.push(SliceEvidence::new(moved_frame));
     }
     Ok(placed)
 }
@@ -822,7 +820,10 @@ fn decoded_slice(corpus: &Path, sidecar: &Sidecar) -> Result<DecodedFrame, &'sta
     let (column_mm, row_mm) = super::spacing_mm(&sidecar.json, facts.rows).map_err(stop_reason)?;
     let plane = super::image_plane(&sidecar.json, facts.rows, facts.columns, row_mm, column_mm)
         .map_err(stop_reason)?;
-    Ok(DecodedFrame::new(description, plane, bytes))
+    // F-279: a decoded frame is refused when its buffer or plane disagrees
+    // with its description. Every corpus frame agrees, so a refusal here is
+    // a finding, and the stop reason names it.
+    DecodedFrame::new(description, plane, bytes).map_err(|_| "frame-shape-refused")
 }
 
 /// One nearest reformat, shifted by the reference ray, then quad coverage.

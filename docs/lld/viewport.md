@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224
-**Last updated:** 2026-11-07
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280
+**Last updated:** 2026-11-23
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -146,6 +146,53 @@ Tier C runs the same `LutChain` inside `CpuRaster`. A colormap indexes the
 same preset bytes through `map_preset_into`. The display value is not clamped
 before that index. ICC stays unavailable.
 
+## Window choice ownership in the folder viewer shell
+
+The folder viewer page commits every window choice through one entry point,
+`chooseWindow`, which owns the per-viewport choice epoch `windowChoice`, the
+commit rule, and the linked copy. The commit rule is the viewport's load
+token, the choice epoch and no live draft, taken after the entry point's
+reply passes its staleness check. The image-identity and view-index terms
+are deliberately absent: a window choice belongs to the viewport, as
+cornerstone3D 5.8.2 keeps VOI as a viewport property across the stack index
+(`StackViewport._getInitialVOIRange` returns the viewport's own range before
+the new image's window is read), so a choice held across an image move
+commits onto the image the viewport shows now. This holds on a local cell.
+On a remote cell, the frame relay re-applies each accepted frame's own
+window at the frame, so the cell draws each frame at that frame's window
+and a window drag there lasts only until the next frame step. The routed
+setters are the
+W/L drag commit, a preset or file row, Reset's window part, a linked copy
+and the region window. The pump and the pooled series window are declared
+setters rather than routed callers, because the pump's draw is not a choice
+and the series window is a pooled answer with its own shared job. Every
+window-field write outside the entry point's commit block is a declared
+reset tied to a load token, an image change, or, for the draft the remote
+activation clears, the remote activation itself, and the page contract's
+census test counts them. A refused choice leaves the state and the shown
+image alone and names the refusal in the sentence line of the active cell
+only, and the drag path alone repaints a refused commit from the committed
+state's cached grey. The remote window choice is folded into the same entry
+point: on a viewport whose remote field holds, the entry point dispatches
+F-202's packed batch and the choice commits at the dispatch, never on a
+worker acknowledgement. One epoch governs the window choice: the batch
+carries the entry point's `windowChoice`, captured at queue time, and the frame
+flush drops the batch when that captured epoch no longer matches the
+viewport's, so the entry point's bumps are what the flush gate reads.
+F-202's own per-batch `choice` stays the retirement identity of the dispatch
+mechanics beside it and compares no window state. Invert is not a window
+choice: it bumps no epoch and travels with no copy.
+
+Two rules beside the commit block complete the record. The tile rule stated
+beside the page's AC15 skip paints a settled tile once: a tile whose drawn
+key already names the state it would draw is left alone, and that invariant
+is re-established at every canvas reset, of which the page has three, the
+two inside `paintTiles` and the fault path's `showFault`, which clears the
+drawn key and image beside its 1 by 1 resize. A window trial carries its
+own abort controller rather than the pump's signal, because every
+`showIndex` aborts the pump's signal and an invert press or a newer
+choice's own draw must not drop a trial the commit rule still owns.
+
 ## Scroll
 
 `StackSequence` holds `FrameKey` values in the order the caller stored them.
@@ -287,6 +334,11 @@ device.
 planes that need not be uniformly spaced, which `SyncScene`'s `HeldPlane`
 cannot describe. F-209 added it. It is `no_std` with `alloc`, holds no state
 and creates no device.
+
+The folder viewer copies the source's numeric window pair and resolved VOI
+function, as cornerstone3D 5.8.2's `voiSyncCallback` sends `voiRange`.
+If a monochrome source's record names no usable pair, the other viewports
+keep their window.
 
 - `same_frame_of_reference(Option<&FrameOfReferenceUid>,
   Option<&FrameOfReferenceUid>)` is true only when both are `Some` and equal

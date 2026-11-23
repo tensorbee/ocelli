@@ -40,9 +40,14 @@
 // aspect.mjs.
 
 import { fileURLToPath } from "node:url";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { ensureViewerBinary, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { overlayFile, rectShutter } from "./overlays.mjs";
 
 const SYNTHETIC_STATUS = "Synthetic study, not a patient. 1 series.";
 // A readout that carries the reply's value after the column and row.
@@ -142,6 +147,19 @@ export function stepProblems(steps) {
  * the magnifier showed over tile 1's picture first, so a hidden magnifier
  * over the gap is the page's answer and not a magnifier that was never on.
  */
+// F-247 AC16's problem check: the readout over a hidden pixel reports the
+// image's modality value, never the mask byte or the drawn byte.
+export function maskedReadoutProblems(masked) {
+  if (!masked) return ["the masked-readout case was not observed"];
+  if (!masked.read.includes("40")) {
+    return [`${masked.name}: the readout did not report the image value: ${masked.read}`];
+  }
+  if (masked.read.includes("255") || masked.read.includes("128")) {
+    return [`${masked.name}: the readout reported a display byte: ${masked.read}`];
+  }
+  return [];
+}
+
 export function noPictureProblems(faulted, gap) {
   const problems = [];
   if (!faulted || !gap) {
@@ -489,6 +507,59 @@ async function observe(page, name, shown, again, change, where = centreOf) {
   return { name, before, after, moved, shown, again };
 }
 
+// F-247 AC16. The value at the pointer over a hidden pixel reports the
+// image's modality value, not the shutter byte. The mask is display-only:
+// masking hides presentation and is not redaction or de-identification.
+async function maskedReadoutCase(page, url) {
+  const scratch = mkdtempSync(join(tmpdir(), "ocelli-readout-masked-"));
+  try {
+    const directory = join(scratch, "masked");
+    mkdirSync(directory);
+    writeFileSync(
+      join(directory, "masked.dcm"),
+      overlayFile(
+        {
+          name: "masked-readout",
+          rows: 4,
+          columns: 4,
+          samples: Array(16).fill(40),
+          shutter: rectShutter,
+          presentation: 0xffff,
+        },
+        1,
+      ),
+    );
+    await page.goto(url);
+    await page.keyboard.press("c");
+    await page.locator("#folder").setInputFiles(directory);
+    // The viewport record starts at scale 1, so scale and series membership
+    // hold before any reply paints. The point below maps through a picture
+    // on screen, so wait for the masked frame itself to be the painted one.
+    await waitForStage(page, "maskedReadoutCase: the masked frame drew", () => {
+      const vp = viewports[0];
+      const image = currentImage(vp);
+      return Boolean(image && image.file.name === "masked.dcm" && vp.scale > 0
+        && vp.imageWidth > 0 && vp.paintedImage === image);
+    });
+    // The hidden pixel (1,1), whose image value is 40 and whose mask byte
+    // is 255. A readout that reported the mask or the drawn byte would
+    // show 255 or 128.
+    const point = await page.evaluate(() => imageToClient(activeViewport(), { x: 0.5, y: 0.5 }));
+    await page.mouse.move(point.x, point.y);
+    await page.mouse.move(point.x + 1, point.y);
+    await waitForStage(page, "maskedReadoutCase: the readout showed the image value", ({ want }) => {
+      const read = document.getElementById("cross-read");
+      return !read.hidden && (read.textContent || "").includes(want);
+    }, { want: "40" });
+    const read = await page.evaluate(() => document.getElementById("cross-read").textContent || "");
+    assert(!read.includes("255"), `the readout showed the mask byte: ${read}`);
+    assert(!read.includes("128"), `the readout showed the drawn byte: ${read}`);
+    return { name: "a pointer over a hidden pixel", read };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 export async function observeReadout(url, chromium) {
   const browser = await chromium.launch({ headless: true });
   const observations = [];
@@ -541,7 +612,10 @@ export async function observeReadout(url, chromium) {
     const gapPage = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     gapPage.setDefaultTimeout(30000);
     const gap = await tileGapCase(gapPage, url);
-    return { observations, drags, steps, empty, thrown, faulted, gap, chromium: browser.version() };
+    const maskedPage = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    maskedPage.setDefaultTimeout(30000);
+    const masked = await maskedReadoutCase(maskedPage, url);
+    return { observations, drags, steps, empty, thrown, faulted, gap, masked, chromium: browser.version() };
   } finally {
     await browser.close();
   }
@@ -569,9 +643,10 @@ async function main() {
   }
   console.log(`${result.empty.name}: magnifier ${result.empty.before} before, ${result.empty.after} after${result.empty.magHidden ? ", hidden" : ", shown"}`);
   console.log(`${result.thrown.name}: threw ${result.thrown.threw}, before ${JSON.stringify(result.thrown.before.read)}, after hidden ${result.thrown.after.readHidden}/${result.thrown.after.magHidden}`);
+  console.log(`${result.masked.name}: readout ${JSON.stringify(result.masked.read)}`);
   const problems = readoutProblems(result.observations)
     .concat(dragProblems(result.drags), stepProblems(result.steps), faultProblems(result.empty, result.thrown),
-      noPictureProblems(result.faulted, result.gap));
+      noPictureProblems(result.faulted, result.gap), maskedReadoutProblems(result.masked));
   console.log(`${result.faulted.name}: fault ${JSON.stringify(result.faulted.fault)}, hidden readout ${result.faulted.readHidden} cross ${result.faulted.crossHidden} magnifier ${result.faulted.magHidden}, ${result.faulted.posts} POST /value`);
   console.log(`${result.gap.name}: over tile 1's picture first ${result.gap.overPicture}, in the gap ${result.gap.inGap}, magnifier ${result.gap.magHidden ? "hidden" : "shown"}`);
   if (problems.length) {

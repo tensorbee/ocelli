@@ -15,6 +15,14 @@ import { repoPath, benchPath } from "./paths.mjs";
 import { hostClass } from "./hostclass.mjs";
 import { ensureReleaseBinary, ensureWorkloads, startViewer, stopViewer, reportedBuild, SERVER_PERMITS } from "./viewer_work.mjs";
 import { readColourComparisonInput, measureColourComparison } from "./comparison_colour.mjs";
+import {
+  buildVideoComparisonPage,
+  collectPreparedVideoComparison,
+  loadVideoComparison,
+  readVideoComparisonInput,
+  renderVideoSummary,
+} from "./comparison_video.mjs";
+import { VIDEO_WORKLOAD_IDS } from "./video_playback_fixture.mjs";
 import { ARCHITECTURE, NOT_SHOWN, FOOTPRINT_PERIOD, SIDES, WORKLOAD_IDS, SESSION_WORKLOAD, loadComparison, trialOrder, summarise, parseProcessTree, parseFootprint, memoryFigures, cpuFigure, selectWorkloads, inputIdentity, scanForDenied, scanRecordForDenied, publishedRecord, renderSummary, renderReport, otherBrowserJobs, recordCondition } from "./comparison.mjs";
 
 const exec = promisify(execFile);
@@ -130,6 +138,16 @@ export function safeColourOutputs(record, text, denySet) {
   const digest = createHash("sha256").update(json).digest("hex");
   if (scanForDenied(digest, denySet).length) throw new Error("comparison digest contains a denied input value", { cause: comparisonFailure(2) });
   return { json, text, digest };
+}
+
+/** The video record keeps the same deny checks over its own summary text.
+ * The image renderer consumes the image record's metrics schema, so the
+ * video pair is validated against renderVideoSummary's own output and the
+ * video tables survive into the published text. */
+export function safeVideoOutputs(record, text, denySet) {
+  const json = JSON.stringify(record, null, 2) + "\n";
+  if (scanRecordForDenied(record, denySet).length || scanForDenied(json, denySet).length || scanForDenied(text, denySet).length) throw new Error("comparison output contains a denied input value", { cause: comparisonFailure(2) });
+  return { json, text };
 }
 
 /** Both files are validated before either target is changed. Roll back a
@@ -597,6 +615,26 @@ async function sourceIdentity() {
 
 function unavailable(reason) { return { state: "unavailable", n: 0, reason }; }
 
+/** The video mode's deny set. The clips are the corpus producer's synthetic
+ * fixtures and carry no header values, so no denied value exists to scan
+ * for, and the scan stays armed over empty lists. */
+const VIDEO_DENY_SET = {
+  names: [], ids: [], dates: [], institutions: [], uids: [], paths: [],
+};
+
+/** The sha256 of one file, streamed. */
+async function fileSha256(path) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+/**
+ * The video branch runs inside executeComparison below, on the same
+ * `context` binding as the image route, so signal handling, owned-actor
+ * cleanup and the artifact set never depend on a forwarded holder.
+ */
+
 /** N is per side. The pure order helper counts individual trials, so the
  * consumer requests 2N and retains each side's observations separately. */
 export async function collectTrialSamples(n, startSide, observe) {
@@ -723,14 +761,17 @@ async function executeComparison(options = {}, services = {}) {
   if (options.publish && options.colourCase) throw new Error("publication refuses the supplemental colour case mode", { cause: comparisonFailure(2) });
   const environment = options.environment || process.env;
   const pseudo = options.pseudo || environment.OCELLI_PSEUDO_DIR;
-  if (!pseudo) throw new Error("--compare-cornerstone needs --pseudo or OCELLI_PSEUDO_DIR", { cause: comparisonFailure(2) });
+  const video = options.video === true;
+  const videoDir = video ? (options.videoDir || environment.OCELLI_VIDEO_DIR) : null;
+  if (!video && !pseudo) throw new Error("--compare-cornerstone needs --pseudo or OCELLI_PSEUDO_DIR", { cause: comparisonFailure(2) });
+  if (video && !videoDir) throw new Error("--video needs --video-dir or OCELLI_VIDEO_DIR", { cause: comparisonFailure(2) });
   const out = resolve(options.out || benchPath("out", "compare"));
   const colourInput = options.colourCase
     ? await (services.colourInput || readColourComparisonInput)(pseudo, options.colourCase) : null;
   // These two folder names are public generator selectors. Uncontrolled
   // names below each selected root and every header value remain denied.
   const calibrationRoot = colourInput?.calibrationDirectory || pseudo;
-  if (!services.prepare) {
+  if (!video && !services.prepare) {
     const files = await listInputFiles(calibrationRoot);
     let found = false;
     for (const file of files) {
@@ -744,6 +785,12 @@ async function executeComparison(options = {}, services = {}) {
   const lock = join(out, "lock");
   try { await mkdir(lock); } catch { throw new Error("a comparison lock exists under --out, remove it only after its owner has exited", { cause: comparisonFailure(2) }); }
   let temp, context, outcome, interrupted = null;
+  // This attempt owns only its own mode's artifact names. A video attempt
+  // never touches the image and colour reports, and a failed image or
+  // colour attempt never touches the video reports.
+  const artifacts = video
+    ? ["video-comparison.json", "video-comparison.txt"]
+    : ["comparison.json", "comparison.txt", "colour-comparison.json", "colour-comparison.md", "colour-comparison.sha256"];
   const onSignal = (name) => {
     interrupted ||= name;
     if (context) {
@@ -755,10 +802,63 @@ async function executeComparison(options = {}, services = {}) {
   const checkSignal = () => { if (context?.cleanupFailed) throw new Error("comparison cleanup did not finish", { cause: comparisonFailure(1) }); if (interrupted) throw new Error("comparison interrupted", { cause: comparisonFailure(interrupted === "SIGINT" ? 130 : 143) }); };
   process.on("SIGINT", sigint); process.on("SIGTERM", sigterm);
   try {
-    // This attempt owns these ignored artifact names. A later setup failure
-    // must not leave the previous run's green record beside its red exit.
-    await Promise.all(["comparison.json", "comparison.txt", "colour-comparison.json", "colour-comparison.md", "colour-comparison.sha256"].map((name) => rm(join(out, name), { force: true })));
+    // A later setup failure must not leave the previous run's green record
+    // beside its red exit, for this attempt's own mode only.
+    await Promise.all(artifacts.map((name) => rm(join(out, name), { force: true })));
     temp = await mkdtemp(join(os.tmpdir(), "ocelli-comparison-"));
+    if (video) {
+      // The video branch shares the route's exclusive-host check, its lock,
+      // its temp root, its signal handling, its build and its
+      // source-identity rule, and it runs no image workload and no pixel
+      // precondition: the clips are the inputs, and each side's own real
+      // video route is what is measured.
+      const input = await (services.videoInput || readVideoComparisonInput)(videoDir, {
+        stat: (path) => stat(path),
+        read: (path) => readFile(path, "utf8"),
+        digest: fileSha256,
+      });
+      checkSignal();
+      context = { ...(await (services.build || prepareBuild)(options, out)), headed: false, software: false, actors: new Set(), interrupted: false };
+      checkSignal();
+      await (services.videoPage || buildVideoComparisonPage)(join(out, "page"));
+      for (const workloadId of VIDEO_WORKLOAD_IDS) {
+        await copyFile(
+          input.fixtures[workloadId].mp4Path,
+          join(out, "page", "fixtures", `video_${workloadId}.mp4`),
+        );
+        const folder = join(temp, "dicom-folder", workloadId);
+        await mkdir(folder, { recursive: true });
+        await copyFile(
+          input.fixtures[workloadId].dicomPath,
+          join(folder, `video_${workloadId}.dcm`),
+        );
+      }
+      context.dicomFolders = Object.fromEntries(VIDEO_WORKLOAD_IDS.map((id) => [id, join(temp, "dicom-folder", id)]));
+      context.mp4Urls = Object.fromEntries(VIDEO_WORKLOAD_IDS.map((id) => [id, `${context.origin}/fixtures/video_${id}.mp4`]));
+      context.startedAt = startedAt;
+      const definition = loadVideoComparison(await readFile(benchPath("comparison_video.json"), "utf8"));
+      const collected = await (services.collectVideo || collectPreparedVideoComparison)(input, context, definition);
+      checkSignal();
+      const record = {
+        ...collected.record,
+        binary_sha256: context.binary_sha256 ?? null,
+        versions: {
+          playwright: context.pins?.playwright ?? "injected",
+          "@cornerstonejs/core": context.pins?.["@cornerstonejs/core"] ?? "injected",
+        },
+      };
+      if (context.source) {
+        const after = await sourceIdentity();
+        if (after.head !== context.source.head || after.index_tree !== context.source.index_tree) {
+          throw new Error("the comparison source changed during the run", { cause: comparisonFailure(1) });
+        }
+        record.source = context.source;
+      }
+      const text = renderVideoSummary(record, definition);
+      const bodies = safeVideoOutputs(record, text, VIDEO_DENY_SET);
+      await writePair(join(out, "video-comparison.json"), join(out, "video-comparison.txt"), bodies.json, bodies.text);
+      return outcome = { state: "measured", record };
+    }
     let parser;
     if (!services.prepare) {
       try { parser = oracleRequire("dicom-parser"); } catch { throw new Error("the comparison requires the pinned tools/oracle install", { cause: comparisonFailure(2) }); }
@@ -861,7 +961,7 @@ async function executeComparison(options = {}, services = {}) {
     if (outcome && interrupted) outcome.interrupted = interrupted;
     if (!outcome || interrupted || context?.cleanupFailed || cleanup.some((result) => result.status === "rejected")) {
       if (outcome) outcome.cleanupFailed = true;
-      await Promise.allSettled(["comparison.json", "comparison.txt", "colour-comparison.json", "colour-comparison.md", "colour-comparison.sha256"].map((name) => rm(join(out, name), { force: true })));
+      await Promise.allSettled(artifacts.map((name) => rm(join(out, name), { force: true })));
     }
     process.removeListener("SIGINT", sigint); process.removeListener("SIGTERM", sigterm);
   }

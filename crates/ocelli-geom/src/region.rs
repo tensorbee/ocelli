@@ -248,7 +248,9 @@ fn lower_bound(extent: u32, holds: impl Fn(u32) -> bool) -> Option<u32> {
 /// continuation, are not refused. On such a ring the shoelace area and the
 /// even-odd samples describe the same region. The test is every pair of
 /// edges, quadratic in the count. It allocates one list of the edges that
-/// have a length, unlike [`region_contains`] and [`region_bounds`].
+/// have a length, unlike [`region_contains`] and [`region_bounds`]. Callers
+/// that carry a workspace use [`polygon_crosses_itself_with_scratch`] on the
+/// same private implementation instead.
 ///
 /// # Errors
 ///
@@ -256,9 +258,59 @@ fn lower_bound(extent: u32, holds: impl Fn(u32) -> bool) -> Option<u32> {
 /// [`GeomError::Frame`] when a point or an orientation product is not finite.
 pub fn polygon_crosses_itself(points: &[Pt<Index>]) -> Result<bool, GeomError> {
     ring(points)?;
-    let count = points.len();
     // The edges that have a length, by their start index.
-    let mut edges: Vec<(Pt<Index>, Pt<Index>)> = Vec::with_capacity(count);
+    let mut edges: Vec<(Pt<Index>, Pt<Index>)> = Vec::with_capacity(points.len());
+    build_edges(points, &mut edges)?;
+    edges_touch(&edges)
+}
+
+/// [`polygon_crosses_itself`] into a caller-owned scratch of edges.
+///
+/// The F-241 query path owns its temporary storage per explicit query: the
+/// caller reserves this edge workspace for one call and drops it before the
+/// membership phase, and nothing here reuses it frame after frame. `edges`
+/// is the caller's workspace: it must have capacity for `points.len()` edges
+/// before the call. The ring and that capacity are validated before the
+/// workspace is cleared or written, so a short-capacity call returns
+/// [`GeomError::Frame`] and leaves `edges` exactly as the caller left it,
+/// contents and length and capacity. A refusal raised after those checks,
+/// such as an orientation product that is not finite inside the shared edge
+/// comparison, can arrive when the workspace has already been cleared and
+/// filled. On success the workspace is cleared and holds at most
+/// `points.len()` edges, and its capacity is never grown. The refusal
+/// semantics are the shared private implementation's, the same as the
+/// allocating entry.
+///
+/// # Errors
+///
+/// [`GeomError::Degenerate`] when `points` has fewer than three elements.
+/// [`GeomError::Frame`] when a point or an orientation product is not
+/// finite, or when `edges` has capacity for fewer than `points.len()` edges.
+pub fn polygon_crosses_itself_with_scratch(
+    points: &[Pt<Index>],
+    edges: &mut Vec<(Pt<Index>, Pt<Index>)>,
+) -> Result<bool, GeomError> {
+    ring(points)?;
+    // The capacity is the caller's reservation. Refuse before the workspace
+    // is touched, so the failure changes nothing the caller owns.
+    if edges.capacity() < points.len() {
+        return Err(GeomError::Frame);
+    }
+    edges.clear();
+    build_edges(points, edges)?;
+    edges_touch(edges)
+}
+
+/// The edges that have a length, by their start index, in `edges`.
+///
+/// Zero-length edges, from a repeated consecutive vertex, are skipped.
+/// Writes at most `points.len()` entries, so a validated capacity of that
+/// size is never exceeded and nothing is allocated.
+fn build_edges(
+    points: &[Pt<Index>],
+    edges: &mut Vec<(Pt<Index>, Pt<Index>)>,
+) -> Result<(), GeomError> {
+    let count = points.len();
     for index in 0..count {
         let start = point_at(points, index)?;
         let end = point_at(points, index.saturating_add(1) % count)?;
@@ -266,6 +318,17 @@ pub fn polygon_crosses_itself(points: &[Pt<Index>]) -> Result<bool, GeomError> {
             edges.push((start, end));
         }
     }
+    Ok(())
+}
+
+/// The pairwise refusal over already built edges, shared by both entries.
+///
+/// Two edges are neighbours when they are consecutive among the kept edges,
+/// with the last and first also neighbours through the wrap. Neighbours are
+/// only refused when they fold back over each other beyond their shared
+/// vertex, and any contact between two edges that are not neighbours is a
+/// refusal.
+fn edges_touch(edges: &[(Pt<Index>, Pt<Index>)]) -> Result<bool, GeomError> {
     let kept = edges.len();
     if kept < 2 {
         return Ok(false);

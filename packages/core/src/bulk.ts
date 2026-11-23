@@ -599,3 +599,53 @@ export function transferredFrameMessage(
     transfer: [buffer],
   };
 }
+
+
+/** Internal decode-leaf transport. Deliberately absent from the core index. */
+export interface DisplayAspectRecord {
+  readonly rowStep: number;
+  readonly columnStep: number;
+  readonly source: number;
+  readonly status: number;
+  readonly sourceFrame: number;
+  readonly duplicates: number;
+}
+
+/**
+ * Read the private fixed32 scalar wire after the caller's native getters.
+ * The fresh memory view cannot escape. No wire ArrayBuffer is copied.
+ * Semantic/source admission belongs to the owning worker, not this reader.
+ */
+export function readDisplayAspectRecord(wasm: WasmMemory, ptr: number, len: number): DisplayAspectRecord {
+  if (len !== 32 || !Number.isInteger(ptr) || ptr <= 0 || ptr > 0xffff_ffff
+    || ptr > wasm.memory.buffer.byteLength - 32) {
+    throw new OcelliError("InvalidValue", "private aspect record range is invalid");
+  }
+  const view = new DataView(wasm.memory.buffer, ptr, 32);
+  return { rowStep: view.getFloat64(0, true), columnStep: view.getFloat64(8, true),
+    source: view.getUint32(16, true), status: view.getUint32(20, true),
+    sourceFrame: view.getUint32(24, true), duplicates: view.getUint32(28, true) };
+}
+
+
+/** Private render-only scalar export, consumed from the bulk leaf by workers. */
+export interface CpuCanvasResizeExports extends WasmMemory {
+  previewCpuCanvasResize(cssWidth: number, cssHeight: number, dpr: number): number;
+}
+
+/**
+ * Obtain native future extent, then copy its fixed8 record before another
+ * native call or await. No wasm view or record buffer escapes this adapter.
+ * Input arithmetic/admission remains native, not a duplicate JS formula.
+ */
+export function previewCpuCanvasResize(
+  wasm: CpuCanvasResizeExports, cssWidth: number, cssHeight: number, dpr: number,
+): { width: number; height: number } {
+  const pointer = wasm.previewCpuCanvasResize(cssWidth, cssHeight, dpr);
+  if (!Number.isInteger(pointer) || pointer <= 0 || pointer > 0xffff_ffff
+    || pointer > wasm.memory.buffer.byteLength - 8) {
+    throw new OcelliError("InvalidValue", "private cpu resize preview range is invalid");
+  }
+  const copied = new DataView(exportDecodedFrame(wasm, pointer, 8));
+  return { width: copied.getUint32(0, true), height: copied.getUint32(4, true) };
+}

@@ -48,6 +48,72 @@
       "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.112",
       "rows": ["syntax/jpegxl_lossy.dcm", "syntax/jpegxl_xyb_rgb8.dcm", "syntax/jpegxl_lossy_empty_bot.dcm"],
       "why": "F-229 design plan fact 12: `tools/oracle/node_modules/@cornerstonejs/` holds `codec-charls`, `codec-libjpeg-turbo-8bit`, `codec-openjpeg` and `codec-openjph`, and `dicom-image-loader` 5.8.2's `dist` contains none of the three JPEG XL UIDs. 1.2.840.10008.1.2.4.112, JPEG XL, therefore matches no case of the transfer syntax switch in `dicom-image-loader/dist/esm/imageLoader/decodeImageFrame.js` and reaches its final rejection, `No decoder for transfer syntax ${transferSyntax}`, so the load rejects at decode and no reference frame exists. This is a capability beyond the cornerstone3D 5.8.2 parity surface, so the rows have no reference to be measured against."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.102",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.102",
+      "rows": [
+        "synthetic/video_h264_mp4.dcm"
+      ],
+      "why": "The actual scoped reference attempt on 2026-11-18 with cornerstone3D and dicom-image-loader 5.8.2 rejected these manifest rows at decode with the recorded sentence. The pinned dicom-image-loader dist/esm/imageLoader/decodeImageFrame.js has no switch branch for this video transfer syntax. The existing stack oracle uses that image-frame loader, rather than VideoViewport's rendered-URL route, so no reference pixels were produced. This records the loader boundary, not a claim about the installed browser's H.264 or HEVC media capability. The separate VideoViewport comparison supplies the same encoded stream through a URL."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.102.1",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.102.1",
+      "rows": [
+        "synthetic/video_h264_ts.dcm"
+      ],
+      "why": "The actual scoped reference attempt on 2026-11-18 with cornerstone3D and dicom-image-loader 5.8.2 rejected these manifest rows at decode with the recorded sentence. The pinned dicom-image-loader dist/esm/imageLoader/decodeImageFrame.js has no switch branch for this video transfer syntax. The existing stack oracle uses that image-frame loader, rather than VideoViewport's rendered-URL route, so no reference pixels were produced. This records the loader boundary, not a claim about the installed browser's H.264 or HEVC media capability. The separate VideoViewport comparison supplies the same encoded stream through a URL."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.107",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.107",
+      "rows": [
+        "synthetic/video_hevc_main_mp4.dcm",
+        "synthetic/video_hevc_main_ts.dcm"
+      ],
+      "why": "The actual scoped reference attempt on 2026-11-18 with cornerstone3D and dicom-image-loader 5.8.2 rejected these manifest rows at decode with the recorded sentence. The pinned dicom-image-loader dist/esm/imageLoader/decodeImageFrame.js has no switch branch for this video transfer syntax. The existing stack oracle uses that image-frame loader, rather than VideoViewport's rendered-URL route, so no reference pixels were produced. This records the loader boundary, not a claim about the installed browser's H.264 or HEVC media capability. The separate VideoViewport comparison supplies the same encoded stream through a URL."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.108",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.108",
+      "rows": [
+        "synthetic/video_hevc_main10_mp4.dcm",
+        "synthetic/video_hevc_main10_ts.dcm"
+      ],
+      "why": "The actual scoped reference attempt on 2026-11-18 with cornerstone3D and dicom-image-loader 5.8.2 rejected these manifest rows at decode with the recorded sentence. The pinned dicom-image-loader dist/esm/imageLoader/decodeImageFrame.js has no switch branch for this video transfer syntax. The existing stack oracle uses that image-frame loader, rather than VideoViewport's rendered-URL route, so no reference pixels were produced. This records the loader boundary, not a claim about the installed browser's H.264 or HEVC media capability. The separate VideoViewport comparison supplies the same encoded stream through a URL."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.100",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.100",
+      "rows": [
+        "synthetic/video_mpeg2_es.dcm",
+        "synthetic/video_mpeg2_es_interlaced.dcm",
+        "synthetic/video_mpeg2_es_fields.dcm",
+        "synthetic/video_mpeg2_ps.dcm",
+        "synthetic/video_mpeg2_es_mono2.dcm"
+      ],
+      "why": "The actual scoped reference attempt on 2026-11-18 with cornerstone3D and dicom-image-loader 5.8.2 rejected these manifest rows at decode with the recorded sentence. The pinned dicom-image-loader dist/esm/imageLoader/decodeImageFrame.js has no switch branch for this video transfer syntax. The existing stack oracle uses that image-frame loader, rather than VideoViewport's rendered-URL route, so no reference pixels were produced. This records the loader boundary, not a claim about the installed browser's H.264 or HEVC media capability. The separate VideoViewport comparison supplies the same encoded stream through a URL."
+    },
+    {
+      "transferSyntax": "1.2.840.10008.1.2.4.100.1",
+      "feature": "Encapsulated video on the stack oracle image loader",
+      "boundary": "decoded",
+      "errorContains": "No decoder for transfer syntax 1.2.840.10008.1.2.4.100.1",
+      "rows": [
+        "synthetic/video_mpeg2_ts.dcm"
+      ],
+      "why": "The actual scoped reference attempt on 2026-11-18 with cornerstone3D and dicom-image-loader 5.8.2 rejected these manifest rows at decode with the recorded sentence. The pinned dicom-image-loader dist/esm/imageLoader/decodeImageFrame.js has no switch branch for this video transfer syntax. The existing stack oracle uses that image-frame loader, rather than VideoViewport's rendered-URL route, so no reference pixels were produced. This records the loader boundary, not a claim about the installed browser's H.264 or HEVC media capability. The separate VideoViewport comparison supplies the same encoded stream through a URL."
     }
   ]
 }

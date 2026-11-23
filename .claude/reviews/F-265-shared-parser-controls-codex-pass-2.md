@@ -1,0 +1,15 @@
+# F265 root parser controls independent review, pass 2
+
+Verdict: 0 defects, 0 smaller issues, 0 nitpicks in the six added desired-contract cases. The original nine are byte-preserved by the reviewed diff and retain their earlier clean source verdict.
+
+Reviewed `/private/tmp/F265-root-shared-parser-controls/diagnostic.test.ts`, SHA-256 `7e39ca51795034a4fe7e25927467556558c3ec7fe1dbf1c441badc8801140a10`, versus `original-nine/diagnostic.test.ts`. The delta adds exactly six parameterized cases at lines94-108. Approved F265 Scope2 references the meaning of F202's counter. F202-design1215 defines that field as u32, so the maximum positive value4294967295 is valid and4294967296 is not.
+
+The maximum-u32 positive has otherwise valid standard framing, two declared samples and two literal float words. It checks exact preservation and would reject a signed32 clamp, wrap or off-by-one bound.
+
+Three negative raw JSON values are4294967296,9007199254740993 and1e100. Each replaces the single known parseCount1 field while preserving the otherwise valid record. Raw string insertion deliberately preserves the unsafe integer token until production JSON parsing, unlike pre-stringifying a JS numeric literal. JSON rounding of9007199254740993 to9007199254740992 does not weaken the contract, since both exceedu32 and must refuse. The1e100 case is a finite Number that Number.isInteger considers integral, exposing the missing range check rather than an Infinity or malformed-JSON path. All require waveform-record specifically.
+
+The absent/zero samples cases independently remove the required samples field or set it0 while supplying an empty body. This isolates the positive-count schema rule without a contradictory body length. Requiring waveform-record distinguishes the desired early count refusal from a later zero-duration waveform-frequency failure. Missing sample count cannot be inferred from a zero-sized body. The earlier empty-channels positive refusal remains separate.
+
+Read actual root `results.json` and `results.log`, not merely the reported summary: pinned Vitest4.1.11 ran15 cases,12passed and3failed, own exit1. The three failures are exactly the out-of-u32 negative cases, each because no error was thrown, with expected waveform-record versus actual undefined. The maximum-u32 positive and absent/zero count refusals passed. This is semantic RED for the frozen original parser, not a missing import or test setup failure. The receipt names treeb9f19e93091256ea6fca686199044f4182bb95ca and identical before/after parser and permanent-test hashes, with temporary adjacent fixture removed. No original source change is implied by the run.
+
+No tests, toolchain, browser, native, performance, security checks or agents were launched by this reviewer. Only source/diff/hash and existing receipt reads plus this temporary report. Parser D1 remains pending repair and fresh corresponding GREEN. This review approves the six test expectations, not the defective parser or whole F265 feature.

@@ -9,21 +9,27 @@
 //! F-020 derives per-frame geometry, stack shear and calibrated spacing.
 //! F-192 orders a bag of frames into display groups and reads cine timing.
 //! F-193 reads overlay planes and display shutters.
+//! F-247 builds the frame's presentation mask beside that reader.
+//! F-265 begins the bounded native waveform reader, PS3.3 C.10.9.
 
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod conformance;
 mod dicomweb;
+mod display_aspect;
 mod frame_geometry;
 mod frame_index;
 mod frame_open;
+mod frame_presentation;
 mod metadata;
+mod metadata_rows;
 mod multiframe;
 mod nifti;
 mod overlay;
 mod parse;
 mod provider;
 mod series_open;
+mod waveform;
 
 pub use conformance::{
     CONFORMANCE_EDITION, CONFORMANCE_SCOPE, CharacterClass, ConformanceFinding, ConformanceReport,
@@ -33,8 +39,14 @@ pub use conformance::{
 pub use dicom_core::VR;
 pub use dicom_object::{DefaultDicomObject, Tag};
 pub use dicomweb::{
-    DicomwebSource, EncodedFramePart, EncodedFrames, SeriesSource, SourceBatch, SourceError,
-    SourceResponse, SourceResponseKind, SourceResponseLimits,
+    DicomwebSource, EncodedFramePart, EncodedFrames, ExpectedIdentityError,
+    ExpectedInstanceIdentity, SeriesSource, SourceBatch, SourceError, SourceResponse,
+    SourceResponseKind, SourceResponseLimits, VIDEO_INSTANCE_LIMITS, VIDEO_RESPONSE_DECODED_MAX,
+    VIDEO_RESPONSE_ENCODED_MAX, VideoComposeError, VideoInstanceRequest,
+    VideoResponseRepresentation, compose_video_instance, is_valid_uid, requested_instance_identity,
+};
+pub use display_aspect::{
+    DisplayAspectSource, DisplayAspectStatus, FrameDisplayAspect, frame_display_aspect,
 };
 pub use frame_geometry::{
     FrameGeometry, FrameGeometryError, FrameGeometrySources, SpacingEvidence, SpacingRelationship,
@@ -43,12 +55,26 @@ pub use frame_geometry::{
 pub use frame_index::{EncapsulatedFrameIndex, FrameDelimiter, FrameIndexError};
 pub use frame_open::{
     BurnedInFlag, ColourSelection, FrameOpenError, LossyFlag, OpenedFrame, PaddingRange,
-    PrivateCreator, WindowInput, fill_padding, has_icc_profile, icc_profile, open_frame,
-    palette_color_lut, read_padding,
+    PreparedVideoError, PreparedVideoInstance, PrivateCreator, VideoInstanceDeclarations,
+    VideoStreamBytes, WindowInput, fill_padding, has_icc_profile, icc_profile, icc_profile_element,
+    open_frame, palette_color_lut, prepare_parsed_video_instance, prepare_video_instance,
+    project_metadata, read_padding, video_stream,
+};
+pub use frame_presentation::{
+    FramePresentationError, decimal_slots, first_usable_window_index,
+    frame_has_modality_lut_sequence, frame_rescale, frame_voi_function, frame_window_slots,
+    group_has, resolved_decimals, resolved_slots, resolved_text,
 };
 pub use metadata::{
     BulkDataUri, InlineBinary, MetadataElement, MetadataError, MetadataSet, MetadataValue,
     NullSlots, PersonName,
+};
+pub use metadata_rows::{
+    BULK_TEXT_CAP, MAX_HEADER_ROWS, MetadataRow, PixelValueLengths, RecordedPixel, RowKind,
+    VALUE_CAP, metadata_rows, metadata_rows_json, metadata_rows_json_parsed,
+    metadata_rows_json_parsed_with_pixel_lengths, metadata_rows_json_parsed_with_recorded_order,
+    metadata_rows_json_with_pixel_lengths, metadata_rows_parsed,
+    metadata_rows_parsed_with_pixel_lengths, metadata_rows_with_pixel_lengths,
 };
 pub use multiframe::{
     DuplicateSources, FunctionalGroupSource, MultiframeError, MultiframeMetadata,
@@ -60,11 +86,11 @@ pub use nifti::{
 };
 pub use overlay::{
     OverlayError, OverlayPlane, OverlayReason, OverlaySet, OverlayType, Shutter, ShutterShape,
-    read_overlays,
+    has_presentation_mask, presentation_mask, read_overlays,
 };
 pub use parse::{
-    DispatchPath, MAX_SEQUENCE_DEPTH, ParseError, ParseLimits, ParsedDicom, TransferSyntaxInfo,
-    parse_part10, parse_part10_with_limits,
+    DispatchPath, MAX_SEQUENCE_DEPTH, ParseError, ParseLimits, ParsedDicom, PixelDataEdit,
+    TransferSyntaxInfo, parse_part10, parse_part10_with_limits,
 };
 pub use provider::{
     MetadataRequest, ProviderAnswer, ProviderFn, ProviderId, ProviderRegistry,
@@ -73,6 +99,10 @@ pub use provider::{
 pub use series_open::{
     CineTiming, DisplaySeries, FramePlace, ParsedFrame, Playback, SeriesOpenError,
     SeriesOpenReason, SpatialOrder, assemble_display, cine_timing, declared_frame_count,
+};
+pub use waveform::{
+    WAVEFORM_MAX_SAMPLES, Waveform, WaveformChannel, WaveformError, WaveformHeader,
+    is_waveform_storage, read_waveform, write_waveform_record,
 };
 
 /// The crate's own name. The scaffold test asserts it matches Cargo's, which

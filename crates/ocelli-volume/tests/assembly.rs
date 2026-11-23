@@ -4,17 +4,49 @@
 //! difference of `ImagePositionPatient` projected on the slice normal, never
 //! a tag, so the first fixture's positions say 3.0 where a tag would say 5.0.
 
-use ocelli_cache::DecodedFrame;
+use ocelli_cache::{DecodedFrame, ShapeError, ShapeRejection};
 use ocelli_pixel::{
     ImageDimensions, ImageOrientationPatient, ImagePlane, ImagePositionPatient,
-    PhotometricInterpretation, PixelRepresentation, PixelSpacing, SampleLayout, StoredBits,
-    StoredPixelDescription,
+    PhotometricInterpretation, PixelError, PixelRepresentation, PixelSpacing, SampleLayout,
+    StoredBits, StoredPixelDescription,
 };
 use ocelli_volume::{
     FrameOfReferenceUid, SliceEvidence, Volume, VolumeCandidate, VolumeError, VoxelKind,
     group_volumes,
 };
 use proptest::prelude::*;
+
+/// Why a fixture frame or its attributes were refused, named for the failure
+/// output.
+enum FixtureError {
+    /// A description, layout or plane helper refused its own attributes.
+    Pixel(PixelError),
+    /// The constructor refused the assembled frame.
+    Shape(ShapeError),
+}
+
+// The test harness reads these payloads through Debug. An explicit formatter
+// retains both underlying reasons without a dead-code lint allowance.
+impl core::fmt::Debug for FixtureError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Pixel(error) => f.debug_tuple("Pixel").field(error).finish(),
+            Self::Shape(error) => f.debug_tuple("Shape").field(error).finish(),
+        }
+    }
+}
+
+impl From<PixelError> for FixtureError {
+    fn from(error: PixelError) -> Self {
+        Self::Pixel(error)
+    }
+}
+
+impl From<ShapeRejection> for FixtureError {
+    fn from(rejection: ShapeRejection) -> Self {
+        Self::Shape(rejection.error)
+    }
+}
 
 fn frame(
     position: [f64; 3],
@@ -24,7 +56,7 @@ fn frame(
     rows: u32,
     columns: u32,
     samples: Vec<u8>,
-) -> Result<DecodedFrame, ocelli_pixel::PixelError> {
+) -> Result<DecodedFrame, FixtureError> {
     let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)?;
     let bits = StoredBits::new(16, 16, 15, PixelRepresentation::Unsigned)?;
     let description =
@@ -35,10 +67,10 @@ fn frame(
         PixelSpacing::new(spacing[0], spacing[1])?,
         ImageDimensions::new(rows, columns)?,
     )?;
-    Ok(DecodedFrame::new(description, plane, samples))
+    Ok(DecodedFrame::new(description, plane, samples)?)
 }
 
-fn axial(z: f64, samples: Vec<u8>) -> Result<DecodedFrame, ocelli_pixel::PixelError> {
+fn axial(z: f64, samples: Vec<u8>) -> Result<DecodedFrame, FixtureError> {
     frame(
         [0.0, 0.0, z],
         [1.0, 0.0, 0.0],
@@ -64,7 +96,7 @@ fn slice_bytes() -> Vec<u8> {
 }
 
 #[test]
-fn spacing_is_the_projected_difference_and_not_a_tag() -> Result<(), ocelli_pixel::PixelError> {
+fn spacing_is_the_projected_difference_and_not_a_tag() -> Result<(), FixtureError> {
     // Positions 0, 3, 6, 9, 12. A SpacingBetweenSlices tag would say 5.0,
     // and this fixture has no such tag at all, so a tag reader cannot pass.
     let mut frames = Vec::new();
@@ -83,8 +115,7 @@ fn spacing_is_the_projected_difference_and_not_a_tag() -> Result<(), ocelli_pixe
 }
 
 #[test]
-fn sorting_is_by_projected_position_and_origin_is_the_lowest_slice()
--> Result<(), ocelli_pixel::PixelError> {
+fn sorting_is_by_projected_position_and_origin_is_the_lowest_slice() -> Result<(), FixtureError> {
     // Delivered in descending projected order. InstanceNumber would sort
     // these the other way, because the evidence carries no instance order
     // the assembler may read.
@@ -105,7 +136,7 @@ fn sorting_is_by_projected_position_and_origin_is_the_lowest_slice()
 }
 
 #[test]
-fn row_spacing_multiplies_the_column_direction_cosine() -> Result<(), ocelli_pixel::PixelError> {
+fn row_spacing_multiplies_the_column_direction_cosine() -> Result<(), FixtureError> {
     // A non-square 0.5 by 1.0 pixel. PixelSpacing[0] is between rows and
     // multiplies the column direction cosine, so voxel (1, 0) steps 1.0
     // along the row cosine and voxel (0, 1) steps 0.5 along the column one.
@@ -147,7 +178,7 @@ fn row_spacing_multiplies_the_column_direction_cosine() -> Result<(), ocelli_pix
 }
 
 #[test]
-fn slice_one_starts_at_byte_twenty_four() -> Result<(), ocelli_pixel::PixelError> {
+fn slice_one_starts_at_byte_twenty_four() -> Result<(), FixtureError> {
     let mut frames = Vec::new();
     for z in [0.0, 3.0] {
         frames.push(axial(z, slice_bytes())?);
@@ -165,8 +196,7 @@ fn slice_one_starts_at_byte_twenty_four() -> Result<(), ocelli_pixel::PixelError
 }
 
 #[test]
-fn non_uniform_spacing_refuses_with_the_median_worst_gap_and_index()
--> Result<(), ocelli_pixel::PixelError> {
+fn non_uniform_spacing_refuses_with_the_median_worst_gap_and_index() -> Result<(), FixtureError> {
     let mut frames = Vec::new();
     for z in [0.0, 3.0, 6.0, 13.0, 16.0] {
         frames.push(axial(z, slice_bytes())?);
@@ -185,7 +215,7 @@ fn non_uniform_spacing_refuses_with_the_median_worst_gap_and_index()
 }
 
 #[test]
-fn duplicate_position_and_single_slice_and_shear_refuse() -> Result<(), ocelli_pixel::PixelError> {
+fn duplicate_position_and_single_slice_and_shear_refuse() -> Result<(), FixtureError> {
     let mut frames = Vec::new();
     for z in [0.0, 3.0, 3.0] {
         frames.push(axial(z, slice_bytes())?);
@@ -221,8 +251,7 @@ fn duplicate_position_and_single_slice_and_shear_refuse() -> Result<(), ocelli_p
 }
 
 #[test]
-fn two_orientations_group_apart_and_mixed_assembly_refuses() -> Result<(), ocelli_pixel::PixelError>
-{
+fn two_orientations_group_apart_and_mixed_assembly_refuses() -> Result<(), FixtureError> {
     let axial_frame = axial(0.0, slice_bytes())?;
     let coronal = frame(
         [0.0, 0.0, 0.0],
@@ -262,8 +291,7 @@ fn two_orientations_group_apart_and_mixed_assembly_refuses() -> Result<(), ocell
 }
 
 #[test]
-fn place_is_idempotent_and_a_partial_volume_reads_cleared() -> Result<(), ocelli_pixel::PixelError>
-{
+fn place_is_idempotent_and_a_partial_volume_reads_cleared() -> Result<(), FixtureError> {
     let mut frames = Vec::new();
     for z in [0.0, 3.0, 6.0] {
         frames.push(axial(z, slice_bytes())?);
@@ -309,7 +337,7 @@ fn frame_bits(
     position: [f64; 3],
     allocated: u8,
     representation: PixelRepresentation,
-) -> Result<DecodedFrame, ocelli_pixel::PixelError> {
+) -> Result<DecodedFrame, FixtureError> {
     let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)?;
     let bits = StoredBits::new(allocated, allocated, allocated - 1, representation)?;
     let description = StoredPixelDescription::new(ImageDimensions::new(3, 4)?, layout, bits);
@@ -320,12 +348,11 @@ fn frame_bits(
         ImageDimensions::new(3, 4)?,
     )?;
     let bytes = usize::from(allocated / 8) * 12;
-    Ok(DecodedFrame::new(description, plane, vec![0_u8; bytes]))
+    Ok(DecodedFrame::new(description, plane, vec![0_u8; bytes])?)
 }
 
 #[test]
-fn an_oblique_series_sorts_by_projection_and_not_by_ipp_z() -> Result<(), ocelli_pixel::PixelError>
-{
+fn an_oblique_series_sorts_by_projection_and_not_by_ipp_z() -> Result<(), FixtureError> {
     // Row (1, 0, 0) and column (0, -0.6, -0.8) give a normal of
     // (0, 0.8, -0.6). Stepping 3 mm along it raises y and lowers z, so
     // ascending IPP z is descending projected position, the two orders
@@ -359,7 +386,7 @@ fn an_oblique_series_sorts_by_projection_and_not_by_ipp_z() -> Result<(), ocelli
 }
 
 #[test]
-fn kinds_voxel_kind_cannot_name_refuse() -> Result<(), ocelli_pixel::PixelError> {
+fn kinds_voxel_kind_cannot_name_refuse() -> Result<(), FixtureError> {
     for (allocated, representation) in [
         (8, PixelRepresentation::Signed),
         (32, PixelRepresentation::Unsigned),
@@ -378,7 +405,7 @@ fn kinds_voxel_kind_cannot_name_refuse() -> Result<(), ocelli_pixel::PixelError>
 }
 
 #[test]
-fn inconsistent_spacing_and_dimensions_refuse() -> Result<(), ocelli_pixel::PixelError> {
+fn inconsistent_spacing_and_dimensions_refuse() -> Result<(), FixtureError> {
     let wide = frame(
         [0.0, 0.0, 3.0],
         [1.0, 0.0, 0.0],
@@ -411,7 +438,7 @@ fn inconsistent_spacing_and_dimensions_refuse() -> Result<(), ocelli_pixel::Pixe
 }
 
 #[test]
-fn place_errors_levels_order_and_cache_are_guarded() -> Result<(), ocelli_pixel::PixelError> {
+fn place_errors_levels_order_and_cache_are_guarded() -> Result<(), FixtureError> {
     use ocelli_cache::{Budgeted, CacheTier, SeriesId};
     use ocelli_volume::{SlicePresence, VolumeCache, VolumeKey};
 
@@ -491,8 +518,7 @@ fn place_errors_levels_order_and_cache_are_guarded() -> Result<(), ocelli_pixel:
 }
 
 #[test]
-fn a_multi_sample_slice_refuses_before_it_can_never_be_placed()
--> Result<(), ocelli_pixel::PixelError> {
+fn a_multi_sample_slice_refuses_before_it_can_never_be_placed() -> Result<(), FixtureError> {
     // Interleaved RGB: three samples per pixel, so one slice is 72 bytes
     // against the store's 24. Assembling it would build a volume its own
     // frames can never fill, so assembly refuses the layout itself.
@@ -511,7 +537,7 @@ fn a_multi_sample_slice_refuses_before_it_can_never_be_placed()
             PixelSpacing::new(1.0, 1.0)?,
             ImageDimensions::new(3, 4)?,
         )?;
-        frames.push(DecodedFrame::new(description, plane, vec![0_u8; 36]));
+        frames.push(DecodedFrame::new(description, plane, vec![0_u8; 36])?);
     }
     assert_eq!(
         Volume::assemble(candidate(frames)),

@@ -1,0 +1,9 @@
+# F-241 browser declaration fixture bridge review
+
+Result: 0 defects, 0 smaller issues, 0 nitpicks within the fixture-source scope.
+
+Reviewer: Codex folder_browser_harness. Author: Codex root. Reviewed the complete scripts/video_browser_fixtures.py bridge over accepted6158679190ed2f8bfdb57b0b53eaf059f2f323e5. Final generator SHA256 is79ddc428e51e767d0de8b6107ccfdb82b169a366eb8882964f29a29ab7cd96f7. The existing two matrix controls are unchanged. The bridge adds one deliberately inconsistent synthetic declaration instance, not a new positive corpus row.
+
+The shared Part10 writer receives the existing identity.mp4 bytes with frames1 and rate7, retaining the same64x64/8bit/.102 stream descriptor. The input SHA256 is521ba8aafed63b63a7414a19c455eb0876d16d60673be0ef6aaf5271983080f9. This is the pre-existing sixty-picture identity source, without an encode or alternate generator. A page using the DICOM declaration as its stream sample count would expose one sample instead of60. A page using the nominal rate would derive142.857ms rather than the actual PTS40ms. The functional harness can therefore reject both mistakes without acquiring elapsed time.
+
+Independent read-only pydicom inspection verified NumberOfFrames1, CineRate7, Rows/Columns64, BitsStored8 and the exact .102 UID. Encapsulation has one fragment and an empty Basic Offset Table. Reassembled actual stream bytes equal the source exactly. The generated Part10 SHA256 is4499513d9ca69634f29cab4d097747cd299576e440f0490d6fb188e2b2c900de and matches fixtures.json. Its source and generator digests also match the actual files. No patient data, binary commit, manifest row, decoder, browser execution, new conformance claim or measurement is introduced. The browser observation of stream count and PTS remains pending root execution.

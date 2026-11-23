@@ -1,0 +1,13 @@
+# F265 native preview built fixture independent review
+
+Result: **0 remaining defects, 0 smells, 0 nitpicks. Root-found fixture ABI defect repaired.**
+
+Reviewed frozen tree `ada3d9d9c03f9d6473ea85e41f502cf38cb0cffc` against `178534d71d0cb7ccdd7b4bf5dd8364d2e9724304`. Exactly `packages/core/src/boundary.wasm.test.ts` changes, blob `e4676c7af2628a3c8ca90a692ff18ac0649e6231`, SHA-256 `843d1ab3b5e667d7bcfe1101e45fe82b2125756dbe51de942dd62d8db3555de7`. Read the repair handoff and `/private/tmp/F265-resize-native-built-fixture-receipts/results.json`.
+
+The original actual built control failed before establishing its intended80x40 canvas binding. It called raw bindCpuCanvas with JavaScript wrapper arguments. Inspection of the actual generated glue confirms that the wrapper supplies a hidden stack return pointer, converts the canvas with addHeapObject and reads the native Result error flag. The raw export is therefore not an equivalent call. The original test also omitted the existing canvas instanceof stubs. This fixture gap was missed in the earlier source review and is preserved in root's failed built receipt rather than recast as product failure or passing evidence.
+
+The repair selects generated `glue.bindCpuCanvas` in the shared fixture, installs existing canvas stubs in the new control and asserts actual80x40 dimensions immediately after binding, before any preview call or baseline capture. It then retains the original strict no-mutation assertions for Session state, width/height, assignments and blits after valid/refused/overflow/refused/growth/valid preview calls. It changes no dimensions, tolerance or expected preview value and cannot pass merely because binding never happened.
+
+The shared loadModule change corrects a real binding ABI for existing consumers too. The separate selected existing transferred-frame CPU control is appropriate adjacent evidence, since that fixture now uses its actual generated binding. No Rust provider, bulk adapter, generated product glue or export inventory source changes in this repair.
+
+Attributed receipts report two actual preview/export tests and one existing CPU control passing against root-produced178 release artifacts, with scoped lint, workspace types and diff checks passing. Artifact hashes and the failed original run remain recorded separately. This reviewer inspected generated glue source but performed no execution, builds, native/browser work, source/index mutation, measurements, security/probe/trap acquisition or nested agents. Bounded fixture repair is approved. Worker/page resize and AC28 acceptance remain separate.

@@ -171,3 +171,23 @@ fn voi_lut_sequence_takes_precedence_over_a_malformed_window_pair() {
         15.0_f32.to_bits()
     );
 }
+
+#[test]
+fn relocated_window_presets_keep_the_established_numeric_provider() {
+    use ocelli_pixel::WindowPreset;
+    assert_eq!(
+        WindowPreset::SoftTissue.center().to_bits(),
+        (40.0_f32).to_bits()
+    );
+    assert_eq!(
+        WindowPreset::SoftTissue.width().to_bits(),
+        (400.0_f32).to_bits()
+    );
+    assert_eq!(
+        WindowPreset::Lung.center().to_bits(),
+        (-600.0_f32).to_bits()
+    );
+    assert_eq!(WindowPreset::Lung.width().to_bits(), (1500.0_f32).to_bits());
+    assert_eq!(WindowPreset::Bone.center().to_bits(), (300.0_f32).to_bits());
+    assert_eq!(WindowPreset::Bone.width().to_bits(), (1500.0_f32).to_bits());
+}

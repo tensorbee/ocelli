@@ -245,6 +245,59 @@ impl View {
     /// writes a non-finite value.
     #[must_use]
     pub fn camera_matrix(&self, columns: u32, rows: u32) -> [f32; 16] {
+        self.build_camera_matrix(columns, rows, false)
+            .unwrap_or_else(|| {
+                let (x, y) = centre(columns, rows);
+                centre_matrix(x, y)
+            })
+    }
+
+    /// Genuine full-rank f32 camera, without the legacy raster fallbacks.
+    ///
+    /// # Errors
+    /// [`CoordinateError::Singular`] for an empty extent, rank-one/centre
+    /// fallback, nonfinite narrowing or an exactly singular narrowed basis.
+    pub fn checked_camera_matrix(
+        &self,
+        columns: u32,
+        rows: u32,
+    ) -> Result<[f32; 16], CoordinateError> {
+        if columns == 0 || rows == 0 {
+            return Err(CoordinateError::Singular);
+        }
+        self.build_camera_matrix(columns, rows, true)
+            .ok_or(CoordinateError::Singular)
+    }
+
+    /// Validate the actual upcoming Fit, before its defensive fallback.
+    pub(crate) fn validate_fit(
+        &self,
+        width: f64,
+        height: f64,
+        columns: u32,
+        rows: u32,
+    ) -> Result<(), CoordinateError> {
+        if columns == 0
+            || rows == 0
+            || !width.is_finite()
+            || width <= 0.0
+            || !height.is_finite()
+            || height <= 0.0
+        {
+            return Err(CoordinateError::Singular);
+        }
+        let (w, h) = self.physical_bounds(columns, rows);
+        if !w.is_finite() || w <= 0.0 || !h.is_finite() || h <= 0.0 {
+            return Err(CoordinateError::Singular);
+        }
+        let scale = axis_scale(width, w).min(axis_scale(height, h));
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(CoordinateError::Singular);
+        }
+        Ok(())
+    }
+
+    fn build_camera_matrix(&self, columns: u32, rows: u32, full_rank: bool) -> Option<[f32; 16]> {
         let (centre_x, centre_y) = centre(columns, rows);
         let (p, q, r, u) = self.basis();
         let det = p * u - q * r;
@@ -253,10 +306,10 @@ impl View {
             (u / det, -q / det, -r / det, p / det)
         } else if let Some(inverse) = scaled_full_inverse(p, q, r, u, translate_x, translate_y) {
             inverse
-        } else if let Some(inverse) = rank_one_inverse(p, q, r, u) {
+        } else if !full_rank && let Some(inverse) = rank_one_inverse(p, q, r, u) {
             inverse
         } else {
-            return centre_matrix(centre_x, centre_y);
+            return None;
         };
         let c = centre_x - a * translate_x - b * translate_y;
         let f = centre_y - d * translate_x - e * translate_y;
@@ -273,11 +326,19 @@ impl View {
             || !e_n.is_finite()
             || !f_n.is_finite()
         {
-            return centre_matrix(centre_x, centre_y);
+            return None;
         }
-        [
+        if full_rank {
+            // Products of finite f32 coefficients fit f64. The exact-zero
+            // test adds no conditioning threshold or tolerance.
+            let det = f64::from(a_n) * f64::from(e_n) - f64::from(b_n) * f64::from(d_n);
+            if det.abs().to_bits() == 0 {
+                return None;
+            }
+        }
+        Some([
             a_n, d_n, 0.0, 0.0, b_n, e_n, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, c_n, f_n, 0.0, 1.0,
-        ]
+        ])
     }
 
     fn basis(&self) -> (f64, f64, f64, f64) {

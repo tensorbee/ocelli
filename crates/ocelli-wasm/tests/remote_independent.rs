@@ -1,0 +1,907 @@
+//! Independent route controls, with inputs/expected values prepared before
+//! GLM's implementation. PS3.3 C.7.6.16.2.9/.10 and C.11.2.
+//! This tiny enhanced-shaped fixture exercises supported parser metadata,
+//! not full Enhanced CT IOD conformance. It contains no patient attributes.
+#![cfg(feature = "decode-worker")]
+use ocelli_wasm::remote::StagedDecode;
+
+const STUDY: &str = "2.25.202001";
+const SERIES: &str = "2.25.202002";
+const INSTANCE: &str = "2.25.2020001";
+const BOUNDARY: &str = "ocelli-f202-root-independent";
+const SOP: &str = "1.2.840.10008.5.1.4.1.1.2.1";
+
+fn el(group: u16, element: u16, vr: &str, value: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend(group.to_le_bytes());
+    out.extend(element.to_le_bytes());
+    out.extend(vr.as_bytes());
+    if ["OB", "OW", "SQ"].contains(&vr) {
+        out.extend([0, 0]);
+        out.extend(
+            u32::try_from(value.len())
+                .unwrap_or_else(|_| unreachable!("tiny fixture"))
+                .to_le_bytes(),
+        );
+    } else {
+        out.extend(
+            u16::try_from(value.len())
+                .unwrap_or_else(|_| unreachable!("tiny fixture"))
+                .to_le_bytes(),
+        );
+    }
+    out.extend(value);
+    out
+}
+fn text(group: u16, element: u16, vr: &str, value: &str) -> Vec<u8> {
+    let mut bytes = value.as_bytes().to_vec();
+    if !bytes.len().is_multiple_of(2) {
+        bytes.push(if vr == "UI" { 0 } else { b' ' });
+    }
+    el(group, element, vr, bytes)
+}
+fn us(element: u16, value: u16) -> Vec<u8> {
+    el(0x0028, element, "US", value.to_le_bytes().to_vec())
+}
+fn item(value: Vec<u8>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend(0xfffe_u16.to_le_bytes());
+    bytes.extend(0xe000_u16.to_le_bytes());
+    bytes.extend(
+        u32::try_from(value.len())
+            .unwrap_or_else(|_| unreachable!("tiny fixture"))
+            .to_le_bytes(),
+    );
+    bytes.extend(value);
+    bytes
+}
+fn fixture() -> Vec<u8> {
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny fixture"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    let mut frames = Vec::new();
+    for (slope, intercept, center, width, function) in [
+        ("1", "-1024", "40", "400", "LINEAR"),
+        ("2", "0", "2000", "400", "LINEAR"),
+        ("0.5", "-100", "400", "200", "LINEAR_EXACT"),
+    ] {
+        let window = [
+            text(0x28, 0x1050, "DS", center),
+            text(0x28, 0x1051, "DS", width),
+            text(0x28, 0x1056, "CS", function),
+        ]
+        .concat();
+        let rescale = [
+            text(0x28, 0x1052, "DS", intercept),
+            text(0x28, 0x1053, "DS", slope),
+        ]
+        .concat();
+        frames.extend(item(
+            [
+                el(0x28, 0x9132, "SQ", item(window)),
+                el(0x28, 0x9145, "SQ", item(rescale)),
+            ]
+            .concat(),
+        ));
+    }
+    let pixels = [1000_u16; 3]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    file.extend(
+        [
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(8, 0x60, "CS", "CT"),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "3"),
+            us(0x10, 1),
+            us(0x11, 1),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            text(0x28, 0x1050, "DS", "40"),
+            text(0x28, 0x1051, "DS", "400"),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "3"),
+            text(0x28, 0x1056, "CS", "SIGMOID"),
+            el(0x5200, 0x9230, "SQ", frames),
+            el(0x7fe0, 0x10, "OW", pixels),
+        ]
+        .concat(),
+    );
+    multipart(file)
+}
+
+fn multipart(file: Vec<u8>) -> Vec<u8> {
+    // The existing bounded source requires these three part headers.
+    // This matches its public positive multipart fixture, without changing
+    // the source parser or the independently expected decoded quantities.
+    let mut body = format!(
+        "--{BOUNDARY}\r\nContent-Type: application/dicom\r\nContent-Location: https://synthetic.invalid/instances/{INSTANCE}\r\nContent-Length: {}\r\n\r\n",
+        file.len()
+    ).into_bytes();
+    body.extend(file);
+    body.extend(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
+    body
+}
+
+#[test]
+fn independent_per_frame_samples_and_wire_facts_survive_out_of_order_steps() {
+    let body = fixture();
+    let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+    let mut route = StagedDecode::new();
+    let address = route.alloc(len);
+    assert_ne!(address, 0, "admit a small synthetic body before any write");
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted slot"))
+        .copy_from_slice(&body);
+    let staged = route
+        .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
+        .map_err(|error| error.code());
+    assert!(
+        staged.is_ok(),
+        "independent fixture staging failed: {staged:?}"
+    );
+    assert_eq!(route.parse_count(), 1);
+    assert_eq!(
+        route.alloc(len),
+        0,
+        "a staged body cannot be replaced by an allocation"
+    );
+    assert_eq!(route.bulk_ticket(), ticket);
+    let samples_address = route.sample_ptr();
+    let facts_address = route.facts_ptr();
+    // Stored1000 resolves to -24,2000,400. All are exactly representable
+    // binary32 integers. Expected bytes and76-byte records below derive from
+    // the independent rational fixture, not these implementation constants.
+    let samples = [[0, 0, 192, 193], [0, 0, 250, 68], [0, 0, 200, 67]];
+    for frame in [0_u32, 1, 2, 1, 0] {
+        assert_eq!(
+            route
+                .decode_staged(frame, STUDY, SERIES, INSTANCE)
+                .map_err(|e| e.code()),
+            Ok(4)
+        );
+        let at = usize::try_from(frame).unwrap_or_else(|_| unreachable!("small frame"));
+        assert_eq!(
+            route.samples(),
+            *samples
+                .get(at)
+                .unwrap_or_else(|| unreachable!("small frame"))
+        );
+        let facts = route.facts();
+        assert_eq!(facts.len(), 76);
+        for (offset, expected) in EXPECTED_FACTS
+            .get(at)
+            .unwrap_or_else(|| unreachable!("small frame"))
+            .iter()
+            .enumerate()
+        {
+            // Content and series identities are independently uncomputed in
+            // this fixture. No full-record identity acceptance is claimed.
+            if !(52..68).contains(&offset) {
+                assert_eq!(
+                    facts.get(offset),
+                    Some(expected),
+                    "frame{frame} byte{offset}"
+                );
+            }
+        }
+        assert_eq!(route.sample_ptr(), samples_address);
+        assert_eq!(route.facts_ptr(), facts_address);
+        assert_eq!(route.bulk_ticket(), ticket);
+        assert_eq!(route.parse_count(), 1);
+    }
+    let before_samples = route.samples().to_vec();
+    let before_facts = route.facts().to_vec();
+    assert_eq!(
+        route
+            .decode_staged(999, STUDY, SERIES, "2.25.202999")
+            .map_err(|e| e.code()),
+        Err("wrong-uid")
+    );
+    assert_eq!(
+        route
+            .decode_staged(999, STUDY, SERIES, INSTANCE)
+            .map_err(|e| e.code()),
+        Err("frame")
+    );
+    assert_eq!(route.samples(), before_samples);
+    assert_eq!(route.facts(), before_facts);
+    let _released = route.release_body();
+    assert_eq!(route.bulk_ticket(), 0);
+    let next = route.alloc(len);
+    assert_ne!(next, 0);
+    let next_ticket = route.bulk_ticket();
+    assert_ne!(next_ticket, ticket);
+    assert!(
+        !route.release_bulk(ticket),
+        "a stale body ticket cannot release the new allocation"
+    );
+    assert_eq!(route.bulk_ticket(), next_ticket);
+}
+
+// Filled from the independently computed, pre-implementation expected.json.
+const EXPECTED_FACTS: [[u8; 76]; 3] = [
+    [
+        0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0, 0, 32, 66, 0, 0, 200, 67, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    ],
+    [
+        0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0, 0, 250, 68, 0, 0, 200, 67,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    ],
+    [
+        0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0, 0, 200, 67, 0, 0, 72, 67, 1,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    ],
+];
+
+#[test]
+fn independent_fixture_satisfies_the_existing_bounded_source_input_contract() -> Result<(), String>
+{
+    let kind = ocelli_dicom::SourceResponseKind::WadoRsInstances {
+        boundary: BOUNDARY.to_owned(),
+    };
+    let batch = ocelli_dicom::DicomwebSource
+        .consume_borrowed(
+            &fixture(),
+            &kind,
+            &ocelli_dicom::SourceResponseLimits {
+                encoded_body_max: 4096,
+                decoded_max: 4096,
+                max_parts: 1,
+                max_rows: 1,
+            },
+        )
+        .map_err(|error| format!("independently encoded multipart rejected: {error:?}"))?;
+    assert!(
+        matches!(batch, ocelli_dicom::SourceBatch::Instances(ref instances) if instances.len() == 1)
+    );
+    Ok(())
+}
+
+// PS3.5 G.3 permits a two-byte repeat or two one-byte literal runs.
+// G.5 gives the single-segment header. Both encodings are even-length,
+// decode to [10,10], and require distinct encoded-frame identities.
+fn rle_bytes(run: &[u8]) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    encoded.extend(1_u32.to_le_bytes());
+    encoded.extend(64_u32.to_le_bytes());
+    encoded.extend([0; 56]);
+    encoded.extend(run);
+    encoded
+}
+fn rle_fixture(encoded: &[u8]) -> Vec<u8> {
+    let sop = "1.2.840.10008.5.1.4.1.1.2";
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", sop),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.5"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny fixture"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    file.extend(
+        [
+            text(8, 0x16, "UI", sop),
+            text(8, 0x18, "UI", INSTANCE),
+            text(8, 0x60, "CS", "CT"),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            us(0x10, 1),
+            us(0x11, 2),
+            us(0x100, 8),
+            us(0x101, 8),
+            us(0x102, 7),
+            us(0x103, 0),
+            text(0x28, 0x1050, "DS", "10"),
+            text(0x28, 0x1051, "DS", "20"),
+            text(0x28, 0x1056, "CS", "LINEAR_EXACT"),
+        ]
+        .concat(),
+    );
+    file.extend([0xe0, 0x7f, 0x10, 0, b'O', b'B', 0, 0, 255, 255, 255, 255]);
+    file.extend(item(Vec::new()));
+    file.extend(item(encoded.to_vec()));
+    file.extend([0xfe, 0xff, 0xdd, 0xe0, 0, 0, 0, 0]);
+    multipart(file)
+}
+#[test]
+fn independent_rle_encodings_with_equal_pixels_keep_encoded_identity() {
+    use ocelli_codec::{
+        FrameDesc, FrameDescInput, PixelDataVr, PixelRepresentation, Registry,
+        register_native_and_rle_decoders,
+    };
+    let desc = FrameDesc::new(FrameDescInput {
+        rows: 1,
+        columns: 2,
+        samples_per_pixel: 1,
+        bits_allocated: 8,
+        bits_stored: 8,
+        high_bit: 7,
+        pixel_representation: PixelRepresentation::Unsigned,
+        photometric_interpretation: "MONOCHROME2".to_owned(),
+        pixel_data_vr: PixelDataVr::Ob,
+    })
+    .unwrap_or_else(|_| unreachable!("independently valid description"));
+    let mut registry = Registry::new();
+    assert!(register_native_and_rle_decoders(&mut registry).is_ok());
+    let cases: [(&[u8], u64); 2] = [
+        (&[255, 10], 16739795816260031616),
+        (&[0, 10, 0, 10], 13893028285804994119),
+    ];
+    let mut actual = Vec::new();
+    for (run, expected) in cases {
+        let encoded = rle_bytes(run);
+        let mut decoded = [0; 2];
+        assert!(
+            registry
+                .decode("1.2.840.10008.1.2.5", &encoded, &desc, &mut decoded)
+                .is_ok()
+        );
+        assert_eq!(decoded, [10, 10], "validate fixture before route");
+        let body = rle_fixture(&encoded);
+        let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+        let mut route = StagedDecode::new();
+        let address = route.alloc(len);
+        assert_ne!(address, 0);
+        let ticket = route.bulk_ticket();
+        route
+            .bulk_mut(address)
+            .unwrap_or_else(|| unreachable!("admitted slot"))
+            .copy_from_slice(&body);
+        assert_eq!(
+            route
+                .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
+                .map_err(|e| e.code()),
+            Ok(1)
+        );
+        assert_eq!(
+            route
+                .decode_staged(0, STUDY, SERIES, INSTANCE)
+                .map_err(|e| e.code()),
+            Ok(8)
+        );
+        assert_eq!(route.samples(), [0, 0, 32, 65, 0, 0, 32, 65]);
+        let field: [u8; 8] = route
+            .facts()
+            .get(52..60)
+            .unwrap_or_else(|| unreachable!("fixed record"))
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("fixed field"));
+        actual.push((u64::from_le_bytes(field), expected));
+    }
+    assert_ne!(
+        actual
+            .first()
+            .unwrap_or_else(|| unreachable!("two cases"))
+            .0,
+        actual.get(1).unwrap_or_else(|| unreachable!("two cases")).0,
+        "encoded content must not alias merely because decoded pixels agree"
+    );
+    for (observed, expected) in actual {
+        assert_eq!(observed, expected);
+    }
+}
+
+fn big_endian_native_fixture() -> Vec<u8> {
+    let sop = "1.2.840.10008.5.1.4.1.1.2";
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", sop),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.2"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny fixture"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    let mut elements = vec![
+        text(8, 0x16, "UI", sop),
+        text(8, 0x18, "UI", INSTANCE),
+        text(8, 0x60, "CS", "CT"),
+        text(0x20, 0x0d, "UI", STUDY),
+        text(0x20, 0x0e, "UI", SERIES),
+        us(2, 1),
+        text(0x28, 4, "CS", "MONOCHROME2"),
+        us(0x10, 1),
+        us(0x11, 1),
+        us(0x100, 16),
+        us(0x101, 16),
+        us(0x102, 15),
+        us(0x103, 0),
+        text(0x28, 0x1050, "DS", "4660"),
+        text(0x28, 0x1051, "DS", "200"),
+        text(0x28, 0x1056, "CS", "LINEAR_EXACT"),
+        el(0x7fe0, 0x10, "OW", vec![0x34, 0x12]),
+    ];
+    // Convert the explicitly constructed LE elements to BE. Every tag,
+    // short/long length and US/OW payload word is independently swapped.
+    for element in &mut elements {
+        for pair in element
+            .get_mut(..4)
+            .unwrap_or_else(|| unreachable!("tag"))
+            .chunks_exact_mut(2)
+        {
+            pair.swap(0, 1);
+        }
+        let word = element.get(4..6) == Some(b"US") || element.get(4..6) == Some(b"OW");
+        let long = element.get(4..6) == Some(b"OW");
+        let payload = if long {
+            element
+                .get_mut(8..12)
+                .unwrap_or_else(|| unreachable!("length"))
+                .reverse();
+            12
+        } else {
+            element
+                .get_mut(6..8)
+                .unwrap_or_else(|| unreachable!("length"))
+                .reverse();
+            8
+        };
+        if word {
+            for pair in element
+                .get_mut(payload..)
+                .unwrap_or_else(|| unreachable!("payload"))
+                .chunks_exact_mut(2)
+            {
+                pair.swap(0, 1);
+            }
+        }
+        file.extend_from_slice(element);
+    }
+    multipart(file)
+}
+#[test]
+fn independent_native_big_endian_sample_and_encoded_identity() {
+    let body = big_endian_native_fixture();
+    let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+    let mut route = StagedDecode::new();
+    let address = route.alloc(len);
+    assert_ne!(address, 0);
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("slot"))
+        .copy_from_slice(&body);
+    assert_eq!(
+        route
+            .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
+            .map_err(|e| e.code()),
+        Ok(1)
+    );
+    assert_eq!(
+        route
+            .decode_staged(0, STUDY, SERIES, INSTANCE)
+            .map_err(|e| e.code()),
+        Ok(4)
+    );
+    assert_eq!(
+        route.samples(),
+        [0, 160, 145, 69],
+        "native decoder output is canonical little-endian before unpack"
+    );
+    let field: [u8; 8] = route
+        .facts()
+        .get(52..60)
+        .unwrap_or_else(|| unreachable!("fixed record"))
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("field"));
+    assert_eq!(
+        u64::from_le_bytes(field),
+        7832604162562479415,
+        "identity names encoded BE containers"
+    );
+}
+
+#[test]
+fn independent_invalid_frame_window_is_deferred_and_does_not_poison_other_frames() {
+    // Match frame1's complete Window Center element, not the same digits
+    // inside synthetic UIDs. A same-length non-decimal value preserves
+    // transport lengths and every other attribute/frame.
+    let mut body = fixture();
+    let needle = text(0x28, 0x1050, "DS", "2000");
+    let positions: Vec<_> = body
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(at, bytes)| (bytes == needle).then_some(at + 8))
+        .collect();
+    assert_eq!(positions.len(), 1);
+    let at = *positions
+        .first()
+        .unwrap_or_else(|| unreachable!("one center"));
+    body.get_mut(at..at + 4)
+        .unwrap_or_else(|| unreachable!("found center"))
+        .copy_from_slice(b"oops");
+    let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+    let mut route = StagedDecode::new();
+    let address = route.alloc(len);
+    assert_ne!(address, 0);
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("slot"))
+        .copy_from_slice(&body);
+    assert_eq!(
+        route
+            .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
+            .map_err(|e| e.code()),
+        Ok(3),
+        "retain a per-frame refusal without refusing staging"
+    );
+    assert_eq!(
+        route
+            .decode_staged(0, STUDY, SERIES, INSTANCE)
+            .map_err(|e| e.code()),
+        Ok(4)
+    );
+    let before_samples = route.samples().to_vec();
+    let before_facts = route.facts().to_vec();
+    assert_eq!(
+        route
+            .decode_staged(1, STUDY, SERIES, INSTANCE)
+            .map_err(|e| e.code()),
+        Err("attribute")
+    );
+    assert_eq!(route.samples(), before_samples);
+    assert_eq!(route.facts(), before_facts);
+    assert_eq!(
+        route
+            .decode_staged(2, STUDY, SERIES, INSTANCE)
+            .map_err(|e| e.code()),
+        Ok(4)
+    );
+    assert_eq!(route.samples(), [0, 0, 200, 67]);
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// Closed synthetic metadata/transfer fixture, not full CT IOD validation.
+fn preset_catalogue_fixture(modality: Option<&str>, colour: bool) -> Vec<u8> {
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_default()
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    file.extend(text(8, 0x16, "UI", SOP));
+    file.extend(text(8, 0x18, "UI", INSTANCE));
+    if let Some(modality) = modality {
+        file.extend(text(8, 0x60, "CS", modality));
+    }
+    file.extend(text(0x20, 0x0d, "UI", STUDY));
+    file.extend(text(0x20, 0x0e, "UI", SERIES));
+    file.extend(us(2, if colour { 3 } else { 1 }));
+    file.extend(text(
+        0x28,
+        4,
+        "CS",
+        if colour { "RGB" } else { "MONOCHROME2" },
+    ));
+    if colour {
+        file.extend(us(6, 0));
+    }
+    file.extend(us(0x10, 1));
+    file.extend(us(0x11, 1));
+    file.extend(us(0x100, if colour { 8 } else { 16 }));
+    file.extend(us(0x101, if colour { 8 } else { 16 }));
+    file.extend(us(0x102, if colour { 7 } else { 15 }));
+    file.extend(us(0x103, 0));
+    file.extend(text(0x28, 0x1050, "DS", "40"));
+    file.extend(text(0x28, 0x1051, "DS", "400"));
+    file.extend(el(
+        0x7fe0,
+        0x10,
+        if colour { "OB" } else { "OW" },
+        if colour {
+            vec![1, 2, 3, 0]
+        } else {
+            vec![0xe8, 3]
+        },
+    ));
+    multipart(file)
+}
+fn stage_preset_fixture(route: &mut StagedDecode, body: &[u8]) {
+    let len = u32::try_from(body.len()).unwrap_or_default();
+    let address = route.alloc(len);
+    assert_ne!(address, 0);
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted synthetic slot"))
+        .copy_from_slice(body);
+    assert_eq!(
+        route.stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE),
+        Ok(1)
+    );
+}
+
+#[test]
+fn staged_ct_catalogue_uses_common_presets_without_a_second_parse_or_facts_change() {
+    use ocelli_wasm::remote::RemoteError;
+    let mut route = StagedDecode::new();
+    assert_eq!(route.stage_presets_json(), Err(RemoteError::Staged));
+    stage_preset_fixture(&mut route, &preset_catalogue_fixture(Some("CT"), false));
+    let expected = "[{\"id\":\"soft_tissue\",\"label\":\"Soft tissue\",\"center\":40,\"width\":400,\"function\":\"linear\"},{\"id\":\"lung\",\"label\":\"Lung\",\"center\":-600,\"width\":1500,\"function\":\"linear\"},{\"id\":\"bone\",\"label\":\"Bone\",\"center\":300,\"width\":1500,\"function\":\"linear\"}]";
+    for _ in 0..3 {
+        assert_eq!(route.stage_presets_json().as_deref(), Ok(expected));
+        assert_eq!(route.parse_count(), 1);
+    }
+    assert!(expected.len() < 1024);
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(4));
+    assert_eq!(route.facts().len(), 76);
+    assert_eq!(route.facts().get(72..76), Some([0_u8; 4].as_slice()));
+    assert_eq!(route.parse_count(), 1);
+    assert_eq!(route.release_body(), 1);
+    assert_eq!(route.stage_presets_json(), Err(RemoteError::Staged));
+}
+
+#[test]
+fn non_ct_absent_multi_modality_and_colour_ct_never_inherit_the_prior_catalogue() {
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &preset_catalogue_fixture(Some("CT"), false));
+    assert_ne!(route.stage_presets_json().as_deref(), Ok("[]"));
+    for (modality, colour) in [
+        (Some("MR"), false),
+        (None, false),
+        (Some("CT\\MR"), false),
+        (Some("CT"), true),
+    ] {
+        assert_eq!(route.release_body(), 1);
+        stage_preset_fixture(&mut route, &preset_catalogue_fixture(modality, colour));
+        assert_eq!(route.stage_presets_json().as_deref(), Ok("[]"));
+        assert_eq!(route.parse_count(), 1);
+    }
+}
+
+#[test]
+fn failed_new_native_stage_has_no_catalogue_and_a_valid_retry_uses_its_own_source() {
+    use ocelli_wasm::remote::RemoteError;
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &preset_catalogue_fixture(Some("CT"), false));
+    assert_eq!(route.release_body(), 1);
+    let invalid = [0_u8; 8];
+    let address = route.alloc(8);
+    assert_ne!(address, 0);
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted tiny slot"))
+        .copy_from_slice(&invalid);
+    assert!(
+        route
+            .stage_body(ticket, 8, BOUNDARY, STUDY, SERIES, INSTANCE)
+            .is_err()
+    );
+    assert_eq!(route.stage_presets_json(), Err(RemoteError::Staged));
+    assert_eq!(route.release_body(), 1);
+    stage_preset_fixture(&mut route, &preset_catalogue_fixture(Some("MR"), false));
+    assert_eq!(route.stage_presets_json().as_deref(), Ok("[]"));
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// PS3.3 10.7.1.3: 4x4 at row2/column1 has a4x8 display footprint.
+/// This is source evidence only, not a native View or browser geometry test.
+fn aspect_fixture() -> Vec<u8> {
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_default()
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    let frames = ["2\\1", "1\\2"]
+        .into_iter()
+        .flat_map(|spacing| {
+            item(el(
+                0x28,
+                0x9110,
+                "SQ",
+                item(text(0x28, 0x30, "DS", spacing)),
+            ))
+        })
+        .collect();
+    file.extend(
+        [
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(8, 0x60, "CS", "CT"),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "2"),
+            us(0x10, 4),
+            us(0x11, 4),
+            text(0x28, 0x30, "DS", "9\\9"),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            text(0x28, 0x1050, "DS", "40"),
+            text(0x28, 0x1051, "DS", "400"),
+            text(0x28, 0x1052, "DS", "-1024"),
+            text(0x28, 0x1053, "DS", "1"),
+            el(0x5200, 0x9230, "SQ", frames),
+            el(
+                0x7fe0,
+                0x10,
+                "OW",
+                [1000_u16; 32]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            ),
+        ]
+        .concat(),
+    );
+    multipart(file)
+}
+
+#[test]
+fn cached_actual_frame_aspect_survives_out_of_order_decode_without_changing_facts() {
+    use ocelli_dicom::{DisplayAspectSource, DisplayAspectStatus, FunctionalGroupSource};
+    use ocelli_wasm::remote::RemoteError;
+    let mut route = StagedDecode::new();
+    assert_eq!(route.frame_display_aspect(0), Err(RemoteError::Staged));
+    let body = aspect_fixture();
+    let len = u32::try_from(body.len()).unwrap_or_default();
+    let address = route.alloc(len);
+    assert_ne!(address, 0);
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("tiny admitted fixture"))
+        .copy_from_slice(&body);
+    assert_eq!(
+        route.stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE),
+        Ok(2)
+    );
+    for (frame, expected) in [(0, (2.0, 1.0)), (1, (1.0, 2.0)), (0, (2.0, 1.0))] {
+        let aspect = route
+            .frame_display_aspect(frame)
+            .unwrap_or_else(|_| unreachable!("actual frame"));
+        assert_eq!((aspect.row_step, aspect.column_step), expected);
+        assert_eq!(aspect.status, DisplayAspectStatus::Usable);
+        assert_eq!(
+            aspect.source,
+            DisplayAspectSource::PixelSpacing(FunctionalGroupSource::PerFrame(
+                usize::try_from(frame).unwrap_or_default()
+            ))
+        );
+        assert!(aspect.duplicates.contains(FunctionalGroupSource::TopLevel));
+        assert_eq!(route.display_aspect_staged(frame), Ok(32));
+        assert_ne!(route.display_aspect_ptr(), 0);
+        assert_eq!(route.decode_staged(frame, STUDY, SERIES, INSTANCE), Ok(64));
+        assert_eq!(route.display_aspect_ptr(), 0);
+        assert_eq!(route.display_aspect_staged(frame), Ok(32));
+        assert_ne!(route.display_aspect_ptr(), 0);
+        assert_eq!(route.facts().len(), 76);
+        assert_eq!(route.facts().get(72..76), Some([0_u8; 4].as_slice()));
+        assert_eq!(route.parse_count(), 1);
+    }
+    assert_eq!(route.frame_display_aspect(2), Err(RemoteError::Frame));
+    assert_eq!(route.display_aspect_staged(2), Err(RemoteError::Frame));
+    assert_eq!(route.display_aspect_ptr(), 0);
+    assert_eq!(route.display_aspect_staged(0), Ok(32));
+    assert_eq!(route.release_body(), 1);
+    assert_eq!(route.frame_display_aspect(0), Err(RemoteError::Staged));
+    assert_eq!(route.display_aspect_ptr(), 0);
+    assert_eq!(route.display_aspect_staged(0), Err(RemoteError::Staged));
+}
+
+#[test]
+fn common_aspect_fallback_is_source_owned_and_failed_stage_keeps_none() {
+    use ocelli_dicom::{DisplayAspectSource, DisplayAspectStatus};
+    use ocelli_wasm::remote::RemoteError;
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &preset_catalogue_fixture(Some("CT"), false));
+    for _ in 0..3 {
+        let aspect = route
+            .frame_display_aspect(0)
+            .unwrap_or_else(|_| unreachable!("staged singleton"));
+        assert_eq!(aspect.source, DisplayAspectSource::AssumedSquare);
+        assert_eq!(aspect.status, DisplayAspectStatus::AssumedSquare);
+        assert_eq!((aspect.row_step, aspect.column_step), (1.0, 1.0));
+        assert_eq!(route.parse_count(), 1);
+    }
+    assert_eq!(route.release_body(), 1);
+    let address = route.alloc(8);
+    assert_ne!(address, 0);
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("tiny slot"))
+        .copy_from_slice(&[0; 8]);
+    assert!(
+        route
+            .stage_body(ticket, 8, BOUNDARY, STUDY, SERIES, INSTANCE)
+            .is_err()
+    );
+    assert_eq!(route.frame_display_aspect(0), Err(RemoteError::Staged));
+    assert_eq!(route.release_body(), 1);
+    stage_preset_fixture(&mut route, &preset_catalogue_fixture(Some("MR"), false));
+    assert_eq!(
+        route.frame_display_aspect(0).map(|aspect| aspect.status),
+        Ok(DisplayAspectStatus::AssumedSquare)
+    );
+}

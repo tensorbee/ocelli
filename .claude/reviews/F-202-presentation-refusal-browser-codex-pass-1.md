@@ -1,0 +1,15 @@
+# F-202 presentation refusal browser source review
+
+Result: 0 defects, 0 smells, 0 nitpicks.
+
+Reviewed immutable tree `c1ac768ac1f4c2ec3946fb2a670aa831de561009` against `a0067cfa8df4ecd3d0ee9c787f2602dd49f73b0b`. Sole change: 60 inserted lines in examples/folder-viewer/tests/browser/remote-display.mjs, blob `469442dff89fd179d9e06b26d4d3cb20e8ca8fa3`. Author-recorded SHA256 is `f9a44ef13fdc907eca84a641b94d54198b2644e0a7f9372d382d68e74a553fd5`.
+
+The one-shot wrapper affects only the current owner's frame1 presentation containing SetWindow. It delegates packing to the original function, forwarding viewport and all other commands, and changes only the selected window width/function to LINEAR 0.5. Selection Scroll batches remain untouched. No worker reply, facts, native export or pixels are mocked. Mutation count1 proves this path actually ran.
+
+The invalid window reaches the intended native validation layer. Core commands.ts serializes SetWindow's finite f64 width without enforcing the LINEAR domain. Native commands.rs parses the finite 0.5 and calls presentation.set_window, which uses VoiTransform::new. Pixel lut.rs:361 requires LINEAR width at least1 and rejects 0.5. Native apply_commands stages the transaction in copied state and commits only after every command succeeds, preserving the prior window and Fit on refusal. This matches the [PS3.3 LINEAR domain](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.11.2.html) checked in the preceding multiframe review.
+
+Real range End selects resident frame1 after the original 0/1/0 control. The new test requires the actual named presentation refusal, drained pending/RAF/show operations and mutationcount1, then checks target1 but publication0, old counter, decode log [0,1], and logical requested window2000/400 committed at send. Its actual canvas samples must remain87 with alpha255. This is sensitive to the original unsafe settle: frame1's modality2000 under the retained old window40 clips to255, while published metadata could also wrongly advance. A generic error sentence alone cannot satisfy these assertions.
+
+The original core object is restored in finally around all refusal-driving actions and observations, before the valid retry. The surrounding context also retains its finally cleanup. The same-target ArrowRight retry and ArrowLeft return use real DOM keyboard handling, require publication1 then0 with own centers2000 then40 and parseCount1, and compare actual128 then87 RGBA. Decode log must remain [0,1], demonstrating resident retries. All prior fixture, inverse/identity, nondefault local transform, held-WASM cancellation and successful multiframe golds are unchanged by this insert-only delta.
+
+Read-only source preflight. No test, browser, native tool, GLM, security or performance execution. Author reports syntax exit0 only for this new control. Existing successful browser observations predate this addition and do not establish its runtime result. Coordinator must run the exact matched repaired product and new control before claiming actual refusal/canvas acceptance. Full F-202 acceptance remains separate.

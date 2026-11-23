@@ -6,6 +6,9 @@
 //! and VOI stages together here so pixel arithmetic has one implementation.
 //! F-029 added the presentation stage and F-030 added the colour stage, so all
 //! four of PS3.3 C.11's stages now live in this crate and nowhere else.
+//! F-247 adds the presentation mask beside them, PS3.3 C.9.2, C.7.6.11 and
+//! C.7.6.15, raw values only, with the final display encoding left to the
+//! rendering consumers.
 
 #![doc(test(attr(forbid(unsafe_code))))]
 #![cfg_attr(not(test), no_std)]
@@ -18,6 +21,7 @@ pub mod error;
 pub mod icc;
 pub mod image_plane;
 pub mod lut;
+pub mod mask;
 pub mod stored_pixel;
 
 pub use auto_window::{
@@ -27,19 +31,23 @@ pub use auto_window::{
 
 pub use color::{
     ColorTransform, ColourWindow, DecodedLayout, DecodedPhotometric, DisplayScale, PaletteColorLut,
-    PixelDataEncoding, Rgb,
+    PixelDataEncoding, Rgb, VideoColour, VideoPlaneFormat, VideoPlaneLayout, VideoPlaneRange,
+    VideoPlanes, video_plane_layout, video_planes_from_copy,
 };
 pub use error::PixelError;
-pub use icc::{IccError, IccProfile, IccTransform, RenderingIntent};
+pub use icc::{
+    IccError, IccProfile, IccTransform, RenderingIntent, cie_lab_to_linear_srgb, encode_srgb,
+};
 pub use image_plane::{
     DIRECTION_COSINE_TOLERANCE, ImageDimensions, ImageOrientationPatient, ImagePlane,
     ImagePositionPatient, PixelSpacing,
 };
 pub use lut::{
     LutChain, LutDescriptor, ModalityTransform, PresentationLutEvidence, PresentationLutShape,
-    PresentationTransform, StoredSampleTable, VoiFunction, VoiTransform, lut_descriptor_clones,
-    modality,
+    PresentationTransform, StoredSampleTable, VoiFunction, VoiTransform, WindowPreset,
+    lut_descriptor_clones, modality,
 };
+pub use mask::{MaskDisplay, MaskError, MaskHit, PresentationMask};
 pub use stored_pixel::{
     ByteOrder, PhotometricInterpretation, PixelRepresentation, PlanarConfiguration, SampleLayout,
     StoredBits, StoredPixelDescription,

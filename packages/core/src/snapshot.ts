@@ -158,6 +158,7 @@ const PHOTOMETRIC = new Set<string>([
   "ybr_full",
   "ybr_full_422",
   "ybr_partial_422",
+  "ybr_partial_420",
   "ybr_ict",
   "ybr_rct",
 ]);

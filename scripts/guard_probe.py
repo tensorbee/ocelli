@@ -236,7 +236,11 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
                   f"**Review**: pass 1\n**Verify tree**: 0123456789ab\n")
     elif key == "bin/ocelli.sh compare":
         box.write("tools/oracle/out/run.json", "{}\n")
-    elif key == "python3 scripts/pin_and_size_check.py --with-size":
+    elif key in ("python3 scripts/pin_and_size_check.py --with-size",
+                 "python3 scripts/pin_and_size_check.py --accept-mpeg2"):
+        # F-242. The mpeg2 accept shares this control: the path scan needs
+        # every pack the pins name, and the accept overwrites the record
+        # the with-size branch plants, so one preparation serves both.
         box.write("crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm", b"\x00" * 1000)
         for name in ("LICENSE-MIT", "LICENSE-APACHE"):
             box.write(f"crates/ocelli-wasm/pkg/{name}",
@@ -250,6 +254,27 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
         box.write("crates/ocelli-wasm/pkg-decode/ocelli_wasm.d.ts", bindings)
         box.write("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm",
                   b"\x00" * 1000)
+        # F-241. The video module is checked by the same run, so a healthy
+        # control carries it too, under its own recorded ceiling with the
+        # bridge exports.
+        video_bindings = "".join(
+            f"export function {name}(): void;\n" for name in pins.VIDEO_EXPORTS)
+        box.write("crates/ocelli-wasm/pkg-video/ocelli_wasm.d.ts",
+                  video_bindings)
+        box.write("crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm",
+                  b"\x00" * 1000)
+        # F-242. The mpeg2 module is checked by the same run, so a healthy
+        # control carries it too, beside the video one. The tree's record
+        # is the unmeasured placeholder until the first real build, so the
+        # control writes its own measured record for the planted module.
+        mpeg2_bindings = "".join(
+            f"export function {name}(): void;\n" for name in pins.MPEG2_EXPORTS)
+        box.write("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm.d.ts",
+                  mpeg2_bindings)
+        box.write("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm_bg.wasm",
+                  b"\x00" * 1000)
+        box.write("ci/wasm-mpeg2-size.json",
+                  '{"bytes": 1000, "tolerance": 0.05}\n')
     elif key == "python3 scripts/corpus_check.py":
         # A healthy corpus is present and matches. The real one is not in git
         # and is absent in CI, so the control builds the smallest one that is.

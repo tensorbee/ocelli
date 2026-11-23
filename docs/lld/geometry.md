@@ -1,7 +1,7 @@
 # Geometry
 
-**F-IDs that contributed:** F-070, F-073, F-074, F-075, F-076, F-077, F-079, F-195, F-211
-**Last updated:** 2026-11-06
+**F-IDs that contributed:** F-070, F-073, F-074, F-075, F-076, F-077, F-079, F-195, F-211, F-263
+**Last updated:** 2026-11-23
 
 Hit-testing, projection and measurement in `ocelli-geom`. The HLD names the
 crate and does not give the formulas. The rules below are the local
@@ -189,6 +189,57 @@ interior. An empty path is `Degenerate` and no mask is returned.
 
 `polygon_area` and `spline_point` stay the F-076 functions. This path
 does not call them.
+
+## Closed spline rings, F-263 phase 1
+
+`closed_spline_ring` evaluates the closed ring through `n` control points
+over a `SplineType` of CatmullRom, Linear, BSpline or Cardinal with a
+settable scale. The pad is
+`[p_(n-1), p0, ..., p_(n-1), p0, p1]` and the segments `1..=n` of
+`spline_point`'s own indexing carry the wrapping ghosts. A non-Linear ring
+carries `SPLINE_CHORDS = 21` points per curve segment, the shared ends
+counted once, so `21 * n` vertices: 84 for the four-point square. The
+areas of that square are 79671100/583443 = 136.55335654039897 for
+Catmull-Rom against the exact 410/3, 118523200/1750329 = 67.71481247239805
+for the B-spline against 610/9, and 220300/1323 = 166.51549508692366 for
+Cardinal scale 1.0 against 500/3, each recomputed by exact rational
+arithmetic in `.claude/plans/F-263-design.md`. Linear's ring is the
+control polygon itself, `LinearSpline.js` fixing resolution 0 and scale 0.
+Fewer than three control points is `Degenerate`, a non-finite Cardinal
+scale or vertex is `Frame`.
+
+## The reference livewire cost and search, F-263 phase 1
+
+`livewire_costs` settles the `LivewireScissors.js` cost field over one
+padded window and returns a `LivewireField` whose `path_to` and `snap`
+read it. `livewire_search` is the one-path composition. The per-step cost
+of entering a cell is `0.43 * gradient + 0.43 * laplace + 0.11 *
+direction`, where the gradient term is `1 - g/gmax` against the frame's
+own maximum (`gmax == 0` makes it 1 everywhere, the named improvement over
+the reference's NaN), the Laplace term is the 5 by 5 kernel threshold flag
+against 0.33 with a two-pixel frame border of 1, and the direction term
+crosses the unit gradients with the step, flips both when `dp < 0`, clamps
+`dq` to `-1..1`, and falls back to 1 on a non-finite direction. The
+gradient term scales by `1/sqrt(2)` on an axis-aligned step, and `dp` and
+`dq` are scaled by `1/sqrt(2)` before the `acos` on a diagonal step. The
+search is Dijkstra,
+8 connected, strict improvement, with an indexed binary heap of one live
+entry per cell. The buffers
+are the plan's D3 table, 62 bytes per search cell plus 8 per apron cell,
+and a window past `LIVEWIRE_BYTE_CAP` (128 MiB) refuses before any
+allocation. The largest square window is 1470 by 1470 search cells, where
+the anchors span 1406 columns and rows under the route's 32-pixel padding.
+`livewire_path` keeps its F-077 4-connected contract unchanged. The
+P1-AC4 node comparison has been run against the pinned 5.8.2
+`LivewireScissors` in node over the plan's two fixtures: on the step edge
+the reference's route is the same seven cells this crate's search answers,
+so the observed point-set difference is none, the accumulated Float32
+costs ending at 2.553333282470703 against the exact f64
+2.5533333333333332, and on the flat frame the reference answers no route
+at all, the bare goal at an Infinity cost, its `1 - 0/0` NaN gradient,
+against the 41-point geometric shortest path the `gmax == 0` rule gives.
+The queue and snap divergence itself stays named, D14: the observation is
+a point-set one, not a measurement of the queue order.
 
 ## Ultrasound direction and redaction
 

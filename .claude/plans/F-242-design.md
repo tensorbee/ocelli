@@ -165,8 +165,9 @@ Synthetic clips are written by `scripts/corpus_synth.py` with ffmpeg's MPEG-2 en
 |----|-------------------------------|--------------------|-------------------------------|------------------------|
 | AC1 | Inverse quantisation, H.262 7.4. Hand-computed blocks for an intra DC at each `intra_dc_precision`, a non-intra coefficient under the default matrix and a loaded matrix, linear and non-linear `quantiser_scale`, saturation at both bounds, and mismatch control on an even sum. The implementer computes each value from the transcribed formula and records the working | `crates/ocelli-codec/tests/mpeg2_quant.rs`, H.262 7.4 | The intra rule applied to a non-intra block, a missing sign term, mismatch control on the wrong coefficient | implementation |
 | AC2 | VLC and scan. A hand-assembled bitstream for one macroblock decodes to the coefficients its codes say, under both scans and both intra VLC tables, B-14 and B-15 | `tests/mpeg2_vlc.rs`, Annex B | Table B-15 read for B-14, the alternate scan ignored | implementation |
-| AC3 | Half-sample prediction, H.262 7.6. A 4 by 4 reference with distinct values, a vector of half a sample in x, in y and in both, gives the hand-computed averages with H.262's rounding | `tests/mpeg2_motion.rs` | Truncating division, or rounding the two-tap and four-tap cases alike | implementation |
+| AC3 | Half-sample prediction, H.262 7.6. A 4 by 4 block over a 5 by 5 reference with distinct values, a vector of half a sample in x, in y and in both, gives the hand-computed averages with H.262's rounding | `tests/mpeg2_motion.rs` | Truncating division, or rounding the two-tap and four-tap cases alike | implementation |
 | AC4 | Field and dual-prime prediction. Hand-computed predictions for field prediction in a frame picture, 16 by 8 prediction in a field picture and dual prime, from H.262 7.6's transcribed rules | same | The wrong parity field, or the dual-prime differential vector unscaled | implementation |
+| AC4a | Dual prime through picture assembly, H.262 7.6.3.6 and 7.6.3.7, in 4:2:0, in P-pictures only as 7.6.2 allows. In a frame picture both fields predict their same parity with chroma(vector'[0][0]) from the reference field of the predicted field's parity, and their opposite parity from the other field of the same reference frame, the top field with chroma(vector'[2]) and the bottom field with chroma(vector'[3]), each vector derived by 7.6.3.6 before 7.6.3.7 scales it. In a field picture the same parity prediction uses chroma(vector'[0][0]) and the opposite parity prediction uses chroma(vector'[2]), each read from the most recently decoded reference field of that parity, 7.6.2.1, which for the second field of a coded frame is that frame's own first field when it has the opposite parity. The implementer hand-computes one `decode_picture` fixture per field of a frame picture and one per field of a field-picture P frame, the second field's first field a P field as 7.6.3.5 requires, each citing 7.6.3.6 and 7.6.3.7 with the working shown | `tests/mpeg2_picture.rs`, the frame-picture fixtures with P frame-picture assembly and the field-picture fixtures with P field-picture assembly, under Approach steps 5 and 6 | Chroma scaled before the derivation, the bottom field given vector'[2], the same parity and opposite parity planes swapped, or a second field picture's opposite parity read from the previous frame instead of its own first field | implementation |
 | AC5 | IDCT accuracy, H.262 Annex A, question 1. The `f64` IDCT passes the accuracy test Annex A specifies, over the input ranges and block count it specifies, each statistic recorded beside its limit. A fixed-point IDCT, if AC16 or AC17 force one, passes the same test before it replaces the `f64` form, and both results are recorded | `tests/mpeg2_idct.rs` | A fast IDCT adopted without the test, or one whose error exceeds the limit at the range edges | implementation |
 | AC6 | Demux. The same synthetic clip in MPEG-PS, a bare PES, an elementary stream, MPEG-TS and MP4 gives the same sample table | `tests/video_demux.rs` | A pack header read as a PES, a PTS wrap | implementation |
 | AC7 | Frame identity, natively. For each synthetic clip, frame `n` requested in a shuffled order carries the embedded code `n`, all `N` of `N`, for progressive, interlaced field-picture and interlaced frame-picture clips. A MONOCHROME2 file of the progressive clip gives each frame's Y plane as its stored values, byte for byte against the YBR_PARTIAL_420 file's Y plane, through the monochrome chain, and the page shows the chroma-not-drawn sentence, question 2 | `examples/folder-viewer/tests/video.rs` | Decode order shown as display order, a field pair shown as two frames, a MONOCHROME2 file range-expanded or drawn in colour | implementation |
@@ -190,8 +191,8 @@ Synthetic clips are written by `scripts/corpus_synth.py` with ffmpeg's MPEG-2 en
 2. `ps.rs` and `pes.rs`.
 3. Headers and slices, then the macroblock layer and VLCs.
 4. Inverse quantisation and the `f64` IDCT, item 6.
-5. Prediction, frame first, then field, 16 by 8 and dual prime.
-6. The session, display reordering and the random access rule.
+5. Prediction, frame first, then field, 16 by 8 and dual prime. Field pictures must tighten the vertical f_codes f_code[s][1] to 1 to 4, Table 8-8's field picture rows at the Main, High-1440 and High levels, where frame pictures accept 1 to 5 and refuse 6 to 9 by name.
+6. The session, display reordering and the random access rule. After any refused picture the session must reset the quantiser matrices at the next sequence header, and decode no picture before it, because a refused picture's quant matrix extension may never have been read.
 7. Registry capability, both targets' refusal replaced by playback.
 8. Synthetic clips through `scripts/corpus_synth.py`, AC9's comparison, size and speed.
 9. MONOCHROME2 by item 5.
@@ -276,6 +277,185 @@ Each answer is the operator's unless it says lead. The original options and reco
 5. **Speed.** Real time natively at 720 by 576 and 1920 by 1080, real time in Chrome at 720 by 576, 1080p in Chrome measured and recorded. Applied in AC16, AC17 and the floor table.
 6. **Conformance streams.** Synthetic clips now, made with ffmpeg as a host tool and wrapped by `scripts/corpus_synth.py`, plus a recorded licence assessment of the ISO/IEC 13818-4 conformance streams. Applied in Scope, AC20 and Approach steps 8 and 10.
 
+## Lead amendment on the field picture API, slice 5, 2026-11-21
+
+A field picture decodes one field of a coded frame, and 7.6.2.1 lets the second field predict from the first, so the picture layer has to carry the first field into the second field's decode. The smallest change that keeps the session able to drive it:
+
+- `decode_picture` keeps its signature and decodes frame pictures alone. A field picture handed to it is refused by name, naming the field entry point.
+- `decode_field_picture(picture, sequence, matrices, first: Option<&FirstField>, forward, backward) -> Result<FieldOutcome, VideoError>` decodes a field picture. With no first field it returns `FieldOutcome::First(FirstField)`, which holds the frame with the field's lines written, its parity and its picture_coding_type. With the first field it copies that frame, writes the other parity's lines and returns `FieldOutcome::Complete(Frame)`. A frame picture handed to it is refused by name.
+- `picture_structure(picture)` reads Table 6-14's picture_structure from the header and coding extension, so the session chooses the entry point before decoding.
+
+The first field is borrowed and copied rather than consumed or written in place, so a refused second field leaves the session's first field, references and matrices as they were, the same refusal contract every picture keeps. The copy costs one frame of samples per field-coded frame. The session holds one `FirstField` between the two field pictures of a frame and uses the completed frame exactly as a decoded frame picture, as a reference and for output, so a field pair is one frame, AC7.
+
+The reference fields follow 7.6.2.1 from the same `forward` and `backward` the session already holds. A P first field reads both fields of `forward`. A P second field reads the other parity from its own first field and its own parity from `forward`, and after an I first field it reads the first field alone, with 7.6.3.5's four restrictions refused by name. A B field reads `forward` and `backward` and never its own first field. 6.1.1.4.1 and 6.3.10's pairing rules, opposite parity and the coding types an I, P or B first field admits, are refused by name.
+
+## Lead amendment on the session, slice 6, 2026-11-21
+
+The session refuses a Simple profile stream, because this plan admits the Main profile alone, and accepts the Low and High 1440 levels beside Main and High, each held to its own Table 8-11 bound for the Main profile, 352 by 288, 1440 by 1088, 720 by 576 and 1920 by 1088. 7.6.1's rule that dual prime is used only in P pictures with no B pictures between the predicted and reference fields or frames is a deliberate non-check: whether a P picture uses dual prime is a fact of its macroblocks that the picture layer does not report, and 7.6.3.6 with Table 7-11 defines the decoder's arithmetic whatever the stream does, so a stream that breaks the rule decodes by the clause and not by a guess of the encoder's intent. Reference and output frames are not yet pre-sized from the sequence header and reused, because the picture layer allocates a frame per picture, and that is deferred to AC16's speed run, which decides whether the allocation matters. The session writes the picture layer's `Frame`, three 8-bit planes at the macroblock-aligned coded size, and the crop to the visible size and the mapping to the viewer's planes belong to Approach step 7.
+
 ## Open questions
 
 None. Questions 1 to 6 are answered above. AC14's reviewer check of the cited standards and of the clause numbers this plan gives from recollection, and AC15's unverified tracker rows, are evidence rows with an owner and a stage, not open decisions.
+
+## Lead amendment on Approach step 7, 2026-11-21
+
+The step 7 design note is `.claude/plans/F-242-step7-design-note.md`. The
+lead ruled on its eight questions and its three findings.
+
+- **The registry already reports MPEG-2 as a stream capability**, so step 7
+  changes no registry row. It replaces the two targets' refusals.
+- **The session's frame is padded to whole macroblocks**, so one shared
+  crop to the visible size, in `ocelli-codec`, feeds both targets.
+- **The folder viewer decodes MPEG-2 in its local process (Q1),** as item 1
+  says. The process decodes on the want request and the page skips the
+  worker for that source.
+- **The colour default stands (Q2).** H.262 6.3.6 says that with no sequence
+  display extension, or with colour_description 0, the matrix coefficients
+  are implicitly defined by the application, so PS3.3's selection is the
+  application's definition and no BT.709 default exists. The LLD records the
+  clause.
+- **The MPEG-2 refusal keeps its error code 3 (Q3),** now meaning the MPEG-2
+  decoder refused, with no new code.
+- **A native decode refusal is named by its structure name alone (Q4),** so
+  no number read from the stream is echoed.
+- **MONOCHROME2 in `@ocelli/core` draws through the monochrome route (Q5),**
+  and a query the engine cannot answer for one channel is refused by name.
+- **The size is measured before wasm glue is written (Q6).** A measured
+  delta beyond the video module's tolerance goes to the operator, as AC13
+  says.
+- **AC7 closes at step 8 (Q7),** on the identity clips. Step 7 asserts that
+  container and request order do not change the frames.
+- **A second request for one source waits on the source's lock (Q8)** rather
+  than failing.
+- The folder page's container list gains the program stream and the bare
+  PES, which F-242 adds and the list did not accept.
+- Each target drops its own copy of the stream once the session holds one,
+  so the stream is held once.
+
+## Lead amendment after the step 7 native review pass 1, 2026-11-21
+
+Review pass 1 of slices 7a to 7c found two defects, five smells and three
+nits. The lead ruled on each.
+
+- **MPEG-2's colour comes from the stream alone (D1).** The range is always
+  studio and the matrix comes only from the stream's own sequence display
+  extension, so a container colour box is never a colour source for MPEG-2.
+  A container box that contradicts the stream, by a full-range flag or by a
+  matrix other than the stream's own or BT.601 where the stream has none, is
+  refused by name at prepare, because the file is mis-authored and the
+  viewer cannot know which declaration is true.
+- The More page agrees with itself that MPEG-2 plays locally (D2).
+- A source the local process decodes refuses an uploaded frame (S1).
+- The matrix and the chroma order are pinned by hand-computed values from
+  H.262 Table 6-9 in the folder viewer's own tests (S2), and the MONOCHROME2
+  readout is compared with the colour file's Y plane (S3).
+- A colour file with an odd visible size is refused by name at prepare, as
+  F-241's conversion refuses it, and a MONOCHROME2 file of odd size plays,
+  because it draws Y alone (S4).
+- The session's memory bound covers every per-sample table and is pinned by
+  a test (S5).
+- The step's tests live in `serve.rs` and `video_source.rs` rather than the
+  plan's `tests/video.rs` (N1). A decode panic refuses that source by name
+  from then on rather than poisoning it in silence (N2). The momentary
+  third copy of the stream at prepare is accepted (N3).
+
+## Operator decision on AC13, 2026-11-22
+
+Step 7d measured the video module with the decoder reachable at 3,155,038
+bytes against a base of 3,080,762 and a ceiling of 3,090,962, a delta of
+74,276 bytes and 27,950 gzipped, 64,076 bytes over. The operator chose a
+fourth lazily loaded module now. The MPEG-2 decoder ships in its own wasm
+module, loaded only when an MPEG-2 file opens, with its own size record and
+budget. The video module does not grow, and the render and decode modules
+stay unchanged.
+
+## Lead amendment on the lazy MPEG-2 module, 2026-11-22
+
+The design note is `.claude/plans/F-242-lazy-module-design-note.md`. The
+module is the video module's build plus the decoder, behind a new Cargo
+feature, so the frame is decoded, converted and drawn inside one instance
+and D3 holds. The plain video build keeps the decoder unreachable and its
+bytes unchanged. The lead accepted the note's five recommendations.
+
+- `pkg-mpeg2` follows `pkg-video`'s shipping status and does not ship in
+  `@ocelli/wasm` in this story (Q1).
+- The shell's list of MPEG-2 transfer syntaxes is one named constant, held
+  equal to the Rust registry's by a test (Q2).
+- An instance or DICOMweb source that the video module finds to be MPEG-2 is
+  refused by name with code 3, and the caller opens it with the MPEG-2
+  module. There is no automatic retry (Q3).
+- The folder destination keeps its refusal in both builds, so each target
+  keeps one decode path (Q4).
+- Each slice that touches the video build proves `pkg-video` byte-identical
+  to its base, and the size checks run on every module (Q5).
+
+## Lead amendment on proving pkg-video unchanged, 2026-11-22
+
+Slice A's plain video build measured 3,080,762 bytes, the base's size, and
+differed from the base module in eight bytes. All eight are the line fields
+of five panic `Location` records for `crates/ocelli-wasm/src/video.rs`
+(lines 1223, 1226, 2049, 2089 and 2345 at base), each shifted by exactly 83,
+the number of lines the `cfg(feature = "mpeg2-worker")` additions insert
+above them. The base rebuilt at another worktree path is byte-identical to
+itself, so the build is path-independent, and the compiled code is
+identical. "Byte-identical" for `pkg-video` therefore means identical apart
+from the line fields of the panic locations of files the slice edits, each
+decoded and listed with its shift. A slice that changes any other byte, or
+the size, has changed the plain build.
+
+## Lead amendment after the lazy module slices A and B review pass 1, 2026-11-22
+
+- **The plain video module's MPEG-2 refusal names its remedy (D3).** Its
+  sentence says the stream is opened with the MPEG-2 module and names no
+  story. This is a deliberate change to the plain build, so the
+  byte-identity proof for this slice lists the changed string bytes beside
+  the panic location shifts. The new sentence is no longer than the old
+  one, so the module does not grow.
+- **The shell's MPEG-2 list is held equal to the Rust registry's by a test
+  that reads both (D2),** so a change on either side goes red.
+- Every refusal slice A adds is claimed by a probe, and the census budget is
+  recorded by hand for the counts this slice changes (D1).
+
+## Lead amendment after the lazy module slices A to C review, 2026-11-22
+
+- The lazy module's worktree now holds the closed step 7 native tree, so it
+  carries the reviewed `mpeg2::colour` rule, and the wasm target calls that
+  one copy with its two arguments (D1).
+- The colour rule is tested at open in the MPEG-2 module, through a fixture
+  whose container box contradicts the stream (D2).
+- A caller opens an MPEG-2 stream with `mpeg2ModuleUrl`, and the shell
+  refuses an MPEG-2 stream that names only `moduleUrl`, so the design note's
+  allowance for passing the MPEG-2 build as `moduleUrl` is withdrawn (S4).
+- The glue's frame identity, each shown index carrying its own picture in
+  presentation order, is asserted in the browser suite at integration,
+  because the glue compiles only for wasm32 (S1, S2).
+- The `mpeg2-worker` host tests run in a gate arm (S5).
+
+## Carried to S49, 2026-11-23
+
+The operator closed S48 with the ready set and carried F-242. The decoder,
+both native and browser playback, the lazy MPEG-2 module and MONOCHROME2 are
+integrated and reviewed slice by slice. The S48 whole-sprint review found
+the story incomplete. These remain.
+
+- **AC9, not run.** The corpus audit's independent decode compares ffmpeg
+  with ffmpeg's own gold and never calls Ocelli's decoder. S49 adds a
+  harness that decodes the six MPEG-2 corpus clips through `Mpeg2Session`,
+  keeps ffmpeg's raw planes, and records per plane and per frame the largest
+  and mean absolute difference, the frame code read back from every frame,
+  and the ffmpeg version and command in `docs/lld/codecs.md` under D14.
+- **AC7, native frame codes.** No native test reads frame `n`'s embedded
+  code from the six MPEG-2 corpus clips, interlaced ones included.
+- **AC5, IEEE 1180 statistics.** Annex A requirement 2 is recorded as
+  limits, not measured values.
+- **AC14.** The reconciliation against the in-force H.262 edition is open.
+- **AC13.** `pkg-video` measures 3,087,206 bytes against a recorded
+  2,943,774 and a 3,090,962 ceiling. The growth arrived with the F-241 and
+  F-242 shared demuxer work and is not attributed by symbol.
+- **AC16 to AC18, deferred by the operator with every performance and
+  memory acquisition.** The `codec.mpeg2_decode` bench subject and the
+  300-frame clips AC16 needs do not exist yet.
+- **F-241 is not done,** and F-242 depends on it.
+- The last fix rounds of the lazy module and its MONOCHROME2 slice were
+  verified by mutation and by the browser suite, not by a further clean
+  review pass, so S49 opens with that review.

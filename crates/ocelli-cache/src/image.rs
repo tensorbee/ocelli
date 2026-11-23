@@ -25,12 +25,19 @@
 //! description and no plane, because the session never receives them.
 //! [`ImageCache`] is generic over the value and the two tiers share the
 //! `Lru`, the events and the stale rule.
+//!
+//! F-279 makes [`DecodedFrame::new`] checked. A frame whose sample buffer
+//! disagrees with its description, whose description admits no frame at all,
+//! or whose plane contradicts the description's grid is refused with
+//! [`ShapeError`] before any admission, and the caller's buffer comes back
+//! in [`ShapeRejection`], because section 20's rule is that a caller's
+//! buffer is not thrown away.
 
 use alloc::vec::Vec;
 
 use bytemuck::{Pod, Zeroable};
 use ocelli_core::Stored;
-use ocelli_pixel::{ImagePlane, StoredPixelDescription};
+use ocelli_pixel::{ImageDimensions, ImagePlane, PixelError, StoredPixelDescription};
 
 use crate::lru::{Budgeted, Lru};
 use crate::tier::{CacheTier, Pressure};
@@ -143,6 +150,41 @@ pub enum HandoffError {
     Length { expected: u64, actual: u64 },
 }
 
+/// Why a `DecodedFrame` was refused, with the caller's buffer returned.
+///
+/// HLD section 20's rule is that a caller's buffer is not thrown away, so the
+/// samples move back out unmodified for reuse.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ShapeRejection {
+    /// What refused the frame.
+    pub error: ShapeError,
+    /// The buffer the caller passed, returned unmodified.
+    pub samples: Vec<u8>,
+}
+
+/// One refusal reason of [`DecodedFrame::new`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeError {
+    /// The sample buffer is not the length the description implies.
+    Length {
+        /// The description's sample count times its container bytes.
+        expected: usize,
+        /// The length of the buffer the caller passed.
+        actual: usize,
+    },
+    /// The description admits no frame at all, so no buffer can agree
+    /// with it: an odd column count on a subsampled layout, PS3.3
+    /// C.7.6.3.1.2, or a count or container multiply above `usize`.
+    Description(PixelError),
+    /// The plane's dimensions do not name the description's grid.
+    PlaneDimensions {
+        /// The description's rows and columns.
+        expected: ImageDimensions,
+        /// The plane's rows and columns.
+        actual: ImageDimensions,
+    },
+}
+
 impl HandoffMeta {
     /// Wire length of [`Self::to_le_bytes`].
     pub const BYTES: usize = 24;
@@ -241,8 +283,10 @@ impl HandoffMeta {
 /// One decoded frame, the decoded tier's value type.
 ///
 /// `bytes` is the sample buffer length and not a computed
-/// `rows * columns * bytes_per_pixel`, because the buffer is the allocation
-/// and a computed figure can disagree with it.
+/// `rows * columns * bytes_per_pixel`, because the buffer is the allocation.
+/// F-279 makes the constructor refuse a buffer that disagrees with the
+/// description or a plane that disagrees with the description's grid, so a
+/// held frame can no longer contradict the metadata it was admitted under.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedFrame {
     description: StoredPixelDescription,
@@ -252,12 +296,74 @@ pub struct DecodedFrame {
 
 impl DecodedFrame {
     /// Assemble one decoded frame from its description, plane and samples.
-    pub fn new(description: StoredPixelDescription, plane: ImagePlane, samples: Vec<u8>) -> Self {
-        Self {
+    ///
+    /// The checks run in this order, F-279's N5: the description's sample
+    /// count first, because the expected length derives from it and it
+    /// refuses a description that admits no frame at all before any
+    /// comparison, then the container-byte multiply, then the exact buffer
+    /// length, then the plane's dimensions.
+    ///
+    /// # Errors
+    ///
+    /// [`ShapeError::Description`] when `sample_count` refuses the layout, an
+    /// odd column count on a subsampled layout or a count above `usize`, or
+    /// when the container-byte multiply overflows `usize`.
+    /// [`ShapeError::Length`] when the buffer is not the description's byte
+    /// length. [`ShapeError::PlaneDimensions`] when the plane's grid differs
+    /// from the description's. [`ShapeRejection::samples`] is the caller's
+    /// own buffer in every refusal, returned unmodified for reuse.
+    pub fn new(
+        description: StoredPixelDescription,
+        plane: ImagePlane,
+        samples: Vec<u8>,
+    ) -> Result<Self, ShapeRejection> {
+        let sample_count = match description.sample_count() {
+            Ok(count) => count,
+            Err(error) => {
+                return Err(ShapeRejection {
+                    error: ShapeError::Description(error),
+                    samples,
+                });
+            }
+        };
+        // `StoredBits::new` accepts only 8, 16 or 32 Bits Allocated, so the
+        // divisor is exact and this multiply is the only unchecked step. On
+        // wasm32 a count above `usize` is refused here as well as in
+        // `sample_count`, because the same overflow is one description
+        // refusal either way.
+        let expected =
+            match sample_count.checked_mul(usize::from(description.bits.bits_allocated() / 8)) {
+                Some(bytes) => bytes,
+                None => {
+                    return Err(ShapeRejection {
+                        error: ShapeError::Description(PixelError::LengthOverflow),
+                        samples,
+                    });
+                }
+            };
+        if samples.len() != expected {
+            return Err(ShapeRejection {
+                error: ShapeError::Length {
+                    expected,
+                    actual: samples.len(),
+                },
+                samples,
+            });
+        }
+        if plane.dimensions() != description.dimensions {
+            return Err(ShapeRejection {
+                error: ShapeError::PlaneDimensions {
+                    expected: description.dimensions,
+                    actual: plane.dimensions(),
+                },
+                samples,
+            });
+        }
+        Ok(Self {
             description,
             plane,
             samples,
-        }
+        })
     }
 
     /// The stored pixel description this frame was decoded under.

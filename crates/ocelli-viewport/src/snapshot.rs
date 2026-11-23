@@ -340,6 +340,7 @@ fn photometric_from(value: PhotometricInterpretation) -> PhotometricDto {
         PhotometricInterpretation::YbrFull => PhotometricDto::YbrFull,
         PhotometricInterpretation::YbrFull422 => PhotometricDto::YbrFull422,
         PhotometricInterpretation::YbrPartial422 => PhotometricDto::YbrPartial422,
+        PhotometricInterpretation::YbrPartial420 => PhotometricDto::YbrPartial420,
         PhotometricInterpretation::YbrIct => PhotometricDto::YbrIct,
         PhotometricInterpretation::YbrRct => PhotometricDto::YbrRct,
         PhotometricInterpretation::Xyb => PhotometricDto::Xyb,
@@ -355,6 +356,7 @@ fn photometric_dto(value: PhotometricDto) -> PhotometricInterpretation {
         PhotometricDto::YbrFull => PhotometricInterpretation::YbrFull,
         PhotometricDto::YbrFull422 => PhotometricInterpretation::YbrFull422,
         PhotometricDto::YbrPartial422 => PhotometricInterpretation::YbrPartial422,
+        PhotometricDto::YbrPartial420 => PhotometricInterpretation::YbrPartial420,
         PhotometricDto::YbrIct => PhotometricInterpretation::YbrIct,
         PhotometricDto::YbrRct => PhotometricInterpretation::YbrRct,
         PhotometricDto::Xyb => PhotometricInterpretation::Xyb,
@@ -510,6 +512,8 @@ enum PhotometricDto {
     YbrFull422,
     #[serde(rename = "ybr_partial_422")]
     YbrPartial422,
+    #[serde(rename = "ybr_partial_420")]
+    YbrPartial420,
     #[serde(rename = "ybr_ict")]
     YbrIct,
     #[serde(rename = "ybr_rct")]

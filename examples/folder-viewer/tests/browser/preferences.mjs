@@ -1328,6 +1328,68 @@ async function observeStoredDefault(url, browser, folders) {
     const released = await page.evaluate((b) => ({ paints: window.__paints, labels: window.__paintLabels.slice(b) }), before);
     return { held, released };
   });
+  // AC7. The stored default's trial held, a reader's number key during the
+  // hold, the reader's own request settled, then the paint hold released.
+  // The reader's window is the first and only paint of that series. The
+  // reader's preset (Bone) differs from the stored default (Lung), so the
+  // reader's own draw is a distinct key (D8). RED on the old source and
+  // GREEN after (review pass 2, S2): on the old source the trial fetched
+  // under the pump's abort signal, and the reader's commit's own showIndex
+  // aborts that signal, so the held trial dropped as an AbortError. After
+  // the trial carried its own abort controller the row became a regression
+  // pin for the latest-reader-choice rule. The hold's engagement
+  // is the route's own record, the request the release will continue, and
+  // the reader's settle is the page's own commit event, because the commit
+  // point of a window change is a successful preview reply (D4). The
+  // page's inflight map is not the promise: a held request can leave the
+  // map while its reply stays held at the route.
+  seen.reader = await withPage(browser, async (page) => {
+    await plant(page, { "ocelli.prefs": documentJSON({ ...PLAIN_DOC, defaultPreset: "lung" }) });
+    await page.addInitScript(PAINT_PROBE);
+    await page.goto(url);
+    await openFolder(page, folders.two, "Lung");
+    await page.keyboard.press("ArrowDown");
+    await settle(page, "Lung");
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let armed = true;
+    let heldTrial = false;
+    // The reopen's stored-default trial must be a request the page actually
+    // issues (D8). The first open's own stored-default commit cached the
+    // trial's key, so without the drop the reopened trial is a cache hit,
+    // the hold never engages, and the hold's terminal event never exists.
+    await page.evaluate(() => dropCache());
+    await page.route("**/preview", (route) => {
+      if (armed && route.request().headers()["x-ocelli-window-preset"] === "lung") {
+        armed = false;
+        heldTrial = true;
+        return gate.then(() => route.continue());
+      }
+      return route.continue();
+    });
+    const before = await page.evaluate(() => window.__paints);
+    await page.locator("#series-list button", { hasText: "#1" }).first().click();
+    // The reader's number key waits for the hold's own terminal event: the
+    // route has the trial's request, so the trial's reply is the one the
+    // release continues.
+    const heldDeadline = Date.now() + 8000;
+    while (!heldTrial) {
+      if (Date.now() > heldDeadline) throw new Error("the reopened stored-default trial never reached the hold");
+      await page.waitForTimeout(50);
+    }
+    await page.waitForTimeout(700);
+    const held = await page.evaluate((b) => ({ before: b, paints: window.__paints, labels: window.__paintLabels.slice(b) }), before);
+    // The reader chooses Bone, and the page's own commit is the settle:
+    // the commit point of a window change is a successful preview reply,
+    // so activePreset bone is the reader's request settled (D4).
+    await page.keyboard.press("3");
+    await page.waitForFunction(() => activeViewport().activePreset === "bone", null, { timeout: 8000 });
+    const during = await page.evaluate((b) => ({ paints: window.__paints, labels: window.__paintLabels.slice(b) }), before);
+    release();
+    await settle(page, "Bone");
+    const released = await page.evaluate((b) => ({ paints: window.__paints, labels: window.__paintLabels.slice(b) }), before);
+    return { held, during, released, corner: await sample(page) };
+  });
   // The tile-mode hold.
   seen.tiles = await withPage(browser, async (page) => {
     await plant(page, { "ocelli.prefs": documentJSON({ ...PLAIN_DOC }) });
@@ -1519,7 +1581,7 @@ async function observeStoredDefault(url, browser, folders) {
 
 function storedDefaultProblems(seen) {
   const problems = [];
-  const { main, hold, cacheHit, tiles, inspectTiles, superseded, ctSupersede, failedTrial, preMove } = seen;
+  const { main, hold, cacheHit, reader, tiles, inspectTiles, superseded, ctSupersede, failedTrial, preMove } = seen;
   if (main.applied.corner !== "WW 1500  WL -600  Lung" || main.applied.soft !== 236 || main.applied.lung !== 94) {
     problems.push(`the applied default shows ${JSON.stringify(main.applied)}, not Lung with greys 236 and 94`);
   }
@@ -1563,6 +1625,24 @@ function storedDefaultProblems(seen) {
   if (!cacheHit.released.paints) problems.push("the released cache-hit trial painted nothing");
   if (cacheHit.released.labels.length && !cacheHit.released.labels[cacheHit.released.labels.length - 1].endsWith("  Lung")) {
     problems.push(`the released cache-hit trial last painted ${JSON.stringify(cacheHit.released.labels[cacheHit.released.labels.length - 1])}`);
+  }
+  // AC7. The reader's Bone choice during the held stored-default trial: no
+  // paint during the hold or the reader's own settle, and the release
+  // paints the reader's Bone first and only.
+  if (reader.held.paints !== reader.held.before) {
+    problems.push(`the held stored-default trial painted ${reader.held.paints - reader.held.before} greys before its release`);
+  }
+  if (reader.during.paints !== reader.held.before) {
+    problems.push(`the reader's own draw painted while the hold was still on: ${reader.during.paints - reader.held.before} paints`);
+  }
+  if (reader.released.paints !== reader.held.before + 1) {
+    problems.push(`the release painted ${reader.released.paints - reader.held.before} times, wanted the reader's one paint`);
+  }
+  if (!reader.released.labels.length || !reader.released.labels[0].endsWith("  Bone")) {
+    problems.push(`the first paint's label is ${JSON.stringify(reader.released.labels[0])}, wanted the reader's Bone line`);
+  }
+  if (reader.corner.corner !== "WW 1500  WL 300  Bone" || reader.corner.soft !== 83 || reader.corner.lung !== 0) {
+    problems.push(`after the release the corner is ${JSON.stringify(reader.corner)}, wanted Bone with greys 83 and 0`);
   }
   if (tiles.held.tiles !== tiles.held.before) {
     problems.push(`the tile-mode hold painted ${tiles.held.tiles - tiles.held.before} tiles, labels ${JSON.stringify(tiles.held.labels)}`);
@@ -2041,6 +2121,7 @@ async function main() {
     const storedDefault = await observeStoredDefault(origin, browser, folders);
     problems.push(...storedDefaultProblems(storedDefault));
     console.log("AC10: the default applies once, the hold gates every paint site");
+    console.log(`AC7: the reader's first label ${JSON.stringify(storedDefault.reader.released.labels[0])}, corner ${JSON.stringify(storedDefault.reader.corner.corner)}`);
 
     const nonApplication = await observeNonApplication(origin, browser, folders);
     problems.push(...nonApplicationProblems(nonApplication));

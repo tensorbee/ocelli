@@ -95,7 +95,12 @@ fn frame(position: [f64; 3]) -> Option<DecodedFrame> {
         dimensions,
     )
     .ok()?;
-    Some(DecodedFrame::new(description, plane, vec![0_u8; 24]))
+    // F-279 makes the constructor checked. The 24-byte buffer is the
+    // 3 by 4 sixteen-bit description's exact length, 3 * 4 * 2, so the shape
+    // refusal cannot fire on this fixture, and the route answers its
+    // existing fixture error like every other refusal in this file. The
+    // pixel validations above are unchanged.
+    DecodedFrame::new(description, plane, vec![0_u8; 24]).ok()
 }
 
 fn orientation() -> Option<ImageOrientationPatient> {

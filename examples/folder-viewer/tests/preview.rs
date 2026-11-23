@@ -10,10 +10,10 @@ use ocelli_core::{Index, Pt};
 use ocelli_dicom::{FrameGeometry, MetadataSet, MultiframeMetadata, parse_part10};
 use ocelli_folder_viewer::{
     AutoSource, FRAME_LIST_CAP, FrameRequest, ImagePoint, MeasureShape, Preview, PreviewError,
-    SLICES, Viewer, ViewerConfig, age_text, dicom_date_text, dicom_time_text, exposure_mas,
-    handle_connection, headers_json, inspect_json, measure_frame, patient_orientation_letters,
-    person_name_text, plane_from_token, plane_token, preview_first_frame, preview_frame, serve_on,
-    slice,
+    SLICES, ShutterState, Viewer, ViewerConfig, age_text, dicom_date_text, dicom_time_text,
+    exposure_mas, handle_connection, headers_json, inspect_json, measure_frame,
+    patient_orientation_letters, person_name_text, plane_from_token, plane_token,
+    preview_first_frame, preview_frame, serve_on, slice,
 };
 use ocelli_pixel::VoiFunction;
 use ocelli_viewport::presentation::WindowPreset;
@@ -302,14 +302,39 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
         .and_then(|rest| rest.find("});").and_then(|end| rest.get(..end)))
         .ok_or_else(|| "the measure call does not close".to_owned())?;
     if !measure_call.contains("\"X-Ocelli-File\": id")
-        || !measure_call.contains("body: pointsAttr(points)")
+        || !measure_call.contains("\"X-Ocelli-Shape\": token")
+        || !measure_call.contains("body")
     {
         return Err(format!(
             "the measure call is not by id with the points: {measure_call}"
         ));
     }
-    // F-215 AC17. The five kinds Save marks writes say so. Lead amendment 2:
-    // the kinds it does not write keep "not saved".
+    // F-263 phase 1 amendment of the F-211 pin above. The plan prescribes
+    // the new call shape: the livewire request body carries the window
+    // centre, width and function (D2, plan 877 and the consumer map's
+    // "the livewire body carrying the window centre, width and function"),
+    // the spline body carries its type token, and the drawing preview is
+    // one batched request per animation frame on the same route (plan
+    // 861 to 864). The points therefore ride a body variable built from
+    // pointsAttr(points) instead of the inline body expression. The
+    // checks are scoped, S3: the body statement inside this measure call
+    // slice, not a page-wide substring.
+    if !measure_call.contains("\n    body\n") {
+        return Err("the measure call does not send the body statement".to_owned());
+    }
+    let post_measure = page
+        .find("function postMeasure")
+        .ok_or_else(|| "the page has no postMeasure".to_owned())?;
+    let post_measure_slice = page
+        .get(post_measure..)
+        .and_then(|rest| rest.find("\n}").and_then(|end| rest.get(..end)))
+        .ok_or_else(|| "postMeasure does not close".to_owned())?;
+    if !post_measure_slice.contains("let body = pointsAttr(points);") {
+        return Err("the measure body does not start from the points".to_owned());
+    }
+    // F-215 AC17, amended by phase 1: the saved kinds say so, and the
+    // kinds Save marks writes now include the four phase 1 kinds, D3.
+    // The Cobb sentence names the patient spacing gate its save rides.
     for sentence in [
         "\"tool-rect\": \"A region. The local process reports its area and the mean, SD, minimum and maximum of the modality values whose pixel centres are inside it. Save marks writes it as TID 1500.\"",
         "\"tool-ellipse\": \"A region. The local process reports its area and the mean, SD, minimum and maximum of the modality values whose pixel centres are inside it. Save marks writes it as TID 1500.\"",
@@ -317,10 +342,10 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
         "\"tool-length\": \"The distance between the two points, from the local process. Millimetres from Pixel Spacing, or from Imager Pixel Spacing with a magnification factor, millimetres at the detector from Imager Pixel Spacing alone, and pixels when the file gives no spacing. Save marks writes it as TID 1500.\"",
         "\"tool-text\": \"A note on this image. Size and colour can be changed. Save marks writes it as TID 1500.\"",
         "\"tool-angle\": \"Drag the first arm to the vertex, then click the end of the second arm. The local process reports the angle at the vertex. It is not saved.\"",
-        "\"tool-cobb\": \"Drag one line, then drag a second line. The local process reports the acute angle between them. It is not saved.\"",
-        "\"tool-bidirectional\": \"Drag the long axis. A short axis is placed across its middle at half its length. The local process reports both lengths as drawn. It is not saved.\"",
-        "\"tool-arrow\": \"Drag from the tail to the head, then type an optional note and press Enter. It has no number and it is not saved.\"",
-        "\"tool-probe\": \"Click a pixel. The local process reports its modality value with its unit. It is not saved.\"",
+        "\"tool-cobb\": \"Drag one line, then drag a second line. The local process reports the acute angle between them. Save marks writes it as TID 1500 with its angle under the patient spacing gate.\"",
+        "\"tool-bidirectional\": \"Drag the long axis. A short axis is placed across its middle at half its length. The local process reports both lengths as drawn. Save marks writes it as TID 1500.\"",
+        "\"tool-arrow\": \"Drag from the tail to the head, then type an optional note and press Enter. It has no number. Save marks writes it as TID 1500.\"",
+        "\"tool-probe\": \"Click a pixel. The local process reports its modality value with its unit. Save marks writes it as TID 1500.\"",
         "\"key-image\": \"Marks this image in the series list. Save marks writes the key images as a Key Object Selection.\"",
     ] {
         if !page.contains(sentence) {
@@ -441,6 +466,12 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
         "<option value=\"soft_tissue\">Soft tissue</option>",
         "<option value=\"lung\">Lung</option>",
         "<option value=\"bone\">Bone</option>",
+        // F-202. The private native catalogue's closed set of preset names
+        // with constant labels. The line carries no number and no modality
+        // test, and the pairs the catalogue validates come only from the
+        // native staged metadata rows, so it is a label catalogue and not a
+        // window row. soft_tissue stays forbidden everywhere else.
+        "const labels = { soft_tissue: \"Soft tissue\", lung: \"Lung\", bone: \"Bone\" };",
     ];
     let windowless = page
         .replace("TID 1500", "TID")
@@ -490,8 +521,29 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
     ) {
         return Err("the file window index is not sent".to_owned());
     }
-    if !function_body(page, "copyWindow")?.contains("vp.windowIndex = index;") {
-        return Err("a linked window copy drops the file window index".to_owned());
+    let copy = function_body(page, "copyWindow")?;
+    let numbers = function_body(page, "fileWindowNumbers")?;
+    // F-280 AC18. The routed body writes no window field of its own. Each
+    // target commits through the entry point with propagate: false, on the
+    // gesture-time captured active cell, and the signal skip sits beside
+    // the remote skip. The series lookup stays inside fileWindowNumbers.
+    if !copy.contains("fileWindowNumbers(image, source)")
+        || copy.contains("vp.windowIndex = index;")
+        || copy.contains("vp.overrideWindow =")
+        || copy.contains("vp.activePreset =")
+        || copy.contains("vp.windowChoice =")
+        || !copy.contains("chooseWindow(vp,")
+        || !copy.contains("{ propagate: false }")
+        || !copy.contains("wasActive")
+        || !copy.contains("vp.signalDisplayed) continue;")
+        || !numbers.contains("if (!entry.fn) return null;")
+        || !numbers.contains("seriesWindows.get(image.seriesKey)")
+        || !numbers.contains("center: entry.center, width: entry.width")
+    {
+        return Err(
+            "linked windows do not commit through the entry point and carry only the window"
+                .to_owned(),
+        );
     }
     // AC17. The region window imports `windowRegion` from the built library
     // through the import map, and says so when the build is missing.
@@ -921,14 +973,32 @@ fn the_page_offers_mouse_profiles() -> Result<(), String> {
         ],
         "AC4",
     )?;
-    // F-214 amendment 5. A window drag on any button commits by the drag's
-    // mode, which clears the preset and the file window index as a left
-    // button drag does.
+    // F-214 amendment 5, rewritten to the routed shape (F-280 AC18). A
+    // window drag on any button commits by the drag's mode: the draft's
+    // values are captured, the draft is cleared as a declared reset, and
+    // the override enters the entry point with the repaint option. The
+    // commit block clears the preset and the file window index through the
+    // trial, so no direct write remains in the arm.
     require(
         &page,
-        &["if (mode === \"wl\" && vp.draftWindow) {\n    vp.overrideWindow = {"],
+        &[
+            "if (mode === \"wl\" && vp.draftWindow) {",
+            "const captured = { center: vp.draftWindow.center, width: vp.draftWindow.width, fn: vp.draftWindow.fn };",
+            "vp.draftWindow = null;",
+            "chooseWindow(vp, { override: { center: captured.center, width: captured.width, fn: captured.fn, from: \"manual\" } }, { repaint: true });",
+        ],
         "amendment 5",
     )?;
+    let up = function_body(&page, "onPointerUp")?;
+    if up.contains("vp.overrideWindow =") {
+        return Err("the drag commit still writes the override directly".to_owned());
+    }
+    // Review pass 1, N4. The draft-clear needle matches nine sites on the
+    // page, so it pins nothing by itself there. Scoped to this arm it pins
+    // the declared clear AC18 places in onPointerUp.
+    if !up.contains("vp.draftWindow = null;") {
+        return Err("the drag commit does not clear the draft as a declared reset".to_owned());
+    }
     // Review pass 1, D1. Page keys do not run on the focused control, and a
     // pointer choice gives the focus back. D4. The active tool button is
     // synced from `tool` at start, so the markup marks no tool active.
@@ -1094,7 +1164,7 @@ fn the_page_applies_the_stored_default_once_per_series_load() -> Result<(), Stri
             "{held_paints} paint sites wait for the hold, 4 wanted"
         ));
     }
-    if !page.contains("if (propagate) copyWindow(vp);") {
+    if !page.contains("if (propagate) copyWindow(vp, wasActive);") {
         return Err("the apply propagates to the linked viewports".to_owned());
     }
     Ok(())
@@ -1218,7 +1288,6 @@ fn play_uses_the_file_frame_time() -> Result<(), String> {
     require(
         &page,
         &[
-            "function fileInterval(from, to) {\n  if (useSlider || !sameFileNext(from, to)) return null;\n  const info = from.info;\n  if (!info || info.cine !== \"frame-time\") return null;\n  const ms = Number(info.frameTimeMs);\n  return Number.isFinite(ms) && ms > 0 ? ms : null;\n}",
             "function stepInterval(from, to) {\n  const fromFile = fileInterval(from, to);\n  if (fromFile !== null) return fromFile;\n  return 1000 / (Number(fpsInput.value) || 10);\n}",
             "const interval = stepInterval(currentImage(vp), upcomingImage(vp));",
             "const remain = interval - spent;",
@@ -1233,7 +1302,7 @@ fn play_uses_the_file_frame_time() -> Result<(), String> {
             // frame before another file, have no frame of the same file
             // next, so the line and the slider follow the next step.
             "function sameFileNext(from, to) {\n  return Boolean(from && to && from !== to && from.file === to.file);\n}",
-            "const offered = Boolean(sameFileNext(image, next) && image.info && image.info.cine === \"frame-time\" && Number(image.info.frameTimeMs) > 0);",
+            "const offered = videoImage(image) ? videoInterval(image, next) !== null : Boolean(sameFileNext(image, next) && image.info && image.info.cine === \"frame-time\" && Number(image.info.frameTimeMs) > 0);",
             "if (!sameFileNext(image, next)) return \"Frame Time applies between frames of one file. The rate is the slider.\";",
             // Review pass 2, D2. A Cine refusal can be any timing attribute,
             // so the line names the cine timing and not Frame Time.
@@ -1241,6 +1310,25 @@ fn play_uses_the_file_frame_time() -> Result<(), String> {
         ],
         "AC10",
     )?;
+    let interval = function_body(&page, "fileInterval")?;
+    let mut position = 0;
+    for fragment in [
+        "if (useSlider) return null;",
+        "if (videoImage(from) || videoImage(to)) return videoInterval(from, to);",
+        "if (!sameFileNext(from, to)) return null;",
+        "if (!info || info.cine !== \"frame-time\") return null;",
+        "const ms = Number(info.frameTimeMs);",
+        "return Number.isFinite(ms) && ms > 0 ? ms : null;",
+    ] {
+        let offset = interval[position..]
+            .find(fragment)
+            .ok_or_else(|| format!("Frame Time branch or priority missing: {fragment}"))?;
+        position += offset + fragment.len();
+    }
+    if !function_body(&page, "syncCineLine")?.contains("fpsInput.disabled = offered && !useSlider;")
+    {
+        return Err("the file timing offer does not control the slider".to_owned());
+    }
     // The per-second figure is display text, 1000 / 40 = 25.0 shown as 25.
     require(
         &page,
@@ -1567,20 +1655,27 @@ fn http_post(body: &[u8]) -> Vec<u8> {
 }
 
 fn enhanced_frames() -> Result<Vec<u8>, String> {
+    enhanced_frames_with_functions(["LINEAR_EXACT", "LINEAR_EXACT"])
+}
+
+fn enhanced_frames_with_functions(functions: [&str; 2]) -> Result<Vec<u8>, String> {
     let rescale = item(&concat_bytes(&[
         &short_le((0x0028, 0x1052), *b"DS", &text_pad("0"))?,
         &short_le((0x0028, 0x1053), *b"DS", &text_pad("1"))?,
     ]))?;
     let shared = item(&long_le((0x0028, 0x9145), *b"SQ", &rescale)?)?;
-    let frame_window = |center: &str, width: &str| -> Result<Vec<u8>, String> {
+    let frame_window = |center: &str, width: &str, function: &str| -> Result<Vec<u8>, String> {
         let body = concat_bytes(&[
             &short_le((0x0028, 0x1050), *b"DS", &text_pad(center))?,
             &short_le((0x0028, 0x1051), *b"DS", &text_pad(width))?,
-            &short_le((0x0028, 0x1056), *b"CS", &text_pad("LINEAR_EXACT"))?,
+            &short_le((0x0028, 0x1056), *b"CS", &text_pad(function))?,
         ]);
         item(&long_le((0x0028, 0x9132), *b"SQ", &item(&body)?)?)
     };
-    let per_frame = concat_bytes(&[&frame_window("100", "200")?, &frame_window("50", "1")?]);
+    let per_frame = concat_bytes(&[
+        &frame_window("100", "200", functions[0])?,
+        &frame_window("50", "1", functions[1])?,
+    ]);
     let mut pixels = Vec::new();
     pixels.extend_from_slice(&50_u16.to_le_bytes());
     pixels.extend_from_slice(&50_u16.to_le_bytes());
@@ -2053,6 +2148,7 @@ fn a_window_override_maps_stored_50_to_grey_128() -> Result<(), String> {
             window_preset: None,
             window_index: None,
             series_window: None,
+            hide_presentation_mask: false,
         },
     )
     .map_err(|_| "the window override was refused".to_owned())?;
@@ -4901,6 +4997,7 @@ fn the_page_links_viewports() -> Result<(), String> {
     }
     let page = std::str::from_utf8(body).map_err(|_| "the page is not utf-8".to_owned())?;
     for needle in [
+        "The outlined viewport's own window centre and width travel, so series whose files carry different windows show the same values.",
         "fetch(\"/link\"",
         "id=\"link\"",
         "id=\"link-menu\"",
@@ -5472,8 +5569,16 @@ fn the_page_keys_pixels_by_file_and_probes_for_changes() -> Result<(), String> {
         page,
         "document.addEventListener(\"visibilitychange\", () => {",
     )?;
-    if !visible.contains("if (document.visibilityState === \"visible\") probeActive();") {
-        return Err("a return to a visible page does not probe".to_owned());
+    let (hidden, resume) = visible
+        .split_once("\n  } else {")
+        .ok_or_else(|| "visibility handler does not separate retirement and resume".to_owned())?;
+    if !hidden.contains("if (document.visibilityState === \"hidden\") {")
+        || !hidden.contains("stopPlay();")
+        || !hidden.contains("releaseVideoCell(vp);")
+        || !resume.contains("probeActive();")
+        || !resume.contains("if (videoImage(currentImage(vp))) showIndex(vp, vp.viewIndex);")
+    {
+        return Err("visibility retirement or resume probing is missing".to_owned());
     }
     // One byte a file, never the whole file.
     let probe = block_from(page, "async function probeFiles(")?;
@@ -7515,6 +7620,53 @@ fn windows_of(file: &[u8]) -> Result<String, String> {
     Ok(field(&json, "windows")?.to_owned())
 }
 
+/// F-274 AC12. PS3.3 C.11.2 defaults absent VOI LUT Function to LINEAR,
+/// but an unknown present code does not silently become LINEAR. The list
+/// remains available even when that function cannot be applied.
+#[test]
+fn listed_windows_keep_the_resolved_function_and_unknown_pairs() -> Result<(), String> {
+    for (stored, expected) in [
+        (None, "LINEAR"),
+        (Some("LINEAR_EXACT"), "LINEAR_EXACT"),
+        (Some("SIGMOID"), "SIGMOID"),
+        (Some("UNKNOWN"), ""),
+    ] {
+        let file = window_file(&WindowSpec {
+            centers: Some("40"),
+            widths: Some("400"),
+            function: stored,
+            ..WindowSpec::default()
+        })?;
+        let expected = format!(
+            "[{{\"center\":40,\"width\":400,\"explanation\":\"\",\"label\":\"Window 1\",\"fn\":\"{expected}\"}}]"
+        );
+        assert_eq!(windows_of(&file)?, expected, "stored function {stored:?}");
+        let response = one_exchange(&http_post_to("/inspect", "", &file))?;
+        let (header, body) = split_http(&response)?;
+        assert!(header.contains("200"));
+        let json = std::str::from_utf8(body).map_err(|error| error.to_string())?;
+        assert_eq!(field(json, "windows")?, expected);
+    }
+    Ok(())
+}
+
+/// F-274 AC17. PS3.3 C.7.6.16.2.10 binds the function to each frame's
+/// Frame VOI LUT Sequence, not to frame zero's list or a top-level scan.
+#[test]
+fn listed_windows_keep_each_frames_own_function() -> Result<(), String> {
+    let file = enhanced_frames_with_functions(["LINEAR_EXACT", "SIGMOID"])?;
+    for (frame, center, width, function) in [(0, 100, 200, "LINEAR_EXACT"), (1, 50, 1, "SIGMOID")] {
+        let json = inspect_json(&file, frame).map_err(|error| error.code().to_owned())?;
+        assert_eq!(
+            field(&json, "windows")?,
+            format!(
+                "[{{\"center\":{center},\"width\":{width},\"explanation\":\"\",\"label\":\"Window 1\",\"fn\":\"{function}\"}}]"
+            )
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn inspect_lists_every_window_by_its_explanation() -> Result<(), String> {
     // AC4. One row per Window Center and Window Width pair in file order.
@@ -7524,7 +7676,7 @@ fn inspect_lists_every_window_by_its_explanation() -> Result<(), String> {
     // the file's DS tokens.
     let row = |center: &str, width: &str, explanation: &str, label: &str| {
         format!(
-            "{{\"center\":{center},\"width\":{width},\"explanation\":\"{explanation}\",\"label\":\"{label}\"}}"
+            "{{\"center\":{center},\"width\":{width},\"explanation\":\"{explanation}\",\"label\":\"{label}\",\"fn\":\"LINEAR\"}}"
         )
     };
     let cases = [
@@ -7762,7 +7914,7 @@ fn windows_per_frame_follows_the_functional_group_source() -> Result<(), String>
     }
     let second = inspect_json(&enhanced, 1).map_err(|_| "inspect frame 1".to_owned())?;
     if field(&second, "windows")?
-        != "[{\"center\":50,\"width\":1,\"explanation\":\"\",\"label\":\"Window 1\"}]"
+        != "[{\"center\":50,\"width\":1,\"explanation\":\"\",\"label\":\"Window 1\",\"fn\":\"LINEAR_EXACT\"}]"
     {
         return Err(format!("frame 1 did not list its own window: {second}"));
     }
@@ -8163,7 +8315,7 @@ fn later_frames_with_their_own_windows_are_per_frame() -> Result<(), String> {
     }
     let second = inspect_json(&file, 1).map_err(|_| "inspect frame 1".to_owned())?;
     if field(&second, "windows")?
-        != "[{\"center\":300,\"width\":1500,\"explanation\":\"F1ONLY\",\"label\":\"F1ONLY\"}]"
+        != "[{\"center\":300,\"width\":1500,\"explanation\":\"F1ONLY\",\"label\":\"F1ONLY\",\"fn\":\"LINEAR\"}]"
     {
         return Err(format!("frame 1 did not list its own window: {second}"));
     }
@@ -8200,7 +8352,7 @@ fn a_middle_frame_alone_with_its_own_window_is_per_frame() -> Result<(), String>
     }
     let middle = inspect_json(&file, 2).map_err(|_| "inspect frame 2".to_owned())?;
     if field(&middle, "windows")?
-        != "[{\"center\":300,\"width\":1500,\"explanation\":\"F1ONLY\",\"label\":\"F1ONLY\"}]"
+        != "[{\"center\":300,\"width\":1500,\"explanation\":\"F1ONLY\",\"label\":\"F1ONLY\",\"fn\":\"LINEAR\"}]"
     {
         return Err(format!("frame 2 did not list its own window: {middle}"));
     }
@@ -9350,16 +9502,34 @@ fn the_series_window_refuses_conflicts() -> Result<(), String> {
 /// AC15, the page source. The series window's two strings travel from the
 /// `/series-window` reply to `X-Ocelli-Series-Window` untouched, the first
 /// image of a series waits for them, a thumbnail never sends them, a linked
-/// Reset sends no window of the source's series, and the words the corner
-/// adds are the reply's. Nothing named full range is left.
+/// Reset uses the common numeric copy path, and the words the corner adds
+/// are the reply's. Auto window controls never offer a full-range window.
 #[test]
 fn the_page_draws_a_series_at_its_automatic_window() -> Result<(), String> {
     let response = one_exchange(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
     let (_, body) = split_http(&response)?;
     let page = std::str::from_utf8(body).map_err(|_| "the page is not utf-8".to_owned())?;
-    let lower = page.to_ascii_lowercase();
-    if lower.contains("full range") || lower.contains("full-range") || page.contains("fullRange") {
-        return Err("the page still names the full range".to_owned());
+    for name in [
+        "autoEligible",
+        "seriesHeader",
+        "seriesWindowWanted",
+        "ensureSeriesWindow",
+        "autoWords",
+        "windowWord",
+        "windowRows",
+    ] {
+        let body = function_body(page, name)?;
+        let lower = body.to_ascii_lowercase();
+        if lower.contains("full range")
+            || lower.contains("full-range")
+            || body.contains("fullRange")
+        {
+            return Err(format!("{name} still offers a full-range window"));
+        }
+    }
+    let video_words = function_body(page, "videoSourceText")?;
+    if !video_words.contains("colour.fullRange ? \"full\" : \"limited\"") {
+        return Err("video source text lost its colour range fact".to_owned());
     }
     // The strings are kept and sent as they arrived.
     let ask = block_from(page, "async function askSeriesWindow(")?;
@@ -9396,7 +9566,7 @@ fn the_page_draws_a_series_at_its_automatic_window() -> Result<(), String> {
         "Number(entry.",
         "parseFloat(",
     ] {
-        if page.contains(arithmetic) {
+        if ask.contains(arithmetic) || header.contains(arithmetic) {
             return Err(format!(
                 "the page reads the series window as a number: {arithmetic}"
             ));
@@ -9414,13 +9584,13 @@ fn the_page_draws_a_series_at_its_automatic_window() -> Result<(), String> {
         .find("await ensureSeriesWindow(seriesOf(vp));")
         .ok_or_else(|| "the main view does not wait for the series window".to_owned())?;
     let fetch = pump
-        .find("const grey = await fetchGrey(image, vp);")
+        .find("const grey = await fetchGrey(image, vp, { owner: vp, purpose: \"render\",")
         .ok_or_else(|| "the main view does not fetch".to_owned())?;
     if wait > fetch {
         return Err("the main view draws before the series window".to_owned());
     }
-    if !page.contains(
-        "const hit = seriesWindowWanted(vp, image) ? null : takeGrey(cacheKey(image, vp));",
+    if !block_from(page, "async function showIndex(")?.contains(
+        "const hit = videoImage(image) || seriesWindowWanted(vp, image) ? null : takeGrey(cacheKey(image, vp));",
     ) {
         return Err("a cached grey is drawn before the series window".to_owned());
     }
@@ -9432,13 +9602,17 @@ fn the_page_draws_a_series_at_its_automatic_window() -> Result<(), String> {
     if !function_body(page, "ensureSeriesWindow")?.contains("if (pending) return pending;") {
         return Err("two views of one series ask twice".to_owned());
     }
-    // F-209. A linked Reset copies the file window state, not a window, so
-    // each target sends its own series' entry.
+    // F-274. The series lookup stays inside fileWindowNumbers. F-280 routes
+    // Reset's window part through the entry point, whose commit copies, so
+    // resetView contains the routed call and no direct copyWindow, and the
+    // copy body names no series map.
     let copy = function_body(page, "copyWindow")?;
+    let reset = function_body(page, "resetView")?;
     if copy.contains("seriesWindows")
-        || !function_body(page, "resetView")?.contains("copyWindow(vp);")
+        || !reset.contains("chooseWindow(vp, { index: 0 }, { propagate: true });")
+        || reset.contains("copyWindow(vp);")
     {
-        return Err("a linked Reset carries the source's series window".to_owned());
+        return Err("linked Reset bypasses the common numeric source lookup".to_owned());
     }
     // F-213. One Auto window row, the file window state.
     if !function_body(page, "chooseRow")?
@@ -9453,6 +9627,634 @@ fn the_page_draws_a_series_at_its_automatic_window() -> Result<(), String> {
         || !page.contains("auto: response.headers.get(\"X-Ocelli-Auto-Window\") || \"none\",")
     {
         return Err("the corner words do not come from the reply".to_owned());
+    }
+    Ok(())
+}
+
+/// F-275 AC8 and AC9. The changed file leaves the pooled series window
+/// intact. The page text is read, not executed. AC8: the change handler
+/// names none of the series-window maps, which is the drop the rule
+/// refuses. AC9: the exact token census, one setter inside
+/// `ensureSeriesWindow`, no clearer outside `dropCache`, and the refusal
+/// set added exactly twice, both inside `ensureSeriesWindow`. A `delete`
+/// in `markChanged`, a plain `seriesWindows.delete` that re-pools, a
+/// second setter or a clearer outside `dropCache` each move a count here.
+#[test]
+fn the_changed_file_leaves_the_pooled_series_window_intact() -> Result<(), String> {
+    let response = one_exchange(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let (header, body) = split_http(&response)?;
+    if !header.contains("200") {
+        return Err("the page response was not 200".to_owned());
+    }
+    let page = std::str::from_utf8(body).map_err(|_| "the page is not utf-8".to_owned())?;
+    // AC8. The change handler reads no series-window map and writes none.
+    let changed = block_from(page, "function markChanged(")?;
+    for token in ["seriesWindows", "seriesWindowRefused", "seriesWindowJobs"] {
+        if changed.contains(token) {
+            return Err(format!("markChanged names {token}"));
+        }
+    }
+    // AC9. One setter in the whole page, inside ensureSeriesWindow's job.
+    let sets = page.matches("seriesWindows.set").count();
+    if sets != 1 {
+        return Err(format!(
+            "seriesWindows.set appears {sets} times, wanted once"
+        ));
+    }
+    let ensure = function_body(page, "ensureSeriesWindow")?;
+    if !ensure.contains("seriesWindows.set") {
+        return Err("seriesWindows.set is not inside ensureSeriesWindow".to_owned());
+    }
+    // A plain delete of the entry re-pools, so there is none anywhere.
+    for token in ["seriesWindows.delete", "seriesWindowRefused.delete"] {
+        let deletes = page.matches(token).count();
+        if deletes != 0 {
+            return Err(format!("{token} appears {deletes} times, wanted none"));
+        }
+    }
+    // Only a new open clears the entries, inside dropCache.
+    let drop = function_body(page, "dropCache")?;
+    for token in [
+        "seriesWindows.clear()",
+        "seriesWindowJobs.clear()",
+        "seriesWindowRefused.clear()",
+    ] {
+        let clears = page.matches(token).count();
+        if clears != 1 {
+            return Err(format!("{token} appears {clears} times, wanted once"));
+        }
+        if !drop.contains(token) {
+            return Err(format!("{token} is not inside dropCache"));
+        }
+    }
+    // The two refusal sites are the job's own, and there is no third
+    // discard-site refusal.
+    let adds = page.matches("seriesWindowRefused.add").count();
+    if adds != 2 {
+        return Err(format!(
+            "seriesWindowRefused.add appears {adds} times, wanted twice"
+        ));
+    }
+    if ensure.matches("seriesWindowRefused.add").count() != 2 {
+        return Err("seriesWindowRefused.add is not twice inside ensureSeriesWindow".to_owned());
+    }
+    Ok(())
+}
+
+// F-247 route fixtures. The expected bytes are computed from PS3.3 C.9.2,
+// C.7.6.11 and HLD 18.3's rows, never from a previous run of this preview.
+
+/// A 4 by 1 signed 16-bit monochrome frame, stored -160, -60, 40, 240,
+/// window centre 40, width 400, LINEAR, rescale absent so slope 1 and
+/// intercept 0, with `extra` elements before the pixel data.
+fn mono_signed_4x1(photometric: &str, extra: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    data.extend(short_le(
+        (0x0008, 0x0016),
+        *b"UI",
+        &ui(b"1.2.840.10008.5.1.4.1.1.2"),
+    )?);
+    data.extend(short_le((0x0028, 0x0002), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0004), *b"CS", &text_pad(photometric))?);
+    data.extend(short_le((0x0028, 0x0010), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0011), *b"US", &4_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0100), *b"US", &16_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0101), *b"US", &16_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0102), *b"US", &15_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0103), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x1050), *b"DS", &text_pad("40"))?);
+    data.extend(short_le((0x0028, 0x1051), *b"DS", &text_pad("400"))?);
+    data.extend(short_le((0x0028, 0x1056), *b"CS", &text_pad("LINEAR"))?);
+    for element in extra {
+        data.extend_from_slice(element);
+    }
+    let mut pixels = Vec::new();
+    for value in [-160_i16, -60, 40, 240] {
+        pixels.extend_from_slice(&value.to_le_bytes());
+    }
+    data.extend(long_le((0x7FE0, 0x0010), *b"OW", &pixels)?);
+    part10(data)
+}
+
+/// The AC3 shutter geometry, PS3.3 C.7.6.11: rectangular left 2, right 4,
+/// upper 1, lower 4, with `presentation` as the Shutter Presentation Value.
+fn shutter_elements(presentation: u16) -> Result<Vec<u8>, String> {
+    Ok(concat_bytes(&[
+        &short_le((0x0018, 0x1600), *b"CS", &text_pad("RECTANGULAR"))?,
+        &short_le((0x0018, 0x1602), *b"IS", &text_pad("2"))?,
+        &short_le((0x0018, 0x1604), *b"IS", &text_pad("4"))?,
+        &short_le((0x0018, 0x1606), *b"IS", &text_pad("1"))?,
+        &short_le((0x0018, 0x1608), *b"IS", &text_pad("4"))?,
+        &short_le((0x0018, 0x1622), *b"US", &presentation.to_le_bytes())?,
+    ]))
+}
+
+/// Overlay group `6000`, rows 2, columns 2, origin `1\1`, Overlay Data
+/// `0x01 0x00`, one meaningful byte plus the even-length pad, so overlay
+/// pixel (1,1) is set, PS3.3 C.9.2.
+fn overlay_hit_elements() -> Result<Vec<u8>, String> {
+    let mut origin = Vec::new();
+    origin.extend_from_slice(&1_i16.to_le_bytes());
+    origin.extend_from_slice(&1_i16.to_le_bytes());
+    Ok(concat_bytes(&[
+        &short_le((0x6000, 0x0010), *b"US", &2_u16.to_le_bytes())?,
+        &short_le((0x6000, 0x0011), *b"US", &2_u16.to_le_bytes())?,
+        &short_le((0x6000, 0x0040), *b"CS", &text_pad("G"))?,
+        &short_le((0x6000, 0x0050), *b"SS", &origin)?,
+        &short_le((0x6000, 0x0100), *b"US", &1_u16.to_le_bytes())?,
+        &short_le((0x6000, 0x0102), *b"US", &0_u16.to_le_bytes())?,
+        &long_le((0x6000, 0x3000), *b"OB", &[0x01, 0x00])?,
+    ]))
+}
+
+/// AC3 on the local route. The chain bytes for stored -160, -60, 40, 240
+/// are 0, 64, 128, 255, from HLD 18.3's rows 0.000, 63.910, 127.819 and
+/// 255.000. Column 1 is the only hidden column, because column 1 is below
+/// `left` 2 and the opening edges are inclusive, and `0xFFFF` scales
+/// `65535 * 255 / 65535 = 255.0` to byte 255. Drawn: 255, 64, 128, 255. An
+/// exclusive left edge would hide column 2 as well and draw 255, 255, 128,
+/// 255, which the byte at index 1 kills.
+#[test]
+fn the_local_route_draws_the_ac3_shutter() -> Result<(), String> {
+    let file = mono_signed_4x1("MONOCHROME2", &[shutter_elements(0xFFFF)?])?;
+    let preview = preview_frame(&file, FrameRequest::default())
+        .map_err(|_| "the AC3 frame was refused".to_owned())?;
+    assert_eq!(preview.grey, vec![255, 64, 128, 255]);
+    assert_eq!(preview.overlay_bits, 0);
+    assert_eq!(preview.shutter_state, ShutterState::Applied);
+    // `X-Ocelli-Overlays: 0` hides the mask: plain chain bytes, and the
+    // outcome headers name the defaults.
+    let hidden = preview_frame(
+        &file,
+        FrameRequest {
+            hide_presentation_mask: true,
+            ..FrameRequest::default()
+        },
+    )
+    .map_err(|_| "the hidden AC3 frame was refused".to_owned())?;
+    assert_eq!(hidden.grey, vec![0, 64, 128, 255]);
+    assert_eq!(hidden.overlay_bits, 0);
+    assert_eq!(hidden.shutter_state, ShutterState::None);
+    Ok(())
+}
+
+/// AC6 on the local route. A MONOCHROME1 frame of stored -160, -60, 40,
+/// 240, window 40 and 400, draws 255, 191, 127, 0 through the chain's own
+/// inversion, and column 1 draws the un-inverted mask byte 128: 128, 191,
+/// 127, 0. `0x8000` scales `32768 * 255 / 65535 = 127.50195` and rounds to
+/// 128. A chain invert applied to the shutter value would draw 127, and a
+/// dropped mask would draw 255.
+#[test]
+fn the_local_route_draws_the_ac6_monochrome1_mask() -> Result<(), String> {
+    let file = mono_signed_4x1("MONOCHROME1", &[shutter_elements(0x8000)?])?;
+    let preview = preview_frame(&file, FrameRequest::default())
+        .map_err(|_| "the AC6 frame was refused".to_owned())?;
+    assert_eq!(preview.grey, vec![128, 191, 127, 0]);
+    assert_eq!(preview.shutter_state, ShutterState::Applied);
+    Ok(())
+}
+
+/// AC23 on the local route. The user's invert toggle flips the drawn image
+/// bytes to 0, 64, 128, 255, and the hidden column stays at the mask byte
+/// 128: 128, 64, 128, 255. An inverted mask would draw 127 there.
+#[test]
+fn the_local_route_never_inverts_the_mask() -> Result<(), String> {
+    let file = mono_signed_4x1("MONOCHROME1", &[shutter_elements(0x8000)?])?;
+    let preview = preview_frame(
+        &file,
+        FrameRequest {
+            invert: true,
+            ..FrameRequest::default()
+        },
+    )
+    .map_err(|_| "the inverted AC23 frame was refused".to_owned())?;
+    assert_eq!(preview.grey, vec![128, 64, 128, 255]);
+    assert!(preview.inverted);
+    Ok(())
+}
+
+/// A 4 by 4 MONOCHROME2 frame of stored 40 everywhere, window 40 and 400,
+/// LINEAR, carrying the AC1 overlay group.
+fn mono_4x4_with_overlay() -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    data.extend(short_le(
+        (0x0008, 0x0016),
+        *b"UI",
+        &ui(b"1.2.840.10008.5.1.4.1.1.2"),
+    )?);
+    data.extend(short_le((0x0028, 0x0002), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le(
+        (0x0028, 0x0004),
+        *b"CS",
+        &text_pad("MONOCHROME2"),
+    )?);
+    data.extend(short_le((0x0028, 0x0010), *b"US", &4_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0011), *b"US", &4_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0100), *b"US", &16_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0101), *b"US", &16_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0102), *b"US", &15_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0103), *b"US", &0_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x1050), *b"DS", &text_pad("40"))?);
+    data.extend(short_le((0x0028, 0x1051), *b"DS", &text_pad("400"))?);
+    data.extend(short_le((0x0028, 0x1056), *b"CS", &text_pad("LINEAR"))?);
+    data.extend(overlay_hit_elements()?);
+    let mut pixels = Vec::new();
+    for _ in 0..16 {
+        pixels.extend_from_slice(&40_u16.to_le_bytes());
+    }
+    data.extend(long_le((0x7FE0, 0x0010), *b"OW", &pixels)?);
+    part10(data)
+}
+
+/// AC1 on the local route. Stored 40 at window 40 and 400 draws 128, from
+/// HLD 18.3's row 127.819 through `display_index`, so the image is 128
+/// everywhere and the overlay's pixel at image (1,1), pixel index 0, draws
+/// the viewer's chosen maximum 255. A 0-based reading of `1\1` would light
+/// image (2,2), pixel index 5, which the byte at index 5 kills.
+#[test]
+fn the_local_route_draws_the_ac1_overlay() -> Result<(), String> {
+    let file = mono_4x4_with_overlay()?;
+    let preview = preview_frame(&file, FrameRequest::default())
+        .map_err(|_| "the AC1 frame was refused".to_owned())?;
+    assert_eq!(preview.grey.first().copied(), Some(255));
+    for (index, byte) in preview.grey.iter().copied().enumerate() {
+        if index == 0 {
+            assert_eq!(byte, 255);
+        } else {
+            assert_eq!(byte, 128, "pixel {index}");
+        }
+    }
+    assert_eq!(preview.overlay_bits, 1);
+    assert_eq!(preview.shutter_state, ShutterState::None);
+    Ok(())
+}
+
+/// AC22 on the local route. A 2 by 1 PALETTE COLOR frame, 8-bit, whose LUT
+/// draws red 255, 0, 0 at every entry, with the AC3 shutter geometry and
+/// presentation `0x8000`. The hidden pixel draws the replicated mask byte
+/// 128, 128, 128, not the palette colour at the mask index, because the
+/// substitution happens after the palette stage. The visible pixel draws
+/// the palette's red.
+#[test]
+fn the_local_route_draws_the_palette_mask_value() -> Result<(), String> {
+    let mut data = Vec::new();
+    data.extend(short_le(
+        (0x0008, 0x0016),
+        *b"UI",
+        &ui(b"1.2.840.10008.5.1.4.1.1.7"),
+    )?);
+    data.extend(short_le((0x0028, 0x0002), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le(
+        (0x0028, 0x0004),
+        *b"CS",
+        &text_pad("PALETTE COLOR"),
+    )?);
+    data.extend(short_le((0x0028, 0x0010), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0011), *b"US", &2_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0100), *b"US", &8_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0101), *b"US", &8_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0102), *b"US", &7_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0103), *b"US", &0_u16.to_le_bytes())?);
+    // One palette descriptor per channel: 2 entries, first mapped input 0,
+    // 8 bits, PS3.3 C.7.9.
+    for tag in [(0x0028, 0x1101_u16), (0x0028, 0x1102), (0x0028, 0x1103)] {
+        let mut descriptor = Vec::new();
+        descriptor.extend_from_slice(&2_u16.to_le_bytes());
+        descriptor.extend_from_slice(&0_u16.to_le_bytes());
+        descriptor.extend_from_slice(&8_u16.to_le_bytes());
+        data.extend(short_le(tag, *b"US", &descriptor)?);
+    }
+    // Red draws 255 at both entries, green and blue stay 0, so every
+    // palette colour is the same red and a masked pixel that drew the
+    // palette colour at any index would draw 255, 0, 0.
+    data.extend(long_le(
+        (0x0028, 0x1201),
+        *b"OW",
+        &255_u16.to_le_bytes().repeat(2),
+    )?);
+    data.extend(long_le(
+        (0x0028, 0x1202),
+        *b"OW",
+        &0_u16.to_le_bytes().repeat(2),
+    )?);
+    data.extend(long_le(
+        (0x0028, 0x1203),
+        *b"OW",
+        &0_u16.to_le_bytes().repeat(2),
+    )?);
+    data.extend(shutter_elements(0x8000)?);
+    data.extend(long_le((0x7FE0, 0x0010), *b"OB", &[0, 1])?);
+    let file = part10(data)?;
+    let preview = preview_frame(&file, FrameRequest::default())
+        .map_err(|_| "the palette frame was refused".to_owned())?;
+    assert_eq!(preview.grey, vec![128, 128, 128, 255, 0, 0]);
+    assert_eq!(preview.shutter_state, ShutterState::Applied);
+    Ok(())
+}
+
+/// AC11 on the local route. An enhanced frame whose requested item carries
+/// an overlay group is refused `FrameOverlayUnsupported` by the reader, the
+/// frame draws unmasked, and the reply names the token. Presence of
+/// `(5200,9230)` alone does not trigger the refusal.
+#[test]
+fn the_local_route_names_a_per_frame_refusal() -> Result<(), String> {
+    let with_overlay = enhanced_with_per_frame_overlay(true)?;
+    let preview = preview_frame(&with_overlay, FrameRequest::default())
+        .map_err(|_| "the enhanced frame was refused".to_owned())?;
+    assert_eq!(
+        preview.shutter_state,
+        ShutterState::Refused("frame-overlay-unsupported")
+    );
+    assert_eq!(preview.overlay_bits, 0);
+    // Stored 50 at LINEAR_EXACT 100/200 draws 63.75, grey 64, unchanged.
+    assert_eq!(only_byte(&preview)?, 64);
+
+    let plain = enhanced_with_per_frame_overlay(false)?;
+    let preview = preview_frame(&plain, FrameRequest::default())
+        .map_err(|_| "the plain enhanced frame was refused".to_owned())?;
+    assert_eq!(preview.shutter_state, ShutterState::None);
+    assert_eq!(only_byte(&preview)?, 64);
+    Ok(())
+}
+
+/// One one-frame enhanced object whose functional-groups item carries the
+/// frame window and, when `with_overlay` holds, an overlay group element.
+fn enhanced_with_per_frame_overlay(with_overlay: bool) -> Result<Vec<u8>, String> {
+    let window = item(&concat_bytes(&[
+        &short_le((0x0028, 0x1050), *b"DS", &text_pad("100"))?,
+        &short_le((0x0028, 0x1051), *b"DS", &text_pad("200"))?,
+        &short_le((0x0028, 0x1056), *b"CS", &text_pad("LINEAR_EXACT"))?,
+    ]))?;
+    let mut per_frame = long_le((0x0028, 0x9132), *b"SQ", &window)?;
+    if with_overlay {
+        per_frame.extend_from_slice(&long_le((0x6000, 0x3000), *b"OB", &[0x01, 0x00])?);
+    }
+    let mut data = Vec::new();
+    data.extend(short_le(
+        (0x0008, 0x0016),
+        *b"UI",
+        &ui(b"1.2.840.10008.5.1.4.1.1.2"),
+    )?);
+    data.extend(short_le((0x0028, 0x0002), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le(
+        (0x0028, 0x0004),
+        *b"CS",
+        &text_pad("MONOCHROME2"),
+    )?);
+    data.extend(short_le((0x0028, 0x0008), *b"IS", &text_pad("1"))?);
+    data.extend(short_le((0x0028, 0x0010), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0011), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0100), *b"US", &16_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0101), *b"US", &16_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0102), *b"US", &15_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0103), *b"US", &0_u16.to_le_bytes())?);
+    data.extend(long_le((0x5200, 0x9230), *b"SQ", &item(&per_frame)?)?);
+    data.extend(pixels_50()?);
+    part10(data)
+}
+
+/// F-280 AC18. The declared-setter census. Every window-field assignment
+/// lives inside the entry point's commit block or one of the declared
+/// resets of the plan's D9 list, and the remote fold adds no write outside
+/// them. A setter that hand-rolls its own window write moves a count here.
+/// The page text is read, not executed.
+#[test]
+fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets()
+-> Result<(), String> {
+    let response = one_exchange(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let (_, body) = split_http(&response)?;
+    let page = std::str::from_utf8(body).map_err(|_| "the page is not utf-8".to_owned())?;
+    // The declared writers, each read exactly as the plan's D9 list names
+    // it. chooseWindow and showIndex are async and are read by block, the
+    // rest by name.
+    let declared: Vec<(&str, &str)> = vec![
+        (
+            "chooseWindow",
+            block_from(page, "async function chooseWindow(")?,
+        ),
+        ("loadSeries", function_body(page, "loadSeries")?),
+        ("showIndex", block_from(page, "async function showIndex(")?),
+        ("resetView", function_body(page, "resetView")?),
+        (
+            "remotePrepareActivation",
+            function_body(page, "remotePrepareActivation")?,
+        ),
+        ("onPointerMove", function_body(page, "onPointerMove")?),
+        ("onPointerUp", function_body(page, "onPointerUp")?),
+        ("setLayout", function_body(page, "setLayout")?),
+        ("setActive", function_body(page, "setActive")?),
+    ];
+    // S3, review pass 1. The census is the plan's "exactly", not set
+    // membership: each declared writer carries its own expected count, so
+    // a new write inside a declared body moves a number here as surely as
+    // one outside them. The commit block carries one of each field,
+    // loadSeries's reset and showIndex's kind clear and its
+    // preset-not-offered clear and resetView's undrawable clear carry the
+    // rest, and the retired drafts (the activation clear and the
+    // hidden-cell, drag, pointer-up, layout and focus clears) are one
+    // draft write each, exactly as D9 declares them.
+    let expected: &[(&str, &str, usize)] = &[
+        ("chooseWindow", ".overrideWindow =", 1),
+        ("loadSeries", ".overrideWindow =", 1),
+        ("showIndex", ".overrideWindow =", 1),
+        ("resetView", ".overrideWindow =", 1),
+        ("chooseWindow", ".draftWindow =", 1),
+        ("loadSeries", ".draftWindow =", 1),
+        ("showIndex", ".draftWindow =", 1),
+        ("resetView", ".draftWindow =", 1),
+        ("remotePrepareActivation", ".draftWindow =", 1),
+        ("onPointerMove", ".draftWindow =", 1),
+        ("onPointerUp", ".draftWindow =", 1),
+        ("setLayout", ".draftWindow =", 1),
+        ("setActive", ".draftWindow =", 1),
+        ("chooseWindow", ".activePreset =", 1),
+        ("loadSeries", ".activePreset =", 1),
+        ("showIndex", ".activePreset =", 2),
+        ("resetView", ".activePreset =", 1),
+        ("chooseWindow", ".windowIndex =", 1),
+        ("loadSeries", ".windowIndex =", 1),
+        ("showIndex", ".windowIndex =", 1),
+        ("resetView", ".windowIndex =", 1),
+    ];
+    for (writer, token, want) in expected {
+        let body = declared
+            .iter()
+            .find(|(name, _)| name == writer)
+            .map(|(_, body)| *body)
+            .ok_or_else(|| format!("the census names {writer} and the page must have it"))?;
+        let got = body.matches(token).count();
+        if got != *want {
+            return Err(format!(
+                "{writer} writes {token} {got} times, the census declares {want}"
+            ));
+        }
+    }
+    for token in [
+        ".overrideWindow =",
+        ".draftWindow =",
+        ".activePreset =",
+        ".windowIndex =",
+    ] {
+        let total = page.matches(token).count();
+        let counted = declared
+            .iter()
+            .map(|(_, body)| body.matches(token).count())
+            .sum::<usize>();
+        if total != counted {
+            return Err(format!(
+                "{token} appears {total} times, {counted} inside the declared writers"
+            ));
+        }
+    }
+    // The entry point's commit rule, round 1 ruling D1: the load token, the
+    // choice epoch and no draft, with the image-identity and viewIndex
+    // terms gone.
+    if !block_from(page, "async function chooseWindow(")?
+        .contains("const still = () => !remoteOwns(vp) && token === vp.loadToken && choice === (vp.windowChoice || 0) && !vp.draftWindow;")
+    {
+        return Err("the entry point's commit rule is not the D1 shape".to_owned());
+    }
+    // The retained colour kind, round 3. Created null, cleared per series
+    // load, and updated only at a drawable showIndex destination.
+    if !page.contains("lastDrawableColour: null,") {
+        return Err("the viewport record does not create lastDrawableColour as null".to_owned());
+    }
+    let kind_total = page.matches("lastDrawableColour =").count();
+    // loadSeries is read by name and showIndex by its async block, exactly
+    // as the two bodies are read above.
+    let kind_counted = function_body(page, "loadSeries")?
+        .matches("lastDrawableColour =")
+        .count()
+        + block_from(page, "async function showIndex(")?
+            .matches("lastDrawableColour =")
+            .count();
+    if kind_total == 0 || kind_total != kind_counted {
+        return Err(format!(
+            "lastDrawableColour is assigned {kind_total} times, {kind_counted} inside loadSeries and showIndex"
+        ));
+    }
+    // The viewport reset pin: the record reset keeps Object.assign beside
+    // its loadToken bump, so the new field rides the fresh record.
+    let reset = function_body(page, "resetViewports")?;
+    if !reset.contains("Object.assign(vp, fresh);") || !reset.contains("vp.loadToken += 1;") {
+        return Err("resetViewports lost the fresh-record assign or its loadToken bump".to_owned());
+    }
+    // The routed remote fold: the entry point dispatches the remote trial
+    // and writes no local window field on it.
+    let remote = function_body(page, "remoteChooseWindow")?;
+    for token in [
+        ".overrideWindow =",
+        ".draftWindow =",
+        ".activePreset =",
+        ".windowIndex =",
+    ] {
+        if remote.contains(token) {
+            return Err(format!(
+                "the remote fold writes {token} outside the commit block"
+            ));
+        }
+    }
+    if !remote.contains("remoteReplayView(pair, owner,") {
+        return Err("the remote fold does not dispatch through F-202's replay".to_owned());
+    }
+    // The sticky series window, ruling D5: the one in-job retry, bounded,
+    // beside the unchanged definite ends.
+    let ask = block_from(page, "async function askSeriesWindow(")?;
+    if !ask.contains("let retried = false;")
+        || !ask.contains("if (retried) return null;")
+        || !ask.contains("if (!retried && response.status >= 500)")
+        || ask.matches("retried = true;").count() != 2
+    {
+        return Err("the series-window failure path is not the one-retry sticky shape".to_owned());
+    }
+    // The guarded tile paint, S46 pass 5 N6.
+    if !block_from(page, "async function refreshFrameWindows(")?
+        .contains("!seriesWindowWanted(vp, currentImage(vp)) && tileImages(vp).includes(image)")
+    {
+        return Err("the frame-list repaint does not respect the series-window wait".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_local_headers_sheet_resolves_no_tier_and_paints_text_by_kind() -> Result<(), String> {
+    // F-249 AC12's local half, with the page halves of AC5 and AC6, read
+    // from the page text. The sheet reads attributes and no pixel, and on a
+    // local file it resolves no tier at all: the page itself resolves none,
+    // only the render worker does, and the sheet never spawns one. So no
+    // function of the sheet, nor a helper this check names, may name a tier,
+    // open an adapter or start a worker. Markers are told apart by kind, so no sheet
+    // function compares a marker sentence, and every field is written as
+    // text, so none builds markup. metadata.mjs drives the same functions in
+    // Chromium. The tier-variant case belongs to the remote half.
+    let page = include_str!("../src/page.html");
+    require(
+        page,
+        &[
+            "<thead><tr><th>Tag</th><th>VR</th><th>Name</th><th>VM</th><th>Value</th></tr></thead>",
+            "<tbody id=\"header-rows\"></tbody>",
+            "<input id=\"filter\" type=\"search\"",
+            "id=\"filter-count\"",
+            "id=\"filter-prev\"",
+            "id=\"filter-next\"",
+        ],
+        "the Headers sheet",
+    )?;
+    let mut sheet = String::new();
+    for start in [
+        "async function openHeaders() {",
+        "function showHeaderMessage(message) {",
+        "function clearHeaderMatches(counter) {",
+        "function paintHeaderRows() {",
+        "function showHeaderMatch(step) {",
+        "function closeModal() {",
+        "async function postHeaders(file) {",
+        "function remoteLocalAction(vp) {",
+        "function checksNow(file) {",
+        "function paintChecks() {",
+        // The remote half's sheet functions, which ask the decode worker by
+        // message and must name no tier, adapter or worker script either.
+        "function openRemoteHeaders(vp) {",
+        "function remoteHeadersRefused(request, reply) {",
+        "function remoteHeadersReply(pair, reply) {",
+        "function remoteHeadersSettle() {",
+        "function remoteHeadersRelease(local) {",
+        "function remoteHeadersRetire() {",
+        "function paintRemoteChecks() {",
+    ] {
+        sheet.push_str(block_from(page, start)?);
+    }
+    // A one-line function, which `block_from` would read past.
+    let displayed = page
+        .lines()
+        .find(|line| line.starts_with("function displayedImage(vp) {"))
+        .ok_or_else(|| "the page has no displayedImage".to_owned())?;
+    sheet.push_str(displayed);
+    if !sheet.contains("cell.colSpan = 5;") || sheet.contains("colSpan = 4") {
+        return Err("the message row does not span the five columns".to_owned());
+    }
+    let folded = sheet.to_ascii_lowercase();
+    for refused in [
+        "tier",
+        "adapter",
+        "navigator.gpu",
+        "webgl",
+        "getcontext",
+        "innerhtml",
+        "outerhtml",
+        "insertadjacenthtml",
+        "createcontextualfragment",
+        "domparser",
+        "new worker(",
+        "render-worker",
+        "decode-worker",
+        "further elements omitted",
+        "deeper elements omitted",
+        "file meta information",
+    ] {
+        if folded.contains(refused) {
+            return Err(format!("a Headers sheet function names {refused}"));
+        }
     }
     Ok(())
 }

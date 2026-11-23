@@ -1821,3 +1821,96 @@ fn f245_bounded_deflated_dataset_with_trailing_suffix_is_invalid_regardless_of_c
 
     assert_eq!(parse_part10(&bytes).err(), Some(ParseError::InvalidDataSet));
 }
+
+/// The flag a parse of `data_set` under `transfer_syntax` records, refusing
+/// the test when the parse fails, because every stream below must be
+/// accepted.
+fn tags_out_of_order(transfer_syntax: &str, data_set: &[u8]) -> Result<bool, String> {
+    parse_part10(&part10(transfer_syntax, data_set))
+        .map(|parsed| parsed.tags_out_of_order())
+        .map_err(|error| format!("the stream was refused: {error:?}"))
+}
+
+/// F-249 review pass 3, D2, PS3.5 7.1. The elements of a data set, and of
+/// each item, are in ascending tag order with each tag once. A conforming
+/// stream is not flagged, and that includes a top-level element whose tag
+/// is below a child of the sequence before it, and two items whose children
+/// would be out of order if the items were one container.
+#[test]
+fn ascending_tags_are_not_flagged() -> Result<(), String> {
+    assert!(!tags_out_of_order(
+        EXPLICIT_VR_LE,
+        &explicit_little_data_set()
+    )?);
+    assert!(!tags_out_of_order(JPEG_BASELINE, &encapsulated_data_set())?);
+    let mut items = item_control_tag_with_length(0xe000, 14);
+    items.extend(explicit_element_le((0x0008, 0x1155), *b"UI", b"2.25.3"));
+    items.extend(item_control_tag_with_length(0xe000, 14));
+    items.extend(explicit_element_le((0x0008, 0x1150), *b"UI", b"2.25.4"));
+    let mut data_set = long_explicit_element_le((0x0008, 0x1140), *b"SQ", &items);
+    data_set.extend(explicit_element_le((0x0008, 0x1145), *b"LO", b"AFTER "));
+    assert!(!tags_out_of_order(EXPLICIT_VR_LE, &data_set)?);
+    Ok(())
+}
+
+/// F-249 review pass 3, D2. A top-level element below its predecessor is
+/// accepted, as cornerstone3D accepts it, and flagged.
+#[test]
+fn an_out_of_order_tag_is_accepted_and_flagged() -> Result<(), String> {
+    let mut data_set = explicit_element_le((0x0010, 0x0010), *b"PN", b"LATE");
+    data_set.extend(explicit_element_le((0x0008, 0x0016), *b"UI", SOP_CLASS_UID));
+    assert!(tags_out_of_order(EXPLICIT_VR_LE, &data_set)?);
+    Ok(())
+}
+
+/// F-249 review pass 3, D2. A repeated tag is accepted and flagged, and the
+/// object keeps the last of the two values, which is why the flag is needed:
+/// the first is not recoverable from the object.
+#[test]
+fn a_repeated_tag_is_accepted_and_flagged() -> Result<(), String> {
+    let mut data_set = explicit_element_le((0x0010, 0x0010), *b"PN", b"FIRST ");
+    data_set.extend(explicit_element_le((0x0010, 0x0010), *b"PN", b"SECOND"));
+    let parsed = parse_part10(&part10(EXPLICIT_VR_LE, &data_set))
+        .map_err(|error| format!("the stream was refused: {error:?}"))?;
+    assert!(parsed.tags_out_of_order());
+    let kept = parsed
+        .object()
+        .element(Tag(0x0010, 0x0010))
+        .map_err(|_| "the repeated element is absent".to_owned())?;
+    assert_eq!(
+        kept.to_str()
+            .map_err(|_| "the kept value is not text".to_owned())?,
+        "SECOND"
+    );
+    Ok(())
+}
+
+/// F-249 review pass 3, D2. The order is checked per container, so an item
+/// whose children are out of order is flagged while the data set around it
+/// is ascending.
+#[test]
+fn an_out_of_order_tag_inside_an_item_is_flagged() -> Result<(), String> {
+    let mut children = explicit_element_le((0x0008, 0x1155), *b"UI", b"2.25.3");
+    children.extend(explicit_element_le((0x0008, 0x1150), *b"UI", b"2.25.4"));
+    let data_set = sequence_of_one_item((0x0008, 0x1140), &children);
+    assert!(tags_out_of_order(EXPLICIT_VR_LE, &data_set)?);
+    let mut repeated = explicit_element_le((0x0008, 0x1150), *b"UI", b"2.25.3");
+    repeated.extend(explicit_element_le((0x0008, 0x1150), *b"UI", b"2.25.4"));
+    let data_set = sequence_of_one_item((0x0008, 0x1140), &repeated);
+    assert!(tags_out_of_order(EXPLICIT_VR_LE, &data_set)?);
+    Ok(())
+}
+
+/// F-249 review pass 3, D2. Encapsulated Pixel Data reaches the structure
+/// walk as a pixel sequence rather than an element header, and its tag
+/// (7FE0,0010) is still checked: after a (7FE1,0010) element it is flagged.
+#[test]
+fn encapsulated_pixel_data_out_of_order_is_flagged() -> Result<(), String> {
+    let mut data_set = explicit_little_data_set();
+    data_set.extend(explicit_element_le((0x7fe1, 0x0010), *b"LO", b"LATE"));
+    let mut pixel = encapsulated_data_set();
+    let tail = pixel.split_off(explicit_little_data_set().len());
+    data_set.extend(tail);
+    assert!(tags_out_of_order(JPEG_BASELINE, &data_set)?);
+    Ok(())
+}

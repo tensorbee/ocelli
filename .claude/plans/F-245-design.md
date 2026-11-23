@@ -391,3 +391,10 @@ The route approved in principle adds the existing workspace flate2 only as a DEV
 ## Lead amendment after review pass 6, 2026-11-12
 
 **In-source release tests ship inert.** The staged body is held in a private field, so any seam that observes its release lives in the class and ships with it. The release is observed through vitest in-source blocks guarded by `import.meta.vitest`, which no browser, Node host or consumer bundler sets, so the blocks are inert in the published package. The seam they use reports only whether a staged body is held, a boolean, and never returns the body, its bytes or its length. No packaging check or gate is changed for this, and the inert block is recorded here as a deliberate choice rather than an implementer's call.
+
+## Carried to S49, 2026-11-23
+
+The operator closed S48 with the ready set and carried F-245. The S48
+whole-sprint review found AC8 open, with its prepared inputs now empty, and
+AC7 regressed in `README.md` until the S48 docs round corrected it. AC8
+needs an idle host.

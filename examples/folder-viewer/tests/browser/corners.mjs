@@ -4,19 +4,14 @@
 //               frames whose per-frame Pixel Measures name 2.0, 3.0, 4.0
 //               and 5.0 and whose top level names no thickness. Frame 0
 //               must name its own 2 mm.
-//   frame3Held  three ArrowDowns reach frame 3, past the prefetched
-//               frames, with its preview reply held through the page's
-//               route. A repaint through the corner toggle must paint the
-//               scan values, which name no thickness here, and never a
-//               previous frame's facts.
-//   frame3      released, frame 3 must name its own 5 mm and no other
-//               frame's value.
-//   classicHeld the first series, a classic CT storing Slice Thickness
-//               -12.50, KVP 120 and Exposure 200, has its reply held. A
-//               repaint must paint its scan values, -12.5 mm, 120 kVp and
-//               200 mAs, and never the enhanced frame's facts.
-//   classic     released, the corner prints the same values from the reply
-//               headers, through `Number`, so -12.5 and never -12.50.
+//   frame3Held  after physically painting frame2, hold the exact frame3
+//               preview and repaint the corners. Image3/Frame3/Thickness4
+//               remain attached to the retained frame2 pixels, byte153.
+//   frame3      released, frame3 publishes Thickness5 and byte179 together.
+//   classicHeld hold the exact classic frame0 request. The enhanced frame3
+//               identity, Thickness5 and byte179 remain until publication.
+//   classic     released, the classic corner names its own scan values,
+//               -12.5 mm, 120 kVp and200mAs, with physical byte87.
 //   mr          the third series, an enhanced MR of one frame whose
 //               per-frame MR Timing Sequence names Repetition Time 500 and
 //               whose per-frame MR Echo Sequence names Effective Echo Time
@@ -32,14 +27,16 @@
 // tools/bench's pinned Playwright. `bin/ocelli.sh gate viewer-browser` runs
 // it after window.mjs.
 
+import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { heldCleanup, holdRequests } from "./window.mjs";
 
 /** The classic CT, the enhanced CT and the enhanced MR of the folder. */
 const FILES = ["a-classic.dcm", "b-enhanced.dcm", "c-enhanced-mr.dcm"];
@@ -48,19 +45,20 @@ const FILES = ["a-classic.dcm", "b-enhanced.dcm", "c-enhanced-mr.dcm"];
 export const WANTED = {
   frame0: { yes: ["Thickness 2 mm"], no: [] },
   frame3Held: {
-    yes: [],
-    no: ["Thickness", "Thickness 2 mm", "Thickness 3 mm", "Thickness 4 mm", "-12.5"],
+    yes: ["Image 3 / 4", "Frame 3 / 4", "Thickness 4 mm"],
+    no: ["Thickness 2 mm", "Thickness 3 mm", "Thickness 5 mm", "-12.5"],
   },
   frame3: {
     yes: ["Thickness 5 mm"],
     no: ["Thickness 2 mm", "Thickness 3 mm", "Thickness 4 mm"],
   },
   classicHeld: {
-    yes: ["Thickness -12.5 mm", "120 kVp", "200 mAs"],
-    no: ["Thickness 5 mm", "Thickness 4 mm", "Thickness 3 mm", "Thickness 2 mm"],
+    yes: ["Image 4 / 4", "Frame 4 / 4", "Thickness 5 mm"],
+    no: ["Thickness -12.5 mm", "120 kVp", "200 mAs", "Thickness 4 mm"],
   },
   classic: { yes: ["Thickness -12.5 mm", "120 kVp", "200 mAs"], no: ["-12.50"] },
   mr: { yes: ["TR 500 ms", "TE 30 ms"], no: [] },
+  classicScan: { yes: ["Thickness -12.5 mm", "120 kVp", "200 mAs"], no: ["-12.50", "Frame 4", "Thickness 5 mm"] },
 };
 
 export function cornerProblems(seen) {
@@ -187,7 +185,7 @@ export function classicCT({ series, sop, number, thickness, kvp, exposure }) {
  * Measures Sequence carrying the slice thickness and nothing at the top
  * level, PS3.3 2026c C.7.6.16.2.1 Table C.7.6.16-2.
  */
-export function enhancedCT({ series, sop, number, thicknesses }) {
+export function enhancedCT({ series, sop, number, thicknesses, samplesByFrame = thicknesses.map(() => 1000) }) {
   const sopClass = "1.2.840.10008.5.1.4.1.1.2.1";
   const rescaleGroup = longEl(
     0x0028,
@@ -217,7 +215,7 @@ export function enhancedCT({ series, sop, number, thicknesses }) {
   };
   const pixels = Buffer.alloc(PIXELS * PIXELS * 2 * thicknesses.length);
   for (let at = 0; at < PIXELS * PIXELS * thicknesses.length; at += 1) {
-    pixels.writeUInt16LE(1000, at * 2);
+    pixels.writeUInt16LE(samplesByFrame[Math.floor(at / (PIXELS * PIXELS))], at * 2);
   }
   return Buffer.concat([
     Buffer.alloc(128),
@@ -321,7 +319,6 @@ function corner(page) {
 async function repaint(page) {
   await page.click("#toggle-corners");
   await page.click("#toggle-corners");
-  await page.waitForTimeout(100);
 }
 
 /** Waits until the corner names `want` or the fault shows. */
@@ -331,71 +328,127 @@ async function settle(page, want) {
     const node = cell && cell.querySelector(".overlay.bl");
     const fault = cell && cell.querySelector(".fault");
     return (node && (node.textContent || "").includes(word)) || (fault && !fault.hidden);
-  }, want, { timeout: 8000 }).catch(() => {});
-  await page.waitForTimeout(150);
+  }, want, { timeout: 8000 });
+  const fault = await page.locator(".cell.active .fault").evaluate(node => node.hidden ? "" : node.textContent);
+  assert.equal(fault, "", "corner settlement must not hide a product fault");
 }
 
 /** The corner of every case, in order. */
 export async function observeCorners(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true });
+  let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     page.setDefaultTimeout(15000);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
-    await page.waitForFunction(
-      () => (document.getElementById("status").textContent || "").startsWith("3 series."),
-    );
-    await settle(page, "Thickness 2 mm");
-    const seen = { frame0: await corner(page) };
-    // Every preview reply from here is held until released. The prefetch
-    // holds frames 1 and 2, so frame 3 is the one that reaches the route.
-    await page.waitForTimeout(500);
-    let openGate = null;
-    const waits = [];
-    await page.route("**/preview", async (route) => {
-      if (openGate) await openGate;
-      await route.continue();
+    await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("3 series."));
+    const idle = () => page.waitForFunction(() => inflight.size === 0 && !activeViewport().mainBusy);
+    const paint = () => page.evaluate(() => {
+      const vp = activeViewport(), selected = currentImage(vp), painted = vp.paintedImage;
+      const pixel = vp.dom.canvas.getContext("2d").getImageData(0, 0, 1, 1).data;
+      return { selected: selected.file.name, selectedFrame: selected.frame,
+        painted: painted?.file.name, paintedFrame: painted?.frame, rgba: Array.from(pixel) };
     });
-    const hold = () => {
-      openGate = new Promise((resolve) => waits.push(resolve));
-    };
-    const release = () => {
-      openGate = null;
-      while (waits.length) waits.pop()();
-    };
-    hold();
-    for (let step = 0; step < 3; step += 1) await page.keyboard.press("ArrowDown");
-    await page.waitForTimeout(400);
+    const tupleFor = (name, frame) => page.evaluate(({ name, frame }) => {
+      const image = Array.from(seriesByKey.values()).flatMap(series => series.images).find(image => image.file.name === name && image.frame === frame);
+      return image && { path: "/preview", file: filePosts.get(image.file), frame, plain: true };
+    }, { name, frame });
+    await settle(page, "Thickness 2 mm");
+    const seen = { frame0: await corner(page), receipts: [] };
+    // PS3.3 C.11.2.1.2.1, LINEAR c40/w400: samples0/40/80/120
+    // map to rounded bytes102/128/153/179. Distinct frames witness publication.
+    assert.deepEqual((await paint()).rgba, [102, 102, 102, 255]);
+    await page.keyboard.press("ArrowDown"); await settle(page, "Thickness 3 mm");
+    await page.keyboard.press("ArrowDown"); await settle(page, "Thickness 4 mm");
+    await idle();
+    const old = await paint();
+    assert.equal(old.paintedFrame, 2); assert.deepEqual(old.rgba, [153, 153, 153, 255]);
+    const enhanced = await tupleFor("b-enhanced.dcm", 3);
+    assert(enhanced?.file, "enhanced frame3 has a held file identity");
+    await page.evaluate(() => dropCache());
+    hold = await holdRequests(page, enhanced);
+    await page.keyboard.press("ArrowDown"); await hold.admitted.catch(error => { throw new Error("enhanced frame3: " + error.message); });
+    await page.waitForFunction(() => currentImage(activeViewport()).frame === 3 && activeViewport().mainBusy);
     await repaint(page);
+    const retained = await paint();
+    assert.equal(retained.selectedFrame, 3); assert.equal(retained.paintedFrame, 2);
+    assert.equal(retained.painted, "b-enhanced.dcm"); assert.deepEqual(retained.rgba, old.rgba);
     seen.frame3Held = await corner(page);
-    release();
+    hold.release(); seen.receipts.push({ tuple: enhanced, terminals: await hold.receipts(), retained });
     await settle(page, "Thickness 5 mm");
+    assert.deepEqual((await paint()).rgba, [179, 179, 179, 255]);
     seen.frame3 = await corner(page);
-    hold();
-    await page.locator("#series-list button", { hasText: "#1" }).click();
-    await page.waitForTimeout(400);
+    await hold.dispose(); hold = null; await idle();
+    const classic = await tupleFor("a-classic.dcm", 0);
+    assert(classic?.file, "classic frame0 has a held file identity");
+    await page.evaluate(() => dropCache());
+    hold = await holdRequests(page, classic);
+    await page.locator("#series-list button", { hasText: "#1" }).click(); await hold.admitted.catch(error => { throw new Error("classic replacement: " + error.message); });
+    await page.waitForFunction(() => currentImage(activeViewport()).file.name === "a-classic.dcm" && activeViewport().mainBusy);
     await repaint(page);
+    const retainedClassic = await paint();
+    assert.equal(retainedClassic.selected, "a-classic.dcm"); assert.equal(retainedClassic.painted, "b-enhanced.dcm");
+    assert.equal(retainedClassic.paintedFrame, 3); assert.deepEqual(retainedClassic.rgba, [179, 179, 179, 255]);
     seen.classicHeld = await corner(page);
-    release();
+    hold.release(); seen.receipts.push({ tuple: classic, terminals: await hold.receipts(), retained: retainedClassic });
     await settle(page, "Thickness -12.5 mm");
+    assert.equal((await paint()).painted, "a-classic.dcm");
+    // C.11.1 rescale: stored1000 *1 -1024 = -24. Under LINEAR40/400,
+    // ((-24 -39.5)/399 +0.5)*255 = 11560/133, rounded87.
+    assert.deepEqual((await paint()).rgba, [87, 87, 87, 255]);
     seen.classic = await corner(page);
-    // The enhanced MR's TR and TE come only from its reply headers, so
-    // their corner lines prove the page parsed both header names and read
-    // each into its own key.
+    await hold.dispose(); hold = null;
+    for (const receipt of seen.receipts) {
+      assert.equal(receipt.terminals.length, 1, "one exact main request was held");
+      assert.equal(receipt.terminals[0].kind, "completed"); assert.equal(receipt.terminals[0].status, 200);
+    }
     await page.locator("#series-list button", { hasText: "#3" }).click();
-    await settle(page, "TR 500 ms");
-    seen.mr = await corner(page);
+    await settle(page, "TR 500 ms"); seen.mr = await corner(page);
     return seen;
-  } finally {
-    await browser.close();
-  }
+  } catch (error) { primary = { error }; throw error; }
+  finally { await heldCleanup([async () => { if (hold) await hold.dispose(); }, () => browser.close()], primary); }
+}
+
+/** The scan fallback before any accepted paint, in a one-file/one-frame realm. */
+export async function observeClassicScan(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true });
+  let hold = null, primary = null;
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await page.goto(url);
+    // The server-generated file id does not exist until this first upload.
+    // Admit its sole preview, then qualify its actual id against the selected
+    // synthetic file before reading anything. Any extra request fails closed.
+    hold = await holdRequests(page, { path: "/preview", all: true });
+    await page.locator("#folder").setInputFiles(folder);
+    const entry = await hold.admitted.catch(error => { throw new Error("classic initial scan: " + error.message); });
+    await page.waitForFunction(() => currentImage(activeViewport())?.file.name === "a-classic.dcm" && activeViewport().mainBusy);
+    const source = await page.evaluate(() => {
+      const vp = activeViewport(), image = currentImage(vp);
+      return { file: filePosts.get(image.file), frame: image.frame, painted: Boolean(vp.paintedImage) };
+    });
+    assert.equal(source.painted, false, "scan fallback has no accepted prior paint");
+    assert.equal(source.frame, 0); assert(source.file);
+    assert.equal(entry.headers["x-ocelli-file"], source.file);
+    assert.equal(entry.headers["x-ocelli-frame"], "0");
+    await repaint(page);
+    const scan = await corner(page);
+    hold.release(); const terminals = await hold.receipts();
+    assert.equal(terminals.length, 1); assert.equal(terminals[0].kind, "completed"); assert.equal(terminals[0].status, 200);
+    await page.waitForFunction(() => activeViewport().paintedImage === currentImage(activeViewport()) && !activeViewport().mainBusy);
+    const pixel = await page.evaluate(() => Array.from(activeViewport().dom.canvas.getContext("2d").getImageData(0, 0, 1, 1).data));
+    assert.deepEqual(pixel, [87, 87, 87, 255]);
+    return { scan, painted: await corner(page), source, terminals };
+  } catch (error) { primary = { error }; throw error; }
+  finally { await heldCleanup([async () => { if (hold) await hold.dispose(); }, () => browser.close()], primary); }
 }
 
 async function main() {
   const { chromium } = await loadPlaywright();
   const binary = await ensureViewerBinary("release", true);
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f267-"));
+  const classicOnly = mkdtempSync(join(tmpdir(), "ocelli-f267-classic-scan-"));
   const run = async (observe) => {
     const server = await startViewer(binary);
     try {
@@ -419,6 +472,7 @@ async function main() {
       sop: "2.25.21312",
       number: 2,
       thicknesses: ["2.0", "3.0", "4.0", "5.0"],
+      samplesByFrame: [0, 40, 80, 120],
     }));
     writeFileSync(join(folder, FILES[2]), enhancedMR({
       series: "2.25.21303",
@@ -427,9 +481,14 @@ async function main() {
       timing: "500",
       echo: 30,
     }));
+    copyFileSync(join(folder, FILES[0]), join(classicOnly, FILES[0]));
     seen = await run((url) => observeCorners(url, chromium, folder));
+    const firstLoad = await run(url => observeClassicScan(url, chromium, classicOnly));
+    seen.classicScan = firstLoad.scan;
+    seen.firstLoad = firstLoad;
   } finally {
     rmSync(folder, { recursive: true, force: true });
+    rmSync(classicOnly, { recursive: true, force: true });
   }
   for (const name of Object.keys(WANTED)) {
     console.log(`${name}: ${JSON.stringify(seen[name])}`);
@@ -440,7 +499,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  console.log("the acquisition corners show the shown frame's own values and never a held previous image's facts");
+  console.log("the acquisition corners retain the painted frame with its own facts, then publish the new frame and facts together");
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

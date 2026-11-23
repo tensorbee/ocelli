@@ -3,15 +3,17 @@
 use std::fmt;
 
 use ocelli_core::Stored;
-use ocelli_dicom::{FrameOpenError, MetadataSet, has_icc_profile, icc_profile, palette_color_lut};
+use ocelli_dicom::{
+    FrameOpenError, MetadataSet, MetadataValue, icc_profile_element, palette_color_lut,
+};
 use ocelli_pixel::{
     ColorTransform, ColourWindow, DecodedLayout, DecodedPhotometric, DisplayScale, IccError,
     IccProfile, IccTransform, ImageDimensions, PixelDataEncoding, PixelRepresentation,
     PlanarConfiguration, Rgb, StoredPixelDescription,
 };
-use ocelli_render::{RasterColor, colour_bytes_into};
+use ocelli_render::{RasterColor, RasterError, colour_bytes_into, converted_rgb_bytes_into};
 
-use crate::preview::{FrameRequest, HeldFrame, PreviewError, Recipe};
+use crate::preview::{FrameRequest, HeldFrame, HeldPixels, PreviewError, Recipe};
 
 /// A closed reason for refusing a colour shape, without copying file values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,11 +78,16 @@ impl IccStatus {
 /// The same classification supplies scan JSON and the held recipe. Only the
 /// held path attaches and tabulates the transform, once before admission.
 pub(crate) fn read_profile(metadata: &MetadataSet) -> (IccStatus, Option<IccProfile>) {
-    if !has_icc_profile(metadata) {
+    // F-279. One (0028,2000) lookup for presence and value together. The
+    // element alone decides presence under D-30, so a present element whose
+    // payload is empty or projected as anything other than bytes reads
+    // malformed, never absent.
+    let Some(element) = icc_profile_element(metadata) else {
         return (IccStatus::Absent, None);
-    }
-    let Some(bytes) = icc_profile(metadata) else {
-        return (IccStatus::NotApplied("malformed"), None);
+    };
+    let bytes = match element.value() {
+        MetadataValue::Bytes(bytes) => bytes,
+        _ => return (IccStatus::NotApplied("malformed"), None),
     };
     match IccProfile::parse(bytes) {
         Ok(profile) => (IccStatus::Applied, Some(profile)),
@@ -113,10 +120,99 @@ pub(crate) fn read_profile(metadata: &MetadataSet) -> (IccStatus, Option<IccProf
     }
 }
 
-pub(crate) struct ColourRecipe {
+#[cfg(test)]
+mod read_profile_tests {
+    use super::{IccStatus, read_profile};
+    use dicom_core::{PrimitiveValue, Tag, VR};
+    use ocelli_dicom::{MetadataElement, MetadataSet};
+
+    /// One metadata set holding exactly the ICC Profile element, AC3's
+    /// `(0028,2000)` lookup.
+    fn with_icc_element(element: MetadataElement) -> MetadataSet {
+        let mut metadata = MetadataSet::new();
+        assert!(metadata.insert(Tag(0x0028, 0x2000), element).is_ok());
+        metadata
+    }
+
+    /// Deviation D-30. Absence is the element's absence, not the value
+    /// projection's, so a set with no element at all reads `Absent`.
+    #[test]
+    fn an_absent_element_reads_absent() {
+        assert_eq!(read_profile(&MetadataSet::new()), (IccStatus::Absent, None));
+    }
+
+    /// A present byte payload that parses reads `Applied` and carries the
+    /// profile. The bytes are the committed synthetic `icc_gamma1.icc`,
+    /// standard-derived, provenance in `tests/fixtures/ICC-PROVENANCE.md`.
+    #[test]
+    fn a_present_byte_payload_that_parses_reads_applied() {
+        let bytes = include_bytes!("../tests/fixtures/icc_gamma1.icc");
+        let metadata = with_icc_element(MetadataElement::from_primitive(
+            VR::OB,
+            &PrimitiveValue::U8(bytes.to_vec().into()),
+        ));
+        let (status, profile) = read_profile(&metadata);
+        assert_eq!(status, IccStatus::Applied);
+        assert!(profile.is_some());
+    }
+
+    /// A present empty element is present under D-30 and not a profile, so
+    /// it reads the malformed state and never `Absent`.
+    #[test]
+    fn a_present_empty_element_reads_malformed() {
+        let metadata = with_icc_element(MetadataElement::empty(VR::OB));
+        assert_eq!(
+            read_profile(&metadata),
+            (IccStatus::NotApplied("malformed"), None)
+        );
+    }
+
+    /// A present element projected as text is not a profile. The VR is OB,
+    /// so the payload arrived mis-projected and reads the same malformed
+    /// state as the empty element.
+    #[test]
+    fn a_present_text_element_reads_malformed() {
+        let metadata = with_icc_element(MetadataElement::from_primitive(
+            VR::OB,
+            &PrimitiveValue::Str("not a profile".to_string()),
+        ));
+        assert_eq!(
+            read_profile(&metadata),
+            (IccStatus::NotApplied("malformed"), None)
+        );
+    }
+
+    /// A present element projected as tags is the same malformed state. All
+    /// three non-byte rows together reject deriving absence from the bytes
+    /// alone, which would turn a present element into `Absent`.
+    #[test]
+    fn a_present_tag_element_reads_malformed() {
+        let metadata = with_icc_element(MetadataElement::from_primitive(
+            VR::OB,
+            &PrimitiveValue::Tags(vec![Tag(0x0028, 0x2000)].into()),
+        ));
+        assert_eq!(
+            read_profile(&metadata),
+            (IccStatus::NotApplied("malformed"), None)
+        );
+    }
+}
+
+pub(crate) struct PackedColourRecipe {
     pub(crate) transform: ColorTransform,
     pub(crate) icc: IccStatus,
     pub(crate) palette_fallback: bool,
+}
+
+impl PackedColourRecipe {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        size_of::<Self>().saturating_add(self.transform.heap_bytes())
+    }
+}
+
+pub(crate) enum ColourRecipe {
+    Packed(Box<PackedColourRecipe>),
+    ConvertedVideo { source_icc: bool },
 }
 
 impl ColourRecipe {
@@ -161,15 +257,30 @@ impl ColourRecipe {
         if let Some(profile) = profile {
             transform = transform.with_icc(IccTransform::from(profile));
         }
-        Ok(Self {
+        Ok(Self::Packed(Box::new(PackedColourRecipe {
             transform,
             icc,
             palette_fallback,
-        })
+        })))
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        size_of::<Self>().saturating_add(self.transform.heap_bytes())
+        match self {
+            Self::Packed(recipe) => recipe.heap_bytes(),
+            Self::ConvertedVideo { .. } => 0,
+        }
+    }
+    pub(crate) fn icc_present(&self) -> bool {
+        match self {
+            Self::Packed(recipe) => recipe.icc.present(),
+            Self::ConvertedVideo { source_icc } => *source_icc,
+        }
+    }
+    pub(crate) fn palette_fallback(&self) -> bool {
+        match self {
+            Self::Packed(recipe) => recipe.palette_fallback,
+            Self::ConvertedVideo { .. } => false,
+        }
     }
 }
 
@@ -211,13 +322,17 @@ pub(crate) fn unpack_band(
     rows: u32,
     scratch: &mut ColourScratch,
 ) -> Result<(), PreviewError> {
+    let packed = held.packed()?;
     let last = first_row.checked_add(rows).ok_or(PreviewError::Point)?;
     if rows == 0 || last > held.height {
         return Err(PreviewError::Point);
     }
     let dimensions = ImageDimensions::new(rows, held.width).map_err(|_| PreviewError::Attribute)?;
-    let band =
-        StoredPixelDescription::new(dimensions, held.description.layout, held.description.bits);
+    let band = StoredPixelDescription::new(
+        dimensions,
+        packed.description.layout,
+        packed.description.bits,
+    );
     let count = band.sample_count().map_err(|_| PreviewError::Decode)?;
     scratch.stored.clear();
     scratch
@@ -228,8 +343,8 @@ pub(crate) fn unpack_band(
     let columns = usize::try_from(held.width).map_err(|_| PreviewError::TooLarge)?;
     let first = usize::try_from(first_row).map_err(|_| PreviewError::TooLarge)?;
     let row_count = usize::try_from(rows).map_err(|_| PreviewError::TooLarge)?;
-    let bytes_per = usize::from(held.description.bits.bits_allocated() / 8);
-    if held.description.layout.planar_configuration() == Some(PlanarConfiguration::Planar) {
+    let bytes_per = usize::from(packed.description.bits.bits_allocated() / 8);
+    if packed.description.layout.planar_configuration() == Some(PlanarConfiguration::Planar) {
         let plane = columns
             .checked_mul(usize::try_from(held.height).map_err(|_| PreviewError::TooLarge)?)
             .and_then(|n| n.checked_mul(bytes_per))
@@ -252,18 +367,18 @@ pub(crate) fn unpack_band(
                 .checked_mul(plane)
                 .and_then(|n| n.checked_add(start))
                 .ok_or(PreviewError::TooLarge)?;
-            let span = held
+            let span = packed
                 .samples
                 .get(at..at.checked_add(len).ok_or(PreviewError::TooLarge)?)
                 .ok_or(PreviewError::Decode)?;
             scratch.packed.extend_from_slice(span);
         }
-        band.unpack(&scratch.packed, held.byte_order, &mut scratch.stored)
+        band.unpack(&scratch.packed, packed.byte_order, &mut scratch.stored)
             .map_err(|_| PreviewError::Decode)
     } else {
         let per_row = columns
             .checked_mul(usize::from(
-                held.description.layout.stored_samples_per_pixel(),
+                packed.description.layout.stored_samples_per_pixel(),
             ))
             .and_then(|n| n.checked_mul(bytes_per))
             .ok_or(PreviewError::TooLarge)?;
@@ -271,11 +386,11 @@ pub(crate) fn unpack_band(
         let len = row_count
             .checked_mul(per_row)
             .ok_or(PreviewError::TooLarge)?;
-        let span = held
+        let span = packed
             .samples
             .get(start..start.checked_add(len).ok_or(PreviewError::TooLarge)?)
             .ok_or(PreviewError::Decode)?;
-        band.unpack(span, held.byte_order, &mut scratch.stored)
+        band.unpack(span, packed.byte_order, &mut scratch.stored)
             .map_err(|_| PreviewError::Decode)
     }
 }
@@ -288,6 +403,20 @@ pub(crate) fn map_band(
     rows: u32,
     scratch: &mut ColourScratch,
 ) -> Result<(), PreviewError> {
+    held.validate_owner()?;
+    if let ColourRecipe::ConvertedVideo { .. } = recipe {
+        let pixels = converted_band(held, first_row, rows)?;
+        scratch.rgb.clear();
+        scratch
+            .rgb
+            .try_reserve_exact(pixels.len())
+            .map_err(|_| PreviewError::TooLarge)?;
+        scratch.rgb.extend_from_slice(pixels);
+        return Ok(());
+    }
+    let ColourRecipe::Packed(recipe) = recipe else {
+        return Err(PreviewError::Decode);
+    };
     unpack_band(held, first_row, rows, scratch)?;
     let pixels = usize::try_from(rows)
         .ok()
@@ -310,6 +439,29 @@ pub(crate) fn map_band(
         .map_err(|_| PreviewError::ColourUnavailable(ColourUnavailableReason::Space))
 }
 
+fn converted_band(held: &HeldFrame, first: u32, rows: u32) -> Result<&[Rgb], PreviewError> {
+    let HeldPixels::ConvertedRgb(rgb) = &held.pixels else {
+        return Err(PreviewError::Decode);
+    };
+    if rows == 0 || first.checked_add(rows).is_none_or(|end| end > held.height) {
+        return Err(PreviewError::Point);
+    }
+    let width = usize::try_from(held.width).map_err(|_| PreviewError::TooLarge)?;
+    let start = usize::try_from(first)
+        .ok()
+        .and_then(|n| n.checked_mul(width))
+        .ok_or(PreviewError::TooLarge)?;
+    let len = usize::try_from(rows)
+        .ok()
+        .and_then(|n| n.checked_mul(width))
+        .ok_or(PreviewError::TooLarge)?;
+    if len > BAND_PIXELS {
+        return Err(PreviewError::TooLarge);
+    }
+    rgb.get(start..start.checked_add(len).ok_or(PreviewError::TooLarge)?)
+        .ok_or(PreviewError::Decode)
+}
+
 pub(crate) fn draw(
     held: &HeldFrame,
     recipe: &ColourRecipe,
@@ -317,6 +469,7 @@ pub(crate) fn draw(
     scratch: &mut ColourScratch,
     out: &mut Vec<u8>,
 ) -> Result<(f32, f32), PreviewError> {
+    held.validate_owner()?;
     if request.window_preset.is_some()
         || request.window_index.is_some()
         || request.series_window.is_some()
@@ -345,12 +498,16 @@ pub(crate) fn draw(
         .checked_mul(3)
         .ok_or(PreviewError::TooLarge)?;
     // The same immutable transform supplies every band of this draw.
-    let color = RasterColor::supported(&recipe.transform)
-        .map_err(|_| PreviewError::ColourUnavailable(ColourUnavailableReason::Space))?;
+    let color = match recipe {
+        ColourRecipe::Packed(recipe) => Some(
+            RasterColor::supported(&recipe.transform)
+                .map_err(|_| PreviewError::ColourUnavailable(ColourUnavailableReason::Space))?,
+        ),
+        ColourRecipe::ConvertedVideo { .. } => None,
+    };
     let mut row = 0;
     while row < held.height {
         let rows = step.min(held.height - row);
-        unpack_band(held, row, rows, scratch)?;
         let begin = usize::try_from(row)
             .map_err(|_| PreviewError::TooLarge)?
             .checked_mul(stride)
@@ -363,21 +520,39 @@ pub(crate) fn draw(
                     .ok_or(PreviewError::TooLarge)?,
             )
             .ok_or(PreviewError::TooLarge)?;
-        colour_bytes_into(
-            color,
-            &window,
-            &scratch.stored,
-            held.width,
-            &mut scratch.rgb,
-            out.get_mut(begin..end).ok_or(PreviewError::Decode)?,
-        )
-        .map_err(|_| PreviewError::ColourUnavailable(ColourUnavailableReason::Space))?;
+        let output = out.get_mut(begin..end).ok_or(PreviewError::Decode)?;
+        if let Some(color) = color {
+            unpack_band(held, row, rows, scratch)?;
+            colour_bytes_into(
+                color,
+                &window,
+                &scratch.stored,
+                held.width,
+                &mut scratch.rgb,
+                output,
+            )
+            .map_err(|_| PreviewError::ColourUnavailable(ColourUnavailableReason::Space))?;
+        } else {
+            converted_rgb_bytes_into(
+                &window,
+                converted_band(held, row, rows)?,
+                held.width,
+                &mut scratch.rgb,
+                output,
+            )
+            .map_err(|error| match error {
+                RasterError::Unavailable => PreviewError::Attribute,
+                RasterError::Extent => PreviewError::TooLarge,
+                _ => PreviewError::Decode,
+            })?;
+        }
         row += rows;
     }
     Ok((center, width))
 }
 
 pub(crate) fn recipe(held: &HeldFrame) -> Result<Option<&ColourRecipe>, PreviewError> {
+    held.validate_owner()?;
     match held.recipe.as_ref().map_err(|error| *error)? {
         Recipe::Monochrome(_) => Ok(None),
         Recipe::Colour(recipe) => Ok(Some(recipe)),

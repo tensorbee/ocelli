@@ -16,13 +16,10 @@
 //            carries no generation gate, because every receipt reader here
 //            is gated by the generation a release advances
 //
-// The remote path resolves no tier and adds no GPU path. The tier-independent
-// observable asserted here is that no canvas appears anywhere on the page
-// through the remote stages and the fixed unavailable status holds in the one
-// browser this suite runs, while the local render stays byte-identical. All
-// three tiers answer the same, per the plan's boundary section and
-// docs/lld/feature-availability.md. The served More matrix row is snapshotted
-// against overstated claims.
+// This fetch-only suite never chooses Display. It asserts that discovery
+// and validated staging add no canvas and preserve the local render. F-202's
+// normal worker display is exercised separately, through the explicit action.
+// These observations make no claim about remote rendering tiers.
 //
 // The buffers are wholly synthetic Part 10 files written by this script, carry
 // no patient attributes, and live only in memory. It starts the viewer with
@@ -516,7 +513,7 @@ async function main() {
     await page.unroute(heldUrl);
     await page.waitForFunction(
       (expected) => (document.querySelector("#remote-state")?.textContent ?? "") === expected,
-      "The remote instance is fetched and validated. Remote image display is not available yet. The local image is unchanged.",
+      "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.",
     );
     const afterFetch = await readLocal(page);
     if (!sameLocal(local, afterFetch)) {
@@ -574,7 +571,7 @@ async function main() {
     await waitRemoteState(page, REMOTE_IDLE);
     await page.waitForFunction(() => !(document.querySelector("#status")?.textContent ?? "").startsWith("Opening"));
     releaseHeldPending();
-    const staleStatus = "The remote instance is fetched and validated. Remote image display is not available yet. The local image is unchanged.";
+    const staleStatus = "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.";
     for (let tick = 0; tick < 12; tick += 1) {
       const text = await page.evaluate(() => document.querySelector("#remote-state")?.textContent ?? "");
       if (text === staleStatus) {
@@ -765,12 +762,12 @@ async function main() {
     if (instanceCount < 2) problems.push(`the page made ${instanceCount} POST /dicweb/instance requests, at least 2 expected`);
 
     // The served More matrix row is a snapshot. It must state the actual
-    // partial status and must not claim remote display.
+    // partial status, and since F-202 it names the Display action.
     const more = await page.evaluate(async () => {
       const response = await fetch("/more", { cache: "no-store" });
       return response.ok ? response.text() : "";
     });
-    const row = '<td><span class="viewer-state part">Partial</span>The viewer searches studies, series and instances over DICOMweb and fetches one instance the native backend validates, remote image display is not available yet, and local folders open as before</td>';
+    const row = '<td><span class="viewer-state part">Partial</span>The viewer searches studies, series and instances over DICOMweb and fetches one instance the native backend validates, Display shows the fetched instance in the active cell through the browser workers, and local folders open as before</td>';
     if (!more.includes(row)) {
       problems.push("the served More matrix does not carry the truthful DICOMweb sources row");
     }

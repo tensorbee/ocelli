@@ -164,6 +164,48 @@ export function etdrsRegion(
   return `${ring} ${quadrant}`;
 }
 
+/**
+ * The spline control point distances, `SplineROITool.js` 23 to 30:
+ * `controlPointAdditionDistance: 6` and `controlPointDeletionDistance: 6`,
+ * in canvas pixels. The page divides by the viewport scale.
+ */
+export const SPLINE_ADD_DISTANCE_PX = 6;
+export const SPLINE_DELETE_DISTANCE_PX = 6;
+
+/**
+ * The index of the control point nearest `point`, or -1 when none is
+ * within `maxDistance`. An equal distance keeps the earlier index. A
+ * non-finite coordinate refuses by staying out of reach.
+ */
+export function nearestControlPointIndex(
+  points: readonly AnnotationPoint[],
+  point: AnnotationPoint,
+  maxDistance: number,
+): number {
+  if (!Number.isFinite(maxDistance) || maxDistance < 0) {
+    return -1;
+  }
+  let best = -1;
+  let bestDistance = maxDistance;
+  points.forEach((candidate, index) => {
+    if (!finitePoint(candidate) || !finitePoint(point)) {
+      return;
+    }
+    const distance = Math.hypot(candidate.x - point.x, candidate.y - point.y);
+    // An equal distance keeps the earlier index, the tie rule the
+    // per-kind near functions share, `sculpt.ts` `eraseNearest`.
+    if (
+      Number.isFinite(distance)
+      && distance <= bestDistance
+      && (best === -1 || distance < bestDistance)
+    ) {
+      best = index;
+      bestDistance = distance;
+    }
+  });
+  return best;
+}
+
 function quadrantOf(dxMm: number, dyMm: number, temporalIsPositiveX: boolean): EtdrsQuadrant {
   if (Math.abs(dyMm) >= Math.abs(dxMm)) {
     return dyMm > 0 ? "superior" : "inferior";
@@ -190,18 +232,25 @@ function spoke(
   centre: AnnotationPoint,
   innerPx: number,
   outerPx: number,
-  xSign: -1 | 0 | 1,
-  ySign: -1 | 0 | 1,
+  degrees: number,
 ): AnnotationPoint[] {
+  // The diagonal of the reference's `ETDRSGridTool.js` 20 to 24, the
+  // degrees 45, 135, 225 and 315, run from the central circle's rim to
+  // the outer circle's rim, `ETDRSGridTool.js` 317 to 328.
+  const theta = (degrees * Math.PI) / 180;
+  const cos = Math.cos(theta);
+  const sin = Math.sin(theta);
   return [
-    { x: centre.x + xSign * innerPx, y: centre.y + ySign * innerPx },
-    { x: centre.x + xSign * outerPx, y: centre.y + ySign * outerPx },
+    { x: centre.x + innerPx * cos, y: centre.y + innerPx * sin },
+    { x: centre.x + outerPx * cos, y: centre.y + outerPx * sin },
   ];
 }
 
 /**
- * Three closed circles and four cardinal spokes. The spokes are axis
- * offsets. `temporalIsPositiveX` is accepted and does not move them.
+ * Three closed circles and four diagonal spokes. The spokes run on the
+ * reference's 45, 135, 225 and 315 degrees from the central 0.5 mm circle
+ * to the 3 mm circle. `temporalIsPositiveX` is accepted and does not move
+ * them; it names the readout's sides, not the grid's.
  */
 export function etdrsMarks(
   prefix: string,
@@ -236,19 +285,15 @@ export function etdrsMarks(
       null,
     ),
   );
-  const axes: readonly (readonly [-1 | 0 | 1, -1 | 0 | 1])[] = [
-    [1, 0],
-    [0, 1],
-    [-1, 0],
-    [0, -1],
-  ];
-  for (let index = 0; index < axes.length; index += 1) {
-    const axis = axes[index];
-    if (axis === undefined) {
+  // The reference's own degree list, `ETDRSGridTool.js` 20 to 24.
+  const degrees: readonly number[] = [45, 135, 225, 315];
+  for (let index = 0; index < degrees.length; index += 1) {
+    const degree = degrees[index];
+    if (degree === undefined) {
       return refused("degenerate");
     }
     marks.push(
-      displayMark(`${prefix}-axis-${String(index)}`, spoke(centre, innerPx, outerPx, axis[0], axis[1]), null),
+      displayMark(`${prefix}-axis-${String(index)}`, spoke(centre, innerPx, outerPx, degree), null),
     );
   }
   return { ok: true, marks };

@@ -53,6 +53,7 @@ import {
   writeCommands,
   writeStack,
 } from "./index.js";
+import { previewCpuCanvasResize } from "./bulk.js";
 import type { CacheReleasedPayload, PackedCommand } from "./index.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -80,8 +81,10 @@ interface BuiltExports {
     cssHeight: number,
     dpr: number,
   ): void;
+  previewCpuCanvasResize(cssWidth:number,cssHeight:number,dpr:number):number;
   publishCpuCanvas(): void;
   publishCpuInteraction(): void;
+  publishCpuColor(photometric: number): void;
   commit_frame(
     ticket: number,
     len: number,
@@ -193,6 +196,8 @@ async function loadModule(): Promise<BuiltExports> {
   const exports = await glue.default({ module_or_path: bytes });
   return {
     ...exports,
+    bindCpuCanvas: glue.bindCpuCanvas,
+    previewCpuCanvasResize: glue.previewCpuCanvasResize,
     copy_state: glue.copy_state,
     drain_events: glue.drain_events,
     snapshot: glue.snapshot,
@@ -406,6 +411,68 @@ describe("wasm session boundary", () => {
     expect(canvas.recording.blits).toBe(3);
     expect(blittedPixels(canvas)).not.toEqual(kept);
   });
+  it.each([false, true])("refuses malformed shape before replacing published pixels and cache (cached=%s)", async (cached) => {
+    // F-279 AC9. 2*2 pixels require4 mono or12 RGB f32 samples.
+    // Neither5 samples nor a partial f32 is a frame. The huge extent's
+    // pixel count fitsu64 but its4/12-byte products do not.
+    installCanvasStubs();
+    const wasm = await loadModule();
+    const epoch = writeStack(wasm, [{ series: 5n, instance: 0, frame: 0 }]);
+    if (cached) setFrameBudget(wasm, 4096);
+    const sink = sessionBulkSink(wasm);
+    const meta = { viewport: 1, columns: 2, rows: 2, generation: 1, stackIndex: 0, stackEpoch: epoch };
+    const target = (content: bigint) => cached ? { ...meta, content } : meta;
+    const bytes = (values: number[]) => new Uint8Array(new Float32Array(values).buffer);
+    const canvas = new StubCanvas();
+    wasm.bindCpuCanvas(canvas, 80, 40, 1);
+    expect(submit(wasm, packCommands(1, [
+      { kind: "Fit", width: 80, height: 40, columns: 2, rows: 2 },
+      { kind: "SetWindow", centre: 41, width: 10, function: "linear" },
+    ]))).toBe(2);
+    writeFrame(wasm, sink, bytes([40, 41, 42, 43]), target(1n));
+    wasm.publishCpuInteraction();
+    const pixels = blittedPixels(canvas);
+    const state = Array.from(wasm.copy_state());
+    expect(pixels.length).toBeGreaterThan(0);
+    expect(pixels.some((value, index) => index % 4 !== 3 && value > 0)).toBe(true);
+    if (cached) expect(frameResident(wasm, { index: 0, epoch, content: 1n, columns: 2, rows: 2 })).toBe(true);
+    const cases = [
+      { data: bytes([100, 200, 300, 400, 500]), columns: 2, rows: 2 },
+      { data: new Uint8Array([1, 2, 3]), columns: 2, rows: 2 },
+      { data: new Uint8Array(8), columns: 1, rows: 1 },
+      { data: new Uint8Array(0), columns: 1, rows: 1 },
+      { data: new Uint8Array(0), columns: 2147483648, rows: 2147483648 },
+    ];
+    for (const wrong of cases) {
+      expect(() => writeFrame(wasm, sink, wrong.data, { ...target(2n), columns: wrong.columns, rows: wrong.rows })).toThrow(/commit refused/);
+      expect(wasm.bulk_ticket()).toBe(0);
+      expect(Array.from(wasm.copy_state())).toEqual(state);
+      if (cached) {
+        expect(frameResident(wasm, { index: 0, epoch, content: 1n, columns: 2, rows: 2 })).toBe(true);
+        expect(frameResident(wasm, { index: 0, epoch, content: 2n, columns: wrong.columns, rows: wrong.rows })).toBe(false);
+      }
+      wasm.publishCpuInteraction();
+      expect(blittedPixels(canvas)).toEqual(pixels);
+    }
+    // A different valid mono retry must change the physical blit too.
+    writeFrame(wasm, sink, bytes([43, 43, 43, 43]), target(3n));
+    expect(wasm.bulk_ticket()).toBe(0);
+    wasm.publishCpuInteraction();
+    expect(blittedPixels(canvas)).not.toEqual(pixels);
+    // A valid RGB retry has exactly12 samples. LINEAR128/256 maps
+    // display RGB10/20/30 to the same bytes, PS3.3 C.11.2.1.2.1.
+    expect(submit(wasm, packCommands(1, [
+      { kind: "SetWindow", centre: 128, width: 256, function: "linear" },
+    ]))).toBe(1);
+    writeFrame(wasm, sink, bytes([10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30]), target(4n));
+    expect(wasm.bulk_ticket()).toBe(0);
+    wasm.publishCpuColor(1);
+    const retry = blittedPixels(canvas);
+    expect(retry).not.toEqual(pixels);
+    const centre = (Math.floor(canvas.height / 2) * canvas.width + Math.floor(canvas.width / 2)) * 4;
+    expect(retry.slice(centre, centre + 4)).toEqual([10, 20, 30, 255]);
+    if (cached) expect(frameResident(wasm, { index: 0, epoch, content: 4n, columns: 2, rows: 2 })).toBe(true);
+  });
   it("refuses address 0, reuses an address only with a new ticket, and commits through writeFrame", async () => {
     const wasm = await loadModule();
     const before = read(wasm.memory, 0, 8);
@@ -435,19 +502,19 @@ describe("wasm session boundary", () => {
     expect(wasm.bulk_ticket()).toBe(heldTicket);
     expect(wasm.commit_frame(0, 8, 1, 1, 1, 1)).toBe(0);
     expect(wasm.bulk_ticket()).toBe(heldTicket);
-    expect(wasm.commit_frame(heldTicket, 8, 1, 1, 1, 1)).toBe(1);
+    expect(wasm.commit_frame(heldTicket, 8, 1, 2, 1, 1)).toBe(1);
     expect(wasm.bulk_ticket()).toBe(0);
 
     const emptyA = wasm.alloc(0);
     const ticketA = wasm.bulk_ticket();
-    expect(wasm.commit_frame(ticketA, 0, 1, 1, 1, 1)).toBe(1);
+    expect(wasm.commit_frame(ticketA, 0, 1, 0, 0, 1)).toBe(1);
     const emptyB = wasm.alloc(0);
     const ticketB = wasm.bulk_ticket();
     expect(emptyA).toBe(emptyB);
     expect(ticketA).not.toBe(ticketB);
-    expect(wasm.commit_frame(ticketA, 0, 1, 1, 1, 1)).toBe(0);
+    expect(wasm.commit_frame(ticketA, 0, 1, 0, 0, 1)).toBe(0);
     expect(wasm.bulk_ticket()).toBe(ticketB);
-    expect(wasm.commit_frame(ticketB, 0, 1, 1, 1, 1)).toBe(1);
+    expect(wasm.commit_frame(ticketB, 0, 1, 0, 0, 1)).toBe(1);
 
     const first = wasm.alloc(4);
     const firstTicket = wasm.bulk_ticket();
@@ -472,14 +539,14 @@ describe("wasm session boundary", () => {
       { memory: wasm.memory },
       sessionBulkSink(wasm),
       new Uint8Array(grownLen),
-      META,
+      { ...META, columns: grownLen / 4, rows: 1 },
     );
     expect(wasm.memory.buffer.byteLength).toBeGreaterThan(grownBefore);
     writeFrame({ memory: wasm.memory }, sessionBulkSink(wasm), accepted, META);
 
     const inclusive = wasm.alloc(MAX_BULK_BYTES);
     expect(inclusive).not.toBe(0);
-    expect(wasm.commit_frame(wasm.bulk_ticket(), MAX_BULK_BYTES, 1, 1, 1, 1)).toBe(1);
+    expect(wasm.commit_frame(wasm.bulk_ticket(), MAX_BULK_BYTES, 1, 4096, 4096, 1)).toBe(1);
   });
 
   it("keeps a copied state and ring readable across a later memory growth", async () => {
@@ -501,7 +568,7 @@ describe("wasm session boundary", () => {
       { memory: wasm.memory },
       sessionBulkSink(wasm),
       new Uint8Array(grownLen),
-      META,
+      { ...META, columns: grownLen / 4, rows: 1 },
     );
     expect(wasm.memory.buffer.byteLength).toBeGreaterThan(grownBefore);
     // A view over wasm memory would carry the pre-growth buffer and detach on
@@ -835,10 +902,33 @@ describe("wasm session boundary", () => {
     expect(names).toContain("bindCpuCanvas");
     expect(names).toContain("publishCpuCanvas");
     expect(names).toContain("resizeCpuCanvas");
+    expect(names).toContain("previewCpuCanvasResize");
+    const declarations = new TextDecoder().decode(await readFile(GLUE.replace(/\.js$/, ".d.ts")));
+    expect(declarations).toContain("export function previewCpuCanvasResize(css_width: number, css_height: number, dpr: number): number;");
     expect(names).toContain("resolvedTier");
     for (const banned of ["cpu_frame", "stored_samples", "pixels", "getPixels", "readPixels"]) {
       expect(names).not.toContain(banned);
     }
+  });
+
+  it("previews valid/refused/valid actual native extents without session or canvas mutation", async () => {
+    installCanvasStubs();
+    const wasm=await loadModule(),canvas=new StubCanvas();
+    let width=0,height=0,assignments=0;
+    Object.defineProperties(canvas, {
+      width: {get:()=>width,set:(value:number)=>{width=value;assignments+=1;}},
+      height: {get:()=>height,set:(value:number)=>{height=value;assignments+=1;}},
+    });
+    wasm.bindCpuCanvas(canvas,80,40,1);
+    expect([canvas.width,canvas.height]).toEqual([80,40]);
+    const before=Array.from(wasm.copy_state()),blits=canvas.recording.blits,assigned=assignments;
+    expect(previewCpuCanvasResize(wasm,2.25,3.75,2)).toEqual({width:5,height:8});
+    expect(()=>previewCpuCanvasResize(wasm,NaN,1,1)).toThrow();
+    expect(()=>previewCpuCanvasResize(wasm,Number.MAX_VALUE,Number.MAX_VALUE,1)).toThrow();
+    wasm.memory.grow(1);
+    expect(previewCpuCanvasResize(wasm,400,300,2)).toEqual({width:800,height:600});
+    expect(Array.from(wasm.copy_state())).toEqual(before);
+    expect([canvas.width,canvas.height,canvas.recording.blits,assignments]).toEqual([80,40,blits,assigned]);
   });
 
   it("reports the tier resolve kept as A, B or C", async () => {
