@@ -184,8 +184,8 @@ test("frame cap preserves the actual viewer's expansion and selected first serie
   assert.equal(cap, 65536, "the consumer fixture names the viewer's existing policy");
   // Execute the actual pure consumer functions, without substituting a model
   // of their expansion or ordering. Nested closing braces remain indented.
-  const source = ["groupSeries", "numeric", "drawable"].map(name => {
-    const found = page.match(new RegExp("^function " + name + "\\([^)]*\\) \\{[\\s\\S]*?^\\}", "m"));
+  const source = ["groupSeries", "numeric", "drawable", "videoImage"].map(name => {
+    const found = page.match(new RegExp("^function " + name + "\\([^)]*\\) \\{(?:.*\\}$|[\\s\\S]*?^\\})", "m"));
     assert(found, "the actual folder grouping function is present");
     return found[0];
   }).join("\n");

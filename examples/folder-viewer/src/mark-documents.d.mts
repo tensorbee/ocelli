@@ -51,6 +51,8 @@ export type Built = {
   unsaved: Record<string, number>;
   noUid: number;
   withoutNumber: number;
+  /** Statistics NUMs an uncoded statistics unit dropped, review S5, the count the status remark names. */
+  uncodedStats: number;
   /** Studies whose every mark was deleted, written as a report of no groups. */
   cleared: number;
   /** Studies with no change since the folder was opened or the study last saved, for which nothing is written. */

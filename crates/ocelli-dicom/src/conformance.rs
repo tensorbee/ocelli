@@ -914,17 +914,11 @@ fn primitive_blank_value(vr: VR, primitive: &PrimitiveValue) -> bool {
 }
 
 fn value_count(vr: VR, primitive: &PrimitiveValue) -> u32 {
-    // PS3.5 6.4. These VRs have one value. The primitive stores bytes or words.
-    if matches!(
-        vr,
-        VR::OB | VR::OD | VR::OF | VR::OL | VR::OV | VR::OW | VR::UN
-    ) {
-        return 1;
-    }
-    match text_parts(primitive) {
-        Some(parts) => u32::try_from(parts.len()).unwrap_or(u32::MAX),
-        None => primitive.multiplicity(),
-    }
+    // PS3.5 6.4 and 7.5, written once in the metadata row walk, with the
+    // zero-length row first: a zero-length value is VM 0, binary included.
+    // The walk skips a blank primitive before this is called, so the
+    // measured count of a checked element is never 0 today.
+    crate::metadata_rows::primitive_vm(vr, primitive)
 }
 
 fn first_text(primitive: &PrimitiveValue) -> Option<&str> {

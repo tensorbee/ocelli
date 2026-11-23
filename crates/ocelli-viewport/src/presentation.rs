@@ -12,44 +12,8 @@ use ocelli_pixel::{
     PresentationLutEvidence, PresentationLutShape, VoiFunction, VoiTransform,
 };
 
-/// The three named windows. Each one is `LINEAR`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowPreset {
-    /// Centre 40, width 400. HLD section 18.3.
-    SoftTissue,
-    /// Centre -600, width 1500. A plan number, not a clinical standard.
-    Lung,
-    /// Centre 300, width 1500. A plan number, not a clinical standard.
-    Bone,
-}
-
-impl WindowPreset {
-    /// Centre in modality units.
-    ///
-    /// Soft tissue is 40, from HLD section 18.3. Lung and bone are the
-    /// plan numbers on this enum. The page must not keep a second copy.
-    #[must_use]
-    pub const fn center(self) -> f32 {
-        match self {
-            Self::SoftTissue => 40.0,
-            Self::Lung => -600.0,
-            Self::Bone => 300.0,
-        }
-    }
-
-    /// Width in modality units.
-    ///
-    /// Soft tissue is 400, from HLD section 18.3. Lung and bone are the
-    /// plan numbers on this enum.
-    #[must_use]
-    pub const fn width(self) -> f32 {
-        match self {
-            Self::SoftTissue => 400.0,
-            Self::Lung => 1500.0,
-            Self::Bone => 1500.0,
-        }
-    }
-}
+// Preserve the established caller path while Pixel owns the one numeric provider.
+pub use ocelli_pixel::WindowPreset;
 
 /// `Grey` or `Stops`. The render crate maps these onto its preset tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

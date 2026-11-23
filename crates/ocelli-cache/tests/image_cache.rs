@@ -5,13 +5,17 @@
 //! C.7.6.3.1 at two bytes per stored sample. The `RingEvent` layout is section
 //! 17.3 of `docs/hld/14-the-boundary-in-code.md`, 48 bytes with `kind` at 0,
 //! `viewport` at 4, `seq` at 8 and `payload` at 16.
+//!
+//! F-279 makes the constructor checked. `make_frame` builds only frames whose
+//! buffer agrees with the description, the malformed-row control asserts the
+//! refusal itself, and the helper error combines the pixel and shape reasons.
 
 use std::collections::BTreeMap;
 
 use ocelli_cache::{
     Budgeted, CacheEvent, CommittedFrame, CommittedSource, ContentId, DecodedFrame, FrameKey,
     FrameLookup, FrameSource, ImageCache, KIND_DISPLACED, KIND_EVICTED, KIND_REFUSED,
-    KIND_RELEASED, RingEvent, SeriesId,
+    KIND_RELEASED, RingEvent, SeriesId, ShapeError, ShapeRejection,
 };
 use ocelli_core::Stored;
 
@@ -26,10 +30,42 @@ fn sample_bytes(samples: &[Stored]) -> Vec<u8> {
 }
 use ocelli_pixel::{
     ImageDimensions, ImageOrientationPatient, ImagePlane, ImagePositionPatient,
-    PhotometricInterpretation, PixelRepresentation, PixelSpacing, SampleLayout, StoredBits,
-    StoredPixelDescription,
+    PhotometricInterpretation, PixelError, PixelRepresentation, PixelSpacing, SampleLayout,
+    StoredBits, StoredPixelDescription,
 };
 use proptest::prelude::*;
+
+/// Why a fixture frame or its attributes were refused, named for the failure
+/// output.
+enum FixtureError {
+    /// A description, layout or plane helper refused its own attributes.
+    Pixel(PixelError),
+    /// The constructor refused the assembled frame.
+    Shape(ShapeError),
+}
+
+// The test harness reads these payloads through Debug. An explicit formatter
+// retains both underlying reasons without a dead-code lint allowance.
+impl core::fmt::Debug for FixtureError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Pixel(error) => f.debug_tuple("Pixel").field(error).finish(),
+            Self::Shape(error) => f.debug_tuple("Shape").field(error).finish(),
+        }
+    }
+}
+
+impl From<PixelError> for FixtureError {
+    fn from(error: PixelError) -> Self {
+        Self::Pixel(error)
+    }
+}
+
+impl From<ShapeRejection> for FixtureError {
+    fn from(rejection: ShapeRejection) -> Self {
+        Self::Shape(rejection.error)
+    }
+}
 
 fn description(
     rows: u32,
@@ -64,12 +100,12 @@ fn make_frame(
     columns: u32,
     bits_allocated: u8,
     samples: Vec<u8>,
-) -> Result<DecodedFrame, ocelli_pixel::PixelError> {
+) -> Result<DecodedFrame, FixtureError> {
     Ok(DecodedFrame::new(
         description(rows, columns, bits_allocated)?,
         plane(rows, columns)?,
         samples,
-    ))
+    )?)
 }
 
 fn key(series: u64, instance: u32, frame_index: u32) -> FrameKey {
@@ -83,14 +119,28 @@ fn content() -> ContentId {
 }
 
 #[test]
-fn frame_bytes_is_the_allocated_buffer() -> Result<(), ocelli_pixel::PixelError> {
+fn frame_bytes_is_the_allocated_buffer() -> Result<(), FixtureError> {
     // 512 * 512 * 2 = 524,288, hand-computed.
     let frame = make_frame(512, 512, 16, vec![0_u8; 524_288])?;
     assert_eq!(frame.bytes(), 524_288);
-    // A malformed pair where the buffer disagrees with the description still
-    // reports the buffer, because the buffer is the allocation.
-    let short = make_frame(512, 512, 16, vec![0_u8; 100])?;
-    assert_eq!(short.bytes(), 100);
+    // F-279: a buffer that disagrees with the description is refused by the
+    // constructor, naming both lengths and returning the caller's buffer.
+    // The disagreement can no longer reach the cache and be charged to the
+    // budget, which is where the old infallible constructor surfaced it,
+    // at `unpack`'s SourceLength.
+    let malformed = vec![0_u8; 100];
+    let Err(rejection) = DecodedFrame::new(description(512, 512, 16)?, plane(512, 512)?, malformed)
+    else {
+        unreachable!("a 100-byte buffer disagrees with a 524,288-byte description");
+    };
+    assert_eq!(
+        rejection.error,
+        ShapeError::Length {
+            expected: 524_288,
+            actual: 100
+        }
+    );
+    assert_eq!(rejection.samples.len(), 100);
     Ok(())
 }
 
@@ -144,7 +194,7 @@ fn eviction_payload_round_trips_little_endian() {
 }
 
 #[test]
-fn contains_does_not_refresh_the_oldest_key() -> Result<(), ocelli_pixel::PixelError> {
+fn contains_does_not_refresh_the_oldest_key() -> Result<(), FixtureError> {
     // Budget 300. Three 100-byte frames. The first is the oldest. `contains`
     // must not make it the newest, so the next 100-byte insert still evicts it.
     let mut cache = ImageCache::new(300);
@@ -190,7 +240,7 @@ fn contains_does_not_refresh_the_oldest_key() -> Result<(), ocelli_pixel::PixelE
 }
 
 #[test]
-fn one_insert_evicting_two_yields_two_evicted_in_order() -> Result<(), ocelli_pixel::PixelError> {
+fn one_insert_evicting_two_yields_two_evicted_in_order() -> Result<(), FixtureError> {
     // Budget 250. Two 100-byte frames live, one 200-byte insert evicts both,
     // least recently used first.
     let mut cache = ImageCache::new(250);
@@ -234,7 +284,7 @@ fn one_insert_evicting_two_yields_two_evicted_in_order() -> Result<(), ocelli_pi
 }
 
 #[test]
-fn displaced_and_refused_are_not_evicted() -> Result<(), ocelli_pixel::PixelError> {
+fn displaced_and_refused_are_not_evicted() -> Result<(), FixtureError> {
     let mut cache = ImageCache::new(250);
     assert!(
         cache
@@ -262,13 +312,17 @@ fn displaced_and_refused_are_not_evicted() -> Result<(), ocelli_pixel::PixelErro
     let events = cache.insert(
         key(1, 9, 0),
         content(),
-        make_frame(10, 5, 16, vec![0_u8; 251])?,
+        // F-279: the constructor refuses a disagreeing buffer, so the
+        // refused frame is an agreeing 10 by 13 sixteen-bit grid, which is
+        // 10 * 13 * 2 = 260 bytes, above the 250 budget. The refusal stays
+        // a budget refusal, not a shape refusal.
+        make_frame(10, 13, 16, vec![0_u8; 260])?,
     );
     assert_eq!(
         events.events(),
         [CacheEvent::Refused {
             key: key(1, 9, 0),
-            bytes: 251
+            bytes: 260
         }]
     );
     Ok(())
@@ -383,7 +437,7 @@ fn raw_payload_starts_at_byte_16() {
 }
 
 #[test]
-fn read_side_and_accessors_are_executed() -> Result<(), ocelli_pixel::PixelError> {
+fn read_side_and_accessors_are_executed() -> Result<(), FixtureError> {
     let mut cache = ImageCache::new(250);
     let stored = make_frame(10, 5, 16, vec![9_u8; 100])?;
     assert_eq!(stored.samples(), [9_u8; 100].as_slice());
@@ -411,7 +465,7 @@ fn read_side_and_accessors_are_executed() -> Result<(), ocelli_pixel::PixelError
 }
 
 #[test]
-fn a_hit_refreshes_recency_so_the_second_is_evicted() -> Result<(), ocelli_pixel::PixelError> {
+fn a_hit_refreshes_recency_so_the_second_is_evicted() -> Result<(), FixtureError> {
     // The state table's row where a hit makes the frame the most recently
     // used, watched through the `ImageCache` entry point. The budget holds
     // exactly two 32-byte frames, so the third frame's insert must evict
@@ -446,8 +500,7 @@ fn a_hit_refreshes_recency_so_the_second_is_evicted() -> Result<(), ocelli_pixel
 }
 
 #[test]
-fn one_insert_can_displace_and_evict_with_displaced_first() -> Result<(), ocelli_pixel::PixelError>
-{
+fn one_insert_can_displace_and_evict_with_displaced_first() -> Result<(), FixtureError> {
     // Budget 250, two 100-byte frames live. Replacing the first with a
     // 200-byte frame releases 100, then evicts the second to fit.
     let mut cache = ImageCache::new(250);
@@ -492,7 +545,7 @@ fn one_insert_can_displace_and_evict_with_displaced_first() -> Result<(), ocelli
 }
 
 #[test]
-fn release_series_releases_one_series() -> Result<(), ocelli_pixel::PixelError> {
+fn release_series_releases_one_series() -> Result<(), FixtureError> {
     // The state table's first three rows plus a frame at each end of the
     // series range, so the range ends are tested. Series 5 holds five
     // frames of 32 bytes at (5, 0, 0), (5, 1, 0), (5, 2, 0), (5, 3, 0) and
@@ -500,14 +553,16 @@ fn release_series_releases_one_series() -> Result<(), ocelli_pixel::PixelError> 
     // keys, and series 6 holds one, so 6 * 32 = 192 fills a 192-byte
     // budget. The expected frames and bytes are this fixture's,
     // hand-computed, and not the state table's figures: the release takes
-    // series 5's 5 * 32 = 160 and leaves series 6's 32.
+    // series 5's 5 * 32 = 160 and leaves series 6's 32. F-279: the
+    // constructor refuses a disagreeing buffer, so each 32-byte frame's
+    // grid is 32 rows by one column at an 8-bit container, 32 * 1 * 1.
     let mut cache = ImageCache::new(192);
     assert!(
         cache
             .insert(
                 key(5, 0, 0),
                 content(),
-                make_frame(1, 1, 8, vec![0_u8; 32])?
+                make_frame(32, 1, 8, vec![0_u8; 32])?
             )
             .is_empty()
     );
@@ -517,7 +572,7 @@ fn release_series_releases_one_series() -> Result<(), ocelli_pixel::PixelError> 
                 .insert(
                     key(5, instance, 0),
                     content(),
-                    make_frame(1, 1, 8, vec![0_u8; 32])?
+                    make_frame(32, 1, 8, vec![0_u8; 32])?
                 )
                 .is_empty()
         );
@@ -527,7 +582,7 @@ fn release_series_releases_one_series() -> Result<(), ocelli_pixel::PixelError> 
             .insert(
                 key(5, u32::MAX, u32::MAX),
                 content(),
-                make_frame(1, 1, 8, vec![0_u8; 32])?
+                make_frame(32, 1, 8, vec![0_u8; 32])?
             )
             .is_empty()
     );
@@ -536,7 +591,7 @@ fn release_series_releases_one_series() -> Result<(), ocelli_pixel::PixelError> 
             .insert(
                 key(6, 0, 0),
                 content(),
-                make_frame(1, 1, 8, vec![0_u8; 32])?
+                make_frame(32, 1, 8, vec![0_u8; 32])?
             )
             .is_empty()
     );
@@ -581,7 +636,11 @@ fn release_series_releases_one_series() -> Result<(), ocelli_pixel::PixelError> 
     let events = cache.insert(
         key(7, 1, 0),
         content(),
-        make_frame(1, 1, 8, vec![0_u8; 161])?,
+        // F-279: the constructor refuses a disagreeing buffer, so each
+        // fixture's grid is sized to its byte count at one byte per pixel:
+        // 32 rows by one column for the five series frames, 161 rows for
+        // the eviction insert. The budget arithmetic is unchanged.
+        make_frame(161, 1, 8, vec![0_u8; 161])?,
     );
     assert_eq!(
         events.events(),
@@ -594,7 +653,7 @@ fn release_series_releases_one_series() -> Result<(), ocelli_pixel::PixelError> 
 }
 
 #[test]
-fn a_reprocessed_object_in_the_same_slot_is_not_served() -> Result<(), ocelli_pixel::PixelError> {
+fn a_reprocessed_object_in_the_same_slot_is_not_served() -> Result<(), FixtureError> {
     // Decision 5's validity paragraph on one slot. A 4 by 4 sixteen-bit
     // frame is 4 * 4 * 2 = 32 bytes, from Rows and Columns in DICOM PS3.3
     // C.7.6.3.1 at two bytes per stored sample, and the budget is exactly
@@ -665,7 +724,7 @@ fn a_reprocessed_object_in_the_same_slot_is_not_served() -> Result<(), ocelli_pi
 }
 
 #[test]
-fn metadata_changes_are_stale() -> Result<(), ocelli_pixel::PixelError> {
+fn metadata_changes_are_stale() -> Result<(), FixtureError> {
     // Decision 3: the description and the plane are compared exactly, not
     // hashed. A re-process can correct Image Position or Pixel
     // Representation and keep both the UID and the encoded bytes, so the
@@ -759,7 +818,7 @@ fn metadata_changes_are_stale() -> Result<(), ocelli_pixel::PixelError> {
 }
 
 #[test]
-fn stale_removal_is_explicit() -> Result<(), ocelli_pixel::PixelError> {
+fn stale_removal_is_explicit() -> Result<(), FixtureError> {
     // Decision 4: a mismatch removes the held frame explicitly and emits no
     // event. The lookup reports the bytes of the frame it removed and the
     // pressure drops by them, with no event of any kind. The insert after
@@ -834,7 +893,14 @@ proptest! {
         let mut admitted_bytes = 0_usize;
         for (instance, bytes) in ops {
             let frame_key = key(1, instance, 0);
-            let frame = make_frame(1, 1, 8, vec![0_u8; bytes])
+            // F-279: the constructor refuses a disagreeing buffer, so the
+            // grid is sized from the generated byte count. One byte per
+            // pixel at an 8-bit container is rows = bytes, columns 1, so
+            // every generated frame agrees with its own description and the
+            // property still drives both admitted and budget-refused sizes.
+            let rows = u32::try_from(bytes)
+                .map_err(|error| TestCaseError::fail(format!("{error:?}")))?;
+            let frame = make_frame(rows, 1, 8, vec![0_u8; bytes])
                 .map_err(|error| TestCaseError::fail(format!("{error:?}")))?;
             let events = cache.insert(frame_key, content, frame);
             let mut refused = false;

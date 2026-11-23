@@ -124,6 +124,13 @@ const PUBLISHED: readonly string[] = [
   "INVERT",
   "TIER_AVAILABILITY",
   "TIER_C_DRAWING",
+  // ./video.js, F-241
+  "VIDEO_ERROR_CODES",
+  "VideoControlRefused",
+  "VideoError",
+  "VideoSource",
+  "loadVideo",
+  "readMetadata",
   "VIEWPORT_STATE_FIELDS",
   "VOI_FUNCTIONS",
   "WINDOW_PRESETS",
@@ -242,6 +249,10 @@ const PUBLISHED: readonly string[] = [
   "etdrsRegion",
   "keyImageMark",
   "labelMark",
+  // ./marks.js, F-263, the spline control point distances and lookup
+  "SPLINE_ADD_DISTANCE_PX",
+  "SPLINE_DELETE_DISTANCE_PX",
+  "nearestControlPointIndex",
   // ./snapshot.js, F-050
   "SNAPSHOT_ERROR",
   "SNAPSHOT_MAGIC",
@@ -262,6 +273,19 @@ const PUBLISHED: readonly string[] = [
   "CONFORMANCE_RULES",
   "CONFORMANCE_SCOPE",
   "SOP_CLASS_NOTES",
+  // ./waveform.js, F-265 reviewed shared API and shared drawing preflight
+  "WAVEFORM_MAX_SAMPLES",
+  "WaveformRecordError",
+  "parseWaveformRecord",
+  "defaultWaveformView",
+  "prepareWaveform",
+  "preflightWaveform",
+  "drawWaveform",
+  "columnExtremes",
+  "paperGridPx",
+  "timeGridPx",
+  "readWaveformPoint",
+  "caliperReadout",
   // this file
   "VERSION",
   "coreAvailable",
@@ -322,5 +346,31 @@ describe("@ocelli/core", () => {
     expect(typeof core.DicomwebClient).toBe("function");
     expect(typeof core.DicomwebError).toBe("function");
     expect(typeof core.readEvent).toBe("function");
+  });
+
+  /**
+   * The remote video open's public contract, F-241. `openDicomweb` is a
+   * method of the published `VideoSource` class, not a module export, and
+   * `VideoDicomwebRequest` is type-only, so `npx tsc` is what watches it:
+   * this assignment is the compile-time witness that the index publishes
+   * the request shape the method consumes.
+   */
+  it("publishes the video source's raw observation methods", () => {
+    expect(typeof core.VideoSource.prototype.readValue).toBe("function");
+    expect(typeof core.VideoSource.prototype.regionStatistics).toBe("function");
+  });
+
+  it("publishes the video source's remote open contract", () => {
+    expect(typeof core.VideoSource.prototype.openDicomweb).toBe("function");
+    const request: core.VideoDicomwebRequest = {
+      representation: "wado-uri",
+      studiesServiceUrl: "https://dicom.example/api",
+      wadoUriUrl: "https://dicom.example/wado",
+      fetch: (input) => fetch(input),
+      studyUid: "1.2.3",
+      seriesUid: "1.2.3.4",
+      instanceUid: "1.2.3.4.5",
+    };
+    void request;
   });
 });

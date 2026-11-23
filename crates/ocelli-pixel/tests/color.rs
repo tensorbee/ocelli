@@ -12,9 +12,10 @@
 
 use ocelli_core::Stored;
 use ocelli_pixel::{
-    ByteOrder, ColorTransform, DecodedLayout, DecodedPhotometric, ImageDimensions,
+    ByteOrder, ColorTransform, DecodedLayout, DecodedPhotometric, DisplayScale, ImageDimensions,
     PhotometricInterpretation, PixelDataEncoding, PixelError, PixelRepresentation,
-    PlanarConfiguration, Rgb, SampleLayout, StoredBits, StoredPixelDescription,
+    PlanarConfiguration, Rgb, SampleLayout, StoredBits, StoredPixelDescription, VideoColour,
+    VideoPlanes,
 };
 
 /// Ten times tighter than the f32 accumulation this arithmetic can produce and
@@ -62,6 +63,7 @@ fn samples_for(photometric: PhotometricInterpretation) -> u8 {
         | PhotometricInterpretation::YbrFull
         | PhotometricInterpretation::YbrFull422
         | PhotometricInterpretation::YbrPartial422
+        | PhotometricInterpretation::YbrPartial420
         | PhotometricInterpretation::YbrIct
         | PhotometricInterpretation::YbrRct
         | PhotometricInterpretation::Xyb => 3,
@@ -617,7 +619,7 @@ fn an_odd_pixel_count_is_refused_for_subsampled_chroma() {
 // Display scaling of colour samples, F-239 item 11 and AC11
 // ---------------------------------------------------------------------------
 
-use ocelli_pixel::{ColourWindow, DisplayScale};
+use ocelli_pixel::ColourWindow;
 
 /// PS3.3 C.7.6.3.1 gives Bits Stored as the range of each sample, so a
 /// sample of `n` bits is shifted right by `n - 8` for `9 <= n <= 16` before
@@ -1003,4 +1005,585 @@ fn ybr_exact_inverse_keeps_a_narrow_window_on_the_correct_side() {
         false
     ));
     assert_eq!(window.apply(output[0]).b.to_bits(), 255.0_f32.to_bits());
+}
+
+// ---------------------------------------------------------------------------
+// YBR_PARTIAL_420, the 4:2:0 video planes, F-241, PS3.3 C.7.6.3.1.2
+// ---------------------------------------------------------------------------
+
+/// The video transform of a `YBR_PARTIAL_420` object: encapsulated, three
+/// samples per pixel, Planar Configuration 0 as PS3.3 C.7.6.3.1.2 requires.
+fn video_transform() -> Result<ColorTransform, PixelError> {
+    ColorTransform::resolve(
+        SampleLayout::new(
+            3,
+            PhotometricInterpretation::YbrPartial420,
+            Some(PlanarConfiguration::Interleaved),
+        )?,
+        PixelDataEncoding::Encapsulated,
+        DecodedPhotometric::Preserved,
+        DecodedLayout::Preserved,
+        None,
+    )
+}
+
+/// AC6. One 2 by 2 block, luma `16 235 16 235`, chroma `128` and `128`.
+///
+/// PS3.3 C.7.6.3.1.2's inverse of the stated forward equations gives studio
+/// black 0 and studio white 255.00699 on every channel, the same residue as
+/// the `YBR_PARTIAL_422` rows above, because the two interpretations state
+/// the same matrix. A full-range matrix reads 16 as 16, and reading the
+/// studio swing as grey levels moves both rows.
+#[test]
+fn ybr_partial_420_spreads_the_swing_across_the_block() {
+    let transform = require_ok!(video_transform());
+    let y: Vec<u8> = vec![16, 235, 16, 235];
+    let cb = [128_u8];
+    let cr = [128_u8];
+    let planes = VideoPlanes::I420 {
+        y: &y,
+        cb: &cb,
+        cr: &cr,
+    };
+    let mut destination = [Rgb::BLACK; 4];
+    assert_eq!(
+        transform.map_video_planes(&planes, 2, &mut destination),
+        Ok(())
+    );
+    assert_rgb_close(destination[0], (0.0, 0.0, 0.0));
+    assert_rgb_close(destination[1], (255.006_99, 255.006_99, 255.006_99));
+    assert_rgb_close(destination[2], (0.0, 0.0, 0.0));
+    assert_rgb_close(destination[3], (255.006_99, 255.006_99, 255.006_99));
+}
+
+/// AC7. One block, luma `81`, Cb `90`, Cr `240`, computed by hand.
+///
+/// PS3.3 C.7.6.3.1.2's inverse of the stated forward, with `Y' = 65`,
+/// `Cb' = -38` and `Cr' = 112`:
+///
+/// ```text
+/// R = 1.164415463 * 65 - 0.000095036 * (-38) + 1.596001878 * 112
+///   = 75.687005095 + 0.003611368 + 178.752210336 = 254.442826799
+/// G = 1.164415463 * 65 - 0.391724564 * (-38) - 0.813013368 * 112
+///   = 75.687005095 + 14.885533432 - 91.057497216 = -0.484958689
+/// B = 1.164415463 * 65 + 2.017290682 * (-38) - 0.000135273 * 112
+///   = 75.687005095 - 76.657045916 - 0.015150576 = -0.985191397
+/// ```
+///
+/// Every pixel of the block carries the one chroma sample, so all four reply
+/// alike. Reading the chroma at a 4:2:2 index hands the second row the next
+/// block's chroma instead, which a second block beside this one exposes.
+#[test]
+fn ybr_partial_420_converts_one_block_by_hand() {
+    let transform = require_ok!(video_transform());
+    let y: Vec<u8> = vec![81, 81, 81, 81];
+    let cb = [90_u8];
+    let cr = [240_u8];
+    let planes = VideoPlanes::I420 {
+        y: &y,
+        cb: &cb,
+        cr: &cr,
+    };
+    let mut destination = [Rgb::BLACK; 4];
+    assert_eq!(
+        transform.map_video_planes(&planes, 2, &mut destination),
+        Ok(())
+    );
+    for pixel in destination {
+        assert_rgb_close(pixel, (254.442_83, -0.484_958_7, -0.985_191_4));
+    }
+}
+
+/// AC8. `I420`, `NV12` and `I420P10` of one 4 by 4 frame agree.
+///
+/// The luma plane is four rows of `16 16 235 235`, `16 16 235 235`,
+/// `81 81 126 126`, `81 81 126 126`, and each 2 by 2 block carries its own
+/// chroma: `(90, 240)`, `(128, 128)`, `(200, 100)` and `(16, 235)`. The
+/// 10-bit plane holds the same samples scaled by 4, the studio offsets at
+/// ten bits are the 8-bit ones scaled by 4, ITU-R BT.709 Part 4, and F-239's
+/// display scale of 10 bits divides the matrix output by 4 exactly, the
+/// F-241 lead amendment of 2026-11-12, so the converted values are the
+/// 8-bit ones and not a floor of them. NV12's chroma is one plane of
+/// interleaved pairs, not two planes.
+#[test]
+fn i420_nv12_and_i420p10_agree_on_one_frame() {
+    let y: Vec<u8> = vec![
+        16, 16, 235, 235, 16, 16, 235, 235, 81, 81, 126, 126, 81, 81, 126, 126,
+    ];
+    let cb: Vec<u8> = vec![90, 128, 200, 16];
+    let cr: Vec<u8> = vec![240, 128, 100, 235];
+    let expected: [(f32, f32, f32); 16] = [
+        (178.755_83, -76.171_97, -76.672_2),
+        (178.755_83, -76.171_97, -76.672_2),
+        (255.006_99, 255.006_99, 255.006_99),
+        (255.006_99, 255.006_99, 255.006_99),
+        (178.755_83, -76.171_97, -76.672_2),
+        (178.755_83, -76.171_97, -76.672_2),
+        (255.006_99, 255.006_99, 255.006_99),
+        (255.006_99, 255.006_99, 255.006_99),
+        (30.992_11, 70.247_21, 220.935_71),
+        (30.992_11, 70.247_21, 220.935_71),
+        (298.868_56, 84.966_42, -97.865_33),
+        (298.868_56, 84.966_42, -97.865_33),
+        (30.992_11, 70.247_21, 220.935_71),
+        (30.992_11, 70.247_21, 220.935_71),
+        (298.868_56, 84.966_42, -97.865_33),
+        (298.868_56, 84.966_42, -97.865_33),
+    ];
+
+    let i420 = require_ok!(video_transform());
+    let planes = VideoPlanes::I420 {
+        y: &y,
+        cb: &cb,
+        cr: &cr,
+    };
+    let mut destination = [Rgb::BLACK; 16];
+    assert_eq!(i420.map_video_planes(&planes, 4, &mut destination), Ok(()));
+    for (pixel, wanted) in destination.iter().zip(expected) {
+        assert_rgb_close(*pixel, wanted);
+    }
+
+    // NV12 interleaves each block's Cb and Cr pair.
+    let nv12 = require_ok!(video_transform());
+    let interleaved: Vec<u8> = cb
+        .iter()
+        .zip(cr.iter())
+        .flat_map(|(cb, cr)| [*cb, *cr])
+        .collect();
+    let planes = VideoPlanes::Nv12 {
+        y: &y,
+        interleaved_chroma: &interleaved,
+    };
+    let mut nv12_destination = [Rgb::BLACK; 16];
+    assert_eq!(
+        nv12.map_video_planes(&planes, 4, &mut nv12_destination),
+        Ok(())
+    );
+    for (pixel, wanted) in nv12_destination.iter().zip(expected) {
+        assert_rgb_close(*pixel, wanted);
+    }
+
+    // I420P10 converts at ten bits and F-239's scale of 10 divides the
+    // matrix output by 4 exactly, the lead amendment of 2026-11-12, so each
+    // channel is the 8-bit value itself and not its floor. The draft's
+    // 8-bit equations on 10-bit samples would put black at code 64 of 1023.
+    let ten_bit = require_ok!(
+        require_ok!(video_transform()).with_sample_scale(require_ok!(DisplayScale::from_bits(10)))
+    );
+    let scale = |values: &[u8]| {
+        values
+            .iter()
+            .map(|value| u16::from(*value) * 4)
+            .collect::<Vec<u16>>()
+    };
+    let planes = VideoPlanes::I420P10 {
+        y: &scale(&y),
+        cb: &scale(&cb),
+        cr: &scale(&cr),
+    };
+    let mut scaled_destination = [Rgb::BLACK; 16];
+    assert_eq!(
+        ten_bit.map_video_planes(&planes, 4, &mut scaled_destination),
+        Ok(())
+    );
+    for (pixel, wanted) in scaled_destination.iter().zip(expected) {
+        assert_rgb_close(*pixel, wanted);
+    }
+
+    // The 10-bit conversion is the 8-bit one bit for bit, AC8, so I420 and
+    // NV12 each agree with I420P10 on every channel's `to_bits` rather than
+    // by tolerance alone.
+    let destinations = [
+        ("I420", destination.as_slice()),
+        ("NV12", nv12_destination.as_slice()),
+    ];
+    for (name, converted) in destinations {
+        for (pixel, scaled) in converted.iter().zip(&scaled_destination) {
+            assert_eq!(
+                (pixel.r.to_bits(), pixel.g.to_bits(), pixel.b.to_bits()),
+                (scaled.r.to_bits(), scaled.g.to_bits(), scaled.b.to_bits()),
+                "the 10-bit destination differs from the {name} one"
+            );
+        }
+    }
+}
+
+/// AC9. The stream's colour description selects the matrix and range,
+/// PS3.5 8.2.8 and F-241 item 6, on the AC7 planes.
+///
+/// `matrix_coefficients` 5, 6, 2 and an absent description all take PS3.3's
+/// equations, which are the studio form of BT.601. Code point 1 takes the
+/// studio form of BT.709: H.273 code point 1 is Kr 0.2126, Kg 0.7152 and
+/// Kb 0.0722, quantised per ITU-R BT.709 Part 4. Its inverse takes
+/// `Y' = Y - 16`, `Cb' = 255/224 (Cb - 128)` and `Cr' = 255/224 (Cr - 128)`,
+/// with `R = 255/219 Y' + 255/224 * 2(1 - Kr) Cr'` and
+/// `G = 255/219 Y' - 255/224 * (2 Kb (1 - Kb) / Kg) Cb' - 255/224 * (2 Kr (1 - Kr) / Kg) Cr'`
+/// and `B = 255/219 Y' + 255/224 * 2(1 - Kb) Cb'`. The luma gain is the
+/// inverse of the 219/255 excursion, so studio white `Y' = 219` with neutral
+/// chroma comes back 255. A full-range flag of 1 takes the full-range form
+/// of the signalled matrix. Code point 9 is refused with the value in the
+/// sentence.
+#[test]
+fn the_stream_colour_description_selects_the_matrix_and_range() {
+    let y: Vec<u8> = vec![81, 81, 81, 81];
+    let cb = [90_u8];
+    let cr = [240_u8];
+    let planes = VideoPlanes::I420 {
+        y: &y,
+        cb: &cb,
+        cr: &cr,
+    };
+    let mut destination = [Rgb::BLACK; 4];
+
+    // An absent description: PS3.3's equations.
+    let transform = require_ok!(video_transform());
+    assert_eq!(
+        transform.map_video_planes(&planes, 2, &mut destination),
+        Ok(())
+    );
+    for pixel in destination {
+        assert_rgb_close(pixel, (254.442_83, -0.484_958_7, -0.985_191_4));
+    }
+
+    // Code points 5, 6 and 2 agree with PS3.3's equations.
+    for matrix_coefficients in [5_u16, 6, 2] {
+        let transform = require_ok!(require_ok!(video_transform()).with_video_colour(Some(
+            VideoColour {
+                matrix_coefficients,
+                full_range: false,
+            }
+        )));
+        assert_eq!(
+            transform.map_video_planes(&planes, 2, &mut destination),
+            Ok(())
+        );
+        for pixel in destination {
+            assert_rgb_close(pixel, (254.442_83, -0.484_958_7, -0.985_191_4));
+        }
+    }
+
+    // Code point 1, studio range BT.709. With `Y' = 65`, `Cb' = -38` and
+    // `Cr' = 112`, the exact inverse above gives R = 276.471931507,
+    // G = 24.102534051 and B = -4.586336350.
+    let transform = require_ok!(require_ok!(video_transform()).with_video_colour(Some(
+        VideoColour {
+            matrix_coefficients: 1,
+            full_range: false,
+        }
+    )));
+    assert_eq!(
+        transform.map_video_planes(&planes, 2, &mut destination),
+        Ok(())
+    );
+    for pixel in destination {
+        assert_rgb_close(pixel, (276.471_93, 24.102_534, -4.586_336));
+    }
+
+    // Studio white under code point 1: `Y' = 219`, `Cb' = Cr' = 0`, so every
+    // channel is `(255/219) * 219 = 255` and not the forward gain's 188.08.
+    let white: Vec<u8> = vec![235, 235, 235, 235];
+    let neutral = [128_u8];
+    let white_planes = VideoPlanes::I420 {
+        y: &white,
+        cb: &neutral,
+        cr: &neutral,
+    };
+    assert_eq!(
+        transform.map_video_planes(&white_planes, 2, &mut destination),
+        Ok(())
+    );
+    for pixel in destination {
+        assert_rgb_close(pixel, (255.0, 255.0, 255.0));
+    }
+
+    // Code point 1 with a full-range flag of 1:
+    // R = 81 + 1.5748 * 112 = 257.3776
+    // G = 81 - 0.18732427293 * (-38) - 0.46812427293 * 112 = 35.688403803
+    // B = 81 + 1.8556 * (-38) = 10.4872
+    let transform = require_ok!(require_ok!(video_transform()).with_video_colour(Some(
+        VideoColour {
+            matrix_coefficients: 1,
+            full_range: true,
+        }
+    )));
+    assert_eq!(
+        transform.map_video_planes(&planes, 2, &mut destination),
+        Ok(())
+    );
+    for pixel in destination {
+        assert_rgb_close(pixel, (257.377_6, 35.688_404, 10.487_2));
+    }
+
+    // Code points 5 and 6 with a full-range flag of 1 take the full-range
+    // form of BT.601, the inverse of PS3.3's YBR_FULL equations. With
+    // `Y' = 81`, `Cb' = -38` and `Cr' = 112`, the exact inverse gives
+    // R = 238.024007776, G = 14.096676725 and B = 13.649758222.
+    for matrix_coefficients in [5_u16, 6] {
+        let transform = require_ok!(require_ok!(video_transform()).with_video_colour(Some(
+            VideoColour {
+                matrix_coefficients,
+                full_range: true,
+            }
+        )));
+        assert_eq!(
+            transform.map_video_planes(&planes, 2, &mut destination),
+            Ok(())
+        );
+        for pixel in destination {
+            assert_rgb_close(pixel, (238.024_02, 14.096_675, 13.649_759));
+        }
+    }
+
+    // Any other code point is refused with the value in the sentence.
+    let refused = video_transform().and_then(|transform| {
+        transform.with_video_colour(Some(VideoColour {
+            matrix_coefficients: 9,
+            full_range: false,
+        }))
+    });
+    assert_eq!(refused, Err(PixelError::UnsupportedMatrixCoefficients(9)));
+}
+
+/// The full-range normalisation at ten bits, hand-computed from Rec. ITU-T
+/// H.273 (V4) (07/2024) 8.3's equations 36 to 38, the same quantisation
+/// Rec. ITU-T H.265 (V11) (01/2026) E.3.1 states for its full-range streams:
+///
+/// ```text
+/// Y  = (2^n - 1) E'y
+/// Cb = (2^n - 1) E'pb + 2^(n - 1)
+/// Cr = (2^n - 1) E'pr + 2^(n - 1)
+/// ```
+///
+/// so at ten bits `E'y = Y / 1023` and `E'pb,pr = (Cb, Cr - 512) / 1023`,
+/// and the display value is `255 / 1023` of the matrix output. The studio
+/// rule of scaling the excursion by `2^(n - 8)` does not hold when the
+/// excursion is `2^n - 1` already, so a conversion that kept the studio
+/// division would read white as 255.75 and mid grey as 128.0.
+///
+/// Code point 1, BT.709, with `Cb' = Cb - 512` and `Cr' = Cr - 512`:
+///
+/// ```text
+/// white        Y 1023, Cb 512, Cr  512: R = G = B = 255/1023 * 1023 = 255
+/// mid grey     Y  512, Cb 512, Cr  512: R = G = B = 255/1023 * 512
+///                                       = 127.624633
+/// saturated Cr Y  512, Cb 512, Cr 1023: R = 255/1023 * (512 + 1.5748 * 511)
+///                                       = 255/1023 * 1316.7228 = 328.215361
+///                                       G = 255/1023 * (512 - 0.46812427 * 511)
+///                                       = 255/1023 * 272.78849803 = 67.997133
+///                                       B = 255/1023 * 512 = 127.624633
+/// ```
+///
+/// Code points 5 and 6, BT.601, the inverse of PS3.3's `YBR_FULL` equations:
+///
+/// ```text
+/// saturated Cr Y  512, Cb 512, Cr 1023: R = 255/1023 * (512 + 1.4019876 * 511)
+///                                       = 255/1023 * 1228.4156636 = 306.203318
+///                                       G = 255/1023 * (512 - 0.7141038 * 511)
+///                                       = 255/1023 * 147.0929582 = 36.665400
+///                                       B = 255/1023 * (512 - 0.00013458342 * 511)
+///                                       = 255/1023 * 511.93122788 = 127.607491
+/// ```
+#[test]
+fn a_ten_bit_full_range_frame_converts_by_the_h273_quantisation() {
+    let mut destination = [Rgb::BLACK; 4];
+    let bt709 = require_ok!(
+        require_ok!(
+            require_ok!(video_transform()).with_video_colour(Some(VideoColour {
+                matrix_coefficients: 1,
+                full_range: true,
+            }))
+        )
+        .with_sample_scale(require_ok!(DisplayScale::from_bits(10)))
+    );
+    for (y, cb, cr, expected) in [
+        (1023_u16, 512_u16, 512_u16, (255.0, 255.0, 255.0)),
+        (512, 512, 512, (127.624_63, 127.624_63, 127.624_63)),
+        (512, 512, 1023, (328.215_36, 67.997_13, 127.624_63)),
+    ] {
+        let luma = [y, y, y, y];
+        let cb_plane = [cb];
+        let cr_plane = [cr];
+        let planes = VideoPlanes::I420P10 {
+            y: &luma,
+            cb: &cb_plane,
+            cr: &cr_plane,
+        };
+        assert_eq!(bt709.map_video_planes(&planes, 2, &mut destination), Ok(()));
+        for pixel in destination {
+            assert_rgb_close(pixel, expected);
+        }
+    }
+
+    // The BT.601 full-range form of the same saturated chroma, under code
+    // point 5 and again under 6, which select the same matrix.
+    for matrix_coefficients in [5_u16, 6] {
+        let bt601 = require_ok!(
+            require_ok!(
+                require_ok!(video_transform()).with_video_colour(Some(VideoColour {
+                    matrix_coefficients,
+                    full_range: true,
+                }))
+            )
+            .with_sample_scale(require_ok!(DisplayScale::from_bits(10)))
+        );
+        let luma = [512_u16, 512, 512, 512];
+        let cb_plane = [512_u16];
+        let cr_plane = [1023_u16];
+        let planes = VideoPlanes::I420P10 {
+            y: &luma,
+            cb: &cb_plane,
+            cr: &cr_plane,
+        };
+        assert_eq!(bt601.map_video_planes(&planes, 2, &mut destination), Ok(()));
+        for pixel in destination {
+            assert_rgb_close(pixel, (306.203_3, 36.665_4, 127.607_49));
+        }
+    }
+}
+
+/// The studio range at ten bits must stay exactly as it was: the offsets
+/// scale by four, ITU-R BT.709 Part 4, and F-239's display scale divides
+/// the matrix output by four, the F-241 lead amendment of 2026-11-12.
+/// Studio white is Y 940, which is 235 scaled by four, with neutral chroma
+/// 512, so every channel is `255/219 * (940 - 64) / 4 = 255`, and mid grey
+/// Y 512 is `255/219 * (512 - 64) / 4 = 130.410959`.
+#[test]
+fn a_ten_bit_studio_frame_still_converts_by_the_display_scale() {
+    let transform = require_ok!(
+        require_ok!(
+            require_ok!(video_transform()).with_video_colour(Some(VideoColour {
+                matrix_coefficients: 1,
+                full_range: false,
+            }))
+        )
+        .with_sample_scale(require_ok!(DisplayScale::from_bits(10)))
+    );
+    let mut destination = [Rgb::BLACK; 4];
+    for (y, expected) in [
+        (940_u16, (255.0, 255.0, 255.0)),
+        (512, (130.410_96, 130.410_96, 130.410_96)),
+    ] {
+        let luma = [y, y, y, y];
+        let neutral = [512_u16];
+        let planes = VideoPlanes::I420P10 {
+            y: &luma,
+            cb: &neutral,
+            cr: &neutral,
+        };
+        assert_eq!(
+            transform.map_video_planes(&planes, 2, &mut destination),
+            Ok(())
+        );
+        for pixel in destination {
+            assert_rgb_close(pixel, expected);
+        }
+    }
+}
+
+/// The lead amendment of 2026-11-12: PS3.5 8.2.8 makes the stream's own bit
+/// depth authoritative, so a frame whose Bits Stored disagrees with the
+/// planes' depth is refused by name rather than converted at one depth and
+/// shifted by the other. Both directions, 8-bit planes with a Bits Stored of
+/// 10 and 10-bit planes with a Bits Stored of 8.
+#[test]
+fn a_bits_stored_that_disagrees_with_the_planes_depth_is_refused() {
+    let y: Vec<u8> = vec![81, 81, 81, 81];
+    let cb = [90_u8];
+    let cr = [240_u8];
+    let eight_bit = VideoPlanes::I420 {
+        y: &y,
+        cb: &cb,
+        cr: &cr,
+    };
+    let words = |values: &[u8]| {
+        values
+            .iter()
+            .map(|value| u16::from(*value) * 4)
+            .collect::<Vec<u16>>()
+    };
+    let ten_bit = VideoPlanes::I420P10 {
+        y: &words(&y),
+        cb: &words(&cb),
+        cr: &words(&cr),
+    };
+    let mut destination = [Rgb::BLACK; 4];
+
+    // Bits Stored 10 against 8-bit planes, and Bits Stored 8 against 10-bit
+    // planes. The agreeing 10-bit pair is AC8's.
+    let ten = require_ok!(
+        require_ok!(video_transform()).with_sample_scale(require_ok!(DisplayScale::from_bits(10)))
+    );
+    assert_eq!(
+        ten.map_video_planes(&eight_bit, 2, &mut destination),
+        Err(PixelError::VideoDepthMismatch)
+    );
+    let eight = require_ok!(video_transform());
+    assert_eq!(
+        eight.map_video_planes(&ten_bit, 2, &mut destination),
+        Err(PixelError::VideoDepthMismatch)
+    );
+    // The agreeing pairs stay open, so the refusal is the disagreement's and
+    // not the route's.
+    assert_eq!(
+        eight.map_video_planes(&eight_bit, 2, &mut destination),
+        Ok(())
+    );
+    assert_eq!(ten.map_video_planes(&ten_bit, 2, &mut destination), Ok(()));
+}
+
+/// The BT.709 matrix's five nonzero coefficients, each pinned at its one
+/// rounding to the nearest binary32 of its exact rational, on the video
+/// route where the stored-sample basis test cannot reach it. A neutral
+/// block carries one unit of one component and none of the others, so each
+/// reply is that coefficient's own bits without accumulation error.
+/// Nearest binary32 bits were selected by exact distance, without reading
+/// product outputs: 255/219, 255/224 * 2(1 - Kr), 255/224 *
+/// 2Kb(1 - Kb)/Kg, 255/224 * 2Kr(1 - Kr)/Kg and 255/224 * 2(1 - Kb).
+#[test]
+fn the_bt709_inverse_basis_is_one_rounding_from_the_exact_rationals() {
+    let transform = require_ok!(require_ok!(video_transform()).with_video_colour(Some(
+        VideoColour {
+            matrix_coefficients: 1,
+            full_range: false,
+        }
+    )));
+    let mut destination = [Rgb::BLACK; 4];
+    for (y, cb, cr, channel, expected) in [
+        (17_u8, 128_u8, 128_u8, 0, 0x3f95_0a85),
+        (16, 128, 129, 0, 0x3fe5_788a),
+        (16, 129, 128, 1, 0xbe5a_5dd8),
+        (16, 128, 129, 1, 0xbf08_6cbf),
+        (16, 129, 128, 2, 0x4007_3197),
+    ] {
+        let y_plane = vec![y, y, y, y];
+        let planes = VideoPlanes::I420 {
+            y: &y_plane,
+            cb: &[cb],
+            cr: &[cr],
+        };
+        assert_eq!(
+            transform.map_video_planes(&planes, 2, &mut destination),
+            Ok(())
+        );
+        let pixel = require_ok!(destination.first().copied().ok_or("no pixel"));
+        let actual = require_ok!(
+            [pixel.r, pixel.g, pixel.b]
+                .get(channel)
+                .copied()
+                .ok_or("no channel")
+        );
+        assert_eq!(actual.to_bits(), expected, "channel {channel}");
+    }
+}
+
+/// The stored-sample route refuses the 4:2:0 video space by name, because
+/// PS3.5 8.2 forbids a native `YBR_PARTIAL_420` and the planes are the route.
+#[test]
+fn the_stored_sample_route_refuses_the_video_space() {
+    let transform = require_ok!(video_transform());
+    let mut destination = [Rgb::BLACK; 4];
+    assert_eq!(
+        transform.map_into(&stored(&[16.0; 12]), &mut destination, 2),
+        Err(PixelError::VideoPlanesRequired)
+    );
 }

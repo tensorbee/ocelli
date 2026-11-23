@@ -17,6 +17,8 @@
 //! Points stay in the space the caller already chose. This module does not
 //! convert a canvas point into a world point.
 
+use alloc::vec::Vec;
+
 use glam::{DVec2, DVec3};
 use ocelli_core::Pt;
 
@@ -616,4 +618,184 @@ pub fn spline_point<S>(points: &[Pt<S>], segment: usize, t: f64) -> Result<Pt<S>
         return Err(GeomError::Frame);
     }
     Ok(Pt::new(q.x, q.y, q.z))
+}
+
+/// The spline families a closed ring evaluates, F-263 phase 1.
+///
+/// These are the reference's four spline types, read from the pinned
+/// dist: `SplineROITool.js` 63 to 81 offers CatmullRom, Linear, BSpline
+/// and Cardinal, and `CardinalSpline.js` 18 to 33 makes scale 0.5 the
+/// Catmull-Rom basis. The weight functions live beside
+/// [`closed_spline_ring`], which is their only caller today, so no basis
+/// matrix is exported twice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SplineType {
+    /// Uniform Catmull-Rom, the reference's default at
+    /// `SplineROITool.js` 82.
+    CatmullRom,
+    /// The control polygon itself. `LinearSpline.js` fixes resolution 0
+    /// and scale 0, so the ring is the control points and no chord rule
+    /// applies to it.
+    Linear,
+    /// The uniform cubic B-spline, the 1/6 matrix of `BSpline.js`.
+    BSpline,
+    /// Cardinal with a settable scale. Scale 0.5 is Catmull-Rom.
+    Cardinal(f64),
+}
+
+/// Line segments per curve segment of a closed non-linear ring.
+///
+/// The reference's `CubicSpline.js` `_getLineSegments` at 96 takes
+/// `numLineSegments = resolution + 1` with the default resolution 20, so
+/// one curve segment is 21 chords. 21 points per curve segment, the
+/// shared ends counted once, give `21 * n` unique vertices for `n`
+/// control points: 84 for the four-point square.
+pub const SPLINE_CHORDS: usize = 21;
+
+/// One point of one cubic basis, `weights` on `p_{i-1}, p_i, p_{i+1},
+/// p_{i+2}` in that order.
+fn basis_point<S>(
+    previous: Pt<S>,
+    start: Pt<S>,
+    end: Pt<S>,
+    following: Pt<S>,
+    weights: [f64; 4],
+) -> Result<Pt<S>, GeomError> {
+    let x = weights[0] * previous.x
+        + weights[1] * start.x
+        + weights[2] * end.x
+        + weights[3] * following.x;
+    let y = weights[0] * previous.y
+        + weights[1] * start.y
+        + weights[2] * end.y
+        + weights[3] * following.y;
+    let z = weights[0] * previous.z
+        + weights[1] * start.z
+        + weights[2] * end.z
+        + weights[3] * following.z;
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return Err(GeomError::Frame);
+    }
+    Ok(Pt::new(x, y, z))
+}
+
+/// The B-spline weights of `BSpline.js`, the 1/6 matrix
+/// `(1, 4, 1, 0), (-3, 0, 3, 0), (3, -6, 3, 0), (-1, 3, -3, 1)` read the
+/// column-major way `vec4.transformMat4` uses, so the coefficient of
+/// `p_{i-1}` is `(1 - t)^3 / 6`, of `p_i` `(4 - 6t^2 + 3t^3)/6`, of
+/// `p_{i+1}` `(1 + 3t + 3t^2 - 3t^3)/6` and of `p_{i+2}` `t^3/6`.
+fn bspline_weights(t: f64) -> [f64; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let sixth = 1.0 / 6.0;
+    [
+        (1.0 - t) * (1.0 - t) * (1.0 - t) * sixth,
+        (4.0 - 6.0 * t2 + 3.0 * t3) * sixth,
+        (1.0 + 3.0 * t + 3.0 * t2 - 3.0 * t3) * sixth,
+        t3 * sixth,
+    ]
+}
+
+/// The Cardinal weights of `CardinalSpline.js` 18 to 33 at scale `s`,
+/// `s2 = 2s`: the coefficient of `p_{i-1}` is `s * (-t + 2t^2 - t^3)`, of
+/// `p_i` `1 + (s - 3)t^2 + (2 - s)t^3`, of `p_{i+1}`
+/// `s*t + (3 - 2s)t^2 + (s - 2)t^3` and of `p_{i+2}` `-s*t^2 + s*t^3`.
+/// At `s = 0.5` these are the Catmull-Rom weights `spline_point` applies.
+fn cardinal_weights(scale: f64, t: f64) -> [f64; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        scale * (-t + 2.0 * t2 - t3),
+        1.0 + (scale - 3.0) * t2 + (2.0 - scale) * t3,
+        scale * t + (3.0 - 2.0 * scale) * t2 + (scale - 2.0) * t3,
+        -scale * t2 + scale * t3,
+    ]
+}
+
+/// The closed ring one spline type evaluates through `n` control points.
+///
+/// The ring is closed, so the pad is
+/// `[p_{n-1}, p0, ..., p_{n-1}, p0, p1]` and the segments `1..=n` of
+/// [`spline_point`]'s own indexing carry the wrapping ghosts. Each curve
+/// segment contributes [`SPLINE_CHORDS`] points at `t = k / 21` for
+/// `k = 0..21`, the shared ends counted once, so the ring holds
+/// `SPLINE_CHORDS * n` vertices. The Linear ring is the control polygon
+/// itself, `LinearSpline.js` fixing resolution 0 and scale 0.
+///
+/// # Errors
+///
+/// [`GeomError::Degenerate`] when `points` has fewer than three control
+/// points. [`GeomError::Frame`] when a control point, a weight or a
+/// vertex is non-finite, or when the Cardinal scale is non-finite.
+pub fn closed_spline_ring<S>(points: &[Pt<S>], kind: SplineType) -> Result<Vec<Pt<S>>, GeomError> {
+    if points.len() < 3 {
+        return Err(GeomError::Degenerate);
+    }
+    for point in points {
+        finite_point(*point)?;
+    }
+    if let SplineType::Cardinal(scale) = kind
+        && !scale.is_finite()
+    {
+        return Err(GeomError::Frame);
+    }
+    if matches!(kind, SplineType::Linear) {
+        return Ok(points.to_vec());
+    }
+    let count = points.len();
+    let mut pad = Vec::with_capacity(count.checked_add(3).ok_or(GeomError::Degenerate)?);
+    pad.push(
+        points
+            .get(count - 1)
+            .copied()
+            .ok_or(GeomError::Degenerate)?,
+    );
+    pad.extend_from_slice(points);
+    pad.push(points.first().copied().ok_or(GeomError::Degenerate)?);
+    pad.push(points.get(1).copied().ok_or(GeomError::Degenerate)?);
+    let mut ring = Vec::new();
+    for segment in 1..=count {
+        for step in 0..SPLINE_CHORDS {
+            // `u16` holds both, so the widening is exact and the division
+            // is the one `t = k / 21` the reference's resolution produces.
+            let step = u16::try_from(step).map_err(|_| GeomError::Degenerate)?;
+            let chords = u16::try_from(SPLINE_CHORDS).map_err(|_| GeomError::Degenerate)?;
+            let t = f64::from(step) / f64::from(chords);
+            let point = match kind {
+                // Catmull-Rom is `spline_point` on the padded ring, the
+                // function's own ghost rules.
+                SplineType::CatmullRom => spline_point(&pad, segment, t)?,
+                // Unreachable: Linear returned the control polygon above.
+                SplineType::Linear => return Err(GeomError::Degenerate),
+                SplineType::BSpline => {
+                    let previous = pad.get(segment - 1).copied().ok_or(GeomError::Degenerate)?;
+                    let start = pad.get(segment).copied().ok_or(GeomError::Degenerate)?;
+                    let end = pad
+                        .get(segment.checked_add(1).ok_or(GeomError::Degenerate)?)
+                        .copied()
+                        .ok_or(GeomError::Degenerate)?;
+                    let following = pad
+                        .get(segment.checked_add(2).ok_or(GeomError::Degenerate)?)
+                        .copied()
+                        .ok_or(GeomError::Degenerate)?;
+                    basis_point(previous, start, end, following, bspline_weights(t))?
+                }
+                SplineType::Cardinal(scale) => {
+                    let previous = pad.get(segment - 1).copied().ok_or(GeomError::Degenerate)?;
+                    let start = pad.get(segment).copied().ok_or(GeomError::Degenerate)?;
+                    let end = pad
+                        .get(segment.checked_add(1).ok_or(GeomError::Degenerate)?)
+                        .copied()
+                        .ok_or(GeomError::Degenerate)?;
+                    let following = pad
+                        .get(segment.checked_add(2).ok_or(GeomError::Degenerate)?)
+                        .copied()
+                        .ok_or(GeomError::Degenerate)?;
+                    basis_point(previous, start, end, following, cardinal_weights(scale, t))?
+                }
+            };
+            ring.push(point);
+        }
+    }
+    Ok(ring)
 }

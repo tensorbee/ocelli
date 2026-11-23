@@ -8,8 +8,9 @@ use std::collections::BTreeSet;
 
 use ocelli_codec::{Capability, KNOWN_TRANSFER_SYNTAXES, Registry};
 use ocelli_dicom::{
-    DicomwebSource, MetadataSet, MetadataValue, SeriesSource, SourceBatch, SourceError,
-    SourceResponse, SourceResponseKind, SourceResponseLimits, Tag, parse_part10,
+    DicomwebSource, ExpectedIdentityError, ExpectedInstanceIdentity, MetadataSet, MetadataValue,
+    SeriesSource, SourceBatch, SourceError, SourceResponse, SourceResponseKind,
+    SourceResponseLimits, Tag, is_valid_uid, parse_part10, requested_instance_identity,
 };
 
 const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
@@ -56,14 +57,15 @@ fn part10(rows: u16) -> Vec<u8> {
         *b"US",
         &rows.to_le_bytes(),
     ));
-    part10_with_syntax(EXPLICIT_VR_LE, &data_set)
+    part10_with_meta(EXPLICIT_VR_LE, SOP_INSTANCE_UID, &data_set)
 }
 
-fn part10_with_syntax(transfer_syntax: &str, data_set: &[u8]) -> Vec<u8> {
+fn part10_with_meta(transfer_syntax: &str, meta_instance: &[u8], data_set: &[u8]) -> Vec<u8> {
+    assert_even_fixture_value(meta_instance);
     let mut meta_body = Vec::new();
     meta_body.extend(long_explicit_element((0x0002, 0x0001), *b"OB", &[0, 1]));
     meta_body.extend(explicit_element((0x0002, 0x0002), *b"UI", SOP_CLASS_UID));
-    meta_body.extend(explicit_element((0x0002, 0x0003), *b"UI", SOP_INSTANCE_UID));
+    meta_body.extend(explicit_element((0x0002, 0x0003), *b"UI", meta_instance));
     let mut syntax = transfer_syntax.as_bytes().to_vec();
     if !syntax.len().is_multiple_of(2) {
         syntax.push(0);
@@ -450,8 +452,23 @@ fn wado_uri_parses_one_part10_object_without_a_multipart_wrapper() {
 #[test]
 fn selected_codec_catalogue_matches_corpus_and_f016_dispatch() {
     let selected: BTreeSet<_> = KNOWN_TRANSFER_SYNTAXES.iter().copied().collect();
-    assert_eq!(selected.len(), 19);
-    assert_eq!(selected, corpus_transfer_syntaxes());
+    // The catalogue carries the corpus's image syntaxes plus the sixteen
+    // video syntaxes of PS3.6 Table A-1. The registry's stream answer is the
+    // split's authority on both sides: the corpus's image rows are exactly
+    // the catalogue's image syntaxes, and its video rows, F-241's synthetic
+    // clips, are a subset of the sixteen.
+    let registry = Registry::new();
+    let is_image = |uid: &&str| registry.capability(uid) != Capability::Stream;
+    let image: BTreeSet<_> = selected.iter().copied().filter(&is_image).collect();
+    assert_eq!(selected.len() - image.len(), 16);
+    let corpus = corpus_transfer_syntaxes();
+    let corpus_image: BTreeSet<_> = corpus.iter().copied().filter(&is_image).collect();
+    assert_eq!(image, corpus_image);
+    assert!(
+        corpus
+            .difference(&corpus_image)
+            .all(|uid| selected.contains(uid))
+    );
 
     for uid in KNOWN_TRANSFER_SYNTAXES {
         // PS3.5 A.5 carries the data set as a raw Deflate stream. 03 00 is the
@@ -462,7 +479,7 @@ fn selected_codec_catalogue_matches_corpus_and_f016_dispatch() {
         } else {
             &[]
         };
-        let parsed = parse_part10(&part10_with_syntax(uid, data_set));
+        let parsed = parse_part10(&part10_with_meta(uid, SOP_INSTANCE_UID, data_set));
         assert!(
             parsed.is_ok(),
             "F-016 dispatch must accept selected Transfer Syntax UID {uid}: {parsed:?}"
@@ -841,5 +858,193 @@ fn f245_source_unsupported_kinds_never_fall_back() {
     for kind in kinds.iter() {
         let result = DicomwebSource.consume_borrowed(raw, kind, &limits);
         assert_eq!(result.err(), Some(SourceError::UnsupportedRepresentation));
+    }
+}
+
+// F-241 shared native expected-identity controls. The identity UIDs are
+// synthetic and hand encoded, per PS3.5 9.1 and PS3.5 6.2.
+
+// PS3.5 7.1.2: an Explicit VR Value Field holds an even number of bytes, so
+// a UI value is NUL padded to even length before any builder encodes it.
+fn assert_even_fixture_value(value: &[u8]) {
+    assert!(
+        value.len().is_multiple_of(2),
+        "fixture UI value must be NUL padded to even length before encoding"
+    );
+}
+
+fn identity_data_set(study: &[u8], series: &[u8], instance: &[u8]) -> Vec<u8> {
+    assert_even_fixture_value(study);
+    assert_even_fixture_value(series);
+    assert_even_fixture_value(instance);
+    // PS3.5 7.1: data set elements are ordered by increasing tag.
+    let mut data_set = Vec::new();
+    data_set.extend(explicit_element((0x0008, 0x0016), *b"UI", SOP_CLASS_UID));
+    data_set.extend(explicit_element((0x0008, 0x0018), *b"UI", instance));
+    data_set.extend(explicit_element((0x0020, 0x000D), *b"UI", study));
+    data_set.extend(explicit_element((0x0020, 0x000E), *b"UI", series));
+    // The Part 10 meta group repeats the data set SOPInstanceUID value so the
+    // synthetic file is a self-consistent object, never a contradictory one.
+    part10_with_meta(EXPLICIT_VR_LE, instance, &data_set)
+}
+
+fn identity_data_set_without_instance(study: &[u8], series: &[u8]) -> Vec<u8> {
+    assert_even_fixture_value(study);
+    assert_even_fixture_value(series);
+    let mut data_set = Vec::new();
+    data_set.extend(explicit_element((0x0008, 0x0016), *b"UI", SOP_CLASS_UID));
+    data_set.extend(explicit_element((0x0020, 0x000D), *b"UI", study));
+    data_set.extend(explicit_element((0x0020, 0x000E), *b"UI", series));
+    // The intended fault is the absent data set SOPInstanceUID, so the meta
+    // group keeps the shared SOP_INSTANCE_UID constant here.
+    part10_with_meta(EXPLICIT_VR_LE, SOP_INSTANCE_UID, &data_set)
+}
+
+fn identity_data_set_with_series_vr(study: &[u8], series: &[u8], vr: [u8; 2]) -> Vec<u8> {
+    assert_even_fixture_value(study);
+    assert_even_fixture_value(series);
+    // PS3.5 7.1: data set elements are ordered by increasing tag.
+    let mut data_set = Vec::new();
+    data_set.extend(explicit_element((0x0008, 0x0016), *b"UI", SOP_CLASS_UID));
+    data_set.extend(explicit_element((0x0008, 0x0018), *b"UI", b"2.25.3"));
+    data_set.extend(explicit_element((0x0020, 0x000D), *b"UI", study));
+    data_set.extend(explicit_element((0x0020, 0x000E), vr, series));
+    // Meta pairs with the data set SOPInstanceUID, the wrong VR on the series
+    // element is the only fault in this fixture.
+    part10_with_meta(EXPLICIT_VR_LE, b"2.25.3", &data_set)
+}
+
+fn identity_object(raw: &[u8]) -> Option<ocelli_dicom::DefaultDicomObject> {
+    let parsed = parse_part10(raw);
+    assert!(parsed.is_ok(), "synthetic identity Part 10 must parse");
+    parsed.ok().map(|parsed| parsed.into_object())
+}
+
+#[test]
+fn f241_uid_syntax_rules_follow_ps3_5_9_1() {
+    assert!(is_valid_uid("2.25.1"));
+    assert!(is_valid_uid("0"));
+    assert!(is_valid_uid("0.25"));
+    assert!(is_valid_uid("1.2.840.10008.5.1.4.1.1.2"));
+    let long_ok = format!("1.2.840.10008.5.1.4.1.1.2.{}", "2".repeat(64 - 26));
+    assert_eq!(long_ok.len(), 64);
+    assert!(is_valid_uid(&long_ok));
+    assert!(!is_valid_uid(""));
+    assert!(!is_valid_uid(".2.25"));
+    assert!(!is_valid_uid("2.25."));
+    assert!(!is_valid_uid("2..25"));
+    assert!(!is_valid_uid("2.25.a"));
+    assert!(!is_valid_uid("01.25"));
+    assert!(!is_valid_uid("2.25.1 "));
+    assert!(!is_valid_uid("2.25.1\0"));
+    assert!(!is_valid_uid(&format!("{long_ok}3")));
+}
+
+#[test]
+fn f241_expected_identity_refuses_malformed_requests_statically() {
+    for (study, series, instance) in [
+        ("2.25.01", "2.25.2", "2.25.3"),
+        ("2.25.1", "", "2.25.3"),
+        ("2.25.1", "2.25.2", "2.25.3."),
+    ] {
+        let built = ExpectedInstanceIdentity::try_new(study, series, instance);
+        assert_eq!(built.err(), Some(ExpectedIdentityError::InvalidRequest));
+    }
+    let built = ExpectedInstanceIdentity::try_new("2.25.1", "2.25.2", "2.25.3");
+    assert_eq!(
+        built,
+        Ok(ExpectedInstanceIdentity {
+            study_uid: "2.25.1".to_string(),
+            series_uid: "2.25.2".to_string(),
+            instance_uid: "2.25.3".to_string(),
+        })
+    );
+}
+
+#[test]
+fn f241_requested_identity_accepts_exact_match_and_normalizes_padding() {
+    let built = ExpectedInstanceIdentity::try_new("2.25.1", "2.25.2", "2.25.30");
+    assert!(built.is_ok(), "padded request triple must be well-formed");
+    let Ok(expected) = built else {
+        return;
+    };
+    // PS3.5 6.2: the odd-length UID value carries one trailing NULL pad.
+    let Some(object) = identity_object(&identity_data_set(b"2.25.1", b"2.25.2", b"2.25.30\0"))
+    else {
+        return;
+    };
+    let identity = requested_instance_identity(&object, &expected);
+    assert!(identity.is_ok(), "matching identity must be accepted");
+    let Ok(identity) = identity else {
+        return;
+    };
+    assert_eq!(identity.study_uid, "2.25.1");
+    assert_eq!(identity.series_uid, "2.25.2");
+    assert_eq!(identity.instance_uid, "2.25.30");
+}
+
+#[test]
+fn f241_requested_identity_refuses_each_static_fault() {
+    let built = ExpectedInstanceIdentity::try_new("2.25.1", "2.25.2", "2.25.3");
+    assert!(built.is_ok(), "requested triple must be well-formed");
+    let Ok(expected) = built else {
+        return;
+    };
+    // Missing SOPInstanceUID.
+    let Some(object) = identity_object(&identity_data_set_without_instance(b"2.25.1", b"2.25.2"))
+    else {
+        return;
+    };
+    assert_eq!(
+        requested_instance_identity(&object, &expected).err(),
+        Some(ExpectedIdentityError::InvalidValue)
+    );
+    // Wrong VR on SeriesInstanceUID.
+    let Some(object) = identity_object(&identity_data_set_with_series_vr(
+        b"2.25.1", b"2.25.2", *b"LO",
+    )) else {
+        return;
+    };
+    assert_eq!(
+        requested_instance_identity(&object, &expected).err(),
+        Some(ExpectedIdentityError::InvalidValue)
+    );
+    // Wrong multiplicity on StudyInstanceUID.
+    let Some(object) =
+        identity_object(&identity_data_set(b"2.25.1\\2.25.99", b"2.25.2", b"2.25.3"))
+    else {
+        return;
+    };
+    assert_eq!(
+        requested_instance_identity(&object, &expected).err(),
+        Some(ExpectedIdentityError::InvalidValue)
+    );
+    // Invalid UID syntax in the parsed StudyInstanceUID.
+    let Some(object) = identity_object(&identity_data_set(b"2.25.001", b"2.25.2", b"2.25.3"))
+    else {
+        return;
+    };
+    assert_eq!(
+        requested_instance_identity(&object, &expected).err(),
+        Some(ExpectedIdentityError::InvalidValue)
+    );
+    // Wrong individual tuple members.
+    for (study, series, instance) in [
+        ("2.25.9", "2.25.2", "2.25.3"),
+        ("2.25.1", "2.25.9", "2.25.3"),
+        ("2.25.1", "2.25.2", "2.25.9"),
+    ] {
+        let Some(object) = identity_object(&identity_data_set(
+            study.as_bytes(),
+            series.as_bytes(),
+            instance.as_bytes(),
+        )) else {
+            return;
+        };
+        assert_eq!(
+            requested_instance_identity(&object, &expected).err(),
+            Some(ExpectedIdentityError::InvalidValue),
+            "member mismatch must refuse"
+        );
     }
 }

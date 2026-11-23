@@ -23,6 +23,50 @@ the pinned dist (`cat .../tools/dist/esm/version.js` prints 5.8.2, `cat
 every grep in this session excluded it by name. The PS3.16 and PS3.3 pages
 were fetched this session at the current edition, 2026d.
 
+## Lead amendment after the phase 1 implementation review, 2026-11-20
+
+Written by the coordinator after the independent review of the phase 1 tree
+(.claude/reviews/F-263-phase1-independent-pass-1.md and pass-2.md). It
+records the rulings the review asked for and the rows that stay open, so the
+acceptance record can cite this plan rather than a brief.
+
+- **The withheld bidirectional.** When the patient spacing gate withholds the
+  axes, the bidirectional writes no group at all and is counted in
+  `unsaved` by kind with a status remark naming the gate. No group-level
+  Image Region is written, which S6 forbids, and no purpose code the plan
+  does not name is invented. P1-AC9 and Scope item 7 read with this ruling
+  where they said the bidirectional saves with its axes withheld. The
+  operator may replace this ruling with a TID 1501 form at completion.
+- **The phase 1 write set.** `examples/folder-viewer/src/serve.rs` joins the
+  set for the `/measure` dispatch only, `packages/core/src/index.ts` for the
+  re-exports item 8 already implies, and `examples/folder-viewer/tests/preview.rs`
+  for the pins the Compatibility section says are updated by name. Slice 9's
+  brief and the two review passes are the independent review of this
+  amendment.
+- **The Cobb CodingSchemeVersion 1.4.** It rides the Measurement Units Code
+  Sequence, which `sr.ts` and `tid1500.ts` do not carry and which phase 1
+  does not extend. P1-AC8 stays open, named in the code and the record.
+- **Nasal and temporal.** Image Laterality (0020,0062) reaches no shown
+  attribute and phase 1 adds no provider for it. The readout refuses by name
+  and P1-AC5 stays open.
+- **The ETDRS browser placement and the SIGMOID browser refusal.** The route
+  serves one synthetic study and phase 1 adds no second, so the placement
+  case has no isotropic fixture and D9 stays open with its missing providers
+  named. The SIGMOID refusal is pinned by the route fixture and the browser
+  half is recorded as not driven.
+- **P1-AC14 and P1-AC4's node comparison.** P1-AC14 is deferred by the
+  standing measurement deferral. The node comparison against the pinned
+  LivewireScissors is recorded as an open observation until it is run, and
+  until then the heap and queue divergence is named, not measured.
+- **The spline control point chord.** N10 stands as written: Ctrl click
+  deletes on Windows and Linux, Cmd click on macOS, and the unmapped Ctrl
+  press keeps this page's pan everywhere. The browser suite sends the
+  platform's chord.
+- **Gold for the evaluated rings.** The fixture column's rational for a
+  21-chord polygon is the discrete value (79671100/583443, 118523200/1750329,
+  220300/1323) and the continuous value beside it (410/3, 610/9, 500/3) is
+  shown for the reader, never asserted against the polygon.
+
 ## Lead amendment after design round 2
 
 Each ruling names where it landed. The round 1 rulings S1 through S12 stand
@@ -1777,3 +1821,17 @@ Recorded after this plan was written in
 `.claude/scratch/F-263-self-review-7.md` and following, each cycle
 re-running the changed facts and checking every AC row against its named
 wrong implementation.
+
+## Phase 1 close, 2026-11-20
+
+The operator ruled on 2026-11-20 that phase 1 closes with four rows named
+open and carried to S49's F-283. They are P1-AC5, P1-AC8, D9 and the Windows
+and Linux spline delete chord. The chord stays a pinned row until a run on a
+host other than macOS observes Ctrl click deleting a control point, because
+every phase 1 browser run so far was on macOS, where the chord is Cmd click.
+Nothing in phase 1 claims those four rows. The withheld bidirectional ruling
+stands: no group is written, the mark is counted unsaved and the save
+sentence names the gate. The open items the phase 1 implementation review
+amendment already records still stand beside these four, the P1-AC14
+latency deferral, P1-AC4's unrun LivewireScissors comparison and the
+SIGMOID browser half.

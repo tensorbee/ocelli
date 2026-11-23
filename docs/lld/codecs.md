@@ -611,10 +611,14 @@ a licence file or an allow-listed declaration.
 
 ## Known does not mean available
 
-`KNOWN_TRANSFER_SYNTAXES` is the explicit nineteen-UID catalogue shared with
-the corpus surface. A new `Registry` begins with every one of those UIDs in
-`KnownUnavailable`. No native or compressed syntax is inferred to work merely
-because its UID is common or because `ocelli-dicom` can parse its data set.
+`KNOWN_TRANSFER_SYNTAXES` is the explicit thirty-five-UID catalogue. A new
+`Registry` begins with every one of those UIDs accounted for: the nineteen
+image syntaxes in `KnownUnavailable`, the sixteen video syntaxes in `Stream`.
+The corpus surface matches the nineteen image syntaxes only, so a video syntax
+is exercised by the synthetic clips of the codec's test fixtures and no corpus
+row carries one. No native or compressed syntax is inferred to work
+merely because its UID is common or because `ocelli-dicom` can parse its data
+set.
 
 The three capability states are:
 
@@ -659,8 +663,9 @@ Its compressed stream wraps the data set rather than one frame and remains an
 registered. `register_jpegxl_decoders` preflights all three JPEG XL UIDs the
 same way and registers only `.110` and `.112`, leaving `.111` known and
 unregistered. `crates/ocelli-codec/tests/registry.rs` asserts the partition:
-nineteen known, seventeen available, Deflated and JPEG XL JPEG Recompression
-the two unavailable.
+thirty-five known, nineteen image syntaxes of which seventeen are available
+and Deflated Explicit VR Little Endian and JPEG XL JPEG Recompression are the
+two unavailable, and the sixteen video syntaxes reporting `Capability::Stream`.
 
 ## Frame description and output ownership
 
@@ -887,3 +892,2033 @@ the 96 by 64 synthetic corpus frame. Process startup, fixture setup, decoder
 construction, and caller output allocation are excluded. Allocation performed
 inside `Decoder::decode` remains included because removing it would move the
 specified boundary.
+
+## MPEG-2 video, normative preparation (F-242)
+
+This section is preparation, recorded on 2026-11-19, before any decoder code
+exists. It does for F-242's AC14 what the plan asks: it verifies the plan's
+recalled clause numbering against the primary ITU sources and it records
+hand-worked fixture expectations for inverse quantisation, mismatch control, the
+`f64` separable IDCT, half-sample rounding, and the program stream and PES
+headers. When it was written no decoder was available and the four MPEG-2
+transfer syntaxes were refused by name. Step 7, "The targets, step 7" below,
+replaces that refusal in the folder viewer. An independent review returned four defects and three smells on
+the first pass of this section, and this revision corrects all seven in place
+against the same primary sources and freshly worked arithmetic.
+
+### Editions read
+
+Both in-force editions are payment-only at ITU, so the verification is against
+the freely served superseded editions, and the page numbers are those editions'.
+The clause numbers, which are the load-bearing part for AC14, are quoted with
+them.
+
+| Source | Edition read | In force | URL read |
+|--------|-------------|----------|----------|
+| ITU-T H.262 | 02/2000, superseded | 02/2012 with Amd.1 (2013), payment-only | `https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.262-200002-S!!PDF-E&type=items` |
+| ITU-T H.222.0 | 08/2023, v9, superseded | 04/25, payment-only | `https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.222.0-202308-S!!PDF-E&type=items` |
+
+Both PDFs were downloaded 2026-11-19 and read with `pdftotext`. No implementation
+source was opened, and libmpeg2 and FFmpeg's decoder source stay read-blocked per
+`docs/SOURCE-POLICY.md`. Whether the 02/2012 H.262 edition renumbers anything the
+clauses below rely on is an open AC14 item for whoever obtains that PDF. In
+H.262 (02/2000) the printed page is the PDF page minus 13, in H.222.0 (08/2023)
+it is the PDF page minus 22.
+
+### Clause numbering, the plan's recall against H.262 (02/2000)
+
+| The plan recalled | What the source has | Page |
+|-------------------|---------------------|------|
+| clause 6, syntax and semantics of the sequence, extensions, GOP, picture, slices, macroblocks | Confirmed as 6.2 (syntax) and 6.3 (semantics). Sequence header 6.3.3, sequence extension 6.3.5, display extension 6.3.6, GOP header 6.3.8, picture header 6.3.9, picture coding extension 6.3.10, quant matrix extension syntax 6.2.3.2 and semantics 6.3.11, slice 6.3.16, macroblock 6.3.17 | PDF pp. 24-73 |
+| clause 7.2 and Annex B, Tables B-1 to B-15 | 7.2 confirmed. Correction: Annex B carries tables B.1 to B.16. Table B.16 is the escape run and level table, which escape-coded coefficients need | Annex B, PDF pp. 134-150 |
+| clause 7.3, the zigzag and alternate scans | 7.3 "Inverse scan", Figure 7-2 zigzag, Figure 7-3 alternate, selected by `alternate_scan` | 7.3 printed p. 64, Figures 7-2 and 7-3 printed p. 65 |
+| clause 7.4, inverse quantisation, saturation to -2048 ..= 2047, mismatch on coefficient 63 | Confirmed. 7.4.1 intra DC, 7.4.2 weighting matrices and quantiser scale, 7.4.2.3 reconstruction formula, 7.4.3 saturation, 7.4.4 mismatch control on F[7][7], 7.4.5 summary pseudocode | printed pp. 66-69 |
+| clause 7.5 and Annex A, the IDCT definition and accuracy | Confirmed. 7.5 "Inverse DCT", Annex A normative | 7.5 printed p. 69, Annex A printed pp. 119-120 |
+| clause 7.6, motion compensation, half-sample interpolation with its rounding | Confirmed. Half-sample interpolation is 7.6.4 "Forming predictions", combination 7.6.7, the final add 7.6.8 | 7.6.4 printed pp. 79-80 |
+| clause 8, Main profile and the Main and High levels | Confirmed, clause 8 "Profiles and levels" | PDF p. 119 |
+
+One recall correction stands, the Annex B table count. Everything else matched.
+
+### The division operators everything below turns on
+
+Clause 4.1 (PDF p. 21) defines three operators. On `/`: "Integer division with
+truncation of the result toward zero". On `//`: "Integer division with rounding to
+the nearest integer", halves away from zero. `DIV` truncates toward minus infinity.
+The inverse quantisation formula uses `/` (its NOTE says so), and the prediction
+averages use `//`.
+
+### Clause 6, syntax and semantics, H.262 (02/2000)
+
+Transcribed for the header parsing that exists, the slice and macroblock
+parsing of later slices, and the range checks the plan's refusals name. Every
+structure below carries its clause number and printed page. In this edition
+the printed page is the PDF page minus 13, as the editions table above records.
+
+Syntax, clause 6.2.
+
+```text
+6.2.2.1 sequence_header(), printed p. 23
+  sequence_header_code                    32    bslbf   0x000001B3, 6.3.3
+  horizontal_size_value                   12    uimsbf
+  vertical_size_value                     12    uimsbf
+  aspect_ratio_information                 4    uimsbf  Table 6-3
+  frame_rate_code                          4    uimsbf  Table 6-4
+  bit_rate_value                          18    uimsbf
+  marker_bit                               1    bslbf
+  vbv_buffer_size_value                   10    uimsbf
+  constrained_parameters_flag              1    bslbf
+  load_intra_quantiser_matrix              1    uimsbf
+  if (load_intra_quantiser_matrix)
+      intra_quantiser_matrix[64]           8*64  uimsbf
+  load_non_intra_quantiser_matrix          1    uimsbf
+  if (load_non_intra_quantiser_matrix)
+      non_intra_quantiser_matrix[64]       8*64  uimsbf
+  next_start_code()
+
+6.2.2.3 sequence_extension(), printed p. 25
+  extension_start_code                    32    bslbf
+  extension_start_code_identifier          4    uimsbf  0001, Table 6-2
+  profile_and_level_indication             8    uimsbf  clause 8
+  progressive_sequence                     1    uimsbf
+  chroma_format                            2    uimsbf  Table 6-5: 00 reserved, 01 4:2:0, 10 4:2:2, 11 4:4:4
+  horizontal_size_extension                2    uimsbf
+  vertical_size_extension                  2    uimsbf
+  bit_rate_extension                      12    uimsbf
+  marker_bit                               1    bslbf
+  vbv_buffer_size_extension                8    uimsbf
+  low_delay                                1    uimsbf
+  frame_rate_extension_n                   2    uimsbf
+  frame_rate_extension_d                   5    uimsbf
+  next_start_code()
+
+6.2.2.4 sequence_display_extension(), printed p. 26
+  extension_start_code_identifier          4    uimsbf  0010
+  video_format                             3    uimsbf
+  colour_description                       1    uimsbf
+  if (colour_description) {
+      colour_primaries                     8    uimsbf
+      transfer_characteristics             8    uimsbf
+      matrix_coefficients                  8    uimsbf
+  }
+  display_horizontal_size                 14    uimsbf
+  marker_bit                               1    bslbf
+  display_vertical_size                   14    uimsbf
+  next_start_code()
+
+6.2.2.6 group_of_pictures_header(), printed p. 27
+  group_start_code                        32    bslbf   0x000001B8, 6.3.8
+  time_code                               25    uimsbf  Table 6-11, p. 46
+  closed_gop                               1    uimsbf
+  broken_link                              1    uimsbf
+  next_start_code()
+
+6.2.3 picture_header(), printed p. 27
+  picture_start_code                      32    bslbf   0x00000100, 6.3.9
+  temporal_reference                      10    uimsbf
+  picture_coding_type                      3    uimsbf  Table 6-12, p. 47
+  vbv_delay                               16    uimsbf
+  if (picture_coding_type == 2 || == 3) {
+      full_pel_forward_vector              1    bslbf   shall be 0, 6.3.10 p. 48
+      forward_f_code                       3    bslbf   shall be '111'
+  }
+  if (picture_coding_type == 3) {
+      full_pel_backward_vector             1    bslbf   shall be 0
+      backward_f_code                      3    bslbf   shall be '111'
+  }
+  while (nextbits() == '1') {
+      extra_bit_picture                    1    uimsbf
+      extra_information_picture            8    uimsbf
+  }
+  extra_bit_picture (value '0')            1    uimsbf
+  next_start_code()
+
+6.2.3.1 picture_coding_extension(), printed p. 28
+  extension_start_code                    32    bslbf
+  extension_start_code_identifier          4    uimsbf  1000, Table 6-2
+  f_code[0][0] forward horizontal          4    uimsbf
+  f_code[0][1] forward vertical            4    uimsbf
+  f_code[1][0] backward horizontal         4    uimsbf
+  f_code[1][1] backward vertical           4    uimsbf
+  intra_dc_precision                       2    uimsbf  Table 6-13, p. 49
+  picture_structure                        2    uimsbf  Table 6-14, p. 49
+  top_field_first                          1    uimsbf
+  frame_pred_frame_dct                     1    uimsbf
+  concealment_motion_vectors               1    uimsbf
+  q_scale_type                             1    uimsbf
+  intra_vlc_format                         1    uimsbf
+  alternate_scan                           1    uimsbf
+  repeat_first_field                       1    uimsbf
+  chroma_420_type                          1    uimsbf
+  progressive_frame                        1    uimsbf
+  composite_display_flag                   1    uimsbf
+  if (composite_display_flag) {
+      v_axis                               1    uimsbf
+      field_sequence                       3    uimsbf
+      sub_carrier                          1    uimsbf
+      burst_amplitude                      7    uimsbf
+      sub_carrier_phase                    8    uimsbf
+  }
+  next_start_code()
+
+6.2.3.2 quant_matrix_extension(), printed p. 29
+  extension_start_code_identifier          4    uimsbf  0011, Table 6-2 p. 37
+  load_intra_quantiser_matrix              1    uimsbf
+  if (load_intra_quantiser_matrix)
+      intra_quantiser_matrix[64]           8*64  uimsbf
+  load_non_intra_quantiser_matrix          1    uimsbf
+  if (load_non_intra_quantiser_matrix)
+      non_intra_quantiser_matrix[64]       8*64  uimsbf
+  load_chroma_intra_quantiser_matrix       1    uimsbf
+  if (load_chroma_intra_quantiser_matrix)
+      chroma_intra_quantiser_matrix[64]    8*64  uimsbf
+  load_chroma_non_intra_quantiser_matrix   1    uimsbf
+  if (load_chroma_non_intra_quantiser_matrix)
+      chroma_non_intra_quantiser_matrix[64] 8*64 uimsbf
+  next_start_code()
+
+6.2.4 slice(), printed p. 32
+  slice_start_code                        32    bslbf   0x000001 + slice_vertical_position, 6.3.16
+  if (vertical_size > 2800)
+      slice_vertical_position_extension    3    uimsbf
+  if (sequence_scalable_extension present
+          && scalable_mode == data partitioning)
+      priority_breakpoint                  7    uimsbf
+  quantiser_scale_code                     5    uimsbf
+  if (nextbits() == '1') {
+      slice_extension_flag                 1    bslbf
+      intra_slice                          1    uimsbf
+      slice_picture_id_enable              1    uimsbf
+      slice_picture_id                     6    uimbsbf (as printed)
+      while (nextbits() == '1') {
+          extra_bit_slice                  1    uimsbf
+          extra_information_slice          8    uimsbf
+      }
+  }
+  extra_bit_slice (value '0')              1    uimsbf
+  do { macroblock() }
+      while (nextbits() != '000 0000 0000 0000 0000 0000')
+  next_start_code()
+
+6.2.5 macroblock(), printed p. 33
+  while (nextbits() == '0000 0001 000')
+      macroblock_escape                    11    bslbf
+  macroblock_address_increment             1-11  vlclbf  Table B.1
+  macroblock_modes()                               6.2.5.1
+  if (macroblock_quant)
+      quantiser_scale_code                 5    uimsbf
+  if (macroblock_motion_forward ||
+          (macroblock_intra && concealment_motion_vectors))
+      motion_vectors(0)                            6.2.5.2
+  if (macroblock_motion_backward)
+      motion_vectors(1)
+  if (macroblock_intra && concealment_motion_vectors)
+      marker_bit                           1    bslbf
+  if (macroblock_pattern)
+      coded_block_pattern()                        6.2.5.3
+  for (i = 0; i < block_count; i++)
+      block(i)                                     6.2.6
+
+6.2.5.1 macroblock_modes(), printed p. 34
+  macroblock_type                          1-9   vlclbf  Tables B.2 to B.8
+  if (spatial_temporal_weight_code_flag == 1
+          && spatial_temporal_weight_code_table_index != '00')
+      spatial_temporal_weight_code         2    uimsbf
+  if (macroblock_motion_forward || macroblock_motion_backward) {
+      if (picture_structure == 'frame') {
+          if (frame_pred_frame_dct == 0)
+              frame_motion_type             2    uimsbf  Table 6-17, p. 57
+      } else {
+              field_motion_type             2    uimsbf  Table 6-18, p. 58
+      }
+  }
+  if (picture_structure == frame picture
+          && frame_pred_frame_dct == 0
+          && (macroblock_intra || macroblock_pattern))
+      dct_type                             1    uimsbf
+
+6.2.5.2 motion_vectors(s), printed p. 34
+  if (motion_vector_count == 1) {
+      if ((mv_format == field) && (dmv != 1))
+          motion_vertical_field_select[0][s] 1  uimsbf
+      motion_vector(0, s)                            6.2.5.2.1
+  } else {
+      motion_vertical_field_select[0][s]    1    uimsbf
+      motion_vector(0, s)
+      motion_vertical_field_select[1][s]    1    uimsbf
+      motion_vector(1, s)
+  }
+
+6.2.5.2.1 motion_vector(r, s), printed p. 35
+  motion_code[r][s][0]                     1-11  vlclbf  Table B.10
+  if ((f_code[s][0] != 1) && (motion_code[r][s][0] != 0))
+      motion_residual[r][s][0]             1-8   uimsbf  r_size = f_code[s][t] - 1, 6.3.17.3 p. 58
+  if (dmv == 1)
+      dmvector[0]                          1-2   vlclbf  Table B.11
+  motion_code[r][s][1]                     1-11  vlclbf
+  if ((f_code[s][1] != 1) && (motion_code[r][s][1] != 0))
+      motion_residual[r][s][1]             1-8   uimsbf
+  if (dmv == 1)
+      dmvector[1]                          1-2   vlclbf
+
+6.2.5.3 coded_block_pattern(), printed p. 35
+  coded_block_pattern_420                  3-9   vlclbf  Table B.9
+  if (chroma_format == 4:2:2)
+      coded_block_pattern_1                2    uimsbf
+  if (chroma_format == 4:4:4)
+      coded_block_pattern_2                6    uimsbf
+
+6.2.6 block(i), printed p. 36
+  if (pattern_code[i]) {
+      if (macroblock_intra) {
+          if (i < 4) {
+              dct_dc_size_luminance         2-9   vlclbf  Table B.12
+              if (dct_dc_size_luminance != 0)
+                  dct_dc_differential       1-11  uimsbf
+          } else {
+              dct_dc_size_chrominance       2-10  vlclbf  Table B.13
+              if (dct_dc_size_chrominance != 0)
+                  dct_dc_differential       1-11  uimsbf
+          }
+      } else {
+          First DCT coefficient           2-24  vlclbf  7.2.2.2, B.14 modified
+      }
+      while (nextbits() != End of block)
+          Subsequent DCT coefficients     3-24  vlclbf  7.2.2
+      End of block                        2 or 4 vlclbf
+  }
+```
+
+Table 6-2, extension_start_code_identifier codes, printed p. 37: 0001
+Sequence Extension ID, 0010 Sequence Display Extension ID, 0011 Quant Matrix
+Extension ID, 0100 Copyright Extension ID, 0101 Sequence Scalable Extension
+ID, 0111 Picture Display Extension ID, 1000 Picture Coding Extension ID, 1001
+Picture Spatial Scalable Extension ID, 1010 Picture Temporal Scalable
+Extension ID, 1011 Camera Parameters Extension ID, 1100 ITU-T extension ID,
+the rest reserved. A reserved extension makes the decoder discard all
+subsequent data until the next start code.
+
+Semantic rules of 6.3.1, printed pp. 36 to 37, that the access unit splitter
+relies on: a first sequence_header not followed by a sequence_extension makes
+the stream ISO/IEC 11172-2. Every later sequence_header shall be followed by a
+sequence_extension. A sequence_extension occurs only immediately after a
+sequence_header. When a sequence_extension occurs, every picture_header shall
+be followed immediately by a picture_coding_extension. A picture_coding_extension
+occurs only immediately after a picture_header. The first coded frame after a
+group_of_pictures_header shall be a coded I-frame.
+
+The structure around a picture's slices, transcribed from the printed pages
+for the picture layer's start code handling.
+
+```text
+5.2.3 next_start_code(), printed p. 10
+  while ( !bytealigned() )
+      zero_bit                                 1     '0'
+  while ( nextbits() != '0000 0000 0000 0000 0000 0001' )
+      zero_byte                                8     '0000 0000'
+
+6.2.2 video_sequence(), printed p. 22, the picture loop
+  picture_header()
+  picture_coding_extension()
+  extensions_and_user_data( 2 )
+  picture_data()
+
+6.2.2.2 extension_and_user_data( i ), printed p. 23
+  while ( ( nextbits() == extension_start_code ) ||
+          ( nextbits() == user_data_start_code ) ) {
+      if ( ( i != 1 ) && ( nextbits() == extension_start_code ) )
+          extension_data( i )
+      if ( nextbits() == user_data_start_code )
+          user_data()
+  }
+
+6.2.2.2.2 user_data(), printed p. 25
+  user_data_start_code                        32    bslbf   0x000001B2
+  while ( nextbits() != '0000 0000 0000 0000 0000 0001' )
+      user_data                                8    uimsbf
+  next_start_code()
+
+6.2.3.7 picture_data(), printed p. 30
+  do {
+      slice()
+  } while ( nextbits() == slice_start_code )
+  next_start_code()
+```
+
+5.2.3 says next_start_code() removes any zero bit and zero byte stuffing, so
+any number of zero stuffing bytes may stand before a start code. 6.2.2.2.1
+says extension_data(2), after the picture coding extension, holds the quant
+matrix, copyright, picture display, picture spatial scalable, picture
+temporal scalable, camera parameters and ITU-T extensions, so user data and
+those extensions may stand in any order between the picture coding extension
+and the first slice, and a picture holds at least one slice.
+
+6.1.2, Slice, printed p. 18, quoted. "A slice is a series of an arbitrary
+number of consecutive macroblocks. The first and last macroblocks of a slice
+shall not be skipped macroblocks. Every slice shall contain at least one
+macroblock. Slices shall not overlap. The position of slices may change from
+picture to picture. The first and last macroblock of a slice shall be in the
+same horizontal row of macroblocks. Slices shall occur in the bitstream in the
+order in which they are encountered, starting at the upper-left of the picture
+and proceeding by raster-scan order from left to right and top to bottom."
+6.1.2.1 lets the general slice structure leave areas outside every slice.
+6.1.2.2, the restricted slice structure, printed p. 18: "In this case every
+macroblock in the picture shall be enclosed in a slice." Table 8-5 requires
+the restricted slice structure of the Main profile, as the clause 8 section
+below records.
+
+Semantics, clause 6.3.
+
+- 6.3.3, printed pp. 38 to 39. horizontal_size and vertical_size are 14-bit
+  values, the low 12 bits from the sequence header and the high 2 from the
+  extension. mb_width is (horizontal_size + 15) / 16. For a progressive
+  sequence mb_height is (vertical_size + 15) / 16. For an interlaced one,
+  frame pictures have mb_height 2 * ((vertical_size + 31) / 32) and field
+  pictures ((vertical_size + 31) / 32). Neither size value shall be zero.
+  Table 6-3, aspect_ratio_information: 0001 square samples, 0010 DAR 3/4,
+  0011 DAR 9/16, 0100 DAR 1/2.21, the rest forbidden or reserved. Table 6-4,
+  frame_rate_value: 0001 24000/1001, 0010 24, 0011 25, 0100 30000/1001, 0101
+  30, 0110 50, 0111 60000/1001, 1000 60. frame_rate = frame_rate_value *
+  (frame_rate_extension_n + 1) / (frame_rate_extension_d + 1).
+- 6.3.8, printed p. 46. time_code carries drop_frame_flag 1, hours 5,
+  minutes 6, marker 1, seconds 6, pictures 6, and plays no part in decoding.
+  closed_gop and broken_link are the two flags the random access rule reads.
+- 6.3.9, printed pp. 47 to 48. temporal_reference is a 10-bit count that
+  increments by one per coded frame in display order modulo 1024, and resets
+  to zero at the first displayed frame after a group of pictures header. The
+  two field pictures of one coded frame carry the same temporal_reference.
+  Table 6-12, picture_coding_type: 001 I, 010 P, 011 B, 100 shall not be used,
+  the rest reserved or forbidden.
+- 6.3.10, printed pp. 48 to 49. f_code[s][t] takes 1 through 9, or 15, and
+  never 0, and 10 through 14 are reserved. In an I-picture without concealment
+  motion vectors, and in any picture for f_code[1][t] of an I or P picture,
+  the value shall be 15. Table 6-13, intra_dc_precision 00 to 11 is 8, 9, 10
+  and 11 bits. Table 6-14, picture_structure: 00 reserved, 01 top field, 10
+  bottom field, 11 frame picture. The two field pictures of a frame carry the
+  same picture_coding_type except that a first field of I permits a second of
+  I or P, and the second field's parity is always the opposite of the first's.
+- 6.3.11, printed pp. 51 to 52. Every quantisation matrix resets to its
+  default at each sequence_header_code, and user defined matrices may be
+  downloaded in a sequence_header() or in a quant_matrix_extension(). With
+  4:2:0 two matrices are used, one intra and one non-intra. The default intra
+  matrix is printed there and quoted in the 7.4 subsection below. The default
+  non-intra matrix is all 16. Each load flag of 1 means its matrix follows,
+  and 0 means "there is no change in the values that shall be used". Each
+  matrix is sixty-four 8-bit unsigned integers whose "new values, encoded in
+  the default zigzag scanning order as described in 7.3.1, replace the
+  previous values". For every matrix the value zero is forbidden. The first
+  value of intra_quantiser_matrix and of chroma_intra_quantiser_matrix shall
+  always be 8, values 1 to 7 and 9 to 255 being reserved. With 4:2:2 and
+  4:4:4 data a downloaded intra_quantiser_matrix serves both the luminance
+  and the chrominance intra matrix, and non_intra_quantiser_matrix both non
+  intra matrices, and the chrominance matrix may then be loaded separately.
+  If chroma_format is 4:2:0, load_chroma_intra_quantiser_matrix and
+  load_chroma_non_intra_quantiser_matrix shall take the value 0.
+- 6.3.16, printed p. 55. slice_vertical_position is the last byte of the slice
+  start code, 01 through AF hexadecimal, one-based in macroblock rows. Above
+  2800 lines the 3-bit extension extends it. "Some slices may have the same
+  slice_vertical_position, since slices may start and finish anywhere." quantiser_scale_code is 5 bits,
+  1 to 31, and zero is forbidden, and it holds until the next one in the slice
+  or macroblock.
+- 6.3.17, printed pp. 56 to 58. macroblock_escape is '0000 0001 000' and adds
+  33 per occurrence to the decoded macroblock_address_increment.
+  macroblock_address_increment is the difference between macroblock_address
+  and previous_macroblock_address, and the top-left macroblock's address is
+  zero. At the start of a slice previous_macroblock_address resets to
+  (mb_row * mb_width) - 1, so a slice's first macroblock is at mb_row *
+  mb_width + increment - 1, and mb_column = macroblock_address % mb_width.
+  "Except at the start of a slice", an address more than one past
+  previous_macroblock_address means skipped macroblocks, and there shall be
+  none in an I-picture except with a picture_spatial_scalable_extension or
+  SNR scalability. Table 6-17,
+  frame_motion_type in frame pictures: 01 Field-based with motion_vector_count
+  2 when spatial_temporal_weight_class is 0 or 1 and 1 when it is 2 or 3, mv_format
+  Field, dmv 0. 10 Frame-based, count 1, mv_format Frame, dmv 0. 11 Dual-Prime,
+  count 1, mv_format Field, dmv 1. With frame_pred_frame_dct 1 the field is
+  omitted and Frame-based is assumed. Table 6-18, field_motion_type in field
+  pictures: 01 Field-based count 1, 10 16x8 MC count 2, 11 Dual-Prime count 1
+  dmv 1. Table 6-19, dct_type derives as 0 whenever it is absent and
+  frame_pred_frame_dct is 1. motion_vertical_field_select 0 is the top
+  reference field and 1 the bottom. r_size = f_code[s][t] - 1.
+- 6.3.17.4, Coded block pattern, printed p. 59, transcribed from that page.
+  coded_block_pattern_420 is a variable length code that derives the
+  variable cbp through Table B.9. For 4:2:2 and 4:4:4 data the coded block
+  pattern is extended by a two bit or a six bit fixed length code,
+  coded_block_pattern_1 or coded_block_pattern_2. pattern_code[i] then
+  derives as the clause prints it, with the subtraction sign and the
+  comparison operator written in ASCII:
+
+  ```text
+  6.3.17.4 pattern_code[i], printed p. 59
+    for (i = 0; i < 12; i++) {
+        if (macroblock_intra)
+            pattern_code[i] = 1;
+        else
+            pattern_code[i] = 0;
+    }
+    if (macroblock_pattern) {
+        for (i = 0; i < 6; i++)
+            if ( cbp & (1<<(5 - i)) ) pattern_code[i] = 1;
+        if (chroma_format == "4:2:2")
+            for (i = 6; i < 8; i++)
+                if ( coded_block_pattern_1 & (1<<(7 - i)) ) pattern_code[i] = 1;
+        if (chroma_format == "4:4:4")
+            for (i = 6; i < 12; i++)
+                if ( coded_block_pattern_2 & (1<<(11 - i)) ) pattern_code[i] = 1;
+    }
+  ```
+
+  So block 0 is cbp's most significant bit of six and block 5 its least
+  significant, in every chroma format. In 4:2:2 block 6 is the more
+  significant of coded_block_pattern_1's two bits and block 7 the less. In
+  4:4:4 blocks 6 to 11 run from coded_block_pattern_2's most significant bit
+  of six to its least.
+  An intra macroblock starts with every pattern_code[i] at 1. If
+  pattern_code[i] is 1, for i of 0 to block_count - 1, block number i of
+  Figures 6-10, 6-11 and 6-12 is contained in the macroblock. Table 6-20,
+  block_count as a function of chroma_format, printed p. 59: 4:2:0 is 6,
+  4:2:2 is 8 and 4:4:4 is 12.
+
+### Clause 7.2 and Annex B, the variable length codes, H.262 (02/2000)
+
+Clause 7.2, printed pp. 62 to 64. Table 7-1, printed p. 62, gives cc, the
+colour component index: blocks 0 to 3 are cc 0, block 4 is cc 1 and block 5 is
+cc 2 in 4:2:0, and the higher block numbers of 4:2:2 and 4:4:4 repeat the
+pattern.
+
+7.2.1, DC coefficients in intra blocks, printed pp. 62 to 63. The DC is coded
+as dct_dc_size from Table B.12 for cc 0 and Table B.13 for cc non-zero, then
+dct_dc_differential of dct_dc_size bits when the size is not zero. Three
+predictors dct_dc_pred[cc] are kept. The reset values of Table 7-2 are 128,
+256, 512 and 1024 for intra_dc_precision 0 to 3, and the predictors reset at
+the start of a slice, whenever a non-intra macroblock is decoded, and whenever
+a macroblock is skipped, which is when macroblock_address_increment > 1.
+
+```text
+QFS[0] recovery, 7.2.1, printed p. 63
+  if (dct_dc_size == 0) {
+      dct_diff = 0;
+  } else {
+      half_range = 2 ^ (dct_dc_size - 1);
+      if (dct_dc_differential >= half_range)
+          dct_diff = dct_dc_differential;
+      else
+          dct_diff = (dct_dc_differential + 1) - (2 * half_range);
+  }
+  QFS[0] = dct_dc_pred[cc] + dct_diff;
+  dct_dc_pred[cc] = QFS[0];
+
+The bitstream requires QFS[0] in 0 to ((2^(8 + intra_dc_precision)) - 1).
+```
+
+7.2.2, other coefficients, printed p. 63. Every coefficient but the intra DC
+uses Tables B.14, B.15 and B.16. A decoded VLC is one of three things. End of
+Block sets the remaining coefficients of the block to zero. A normal
+coefficient decodes run and level and one sign bit s, where s 0 gives
+signed_level = level and s 1 gives signed_level = -level, then sets run
+coefficients to zero and the next one to signed_level. An Escape coefficient
+is fixed length coded by 7.2.2.3. Table 7-3, printed p. 63, selects the table:
+intra blocks take B.14 when intra_vlc_format is 0 and B.15 when it is 1, and
+non-intra blocks always take B.14. 7.2.2.2, printed pp. 63 to 64, modifies
+Table B.14 for the first coefficient of a non-intra block as its Notes 2 and 3
+say. Table B.14 itself numbers those two positional notes 3 and 4, printed
+p. 133, and Note 2 there is the End of Block rule, so the clause and the table
+disagree on numbering rather than on meaning. The modification affects only
+the run 0, level 1 entry, and 7.2.2.3, printed p. 64,
+codes an escape as the Escape VLC, a 6-bit run and a 12-bit signed_level
+through Table B.16. 7.2.2.4's summary pseudocode fills run coefficients with
+zero, places signed_level at the next scan position, and stops at End of
+Block, zero-filling to coefficient 63.
+
+The tables of Annex B, printed pp. 121 to 137. Every entry of Tables B.1 to
+B.15 follows, transcribed from the printed pages. The sign bit s denotes the
+sign of the level, 0 for positive and 1 for negative. Table B.16, printed
+p. 137, is the escape's fixed length coding and is given here by its ranges
+because the printed table is elliptical: the 6-bit run runs 000000 to 111111
+for run 0 to 63, and the 12-bit signed_level field runs 1000 0000 0001 to
+1111 1111 1111 for -2047 to -1, 0000 0000 0000 is forbidden, and 0000 0000
+0001 to 0111 1111 1111 is +1 to +2047, with 1000 0000 0000 reserved.
+
+Table B.1, macroblock_address_increment, printed p. 121.
+
+| VLC code | Increment | VLC code | Increment |
+|----------|-----------|----------|-----------|
+| 1 | 1 | 0000 0101 01 | 18 |
+| 011 | 2 | 0000 0101 00 | 19 |
+| 010 | 3 | 0000 0100 11 | 20 |
+| 0011 | 4 | 0000 0100 10 | 21 |
+| 0010 | 5 | 0000 0100 011 | 22 |
+| 0001 1 | 6 | 0000 0100 010 | 23 |
+| 0001 0 | 7 | 0000 0100 001 | 24 |
+| 0000 111 | 8 | 0000 0100 000 | 25 |
+| 0000 110 | 9 | 0000 0011 111 | 26 |
+| 0000 1011 | 10 | 0000 0011 110 | 27 |
+| 0000 1010 | 11 | 0000 0011 101 | 28 |
+| 0000 1001 | 12 | 0000 0011 100 | 29 |
+| 0000 1000 | 13 | 0000 0011 011 | 30 |
+| 0000 0111 | 14 | 0000 0011 010 | 31 |
+| 0000 0110 | 15 | 0000 0011 001 | 32 |
+| 0000 0101 11 | 16 | 0000 0011 000 | 33 |
+| 0000 0101 10 | 17 | 0000 0001 000 | macroblock_escape |
+
+The NOTE under the table says the macroblock stuffing entry of ISO/IEC
+11172-2 is not available in this Specification.
+
+Tables B.2 to B.8, macroblock_type, printed pp. 122 to 126. The columns after
+the VLC code are macroblock_quant, macroblock_motion_forward,
+macroblock_motion_backward, macroblock_pattern, macroblock_intra,
+spatial_temporal_weight_code_flag, the Description, and the permitted
+spatial_temporal_weight_classes, which is the trailing number of each printed
+row.
+
+Table B.2, I-pictures, printed p. 122.
+
+| VLC | quant | fwd | bwd | pattern | intra | flag | Description | classes |
+|-----|-------|-----|-----|---------|-------|------|---------|-------------|
+| 1 | 0 | 0 | 0 | 0 | 1 | 0 | Intra | 0 |
+| 01 | 1 | 0 | 0 | 0 | 1 | 0 | Intra, Quant | 0 |
+
+Table B.3, P-pictures, printed p. 122.
+
+| VLC | quant | fwd | bwd | pattern | intra | flag | Description | classes |
+|-----|-------|-----|-----|---------|-------|------|---------|-------------|
+| 1 | 0 | 1 | 0 | 1 | 0 | 0 | MC, Coded | 0 |
+| 01 | 0 | 0 | 0 | 1 | 0 | 0 | No MC, Coded | 0 |
+| 001 | 0 | 1 | 0 | 0 | 0 | 0 | MC, Not Coded | 0 |
+| 0001 1 | 0 | 0 | 0 | 0 | 1 | 0 | Intra | 0 |
+| 0001 0 | 1 | 1 | 0 | 1 | 0 | 0 | MC, Coded, Quant | 0 |
+| 0000 1 | 1 | 0 | 0 | 1 | 0 | 0 | No MC, Coded, Quant | 0 |
+| 0000 01 | 1 | 0 | 0 | 0 | 1 | 0 | Intra, Quant | 0 |
+
+Table B.4, B-pictures, printed p. 123.
+
+| VLC | quant | fwd | bwd | pattern | intra | flag | Description | classes |
+|-----|-------|-----|-----|---------|-------|------|---------|-------------|
+| 10 | 0 | 1 | 1 | 0 | 0 | 0 | Interp, Not Coded | 0 |
+| 11 | 0 | 1 | 1 | 1 | 0 | 0 | Interp, Coded | 0 |
+| 010 | 0 | 0 | 1 | 0 | 0 | 0 | Bwd, Not Coded | 0 |
+| 011 | 0 | 0 | 1 | 1 | 0 | 0 | Bwd, Coded | 0 |
+| 0010 | 0 | 1 | 0 | 0 | 0 | 0 | Fwd, Not Coded | 0 |
+| 0011 | 0 | 1 | 0 | 1 | 0 | 0 | Fwd, Coded | 0 |
+| 0001 1 | 0 | 0 | 0 | 0 | 1 | 0 | Intra | 0 |
+| 0001 0 | 1 | 1 | 1 | 1 | 0 | 0 | Interp, Coded, Quant | 0 |
+| 0000 11 | 1 | 1 | 0 | 1 | 0 | 0 | Fwd, Coded, Quant | 0 |
+| 0000 10 | 1 | 0 | 1 | 1 | 0 | 0 | Bwd, Coded, Quant | 0 |
+| 0000 01 | 1 | 0 | 0 | 0 | 1 | 0 | Intra, Quant | 0 |
+
+Table B.5, I-pictures with spatial scalability, printed p. 123.
+
+| VLC | quant | fwd | bwd | pattern | intra | flag | Description | classes |
+|-----|-------|-----|-----|---------|-------|------|---------|-------------|
+| 1 | 0 | 0 | 0 | 1 | 0 | 0 | Coded, Compatible | 4 |
+| 01 | 1 | 0 | 0 | 1 | 0 | 0 | Coded, Compatible, Quant | 4 |
+| 0011 | 0 | 0 | 0 | 0 | 1 | 0 | Intra | 0 |
+| 0010 | 1 | 0 | 0 | 0 | 1 | 0 | Intra, Quant | 0 |
+| 0001 | 0 | 0 | 0 | 0 | 0 | 0 | Not Coded, Compatible | 4 |
+
+Table B.6, P-pictures with spatial scalability, printed p. 124.
+
+| VLC | quant | fwd | bwd | pattern | intra | flag | Description | classes |
+|-----|-------|-----|-----|---------|-------|------|---------|-------------|
+| 10 | 0 | 1 | 0 | 1 | 0 | 0 | MC, Coded | 0 |
+| 011 | 0 | 1 | 0 | 1 | 0 | 1 | MC, Coded, Compatible | 1,2,3 |
+| 0000 100 | 0 | 0 | 0 | 1 | 0 | 0 | No MC, Coded | 0 |
+| 0001 11 | 0 | 0 | 0 | 1 | 0 | 1 | No MC, Coded, Compatible | 1,2,3 |
+| 0010 | 0 | 1 | 0 | 0 | 0 | 0 | MC, Not Coded | 0 |
+| 0000 111 | 0 | 0 | 0 | 0 | 1 | 0 | Intra | 0 |
+| 0011 | 0 | 1 | 0 | 0 | 0 | 1 | MC, Not coded, Compatible | 1,2,3 |
+| 010 | 1 | 1 | 0 | 1 | 0 | 0 | MC, Coded, Quant | 0 |
+| 0001 00 | 1 | 0 | 0 | 1 | 0 | 0 | No MC, Coded, Quant | 0 |
+| 0000 110 | 1 | 0 | 0 | 0 | 1 | 0 | Intra, Quant | 0 |
+| 11 | 1 | 1 | 0 | 1 | 0 | 1 | MC, Coded, Compatible, Quant | 1,2,3 |
+| 0001 01 | 1 | 0 | 0 | 1 | 0 | 1 | No MC, Coded, Compatible,Quant | 1,2,3 |
+| 0001 10 | 0 | 0 | 0 | 0 | 0 | 1 | No MC, Not Coded, Compatible | 1,2,3 |
+| 0000 101 | 0 | 0 | 0 | 1 | 0 | 0 | Coded, Compatible | 4 |
+| 0000 010 | 1 | 0 | 0 | 1 | 0 | 0 | Coded, Compatible, Quant | 4 |
+| 0000 011 | 0 | 0 | 0 | 0 | 0 | 0 | Not Coded, Compatible | 4 |
+
+Table B.7, B-pictures with spatial scalability, printed p. 125.
+
+| VLC | quant | fwd | bwd | pattern | intra | flag | Description | classes |
+|-----|-------|-----|-----|---------|-------|------|---------|-------------|
+| 10 | 0 | 1 | 1 | 0 | 0 | 0 | Interp, Not coded | 0 |
+| 11 | 0 | 1 | 1 | 1 | 0 | 0 | Interp, Coded | 0 |
+| 010 | 0 | 0 | 1 | 0 | 0 | 0 | Back, Not coded | 0 |
+| 011 | 0 | 0 | 1 | 1 | 0 | 0 | Back, Coded | 0 |
+| 0010 | 0 | 1 | 0 | 0 | 0 | 0 | For, Not coded | 0 |
+| 0011 | 0 | 1 | 0 | 1 | 0 | 0 | For, Coded | 0 |
+| 0001 10 | 0 | 0 | 1 | 0 | 0 | 1 | Back, Not Coded, Compatible | 1,2,3 |
+| 0001 11 | 0 | 0 | 1 | 1 | 0 | 1 | Back, Coded, Compatible | 1,2,3 |
+| 0001 00 | 0 | 1 | 0 | 0 | 0 | 1 | For, Not Coded, Compatible | 1,2,3 |
+| 0001 01 | 0 | 1 | 0 | 1 | 0 | 1 | For, Coded, Compatible | 1,2,3 |
+| 0000 110 | 0 | 0 | 0 | 0 | 1 | 0 | Intra | 0 |
+| 0000 111 | 1 | 1 | 1 | 1 | 0 | 0 | Interp, Coded, Quant | 0 |
+| 0000 100 | 1 | 1 | 0 | 1 | 0 | 0 | For, Coded, Quant | 0 |
+| 0000 101 | 1 | 0 | 1 | 1 | 0 | 0 | Back, Coded, Quant | 0 |
+| 0000 0100 | 1 | 0 | 0 | 0 | 1 | 0 | Intra, Quant | 0 |
+| 0000 0101 | 1 | 1 | 0 | 1 | 0 | 1 | For, Coded, Compatible, Quant | 1,2,3 |
+| 0000 0110 0 | 1 | 0 | 1 | 1 | 0 | 1 | Back, Coded, Compatible, Quant | 1,2,3 |
+| 0000 0111 0 | 0 | 0 | 0 | 0 | 0 | 0 | Not Coded, Compatible | 4 |
+| 0000 0110 1 | 1 | 0 | 0 | 1 | 0 | 0 | Coded, Compatible, Quant | 4 |
+| 0000 0111 1 | 0 | 0 | 0 | 1 | 0 | 0 | Coded, Compatible | 4 |
+
+Table B.8, I, P and B-pictures with SNR scalability, printed p. 126.
+
+| VLC | quant | fwd | bwd | pattern | intra | flag | Description | classes |
+|-----|-------|-----|-----|---------|-------|------|---------|-------------|
+| 1 | 0 | 0 | 0 | 1 | 0 | 0 | Coded | 0 |
+| 01 | 1 | 0 | 0 | 1 | 0 | 0 | Coded, Quant | 0 |
+| 001 | 0 | 0 | 0 | 0 | 0 | 0 | Not Coded | 0 |
+
+The NOTE under Table B.8 says there is no differentiation between picture
+types because macroblocks are processed identically, and that the Not Coded
+type is needed because skipped macroblocks are not allowed at the beginning
+and end of a slice.
+
+Table B.9, coded_block_pattern, printed p. 127.
+
+| VLC | cbp | VLC | cbp |
+|-----|-----|-----|-----|
+| 111 | 60 | 0001 1100 | 35 |
+| 1101 | 4 | 0001 1011 | 13 |
+| 1100 | 8 | 0001 1010 | 49 |
+| 1011 | 16 | 0001 1001 | 21 |
+| 1010 | 32 | 0001 1000 | 41 |
+| 1001 1 | 12 | 0001 0111 | 14 |
+| 1001 0 | 48 | 0001 0110 | 50 |
+| 1000 1 | 20 | 0001 0101 | 22 |
+| 1000 0 | 40 | 0001 0100 | 42 |
+| 0111 1 | 28 | 0001 0011 | 15 |
+| 0111 0 | 44 | 0001 0010 | 51 |
+| 0110 1 | 52 | 0001 0001 | 23 |
+| 0110 0 | 56 | 0001 0000 | 43 |
+| 0101 1 | 1 | 0000 1111 | 25 |
+| 0101 0 | 61 | 0000 1110 | 37 |
+| 0100 1 | 2 | 0000 1101 | 26 |
+| 0100 0 | 62 | 0000 1100 | 38 |
+| 0011 11 | 24 | 0000 1011 | 29 |
+| 0011 10 | 36 | 0000 1010 | 45 |
+| 0011 01 | 3 | 0000 1001 | 53 |
+| 0011 00 | 63 | 0000 1000 | 57 |
+| 0010 111 | 5 | 0000 0111 | 30 |
+| 0010 110 | 9 | 0000 0110 | 46 |
+| 0010 101 | 17 | 0000 0101 | 54 |
+| 0010 100 | 33 | 0000 0100 | 58 |
+| 0010 011 | 6 | 0000 0011 1 | 31 |
+| 0010 010 | 10 | 0000 0011 0 | 47 |
+| 0010 001 | 18 | 0000 0010 1 | 55 |
+| 0010 000 | 34 | 0000 0010 0 | 59 |
+| 0001 1111 | 7 | 0000 0001 1 | 27 |
+| 0001 1110 | 11 | 0000 0001 0 | 39 |
+| 0001 1101 | 19 | 0000 0000 1 | 0 (Note) |
+
+The NOTE says the cbp 0 entry shall not be used with 4:2:0 chrominance
+structure.
+
+Table B.10, motion_code, printed p. 128.
+
+| VLC code | motion_code[r][s][t] |
+|----------|----------------------|
+| 0000 0011 001 | -16 |
+| 0000 0011 011 | -15 |
+| 0000 0011 101 | -14 |
+| 0000 0011 111 | -13 |
+| 0000 0100 001 | -12 |
+| 0000 0100 011 | -11 |
+| 0000 0100 11 | -10 |
+| 0000 0101 01 | -9 |
+| 0000 0101 11 | -8 |
+| 0000 0111 | -7 |
+| 0000 1001 | -6 |
+| 0000 1011 | -5 |
+| 0000 111 | -4 |
+| 0001 1 | -3 |
+| 0011 | -2 |
+| 011 | -1 |
+| 1 | 0 |
+| 010 | 1 |
+| 0010 | 2 |
+| 0001 0 | 3 |
+| 0000 110 | 4 |
+| 0000 1010 | 5 |
+| 0000 1000 | 6 |
+| 0000 0110 | 7 |
+| 0000 0101 10 | 8 |
+| 0000 0101 00 | 9 |
+| 0000 0100 10 | 10 |
+| 0000 0100 010 | 11 |
+| 0000 0100 000 | 12 |
+| 0000 0011 110 | 13 |
+| 0000 0011 100 | 14 |
+| 0000 0011 010 | 15 |
+| 0000 0011 000 | 16 |
+
+Table B.11, dmvector[t], printed p. 129.
+
+| Code | Value |
+|------|-------|
+| 11 | -1 |
+| 0 | 0 |
+| 10 | 1 |
+
+Table B.12, dct_dc_size_luminance, printed p. 129.
+
+| VLC code | dct_dc_size_luminance |
+|----------|-----------------------|
+| 100 | 0 |
+| 00 | 1 |
+| 01 | 2 |
+| 101 | 3 |
+| 110 | 4 |
+| 1110 | 5 |
+| 1111 0 | 6 |
+| 1111 10 | 7 |
+| 1111 110 | 8 |
+| 1111 1110 | 9 |
+| 1111 1111 0 | 10 |
+| 1111 1111 1 | 11 |
+
+Table B.13, dct_dc_size_chrominance, printed p. 129.
+
+| VLC code | dct_dc_size_chrominance |
+|----------|-------------------------|
+| 00 | 0 |
+| 01 | 1 |
+| 10 | 2 |
+| 110 | 3 |
+| 1110 | 4 |
+| 1111 0 | 5 |
+| 1111 10 | 6 |
+| 1111 110 | 7 |
+| 1111 1110 | 8 |
+| 1111 1111 0 | 9 |
+| 1111 1111 10 | 10 |
+| 1111 1111 11 | 11 |
+
+Table B.14, DCT coefficients Table zero, printed pp. 130 to 133. The columns
+are the VLC code, the run and the level magnitude, and s is the sign bit that
+follows. Note 1, printed p. 133, says s denotes the sign of the level, 0 for
+positive and 1 for negative. Note 2 says End of Block shall not be the only
+code of the block. Note 3 says the code '1 s' shall be used for the first (DC)
+coefficient in the block. Note 4 says the code '11 s' shall be used for all
+other coefficients. Those two entries share the run and level columns and are
+distinguished by position in the block, not by prefix.
+
+| VLC code | Run | Level |
+|----------|-----|-------|
+| 10 (Note 2) | End of Block | |
+| 1 s (Note 3) | 0 | 1 |
+| 11 s (Note 4) | 0 | 1 |
+| 011 s | 1 | 1 |
+| 0100 s | 0 | 2 |
+| 0101 s | 2 | 1 |
+| 0010 1 s | 0 | 3 |
+| 0011 1 s | 3 | 1 |
+| 0011 0 s | 4 | 1 |
+| 0001 10 s | 1 | 2 |
+| 0001 11 s | 5 | 1 |
+| 0001 01 s | 6 | 1 |
+| 0001 00 s | 7 | 1 |
+| 0000 110 s | 0 | 4 |
+| 0000 100 s | 2 | 2 |
+| 0000 111 s | 8 | 1 |
+| 0000 101 s | 9 | 1 |
+| 0000 01 | Escape | |
+| 0010 0110 s | 0 | 5 |
+| 0010 0001 s | 0 | 6 |
+| 0010 0101 s | 1 | 3 |
+| 0010 0100 s | 3 | 2 |
+| 0010 0111 s | 10 | 1 |
+| 0010 0011 s | 11 | 1 |
+| 0010 0010 s | 12 | 1 |
+| 0010 0000 s | 13 | 1 |
+| 0000 0010 10 s | 0 | 7 |
+| 0000 0011 00 s | 1 | 4 |
+| 0000 0010 11 s | 2 | 3 |
+| 0000 0011 11 s | 4 | 2 |
+| 0000 0010 01 s | 5 | 2 |
+| 0000 0011 10 s | 14 | 1 |
+| 0000 0011 01 s | 15 | 1 |
+| 0000 0010 00 s | 16 | 1 |
+| 0000 0001 1101 s | 0 | 8 |
+| 0000 0001 1000 s | 0 | 9 |
+| 0000 0001 0011 s | 0 | 10 |
+| 0000 0001 0000 s | 0 | 11 |
+| 0000 0001 1011 s | 1 | 5 |
+| 0000 0001 0100 s | 2 | 4 |
+| 0000 0001 1100 s | 3 | 3 |
+| 0000 0001 0010 s | 4 | 3 |
+| 0000 0001 1110 s | 6 | 2 |
+| 0000 0001 0101 s | 7 | 2 |
+| 0000 0001 0001 s | 8 | 2 |
+| 0000 0001 1111 s | 17 | 1 |
+| 0000 0001 1010 s | 18 | 1 |
+| 0000 0001 1001 s | 19 | 1 |
+| 0000 0001 0111 s | 20 | 1 |
+| 0000 0001 0110 s | 21 | 1 |
+| 0000 0000 1101 0 s | 0 | 12 |
+| 0000 0000 1100 1 s | 0 | 13 |
+| 0000 0000 1100 0 s | 0 | 14 |
+| 0000 0000 1011 1 s | 0 | 15 |
+| 0000 0000 1011 0 s | 1 | 6 |
+| 0000 0000 1010 1 s | 1 | 7 |
+| 0000 0000 1010 0 s | 2 | 5 |
+| 0000 0000 1001 1 s | 3 | 4 |
+| 0000 0000 1001 0 s | 5 | 3 |
+| 0000 0000 1000 1 s | 9 | 2 |
+| 0000 0000 1000 0 s | 10 | 2 |
+| 0000 0000 1111 1 s | 22 | 1 |
+| 0000 0000 1111 0 s | 23 | 1 |
+| 0000 0000 1110 1 s | 24 | 1 |
+| 0000 0000 1110 0 s | 25 | 1 |
+| 0000 0000 1101 1 s | 26 | 1 |
+| 0000 0000 0111 11 s | 0 | 16 |
+| 0000 0000 0111 10 s | 0 | 17 |
+| 0000 0000 0111 01 s | 0 | 18 |
+| 0000 0000 0111 00 s | 0 | 19 |
+| 0000 0000 0110 11 s | 0 | 20 |
+| 0000 0000 0110 10 s | 0 | 21 |
+| 0000 0000 0110 01 s | 0 | 22 |
+| 0000 0000 0110 00 s | 0 | 23 |
+| 0000 0000 0101 11 s | 0 | 24 |
+| 0000 0000 0101 10 s | 0 | 25 |
+| 0000 0000 0101 01 s | 0 | 26 |
+| 0000 0000 0101 00 s | 0 | 27 |
+| 0000 0000 0100 11 s | 0 | 28 |
+| 0000 0000 0100 10 s | 0 | 29 |
+| 0000 0000 0100 01 s | 0 | 30 |
+| 0000 0000 0100 00 s | 0 | 31 |
+| 0000 0000 0011 000 s | 0 | 32 |
+| 0000 0000 0010 111 s | 0 | 33 |
+| 0000 0000 0010 110 s | 0 | 34 |
+| 0000 0000 0010 101 s | 0 | 35 |
+| 0000 0000 0010 100 s | 0 | 36 |
+| 0000 0000 0010 011 s | 0 | 37 |
+| 0000 0000 0010 010 s | 0 | 38 |
+| 0000 0000 0010 001 s | 0 | 39 |
+| 0000 0000 0010 000 s | 0 | 40 |
+| 0000 0000 0011 111 s | 1 | 8 |
+| 0000 0000 0011 110 s | 1 | 9 |
+| 0000 0000 0011 101 s | 1 | 10 |
+| 0000 0000 0011 100 s | 1 | 11 |
+| 0000 0000 0011 011 s | 1 | 12 |
+| 0000 0000 0011 010 s | 1 | 13 |
+| 0000 0000 0011 001 s | 1 | 14 |
+| 0000 0000 0001 0011 s | 1 | 15 |
+| 0000 0000 0001 0010 s | 1 | 16 |
+| 0000 0000 0001 0001 s | 1 | 17 |
+| 0000 0000 0001 0000 s | 1 | 18 |
+| 0000 0000 0001 0100 s | 6 | 3 |
+| 0000 0000 0001 1010 s | 11 | 2 |
+| 0000 0000 0001 1001 s | 12 | 2 |
+| 0000 0000 0001 1000 s | 13 | 2 |
+| 0000 0000 0001 0111 s | 14 | 2 |
+| 0000 0000 0001 0110 s | 15 | 2 |
+| 0000 0000 0001 0101 s | 16 | 2 |
+| 0000 0000 0001 1111 s | 27 | 1 |
+| 0000 0000 0001 1110 s | 28 | 1 |
+| 0000 0000 0001 1101 s | 29 | 1 |
+| 0000 0000 0001 1100 s | 30 | 1 |
+| 0000 0000 0001 1011 s | 31 | 1 |
+
+Table B.15, DCT coefficients Table one, printed pp. 134 to 137. Note 1 and
+Note 2 of that table say the same two things as Table B.14's Notes 1 and 2.
+This table has no Notes 3 and 4.
+
+| VLC code | Run | Level |
+|----------|-----|-------|
+| 0110 (Note 2) | End of Block | |
+| 10s | 0 | 1 |
+| 010 s | 1 | 1 |
+| 110 s | 0 | 2 |
+| 0010 1 s | 2 | 1 |
+| 0111 s | 0 | 3 |
+| 0011 1 s | 3 | 1 |
+| 0001 10 s | 4 | 1 |
+| 0011 0 s | 1 | 2 |
+| 0001 11 s | 5 | 1 |
+| 0000 110 s | 6 | 1 |
+| 0000 100 s | 7 | 1 |
+| 1110 0 s | 0 | 4 |
+| 0000 111 s | 2 | 2 |
+| 0000 101 s | 8 | 1 |
+| 1111 000 s | 9 | 1 |
+| 0000 01 | Escape | |
+| 1110 1 s | 0 | 5 |
+| 0001 01 s | 0 | 6 |
+| 1111 001 s | 1 | 3 |
+| 0010 0110 s | 3 | 2 |
+| 1111 010 s | 10 | 1 |
+| 0010 0001 s | 11 | 1 |
+| 0010 0101 s | 12 | 1 |
+| 0010 0100 s | 13 | 1 |
+| 0001 00 s | 0 | 7 |
+| 0010 0111 s | 1 | 4 |
+| 1111 1100 s | 2 | 3 |
+| 1111 1101 s | 4 | 2 |
+| 0000 0010 0 s | 5 | 2 |
+| 0000 0010 1 s | 14 | 1 |
+| 0000 0011 1 s | 15 | 1 |
+| 0000 0011 01 s | 16 | 1 |
+| 1111 011 s | 0 | 8 |
+| 1111 100 s | 0 | 9 |
+| 0010 0011 s | 0 | 10 |
+| 0010 0010 s | 0 | 11 |
+| 0010 0000 s | 1 | 5 |
+| 0000 0011 00 s | 2 | 4 |
+| 0000 0001 1100 s | 3 | 3 |
+| 0000 0001 0010 s | 4 | 3 |
+| 0000 0001 1110 s | 6 | 2 |
+| 0000 0001 0101 s | 7 | 2 |
+| 0000 0001 0001 s | 8 | 2 |
+| 0000 0001 1111 s | 17 | 1 |
+| 0000 0001 1010 s | 18 | 1 |
+| 0000 0001 1001 s | 19 | 1 |
+| 0000 0001 0111 s | 20 | 1 |
+| 0000 0001 0110 s | 21 | 1 |
+| 1111 1010 s | 0 | 12 |
+| 1111 1011 s | 0 | 13 |
+| 1111 1110 s | 0 | 14 |
+| 1111 1111 s | 0 | 15 |
+| 0000 0000 1011 0 s | 1 | 6 |
+| 0000 0000 1010 1 s | 1 | 7 |
+| 0000 0000 1010 0 s | 2 | 5 |
+| 0000 0000 1001 1 s | 3 | 4 |
+| 0000 0000 1001 0 s | 5 | 3 |
+| 0000 0000 1000 1 s | 9 | 2 |
+| 0000 0000 1000 0 s | 10 | 2 |
+| 0000 0000 1111 1 s | 22 | 1 |
+| 0000 0000 1111 0 s | 23 | 1 |
+| 0000 0000 1110 1 s | 24 | 1 |
+| 0000 0000 1110 0 s | 25 | 1 |
+| 0000 0000 1101 1 s | 26 | 1 |
+| 0000 0000 0111 11 s | 0 | 16 |
+| 0000 0000 0111 10 s | 0 | 17 |
+| 0000 0000 0111 01 s | 0 | 18 |
+| 0000 0000 0111 00 s | 0 | 19 |
+| 0000 0000 0110 11 s | 0 | 20 |
+| 0000 0000 0110 10 s | 0 | 21 |
+| 0000 0000 0110 01 s | 0 | 22 |
+| 0000 0000 0110 00 s | 0 | 23 |
+| 0000 0000 0101 11 s | 0 | 24 |
+| 0000 0000 0101 10 s | 0 | 25 |
+| 0000 0000 0101 01 s | 0 | 26 |
+| 0000 0000 0101 00 s | 0 | 27 |
+| 0000 0000 0100 11 s | 0 | 28 |
+| 0000 0000 0100 10 s | 0 | 29 |
+| 0000 0000 0100 01 s | 0 | 30 |
+| 0000 0000 0100 00 s | 0 | 31 |
+| 0000 0000 0011 000 s | 0 | 32 |
+| 0000 0000 0010 111 s | 0 | 33 |
+| 0000 0000 0010 110 s | 0 | 34 |
+| 0000 0000 0010 101 s | 0 | 35 |
+| 0000 0000 0010 100 s | 0 | 36 |
+| 0000 0000 0010 011 s | 0 | 37 |
+| 0000 0000 0010 010 s | 0 | 38 |
+| 0000 0000 0010 001 s | 0 | 39 |
+| 0000 0000 0010 000 s | 0 | 40 |
+| 0000 0000 0011 111 s | 1 | 8 |
+| 0000 0000 0011 110 s | 1 | 9 |
+| 0000 0000 0011 101 s | 1 | 10 |
+| 0000 0000 0011 100 s | 1 | 11 |
+| 0000 0000 0011 011 s | 1 | 12 |
+| 0000 0000 0011 010 s | 1 | 13 |
+| 0000 0000 0011 001 s | 1 | 14 |
+| 0000 0000 0001 0011 s | 1 | 15 |
+| 0000 0000 0001 0010 s | 1 | 16 |
+| 0000 0000 0001 0001 s | 1 | 17 |
+| 0000 0000 0001 0000 s | 1 | 18 |
+| 0000 0000 0001 0100 s | 6 | 3 |
+| 0000 0000 0001 1010 s | 11 | 2 |
+| 0000 0000 0001 1001 s | 12 | 2 |
+| 0000 0000 0001 1000 s | 13 | 2 |
+| 0000 0000 0001 0111 s | 14 | 2 |
+| 0000 0000 0001 0110 s | 15 | 2 |
+| 0000 0000 0001 0101 s | 16 | 2 |
+| 0000 0000 0001 1111 s | 27 | 1 |
+| 0000 0000 0001 1110 s | 28 | 1 |
+| 0000 0000 0001 1101 s | 29 | 1 |
+| 0000 0000 0001 1100 s | 30 | 1 |
+| 0000 0000 0001 1011 s | 31 | 1 |
+
+### Clause 7.3, the inverse scans, H.262 (02/2000)
+
+Printed p. 64, with Figures 7-2 and 7-3 on printed p. 65. The one-dimensional
+QFS[n] becomes the two-dimensional
+QF[v][u] by `QF[v][u] = QFS[scan[alternate_scan][v][u]]`, with alternate_scan
+from the picture coding extension. Figure 7-2 is scan[0], the zigzag, and
+Figure 7-3 is scan[1], the alternate. Both matrices follow, transcribed from
+the printed figures, with v the row and u the column.
+
+```text
+Figure 7-2, scan[0][v][u], alternate_scan 0
+        u=0   1   2   3   4   5   6   7
+ v=0      0   1   5   6  14  15  27  28
+ v=1      2   4   7  13  16  26  29  42
+ v=2      3   8  12  17  25  30  41  43
+ v=3      9  11  18  24  31  40  44  53
+ v=4     10  19  23  32  39  45  52  54
+ v=5     20  22  33  38  46  51  55  60
+ v=6     21  34  37  47  50  56  59  61
+ v=7     35  36  48  49  57  58  62  63
+
+Figure 7-3, scan[1][v][u], alternate_scan 1
+        u=0   1   2   3   4   5   6   7
+ v=0      0   4   6  20  22  36  38  52
+ v=1      1   5   7  21  23  37  39  53
+ v=2      2   8  19  24  34  40  50  54
+ v=3      3   9  18  25  35  41  51  55
+ v=4     10  17  26  30  42  46  56  60
+ v=5     11  16  27  31  43  47  57  61
+ v=6     12  15  28  32  44  48  58  62
+ v=7     13  14  29  33  45  49  59  63
+```
+
+7.3.1, Inverse scan for matrix download, printed p. 65, transcribed. A
+downloaded matrix is carried in a scan order that is converted to the two
+dimensional matrix of the inverse quantiser "in an identical manner to that
+used for coefficients", and "For matrix download the scan defined by Figure
+7-2 (i.e. scan[0][v][u]) shall always be used", whatever alternate_scan says.
+With W[w][v][u] the weighting matrix of 7.4.2.1 and W'[w][n] the matrix as
+the bitstream carries it:
+
+```text
+7.3.1 matrix download, printed p. 65
+  for (v = 0; v < 8; v++)
+      for (u = 0; u < 8; u++)
+          W[w][v][u] = W'[w][scan[0][v][u]]
+```
+
+So bitstream entry 2 is W[1][0], because Figure 7-2's scan[0][1][0] is 2, and
+a decoder that stores the entries in bitstream order as raster order puts it
+at W[0][2].
+
+### Inverse quantisation and mismatch control, H.262 7.4
+
+Facts, transcribed from the source.
+
+- Intra DC, 7.4.1: `F''[0][0] = intra_dc_mult * QF[0][0]`. Table 7-4 maps the
+  2-bit `intra_dc_precision` field values 0, 1, 2, 3 (bits of DC precision 8,
+  9, 10, 11) to `intra_dc_mult` 8, 4, 2, 1. The DC escapes only the weighting
+  matrix and the quantiser scale. Saturation and mismatch control are one
+  common loop in the 7.4.5 summary pseudocode over all 64 coefficients, the DC
+  included.
+- Every other coefficient, 7.4.2.3:
+  `F''[v][u] = ((2 * QF[v][u] + k) * W[w][v][u] * quantiser_scale) / 32`, where `k`
+  is 0 for intra blocks and `Sign(QF[v][u])` for non-intra blocks, and `/` truncates
+  toward zero.
+- `quantiser_scale` comes from Table 7-6. With `q_scale_type` 0 it is
+  `2 * quantiser_scale_code`. With `q_scale_type` 1 it is the non-linear table,
+  1 to 112.
+- With 4:2:0, Table 7-5 selects `w` 0 for intra and 1 for non-intra, luminance and
+  chrominance alike.
+- Saturation, 7.4.3, clamps to the range [-2048, 2047], asymmetric.
+- Mismatch control, 7.4.4 and 7.4.5: sum all 64 saturated coefficients F', the
+  DC included. If the sum
+  is even, correct exactly one coefficient, F[7][7], which is coefficient 63 in
+  scan order: subtract 1 if F'[7][7] is odd, add 1 if it is even, so the least
+  significant bit toggles. The source notes this differs from ISO/IEC 11172-2's
+  method, quoted in 18 words: "the method of achieving mismatch control in this
+  Specification is different to that employed by ISO/IEC 11172-2".
+- Defaults, 6.3.11: every matrix resets to its default at each sequence header.
+  The default non-intra matrix is all 16. The default intra matrix, printed
+  p. 51, is:
+
+  ```text
+     8 16 19 22 26 27 29 34
+    16 16 22 24 27 29 34 37
+    19 22 26 27 29 34 34 38
+    22 22 26 27 29 34 37 40
+    22 26 27 29 32 35 40 48
+    26 27 29 32 35 40 48 58
+    26 27 29 34 38 46 56 69
+    27 29 35 38 46 56 69 83
+  ```
+
+Fixture expectations, each worked by hand here and re-checked by independent
+arithmetic, for `tests/mpeg2_quant.rs` (AC1).
+
+| Trigger | Expected | Rejects |
+|---------|----------|---------|
+| Intra DC, `intra_dc_precision` 0 (8 bits), QF[0][0] = 100 | 800. Field 3 (11 bits): 100. Field 1 (9 bits): 400 | Weighting the DC by W or `quantiser_scale`, dividing by `intra_dc_mult` instead of multiplying, reading Table 7-4's field values as bit counts. 800 lies inside the clamp range, so this row cannot itself expose a saturation or parity bypass |
+| Intra block, DC only, `intra_dc_precision` 3 (11 bits), QF[0][0] = 1, no AC coded | F'[0][0] = 1, sum of all 64 F' = 1, odd, no correction, F[7][7] stays 0 | Excluding the DC from the parity sum, which makes the sum 0, even, and toggles the even F'[7][7] to 1, wrongly altering a valid block |
+| Non-intra, W = 16, `q_scale_type` 0, code 2 (qs 4), QF = -1 | ((2·-1) + -1)·16·4 = -192, /32 = -6 exactly | A missing sign term, which would give -4 |
+| Intra AC, W[0][1] = 19, `q_scale_type` 0, code 1 (qs 2), QF = -1 | (2·-1 + 0)·19·2 = -76, /32 = -2 (truncation toward zero) | Implementing the division as an arithmetic shift, which truncates toward minus infinity and gives -3 |
+| Non-intra, W[7][7] = 83, qs 62, QF = 26 | (52 + 1)·83·62 = 53·83·62 = 272738, /32 = 8523.0625, truncates to 8523, saturates to 2047. QF = -26 gives -272738/32, truncates toward zero to -8523, saturates to -2048 | A symmetric ±2047 bound. Because QF 26 is already in range and 8523 saturates either way, this row cannot separate rounding before saturation or clamping QF before the division |
+| Non-intra, only coefficient 63 coded, W = 16, qs 4, QF[63] = 2 | (4 + 1)·16·4 = 320, /32 = 10. Sum 10, even, F'[63] even, so F[63] = 11 | Mismatch on the wrong coefficient, correction when the sum is odd, subtracting from an even F'[63] |
+| Intra block, `q_scale_type` 1, code 1 (qs 1), DC QF = 0 at `intra_dc_precision` 0, AC QF = 1 at W[0][1] = 19 and AC QF = 1 at W[7][7] = 83 | F'[0][1] = 38/32 = 1, F'[7][7] = 166/32 = 5, sum 6 with the DC 0 included, even, F'[7][7] odd, so F[7][7] = 4, DC stays 0 | The ISO/IEC 11172-2 form, which would add 1 and give 6, correction applied to the DC, no correction at all |
+| Non-intra, `q_scale_type` 1, code 26 (qs 72), W = 16, QF = 1 | (2 + 1)·16·72 = 3456, /32 = 108 | Reading the non-linear table as `2 * code`, qs 52, which gives 78 |
+
+### The IDCT, H.262 7.5 and Annex A
+
+Annex A is normative. The mathematical real-number IDCT is
+`f(x,y) = (2/N) * sum(C(u)C(v)F(u,v)cos((2x+1)u*pi/2N)cos((2y+1)v*pi/2N))` over
+u and v, with C = 1/sqrt(2) at index 0 and 1 otherwise. At N = 8 the whole scale
+is one quarter, and the transform is separable. The integer form rounds to
+nearest with halves away from zero and no clamping, and the saturated form
+clamps to [-256, 255]. A decoder's `f[y][x]` may be any approximation that
+meets four requirements: output always within [-256, 255], conformance to
+IEEE Std 1180-1990, the bounded-input rule (when all rounded outputs sit in
+[-384, 383], outputs above 256 become 255, below -257 become -256, and inside
+[-257, 256] the error against the saturated form stays at most 2), and the
+4096-block DC test with peak error at most 1.
+
+The operator decision in the plan, an `f64` separable IDCT written from this
+definition and rounded once, rounds each output value once after both one-dimensional
+passes, then saturates once. It is not a rounding per pass.
+
+Fixture expectations for `tests/mpeg2_idct.rs` (AC5). These rows exercise the
+transform helper on raw inputs. Mismatch control and saturation act on
+coefficients before the IDCT, so no row below involves them unless it says so,
+and the stress inputs outside the decoder coefficient range of [-2048, 2047]
+are helper-only, never post-reconstruction decoder blocks.
+
+| Trigger | Expected | Rejects |
+|---------|----------|---------|
+| DC only, F(0,0) = 1024 | 1024/8 = 128.0 in all 64 positions | A wrong normalization, such as 1024 or 16 |
+| Single AC, F(1,0) = 8, all rows equal | With the C(0) factor: sqrt(2)·cos((2x+1)·pi/16) = 1.3870398453, 1.1758756024, 0.7856949584, 0.2758993793 and symmetric negatives, rounding to 1, 1, 1, 0, 0, -1, -1, -1 | Omitting C(0), which gives 2·cos((2x+1)·pi/16) and the row 2, 2, 1, 0, 0, -1, -2, -2, truncation toward zero, a fast IDCT adopted without the Annex A test. This row does not separate once-only rounding from rounding after each pass |
+| Single AC, F(1,0) = 3, all rows equal | 3·sqrt(2)/8·cos((2x+1)·pi/16) = 0.5201399, 0.4409534, 0.2946356, 0.1034623 and symmetric negatives, rounding to 1, 0, 0, 0, 0, 0, 0, -1 | Rounding after each pass, which rounds the first-pass intermediate to 1 and then yields at most 0.354 in every position, zeroing both edges |
+| DC only, F(0,0) = 4096, a raw helper stress input outside the decoder coefficient range, taken before any mismatch control | Rounded value 512, output 255. F(0,0) = -4096 gives -256 | Clamping at ±256, an output range of [-255, 255] |
+| DC only, F(0,0) = 2047 and -2048, raw transform-helper inputs within the reconstructed coefficient range, before mismatch control | 2047/8 = 255.875, rounds to 256, saturates to 255. -2048/8 = -256, stays -256 | Leaving the rounded 256 unsaturated, an output range of [-255, 255] |
+| Annex A requirement 4 | The 4096 blocks, DC = i - 2048 for i in 0..4096 and F[7][7] = 1 on even DC, peak error at most 1 against the saturated form | A peak-error limit quoted from IEEE 1180's statistics rather than this block set |
+
+### Half-sample prediction, H.262 7.6.4
+
+Motion vectors are in half-sample units. `int_vec[t] = vector DIV 2`, toward
+minus infinity, and `half_flag[t]` is set when the component is odd. The source
+says of the half samples, in 12 words: "These half-samples are calculated by simple
+linear interpolation from the actual samples." The averages use `//`, the
+round-to-nearest halves-away-from-zero operator of 4.1: horizontal is
+`(left + right) // 2`, vertical is `(top + bottom) // 2`, and both is the four
+full samples summed, `// 4`, not two interpolated half samples averaged. The
+forward and backward combination in B pictures, 7.6.7.1, and the dual-prime
+combination, 7.6.7.4, are both `(a + b) // 2`. H.262 (02/2000) carries no
+rounding-control bit, the operator carries the whole rule. The final add, 7.6.8,
+sums prediction and coefficient data and saturates to 0..255.
+
+Fixture expectations for `tests/mpeg2_motion.rs` (AC3), on unsigned 8-bit
+reference samples.
+
+| Trigger | Expected | Rejects |
+|---------|----------|---------|
+| Horizontal half, reference 10 and 21 | (10 + 21) // 2 = 15.5, away from zero, 16 | Truncating division, which gives 15 |
+| Vertical half, reference 10 and 30 | 20, the sum is even and both operators agree | Nothing, a sanity row against silent asymmetry |
+| Both, reference rows 10, 20, 30, 35 | (10 + 20 + 30 + 35) // 4 = 95 // 4 = 23.75, 24 | Truncation, which gives 23. The nested two-tap route agrees here: R((10+20)/2) = 15 and R((30+35)/2) = 33, then R(48/2) = 24, the same gold, so this row does not separate the two routes |
+| Both, reference rows 10, 11, 10, 10 | R(41/4) = 10.25, 10 | The nested route: R((10+11)/2) = 11 and R((10+10)/2) = 10, then R((11+10)/2) = R(10.5) = 11. With floor DIV made explicit, ((10+11+1) DIV 2 + (10+10+1) DIV 2 + 1) DIV 2 = 11 against (41+2) DIV 4 = 10 |
+| B-picture combination, 10 and 21 | 16, the same `//` operator | A separate rounding rule invented for the combination |
+
+For unsigned samples the MPEG-1 `(a + b + 1) >> 1` idiom happens to agree with
+`//` on two-tap averages, and an unsigned four-tap `(sum + 2) >> 2` is
+algebraically identical to nearest-quarter rounding with halves away from zero,
+so no row above separates the two standards on unsigned input. The genuine
+separation is the operator's behaviour on negative sums, which 8-bit unsigned
+samples cannot reach. The implementer should import the operator, not the
+idiom.
+
+### Clause 7.6, motion compensation, H.262 (02/2000), in full
+
+The half-sample rounding above is 7.6.4's. The rest of the clause follows,
+transcribed for the prediction slices.
+
+- 7.6, printed pp. 69 to 70. Predictions are formed from previously decoded
+  pictures and combined with coefficient data. Intra macroblocks form no
+  prediction, so p[y][x] is zero, and the final saturation still removes
+  negative values from f[y][x]. An uncoded block or a skipped macroblock has
+  f[y][x] zero, so the decoded samples are the prediction.
+- 7.6.1, printed p. 70. Field prediction and frame prediction are the two
+  major modes. Within a field picture all predictions are field predictions.
+  A frame picture selects field or frame prediction per macroblock. 16x8
+  motion compensation uses two motion vectors per macroblock, the first for
+  the upper 16x8 region and the second for the lower, and shall only be used
+  with field pictures. Dual prime encodes one motion vector and a small
+  differential, derives a prediction from two reference fields, and shall only
+  be used in P-pictures where no B-pictures lie between the predicted and the
+  reference fields or frames.
+- 7.6.2.1, printed pp. 70 to 72. In P-pictures field prediction uses the two
+  most recently decoded reference fields, one top and one bottom. Predicting
+  the second field picture of a coded frame uses the most recent reference
+  field, which is the first field picture of the same frame, and the earlier
+  reference field beside it. Field prediction in B-pictures uses the two
+  fields of the two most recently reconstructed reference frames.
+- 7.6.2.2, printed p. 73. Frame prediction in P-pictures uses the most
+  recently reconstructed reference frame. In B-pictures it uses the two most
+  recently reconstructed reference frames.
+- 7.6.3, printed p. 73. The decoder keeps four motion vector predictors
+  PMV[r][s][t]. Table 7-7 gives the indices: r 0 is the first motion vector of
+  the macroblock and r 1 the second, s 0 forward and s 1 backward, t 0
+  horizontal and t 1 vertical. r also takes 2 and 3 for the derived dual-prime
+  vectors, which have no predictors.
+- 7.6.3.1, printed p. 74, decodes each component by any process equivalent to
+  the following, and updates the predictor.
+
+  ```text
+  r_size = f_code[s][t] - 1
+  f = 1 << r_size
+  high = (16 * f) - 1
+  low = (-16) * f
+  range = 32 * f
+  if ((f == 1) || (motion_code[r][s][t] == 0))
+      delta = motion_code[r][s][t];
+  else {
+      delta = ((Abs(motion_code[r][s][t]) - 1) * f) + motion_residual[r][s][t] + 1;
+      if (motion_code[r][s][t] < 0) delta = -delta;
+  }
+  prediction = PMV[r][s][t];
+  if ((mv_format == field) && (t == 1) && (picture_structure == Frame picture))
+      prediction = PMV[r][s][t] DIV 2;
+  vector'[r][s][t] = prediction + delta;
+  if (vector'[r][s][t] < low)  vector'[r][s][t] = vector'[r][s][t] + range;
+  if (vector'[r][s][t] > high) vector'[r][s][t] = vector'[r][s][t] - range;
+  if ((mv_format == field) && (t == 1) && (picture_structure == Frame picture))
+      PMV[r][s][t] = vector'[r][s][t] * 2;
+  else
+      PMV[r][s][t] = vector'[r][s][t];
+  ```
+
+  The bitstream shall keep delta, vector'[r][s][t] and the updated PMV[r][s][t]
+  in [low:high]. The DIV is 4.1's division toward minus infinity.
+- 7.6.3.2, printed p. 74, with Table 7-8, printed p. 75. In frame pictures
+  the vertical component of a field motion vector is restricted to half the
+  range its f_code supports, so the doubled predictor stays usable for a later
+  frame vector. Table 7-8 gives, for f_code 1 to 9, the vertical field vector
+  ranges in frame pictures [-4 : +3.5] to [-1024 : +1023.5] and every other
+  case [-8 : +7.5] to [-2048 : +2047.5]. f_code 0 is forbidden, 10 to 14 are
+  reserved, and 15 is "Used when a particular f_code[s][t] will not be used".
+- 7.6.3.3, printed pp. 74 to 75, with Table 7-9, printed p. 75, updating the
+  predictors in frame pictures once every vector of the macroblock is decoded.
+  Frame-based intra, frame_motion_type absent: PMV[1][0][1:0] = PMV[0][0][1:0],
+  and with concealment_motion_vectors zero every predictor is set to zero.
+  Frame-based forward and backward: PMV[1][0] = PMV[0][0] and PMV[1][1] =
+  PMV[0][1]. Frame-based forward only: PMV[1][0] = PMV[0][0]. Frame-based
+  backward only: PMV[1][1] = PMV[0][1]. Frame-based with neither, which only
+  occurs in a P-picture: every predictor is set to zero. Field-based with any
+  direction: none. Dual prime, forward only: PMV[1][0] = PMV[0][0].
+- 7.6.3.4, printed p. 76. Every predictor resets to zero at the start of each
+  slice, whenever an intra macroblock without concealment motion vectors is
+  decoded, in a P-picture when a non-intra macroblock with
+  macroblock_motion_forward zero is decoded, and in a P-picture when a
+  macroblock is skipped. A B-picture therefore resets only at a slice start and
+  at an intra macroblock without concealment vectors.
+- 7.6.3.5, printed p. 76. In a P-frame picture a macroblock with
+  macroblock_motion_forward and macroblock_intra both zero predicts
+  Frame-based with the zero frame vector, and the predictors reset.
+- 6.3.17, printed p. 57, the skipped macroblock rule for B-pictures: there
+  shall be no skipped macroblocks immediately following a macroblock in which
+  macroblock_intra is one. The syntax does not allow the first or the last
+  macroblock of a slice to be skipped.
+- 6.3.10, printed p. 48, the f_code rules by picture type: in an I-picture
+  without concealment vectors every f_code[s][t] shall be 15, and in an I- or
+  P-picture f_code[1][t] shall be 15. The clause sets no rule for a B-picture,
+  so a B-picture that predicts in one direction alone may carry 15 for the
+  other, which Table 7-8's "not used" row allows.
+- 7.6.3.6, printed pp. 76 to 77, dual prime additional arithmetic. dmvector[t]
+  takes only -1, 0 or +1. m[parity_ref][parity_pred] is the field distance of
+  Table 7-11, printed p. 77: for picture_structure 11 (frame) with
+  top_field_first 1, m[1][0] is 1 and m[0][1] is 3, with top_field_first 0,
+  m[1][0] is 3 and m[0][1] is 1. For picture_structure 01 (top field), m[1][0]
+  is 1. For picture_structure 10 (bottom field), m[0][1] is 1.
+  e[parity_ref][parity_pred] is the vertical shift adjustment of Table 7-12,
+  printed p. 78: e[0][1] is +1 and e[1][0] is -1. The opposite-parity vector
+  is
+
+  ```text
+  vector'[r][0][0] = ((vector'[0][0][0] * m[parity_ref][parity_pred]) // 2) + dmvector[0];
+  vector'[r][0][1] = ((vector'[0][0][1] * m[parity_ref][parity_pred]) // 2)
+                     + e[parity_ref][parity_pred] + dmvector[1];
+  ```
+
+  A field picture needs one such vector, r = 2. A frame picture needs two, the
+  top field using r = 2 and the bottom field r = 3. The same-parity prediction
+  uses the encoded vector'[0][0][1:0] in both cases.
+- 7.6.3.7, printed p. 78, scales the vectors for chrominance. 4:2:0 halves
+  both components with the truncating `/` of 4.1. 4:2:2 halves only the
+  horizontal. 4:4:4 leaves both unchanged.
+- 7.6.4, printed pp. 79 to 80, forming predictions, transcribed in the
+  half-sample subsection above with its int_vec and half_flag formation:
+  `int_vec[t] = vector[r][s][t] DIV 2` toward minus infinity, `half_flag[t]`
+  set when the component is odd. motion_vertical_field_select 0 reads the top
+  reference field and 1 the bottom.
+- 7.6.5, printed pp. 80 to 81, the motion vectors each prediction mode carries,
+  in bitstream order. Table 7-13, field pictures: Field-based intra with
+  concealment carries vector'[0][0][1:0] for concealment only, Field-based
+  forward carries vector'[0][0][1:0], Field-based backward vector'[0][1][1:0],
+  Field-based with both flags both, Field-based with neither flag carries the
+  (0, 0) vector of 7.6.3.5. 16x8 MC carries vector'[0][0] and vector'[1][0]
+  forward for the upper and lower regions and vector'[0][1] and vector'[1][1]
+  backward when macroblock_motion_backward is set. Dual prime carries
+  vector'[0][0][1:0] and derives vector'[2][0][1:0]. Table 7-14, frame
+  pictures: Frame-based as the field rows with the whole frame, Field-based in
+  a frame picture carries vector'[0][0] and vector'[1][0] for the top and
+  bottom fields forward and vector'[0][1] and vector'[1][1] backward, and Dual
+  prime carries vector'[0][0][1:0] once and derives vector'[2][0] for the top
+  field and vector'[3][0] for the bottom.
+- 7.6.6, printed p. 81, skipped macroblocks. A skipped macroblock is one for
+  which no data is encoded, part of a coded slice, and the decoder forms a
+  prediction for it and uses it as the decoded samples. Except at the start of
+  a slice, macroblock_address - previous_macroblock_address - 1 gives the
+  number skipped. There shall be none in I-pictures outside the scalable
+  cases. P field picture, printed p. 81: predict as if field_motion_type were
+  Field-based, from the field of the same parity, reset the predictors to
+  zero, and use a zero motion vector. P frame picture, printed p. 82: predict
+  as if frame_motion_type were Frame-based, reset the predictors, zero vector.
+  B field picture, printed p. 82: predict as if Field-based from the same
+  parity field, keep the direction of the previous macroblock, leave the
+  predictors alone, and take the vectors from the predictors. B frame picture,
+  printed p. 82: predict as if Frame-based, keep the previous direction, take
+  the vectors from the predictors.
+- 7.6.7, printed pp. 82 to 83, combining. 7.6.7.1, simple frame predictions,
+  averages forward and backward predictions in B-pictures with
+  `(forward + backward) // 2`. 7.6.7.2, simple field predictions, averages the
+  same way. 7.6.7.3, 16x8, forms separate predictions for the upper and lower
+  regions and combines them the same way when both directions are present.
+  7.6.7.4, dual prime, printed p. 83, averages the same-parity and
+  opposite-parity predictions with the same `(a + b) // 2`. The chrominance
+  prediction sizes follow 7.6.7.1 to 7.6.7.4.
+- 7.6.8, printed p. 83, adds prediction and coefficient data:
+  `d[y][x] = f[y][x] + p[y][x]` saturated to 0 to 255.
+- 7.6.3.8, printed p. 78, semantic restriction. The bitstream shall only
+  demand predictions from slices actually encoded in the reference. Under the
+  restricted slice structure this says a reconstructed motion vector shall not
+  refer to samples outside the boundary of the coded picture. The plan's
+  refusal of a vector outside its reference reads this restriction.
+
+#### Field pictures, the rules slice 5 reads
+
+Transcribed from the printed pages for the field picture decode of
+`picture.rs`, beside the 7.6 items above that already cover field pictures.
+
+- 6.1.1.4.1, printed p. 12. Field pictures occur in pairs, one top field
+  followed by one bottom field or one bottom field followed by one top field,
+  and together constitute a coded frame. When the first picture of the coded
+  frame is a P-field picture the second shall also be a P-field picture, and
+  when it is a B-field picture the second shall also be a B-field picture.
+  6.1.1.4, printed p. 12, calls a pair whose first field is an I-picture and
+  whose second is an I- or P-picture a coded I-frame.
+- 6.1.3, printed p. 20. "In field pictures, each picture only contains lines
+  from one of the fields. In this case each block consists of lines taken from
+  successive lines in the picture as illustrated by Figure 6-13." So a field
+  macroblock's blocks are frame organised within the field, and field line l
+  of the top field is frame line 2 l, of the bottom field 2 l + 1, 6.1.1.3.
+- 6.3.5, printed p. 40. With progressive_sequence 1 "the coded video sequence
+  contains only progressive frame-pictures".
+- 6.3.10, printed pp. 49 to 50. In a field picture top_field_first shall be 0,
+  frame_pred_frame_dct shall be 0 and repeat_first_field shall be 0.
+  progressive_frame 1 requires picture_structure Frame. The syntax elements
+  each field picture of a pair may set independently are the four f_codes,
+  intra_dc_precision, concealment_motion_vectors, q_scale_type,
+  intra_vlc_format, alternate_scan, vbv_delay and temporal_reference.
+- 6.3.16, printed p. 55. slice_vertical_position is "the vertical position in
+  macroblock units of the first macroblock in the slice", mb_row =
+  slice_vertical_position - 1 below 2800 lines, so in a field picture it
+  counts the field's macroblock rows, (vertical_size + 31) / 32 of them by
+  6.3.3.
+- 7.6.3.1, printed p. 74, as transcribed above: the halving and doubling of the
+  vertical predictor apply only when picture_structure is Frame picture, so in
+  a field picture every vector and predictor counts the field's lines.
+- Table 7-10, printed p. 76, updating the predictors in field pictures.
+  Field-based intra, field_motion_type absent and assumed Field-based:
+  PMV[1][0][1:0] = PMV[0][0][1:0], and with concealment_motion_vectors zero
+  every predictor is set to zero. Field-based forward and backward: PMV[1][0]
+  = PMV[0][0] and PMV[1][1] = PMV[0][1]. Field-based forward only: PMV[1][0] =
+  PMV[0][0]. Field-based backward only: PMV[1][1] = PMV[0][1]. Field-based with
+  neither, which only occurs in a P-picture: every predictor is set to zero.
+  16 x 8 MC with any direction: none. Dual prime, forward only: PMV[1][0] =
+  PMV[0][0].
+- 7.6.3.5, printed p. 76. In a P-field picture a macroblock with
+  macroblock_motion_forward and macroblock_intra both zero predicts
+  Field-based, with the zero field vector, from the field of the same parity
+  as the field being predicted, and the predictors reset. "In the case that a
+  P-field picture is used as the second field of a frame in which the first
+  field is an I-field picture" four semantic restrictions ensure prediction is
+  made from the I field picture alone: no macroblock with
+  macroblock_motion_forward and macroblock_intra both zero, no dual prime, no
+  field prediction whose motion_vertical_field_select indicates the same
+  parity as the field being predicted, and no skipped macroblocks.
+- 7.6.3.9, printed p. 79. Concealment vectors are used, if at all, as if
+  field_motion_type were Field-based in a field picture, so an intra
+  macroblock's concealment vector in a field picture carries its
+  motion_vertical_field_select, Table 7-13's intra row and 6.2.5.2.
+- 7.6.7.2 to 7.6.7.4, printed pp. 82 to 83, the 4:2:0 chrominance prediction
+  sizes in a field picture: simple field prediction 8 samples by 8 lines,
+  16 x 8 MC 8 samples by 4 lines for each region, and dual prime 8 samples by
+  8 lines.
+
+### Clause 8, Main profile and the Main and High levels, H.262 (02/2000)
+
+Clause 8 opens at printed p. 106. profile_and_level_indication of the
+sequence extension, Table 8-1 printed p. 108, is bit 7 the escape bit, bits 6
+to 4 the profile identification and bits 3 to 0 the level identification.
+Table 8-2, printed p. 108: identification 101 Simple, 100 Main, 011 SNR
+Scalable, 010 Spatially Scalable, 001 High, the rest reserved. Table 8-3,
+printed p. 108: 1010 Low, 1000 Main, 0110 High 1440, 0100 High, the rest
+reserved. With the escape bit 0, a numerically larger identification is a
+subset of a numerically smaller one. Table 8-4, printed p. 109, defines the
+escape-bit forms, among them 10000101 the 4:2:2 profile at Main level.
+
+The Main profile constraints, Table 8-5 printed p. 110, Main column: chroma
+format 4:2:0, frame_rate_extension_n and d 0, aspect_ratio_information 0001,
+0010 or 0011, picture_coding_type I, P and B, no sequence_scalable_extension,
+intra_dc_precision 8, 9 or 10 bits, and the restricted slice structure of
+6.1.2.2. Table 8-6, printed p. 110, bounds a macroblock at 4608 bits for
+4:2:0, with at most two macroblocks in each horizontal row exceeding it.
+
+The level constraints, Table 8-8 printed p. 112, for frame pictures:
+f_code[0][0] and f_code[1][0] in 1 to 8 at Main and 1 to 9 at High, and
+f_code[0][1] and f_code[1][1] in 1 to 5 at both, with the vertical vector
+range -128 to 127.5. For field pictures the vertical f_codes are 1 to 4 at
+both and the vertical vector range -64 to 63.5. frame_rate_code is 1 to 5 at
+Main and 1 to 8 at High. For Simple profile bitstreams without B-pictures the
+backward f_codes shall be 15.
+
+Table 8-11, printed p. 114, bounds the sampling density: at Main level 720
+samples per line, 576 lines per frame and 30 frames per second, and at High
+level 1920 samples per line, 1088 lines per frame and 60 frames per second.
+Table 8-12, printed p. 115, bounds the luminance sample rate at 10 368 000
+samples per second for Main and 62 668 800 for High, where the rate P is
+
+```text
+progressive_sequence == 1:
+  P = (16 * ((horizontal_size + 15) / 16)) * (16 * ((vertical_size + 15) / 16)) * frame_rate
+progressive_sequence == 0:
+  P = (16 * ((horizontal_size + 15) / 16)) * (32 * ((vertical_size + 31) / 32)) * frame_rate
+```
+
+The four DICOM MPEG-2 transfer syntaxes are MPEG2 MP@ML and MP@HL, PS3.5
+8.2.5 and 8.2.6, so the profile identification shall be 100 and a chroma
+format other than 4:2:0 or a scalable extension is outside both. The level
+identification MP@ML and MP@HL name is 1000 or 0100, and the session also
+accepts 1010 Low and 0110 High 1440, each held to its own Table 8-11 bound,
+because a Main profile stream at a level below the one a transfer syntax
+names is within it by Table 8-3's subset sentence, the plan's lead
+amendment on the session. PS3.5 8.2.5 states the rows and columns
+consistent with MP@ML as at most 720 by 480 at 30 per second or 720 by 576 at
+25 per second, and 8.2.6 states MP@HL rows of 720 or 1080 with columns 1280
+or 1920.
+
+### Program stream and PES headers, H.222.0 (08/2023)
+
+Facts, from Tables 2-21, 2-22, 2-39, 2-40 and their semantics clauses.
+
+- Pack start code 0x000001BA, 2.5.3.4. After it, Table 2-39: two bits `01`, SCR
+  base 33 bits as 3, 15 and 15 with a marker bit after each part, SCR extension
+  9 bits with a marker, `program_mux_rate` 22 bits in units of 50 bytes per
+  second, a marker, a marker, 5 reserved bits, `pack_stuffing_length` 3 bits,
+  at most 7 stuffing bytes.
+- System header start code 0x000001BB, 2.5.3.6. Program stream end code
+  0x000001B9, 2.5.3.2.
+- PES packet, Table 2-21 and 2.4.3.7: prefix 0x000001, stream_id 8 bits, video is
+  `1110 xxxx`, Table 2-22, PES_packet_length 16 bits counting the bytes after the
+  length field, where 0 is unbounded and allowed only in transport streams. The
+  optional header begins with `10`, then the flags and `PES_header_data_length`.
+  PTS is `0010` or `0011` followed by 33 bits as 3, 15 and 15 with markers, DTS is
+  `0001` followed by 33 bits the same way.
+- Time model, 2.5.2, equations 2-18 to 2-20: `SCR_base = ((system_clock_frequency
+  * t) DIV 300) mod 2^33` and `SCR_ext = ((system_clock_frequency * t) DIV 1)
+  mod 300`, and equation 2-18 combines them as `SCR = SCR_base * 300 +
+  SCR_ext`. The combined value counts system-clock ticks at the source's
+  declared `system_clock_frequency`, nominally 27 MHz, which 2.4.2 bounds to
+  27 000 000 ± 810 Hz. `SCR_base` alone counts units of 300 ticks, nominally
+  90 kHz. At t = 1 s, base 90000 with extension 0 combines to 27000000 ticks,
+  not 90000.
+- Pack header syntax, Table 2-39, 2.5.3.4, after the 32-bit pack_start_code
+  0x000001BA: two check bits '01', SCR base parts 3, 15 and 15 with a marker
+  after each, SCR extension 9 with a marker, program_mux_rate 22 with a
+  marker, a second marker, 5 reserved bits, pack_stuffing_length 3, then
+  pack_stuffing_length stuffing bytes of '1111 1111', at most 7, and a system
+  header when the next bits are its start code. program_mux_rate is measured
+  in units of 50 bytes per second and 0 is forbidden, 2.5.3.4.
+- System header syntax, Table 2-40, 2.5.3.5, after the 32-bit
+  system_header_start_code 0x000001BB: header_length 16, a marker, rate_bound
+  22 with a marker, audio_bound 6, fixed_flag, CSPS_flag,
+  system_audio_lock_flag, system_video_lock_flag, a marker, video_bound 5,
+  packet_rate_restriction_flag 1, 7 reserved bits, then a loop of stream_id 8
+  with '11', P-STD_buffer_bound_scale 1 and P-STD_buffer_size_bound 13 per
+  stream.
+- MPEG_program_end_code 0x000001B9 terminates the program stream, 2.5.3.2.
+- PES_packet_length 0, meaning unbounded, is allowed only where the payload is
+  video inside transport stream packets, 2.4.3.7. A program stream and a bare
+  PES stream declare the length of every video PES packet.
+
+### The program stream and the bare PES in the sample table
+
+H.222.0 2.4.3.7 stamps one access unit per PES packet: for H.262 video the
+PTS "shall refer to the access unit containing the first picture start code
+that commences in this PES packet". A picture start code commences in a PES
+packet when its first byte is present in the packet. Every access unit after
+the first in one packet has no timestamp of its own, and the standard gives no
+rule for inventing one.
+
+The synthetic clips carry more than one access unit per PES packet. The
+program stream form of `mpeg2_gop4` holds six video PES packets for twelve
+access units, and its bare PES form holds one PES packet for all twelve, with
+PTS_DTS_flags 00 and no timestamp anywhere. A table that stamped the first
+access unit of each packet and interpolated the rest would invent timestamps
+the container does not carry, and a table that stamped the first and refused
+the rest could not open these conformant files at all. The rule this build
+takes, consistent with the transport stream demuxer's refusal to interpolate
+one, is that a program stream and a bare PES are framings of the elementary
+stream and contribute no presentation times: the PES headers are parsed and
+their syntax checked, the payloads are reassembled in order, and the sample
+table counts presentation positions with no timescale, exactly as a bare
+elementary stream does. The transport stream keeps its timestamps because
+each of its access units commences in its own PES packet in the clips this
+repository carries, and the MP4 keeps the container's own composition times.
+The recorded working for `mpeg2_gop4.mpg` is in `tests/video_demux.rs` beside
+the AC6 assertions.
+
+### Worked header fixtures for AC6
+
+| Trigger | Expected bytes | Rejects |
+|---------|---------------|---------|
+| Pack header, SCR_base = 90000, SCR_ext = 0, mux rate 3750 (187500 bytes per second), no stuffing | `00 00 01 BA 44 00 16 FC 84 01 00 3A 9B F8` | Reading 0xBA as a video PES, which needs stream_id `1110 xxxx`, an MPEG-1 pack layout with its `0010` prefix, a mux rate read in plain bytes per second, unchecked marker bits |
+| Video PES, stream_id 0xE0, PTS only, `PES_header_data_length` 5, PTS 5400000 (60 s), empty payload | `00 00 01 E0 00 08 80 80 05 21 01 49 CB 81` | A `PES_packet_length` that includes the 6-byte prefix, ignoring the `10` check bits, accepting a stream_id outside `1110 xxxx`, unchecked PTS marker bits |
+| SCR base 90000 in Table 2-39's three parts | 000 (bits 32..30), 000000000000010 (bits 29..15), 101111110010000 (bits 14..0) | A part boundary read at the wrong bit offset |
+| PTS 5400000 in Table 2-21's three parts | `0010` + 000, 000000010100100, 110010111000000, giving bytes 21 01 49 CB 81, markers only at bits 7, 23 and 39 of the 40-bit field, one after each part | The marker bits read as value bits, a fourth marker demanded at bit 15, which is a PTS[29..15] value bit, a 32-bit PTS read |
+| PTS 0 in Table 2-21's three parts | 21 00 01 00 01, whose bit 15 is 0 payload data | Requiring a 1 at bit 15, which rejects this valid field |
+
+Both fixtures were encoded by hand here and re-checked by independent
+arithmetic, and the byte strings are what AC6's synthetic clips assert at
+demux.
+
+### The decoding session, slice 6
+
+Slice 6 adds `ocelli-codec/src/video/mpeg2/session.rs`, Approach step 6 of
+the plan. The clauses it reads were transcribed from H.262 (02/2000) for
+this slice, printed pages as the editions table above gives them.
+
+Corrected in this slice: the chroma_format row of the 6.2.2.3 table above
+read 00 as 4:2:0. Table 6-5, printed p. 41, gives 00 reserved, 01 4:2:0, 10
+4:2:2 and 11 4:4:4. The splitter does not read the field and no decoder
+code read the wrong value, so the session's check is the first reader.
+
+Transcribed, H.262 (02/2000).
+
+- 6.1.1.4, printed p. 12. "An I-frame picture or a pair of field pictures,
+  where the first field picture is an I-picture and the second field
+  picture is an I-picture or a P-picture, is called a coded I-frame. A
+  P-frame picture or a pair of P-field pictures is called a coded P-frame.
+  A B-frame picture or a pair of B-field pictures is called a coded
+  B-frame."
+- 6.1.1.4.1, printed p. 12. Field pictures occur in pairs, one top and one
+  bottom in either order, and together constitute a coded frame.
+- 6.1.1.6, printed pp. 12 to 13. In repeat sequence headers every data
+  element but the quantisation matrices shall have the values of the first
+  sequence header, and every element of the sequence_extension after a
+  repeat sequence_header shall have the values of the first.
+- 6.1.1.7, printed p. 13. "In the coded bitstream, the first coded frame
+  following a group of pictures header shall be a coded I-frame."
+- 6.1.1.11, Frame re-ordering, printed p. 16. "The first coded frame after
+  a sequence header shall not be a B-frame." If the current frame in coded
+  order is a B-frame, the output frame is that B-frame. If it is an I-frame
+  or a P-frame, the output frame is the previous I-frame or P-frame if one
+  exists, and none at the start of the sequence. The final I-frame or
+  P-frame is output after the last coded frame. The clause's example: coded
+  1I 4P 2B 3B 7P 5B 6B 10I 8B 9B 13P 11B 12B, displayed 1 to 13.
+- 6.3.8, printed p. 46. closed_gop 1 says the first consecutive B-pictures
+  immediately following the first coded I-frame after the group of
+  pictures header use only backward prediction or intra coding.
+  broken_link 1 says those B-pictures "may not be correctly decoded because
+  the reference frame which is used for prediction is not available".
+- 6.3.9, printed p. 47, as the clause 6 list above records it.
+- 7.6.1, printed p. 71. Dual-prime "shall only be used in P-pictures where
+  there are no B-pictures between the predicted and reference fields or
+  frames".
+- 7.6.2.1, printed p. 71. A P picture predicts from the most recently
+  decoded reference top field and bottom field, which for a first field or
+  a frame picture are the two fields of one reconstructed frame.
+- Table 8-11, printed p. 114, Main profile column, enhancement layer:
+  High 1920 samples per line and 1088 lines per frame, High 1440 1440 by
+  1088, Main 720 by 576, Low 352 by 288. The bounds read horizontal_size
+  and vertical_size.
+
+The session, as built.
+
+- `Mpeg2Session::open(&SampleTable, &[u8])` and `decode_to(&mut self,
+  sample, out: &mut Frame)`. No Rust `VideoStream` type exists. F-241's
+  `VideoStream` is the TypeScript input of `packages/core/src/video.ts`, and
+  item 1 of F-241's plan names the decode session that interface owns.
+  `Mpeg2Session` is that session for MPEG-2, and the plan's `PlaneBuffer` is
+  the picture layer's `Frame`, three 8-bit planes at the macroblock-aligned
+  coded size.
+- Sample n is `table.samples()[n]`, decoded at its `decode_index`. `open`
+  derives 6.1.1.11's display order from the coded order and refuses a
+  table whose presentation order differs.
+- One sample is one coded frame. Two field pictures in a sample are paired
+  through one held `FirstField`, a lone field is refused as incomplete,
+  and every refusal drops the held field. A sample with more picture
+  headers than one coded frame holds, one frame picture or two field
+  pictures, keeps only the first two's records and is refused by name
+  when it is decoded, "a sample with more pictures than one frame", so a
+  sample packed with picture start codes cannot grow the session's heap.
+- The session reports its own retained heap, `retained_bytes()`: the
+  capacity, not the length, of every `Vec` it keeps, times its element's
+  size. `open` shrinks each table to its length once it is built, but
+  `shrink_to_fit` does not guarantee that the capacity becomes the
+  length, so the report reads each table's own capacity. The decoded
+  reference frames a decode leaves in the state are working storage the
+  frame budget charges, and are not counted.
+- References. A P-frame reads the most recent I-frame or P-frame forward.
+  A B-frame reads the most recent backward and the one before it forward,
+  except the leading B-frames of a group whose closed_gop or broken_link is
+  1, which get no forward reference. An I-frame coded as an I field and a
+  P field gets none either, 7.6.3.5.
+- Random access points are plan item 1's, narrowed by 6.3.11: an I-frame
+  after a sequence header, or after a group header with no quant matrix
+  extension since the sequence header. A decode starts at the latest random access point at
+  or before the earliest frame the target needs, with the matrices of its
+  sequence header, and resets the matrices at every sequence header on the
+  way. A B-frame other than the target is skipped unless it carries a quant
+  matrix extension. A decode that starts at an I-frame can pass a leading
+  B-frame of an open group whose forward reference comes before that
+  I-frame. When it carries a quant matrix extension the decode reads the
+  extension from its headers alone and applies the download, which 6.3.11
+  keeps for every later picture, because the B-frame cannot decode without
+  its forward reference and no picture predicts from it.
+- A refused picture leaves `out` unwritten and drops the held first field. A
+  refused I-frame or P-frame drops the decoded state, and the next request
+  restarts at a random access point with a sequence header's matrices. A
+  refused B-frame is no reference, so the session applies its quant matrix
+  extension's download from its headers alone, which 6.3.11 keeps for every
+  later picture, and keeps its state. A target, I-frame or P-frame whose
+  reference the decode does not hold is refused by name, an invariant the
+  start rule keeps.
+- `open` refuses, before any frame is allocated: no sequence header first,
+  an escaped profile_and_level_indication, a profile other than Main, a
+  level above High or a reserved level, 4:2:2, 4:4:4 or a reserved
+  chroma_format, a sequence_scalable_extension, a size above F-239's
+  `MAX_PIXELS` of 8192 by 8192, a size above the level's Table 8-11 bound,
+  a repeat sequence header that changes a field 6.1.1.6 holds, a group
+  whose first frame is a known P-frame or B-frame and a B-frame first
+  after a sequence header.
+- The elementary stream splitter, `headers.rs::access_units`, which every
+  container but MP4 runs over its reassembled stream and MP4 runs over its
+  first sample, cuts one access unit per coded frame. Two field pictures of
+  opposite parity are one access unit, 6.1.1.4.1. A field that no second
+  field of its coded frame follows is an access unit of its own, which the
+  session refuses as an incomplete coded frame. Every sample decoded
+  through it up to the next random access point is refused too, plan item
+  1, and the rest of the stream decodes. The next picture is no second
+  field when a sequence header, a group header or the end of the stream
+  comes first, when it is a frame picture, when it is a field of the first
+  field's parity, 6.1.1.4.1, and when, with low_delay 0, it carries
+  another temporal_reference, because 6.3.9's simple specification gives
+  the two fields one. That picture then opens the next access unit, so a
+  lone field is a sample of its own in every container, as it is in MP4,
+  and a lost field costs samples up to the next random access point rather
+  than the stream. The splitter reads low_delay from the sequence
+  extension. With low_delay 1, 6.3.9's general specification gives the
+  second field of a big picture (N + K) % 1024, K the VBV re-examinations
+  of C.7, which the stream does not carry, and its NOTE 1 says the two then
+  differ, so no relation is checked. The refusal that named field pictures
+  outside MP4 as unsupported is gone.
+- 6.3.1 puts a picture_coding_extension immediately after every
+  picture_header, and one outcome holds whichever picture came before. A
+  picture header that user data, a slice, another extension, another
+  header or the end of the stream follows instead is an access unit of its
+  own, from its prefix to the next header, so the stream opens. A coding
+  extension later in it is not read, so no field pairs with it. A picture
+  that a header follows before its first slice is a sample of its own too,
+  because 6.2.3.7's picture_data() holds at least one slice().
+- A picture whose picture header or picture coding extension cannot be
+  read is still a sample, wherever the splitter finds its picture start
+  code. That covers a cut inside either header, a coding extension cut
+  right after its 00 00 01 B5, a picture_coding_type of 000, 100 or 101 to
+  111, which Table 6-12 forbids, says shall not be used or reserves, a
+  full_pel_forward_vector of 1 or a forward_f_code other than 111, which
+  6.3.9 forbids, and a reserved picture_structure. The splitter never
+  fails on it and never drops it, and a coding extension too short for its
+  picture_structure leaves the picture without one.
+- A header too short for its temporal_reference is placed once its group
+  of pictures is known, and the pictures after it count from the picture
+  before it. 6.3.9's simple specification, for low_delay 0, counts each
+  frame up by one in display order, from zero after a group of pictures
+  header, and only that header anchors the count. A short header never
+  takes a value its group's known counts leave open, headed or not: a
+  frame lost mid-group, as B-frame thinning or a lost PES packet loses
+  one, leaves a gap the syntax cannot tell from a real one, and a short
+  header placed in it shifts every known frame above it one index late
+  without a flag, as in I0 P3 B1 X with B2 lost, where a filled X would
+  show P3 one index late. Each short header instead takes a count past
+  its group's highest, one apart, so it is unique by construction and
+  past every real count of the group however long the group is, and the
+  picture layer refuses it wherever it sits, because it is too short for
+  its picture_coding_type. A known frame's index depends on where a
+  short header could really sit. While a group holds any short header
+  the zero anchor of 6.3.9 is never trusted, headed or not: a short
+  header coded before a known reference of its group cannot display past
+  that reference, 6.1.1.11, so its count can sit below zero, as a lost
+  leading B1023 does, or between the known counts. The marking therefore
+  starts from the group's lowest known count minus the short headers,
+  which every known count of the group sits above, so in the elementary
+  stream, the program stream and bare PES, the three containers whose
+  order comes from the splitter, every known frame of a group that holds
+  a short header is refused when it is asked for: "a frame whose display
+  position an unreadable picture header leaves unknown". A group with no
+  short header keeps every index and decodes.
+  MP4 and the transport stream take their order from the container.
+- The session keeps the picture layer's reading of each picture's coding
+  type and structure, so `open` does not refuse the stream for it. A
+  sample whose coding type is unknown is no random access point.
+  6.1.1.11's order check reads it both as a B-frame and as a reference,
+  passes the table when some reading shows the known frames in its order,
+  and does not check the unknown frame's own position. A forward and
+  backward pass over the readings at each unknown frame finds which kinds
+  some passing reading gives it. One that only a B-frame reading allows is
+  planned as a B-frame, which no picture predicts from, so the decode
+  passes over it, but only in the elementary stream, the program stream
+  and bare PES, whose order the stream's own temporal_reference decided.
+  In MP4 and the transport stream the container's times decided the
+  order, and the check cannot verify an order through an unknown frame,
+  so there an unknown frame is always planned as a reference. Any other,
+  and every unknown frame of those three containers, is planned as a
+  reference, so every sample decoded through it is refused up to the next
+  random access point, plan item 1, with that picture's name. Asked for
+  itself with no random access point before it, the sample names its own
+  fault, and the samples behind it name plan item 1.
+- A sequence header or group of pictures header cut by the next start
+  code keeps the sample boundary, and its sample is refused when any
+  decode reaches it: "a sequence header cut short", "a sequence extension
+  cut short" or "a group of pictures header cut short". The samples
+  decoded through it are refused by the same name. A repeat sequence
+  header that cannot be read leaves 6.3.11's matrices unknown, so no frame
+  is a random access point until the next readable sequence header, and
+  the stream resumes there.
+- That sample is refused by name when it is decoded, and `out` keeps its
+  frame. The session's stream places a sequence_end_code between each two
+  samples, and hands the picture layer each picture's bytes with the start
+  code that follows them: the next picture's in its own sample, or that
+  sequence_end_code. No byte of another sample is ever read with a
+  picture, so in an MP4, where the container sets the sample's end, a
+  picture cut at its sample's end is refused rather than completed from
+  the next sample's bytes, and a whole picture before a sample that opens
+  with stray bytes or a slice start code decodes. A cut gets one name
+  whether the container ends the sample or a start code inside it does.
+  `Truncated { "MPEG-2 video" }` names only a cut by the end of the
+  stream. Every other cut is `Malformed { "MPEG-2 video", ... }`, named
+  for the structure the start code cut short: "a picture header that a
+  start code cuts short", "a picture coding extension that a start code
+  cuts short", "a quant matrix extension that a start code cuts short" and
+  "a slice cut short before its end". A header that user data, a slice or
+  another header follows is "no picture coding extension where the
+  specification requires one", another extension there is "an extension
+  whose identifier is not the picture coding extension", and a picture
+  with no slice is "a picture with no slice, which 6.2.3.7's picture_data
+  forbids". A picture header field that 6.3.9 forbids keeps the picture
+  layer's own name: "a forbidden picture_coding_type" for 000, "a reserved
+  picture_coding_type" for 101 to 111, as Table 6-12 names them, "a
+  picture_coding_type of 100, which the specification forbids", "a
+  full_pel_forward_vector of one, which shall be zero" and "a
+  forward_f_code, which shall be 111".
+- What still refuses the stream: a first sequence header or extension
+  that cannot be read, since the stream's description is read from it, no
+  picture start code, a sample with no picture, and a slice with no
+  picture header before it, `Malformed { "MPEG-2 video", "a slice with no
+  picture header before it" }`. That slice opens no access unit and has
+  no temporal_reference to order it by, 6.3.9, so it fits no sample.
+  Bytes after the last picture's access unit that hold no picture start
+  code, such as a trailing sequence header, open no sample.
+- An access unit runs to the next unit's 0x000001 prefix and keeps the zero
+  bytes before it. 5.2.3 lets those bytes be stuffing, and the last slice's
+  coded bits may end in them: at intra_vlc_format 0 every intra block closes
+  with Table B.14's End of Block '10', and Table B.15's '0110' also ends in
+  '0', so a macroblock that ends one bit past a byte boundary puts its last
+  '0' in a zero byte. Before slice 6 the splitter ended an access unit at its
+  last non zero byte, which dropped that byte from `mpeg2_gop4.m2v`'s
+  eighth access unit, byte 7490, and the hand-derived AC6 table recorded the
+  short range. The final access unit runs to the end of the stream, so no
+  byte is dropped there either, and the session needs no repair of its
+  samples. The picture layer decodes a picture that ends at the end of its
+  bytes.
+
+Deliberately not checked: 7.6.1's dual-prime constraint. Whether a P picture
+uses dual prime is a fact of its macroblocks that the picture layer does not
+report, and 7.6.3.6 with Table 7-11 defines the decoder's arithmetic
+whatever the stream does, so a stream that breaks it decodes by the clause
+and not by a guess of the encoder's intent.
+
+Deliberately not checked: a lost first field at low_delay 1. 6.3.9 NOTE 1
+lets the two fields of one coded frame carry different temporal_reference
+values at low_delay 1, so the syntax cannot tell a lost first field from a
+legal pair. After a lost first field at low_delay 1 the splitter pairs
+fields from different coded frames until the stream realigns at a frame
+picture, a sequence or group header, or two fields of one parity, and
+nothing refuses it there. 6.3.5 keeps B pictures out of a low_delay 1
+sequence. Of 6.3.10's coding-type rule, which the picture layer applies to
+a pair, only a P first field followed by an I second field breaks. An I and
+P mispairing makes the P field a P second field after an I first field, and
+7.6.3.5 forbids such a field same parity field prediction, dual prime,
+macroblocks with neither motion nor intra coding, and skipped macroblocks.
+The picture layer refuses each by name, and an ordinary P first field uses
+them, so the mispairing is usually refused. A P and P mispairing decodes,
+with a field from before the lost one as its same parity reference, and
+nothing refuses it. An I and I mispairing decodes as a frame woven from two
+coded frames' fields.
+
+Tests: `tests/mpeg2_session.rs` over streams hand assembled in
+`tests/mpeg2_stream/mod.rs`, which also writes the field-pair group as an
+elementary stream, a program stream, a bare PES stream, a transport stream
+and an MP4, all five giving one sample table and one set of frames. The
+demuxer's `mpeg2_gop4` clip gives identical frames in all five containers.
+A lost field, each 6.3.1 case after a frame picture and after a lone
+field, each unreadable picture mid-stream and each picture the end of the
+stream cuts run through the same five containers. A header too short
+for its temporal_reference, cut after a B-frame and after a reference of
+6.1.1.11's I P B B pattern, runs through the three containers whose order
+comes from the splitter, at the end of the stream and mid-stream, with the
+reviewer's I0 P3 X B2 and the two-gap I0 P4 X B2. An unheaded group with
+a lost frame, the reviewer's I2 X B1 P5 B3 with B4 lost and the
+no-group-header X P3 B1 B2 I6 B4 B5 P9 B7, refuses every known frame of
+the group in those three containers, and a container's order never reads
+an unknown frame as a B-frame in either MP4 order of coded I0 X B1. A
+headed group whose own counts wrap below zero, the reviewer's I0 X B1023
+P3 B1 B2, and a stand-in as a headed group's leading B-frame, the
+reviewer's I1 X P3 B2, refuse every known frame of the group in those
+three containers, and so does a stand-in coded before a known reference
+of its group, the reviewer's I0 X P3 B1 B2, I0 X X P3 B1 B2, I0 X I1 I2
+and I0 X X I1 I2, whose control puts B1023 where the stand-in stood and
+decodes every frame at its own index. The unit test of the open values
+asserts the known frames' counts, which frames are marked, and each
+stand-in's refusal by its own name, never one fill order.
+`retained_bytes` has a hand-reasoned floor on the committed clip, a
+capped ceiling on the review's sample packed with 167 picture start
+codes, and two exact sums whose element sizes come from
+`std::mem::size_of`, on a three-sample stream where each sample carries
+a sequence header and on one field-pair sample. The
+per-sample records `open` reads before the per-sample cap applies, a
+sample's start code units and picture ranges, are fallible like its
+tables, and the cap's boundary is pinned beside them: a sample of two
+field pictures opens and a sample of three pictures is refused by the
+cap's own name. The MP4 sample-end
+cases and a sequence header and a group of pictures header cut mid-stream
+run through the session too. The splitter's pairing, its refusals, its
+zero bytes and its placing of short headers have unit tests in
+`headers.rs`, and the two exact sums of `retained_bytes` are unit tests
+in `session.rs`, where the private record types they measure are
+visible. The session's open refusals and two decode refusals are in
+`tests/mpeg2_refuse.rs`.
+
+### The targets, step 7
+
+Step 7 replaces both targets' MPEG-2 refusal by playback. The registry
+already reported the four MPEG-2 syntaxes as `Capability::Stream`, so no
+registry row changed. Slices 7a to 7c are the shared crop and the folder
+viewer. The `@ocelli/core` side does not extend the plain video module: the
+operator decision of 2026-11-22 moved the Rust decoder to its own lazy
+module, the `mpeg2-worker` feature of `ocelli-wasm`, built by
+`bin/ocelli.sh wasm-mpeg2` into `crates/ocelli-wasm/pkg-mpeg2` and carried
+at its measured 3177941 bytes in `ci/wasm-mpeg2-size.json`. A stream whose
+worker should decode MPEG-2 is opened with the `mpeg2ModuleUrl` option
+naming that module's URL, and a stream open without it is refused by name,
+a `VideoControlRefused` naming `mpeg2ModuleUrl`, before the canvas
+transfers. An MPEG-2 instance or DICOMweb input instead starts its worker
+on the MPEG-2 module through the `moduleUrl` option. The plain module keeps
+its recorded bytes: its video target refuses an MPEG-2 source by name with
+worker code 3, "MPEG-2 video is not decoded in this build, reopen the
+stream with the MPEG-2 module".
+
+- The visible picture. H.262 (02/2000) 6.3.3 makes horizontal_size and
+  vertical_size the size of "the displayable part" of the luminance and
+  says it is left-aligned and top-aligned in the encoded pictures, and
+  6.1.1.8 makes the 4:2:0 Cb and Cr matrices one half the Y matrix in both
+  dimensions. `mpeg2::output::visible_i420` copies the top left
+  `width` by `height` luminance samples and `width / 2` by `height / 2` of
+  each chrominance plane out of the session's macroblock-aligned `Frame`
+  into the tight I420 layout the video conversion reads, luminance then Cb
+  then Cr. It moves bytes and computes no sample, and it refuses by name a
+  zero or odd size, a size above the frame and planes that disagree with
+  the frame. `tests/mpeg2_output.rs` holds a hand-numbered macroblock and
+  the 56 by 56 `mpeg2_crop.m2v`, coded 64 by 64.
+- The folder viewer decodes MPEG-2 in its local process, plan item 1.
+  `PreparedFolderVideo::prepare` opens `Mpeg2Session` over the demuxed table,
+  so every open refusal of AC10 is named at `/video-source`, and then drops
+  its own copy of the stream, because the session holds one. The session,
+  its last good `Frame` and the reused crop buffer sit behind one mutex, so
+  a second request for the same source waits for the first. A decode that
+  panics poisons that lock, and every later request for the source is then
+  refused by name until it is evicted. The source's charge adds the
+  session's own `retained_bytes()` report, read once `open` succeeds, as
+  the bound on everything the session's tables hold: its stream copy, its
+  per-sample coded frame, picture and display records, and each sequence
+  header's four matrices. No layout of those private records is copied
+  into the charge, and a sample packed with picture start codes, whose
+  records past one coded frame the session drops, cannot grow it. The
+  decoded frames are charged separately, because the report does not
+  count them: five coded frames at 1.5 bytes per coded sample and the
+  visible planes at 1.5 bytes per visible sample.
+- Sizes. H.262 6.3.3 allows an odd visible size. F-241's 4:2:0 conversion
+  cannot halve one, so a colour file of an odd size is refused by name at
+  `/video-source`. The test pins 63 by 63, 64 by 63 and 63 by 64, so an odd
+  width or an odd height alone refuses. A MONOCHROME2 file draws its Y
+  plane alone, which `mpeg2::output::visible_luma` copies at any size, so
+  it plays.
+- `/video-want` decodes. When the frame is not held, the route takes a
+  decode permit, decodes the sample through the session, converts it and
+  holds it before it replies, and the reply is a hit, so the page draws it
+  through `/preview` as any held video frame. The page's folder module reads
+  the source's `producer`, `native` for MPEG-2, and starts no worker and
+  fetches no stream for such a source, and `/video-stream` refuses it as
+  `video-producer`, as `/video-frame` refuses planes the page posts for it,
+  so its frames have one producer. A decode refusal is `video-mpeg2` with
+  the refused structure's name in `X-Ocelli-Video-Reason`, never a value
+  read from the stream, and nothing is held for it.
+- Colour happens once. The crop feeds `ColorTransform::map_video_planes`
+  through the same transform the source built for any video, the call the
+  posted planes of the page's worker also reach. The matrix is
+  `VideoMatrix::select`'s: no description, or matrix_coefficients 2, 5 or
+  6, is studio-range BT.601, 1 is studio-range BT.709, and any other value
+  is refused by name. Its input is the stream's own sequence display
+  extension alone, the lead's ruling D1 on review pass 1. H.262 has no
+  range flag, so the range is studio on every container. A container `colr`
+  box is never a source: one that agrees with the stream, or with BT.601
+  when the stream has no description, plays, and one that sets the full
+  range flag or names another matrix is refused by name at prepare as "a
+  container colour box that contradicts the MPEG-2 stream", because the
+  file declares two colours. Matrix 2 claims nothing. The demuxer reports
+  the box as `CodecConfig::container_colour` beside the merged `colour`, so
+  a box the stream's description overrides is still seen. The rule itself
+  is `mpeg2::colour::stream_colour` in `ocelli-codec`, beside
+  `container_colour`, the one copy the folder viewer calls and the rule the
+  wasm target's `mpeg2-worker` build calls rather than a second copy.
+  Its unit table is `crates/ocelli-codec/tests/mpeg2_colour.rs`, and the
+  end-to-end table over prepared files stays in `video_source.rs`. The
+  source facts send
+  the rule's choice, the stream's own description or none, so the page
+  names the stream, or the PS3.3 default when the stream has no
+  description, and never the box.
+  H.262 6.3.6 says "In the case that sequence_display_extension() is not
+  present in the bitstream or colour_description is zero the matrix
+  coefficients are assumed to be implicitly defined by the application", so
+  H.262 gives no default of its own and PS3.3 C.7.6.3.1.2's BT.601 equations
+  are this application's definition, plan item 4.
+- MONOCHROME2, plan item 5. ocelli-dicom admits one sample per pixel for a
+  video object only as MONOCHROME2 under an MPEG-2 syntax, so that pair
+  selects it. The visible Y plane is held as an 8-bit unsigned MONOCHROME2
+  frame of stored values through the same `prepare_held` every image frame
+  uses, so studio black stays 16 and the window decides how it is shown.
+  The chroma planes are decoded, because prediction reads them, and dropped
+  at the crop. No matrix runs, so the stream's matrix_coefficients cannot
+  refuse the file. The source names its `photometric`, and the page's facts
+  say the chroma was decoded and not drawn and name no matrix.
+- Frame identity. The viewer's frame index is the sample index of the
+  table, the argument `decode_to` takes, and the frame is held under it.
+  Step 7's tests assert that request order and container do not change the
+  frames, natively in `video_source.rs` and through the routes in
+  `serve.rs`, rather than in the plan's `tests/video.rs`, a location the
+  lead recorded. One pixel of sample 0 is pinned by hand from Table 6-9's
+  BT.709 and BT.601 forward equations and 6.3.6's quantisation. Table 6-9
+  prints its chroma rows to three decimals and the build's matrices are
+  H.273's and PS3.3's, so the two differ by at most 0.1814 of 255 there,
+  measured under D14. AC7's native frame-code check over the six MPEG-2
+  corpus clips is still open.
+
+### What the reviewer still owes AC14
+
+The clause numbers above are verified against H.262 (02/2000) and H.222.0
+(08/2023). The plan's remaining AC14 items are the PS3.5, PS3.6 and PS3.3
+transcriptions, which F-241's plan already transcribes, and a page-number
+re-check against the in-force 02/2012 and 04/25 editions if they are obtained.
+The 02/2012 H.262 edition stays unreachable without an ITU account, so the
+edition reconciliation for every clause and table this section transcribes,
+the groundwork's and this slice's alike, remains open and is recorded in the
+editions table above. The fixture values above are commitments the
+implementation's tests must assert, not measurements, and none of them has been
+run anywhere.

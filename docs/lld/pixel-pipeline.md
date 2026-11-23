@@ -4,8 +4,8 @@
 **Normative source**: `docs/hld/13-core-types.md` sections 16 and 16.1,
 `docs/hld/15-lut-chain.md` sections 18 through 18.3, DICOM PS3.3 C.7.6.2,
 C.7.6.3, C.7.9 and C.11
-**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271
-**Last updated:** 2026-11-15
+**F-IDs that contributed:** F-018, F-029, F-030, F-041, F-044, F-046, F-216, F-229, F-239, F-240, F-227, F-271, F-279, F-247
+**Last updated:** 2026-11-20
 
 Living current-state document. It describes what the code does today.
 
@@ -648,8 +648,14 @@ both an accepted transform and a refused profile's closed kind. A held redraw
 does not parse the profile again. The scan classifies the same bytes for
 `icc_applied` and `icc_kind` without tabulating device codes.
 
+The folder viewer's `read_profile` reads presence and value through one
+`ocelli_dicom::icc_profile_element` lookup. A present empty or non-byte value
+remains present and malformed under D-30. Absence is the element's absence.
+
 `ColorTransform::with_icc` attaches the parsed transform once per held frame,
-after `with_sample_scale`. The place is item 4 of the plan: in place of
+after `with_sample_scale`. It retains the resolved palette channel depths for
+the per-pixel ICC call, including R1's read-as-eight-bit rule. No palette depth
+is recomputed in that pixel arm. The place is item 4 of the plan: in place of
 F-239's display scaling, before the colour window. With a transform attached
 the sample scale is bypassed and the device codes are normalised by the
 encoding range `2^n - 1`, which is `n = Bits Stored` for an RGB frame, `8`
@@ -934,6 +940,16 @@ The fixtures in `crates/ocelli-pixel/tests/color.rs` include the width 10 row,
 place of `w - 1`, and an exact tie, `130` at width 511 and centre 128.5 to
 `128.5`, whose byte is decided by the render boundary's tie rule alone.
 
+## The presentation mask
+
+F-247. `crates/ocelli-pixel/src/mask.rs` holds `PresentationMask`, one frame's display mask for the overlay planes of PS3.3 C.9.2 and the display shutters of C.7.6.11 and C.7.6.15. The mask is not a chain stage. It is applied to the drawn display bytes after the whole chain, stages 1 to 4 and the inversion included, exactly once, and the user's invert toggle never inverts it.
+
+`PresentationMask::display_value(pixel)` is the one decision of which value a source pixel draws: the shutter value wins over the overlay value, because C.7.6.11's combination rule shows the least image. The type carries raw values only. `MaskDisplay::PValue` holds a raw `(0018,1622)` P-Value, and `MaskDisplay::LinearRgb` the linear sRGB channels of the C.10.7.1.1 decode of `(0018,1624)`, computed by `icc::cie_lab_to_linear_srgb` beside the landed D50 matrix, with `icc::encode_srgb` the one IEC 61966-2-1 encode.
+
+The P-value scale into the drawn byte is the chain's own P-value space: the consumer computes `display_index(v * 255 / 65535, 255)`, with `display_index` the render boundary's rounding rule in `ocelli-render`'s `colour.rs`, reused by the native preview route and the CPU raster through `mask_display_bytes`. The shift alternative `v >> 8` is rejected because it truncates where the chain rounds: `0x01FF` is 2 under the decision and 1 under the shift. A `LinearRgb` value clamps to 0 to 1, encodes, scales by 255 and quantizes through the same `display_index`. Neither is ever colormapped or user-inverted.
+
+The wire form is the decode-to-render leg, little endian, 44 header bytes and the packed bit planes, and it never reaches the main thread. `docs/lld/overlays.md` carries the builder's side.
+
 ## Failure boundary
 
 `PixelError` reports malformed plane attributes, stored-pixel descriptors,
@@ -1016,3 +1032,42 @@ and links a window only to the same kind. Mixed-kind tiles and prefetches use
 their own defaults. An applied matrix/TRC profile has no omission sentence.
 Every profile outside that subset retains device RGB and displays its closed
 kind. Palette, ICC and retained conversion capacities are charged explicitly.
+
+
+## F-241 candidate Chrome video colour observation
+
+AC16 was observed on 2026-11-18 with Chrome 157.0.8103.80 over candidate
+`c694ff6e4c401207276fa4ae791e6c1a5a7d62a0`. This is an unintegrated
+candidate observation, not full F-241 acceptance or a performance result.
+The actual Folder canvas was compared with Chrome's HTMLVideoElement drawn
+into a 2D canvas in a separately owned reference page. Both sides decoded
+the embedded identity of each of the 60 matching 64 by 64 frames before
+comparison. Seek time was only a stimulus, never the frame identity.
+The default Folder window was width 256, centre 128, invert off.
+
+The input was synthetic `video_h264_mp4.dcm`, SHA256
+`1175dac2b126b5baab02121eaa3ff67827e76dea5c007b3e1ac045c8272d1887`,
+wrapping the exact stream SHA256
+`ca14f449c470b49252305ff0ec1719de87966b98c589b55c701b3640b199be89`.
+The native extraction audit binds both hashes. The stream signals matrix 1
+from VUI and limited range from VUI. It is the neutral-chroma luma-marker
+fixture, so these figures do not establish general chroma-filter agreement.
+
+Absolute byte differences over 245,760 pixels per channel were:
+
+| Channel | Largest difference | Mean difference |
+|---------|--------------------|-----------------|
+| R | 1 | 0.5142130533854167 |
+| G | 1 | 0.00026041666666666666 |
+| B | 0 | 0 |
+
+This records measured divergence under HLD decision D14 with no scored limit.
+No tolerance was changed. Alpha was opaque on both sides and excluded from
+the three channel means. The instrument is
+`examples/folder-viewer/tests/browser/video-colour.mjs`. Exact per-frame
+sums, largest values, input identities, browser version and cleanup outcomes
+are retained in the feature handoff's AC16 colour report. The CPU control
+uses two hand-set RGBA pixels with absolute totals 15, 20, 15 and maxima 10, 20, 10.
+A signed-difference mutation fails that control. The separate Folder
+functional harness establishes lifecycle and selected-frame ownership.
+Benchmark, process-memory and Safari observations remain separate.

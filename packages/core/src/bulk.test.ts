@@ -3,6 +3,8 @@ import { describe as group, expect, it } from "vitest";
 import {
   acceptTransferredFrame,
   contentId,
+  readDisplayAspectRecord,
+  previewCpuCanvasResize,
   exportDecodedFrame,
   transferredFrameMessage,
   writeDicomwebResponse,
@@ -1506,4 +1508,75 @@ it("validates a content id as a u64 before any export call", () => {
     ).toBe("InvalidValue");
   }
   expect(calls).toBe(0);
+});
+
+
+group("private fixed32 aspect transport", () => {
+  it("reads only scalar values from fresh actual memory and retains no view across grow", () => {
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 3 });
+    const gold = Uint8Array.from([0,0,0,0,0,0,0,64,0,0,0,0,0,0,240,63,2,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0]);
+    new Uint8Array(memory.buffer, 64, 32).set(gold);
+    const first = readDisplayAspectRecord({ memory }, 64, 32);
+    expect(first).toEqual({ rowStep: 2, columnStep: 1, source: 2, status: 0, sourceFrame: 0, duplicates: 1 });
+    const oldBuffer = memory.buffer;
+    memory.grow(1);
+    expect(oldBuffer.byteLength).toBe(0);
+    new DataView(memory.buffer).setFloat64(64, 3, true);
+    const second = readDisplayAspectRecord({ memory }, 64, 32);
+    expect(second).toEqual({ ...first, rowStep: 3 });
+    expect(first.rowStep).toBe(2);
+    expect(Object.values(first).every(value => typeof value === "number")).toBe(true);
+    expect(Object.values(second).some(value => ArrayBuffer.isView(value))).toBe(false);
+    memory.grow(1);
+    expect(second.rowStep).toBe(3);
+  });
+  it("rejects nonexact lengths and invalid pointer ranges without truncation", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    for (const [ptr, len] of [[64, 31], [64, 33], [0, 32], [-1, 32], [0.5, 32],
+      [Number.NaN, 32], [0x1_0000_0000, 32], [65505, 32], [65536, 32]]) {
+      expect(() => readDisplayAspectRecord({ memory }, ptr!, len!)).toThrowError(expect.objectContaining({ code: "InvalidValue" }));
+    }
+    expect(() => readDisplayAspectRecord({ memory }, 65504, 32)).not.toThrow();
+  });
+});
+
+
+group("private native CPU resize preview adapter", () => {
+  it("copies exactly8 little-endian bytes after native memory growth and retains only numbers", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const writes: number[][] = [];
+    const wasm = { memory, previewCpuCanvasResize(width:number, height:number, dpr:number) {
+      writes.push([width,height,dpr]); memory.grow(1);
+      const pointer=memory.buffer.byteLength-8;
+      new Uint8Array(memory.buffer).fill(0xa5);
+      const record=new DataView(memory.buffer,pointer,8);
+      record.setUint32(0,writes.length===1 ? 800 : 400,true);record.setUint32(4,writes.length===1 ? 600 : 300,true);
+      return pointer;
+    }};
+    const first=previewCpuCanvasResize(wasm,400,300,2);
+    expect(first).toEqual({width:800,height:600});
+    const second=previewCpuCanvasResize(wasm,400,300,1);
+    expect(second).toEqual({width:400,height:300});expect(first).toEqual({width:800,height:600});
+    expect(writes).toEqual([[400,300,2],[400,300,1]]);
+  });
+
+  it("never consumes the old slot after native refusal and permits a valid later result", () => {
+    const memory=new WebAssembly.Memory({initial:1});let call=0, reads=0;
+    const wasm={get memory(){reads+=1;return memory;},previewCpuCanvasResize(){
+      call+=1;if(call===2)throw new Error("native extent refused");
+      new Uint8Array(memory.buffer,64,8).set(call===1 ? [5,0,0,0,8,0,0,0] : [3,0,0,0,2,0,0,0]);return 64;
+    }};
+    expect(previewCpuCanvasResize(wasm,2.25,3.75,2)).toEqual({width:5,height:8});
+    const before=reads;expect(()=>previewCpuCanvasResize(wasm,NaN,1,1)).toThrow("native extent refused");expect(reads).toBe(before);
+    expect(previewCpuCanvasResize(wasm,3,2,1)).toEqual({width:3,height:2});
+  });
+
+  it("checks nonzero wasm32 pointers and all8 bytes before copying", () => {
+    const memory=new WebAssembly.Memory({initial:1});
+    for(const pointer of [0,-1,NaN,1.5,0x1_0000_0000,65529]){
+      expect(()=>previewCpuCanvasResize({memory,previewCpuCanvasResize:()=>pointer},1,1,1)).toThrowError(expect.objectContaining({code:"InvalidValue"}));
+    }
+    new Uint8Array(memory.buffer,65528,8).set([1,0,0,0,2,0,0,0]);
+    expect(previewCpuCanvasResize({memory,previewCpuCanvasResize:()=>65528},1,2,1)).toEqual({width:1,height:2});
+  });
 });

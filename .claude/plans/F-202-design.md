@@ -1765,7 +1765,7 @@ AC8 and is exercised before and after settlement.
 | AC5 | A window change on the drawn remote frame redraws to the expected bytes with no decode request and no staged body re-read, and a command batch prepared before a close is not posted after it, observed by the worker's publish count | Browser control that holds the page's per-animation-frame batch across close and flushes it, per the F-280 guard rule in `CURRENT_SPRINT.md` lines 62 to 66 | Routing window changes through re-decode, a JavaScript window pass, or a setter with no owner | Integrated browser |
 | AC6 | Local A open, display remote B, open local A again. The local canvas is byte-identical to before the remote display, marks and checks survive, `cache.released` is observed, and the remote surface and every local-derived label are gone from view | Browser `worker.mjs` with a local pixel snapshot taken before and after | A display path that resets local state, or a remote surface that leaks into the local route | Integrated browser |
 | AC7 | Switch sources while B's decode is pending. The pending reply is discarded, nothing publishes after the switch, and a subsequent valid display works | Browser case with the decode completion held past the switch | Publishing a late frame, or a cancel that breaks the next intent | Integrated browser |
-| AC8 | A staged instance whose transfer syntax is JPEG XL JPEG Recompression, `1.2.840.10008.1.2.4.110`, known to the registry and unregistered (`crates/ocelli-codec/src/registry.rs:37`), refuses `unsupported-syntax` by name, the workers stay usable, and a following valid instance displays. Exercised before and after a settled draw | Rust refusal tests plus the browser refusal and retry case | A refusal that poisons a worker, or a silent fallback draw | Implementation, then integrated browser |
+| AC8 | A staged instance whose transfer syntax is JPEG XL JPEG Recompression, `1.2.840.10008.1.2.4.111`, known to the registry and unregistered (`crates/ocelli-codec/src/registry.rs:38`), refuses `unsupported-syntax` by name, the workers stay usable, and a following valid instance displays. Exercised before and after a settled draw | Rust refusal tests plus the browser refusal and retry case | A refusal that poisons a worker, or a silent fallback draw | Implementation, then integrated browser |
 | AC9 | Every existing viewer-browser suite passes with its local expectations unchanged, and the new suite is registered in `bin/ocelli.sh` under `viewer-browser` before `launcher.mjs` (`bin/ocelli.sh:219` to `:237`). The remote-state expectations in `dicomweb.mjs`, which assert the F-245 partial sentence at lines 515 and 573, move to the delivered states as a named edit | `bin/ocelli.sh gate viewer-browser`, reading exit codes from the command | A changed local expectation, or a skipped suite counted as coverage | Integrated browser |
 | AC10 | The worker responses carry `script-src 'self' 'wasm-unsafe-eval'` and `connect-src 'self'`, the page policy carries neither `'wasm-unsafe-eval'` nor any weaker source. The React codec graph check is reconciled with the selected F-241 base: all-features codec lines match the intentional combined video-worker and decode-worker codec lines, while standalone render stays codec-free, standalone video stays narrow and standalone decode enables the required image registry. Exact declaration checks, resolved per-module allowlists and the generic refusal of codec activation from unrelated features remain. The React probe then decodes one frame in its worker under the probe's own policy with `'wasm-unsafe-eval'` on the worker response: the case's page, worker script, module and serving are specified under Approach, in its own subsection, and `core-worker.ts` is unchanged | `csp-policy.test.ts` run by `npm run test`, which vitest's config includes for `examples/*/src`, and the two probe scripts run explicitly per their own headers with the built modules and recorded in the story evidence | Globally allowing codec image features in video, allowing codec in standalone render, leaving the decode codec ban in place, widening the page policy, adding `unsafe-eval`, a blob or data worker, or claiming the decode case without running it | Integrated, both probes |
 | AC11 | The render budget in `ci/wasm-size-budget.json` is byte-identical to base through the wasm gate, and `ci/wasm-decode-size.json` is re-measured and re-baselined once through `pin_and_size_check.py`'s explicit decode accept path, raw and gzip, with the recorded cause and the rebaselined-history shape the render record keeps, and no tolerance change. Per D9: the gzip figure is measured at compression level 9 and its ceiling is the recorded gzip times `1 + TOLERANCE` (`TOLERANCE = 0.05`, `scripts/pin_and_size_check.py:241`, read this session), the same rule as the raw bytes, so a rebuild whose gzip exceeds that ceiling fails and a smaller one passes. A stale record, the recorded raw `bytes` no longer equal to the built module's size, is refused only at accept time, never by gate wasm: the gate applies the two ceilings and nothing else, and the accept path refuses an accept whose built module still matches the recorded bytes, because there is nothing moved to re-baseline. `--accept-size` is never run | `bin/ocelli.sh wasm`, `bin/ocelli.sh wasm-decode`, `python3 scripts/pin_and_size_check.py --with-size` and the new `--accept-decode-size` path, the unit tests in `scripts/tests/test_pin_and_size_check.py`, and a diff check that the render record is unchanged | A silent budget edit, a widened tolerance, a gzip figure not measured, measured below level 9, a hard no-tolerance gzip ceiling, a stale record that turns gate wasm red or is silently accepted by a no-op accept, a render budget file that changed, or a decode module built with the render feature set | Build |
@@ -2373,7 +2373,7 @@ well, because it never resolves an adapter, which AC14 counts.
 |----------|----------------|-------|
 | fixture | AC1, AC2, AC15, AC16, AC18, AC19, AC20, AC21, AC22 and AC32's hand-computed window, rescale, colour, palette, inversion, ICC and per-frame rows through the whole decode route, citing HLD 18.1, 18.2, 18.3, PS3.3 C.11, C.7.6.16.2.9 and C.7.6.16.2.10, written before the code and mutation-killed | `crates/ocelli-wasm/tests/remote_decode.rs` and `crates/ocelli-dicom/tests/frame_presentation.rs`, native, run with `--features decode-worker`, run again with `--no-default-features --features decode-worker` for the decode-only slots, and by the `wasm` gate |
 | fixture | AC28, the two routes agree on u8 display bytes and window choice for the same synthetic instance, with the colour and ICC fixtures of S4 | `examples/folder-viewer/tests/remote_route.rs` |
-| unit | The decode refusals, wrong UID before decode, unsupported `1.2.840.10008.1.2.4.110`, VOI LUT Sequence, Modality LUT Sequence, too large, the 76-byte record layout, the slot staging and release rules, the ICC kind codes, the parse count incremented in the single parse helper and read 1 across three `decode_staged` calls, and the decode worker's kept per-frame facts | `crates/ocelli-wasm/src/remote.rs` `#[cfg(test)]` and the fixture file |
+| unit | The decode refusals, wrong UID before decode, unsupported `1.2.840.10008.1.2.4.111`, VOI LUT Sequence, Modality LUT Sequence, too large, the 76-byte record layout, the slot staging and release rules, the ICC kind codes, the parse count incremented in the single parse helper and read 1 across three `decode_staged` calls, and the decode worker's kept per-frame facts | `crates/ocelli-wasm/src/remote.rs` `#[cfg(test)]` and the fixture file |
 | behavioural browser contract | The worker scripts refuse unknown message fields, hold one owner for the remote window choice, follow the one routing path, keep the page's outbound transfers to the exact set of AC12, publish a stored record on a resident hit, run every local paint entry's early return while `vp.remoteDisplayed` is true, so no local-derived overlay, cross or magnifier is written, dispatch and refuse the controls exactly as Scope item 5's routing table says, keep the remote wrapper visible as a direct child of `.cell` in tile mode, for an empty cell and after a local fault, and record the lazy fetch. Executed against the real workers, not string scans over embedded literals | `examples/folder-viewer/tests/browser/worker.mjs` |
 | browser | AC1 to AC9, AC12 to AC35 through the real page, the real workers and the real built modules, with the synthetic upstream of `dicomweb.mjs` extended to serve the staged bodies the provider accepts | `examples/folder-viewer/tests/browser/worker.mjs`, registered in `bin/ocelli.sh` under `viewer-browser` before `launcher.mjs` |
 | guard and probe | AC10 and AC27, the worker policy shape, the page policy's unchanged minimality, the reconciled React standalone and intentional combined codec graphs, the positive codec-bearing decode guard case and retained GPU refusals, the decode-in-worker CSP case, the four allowlist and fast-path probes, the banned needles still banned | `examples/viewer-react/src/csp-policy.test.ts`, `examples/viewer-react/csp-probe.mjs`, `examples/folder-viewer/csp-probe.mjs`, `scripts/decode_graph_check.py` |
@@ -2739,3 +2739,566 @@ Recompute all actual standalone graphs at implementation on F-241's final
 landed tree. Preserve video guards while admitting only the specifically
 approved decode dependencies and image feature forwarding. Independent
 amendment review is required before F-202 implementation starts.
+
+
+## Coordinator provider-base reconciliation, 2026-11-18
+
+The operator explicitly permits dependent implementation against reviewed
+F-241/F-245 providers while external acceptance is deferred. This is a
+start-order exception only. Required completion and merge evidence remains
+owed. No concurrent writer may own the same source file.
+
+The concrete technical base is the full canonical/provider composition
+`e07b664052e5fb960880b30bb2861d7b34d966ed`, not the historical plan base.
+It preserves completed F-271 ICC and F-282 render-target work. Native merge
+compatibility passed227 video-worker,26 CPU raster and18 ICC tests. These
+are functional observations, not deferred measurements or final F-202
+acceptance. Full base composition review remains a separate record.
+
+Scope1's optional `ocelli-dicom` declaration already exists on this base,
+added by F-241. Reuse it. Do not add a duplicate declaration or change the
+shared codec declaration. The approved decode feature activates the three
+existing optional edges and forwards `ocelli-codec/image`. Keep standalone
+video narrow and standalone render codec-free.
+
+The guard restructure must address both existing decode refusals:
+`check_features` rejects nonempty decode feature entries, and
+`classify_graph` separately rejects `ocelli-dicom` in the decode graph.
+Replace both obsolete decode-only restrictions with the approved exact
+feature and resolved-package allowlists. Do not exempt the whole decode
+graph or remove the render graph's independent dicom refusal. Preserve the
+unrelated wgpu, naga and renderer exclusions and the video-specific feature
+and image-codec restrictions. Actual final package lists are still computed
+from the implementation's resolved graphs, never copied from historical
+counts. Restricted checks remain unperformed under the operator's current
+execution constraint.
+
+The first implementation slice extracts shared per-frame presentation
+resolvers and rewires the existing local consumers. It does not activate the
+decode worker or claim the full remote route. Its independent fixtures must
+distinguish shared provider behavior from each caller's sequence, empty-slot
+and window-index policy.
+
+## Coordinator test placement amendment, 2026-11-18
+
+The native public-route controls are split into
+`crates/ocelli-wasm/tests/remote_independent.rs` and
+`crates/ocelli-wasm/tests/remote_native_endian.rs`, instead of the originally
+listed single `remote_decode.rs`. They retain the numbered acceptance values
+and add independent encoded-identity, OW word-order and deferred-refusal
+controls. `examples/folder-viewer/src/decode-worker.test.ts` is an additional
+unit-level protocol control beside the planned worker. It supplements the
+planned real-browser suite and cannot replace its acceptance evidence. These
+test placements add no public product API or numerical tolerance.
+
+
+## Coordinator implementation amendment, command and response ownership
+
+This refines Scope item 2 after the render-worker implementation reviews.
+It preserves HLD 24's page-packed transferred command buffer, the native
+command layout and F-280's commit-at-dispatch rule. Independent review of
+this amendment passed with zero defects, zero smells and zero nitpicks before
+the next implementation repair. This is design review, not implementation or
+feature acceptance.
+
+An activating render stage binds the successful decode source generation
+explicitly. The render generation and decode generation are independent.
+The stage status also returns the current worker-issued intent, so the page
+can own its first packed batch before any frame has been shown.
+
+Every packed `commands` envelope carries the render `generation` and
+`intent` captured when that batch was prepared, beside `kind`, `id` and
+`buffer`. On receipt the worker checks both against its current source and
+intent before the batch's first native application. Correlation ids are not ownership tokens and their
+numeric order is immaterial. A current-owned low id must work, and a stale
+high id must refuse. Show and release messages also carry their captured
+render generation, so an old source's control cannot change a new source.
+Stage activation remains guarded by the page's load/request ownership after
+each await, as already required by the remote source lifecycle.
+
+Each show creates a fresh, never-reused render intent and stores its exact
+request association: page correlation id, frame, render intent and bound
+decode source. Decode-channel ids have two disjoint roles. Frame decode
+requests use the odd id `2 * intent + 1`. Stage, status and other decode RPCs
+use unique even ids from the page's decode-channel allocator. Neither
+allocator wraps, and both check safe-integer bounds. Thus a frame refusal
+cannot collide with a stage reply on the same worker channel. On a miss the
+page sends the derived odd id in the existing decode message's `id`. The
+decode worker already echoes this id on its port facts, so no decode-worker
+API or export changes are needed. Before configure or commit, the render
+worker requires that reply id to match the derived id of its current
+outstanding miss, with the expected frame and decode source. It never stamps an older reply with a later mutable global intent.
+A resident hit retires any older outstanding miss. Render facts and current
+refusals use the stored page correlation id, rather than leaking the decode
+intent into the page's correlation namespace. Superseded replies are dropped
+without replacing a newer publication or reporting an error as if it belonged
+to the current page request.
+
+Decode failures also arrive directly on the decode Worker channel. Their
+id is the derived frame-decode id, and their refusal carries no generation.
+The page therefore keeps a channel-local association from that id to the
+show correlation id, render intent, render generation and source/load token.
+Only a still-current association can route a decode refusal to its show.
+The page retires these associations on source or show supersession, release
+and paired-worker restart. Direct decode facts never authorize publication,
+and stale direct facts or refusals do not update the current UI. The page's
+stage and other RPC associations use the separate even-id namespace and
+retain their own load/request ownership checks.
+
+A settled frame retains its current publication authority until another show,
+stage or release retires it. A source-owned packed view/window batch and a
+matching refine or final settle can therefore repaint that same frame without
+another decode or resident-frame reinstall. Every settle still matches the
+current frame, source and intent. A newer show, including a miss, retires the
+old authority before any later callback can act. The page's window state
+commits when the current batch is sent, never after a new acknowledgement.
+F-280 still drops a superseded window-choice batch before frame flush.
+
+The pre-stack replay recovers scroll selection after the first stack install.
+Camera and presentation setters can already take effect on an empty stack
+and are absolute setters. Their replay is idempotent. Documentation must not
+say that every pre-stack command has no effect or that the native apply is
+always exactly once, since this first-install replay is an explicit exception.
+There remains only one page-owned packed transfer per animation-frame batch.
+Replay is internal execution of already-admitted same-source history, not
+receipt of another envelope. A later show may have advanced the intent since
+admission, so replay does not re-check that historical intent as if it were
+new input. Source replacement clears the history. Multiple accepted scroll
+batches before the first facts still recover the latest desired selection.
+
+Regression controls cover delayed old-source and older-intent packed windows,
+arbitrary correlation-id ordering, two outstanding same-frame misses followed
+by a newer resident intent and a late reply, a correct current reply after a
+stale one is discarded, and repeated window/pan/invert and interaction-to-final
+publication on an already shown frame without a new decode. They complement
+the existing source-counter desynchronization and nonzero first-selection
+controls. These are functional lifecycle checks, not performance acquisition
+or full feature acceptance.
+
+
+## Coordinator decode release bridge amendment
+
+This is the missing transport for the already approved lifecycle's
+`release_body` call while both workers stay alive. The decode worker gains
+one main-channel request `{ kind: "release", id, generation }`. This does
+not change native exports or the MessageChannel frame/facts shapes.
+`id` remains an arbitrary safe nonnegative correlation. The page allocates
+it from its unique even decode-RPC namespace. The captured generation is
+validated as a u32 and must equal the decode worker's current generation
+before any native call or ownership change. A stale release refuses
+InvalidValue and preserves the newer staged body, cached facts and status.
+
+Matching ownership means either an active stage or an outstanding input
+ticket. A normal failed `stage_body` call can leave a native slot and a
+nonzero JS ticket while `staged` is false. Release must free that failed-stage
+slot too. Call guarded `release_body` once when either form of ownership
+exists. Only a native return of 1 confirms the drop. Then retire the current
+stage, ticket, current numeric instance/series references, frame count and
+kept facts. Keep the wasm instance, bound port and lifetime identity
+counters/maps alive. The generation remains unchanged on release. The next
+successful stage advances it normally, so a late old release cannot retire
+a successfully staged replacement.
+
+A matching release with neither a stage nor an outstanding ticket is a true
+no-op, including a never-owned worker and an already-clean duplicate. It
+must not initialize an instance or call an export. A confirmed owned release
+replies with the normal successful status shape plus `released: true`,
+`staged: false` and the retained generation. A true no-op replies with
+`released: false` and the same clean status.
+
+If an owned native release returns 0, do not claim a drop or clear JS
+ownership, facts or metadata. The export's 0 can also mean its native borrow
+was unavailable. Refuse ExportUnavailable with a static structural error and
+leave ownership available for a later confirmed retry. No new refusal code
+or worker initialization is needed. A later return of 1 completes retirement.
+Page cleanup may retire the paired cohort after a still-current cleanup
+refusal, but an old release response cannot retire a newer load's cohort.
+After a confirmed release, decode and kept-facts requests use the existing
+no-stage refusal without invoking native decode.
+
+Strict own-key validation applies to the new request. The existing poisoned
+worker guard precedes dispatch, so release never calls an export after a
+trap. Release does not close or replace the port or mint another worker.
+The page retires its pending show/decode associations at release time and
+sends the decoder's captured generation independently of the renderer's
+captured generation. Both release responses are diagnostics, not authority
+to revive an old load or window choice.
+
+Fixtures must cover active release and body export count, duplicate and
+pre-stage no-op, stale release after a newer stage with facts preserved,
+new stage and decode over the same instance/port, strict malformed envelopes,
+a failed stage with an allocated slot followed by confirmed release and
+valid retry, an owned 0-return refusal followed by a confirmed retry, and no
+exports after a mocked trap. This is a bounded decoder provider
+bridge. Page wiring, arming and actual worker/browser acceptance remain open.
+
+
+## Coordinator presentation publication clarification
+
+The page commits its logical remote window choice when the packed batch is
+sent, as F-280 requires. Publication separately waits for that command
+request's existing correlated status. No new worker message or window-state
+confirmation is added. Only a successful status matching the source,
+render generation, intent, show and frame may post that job's settle.
+A refused presentation posts no settle and preserves the drawn frame.
+Newer input, a terminal refusal or release retires that operation's pending
+publication authority. This ordering does not wait for an acknowledgement
+to commit the window choice.
+
+Every accepted facts reply must also consume a live source-owned show or
+frame entry. A cold-miss status replaces its show entry with a frame entry
+for the same immutable show, frame, generation and intent. Facts, a terminal
+render or decode refusal, supersession and release retire that entry. A
+duplicate or late facts reply cannot revive it. An unresolved show may keep
+only the bounded resolver needed to learn its actual worker-issued intent
+before dispatching queued newer input, never authority to repaint it.
+
+Independent review is required before applying this clarification.
+
+
+## Coordinator source catalogue and remote controls clarification
+
+The strict 76-byte frame record has no modality or preset catalogue. Keep
+that record unchanged. Add a bounded stage-time metadata bridge from the
+already parsed source, without another Part10 parse. Move the existing pure
+WindowPreset enum and its unchanged centre/width getters to ocelli-pixel,
+re-exporting it through ocelli-viewport::presentation to preserve existing
+Rust callers. This makes one numeric provider available to the decode build
+without introducing the forbidden viewport dependency into its graph.
+The local preview and remote catalogue use the same provider. Do not copy
+preset numbers into JavaScript.
+
+The native staged instance remembers whether its actual Modality is CT.
+A private decode-build export stage_presets_json returns at most the three
+existing preset rows for a staged monochrome CT source, otherwise an empty
+array. Each row has id, label, center, width and function, using existing
+command tokens, constant labels and LINEAR. No arbitrary source string is
+returned. The decode worker reads this bounded catalogue during successful
+staging and adds presets to that stage's existing status. The stage reply's
+captured decode generation and source identity own the catalogue. Release,
+replacement and failed staging retire it. An unstaged call refuses staged.
+The worker and page validate the bounded row shape before use. No numeric
+catalogue changes, public core export, frame ABI change or per-frame parse
+is introduced.
+
+For AC35, first activation invokes the actual local fitView only when the
+held local mode is one-to-one. Its activation-only call bypasses pending
+Display cancellation and suppresses copyZoom propagation. It runs before
+remoteDisplayed is set. The local series, window, selection, rotation and
+flips remain unchanged. Other cells remain unchanged. A local free camera
+that was not one-to-one remains unchanged. Show local therefore returns a
+former one-to-one cell at fit, while preserving a previously free camera.
+This narrows the older unconditional-fit wording. Remote one-to-one and
+cine keep their exact named refusals.
+
+The current remote RGB publisher does not apply Presentation changes.
+Colour W/L, presets and invert therefore give a named colour-presentation
+unavailable result and post none of those commands. Geometry remains
+supported. Colour Reset restores camera identity and Fit only. Monochrome
+Reset restores Rotate zero, both flips false, the current record's window
+and explicit invert, then Fit, with rotation reset before Fit. No new colour
+arithmetic is added by this controls component.
+
+Frame stepping keeps the existing policy: each accepted record supplies its
+own window and invert and performs Fit, which resets pan and zoom but keeps
+rotation and flips. A new source explicitly resets rotation, flips, pan and
+zoom before its first Fit so worker reuse cannot inherit another source's
+camera. Same-source view redraw uses the retained publication and sends no
+new Show, Scroll, decode or facts request. Positive finite zoom has no new
+arbitrary clamp. Invalid or nonrepresentable candidates refuse honestly.
+CSS coordinates remain CSS coordinates at every DPR.
+
+A same-frame control has its own source/job-bound choice identity. Newer
+choices retire older callbacks even when frame and render intent are equal.
+Logical window choice commits at send. Only that exact choice's existing
+successful commands status may post its settle. Recompose a bounded desired
+state on valid retry rather than assuming a refused atomic batch applied.
+Preserve the rotation at the most recent Fit separately from the current
+angle, so replay can restore the same fit basis before applying current
+rotation, zoom and pan. Use the one existing RAF transfer path and its
+64-command cap. No new scheduling framework or JavaScript LUT is added.
+
+These provider and control clarifications require independent review before
+implementation. Actual colour refusals, preset provenance, one-to-one
+activation, source reuse, anchored pan/zoom and physical canvas behavior
+remain acceptance obligations, not results supplied by this design text.
+
+
+## Coordinator physical display aspect clarification
+
+Approved bounded clarification. Independent design pass2 reports0D0S0N at draft SHA2442f2910483e295c88d8470d891bbd38953d6ea21d0e4abbd7f128d24859256. Implementation and geometry acceptance remain open.
+
+## Problem and existing source seams
+
+The current remote route conveys columns/rows but no display spacing. A correct per-frame rescale/window pixel can consequently be painted in the wrong physical shape. Existing native View capability is insufficient because this consumer supplies unit spacing.
+
+The concrete existing providers and consumers are:
+
+- `crates/ocelli-dicom/src/multiframe.rs:234`, `MultiframeMetadata::resolve(frame, group, attribute, TopLevelFallback::Allowed)`: per-frame, shared, then top-level precedence, with malformed group refusal and duplicate provenance. It resolves evidence, not pixel geometry arithmetic.
+- `examples/folder-viewer/src/preview.rs:2410`, `frame_facts`, and :2580, `spacing_pair`: Pixel Measures Sequence (0028,9110)/Pixel Spacing (0028,0030), then top-level Imager Pixel Spacing (0018,1164) only when Pixel Spacing is absent. A present unusable Pixel Spacing does not fall through. `page.html`'s `greyAspect` uses positive row/column values for display and otherwise square fallback. This path does not currently consume Pixel Aspect Ratio.
+- `crates/ocelli-dicom/src/frame_geometry.rs:243`, `FrameGeometry::derive`: the same resolver plus `PixelSpacing::new`, but also requires position/orientation and creates patient-plane calibration evidence. Do not require or invent those extra patient-plane attributes for 2D display.
+- `crates/ocelli-wasm/src/remote.rs:539`, `stage_body`: already parses once, projects metadata and constructs MultiframeMetadata. Its `PresentationCache` at :274 and `cache_presentations` at :320 hold one common record plus records backed by actual per-frame items. The staged ParsedDicom remains live. This is the efficient place to resolve additional small display metadata, rather than parsing bytes or projecting the whole object again per decode.
+- `remote.rs:1475`, `write_facts`, and decode-worker's `parseFactsRecord` preserve the fixed76-byte record, including RESERVED0. No spacing exists there.
+- `render-worker.js` `commitHeld` installs stack keys, commits samples and keeps facts by frame. `runShow` restores cached samples and relays that frame's kept facts. Neither route supplies spacing.
+- `crates/ocelli-wasm/src/session.rs` `commit_cached_frame`, `show_resident` and selected stack epoch/content/extent checks are the concrete native admission seams. `crates/ocelli-viewport/src/view.rs:164` supplies spacing to View, and :184 Fit uses it for rotated physical bounds. `placement.rs:57` is an existing patient-plane caller of set_spacing, not a remote caller. Do not fabricate ImagePlane values or index shifts to invoke it.
+
+Reference source checkpoint for this audit is `a0067cfa8df4ecd3d0ee9c787f2602dd49f73b0b`, with the prior read-only aspect audit's hashes. Current canonical F-202 plan blob when drafting: `812e10c42418e1247c294d285ea7cb155eb2f3e6`. Later controls work must compose this amendment rather than silently assuming geometry already exists.
+
+## Shared Rust display evidence and explicit fallback policy
+
+Introduce a small concrete display-aspect resolver in ocelli-dicom, using the existing MultiframeMetadata resolver and existing decimal/integer/spacing validation. It does not depend on viewport, require an ImagePlane, introduce a trait or interpret a patient transform. Its result distinguishes effective source/provenance, usable positive row/column steps, and unavailable/assumed-square disposition. Share the existing MultiframeMetadata resolved element and provenance only. Preserve local preview's legacy spacing_pair and top_level_pair policy, public facts and calibration behavior. The strict remote disposition does not replace the local result or tighten local malformed-input handling. Common existing decimal parsing primitives may be reused, but caller admission policies stay explicit.
+
+This is a display rule, not a new measurement calibration policy. [PS3.3 10.7](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_10.7.html) gives row-then-column spacing and singleton-zero exceptions. [C.7.6.16.2.1](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.16.2.html) defines Pixel Measures. [C.7.6.3.1.7](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.3.html) defines Pixel Aspect Ratio as positive integer vertical/horizontal proportions. HLD16's Canvas and World distinction remains intact. Relative or detector spacing must not authorize millimetre measurements.
+
+| Evidence | Display disposition |
+| --- | --- |
+| Resolved Pixel Spacing has exactly two finite positive DS values | Use its row/column steps, preserving per-frame/shared/top-level source and duplicate provenance. Ignore lower-priority aspect evidence. |
+| Pixel Spacing is present but empty, malformed, wrong VM/VR or numerically unusable | Aspect unavailable, square display fallback. Do not hide it by falling through to Imager Pixel Spacing, PAR or a lower-priority declaration. Structural invalid functional groups still use the existing attribute refusal rather than inventing valid metadata. |
+| Pixel Spacing absent, usable top-level Imager Pixel Spacing | Use its ratio for display only, labelled detector-plane evidence. Never call it patient calibration. |
+| Pixel Spacing absent, Imager Pixel Spacing present but unusable | Aspect unavailable with square display fallback, preserving the local provider's refusal to invent usable spacing from bad evidence. |
+| Both spacing attributes absent | Use explicit unit steps with assumed-square status, matching the existing local display policy. Pixel Aspect Ratio support is deferred and is not introduced by this repair. |
+| Only Pixel Aspect Ratio is present | It remains outside this provider's supported inputs, matching the local route. Use explicit assumed-square steps and make no physical distance claim. |
+| Valid zero spacing on its corresponding singleton dimension | Keep that DICOM validity distinct from an invalid zero on a nonsingleton axis. Display uses the local-compatible square fallback with singleton-aspect-unavailable status, not a divide by zero or a collapsed image. Measurements retain their existing separate policy. |
+
+Negative or nonfinite values and zero on a nonsingleton dimension are unusable. A positive pair whose derived native display map cannot be represented is an honest geometry refusal, never an arbitrary clamp or a changed tolerance. Nominal Scanned Pixel Spacing is not silently introduced as another source here because the inspected local provider does not consume it. Supporting it later needs an explicit policy amendment. No string or numeric source payload is echoed in errors.
+
+Use a concrete typed result with static source/status codes and at most two f64 steps. Effective spacing remains in the existing provider's units. No ratio normalization or PAR parsing is added. JavaScript validates the bounded transport and forwards values, without parsing DICOM DS/IS, choosing precedence or calculating aspect ratios. Square fallback must write explicit unit steps so a previous nonsquare frame cannot leak into it. Existing local patient-plane and calibration providers are not weakened.
+
+## Staged ownership and bounded storage
+
+Extend the existing common/per-frame presentation cache into a clearly named cached-frame-metadata record that additionally carries this small resolved aspect result. Do not allocate a second vector indexed solely by declared NumberOfFrames. Resolve the common fallback once and only allocate per-frame records for actual parsed Per-Frame Functional Groups items, as the current cache does. Invalid per-frame evidence is retained as that frame's unavailable/refusal disposition rather than falling back to the common record.
+
+Before reserving, checked-multiply the actual item count by the combined metadata record size, enforce the existing MAX_STAGED_BYTES limit as an upper bound on this combined metadata allocation, use fallible reservation, and verify actual capacity charges. This does not raise a source/sample ceiling or assert an RSS bound. Use the existing TooLarge refusal on capacity failure. The type remains fixed-size, with no retained arbitrary strings or additional full metadata projection. Release/replacement drops the cache with the source. Failed staging publishes no cache. Decoding reads one cached result without per-frame source parsing or new proportional allocation.
+
+Expose a private decode-build `frame_display_aspect(frame)` metadata reader through the existing staged owner. It refuses unstaged/out-of-range access and returns one bounded static-shape result, not a source-wide table. The worker reads it for the exact successfully decoded frame in its serialized decode operation. The76-byte native facts record remains byte-identical, its reserved field remains0 and no appended tail is accepted.
+
+## Worker transport and resident metadata
+
+Add an explicit `aspect` member to the outer facts envelope on the paired port, not inside the strict scalar facts record. Keep `{kind,id,frame,facts,generation}` and add only this bounded typed member. Update exact own-key allowlists and validators at both producer and consumer. Decode generation, immutable show-derived odd id and frame qualify aspect together with facts, before any native adoption. The direct page-channel decode facts remain nonauthoritative.
+
+Render's existing kept-facts entry becomes one kept-frame metadata entry containing scalar facts and aspect from the same accepted commit. They are installed and retired together. A resident query uses the same key/epoch/content/extent as today. on a hit its kept metadata supplies that frame's aspect, never a global latest value. A cache miss decodes again and replaces metadata only after the qualified commit. Dropping/replacing a source clears the whole companion metadata map. This proposal keeps the generic committed-sample cache representation and constructor unchanged. It is the existing source-owned retained record, paired with cached sample identity, that owns resident geometry.
+
+Successful render facts relays include the same aspect disposition for optional status evidence, with the page's one-shot operation authority unchanged. Page state may retain it but performs no DICOM arithmetic or CSS compensation. Same-frame controls redraw the native retained publication, without facts queries or another geometry lookup.
+
+## Concrete native render consumption
+
+There is no existing spacing command to repurpose. Add private specialized siblings to the selected cached-frame admission and resident-show seams, for example `commit_cached_frame_with_aspect` and `show_resident_with_aspect`. Keep existing exports and callers unchanged. They take the existing viewport/index/epoch/content/extent ownership plus the validated two aspect steps. The render worker alone calls these specialized siblings through the existing transferred-frame and frame-cache adapters. No new public page command kind or snapshot tunnel is introduced.
+
+The cold path validates all aspect and normal ownership inputs before changing View. It performs the existing selected commit, then applies validated spacing and an explicit zero index shift as an infallible final adoption step, before any Fit/publisher. The resident path applies its kept aspect only if the actual native resident lookup succeeds under the same selected index/epoch/content/extent. A miss or refusal leaves camera spacing, retained publication and pixels unchanged. Allocation or payload failure must never apply aspect early. If implementing these post-commit guarantees would require a new fallible step, use a candidate View and commit together instead of claiming atomicity without it.
+
+Native validation checks finite positive effective display steps, nonzero source extent, and a representable nonsingular display map for the actual Fit operation. The native provider, not JavaScript, owns camera math. Its row/column assignment is `set_spacing(column_step,row_step)`. A source change, unit fallback, cold commit and resident return each supply explicit geometry, so a previous source/frame never donates spacing. Do not require that a metadata companion still has a native cache entry after eviction: the actual cache lookup decides residency and miss recovery.
+
+Qualified frame metadata adoption does not itself draw. The existing frame presentation batch then performs Fit using that adopted aspect. Its existing successful commands status gates posting settle. The current source/frame/show/render-generation/intent and choice checks still govern commands and publication. Stale geometry must be dropped with stale facts before either specialized native call. A late old refusal or old native success cannot update new source metadata, unblock its selection wait or authorize publication.
+
+The generic pixel/sample transfer and76facts ABI remain unchanged. The private outer envelope and optional specialized internal adapter/export seams are the declared transport changes. Decode gains no viewport/render dependency, no new manifest convenience dependency, no JavaScript DICOM implementation and no source echo.
+
+## Literal controls and acceptance obligations
+
+No values below are acquired observations or new tolerances.
+
+1. Four columns by four rows, row spacing2 and column spacing1, zero rotation/flip/pan, CSS400 by400. Physical width is4 and height8, fit scale50CSS per unit, so displayed bounds are exactly200 by400, centered with100CSS margins left/right. Unit spacing incorrectly gives400 by400. Assert native placement/extent and actual canvas interior/background at hand-chosen points away from interpolation boundaries, using existing byte assertions and tolerance policy.
+2. Enhanced frame0 Pixel Measures `[2,1]`, frame1 `[1,2]`, top-level `[9,9]` deliberately wrong. Expected frame0 bounds200 by400, frame1 bounds400 by200 with100CSS top/bottom margins, then resident0 back to200 by400. Require decode log `[0,1]`, source parseCount1 and restored own metadata on return. Derive expected points independently of View helpers. A test that only inspects the metadata cannot establish physical drawing.
+3. Shared Pixel Measures with no per-frame override, a usable override, a present malformed override and top-level fallback pin resolver precedence. An unusable effective value must not become a lower-priority valid pair. Distinguish structural group error from square/unavailable display disposition.
+4. Pixel absent plus Imager2/1 displays200 by400 but carries detector-only status. PAR-only inputs remain explicitly assumed-square, as on the local route. Complete absence, invalid spacing and valid singleton-zero cover explicit square fallback and no divide-by-zero. No mm readout may be enabled by detector/PAR evidence.
+5. Cold geometry refusal, invalid native steps, stale index/epoch/content/extent, resident miss and source replacement preserve old camera/publication/pixels. Delayed old frame geometry after newer selection and delayed old-source geometry after replacement cannot reach the new View. Duplicate/consumed facts retain the existing one-shot behavior.
+6. A resident hit must use its own geometry without native sample re-upload, second decode or parse. Cache eviction followed by a miss must recover through the ordinary qualified decode route. Source release and failed-stage cleanup retire metadata and exact source references.
+7. Preserve all earlier per-frame rescale/window87/128/87, single-frame identity/inversion, retained-canvas presentation refusal and controls assertions. The aspect amendment changes shape only, not LUT numbers. Use nonsquare actual source grids and accepted scalar patterns rather than a square-pixel-only browser test.
+8. Run scoped provider/native/worker/browser controls at the final exact staged tree. Record author implementation, independent review, semantic negatives and actual browser observations separately. Existing release budgets and graph guards still apply, with no budget/tolerance/gate changes inferred from this draft.
+
+The local-compatible square-display dispositions, combined metadata cap and specialized native admission seams are approved design decisions after independent passes1 and2. They are not pre-existing provider behavior or acquired implementation results.
+
+Coordinator assessment: keep this repair aligned with the existing local Pixel Spacing and Imager Pixel Spacing display policy. Do not add PAR support, normalization or new measurement calibration. Pixel Aspect Ratio remains a named unsupported display-aspect input here. The native setters are infallible, but finite positive input alone does not prove the composed camera map representable. Validate the candidate View under the current rotation and actual extent before commit, then apply only the already validated spacing after successful selected admission. Independent design pass2 accepts this bounded clarification.
+
+Legacy compatibility controls: local Pixel Spacing DS components ["1", "", "2"] and LO text ["1", "2"] keep their current Pair1/2 output, while the strict remote caller reports unavailable and forwards unit steps. Both callers use the existing functional-group resolution, without duplicating its precedence or changing local handling. This is the S1 clarification from independent design pass1.
+
+
+## Coordinator aspect transaction and private wire clarification
+
+Approved bounded design clarification after independent pass2,0D0S0N at draft SHAff01666e4a2648282381d60a91a23ab4debcfcb61a99ec2b027c8b19ad39d676. Implementation and runtime acceptance remain open.
+This adopts the concrete ordering analysis in
+/private/tmp/F202-aspect-consumer-ordering-preparation.md. Its actual packed
+presentation transaction replaces the earlier admission-time camera mutation.
+The typed native provider at136650 remains unchanged.
+
+## Native transaction and ownership
+
+Use the preparation's specialized apply_frame_commands_with_aspect operation,
+qualified by exact current adopted index/epoch/content/columns/rows. Keep one
+fixed-size adopted-payload identity, set only after successful qualified cold
+commit or actual resident adoption, cleared on configure, source clearing,
+selection changes and legacy unqualified commits. A real cache miss grants no
+identity. A selected adopted payload may survive its separate cache eviction.
+
+Reuse the native packed parser and existing command semantic arithmetic. The
+frame transaction rejects Scroll, verifies Fit's source extent, supplies its
+own aspect to a candidate View with zero index shift, applies the actual
+packed Rotate/Flip/Fit/window/invert/pan/zoom operations in order and validates
+the actual final map before one commit. Fit dimensions come from that actual
+batch, or retained fitted dimensions for a same-frame gesture. No guessing
+future CSS dimensions or old rotation at sample admission. Keep normal mixed
+selection commands unchanged. The specialized no-Scroll transaction avoids a
+source-sized StackSequence clone. Do not add a second LUT, parser or view
+formula, new dependency, generic adapter framework or unsolicited optimization.
+
+A checked View provider reuses its existing coefficient construction, rejects
+fallback centre/rank-one maps, rejects nonfinite f32 narrowing and rejects an
+exactly singular narrowed2D basis. No epsilon or new tolerance. Validate actual
+Fit positivity/extent/representability so defensive fit fallback cannot be
+mistaken for acceptance. Failure consumes bulk by the existing contract but
+leaves camera/presentation/generation/refining unchanged. A successful cold or
+resident sample adoption is not rolled back, but no settle draws it after a
+refused frame transaction. The old physical canvas and page published facts
+remain until successful qualified commands and settle.
+
+The private commands envelope gains optional frame. Page frame-presentation
+and same-frame view batches include it, selection Scroll omits it. Render
+validates its exact schema and matches current publication frame, source role,
+generation and intent before deriving native identity and aspect from that
+publication. It never trusts page-supplied content or spacing. The native
+no-Scroll check is the final scope boundary. Existing command bytes, public
+@ocelli/core exports and successful/refused response vocabulary stay intact.
+Missing specialized exports refuse explicitly, with no unit-aspect fallback.
+Use one fixed per-instance command sink context, cleared in finally, rather
+than allocating adapters per pointer event. Retain one RAF transport and the
+existing qualified command status before settle. Future same-frame choice
+identity also gates old successes, even when source/frame/intent are equal.
+
+## Private32-byte aspect wire
+
+The decode build adds private display_aspect_staged(frame) returning32 on
+success and display_aspect_ptr() for its fixed preallocated source-owned wire
+buffer. Native typed frame_display_aspect supplies the values without parsing
+or allocating per frame. No new JSON/formatting dependency is needed. Getter
+failure, replacement and release invalidate the ready flag, so the pointer
+export returns0 until another successful getter. Preallocate this small owner
+once with the existing facts owner, not during decode. Fixed76facts and its
+RESERVED0 bytes remain unchanged. No appended facts tail is accepted.
+
+Little-endian layout:
+
+| Offset | Value |
+| --- | --- |
+| 0 | row_step f64 |
+| 8 | column_step f64 |
+| 16 | source u32:0Pixel-top,1Pixel-shared,2Pixel-perframe,3Imager,4assumed-square |
+| 20 | status u32:0usable,1unavailable,2singleton-unavailable,3assumed-square |
+| 24 | source_frame u32, exact requested frame for perframe source, otherwise0 |
+| 28 | duplicate source bits u32:1top,2shared,4perframe, no other bits |
+
+The decoder reads this exact bounded record inside its serialized owning-frame
+operation, copies only scalar metadata into a closed plain object and drops
+the borrowed DataView before another wasm call. It reacquires fresh memory
+views after any wasm call that may grow memory. It does not cache a wire view
+or export metadata bytes to the page. Nonfinite/nonpositive steps, unknown
+codes/bits, wrong source_frame, inconsistent assumed source/status or nonunit
+fallback steps refuse structurally. JavaScript validates and forwards metadata
+but performs no DICOM parsing, source precedence, ratio normalization or
+geometry arithmetic.
+
+The paired facts envelope gains only aspect, outside the scalar facts object.
+Its closed object is {rowStep,columnStep,source,status,sourceFrame,duplicates},
+with numeric codes above. Both worker validators use exact own-key sets and
+bounded fields. Match source/decode generation, immutable odd association and
+frame before any adoption. Direct page-channel decoder facts stay
+nonauthoritative. Renderer retains facts and aspect together for each actually
+committed frame and clears them together on source replacement. Resident hits
+use their own stored metadata only after the real native cache hit. Renderer
+facts relays may carry the same bounded object to the page for status only,
+without a transfer list or page geometry implementation. The page cannot send
+replacement aspect values through the commands envelope.
+
+## Required controls and current scope
+
+Preserve the preparation's concrete native and real canvas inventory:
+4x4 row2/column1 Fit400 gives200x400, inverse perframe gives400x200,
+resident return restores200x400 with decode log[0,1] and parseCount1,
+Rotate0 on a reused source precedes the real Fit, same-frame Fit-basis replay,
+wrong current-payload identity/refused width/map preserves state and pixels,
+valid active payload after cache eviction, stale/consumed facts and old choice
+success cannot settle. All earlier87/128/87 and invalid-LINEAR-width retention
+controls remain unchanged. Add exact32wire golds, frame/source readiness,
+release/failure pointer invalidation and fresh memory-view controls. No real
+trap, security/CSP, benchmark/timing/throughput/RSS/HWM acquisition is granted.
+
+This is a new private provider/consumer invocation of the existing native
+window-command semantic owner. F280's final writer census must include it and
+verify it does not introduce an independent window policy or duplicate LUT.
+Compilation, independent implementation review, matched artifacts and actual
+canvas observations remain separate obligations. No design approval alone
+supplies them.
+
+## Worker publication eligibility
+
+Every newly adopted cold or resident publication starts with eligible=false.
+Only a successful specialized transaction on that exact current publication
+sets it true. After validating the current source generation, intent and
+publication/frame ownership, clear eligibility BEFORE invoking a frame
+transaction that could refuse. An admitted current selection operation also
+retires eligibility before native application. A failed native operation
+therefore cannot reuse a previous success to authorize settle. Envelope-invalid,
+stale, wrong-source/intent/frame and otherwise unowned packets must not disarm
+a newer publication. These are operation ownership rules, not correlation-id
+age or an authorization inferred from a status reply.
+
+runSettle requires eligible plus every existing current publication qualifier
+before calling a publisher. A successful settle retains eligibility for the
+normal repeated refine/final path. A new show, source replacement, release or
+publication retirement drops the whole publication and its flag. The existing
+serialized/FIFO worker needs no second counter, acknowledgement or response
+kind. Page command-status/choice gating stays necessary as well. Add controls
+for settle before the first transaction, after a refused same-frame native
+transaction, after a valid retry, for repeated settle after valid application,
+and for an obsolete/unowned failure that must not disarm the newer owner.
+
+## Lead amendment on the decode gate, 2026-11-20
+
+The operator ruled on 2026-11-20 that the wasm gate is amended to the
+approved D-35 edges and the decode size record is re-baselined to the
+measured module. Neither is a tolerance change.
+
+- `scripts/decode_graph_check.py` holds the decode-worker feature to exactly
+  `dep:ocelli-dicom`, `dep:ocelli-codec`, `dep:ocelli-pixel` and
+  `ocelli-codec/image`. The loop that refuses a codec or parser name outside
+  the video route skips decode-worker only because its exact set is checked
+  first. A feature that names `decode-worker` or `video-worker` as an entry
+  is refused, because it would enable that worker's edges from outside both
+  routes.
+- The decode walk refuses every wgpu crate, Naga, ocelli-render and
+  ocelli-viewport by name. `ocelli-codec` is no longer refused there. The old
+  refusal of `ocelli-dicom` in the decode walk is replaced by the pinned
+  `DECODE_ALLOWED` set, all 95 packages the decode graph named on
+  2026-11-20. The set is the whole graph rather than its difference from the
+  render graph, so a crate the render graph later gains does not widen what
+  the decode module may link. Removing one name from the set turned the real
+  check red with that name, and restoring it turned it green.
+- The decode-graph guard's probes moved with it. `decode-worker-dep` feeds
+  the approved set plus `dep:wgpu`. `decode-worker-dicom-crate` became
+  `decode-worker-unpinned-crate`, the ratchet, whose control is the pinned
+  parser alone. `decode-worker-video-crate` became `decode-worker-renderer`,
+  whose control is the codec alone, because the codec crate is now a
+  reviewed decode edge. `decode-worker-wgpu-crate` and
+  `nested-worker-feature` are new. Two video-worker probes expected the
+  message from before the ocelli-geom edge and were corrected in the same
+  pass. Every refusal probe is red for its declared reason and every
+  control is green, and with the pinned set emptied the parser-alone
+  control turns red.
+- `ci/wasm-decode-size.json` records 2,204,235 bytes from `bin/ocelli.sh
+  wasm-decode` on 2026-11-20, with the cause in its note. The ruling quoted
+  2,204,330 bytes, measured on an earlier composition tree.
+- The shared `ocelli-codec` declaration enables `video`, so the decode
+  module compiles the demuxer module as well and exports none of it. The
+  guard's `-e normal` walk names packages, not features, so it cannot see
+  this. It is the declaration D-35 approved, so it is recorded here rather
+  than refused.
+
+## Carried to S49, 2026-11-23
+
+The operator closed S48 with the ready set and carried F-202. Remote
+DICOMweb display through the browser decode and render workers is
+integrated. The S48 whole-sprint review found AC8, AC13, AC16, AC19, AC21,
+AC22, AC23, AC25, AC26, AC28 and aspect obligation 8 open. The remote route
+tests (`tests/remote_route.rs`) and AC25's test arming do not exist yet. The
+decode module's size record has no accept path, gzip ceiling or history
+chain, which AC11 asks for. The remote display applies no display shutter or
+overlay plane, and every remote frame says so on screen until F-247's remote
+half lands.

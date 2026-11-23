@@ -172,17 +172,19 @@ form as the table above, with the date it was decided.
 | alloc-no-stdlib 2.0.4 and alloc-stdlib 0.2.4 | BSD-3-Clause in registry metadata, alloc-stdlib ships no licence file | yes | yes, not shippable | 2026-11-05 |
 | libmpeg2 | GPL-2.0 | **NO** | no | 2026-11-07 |
 | FFmpeg MPEG-2 decoder source | LGPL-2.1-or-later | **NO** | no, ffmpeg runs only as a host tool | 2026-11-07 |
+| ISO/IEC 13818-4 video conformance bitstreams | ISO and IEC copyright, no open licence | not assessed | **NO** | 2026-11-21 |
 
 **libmpeg2 and FFmpeg's MPEG-2 decoder source are read-blocked from
 2026-11-07**, by the operator's answer to F-242's question 4, for the reason
 dwv is: translating a decoder's source into Rust is a translation. They are
 not to be read or depended on by a person or an agent on this project. ffmpeg
 itself stays allowed as a host tool that is run, as "What a dependency is"
-says, and its source is not opened. Until F-242 lands,
-`scripts/source_provenance_check.py` does not enforce these two rows, and this
-paragraph is the rule. F-242 adds libmpeg2 to the checker's mention,
-dependency and URL rules, and ffmpeg's source to its dependency and URL rules
-only, because naming ffmpeg as a host tool is allowed.
+says, and its source is not opened. Since F-242,
+`scripts/source_provenance_check.py` enforces both rows. It refuses libmpeg2
+by its mention, dependency and URL rules, and ffmpeg's source by its
+dependency and URL rules only, because naming ffmpeg as a host tool is
+allowed. The dependency rule also refuses a declared dependency that wraps the
+ffmpeg host tool, because a declared dependency is not a host-installed tool.
 
 ### Shipped binary notice sources
 
@@ -632,6 +634,39 @@ reason.
 Reading them, and depending on pydicom itself, is a separate question and the
 answer to both is yes. pydicom is MIT licensed, and this repository uses it as
 tooling around the corpus rather than as a source of code or of fixtures.
+
+### The MPEG-2 conformance bitstreams, against the three questions
+
+These are the conformance test sequences ISO/IEC 13818-4:2004 distributes as an
+electronic annex to the standard, not as an open repository. They are data
+rather than source, so "depend" here means "may a case be redistributed and
+cited", which is what `corpus/manifest.tsv` records per row.
+
+1. **Is there a licence file?** No. The streams come as part of a standard
+   published under ISO and IEC copyright, and no licence file accompanies
+   them.
+2. **Does the platform's metadata report a licence?** No open licence. ISO's
+   former Publicly Available Standards page now says only that those
+   deliverables "are now available at no charge on the ISO and IEC webstores",
+   and the lead could not confirm that 13818-4 is among them. The lead found
+   no term, for a paid or a no-charge copy, that grants redistribution.
+3. **Does the licence permit the use?** No. The use needed here is
+   redistribution inside `corpus/manifest.tsv`'s corpus, with a per-case
+   `licence_url` someone could act on. Nothing found grants that.
+
+**The answer is no on all three questions, so the streams do not enter the
+manifest.** F-242's evidence uses the synthetic clips that
+`scripts/video_synth.py` generates either way.
+
+The sources checked on 2026-11-21 were the catalogue entry for
+ISO/IEC 13818-4:2004 at iso.org/standard/40092.html, which returned HTTP 403
+so the electronic-annex sentence was read through search results quoting it,
+the Publicly Available Standards page at
+standards.iso.org/ittf/PubliclyAvailableStandards/index.html, and the ANSI
+webstore preview of INCITS/ISO/IEC 13818-4:2004.
+
+Reading the streams locally, if someone has a copy under ISO's terms, is a
+separate question that this record does not answer.
 
 ## One defect worth naming, because it is everywhere
 

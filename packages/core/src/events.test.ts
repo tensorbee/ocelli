@@ -264,11 +264,17 @@ describe("F-103 event catalogue", () => {
     }
     // F-069 is the shell listener. F-245's client and provider listen on the
     // caller's own AbortSignal, which is cancellation and not a second
-    // catalogue. events.ts stays the only catalogue.
+    // catalogue. F-241's video source listens to its own worker's protocol
+    // messages. Its private Folder page owner and bounded JSON reader also
+    // listen on their own cancellation signals, not a second catalogue.
+    // events.ts stays the only catalogue.
     expect([...listeners].sort()).toEqual([
       "dicomweb-viewer.ts",
       "dicomweb.ts",
       "pointer.ts",
+      "video-folder-page.ts",
+      "video-folder.ts",
+      "video.ts",
     ]);
     expect(declarations).toEqual(["events.ts"]);
   });

@@ -356,6 +356,51 @@ class DecodeExports(unittest.TestCase):
             any("attachOffscreenCanvas" in problem for problem in problems),
             problems)
 
+    def test_the_decode_export_list_names_the_metadata_exports(self):
+        # F-249 plan Approach step 7 and AC14: the three metadata exports
+        # join the panic surface, and nothing else changes.
+        self.assertEqual(
+            pin_and_size_check.DECODE_EXPORTS,
+            (
+                "install_panic_hook",
+                "ocelli_version",
+                "panic_record_len",
+                "panic_record_ptr",
+                "metadata",
+                "metadata_ptr",
+                "release_metadata",
+            ),
+        )
+
+    def test_a_missing_metadata_export_is_refused(self):
+        for missing in ("metadata", "metadata_ptr", "release_metadata"):
+            names = [
+                name for name in pin_and_size_check.DECODE_EXPORTS
+                if name != missing
+            ]
+            text = "\n".join(
+                f"export function {name}(): void;" for name in names)
+            with tempfile.TemporaryDirectory() as directory:
+                package = self.bindings(directory, text)
+                problems = pin_and_size_check.check_decode_exports(package)
+            self.assertIn(
+                f"decode bindings do not export {missing}", problems)
+
+    def test_a_missing_video_export_hidden_by_a_longer_name_is_refused(self):
+        # F-249 slice 3 review N6: `video_error` is a prefix of
+        # `video_error_code`, so only the exact `name(` match refuses it.
+        names = [
+            name for name in pin_and_size_check.VIDEO_EXPORTS
+            if name != "video_error"
+        ]
+        self.assertIn("video_error_code", names)
+        text = "\n".join(f"export function {name}(): void;" for name in names)
+        with tempfile.TemporaryDirectory() as directory:
+            package = self.bindings(directory, text)
+            problems = pin_and_size_check.check_video_exports(package)
+        self.assertEqual(
+            problems, ["video bindings do not export video_error"])
+
     def test_a_missing_panic_export_is_refused(self):
         names = [
             name for name in pin_and_size_check.DECODE_EXPORTS
@@ -367,6 +412,56 @@ class DecodeExports(unittest.TestCase):
             problems = pin_and_size_check.check_decode_exports(package)
         self.assertTrue(
             any("ocelli_version" in problem for problem in problems),
+            problems)
+
+
+class VideoExports(unittest.TestCase):
+    """The bridge surface of the video and mpeg2 packs.
+
+    The mpeg2 pack is checked against its own declared list, so an
+    mpeg2-only export the built pack lacks is a refusal and not a check
+    that silently read the video list.
+    """
+
+    def bindings(self, directory: str, names: tuple[str, ...]) -> Path:
+        package = Path(directory) / "pkg-mpeg2"
+        package.mkdir()
+        (package / "ocelli_wasm.d.ts").write_text(
+            "\n".join(f"export function {name}(): void;" for name in names)
+            + "\n")
+        return package
+
+    def test_the_declared_mpeg2_surface_is_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = self.bindings(directory, pin_and_size_check.MPEG2_EXPORTS)
+            self.assertEqual(
+                pin_and_size_check.check_video_exports(
+                    package, "mpeg2", pin_and_size_check.MPEG2_EXPORTS),
+                [])
+
+    def test_an_mpeg2_only_export_missing_from_the_pack_is_refused(self):
+        # The review's M3 shape: the mpeg2 list names an export the built
+        # pack does not carry. The check reads the list it is handed, so
+        # the pack's refusal names the missing export, however the list
+        # got that name.
+        declared = ("video_open", "video_show", "video_decode_rust")
+        with tempfile.TemporaryDirectory() as directory:
+            package = self.bindings(directory, ("video_open", "video_show"))
+            problems = pin_and_size_check.check_video_exports(
+                package, "mpeg2", declared)
+        self.assertTrue(
+            any("video_decode_rust" in problem for problem in problems),
+            problems)
+
+    def test_a_missing_mpeg2_bindings_file_names_the_mpeg2_pack(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "pkg-mpeg2"
+            package.mkdir()
+            problems = pin_and_size_check.check_video_exports(
+                package, "mpeg2", pin_and_size_check.MPEG2_EXPORTS)
+        self.assertTrue(
+            any("The mpeg2 pack did not emit bindings" in problem
+                for problem in problems),
             problems)
 
 
@@ -387,6 +482,32 @@ class WasmPaths(unittest.TestCase):
         self.budget = self.root / "ci" / "wasm-size-budget.json"
         self.budget.parent.mkdir()
         self.budget.write_text('{"bytes": 10000, "tolerance": 0.05}\n')
+        # F-241's check_size keeps judging the decode and video records on
+        # a clean accept, and F-242's keeps judging the mpeg2 record the
+        # same way, so this path-scoped fixture supplies all of those
+        # unrelated surfaces once, in setUp: a decode, a video and an
+        # mpeg2 record, present bindings in all three packages. Export
+        # constants are emptied only inside main()'s context so the checks
+        # cannot read real d.ts content. Writing these in setUp rather
+        # than main() is what makes an unchanged-record assertion in a
+        # test mean the accept path did not write, not that the helper
+        # rewrote the same bytes. The production decode, video and mpeg2
+        # size and export checks keep their own separate tests and are
+        # never weakened here.
+        self.decode_budget = self.budget.parent / "wasm-decode-size.json"
+        self.video_budget = self.budget.parent / "wasm-video-size.json"
+        self.mpeg2_budget = self.budget.parent / "wasm-mpeg2-size.json"
+        for record in (self.decode_budget, self.video_budget,
+                       self.mpeg2_budget):
+            record.write_text('{"bytes": 10000, "tolerance": 0.05}\n')
+        self.plant(b"\0asm", "pkg-decode", "ocelli_wasm.d.ts")
+        self.plant(b"\0asm", "pkg-video", "ocelli_wasm.d.ts")
+        self.plant(b"\0asm", "pkg-mpeg2", "ocelli_wasm.d.ts")
+        # S48 review S4. pkg-video and pkg-mpeg2 are shipped modules, so a
+        # present directory must carry its .wasm. The fixture builds both,
+        # beside the d.ts files the export checks read.
+        self.plant(b"\0asm", "pkg-video")
+        self.plant(b"\0asm", "pkg-mpeg2")
 
     def scan(self):
         with mock.patch.object(pin_and_size_check, "_wasm_sysroot_src", return_value=None):
@@ -409,6 +530,23 @@ class WasmPaths(unittest.TestCase):
             stack.enter_context(mock.patch.object(pin_and_size_check, "PKG", self.wasm / "pkg"))
             stack.enter_context(mock.patch.object(pin_and_size_check, "DECODE_PKG", self.wasm / "pkg-decode"))
             stack.enter_context(mock.patch.object(pin_and_size_check, "BUDGET", self.budget))
+            # F-241's check_size keeps judging the decode and video records
+            # on a clean accept, and F-242's keeps judging the mpeg2 record
+            # the same way, so this path-scoped helper supplies all of
+            # those unrelated surfaces: a decode, a video and an mpeg2
+            # record, present bindings in all three packages and export
+            # constants emptied so the checks cannot read real d.ts
+            # content. The production decode, video and mpeg2 size and
+            # export checks keep their own separate tests and are never
+            # weakened here.
+            stack.enter_context(mock.patch.object(pin_and_size_check, "DECODE_BUDGET", self.decode_budget))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "DECODE_EXPORTS", ()))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "VIDEO_PKG", self.wasm / "pkg-video"))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "VIDEO_BUDGET", self.video_budget))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "VIDEO_EXPORTS", ()))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "MPEG2_PKG", self.wasm / "pkg-mpeg2"))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "MPEG2_BUDGET", self.mpeg2_budget))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "MPEG2_EXPORTS", ()))
             stack.enter_context(mock.patch.object(pin_and_size_check, "wasm_bytes", side_effect=lambda pkg=None: sum(p.stat().st_size for p in (pkg or self.wasm / "pkg").glob("*.wasm"))))
             stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(home), "PWD": str(self.root)}))
             output = io.StringIO()
@@ -423,6 +561,152 @@ class WasmPaths(unittest.TestCase):
         self.assertEqual(status, 1, output)
         self.assertEqual(self.budget.read_bytes(), before)
         self.assertIn("wasm path", output)
+
+    def test_video_accept_refuses_a_leaking_package_without_writing_its_record(self):
+        # The video record's own pre-write path refusal: --accept-video
+        # alone runs the scan first and never touches its budget when a
+        # package leaks. The fixture record content is the exact setUp
+        # bytes, so equality after the refusal proves the write did not
+        # happen, and the render budget beside it is untouched too.
+        self.plant(b"\0asm/Users/someone/.cargo/registry/src/x.rs", "pkg-video")
+        render_before = self.budget.read_bytes()
+        fixture = self.video_budget.read_bytes()
+        status, output = self.main(["--accept-video"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm path", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.video_budget.read_bytes(), fixture)
+        self.assertEqual(self.budget.read_bytes(), render_before)
+
+    def test_video_accept_writes_only_its_own_record_when_clean(self):
+        # The clean positive, isolated to the fixture's own records: the
+        # video accept writes its measured record and nothing else. The
+        # planted fixture module is 4 bytes, so the record carries the
+        # measurement, not the fixture's 10000, and no accept flag is
+        # being run against any real record here.
+        self.plant(b"\0asm", "pkg-video")
+        render_before = self.budget.read_bytes()
+        status, output = self.main(["--accept-video"])
+        self.assertEqual(status, 0, output)
+        self.assertIn("re-baselined", output)
+        recorded = json.loads(self.video_budget.read_text())
+        self.assertEqual(recorded["bytes"], len(b"\0asm"))
+        self.assertEqual(recorded["tolerance"], 0.05)
+        self.assertIn("--accept-video", recorded["note"])
+        self.assertEqual(self.budget.read_bytes(), render_before)
+
+    def test_combined_video_accept_and_size_refuse_before_the_write(self):
+        # The combined flags: the write is skipped rather than happening
+        # before the failing scan, so the video record survives byte for
+        # byte and the output never claims a re-baseline.
+        self.plant(b"\0asm/Users/someone/src/lib.rs", "pkg-video")
+        render_before = self.budget.read_bytes()
+        fixture = self.video_budget.read_bytes()
+        status, output = self.main(["--accept-video", "--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm path", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.video_budget.read_bytes(), fixture)
+        self.assertEqual(self.budget.read_bytes(), render_before)
+
+    def test_mpeg2_accept_refuses_a_leaking_package_without_writing_its_record(self):
+        # The mpeg2 record's own pre-write path refusal: --accept-mpeg2
+        # alone runs the scan first and never touches its budget when a
+        # package leaks. The fixture record content is the exact setUp
+        # bytes, so equality after the refusal proves the write did not
+        # happen, and the video budget beside it is untouched too.
+        self.plant(b"\0asm/Users/someone/.cargo/registry/src/x.rs", "pkg-mpeg2")
+        video_before = self.video_budget.read_bytes()
+        fixture = self.mpeg2_budget.read_bytes()
+        status, output = self.main(["--accept-mpeg2"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm path", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.mpeg2_budget.read_bytes(), fixture)
+        self.assertEqual(self.video_budget.read_bytes(), video_before)
+
+    def test_mpeg2_accept_writes_only_its_own_record_when_clean(self):
+        # The clean positive, isolated to the fixture's own records: the
+        # mpeg2 accept writes its measured record and nothing else. The
+        # planted fixture module is 4 bytes, so the record carries the
+        # measurement, not the fixture's 10000, and no accept flag is
+        # being run against any real record here.
+        self.plant(b"\0asm", "pkg-mpeg2")
+        video_before = self.video_budget.read_bytes()
+        status, output = self.main(["--accept-mpeg2"])
+        self.assertEqual(status, 0, output)
+        self.assertIn("re-baselined", output)
+        recorded = json.loads(self.mpeg2_budget.read_text())
+        self.assertEqual(recorded["bytes"], len(b"\0asm"))
+        self.assertEqual(recorded["tolerance"], 0.05)
+        self.assertIn("--accept-mpeg2", recorded["note"])
+        self.assertEqual(self.video_budget.read_bytes(), video_before)
+
+    def test_mpeg2_accept_keeps_the_record_cause(self):
+        # The placeholder carries the operator decision's cause sentence,
+        # and the accept rewrites the measurement, never the reason the
+        # module exists. A record with no cause leaves none, so a first
+        # accept on a bare record still writes the same shape as before.
+        self.plant(b"\0asm", "pkg-mpeg2")
+        self.mpeg2_budget.write_text(json.dumps({
+            "unmeasured": True,
+            "tolerance": 0.05,
+            "cause": "The operator decision of 2026-11-22, the lazy split.",
+        }) + "\n")
+        status, output = self.main(["--accept-mpeg2"])
+        self.assertEqual(status, 0, output)
+        recorded = json.loads(self.mpeg2_budget.read_text())
+        self.assertEqual(
+            recorded["cause"],
+            "The operator decision of 2026-11-22, the lazy split.")
+        self.assertEqual(recorded["bytes"], len(b"\0asm"))
+
+    def test_mpeg2_accept_on_a_bare_record_writes_no_cause(self):
+        self.plant(b"\0asm", "pkg-mpeg2")
+        status, output = self.main(["--accept-mpeg2"])
+        self.assertEqual(status, 0, output)
+        recorded = json.loads(self.mpeg2_budget.read_text())
+        self.assertNotIn("cause", recorded)
+
+    def test_mpeg2_unmeasured_record_is_refused_until_a_real_accept(self):
+        # F-242. The placeholder record names no bytes, so --with-size
+        # refuses it by name and never invents a measurement. A record that
+        # carries bytes but is still marked unmeasured is refused the same
+        # way: only --accept-mpeg2 after a real build clears the marker.
+        # The refusal disappears once --accept-mpeg2 has written a real
+        # record beside a built pkg-mpeg2.
+        self.plant(b"\0asm", "pkg-mpeg2")
+        self.mpeg2_budget.write_text(
+            '{"unmeasured": true, "tolerance": 0.05}\n')
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm-mpeg2-size.json is unmeasured", output)
+        self.mpeg2_budget.write_text(
+            '{"unmeasured": true, "bytes": 4, "tolerance": 0.05}\n')
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm-mpeg2-size.json is unmeasured", output)
+        status, output = self.main(["--accept-mpeg2"])
+        self.assertEqual(status, 0, output)
+        recorded = json.loads(self.mpeg2_budget.read_text())
+        self.assertNotIn("unmeasured", recorded)
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 0, output)
+        self.assertIn("mpeg2 wasm size", output)
+
+    def test_combined_mpeg2_accept_and_size_refuse_before_the_write(self):
+        # The combined flags: the write is skipped rather than happening
+        # before the failing scan, so the mpeg2 record survives byte for
+        # byte and the output never claims a re-baseline.
+        self.plant(b"\0asm/Users/someone/src/lib.rs", "pkg-mpeg2")
+        video_before = self.video_budget.read_bytes()
+        fixture = self.mpeg2_budget.read_bytes()
+        status, output = self.main(["--accept-mpeg2", "--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm path", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.mpeg2_budget.read_bytes(), fixture)
+        self.assertEqual(self.video_budget.read_bytes(), video_before)
 
     def test_logical_and_physical_home_spellings_are_both_scanned(self):
         homes = tempfile.TemporaryDirectory(prefix="f281-homes-")
@@ -497,6 +781,26 @@ class WasmPaths(unittest.TestCase):
         shutil.rmtree(self.wasm)
         self.assertTrue(self.scan())
 
+    def test_present_video_and_mpeg2_dirs_require_their_module(self):
+        # S48 review S4. pkg-video and pkg-mpeg2 are shipped modules, so a
+        # present directory that carries no .wasm is refused by name, and
+        # the refusal clears once the module is built. An absent directory
+        # is not required, because the release stage builds only the render
+        # and decode packs and still runs this scan.
+        (self.wasm / "pkg-video" / "ocelli_wasm_bg.wasm").unlink()
+        (self.wasm / "pkg-mpeg2" / "ocelli_wasm_bg.wasm").unlink()
+        problems = self.scan()
+        self.assertTrue(any("pkg-video" in p and "wasm-video" in p
+                            for p in problems), problems)
+        self.assertTrue(any("pkg-mpeg2" in p and "wasm-mpeg2" in p
+                            for p in problems), problems)
+        self.plant(b"\0asm", "pkg-video")
+        self.plant(b"\0asm", "pkg-mpeg2")
+        self.assertEqual(self.scan(), [])
+        shutil.rmtree(self.wasm / "pkg-video")
+        shutil.rmtree(self.wasm / "pkg-mpeg2")
+        self.assertEqual(self.scan(), [])
+
     def test_sysroot_omission_is_named_and_other_patterns_remain(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -508,6 +812,11 @@ class WasmPaths(unittest.TestCase):
 
     def test_publication_preflight_keeps_both_independent_checks(self):
         command = (ROOT / ".claude/commands/release.md").read_text()
+        # Canonical F-281's mandatory publication order, restored
+        # unconditionally: redistribution validation first, then the
+        # scan-only validation. The command is the actual three-way merged
+        # .claude/commands/release.md, so the assertion fails if the scan
+        # step is ever removed rather than passing by absence.
         self.assertLess(command.index("--require-redistribution"), command.index("--scan-wasm-paths"))
         vendor = self.root / "notice"
         vendor.mkdir()
@@ -522,6 +831,19 @@ class WasmPaths(unittest.TestCase):
             status, output = self.main(["--require-redistribution"])
             self.assertEqual(status, 1)
             self.assertIn("notice", output)
+
+    def test_removing_the_publication_scan_step_fails_the_order(self):
+        # The absent-scan negative for the ordering assertion above: a
+        # release command whose scan step is removed cannot satisfy the
+        # order at all, because index raises. This keeps the unconditional
+        # contract meaningful rather than letting a future conditional or
+        # optional branch pass on the step's absence.
+        command = (ROOT / ".claude/commands/release.md").read_text()
+        self.assertIn("--scan-wasm-paths", command)
+        without_scan = command.replace("--scan-wasm-paths", "--pins", 1)
+        self.assertNotIn("--scan-wasm-paths", without_scan)
+        with self.assertRaises(ValueError):
+            without_scan.index("--scan-wasm-paths")
 
     def test_scan_only_does_not_run_vendor_or_rewrite_record(self):
         before = self.budget.read_bytes()
@@ -549,7 +871,7 @@ class WasmRemapShell(unittest.TestCase):
         (self.home / ".cargo").mkdir(parents=True)
         self.capture = Path(self.temp.name) / "arguments"
         for name, body in {
-            "wasm-pack": 'printf "%s\\n" "$@" > "$OCELLI_REMAP_CAPTURE"\n',
+            "wasm-pack": 'printf "%s\\n" "$@" > "$OCELLI_REMAP_CAPTURE"\nprintf \'cfg=%s\\n\' "${CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS-}" >> "$OCELLI_REMAP_CAPTURE"\n',
             "node": "exit 0\n",
             "rustc": 'if [ "${F281_FAIL_RUSTC:-}" = yes ]; then exit 9; fi\ncase "$1" in --print) printf "%s\\n" "$HOME/toolchain" ;; -vV) printf "%s\\n" "commit-hash: 1111111111111111111111111111111111111111" ;; esac\n',
         }.items():
@@ -574,13 +896,23 @@ class WasmRemapShell(unittest.TestCase):
                     self.assertIn("precedence", done.stderr)
                     self.assertFalse(self.capture.exists())
 
-    def test_three_arms_share_ordered_target_array_and_allow_spaces(self):
+    def remap_arguments(self, done):
+        """The captured wasm-pack argv plus the cfg line its environment carried."""
+        lines = self.capture.read_text().splitlines()
+        cfg = [line[len("cfg="):] for line in lines if line.startswith("cfg=")]
+        return lines[:-1], (cfg[-1] if cfg else "")
+
+    def test_four_arms_share_ordered_target_array_and_allow_spaces(self):
         import tomllib
-        for arm in ("wasm", "wasm-decode", "gate panic"):
+        for arm, cfg in (("wasm", "--cfg extra_target"),
+                         ("wasm-decode", "--cfg extra_target"),
+                         ("wasm-video", "--cfg web_sys_unstable_apis"),
+                         ("wasm-mpeg2", "--cfg web_sys_unstable_apis"),
+                         ("gate panic", "--cfg extra_target")):
             with self.subTest(arm=arm):
                 done = self.run_arm(arm, CARGO_BUILD_RUSTFLAGS="--cfg unrelated", CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg extra_target")
                 self.assertEqual(done.returncode, 0, done.stderr)
-                args = self.capture.read_text().splitlines()
+                args, observed = self.remap_arguments(done)
                 self.assertEqual(args[-2], "--config")
                 flags = tomllib.loads(args[-1])["target"]["wasm32-unknown-unknown"]["rustflags"]
                 self.assertTrue(flags[0].endswith("=/checkout"), flags)
@@ -591,6 +923,45 @@ class WasmRemapShell(unittest.TestCase):
                     self.assertIn("decode-worker", args)
                 if arm == "gate panic":
                     self.assertIn("panic-probe", args)
+                # The video caller's WebCodecs cfg is set by the arm itself
+                # and must survive beside the remap array; the other arms
+                # keep whatever environment they were given.
+                self.assertEqual(observed, cfg, args)
+
+    def test_video_caller_keeps_feature_outdir_cfg_and_remaps(self):
+        import tomllib
+        done = self.run_arm("wasm-video")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        args, observed = self.remap_arguments(done)
+        self.assertIn("--no-default-features", args)
+        self.assertIn("--features", args)
+        self.assertEqual(args[args.index("--features") + 1], "video-worker")
+        self.assertEqual(args[args.index("--out-dir") + 1], "pkg-video")
+        self.assertEqual(args[args.index("--config") + 1], args[-1])
+        flags = tomllib.loads(args[-1])["target"]["wasm32-unknown-unknown"]["rustflags"]
+        self.assertTrue(flags[0].endswith("=/checkout"), flags)
+        self.assertTrue(flags[-2].endswith("=/cargo"), flags)
+        self.assertTrue(flags[-1].endswith("=/rustc/" + "1" * 40), flags)
+        self.assertEqual(observed, "--cfg web_sys_unstable_apis")
+
+    def test_mpeg2_caller_keeps_feature_outdir_cfg_and_remaps(self):
+        # F-242. The mpeg2 arm mirrors the video one: the same remap
+        # composition, the same WebCodecs cfg the arm sets itself, the
+        # mpeg2-worker feature and the pkg-mpeg2 out-dir.
+        import tomllib
+        done = self.run_arm("wasm-mpeg2")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        args, observed = self.remap_arguments(done)
+        self.assertIn("--no-default-features", args)
+        self.assertIn("--features", args)
+        self.assertEqual(args[args.index("--features") + 1], "mpeg2-worker")
+        self.assertEqual(args[args.index("--out-dir") + 1], "pkg-mpeg2")
+        self.assertEqual(args[args.index("--config") + 1], args[-1])
+        flags = tomllib.loads(args[-1])["target"]["wasm32-unknown-unknown"]["rustflags"]
+        self.assertTrue(flags[0].endswith("=/checkout"), flags)
+        self.assertTrue(flags[-2].endswith("=/cargo"), flags)
+        self.assertTrue(flags[-1].endswith("=/rustc/" + "1" * 40), flags)
+        self.assertEqual(observed, "--cfg web_sys_unstable_apis")
 
     def test_new_cargo_home_does_not_require_an_existing_directory(self):
         cargo = Path(self.temp.name) / "new cargo home"

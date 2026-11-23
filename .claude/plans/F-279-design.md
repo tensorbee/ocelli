@@ -1232,3 +1232,61 @@ specification does not cover, item 4.
 
 Preserve the operator's answers here when they are given, with where they
 were said.
+
+## Coordinator test placement amendment, 2026-11-18
+
+The colour-region public-route controls live in the new
+`examples/folder-viewer/tests/colour_region.rs`, with the existing
+`tests/measure.rs` retained as an adjacent regression suite. The committed-tier
+AC9 controls use the new public-API integration test
+`crates/ocelli-wasm/tests/committed_shape_independent.rs` beside the existing
+session unit tests. The latter migrate two legacy fixtures: an arbitrary
+four-byte commit uses an agreeing one-pixel extent, and a partial-f32 commit
+now expects the planned early Shape refusal. The valid contentless selected
+commit keeps its no-cache expectation.
+
+Colour-route coverage also includes both palette depth readings and an
+applied gamma-one ICC profile. The ICC routing control checks independently
+specified integer intervals. The existing pixel ICC fixtures still own the
+precise transform arithmetic. No tolerance, product signature or numbered
+acceptance criterion changes. Per-pixel versus final-extreme rounding is
+source-inspection evidence, since monotone rounding commutes with finite min
+and max. It is not a claimed behavioral mutation discriminator.
+
+The additional `examples/folder-viewer/src/page-region.test.ts` controls
+execute the actual extracted page functions at the protocol seam. They pin
+both drawable kinds, refusal ordering, region provenance on copies and stale
+held-result suppression. Actual pointer, HTTP, pixel and canvas acceptance
+remain in the browser controls, which these unit tests do not replace.
+
+## Coordinator pending-region ownership amendment, 2026-11-18
+
+A real region drag uses retained painted geometry. If a newer drawable image
+is selected but has not published, that rectangle must not be sent with the
+new image's file/frame identity. After the existing selected-image absence
+and undrawable checks, `applyRegion` discards the gesture while
+`displayedImage(vp) !== currentImage(vp)`, before changing windowChoice,
+loading the library or requesting region extrema. The loading selection and
+last committed window remain. The undrawable notice still precedes this
+guard, preserving AC8. Once the selected image publishes, a fresh gesture
+uses that image and the ordinary region path.
+
+Add a real browser combination holding the exact selected drawable file/frame
+preview while another image remains physically painted. Observe both
+identities and actual armed region geometry, require zero region requests
+and unchanged windowChoice, then release and await the new paint. A second
+gesture must send the new file/frame identity and successfully commit its
+region window. Unit controls additionally exercise the early return before
+any choice/library/request work. Independent review precedes implementation.
+No luminance arithmetic, window ownership rule, tolerance or gate changes.
+
+Independent review additionally requires the rectangle to capture its painted
+image and viewport load token at pointer-down. The end handler passes that
+owner into `applyRegion`, which rejects a changed image or token before any
+choice or request. This also rejects publication during an armed gesture and
+an intervening reload of the same image object. Capture the request generation
+before awaiting the library and recheck before requesting extrema, so a source
+change during library loading cannot send stale coordinates. The undrawable
+notice still wins before all owner checks. Browser coverage includes both a
+fully pending gesture and publication before pointer-up, then a successful
+fresh gesture on the newly painted image.

@@ -5,12 +5,12 @@
 //! and a `[2, 2, 2]` child, that is `[2, 4, 6]`. The offset is the
 //! level-0 byte length, 64 for a `U8` cube of side 4.
 
-use ocelli_cache::{Budgeted, DecodedFrame};
+use ocelli_cache::{Budgeted, DecodedFrame, ShapeError, ShapeRejection};
 use ocelli_core::Pt;
 use ocelli_pixel::{
     ImageDimensions, ImageOrientationPatient, ImagePlane, ImagePositionPatient,
-    PhotometricInterpretation, PixelRepresentation, PixelSpacing, SampleLayout, StoredBits,
-    StoredPixelDescription,
+    PhotometricInterpretation, PixelError, PixelRepresentation, PixelSpacing, SampleLayout,
+    StoredBits, StoredPixelDescription,
 };
 use ocelli_volume::{
     FrameOfReferenceUid, SliceEvidence, Volume, VolumeCandidate, VolumeError, VoxelKind,
@@ -126,7 +126,39 @@ fn appended_sixteen_bit_level_keeps_the_brick_edge() -> Result<(), VolumeError> 
     Ok(())
 }
 
-fn axial(z: f64, samples: Vec<u8>) -> Result<DecodedFrame, ocelli_pixel::PixelError> {
+/// Why a fixture frame or its attributes were refused, named for the failure
+/// output.
+enum FixtureError {
+    /// A description, layout or plane helper refused its own attributes.
+    Pixel(PixelError),
+    /// The constructor refused the assembled frame.
+    Shape(ShapeError),
+}
+
+// The test harness reads these payloads through Debug. An explicit formatter
+// retains both underlying reasons without a dead-code lint allowance.
+impl core::fmt::Debug for FixtureError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Pixel(error) => f.debug_tuple("Pixel").field(error).finish(),
+            Self::Shape(error) => f.debug_tuple("Shape").field(error).finish(),
+        }
+    }
+}
+
+impl From<PixelError> for FixtureError {
+    fn from(error: PixelError) -> Self {
+        Self::Pixel(error)
+    }
+}
+
+impl From<ShapeRejection> for FixtureError {
+    fn from(rejection: ShapeRejection) -> Self {
+        Self::Shape(rejection.error)
+    }
+}
+
+fn axial(z: f64, samples: Vec<u8>) -> Result<DecodedFrame, FixtureError> {
     let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)?;
     let bits = StoredBits::new(16, 16, 15, PixelRepresentation::Unsigned)?;
     let rows = 3_u32;
@@ -139,11 +171,11 @@ fn axial(z: f64, samples: Vec<u8>) -> Result<DecodedFrame, ocelli_pixel::PixelEr
         PixelSpacing::new(1.0, 1.0)?,
         ImageDimensions::new(rows, columns)?,
     )?;
-    Ok(DecodedFrame::new(description, plane, samples))
+    Ok(DecodedFrame::new(description, plane, samples)?)
 }
 
 #[test]
-fn construct_starts_with_one_level() -> Result<(), ocelli_pixel::PixelError> {
+fn construct_starts_with_one_level() -> Result<(), FixtureError> {
     let samples = vec![0_u8; 24];
     let candidate = VolumeCandidate::new(
         FrameOfReferenceUid("1.2.3".to_owned()),

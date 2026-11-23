@@ -1169,7 +1169,7 @@ draws through the worker with the samples never reaching the page.
      amplitudeScale: number, amplitudeOffset: number, visible: boolean[] }
    export function defaultWaveformView(header: WaveformHeader): WaveformView
    export function drawWaveform(ctx, samples, header, view,
-     deviceWidth, deviceHeight): void
+     deviceWidth, deviceHeight): boolean
    export function readWaveformPoint(samples, header, view, x, y,
      deviceWidth, deviceHeight): { channel: number, timeSeconds: number,
      value: number } | null
@@ -1848,3 +1848,428 @@ None. The2026-11-14 Operator decision section records the selected option.
 Historical alternatives above remain for rationale. Conditional proofs and
 implementation observations retain their stated acceptance owners and are
 not passed by the operator answer.
+
+
+## Coordinator readout interface clarification
+
+The independent preflight in
+`.claude/reviews/F-265-readout-interface-codex-pass-1.md` confirms these
+narrow clarifications of the lead unit rule and the existing consumer map.
+They add no acceptance threshold or operator decision.
+
+`readWaveformPoint` returns `unit: string` beside `channel`, `timeSeconds`
+and `value`. The unit is the channel's own supplied calibrated unit. An empty
+unit or a status containing UNCALIBRATED yields the empty string and a raw
+sample value. Neither readout converts to a drawing group's unit or applies
+calibration again. The returned channel is the original header index.
+
+Caliper points are readonly `{ x: number, y: number }` values in raw device
+pixels. Visible channels compact in header order into equal-height lanes.
+Lane intervals are half-open, an exact internal boundary selecting the next
+visible lane. A readout or caliper start outside `[0, deviceHeight)` selects
+no lane. No visible lane, invalid dimensions, a nonfinite coordinate or an
+unusable view returns null. Finite x outside the canvas still uses the
+approved rounded sample-index clamp. A selected padding NaN returns null.
+
+The caliper selects its owning channel once from p0. Both endpoints use that
+channel's samples and unit even if p1.y crosses another lane or the canvas
+boundary. No values from different channels are subtracted. Both endpoints
+must have finite coordinates, but p1.y never changes the owning lane.
+
+Compute the sample index from the relative expression
+`round(((timeStart - channelOffset) + (x / deviceWidth) * timeSpan) * fs)`,
+then clamp to the channel's sample range. This is the approved equation
+rearranged to preserve sample selection when a large common offset would
+cancel a small time increment. An unusable numerical mapping returns null.
+The reported absolute sample time remains `channelOffset + index / fs` in
+representable seconds. Caliper elapsed time uses `abs(index1 - index0) / fs`
+to preserve the delta independently of absolute timestamp rounding. Its
+value delta remains the absolute difference of the same-channel samples.
+
+These are shared-module interface choices. Draw, producer, viewer and remote
+integration still require their own implementation and evidence. Public
+entrypoint export still waits for the library serving closure.
+
+## Coordinator draw preparation and placement clarification
+
+This clarifies Scope 3, S8 and AC15, AC18 and AC29 before draw authoring.
+It changes no tolerance, benchmark requirement or operator decision.
+
+`WaveformView` adds optional `showGrid` and `lineWidth`. Absent values mean
+true and 1. `defaultWaveformView` returns both explicitly so Reset restores
+them. Line width is positive finite device pixels and affects traces only.
+Baseline width remains 2 and grid width 1. Draw applies no DPR multiplier.
+An invalid view, dimensions or supplied style returns without touching the
+canvas, matching the existing unusable-view disposition.
+
+`prepareWaveform(ctx, samples, header)` runs outside animation-frame drawing
+when either planned consumer installs a record. It scans finite samples,
+prepares unit groups, extrema, label strings and measured text widths, and
+allocates reusable draw scratch. Samples and header remain immutable while
+installed. A changed record, context or font environment requires preparation
+again. Preparation is weakly owned by the original header, with weak context
+keys if context-specific entries are needed. No global last-record reference
+or context-only strong map may retain a replaced record's sample buffer.
+No full sample copy is introduced.
+
+`drawWaveform(ctx, samples, header, view, width, height)` keeps its approved
+signature. A missing preparation or mismatched samples or header throws the
+existing `waveform-record` structural error before touching the canvas.
+Preparation measures labels using explicit 14px monospace under saved and
+restored canvas state. Draw sets that same font under save and restore.
+Ambient caller font is not an identity guard. An underlying font-environment
+change requires owner-triggered reprepare and is not automatically detected.
+Draw never prepares lazily. The three existing helpers
+`columnExtremes`, `paperGridPx` and `timeGridPx` accept optional caller-owned
+output storage. With storage they reset and write it and return that same
+object or tuple. Without storage they preserve the existing fresh-result API
+and arithmetic. Draw uses prepared storage and scalar loops, without array
+or object construction, closures, string assembly or `measureText` calls.
+This rule applies to successfully prepared draws. Structural refusal may
+allocate an error. It is a source-level application allocation rule, not a
+measured heap claim about canvas internals.
+
+All channels participate in group fitting, including hidden channels. The
+closed voltage conversion is uV, mV and V to uV by factors 1, 1000 and 1000000.
+Other calibrated unit codes form exact-code groups. Empty units and status
+containing UNCALIBRATED share one raw group. Each lane's finite extrema
+include zero. An all-padding lane contributes [0, 0] to the group union,
+as does a finite flat-zero lane. Union these unexpanded lane extrema first.
+Only a flat group result uses [-1, 1] in its fixed group unit. Then apply
+`max(1, groupMax-groupMin)`. For its own baseline placement a flat-zero or
+all-padding lane uses own minimum -1 separately, without expanding the group
+union. Readout and caliper values keep their own channel units unchanged.
+
+Zero visible lanes is a valid clearing draw. Paint the black background and,
+when enabled, the viewport time grid. Draw no lane traces, baselines, labels
+or amplitude grid, and do not divide by the visible count in that case.
+Visible lanes otherwise compact in header order. Let `laneH=height/visibleCount`,
+`laneBottom=(ordinal+1)*laneH`, and
+`basePxPerUnit=laneH/(groupRange*1.25)`. The zero baseline is
+`laneBottom+ownFixedUnitMin*basePxPerUnit-amplitudeOffset`. Sample y subtracts
+`valueInFixedUnits*basePxPerUnit*amplitudeScale` from that baseline. Amplitude
+zoom therefore does not relocate the zero line. There is no extra lane gap.
+Labels stay at lane top. Use the canvas bounds for clipping, without adding
+per-lane clipping that would change gain behavior.
+
+For height 150 and group range 1000 uV, scale is 0.12. A lane spanning
+[-500, 500] has baseline 90 and those endpoints at 150 and 30. A lane spanning
+[-100, 300] in the same group has baseline 138 and endpoints 150 and 102.
+At amplitude scale 2, the first baseline stays 90 and value 500 maps to -30.
+Amplitude offset 10 moves that baseline to 80. These are placement golds,
+not screenshot tolerances.
+
+Trace x computes `(channelOffset-timeStart)+index/fs` before mapping by
+width/timeSpan. Time grids use absolute record-origin multiples of 0.04 and
+0.2 seconds with bounded finite index arithmetic, avoiding repeated addition
+that can stop advancing at a large timestamp. Grid visibility affects both
+grid colours, not baseline, traces or labels. Every draw establishes identity
+transform and explicit drawing state, preserving the caller's state on exit.
+
+Author and review two bounded components. First implement preparation and the
+full-resolution renderer with recording-context controls. Then add AC18
+column decimation above 2*width samples. Columns are half-open. Selected min
+and max vertices appear in increasing sample-index order, with a singleton
+once and at most two selected vertices per column. Scan intervening original
+indices to break paths across NaN without adding extra vertices per run.
+Keep full-resolution behavior at and below the threshold.
+
+Neither component exports the public entrypoint or implements producer,
+serving, page or worker routing. Recording-context checks establish commands
+and coordinates, not actual canvas pixels, browser DPR or allocation metrics.
+
+
+## Coordinator decimation boundary clarification
+
+This refines AC18's half-open columns before component B. Count sample
+centres in the visible interval `[0, width)` to choose the decimation path,
+using full resolution when that count is at most `2*width`. Device columns
+are `[c, min(c+1, width))` for integer c from zero to `ceil(width)-1`. A
+fractional final column is included. Each selects at most two extrema in
+ascending original index order. Equal extrema select one vertex.
+
+Preserve at most one crossing neighbour before and after the visible
+interval, as the full-resolution path does. These outside vertices are not
+members of a device column. The panned trace therefore has at most
+`2*ceil(width)+2` selected vertices, with the two additional vertices only
+when crossing neighbours exist. The unpanned AC18 fixture remains bounded
+by two vertices per column. Scan original samples between selected vertices
+for NaN and begin a new subpath after any gap. This adds no selected vertex
+for a finite run and does not join across padding.
+
+Independent review is required before implementing this clarification.
+
+
+## Coordinator shared draw result and local first-commit clarification
+
+Approved bounded design clarification after independent pass1,0D0S0N. Implementation and actual browser acceptance remain open.
+
+The actual shared drawWaveform provider currently returns void for both a
+completed draw and a no-touch preflight refusal. A valid parsed/prepared
+record can have fs1e308 and three samples: duration3e-308 is finite positive,
+but a device width800 divided by it is infinite. The shared draw correctly
+returns before touching the canvas. The new page nevertheless marks that
+record displayed after its resized backing was cleared. This is a consumer
+commit defect, not a reason to clamp frequency, duplicate draw geometry in
+the shell or change a numeric threshold.
+
+Change the existing shared drawWaveform return type from void to boolean.
+Every existing no-touch early return yields false. A completed draw yields
+true only after normal drawing and context restoration. Existing thrown
+provider/context failures still throw. Preserve every numeric branch, sample,
+point, colour, clipping, grid, label and decimation rule. Existing callers
+that ignore the result remain compatible. This introduces no new function,
+wrapper, public index export or duplicated arithmetic.
+
+The local page commits signalDisplayed and resolves first readiness true
+only for a true result from that actual shared provider. A false result or
+thrown first draw reports waveform-record, resolves readiness false, retires
+its record/request/context ownership and leaves signalDisplayed false. Do
+not keep a refused first record eligible for later resize or control RAF.
+A failure while redrawing an already committed record reports the same named
+fault and retires its ownership, without claiming a successful redraw or
+retaining false displayed authority. Do not alter a published remote canvas
+or borrow a hidden local image's painters during this cleanup.
+
+Shared API documentation and the existing canonical F265 plan's signature
+must say boolean, with clear no-touch false and completed true semantics.
+The remote ECG consumer, still unimplemented, has the same commit obligation.
+Default view/preparation providers remain unchanged. No tolerance, clamp,
+manifest, budget, source interpretation or source ceiling changes.
+
+Controls must retain prior actual draw golds, add true on an ordinary draw,
+false with zero canvas writes for the representable-input/nonrepresentable
+mapping case, and false for the existing invalid-view no-touch cases. The
+page composition must use the real shared parser, preparation and draw for
+fs1e308, observe false readiness, no displayed flag, a named fault and retired
+record. A normal draw must still commit true. Old page semantics already
+fail this exact control, distinct from compiler failure or a mocked false.
+
+Separately, entering local waveform ownership retires this cell's previously
+queued image-wheel RAF and pending delta before fetching or drawing. Another
+cell's queued wheel work remains intact. This is the existing lifecycle
+requirement, not a new interaction policy. Test the actual queueSlice callback
+under a cancelAnimationFrame model that removes cancelled callbacks, then
+normal waveform first draw. Keep ECM controls/gestures/readout/calipers and
+remote ECG implementation explicitly open in this first slice.
+
+
+## Coordinator remote native stage kind clarification
+
+Approved bounded clarification. Independent corrected design pass2 reports0D0S0N at SHAdb21cf434c457c7eb088c77430a7d4363d62d9228a5875b1453f2c392f1a0dfa. Runtime and whole-feature acceptance remain open.
+
+Bounded implementation clarification for approved Scope6 and AC22. No new display arithmetic, transport channel or public core API.
+
+The stage kind must be read from native state, because the decode worker chooses the image or waveform path from the parsed SOP class. Image stage_body continues returning its declared frame count. Successful waveform staging returns1, representing the single kept record. The76-byte image record remains unchanged. Add one private decode-build stage_kind export returning Result<u32,String>, with0 for image and1 for waveform, and staged refusal when no source is held. This scalar is read only after successful stage_body. The page neither supplies nor chooses it. Stage preset catalogue returns an empty catalogue for a waveform source.
+
+Use one concrete native staged-source discriminant, with mutually exclusive image and waveform variants. The waveform variant retains the bounded WFM1 record and expected UID triple only. The discriminant owns the kind. Do not retain ParsedDicom, projected metadata, calibrated samples, encoded body or multipart boundary in that variant. Existing slot ticket bookkeeping can remain on the outer route. A private address or native host-test shim must not introduce another record copy or keep the source body alive.
+
+The existing bounded parse and UID validation happen before native classification. For an accepted waveform class, call the shared read_waveform and write_waveform_record exactly once while that parsed object is available. Supply the actual counted parse value to the shared WFM1 writer. Bound the final record and capacity against MAX_STAGED_BYTES, equal to render MAX_BULK_BYTES. The existing reader sample/header bounds remain. Drop parsed object, temporary calibrated vector and body/boundary before committing the held record. No image sample preparation, frame metadata cache, codec lookup or image dimensions are required on this branch.
+
+A reader/writer refusal after identifying a waveform releases its body slot and keeps no staged source, so the next alloc is nonzero. It returns the existing waveform-code vocabulary only, without source values. A successful waveform blocks further alloc while held. A duplicate stage preserves the held record and does not parse again, with no body slot remaining. Wrong ticket or identity never adopts a replacement. Release_body returns1 once,0 thereafter, and drops either staged variant plus any slot.
+
+waveform_staged rechecks the retained UID triple, returns the existing byte length without reading or parsing again and refuses waveform-none for an image or empty route. Wrong expected identity returns wrong-uid, retaining the record. waveform_ptr is nonzero only for the current valid held waveform record. Image getters and76-byte facts keep their existing image-only policy. No waveform bytes go to the page, and this component does not change worker/page behavior yet.
+
+Tests must distinguish absent image dimensions from valid waveform staging, exactly retained WFM1 bytes/UID/kind, one parse, header parseCount1, literal calibrated samples, body and boundary retirement, repeated getter without reparse, duplicate stage, alloc blocking, release1/0 and valid replacement after release. Include reader refusal followed by valid image/waveform retry, wrongUID, image-to-waveform and waveform-to-image transitions, ordinary image preset/aspect/facts controls unchanged. Native filtered controls and decode-only target checks precede actual worker acceptance. These requirements do not claim remote ECG rendering or completion.
+
+
+## Coordinator remote worker protocol clarification
+
+Approved bounded source-path protocol after independent corrected pass2,0D0S0N at SHA68548522d3cd40863a8e063b7ac281329956e67c3e2a28b760b6d99229781a8e. This settles the private message/ownership seams below. Implementation and actual remote rendering acceptance remain open. Resize stays a separate reviewed component with AC28 open.
+
+Approved source-path clarification. No runtime result is supplied by this text. Grounded in native3da, current decode/render/page functions and shared WaveformHeader/WaveformView. This specifies one bounded source path, followed by controls/resize, with no new channel or scheduler.
+
+## 1. Decode ownership and native stage disposition
+
+Extend EVERY decode request to exact keys `{kind,id,generation,frame,study,series,instance}`. generation is the page's captured decode-source u32, not render generation. Require equality with the current successful stage generation before any native export, copy or transferred flag change, including image requests. Existing id remains a safe nonnegative correlation, never authorization by age. Release keeps its existing required captured generation.
+
+A body-bearing stage also checks the source generation budget BEFORE changing the old source, catalogue, port association or native ownership and before any native release/allocation/export. At0xffffffff refuse InvalidValue with the existing static source-lifetime refusal style, preserving the old staged source and its valid captured release generation. Never wrap or reuse a generation and never acquire a native source that cannot be addressed by the required u32 protocol. Port-only bootstrap does not increment the source generation. Once exhausted, another source requires a fresh worker cohort. Tests seed the state at0xfffffffe, stage once to0xffffffff, then refuse a further body stage with old source/metadata/native calls unchanged and prove release at0xffffffff still works.
+
+After stage_body succeeds, guarded stage_kind must return exactly0 or1. Successful staged status adds `sourceKind:0|1`, frames and presets. sourceKind is absent when staged=false. Image frames retain declared count. Waveform frames must be1 and presets empty. The page receives native disposition, never chooses or supplies a source-kind request option. Keep native stage_kind readiness/preset checks inside the existing acquired-stage cleanup transaction. Bridge failure releases an acquired source only while unpoisoned and only native release_body1 confirms retirement.
+
+Track native acquisition separately from ready status with one scalar nativeOwned boolean: set it immediately after stage_body returns successfully, before readiness probes. A bridge refusal with release_body0 must keep nativeOwned true even if sourceKind is unknown or the waveform body ticket is already0. runRelease and legitimate replacement test nativeOwned OR outstanding ticket, only confirmed release1 or poison clears it. Otherwise a waveform bridge/refCell failure becomes an unreachable retained native record. staged continues to mean fully validated ready state, not this provisional acquisition.
+
+On native waveform-stage refusal, clear JS staged/ticket/source metadata and nativeOwned because the native contract already dropped the body. On successful kind1, set JS ticket0 because only the record remains. Preserve existing image failed-slot ownership and borrow/refCell refusal behavior. Add exactly these known native codes to the whitelist: waveform-record, waveform-class, waveform-groups, waveform-interpretation, waveform-channels, waveform-count, waveform-too-large, waveform-truncated, waveform-extra, waveform-frequency, waveform-skew, waveform-bits-stored, waveform-sign-bits, waveform-calibration, waveform-vr, waveform-none. No arbitrary prefix match or source-value error sentence. A trap still poisons first and allows NO later export or cleanup call.
+
+For kind1 decode require frame0, then always native waveform_staged UID requalification. Before the first transfer, read waveform_ptr, validate nonzero u32 pointer, positive bounded length and checked current-memory range, copy once with exportDecodedFrame, and send on the existing bound port:
+
+`{kind:'waveform',id:<safe nonnegative decode correlation>,frame:0,decodeGeneration:<current decode source>,buffer:<owned ArrayBuffer>}`, transfer `[buffer]`.
+
+No frame/facts FIFO pair, HandoffMeta, image dimensions or page buffer. Set one per-source transferred boolean only after postMessage returns. A failed call/copy/post does not consume delivery. Subsequent valid current-generation frame0 decode requests recheck native UIDs and answer ONLY plain successful status `{kind:'status',id,ok:true,staged:true,poisoned:false,generation,frames:1,presets:[],sourceKind:1}`. They do not recopy or retransmit. This status is not renderer acceptance. Clear the boolean on confirmed release, replacement or poison. One MessagePort remains bound per spawn across sources, with existing duplicate-port rules.
+
+## 2. Source acquisition is distinct from show publication
+
+On the render port, validate the waveform envelope's exact own keys, ArrayBuffer, bounded length, frame0 and decodeGeneration. A source-generation mismatch drops before parse and changes no current owner. For the currently owned decode generation, parse with shared parseWaveformRecord, require remote parseCount to be present positive u32, create the shared default view and prepare against the existing context. Keep one immutable source record plus mutable view for this source. No issued-id history/map, native image stack or image frame cache is needed.
+
+A valid same-source record may arrive for an old show id and still become the source-owned retained record. It cannot publish or resurrect that show. If a CURRENT frame0 outstandingMiss exists, the retained record may answer that current renderer-issued page show/intent, even though acquisition carried a retired decode correlation id. With no current miss, retain without relay/publication, the next show uses it as a resident source. A second waveform transfer for a source already holding a record never replaces it. Once a valid record exists, ignore a later malformed duplicate and retain the valid source.
+
+Malformed sole delivery for the currently owned decode source, before any valid record exists, is terminal for that immutable source. Send exactly plain `{kind:'source-refused',generation:<render>,decodeGeneration:<owned decode>,code:<static waveform whitelist>}`. It carries no borrowed show id or intent and no transfer. The whitelist is the waveform family listed above, with unexpected parser/preparation failures normalized to waveform-record, never raw exception text. Before any UI action the page requires the current pair/spawn, native-derived waveform source kind and BOTH captured generations to match. It then names the fault and resolves the waiting Display false, retiring all waiting shows/publication authority for that source. It must not fail another source or publish any waiting show. Recovery is explicit release/restage because successful sender transfer already consumed sole delivery. A stale-generation malformed packet is dropped before parse, not reported as the current source's failure.
+
+The activating render stage already bumps intent before dropping the old source, bumps render generation, and binds ownedDecodeGeneration. Every show bumps that same u32 intent. Preserve these operations. Waveform first frame0 show uses the existing resident:false status and live page frame entry, retained frame0 shows produce metadata without another decode. Refuse any waveform frame other than0. No numeric id age, invented intent, second counter or separate show path.
+
+New render-to-page plain metadata relay exact keys:
+
+`{kind:'waveform',id:<CURRENT page show>,frame:0,generation:<render>,decodeGeneration:<owned decode>,intent,metadata,view}`.
+
+metadata has exactly `{channels,parseCount}`. channels preserve header order, each has exactly `{label,unit,status}`, with source strings and string-or-null status, never a formatted numeric value. Bounds reuse the existing65536-byte header allowance: nonempty channel count <=65536 and aggregate UTF8 bytes of label/unit/non-null status <=65536, with no independent per-label cutoff. This is a conservative transport bound on a subset of an already validated header, not a new native source ceiling. parseCount is the actual positive u32 header field, never a default. No samples, buffers, image facts, UIDs, padding words or image dimensions reach the page.
+
+view has exactly `{timeStart,timeSpan,amplitudeScale,amplitudeOffset,visible,showGrid,lineWidth}`. timeStart/offset finite, span/scale/width finite positive, visible boolean array exactly channels.length, showGrid boolean. Initial values come from shared defaultWaveformView, which explicitly returns style defaults, subsequent resident relays snapshot the retained current view. Do not duplicate offset/duration/group math on the page. Labels/units/status plus view are enough for UI construction, readout/caliper values stay in the render worker.
+
+## 3. First publication and held view batches
+
+The page consumes only the live show/frame entry matching spawn/epoch/load/source, id/frame0, both generations and actual worker intent. Native-derived sourceKind1 bypasses image Scroll, packed Fit/Window/Invert and image Settle. It does not pass through remoteFactsRelay's image validation or synthesize facts.kind2. The source-kind status is only route metadata, the record received from the paired decoder is the renderer's actual classification evidence.
+
+Use the existing pair RAF slot and local choice fence to send one plain batch at most per RAF:
+
+`{kind:'ecg-view',id,generation:<render>,intent,frame:0,view,readout,caliper}`.
+
+readout is null or exact finite device `{x,y}`. caliper is null or exact `{p0:{x,y},p1:{x,y}}`. No transfer list. Null explicitly clears a prior request. page pending[id] captures its existing owner.choice, show and tuple, so a queued newer choice retires old ACK authority. No new choice counter is needed on the wire. Renderer validates the whole batch/source/current publication tuple before mutating its reusable view or calculating readouts. Copy view scalars/booleans into source-owned storage outside drawing, prepare only on record/context/font environment change, then draw once through shared drawWaveform.
+
+Only a true draw result yields plain successful ACK:
+
+`{kind:'ecg-view',id,ok:true,generation,intent,frame:0,drawn:true,readout:<shared result|null>,caliper:<shared result|null>}`.
+
+Readout result exact `{channel,timeSeconds,value,unit}`, caliper exact `{channel,deltaSeconds,deltaValue,unit}`, validated against current channel count, finite values/times, nonnegative differences and string unit. Values/units come only from shared helpers. An absent request produces null. Missing/padding samples also produce null. No separate per-event reply. False or throw uses the named static waveform refusal and never an ok/drawn ACK. Retire failed draw authority per the approved shared result clarification. The page calls first showRemoteFrame only after the successful ACK still owns its live tuple/choice, then shows controls. Subsequent late ACKs cannot update readout or readiness.
+
+Retain the actual OffscreenCanvas passed to the existing one spawn bindCpuCanvas call. Get its same2D context without rebinding. While the source is waveform, suppress every image publishCpu* arm and refuse image packed commands/Settle for it. Replacement/release/poison drops waveform record/input/publication ownership. ECG-to-image uses the existing image commit and publication path. Source data retention is not publication eligibility.
+
+## 4. Resize reserved for a separately reviewed followup
+
+Reserve proposed page fields `{kind:'resize',id,generation:<render>,intent,frame:0,width,height,dpr}` only. width/height are positive finite CSS dimensions and dpr positive finite, source/frame/intent ownership must precede any future native call. These are reserved design fields, not implemented or accepted by the first source-path slice. No resize ACK, resize support or AC28 acceptance is claimed here.
+
+The followup must preflight the shared waveform drawing geometry for the future device extent BEFORE native canvas dimensions can clear the bitmap. Extract one shared preflight from drawWaveform and reuse it, preserving all existing formulas/branches rather than copying geometry into the worker. If needed, obtain the future device extent from the existing native extent provider through a private bridge. Decide exact shared preflight and native bridge API, failure handling and ordering in that separately reviewed slice. Current resizeCpuCanvas plus a later draw cannot promise rollback on false/throw and is insufficient to claim never-blanks behavior.
+
+That slice must reuse the existing pair RAF slot for newest extent and view, qualify both with source/frame/intent, retire old-geometry readout/caliper points, and define resize/view ordering before implementation. No second scheduler or per-event channel is authorized. Existing AC28 and never-blanks requirements remain unchanged and OPEN, with no refusal exception approved.
+
+## Review choices and actual contradictions
+
+- Current request/reply validators admit none of these new kinds/keys, and current page always requires image Scroll/Facts/command-ACK/Settle. The described branches and uniform decode generation are explicit protocol amendments, not already supported behavior. A decode-only slice must remain unintegrated until consumers land.
+- Sole malformed delivery now has the exact source-qualified terminal refusal above. Its successful wire transfer is consumed, so no retry silently retransmits. Valid retained records survive later malformed duplicates. This is source acquisition failure, separate from first/subsequent view draw failure, and never borrows show publication authority.
+- Current native resize can clear the bitmap before a later shared draw refuses. No rollback or refusal exception is approved. Shared preflight/native future-extent APIs and resize ordering remain a separately reviewed followup, with AC28 OPEN. The first source-path implementation must not accept reserved resize messages or claim resize completion.
+- Initial waveform metadata is intentionally available before drawtrue so the page can construct its first view, but controls/display authority stay hidden until that ACK. Do not call this relay an already displayed frame or clear old image publication solely because metadata arrived.
+
+Acceptance controls should challenge same-UID old-generation decode, current-source old-show sole transfer reused by a newer show, duplicate decode no second transfer with native UID check, failed native stage no stale JS ticket, post throw retry, no export after poison, exact plain metadata/no page buffer, false first draw, late view/readout ACK, and source-qualified terminal malformed-delivery refusal with valid-record duplicate retention. Resize preflight/ownership controls belong to the separately reviewed followup. No actual tests or acceptance claims accompany this draft.
+
+
+### Replacement cleanup compatibility ruling
+
+The explicit release request checks nativeOwned or an outstanding ticket and requires release_body1 before claiming retirement. A legitimate new stage distinguishes the existing ownership routes. Any nativeOwned source, fully ready or provisional, requires release_body1 before replacement. When only an ordinary failed-image bulk ticket remains, preserve holdSessionBytes and its existing confirmed release_bulk retry path. A false release_bulk retains the ticket and permits no new allocation. This narrows the ambiguous replacement wording above while preserving its explicit existing-image compatibility requirement. A waveform reader refusal already retired its slot, and a provisional waveform with ticket0 remains nativeOwned until release_body confirms its drop. No existing F-202 image refusal expectation is changed by this ruling.
+
+
+### Actual waveform device extent in ready metadata
+
+Approved bounded clarification after independentpass1,0D0S0N at SHA3e5bac6bbc8754494a91d9cf7f841e14f874e18d199f31fc4d8b7ac8b64c92c4.
+
+The approved remote source protocol uses device coordinates for ECG point and caliper requests, while the page has CSS coordinates. The renderer owns the actual bound OffscreenCanvas device extent. A placeholder HTMLCanvasElement is not reliable input before its next rendering update. Do not infer the device extent from saved CSS times DPR or from a possibly stale placeholder.
+
+Add exactly two positive u32 scalar fields deviceWidth and deviceHeight to the strict render-to-page kind waveform ready metadata relay. They are the actual retained OffscreenCanvas.width and height used by the shared drawing and readout providers, after successful native binding. They are viewport metadata, never DICOM image dimensions or sample data. Keep metadata exactly channels/parseCount and view unchanged. No field enters the76-byte image record. Reject an unusable retained device extent with a source-qualified static waveform-record refusal before ready metadata or drawing.
+
+The page validates and retains these two scalars only under the same current live show/frame/source/generations/intent that owns the ready relay. It maps client coordinates through the actual canvas DOM rectangle into these device dimensions before sending plain readout/caliper points. It never multiplies DPR again. The renderer continues to use its actual owned canvas dimensions for draw and helpers and never trusts device dimensions supplied by page input. No extent fields are added to ecg-view requests or their successful draw ACKs. Source replacement retires the kept scalar extent.
+
+Later reserved resize ACKs already carry deviceWidth/deviceHeight. That separately reviewed component updates the page extent only after its qualified native resize and redraw success. Resize remains unimplemented and AC28 open in this first source slice.
+
+Controls distinguish actual initial CSS400x300 atDPR2 yielding an800x600 native canvas from a stale300x150 placeholder, and require CSS cursor100/75 in a400x300 DOM rectangle to become device200/150. DPR1 uses400x300 and100/75. No source/header/window arithmetic is duplicated and no pixel bytes reach the page.
+
+
+## Coordinator resize completion amendment, 2026-11-19
+
+Approved after independent corrected pass2, 0 defects, 0 smells and 0 nitpicks, against draft SHA98e34cfd9081b3192d3d34093b1a0ff20c5a14ddb168130d5fe1cd64dfe70cb4. Reviewed product f4afe152b7bf9b50ac8255728d8a849fd24ccd61. Implementation, actual resize and AC28 acceptance remain open. This amendment completes the reserved resize seam with no new bitmap allowance, canvas, scheduler, dependency or tolerance. Its explicit viewport-fault boundary supersedes the earlier absolute all-failure rollback interpretation.
+
+## Observable success and failure
+
+A valid admitted resize redraws the retained recording at the actual new device extent in the same worker task. A qualified acknowledgement follows successful drawing. The visible signal is never left cleared or partially drawn as a successful result. Unchanged device extent and identical accepted view produce no bitmap dimension assignment or redundant signal draw. CSS/DPR bookkeeping may still need updating through the existing native resize function.
+
+Input, native future-extent arithmetic and shared geometry admission run before the native resize call. A refusal at these stages leaves native canvas/session state and visible pixels intact. The accepted source record/view remains available for a valid later request. Points, caliper and stale callback authority have already retired when the new geometry was queued.
+
+A catchable failure inside native resize or subsequent context drawing is a terminal failure of that canvas cohort. Existing native resize can partially mutate Session before returning an error, and context failures can occur after filling the bitmap. Under the fixed storage budget there is no authoritative old waveform bitmap for rollback. This amendment replaces an absolute all-failure rollback interpretation with explicit viewport failure, following HLD23's viewport-error policy and HLD31's named unavailability. It approves no ordinary-refusal exception or false success.
+
+Before retiring the pair, capture its current page owner. For an already displayed owner of this pair, retain that existing page-only owner object with frameFailed set and native/input authority retired, keep vp.remoteDisplayed true, and preserve the committed local state. Keeping this failed page owner also keeps the existing Show local action reachable. Its waveform UI/data references are cleared. Do not introduce a new tombstone type or call remotePairPoisoned's automatic remoteRelease path. For a not-yet-displayed owner, resolve failure and clear the owner without revealing any new remote picture. An owner of another pair is untouched.
+
+The page replaces the failed signal canvas inside its existing opaque remote wrapper with a static, clearly named error card. The wrapper remains above local content. It does not call local showFault, clear paintedImage or reveal a hidden local image. Only Show local restores that committed local state. The failed cohort is retired, including both workers/ports/RAF/pending input. A new remote attempt requires refetch and a fresh pair. Do not label a non-trap canvas failure as a Rust panic or reuse its native state. An initial source failure before remote activation leaves the local image visible as today.
+
+The ordinary pre-mutation accepted-view restoration and valid-later-request contract in this amendment applies to resize only. Existing ecg-view validation/numeric-refusal behavior remains unchanged: the failed record/publication is retired and the current false-status path names the failure. This amendment adds no ordinary ecg-view accepted-view retry schema or rollback promise, including first draw. A failed first ecg-view still leaves the local picture visible.
+
+The new terminal canvas-cohort boundary also applies to an ecg-view context failure after painting begins. It uses canvas-fault and the same explicit viewport error rather than leaving partial signal pixels visible. Structural/numeric no-touch source refusal and terminal provider failure remain separate observations. Fatal engine OOM is not a catchable no-touch result.
+
+### Pure native future extent
+
+Add a private render-build previewCpuCanvasResize(cssWidth,cssHeight,dpr) export returning a pointer to one fixed preallocated 8-byte little-endian record, width:u32 at0 and height:u32 at4. Native errors throw through the existing Result binding. No Session, canvas, settlement or source state changes on this preview. Reuse device_extent exactly, including its existing DPR narrowing, rounding and minimum/saturation behavior.
+
+Factor the existing checked RGBA byte-length arithmetic into one crate-private concrete helper used by Session's buffer preparation and this preview. This rejects impossible products before resize without inventing a new size threshold. Preserve existing arithmetic/refusal semantics for existing callers. The preview adds eight fixed bytes, no per-call native heap owner or full-frame storage, and changes no budget constant.
+
+The fixed slot lives for the module lifetime. Use checked pointer conversion and non-panicking borrow handling. Copy exactly eight bytes through existing bulk memory authority using a fresh current-memory view, then keep only the two JS numbers before another native call or await. Invalid calls must never cause a stale record to be consumed. The export is render-build only and must not enlarge the separate video/decode export contracts. Register the real generated declaration and existing export inventory. A release build and actual target tests must confirm the contract, without a size re-baseline assumption.
+
+### One queued geometry/view candidate
+
+The reserved request becomes exactly:
+
+`{kind:'resize',id,generation,intent,frame:0,width,height,dpr,view}`.
+
+The added view is the existing complete seven-field plain waveform view, with the same validation and channel visibility bounds. The existing pair RAF/batch slot and source/show/intent/choice fences own the whole candidate. Resize supersedes older input/output authority immediately. Same-source configuration input waits while current geometry is pending, rather than issuing old-coordinate points. No new scheduler, numeric age rule or independent counter is added.
+
+At the renderer, require the current native waveform source, captured decode source, render generation, current Show/intent/frame0 and an already successful waveform draw for that Show. Requalify after any await before native access. Obtain future extent through the preview, then call the SAME shared preflightWaveform on the private candidate. Keep the accepted source view unchanged until success. Prepared geometry scratch may change, since every later draw replans.
+
+Invoke resizeCpuCanvas only after admission. Read the actual retained canvas width/height and require agreement with the preview. Preserve its unchanged-extent behavior. A changed bitmap or changed view requires shared drawWaveform returning true. Otherwise retain the existing pixels without calling the shared painter. Commit the accepted view only after success, with no samples or image facts sent to the page. Any unexpected refusal/throw after native resize begins takes the terminal cohort path, never a retry over potentially inconsistent native state.
+
+A successful reply is exactly:
+
+`{kind:'resize',id,ok:true,generation,intent,frame:0,deviceWidth,deviceHeight,drawn}`.
+
+The two device extents are actual positive u32 values. drawn is true when redraw completed, false only for unchanged extent and identical view. No page pixels, buffer, sampled value or fake image header enters this message.
+
+An ordinary pre-mutation refusal is exactly:
+
+`{kind:'resize',id,ok:false,code:'waveform-record',generation,intent,frame:0,deviceWidth,deviceHeight,view}`.
+
+It returns the current actual extent and accepted view using the existing bounded metadata snapshot mechanism. Only the still-current page choice can restore that accepted view/UI. An older refusal cannot roll back newer input. There is no automatic unbounded retry. A later valid resize or explicit refetch can recover, and an acknowledged-geometry mismatch keeps point input unavailable rather than guessing coordinates.
+
+### Physical pair state and terminal faults
+
+A successful resize updates physical pair.boundWidth/boundHeight/boundDpr bookkeeping even if its UI owner was cancelled. Retain its pending finalizer until its real reply, like stage acquisition bookkeeping. Validate the captured pair, request and reply tuple first. UI publication still requires the current owner/choice. Worker messages are handled synchronously in their actual FIFO order, so a newer stage's initial presentation observes the completed native CSS/DPR configuration. Do not discard the only physical outcome when retiring UI callbacks.
+
+A terminal mutation failure uses a new pair-scoped exact plain message:
+
+`{kind:'canvas-fault',code:'waveform-record'}`.
+
+It is accepted only from the bound render Worker event channel of that captured live pair. It retires that entire pair, even when a newer source has been queued on the same physically shared canvas. It cannot affect another pair/current viewport. The render worker quiesces all native calls after declaring this fault. This is distinct from source-refused, whose source-generation qualifiers cannot safely retire a physically failed pair after source cancellation. The error card is shown only for a currently displayed owner of the failed pair. A not-yet-displayed owner fails normally and keeps its local image. Existing Rust-trap poisoning retains its separate behavior.
+
+Visible layout changes queue current cell client width/height and DPR for displayed waveform owners, including inactive visible cells. Hidden/zero-size cells retire input and wait for valid reveal geometry. A first displayed waveform whose reused pair has different physical bounds queues resize after its successful first draw. Update page device extents only after a current successful reply. Never use placeholder300x150, infer actual extent twice or send image packed commands/Settle for a waveform.
+
+### Required discriminating evidence
+
+- Existing Core draw/preflight golds remain unchanged. Future-extent tests cite the shared native rounding provider. Actual built export valid/refused/valid calls prove no session/canvas mutation and fresh eight-byte copy across memory growth.
+- Worker valid changed resize draws retained data once, unchanged extent/view does not assign dimensions or redraw, and a changed view still draws at unchanged extent. Invalid shape/derived geometry/byte overflow refuses before native mutation and retains pixels/source.
+- Simulated native partial mutation and post-fill context throw produce no success, quiesce native calls, retire the pair and show an opaque named viewport error. Hidden local pixels/readout remain hidden until Show local, which restores exact committed local record/view without another waveform fetch.
+- A cancelled source's completed resize still updates its physical pair ledger before a newer stage presents. A cohort fault from the cancelled source retires that same unusable pair, while another pair stays untouched. Stale ordinary errors and old-geometry ACKs cannot overwrite newer geometry/view/readout.
+- Real normal-worker browser resize at DPR1/2 returns the three independently derived traces at the new actual extent, preserves accepted view and native parseCount1, makes no extra waveform HTTP/decode transfer, and replays source/view/Show-local boundaries. Readouts/calipers use the new acknowledged extent exactly once.
+- Record release/build/functional evidence separately from deferred memory/performance observations. No security/CSP/probe or actual trap acquisition is introduced. No completion, full feature gate or AC28 acceptance is implied by this draft.
+
+## Coordinator window-list clarification
+
+This clarifies the AC20 window-list clause of Scope item 4, the local
+route's image controls list, after the painters observer's first
+independent review. It changes no tolerance, benchmark requirement or
+operator decision.
+
+The image controls clause lists the window list among the controls that
+refuse with "Not available on a waveform." A window-list refusal is a click
+on a row, and over a displayed local waveform the list has no row to click:
+`syncWindowList` offers rows for the current image only, and a waveform is
+not one. Before this clarification the product left the list empty with the
+image sentence "This image has no window to set." over a waveform, which the
+review found. The honest form of the clause is therefore that over a
+displayed local waveform the window list offers no row and its note carries
+exactly "Not available on a waveform.", the one named sentence, in place of
+any image sentence. A guarded branch was added to `syncWindowList` for the
+displayed-signal case, and the first waveform draw syncs the list once more
+because the selection had synced it before the field turned true. The number
+keys, the other preset route, keep refusing with the same sentence on the
+status line. Showing an image in the cell rebuilds the list from that image
+as before. The browser case asserts the empty list and the note's exact text
+over the waveform, and the rebuilt list after the image returns.
+
+## Operator decision on completion, 2026-11-23
+
+The operator completed F-265 in S48 while F-202 and F-245 are carried. The
+rows that rest on the remote route are recorded as depending on those two
+stories, and they are verified again when F-202 and F-245 land in S49.

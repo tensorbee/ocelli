@@ -5,6 +5,81 @@
 **Sprint**: S48
 **Estimate**: 1w (provisional lead suggestion, not measured and not capacity-approved, per `docs/sprints/allocation.json`)
 
+## Lead amendment after implementation, 2026-11-20
+
+Written by the coordinator after the independent implementation reviews
+(.claude/reviews/F-280-independent-pass-1.md to pass-3.md). The page gained
+mechanisms and decisions this plan did not state. Each is recorded here. Where
+an earlier sentence is superseded it is named and the earlier text stays.
+
+- **The remote fold writes no local window field.** On a viewport a remote
+  pair owns, `remoteChooseWindow` bumps `windowChoice` once per accepted
+  choice, a refused one returning before the bump, and writes none of the
+  four local window fields, because F-202's AC6 requires the local series to
+  return byte-identical after a remote display. These sentences say the
+  commit writes the four fields and are superseded on that point for remote
+  viewports only: the round-2 lead ruling D1 (the "D1, LEAD RULING" of the
+  design round 2 amendment), item 7 of the In scope list, item 8 of the list
+  under "What the specification does not cover", item 11 of the Approach,
+  and the `chooseWindow` row of the state transitions table, whose "unless
+  the viewport is remote" binds only to the `showIndex` reissue. Recorded by
+  the coordinator on 2026-11-21 after the composition gate-fix review.
+- **The trial's own abort controller.** The window trial fetches under its
+  own `AbortController`, the `trialAbort` in `chooseWindow`, which nothing
+  aborts. Every trial now runs to completion, including one superseded by a
+  newer choice and one orphaned by `loadSeries`, `resetViewports`,
+  `remotePrepareActivation`'s `mainAbort.abort()` or a hidden cell. Each still
+  posts its file and holds its `inflight` entry until it settles. `still()`
+  keeps the commit right, so no pixel is wrong, but the cancellation those
+  callers relied on is gone.
+- **GREEN on the old source, superseded in five places.** D8, the AC7 row,
+  the AC13 row in both its behaviour cell and its RED cell, and the sentence
+  "AC4, AC7 and AC3's colour arm are GREEN on both sources" all claimed AC7 and
+  AC13 pass on the old source. Both are RED on the old source, because there
+  the trial fetched under `vp.mainAbort.signal` and every `showIndex` aborts
+  that signal, dropping the held trial as an `AbortError`. Both are GREEN
+  after the trial carries its own controller. The sentence reads "AC4 and
+  AC3's colour arm are GREEN on both sources".
+- **OQ4 option (a), ruled.** The wording of option (a) did not survive the
+  later rounds. The coordinator ruled it from AC15's row: one settled draw of
+  an unchanged tile set paints a given tile once. The page implements it as a
+  skip in `paintTiles` of a tile whose `node.paintedKey` equals the key it
+  would paint, applied only while the file is open and not in
+  `changedFiles`, because a changed file is a different drawn state at the
+  same key. The rule depends on every canvas reset clearing the key, which
+  happens at exactly three sites: the undrawable branch and the catch inside
+  `paintTiles`, and `showFault`'s canvas loop, which clears `paintedKey` and
+  `paintedImage` beside its 1 by 1 resize. It is a memo over every caller,
+  the widest rule that is correct, not the smallest one at the two triggers.
+  The operator may replace this ruling at completion.
+- **AC15 gains a fault arm.** `observeKindTilesAcrossFault` with
+  `kindTilesAcrossFaultProblems` in window.mjs is AC15's red-capable control
+  for the fault path: in Four images, onto an unreadable slice and back, every
+  painted tile returns to width 32 with its gold greys.
+- **The remote W/L drag arm.** Approach item 11 and the routing row say the
+  remote choice enters `chooseWindow`. The remote drag arm calls
+  `remoteChooseWindow` directly, because `chooseWindow` is async and its
+  returned Promise cannot gate the arm. The call is equivalent:
+  `chooseWindow`'s only work before its remote return is the waveform
+  refusal, and `remoteChooseWindow`'s own owner check refuses any viewport
+  the remote owner does not hold.
+- **Recorded decisions.** AC16 gained an inserted Reset so its drag arm starts
+  from the settled file window. AC11 reaches frame 1, confirms the
+  `/inspect` hold caught a request and waits on the frame list, so it goes
+  red if the series-window guard on the frame-list repaint is removed. D9's
+  declared-reset list gains the `remotePrepareActivation` row, as the LLD and
+  the census carry it.
+- **A trial never joins a pending job.** `fetchGrey` gives a `purpose: "trial"` call no `inflight` join, so a trial asks under its own request, controller and `still()` even when a render is already asking the same key. A joined trial inherited the render's guard and signal, and its own epoch bump dropped it uncommitted with the copy it owed. A trial whose key equals a pending render's on a cache miss therefore sends a second `/preview`, a Reset from an inverted view at the file window among them.
+- **The render yields to a newer choice.** When `pumpMain` drops a reply only because the choice epoch moved, with the load token, index, image and key unchanged, it stops instead of asking again, so no request for the pre-choice state follows the trial's own.
+- **The choice the render yielded to owes the draw on every ending.** The yield raises a per-viewport owed-draw mark, unless the last accepted paint already shows that image and key (`adoptGrey` records the key beside `paintedImage`). Any accepted paint clears the mark. The viewport's in-flight tag holds the choice epoch of its newest trial, and only that trial's ending clears it. The entry point's commit pays the mark by its own draw. Its refusal, abort and superseded exits, `applyRegion`'s three refusal returns and the render after its loop re-issue the draw once, and only when the tag is empty, so a superseded trial never releases a newer trial's wait and a refused choice never leaves a stale frame or invert on screen (D1 of review pass 5, D1 and D2 of review pass 6).
+- **The tile-mode video residual.** Under What the specification does not
+  cover: the single-view video arm commits through `showIndex` when the stack
+  moved during the trial. The tile branch goes through `publishVideoGrid`,
+  whose `current()` requires the same index and image, so a video choice held
+  across an image move in Four images is dropped, not committed. The state
+  stays consistent and nothing is drawn wrong. Review pass 2 found the
+  residual and no control exercises the single-view arm.
+
 ## Lead amendment after design round 1
 
 The independent review of round 1 found 9 defects, 8 smells and 5 nitpicks. It confirmed keeping `chooseWindow` rather than a new owner object, the 18.2 and 18.3 transcriptions, the cornerstone citations (WindowLevelTool.js 42, 48, 94, 211, 227, `voiSyncCallback` setProperties), most page.html cites, the F-205 hold, that `windowChoice` is a real per-viewport epoch compared after every await in `chooseWindow` and `applyRegion`, the tiers, and the prose. The lead ruled, and this revision is written to the rulings. Each ruling names where it landed. All page.html and tests/preview.rs line numbers in this revision were re-read on this tree this session, with the command named where the fact matters. Sibling plans are cited by grep pattern and section, never by line number, because they move between rounds. Each pattern was run in this session and resolves. The pattern is the cite. A line number beside a pattern is only where the pattern landed today.
@@ -274,7 +349,7 @@ The HLD says nothing about the folder viewer page's window setters. Every decisi
 
 **Defaults and refusal policy.** The refusal policy is the one comment at page.html 4808 to 4813 already states, now applied to every choice setter: a refused window change leaves the state and the shown image alone and names the refusal in the sentence line via `setWindowNotice` (2462), guarded by `vp.cell === activeCell` (D6). The one exception is the live draft, which paints no state at all and vanishes with the drag.
 
-**Compatibility.** Reset from an inverted view can paint the old window uninverted before the reset window commits, adding one `/preview` on a cache miss.  No public signature changes. `@ocelli/core` is untouched. The preferences document is untouched. On the happy path the end state is identical to today. Three transients change and are declared: a direct writer's corner updates at the reply rather than the gesture (S3), a choice held across an image move now commits onto the new image where today it is dropped (D1), and the linked copy lands one round-trip later than today because it fires at the commit (S3). A fourth transient is visible to another story's display and is declared here: F-248's histogram band reads `dragWindow()` (page.html 7364 to 7375), which returns the draft first, so the band shows the drag's draft and the pre-reply window too. That story's own display rules govern it. Declared so the transient is not read as a defect in the entry point. The observable differences on refusal paths are the ones AC5, AC6 and AC12 assert, which today disagree with themselves.
+**Compatibility.** On a cache hit Reset paints the old window uninverted at the reset geometry at once, before the reset window commits. On a cache miss Reset adds one `/preview`: the render's request for that state is sent and its reply is not drawn, because the render yields to the reset's trial, unless the trial ends without a commit, when the owed draw paints it.  No public signature changes. `@ocelli/core` is untouched. The preferences document is untouched. On the happy path the end state is identical to today. Three transients change and are declared: a direct writer's corner updates at the reply rather than the gesture (S3), a choice held across an image move now commits onto the new image where today it is dropped (D1), and the linked copy lands one round-trip later than today because it fires at the commit (S3). A fourth transient is visible to another story's display and is declared here: F-248's histogram band reads `dragWindow()` (page.html 7364 to 7375), which returns the draft first, so the band shows the drag's draft and the pre-reply window too. That story's own display rules govern it. Declared so the transient is not read as a defect in the entry point. The observable differences on refusal paths are the ones AC5, AC6 and AC12 assert, which today disagree with themselves.
 
 ## Consumer and provider map
 
@@ -439,7 +514,7 @@ Evidence reuse: AC1 to AC3, AC8 and AC14 reuse existing controls with their exis
 
 Evidence invalidation: any further edit to page.html's script block invalidates every row, because the controls read the page's behaviour, not its source. A new viewer binary changes the host identity, so the gate reruns. The completion metadata stage is `/verify` after `/microscope` returns clean.
 
-Performance: no performance claim is made. Reset from an inverted view adds one `/preview` on a cache miss: the geometric repaint first shows the old window uninverted, then the accepted reset window commits. The one-count-per-draw rule for `paintTiles` is a removal of work, not a threshold, and AC15 asserts a count, not a time. No release-build measurement is owed.
+Performance: no performance claim is made. Reset from an inverted view adds one `/preview` on a cache miss, as Compatibility declares. The one-count-per-draw rule for `paintTiles` is a removal of work, not a threshold, and AC15 asserts a count, not a time. No release-build measurement is owed.
 
 ## Boundary and tier
 
@@ -490,3 +565,13 @@ The completer still runs implement-feature section 7's search over all three doc
 ## Open questions
 
 None. Round 1's five were closed by the lead's rulings recorded in the first amendment section. Round 2's ten defects, nine smells and seven nitpicks are recorded in the second amendment section and landed in the places named there. Two limits on what this plan can verify are stated where they are used and are not questions for the operator: the PS3.3 citations are taken through the HLD and the tree's own fixtures, because no copy of the standard is readable here (the round-1 record), and the N3 double-paint interleaving is reproduced by the AC15 probe before any rule is chosen (OQ4, S7).
+
+## Lead amendment on the remote cell's window, 2026-11-23
+
+The S48 whole-sprint review found that a remote cell replays each frame's own
+window on every frame step, so a window drag is not kept across a scrub,
+while a local cell keeps the reader's choice. F-202's plan intends the remote
+behaviour, so this story's one-owner rule applies to local cells, and a
+remote cell's window belongs to F-202 until its remote route carries a
+window the reader set. The exception is declared here rather than left
+implicit.

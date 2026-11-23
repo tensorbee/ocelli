@@ -38,33 +38,15 @@ pub(crate) enum QidoError {
 }
 
 use ocelli_dicom::{
-    DicomwebSource, SourceBatch, SourceError, SourceResponseKind, SourceResponseLimits,
+    DicomwebSource, ExpectedInstanceIdentity, SourceBatch, SourceError, SourceResponseKind,
+    SourceResponseLimits, requested_instance_identity,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-pub(crate) fn is_valid_uid(uid: &str) -> bool {
-    if uid.is_empty() || uid.len() > 64 {
-        return false;
-    }
-    uid.split('.').all(|component| {
-        if component.is_empty() {
-            return false;
-        }
-        let mut chars = component.chars();
-        let first = match chars.next() {
-            Some(c) => c,
-            None => return false,
-        };
-        if !first.is_ascii_digit() {
-            return false;
-        }
-        if first == '0' && chars.next().is_some() {
-            return false;
-        }
-        component.chars().all(|c| c.is_ascii_digit())
-    })
-}
+/// The shared native UID syntax authority, re-exported so the serve-layer
+/// `crate::dicomweb::is_valid_uid` import path keeps resolving.
+pub use ocelli_dicom::is_valid_uid;
 
 fn required_uid(set: &MetadataSet, tag: Tag) -> Result<String, QidoError> {
     let element = match set.get(tag) {
@@ -253,9 +235,6 @@ pub(crate) fn qido_reply(
 
 // appended to examples/folder-viewer/src/dicomweb.rs
 
-use dicom_core::{DicomValue, PrimitiveValue};
-use dicom_object::DefaultDicomObject;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InstanceIdentity {
     pub(crate) study_uid: String,
@@ -280,36 +259,6 @@ const WADO_INSTANCES_ENCODED_BODY_MAX: usize = 32 * 1024 * 1024;
 const WADO_INSTANCES_DECODED_MAX: usize = 128 * 1024 * 1024;
 const WADO_INSTANCES_BOUNDARY_MAX: usize = 70;
 
-fn instance_uid_text(object: &DefaultDicomObject, tag: Tag) -> Result<String, InstanceError> {
-    let element = object
-        .element(tag)
-        .map_err(|_| InstanceError::InvalidValue)?;
-    if element.vr() != VR::UI {
-        return Err(InstanceError::InvalidValue);
-    }
-    let text: &str = match element.value() {
-        DicomValue::Primitive(PrimitiveValue::Str(value)) => value.as_str(),
-        DicomValue::Primitive(PrimitiveValue::Strs(values)) => {
-            if values.len() != 1 {
-                return Err(InstanceError::InvalidValue);
-            }
-            match values.first() {
-                Some(value) => value.as_str(),
-                None => return Err(InstanceError::InvalidValue),
-            }
-        }
-        _ => return Err(InstanceError::InvalidValue),
-    };
-    let trimmed = match text.strip_suffix('\0') {
-        Some(stripped) => stripped,
-        None => text,
-    };
-    if !is_valid_uid(trimmed) {
-        return Err(InstanceError::InvalidValue);
-    }
-    Ok(trimmed.to_string())
-}
-
 pub(crate) fn instance_reply(
     raw: &[u8],
     boundary: &str,
@@ -317,12 +266,12 @@ pub(crate) fn instance_reply(
     source_nonce: &str,
     generation: u64,
 ) -> Result<Value, InstanceError> {
-    if !is_valid_uid(&expected.study_uid)
-        || !is_valid_uid(&expected.series_uid)
-        || !is_valid_uid(&expected.instance_uid)
-    {
-        return Err(InstanceError::InvalidRequest);
-    }
+    let expected = ExpectedInstanceIdentity::try_new(
+        &expected.study_uid,
+        &expected.series_uid,
+        &expected.instance_uid,
+    )
+    .map_err(|_| InstanceError::InvalidRequest)?;
     if !qido_nonce_is_valid(source_nonce) {
         return Err(InstanceError::InvalidRequest);
     }
@@ -362,23 +311,16 @@ pub(crate) fn instance_reply(
         return Err(InstanceError::InvalidValue);
     }
     let object = parsed.object();
-    let study_uid = instance_uid_text(object, TAG_STUDY_INSTANCE_UID)?;
-    let series_uid = instance_uid_text(object, TAG_SERIES_INSTANCE_UID)?;
-    let instance_uid = instance_uid_text(object, TAG_SOP_INSTANCE_UID)?;
-    if study_uid != expected.study_uid
-        || series_uid != expected.series_uid
-        || instance_uid != expected.instance_uid
-    {
-        return Err(InstanceError::InvalidValue);
-    }
+    let identity =
+        requested_instance_identity(object, &expected).map_err(|_| InstanceError::InvalidValue)?;
     let mut hasher = Sha256::new();
     hasher.update(raw);
     let raw_body_sha256 = format!("{:x}", hasher.finalize());
     Ok(json!({
         "identity": {
-            "studyUid": study_uid,
-            "seriesUid": series_uid,
-            "instanceUid": instance_uid,
+            "studyUid": identity.study_uid,
+            "seriesUid": identity.series_uid,
+            "instanceUid": identity.instance_uid,
         },
         "rawBodySha256": raw_body_sha256,
         "sourceNonce": source_nonce,
@@ -1194,6 +1136,165 @@ mod tests {
             .map_err(|_| "valid tuple must succeed after refusals")?;
         assert!(ok.is_object(), "valid reply must be a JSON object");
         Ok(())
+    }
+
+    // F-241 shared native identity controls. The Part 10 payloads are
+    // synthetic Explicit VR Little Endian, hand encoded per PS3.5 A.2 with
+    // the PS3.5 7.1 and 7.1.2 element framing rules.
+
+    fn fixture_u16(length: usize) -> u16 {
+        assert!(u16::try_from(length).is_ok());
+        u16::try_from(length).unwrap_or(u16::MAX)
+    }
+
+    fn fixture_u32(length: usize) -> u32 {
+        assert!(u32::try_from(length).is_ok());
+        u32::try_from(length).unwrap_or(u32::MAX)
+    }
+
+    fn identity_element(tag: (u16, u16), vr: &[u8; 2], value: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&tag.0.to_le_bytes());
+        bytes.extend_from_slice(&tag.1.to_le_bytes());
+        bytes.extend_from_slice(vr);
+        bytes.extend_from_slice(&fixture_u16(value.len()).to_le_bytes());
+        bytes.extend_from_slice(value);
+        bytes
+    }
+
+    // PS3.5 7.1.2: an Explicit VR Value Field holds an even number of bytes,
+    // so a UI value is NUL padded to even length before the builder encodes it.
+    fn assert_even_fixture_value(value: &[u8]) {
+        assert!(
+            value.len().is_multiple_of(2),
+            "fixture UI value must be NUL padded to even length before encoding"
+        );
+    }
+
+    fn identity_part10(study: &[u8], series: &[u8], instance: &[u8]) -> Vec<u8> {
+        assert_even_fixture_value(study);
+        assert_even_fixture_value(series);
+        assert_even_fixture_value(instance);
+        let mut meta_body = Vec::new();
+        meta_body.extend(identity_element(
+            (0x0002, 0x0002),
+            b"UI",
+            b"1.2.840.10008.5.1.4.1.1.2\0",
+        ));
+        // The Meta MediaStorageSOPInstanceUID repeats the data set
+        // SOPInstanceUID, so the positive fixture is a self-consistent
+        // Part 10 object rather than an unrelated constant.
+        meta_body.extend(identity_element((0x0002, 0x0003), b"UI", instance));
+        meta_body.extend(identity_element(
+            (0x0002, 0x0010),
+            b"UI",
+            b"1.2.840.10008.1.2.1\0",
+        ));
+        meta_body.extend(identity_element((0x0002, 0x0012), b"UI", b"2.25.99\0"));
+        meta_body.extend(identity_element((0x0002, 0x0013), b"SH", b"F241SYNTH "));
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        bytes.extend(identity_element(
+            (0x0002, 0x0000),
+            b"UL",
+            &fixture_u32(meta_body.len()).to_le_bytes(),
+        ));
+        bytes.extend(meta_body);
+        // PS3.5 7.1: data set elements are ordered by increasing tag.
+        bytes.extend(identity_element(
+            (0x0008, 0x0016),
+            b"UI",
+            b"1.2.840.10008.5.1.4.1.1.2\0",
+        ));
+        bytes.extend(identity_element((0x0008, 0x0018), b"UI", instance));
+        bytes.extend(identity_element((0x0020, 0x000D), b"UI", study));
+        bytes.extend(identity_element((0x0020, 0x000E), b"UI", series));
+        bytes
+    }
+
+    fn identity_body(study: &[u8], series: &[u8], instance: &[u8]) -> Vec<u8> {
+        let payload = identity_part10(study, series, instance);
+        f245_multipart(&[("application/dicom", payload.as_slice())])
+    }
+
+    #[test]
+    fn f241_instance_reply_normalizes_uid_padding_in_receipt() -> Result<(), &'static str> {
+        // PS3.5 6.2: the odd-length SOPInstanceUID carries one trailing NULL
+        // pad, and the receipt must echo the normalized value.
+        let mime = identity_body(b"2.25.1", b"2.25.2", b"2.25.30\0");
+        let identity = InstanceIdentity {
+            study_uid: "2.25.1".to_string(),
+            series_uid: "2.25.2".to_string(),
+            instance_uid: "2.25.30".to_string(),
+        };
+        let reply = instance_reply(
+            &mime,
+            F245_TEST_BOUNDARY,
+            &identity,
+            "00000000000000000000000000000000",
+            1,
+        )
+        .map_err(|_| "padded identity must succeed")?;
+        assert_eq!(
+            reply
+                .get("identity")
+                .and_then(|identity| identity.get("instanceUid")),
+            Some(&json!("2.25.30")),
+            "receipt must echo the padded-normalized instance UID"
+        );
+        assert_eq!(
+            reply
+                .get("identity")
+                .and_then(|identity| identity.get("studyUid")),
+            Some(&json!("2.25.1")),
+            "receipt must echo the study UID"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn f241_instance_reply_refuses_invalid_parsed_uid_syntax() -> Result<(), &'static str> {
+        let identity = InstanceIdentity {
+            study_uid: "2.25.1".to_string(),
+            series_uid: "2.25.2".to_string(),
+            instance_uid: "2.25.3".to_string(),
+        };
+        for study in ["2.25.01\0", "2..25.10", "2.25.a"] {
+            let mime = identity_body(study.as_bytes(), b"2.25.2", b"2.25.3");
+            let result = instance_reply(
+                &mime,
+                F245_TEST_BOUNDARY,
+                &identity,
+                "00000000000000000000000000000000",
+                1,
+            );
+            assert_eq!(
+                result,
+                Err(InstanceError::InvalidValue),
+                "invalid parsed UID syntax must refuse"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f241_instance_reply_refuses_malformed_requested_tuple_statically() {
+        let identity = InstanceIdentity {
+            study_uid: "2.25.01".to_string(),
+            series_uid: "2.25.2".to_string(),
+            instance_uid: "2.25.3".to_string(),
+        };
+        assert_eq!(
+            instance_reply(
+                b"",
+                F245_TEST_BOUNDARY,
+                &identity,
+                "00000000000000000000000000000000",
+                1
+            ),
+            Err(InstanceError::InvalidRequest),
+            "malformed requested tuple must refuse before any body work"
+        );
     }
 
     #[test]

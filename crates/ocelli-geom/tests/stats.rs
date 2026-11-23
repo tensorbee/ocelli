@@ -17,7 +17,12 @@ fn bits(value: f64) -> u64 {
     value.to_bits()
 }
 
-fn roi(samples: &[f64], area: f64) -> ocelli_geom::RoiStats {
+fn roi<I>(samples: I, area: f64) -> ocelli_geom::RoiStats
+where
+    I: IntoIterator,
+    I::Item: core::borrow::Borrow<f64>,
+    I: Clone,
+{
     let result = roi_statistics(samples, area);
     assert!(result.is_ok());
     let Ok(stats) = result else {
@@ -74,6 +79,164 @@ fn one_sample_has_sd_zero() {
     assert_eq!(bits(stats.sd), bits(0.0));
     assert_eq!(bits(stats.min), bits(5.0));
     assert_eq!(bits(stats.max), bits(5.0));
+}
+
+/// The approved query data path's shape at this provider seam: borrowed
+/// immutable interleaved RGB `f32` samples plus a borrowed immutable
+/// membership mask, streamed one promoted `f64` sample at a time. The mask
+/// is a bool slice standing in for the plan's membership bitset. A clone
+/// owns only its cursor and borrows the same immutable buffers, so a fresh
+/// clone replays the same ordered values and reading never writes the
+/// buffers or advances any decoder or traversal state. Nothing is ever
+/// collected into a `Vec`, per channel or otherwise.
+#[derive(Clone)]
+struct ChannelSamples<'a> {
+    rgb: &'a [f32],
+    selected: &'a [bool],
+    channel: usize,
+    cell: usize,
+}
+
+impl<'a> ChannelSamples<'a> {
+    fn new(rgb: &'a [f32], selected: &'a [bool], channel: usize) -> Self {
+        Self {
+            rgb,
+            selected,
+            channel,
+            cell: 0,
+        }
+    }
+}
+
+impl Iterator for ChannelSamples<'_> {
+    type Item = f64;
+
+    fn next(&mut self) -> Option<f64> {
+        loop {
+            let cell = self.cell;
+            self.cell = cell.checked_add(1)?;
+            if !self.selected.get(cell).copied()? {
+                continue;
+            }
+            let offset = cell.checked_mul(3)?.checked_add(self.channel)?;
+            return Some(f64::from(self.rgb.get(offset).copied()?));
+        }
+    }
+}
+
+/// The oracle's 3x2 row-major RGB grid, three `f32` samples per cell. Only
+/// the first two cells of row 0 are selected and all three channels share
+/// that membership. Values are chosen to survive the `f32` storage exactly.
+const GRID_RGB: [f32; 18] = [
+    10.0, 20.0, 300.0, // cell (0,0), selected
+    20.0, 40.0, -3.5, // cell (1,0), selected
+    30.0, 60.0, 9.0, // cell (2,0)
+    40.0, 80.0, 12.0, // cell (0,1)
+    50.0, 100.0, 15.0, // cell (1,1)
+    60.0, 120.0, 18.0, // cell (2,1)
+];
+
+const SELECTED: [bool; 6] = [true, true, false, false, false, false];
+
+#[test]
+fn the_rgb_channel_iterator_matches_the_hand_oracle() {
+    // Hand-derived oracle `/private/tmp/S48-F241-readout-statistics-oracle.json`:
+    // cells (0,0) and (1,0) of the 3x2 grid, rectangle area 2 px^2. R is 10
+    // and 20, so the mean is 15 and the population sd is 5. G is 20 and 40,
+    // mean 30, sd 10. B is 300 and -3.5, mean 593/4 = 148.25 and
+    // sd 607/4 = 151.75. Every value is asserted against the independent
+    // literal, never against the dense path's own result.
+    let expected = [
+        (0_usize, 15.0, 5.0, 10.0, 20.0),
+        (1, 30.0, 10.0, 20.0, 40.0),
+        (2, 148.25, 151.75, -3.5, 300.0),
+    ];
+    for (channel, mean, sd, min, max) in expected {
+        let stats = roi(ChannelSamples::new(&GRID_RGB, &SELECTED, channel), 2.0);
+        assert_eq!(stats.count, 2);
+        assert_eq!(bits(stats.mean), bits(mean));
+        assert_eq!(bits(stats.sd), bits(sd));
+        assert_eq!(bits(stats.min), bits(min));
+        assert_eq!(bits(stats.max), bits(max));
+        assert_eq!(bits(stats.area), bits(2.0));
+    }
+    // The existing borrowed dense f64 path reaches the same hand-computed
+    // R literals through the one shared implementation.
+    let dense = roi(&[10.0, 20.0], 2.0);
+    assert_eq!(dense.count, 2);
+    assert_eq!(bits(dense.mean), bits(15.0));
+    assert_eq!(bits(dense.sd), bits(5.0));
+    assert_eq!(bits(dense.min), bits(10.0));
+    assert_eq!(bits(dense.max), bits(20.0));
+    // Dense order: this reversed pair establishes exactly these two
+    // literals, both orders reaching the same hand-computed values for
+    // this pair. It is not a claim of general floating-point order
+    // independence.
+    let reversed = roi(&[20.0, 10.0], 2.0);
+    assert_eq!(bits(reversed.mean), bits(15.0));
+    assert_eq!(bits(reversed.sd), bits(5.0));
+}
+
+#[test]
+fn a_channel_iterator_clone_replays_the_same_sequence() {
+    // A fresh clone recomputes the identical literal stats from the same
+    // borrowed buffers. Consuming a clone does not disturb the original and
+    // neither clone reads mutable state: the sequence is the buffers.
+    let stats = roi(ChannelSamples::new(&GRID_RGB, &SELECTED, 2), 2.0);
+    let replay = roi(ChannelSamples::new(&GRID_RGB, &SELECTED, 2).clone(), 2.0);
+    assert_eq!(bits(stats.mean), bits(replay.mean));
+    assert_eq!(bits(stats.sd), bits(replay.sd));
+    assert_eq!(bits(stats.min), bits(replay.min));
+    assert_eq!(bits(stats.max), bits(replay.max));
+
+    let mut iter = ChannelSamples::new(&GRID_RGB, &SELECTED, 0);
+    assert_eq!(iter.next(), Some(f64::from(10.0_f32)));
+    let rest = iter.clone();
+    // One selected cell remains on each side, counted without a Vec. The
+    // clone continues the same immutable sequence, it does not restart it
+    // or close over anything the original could advance.
+    assert_eq!(rest.count(), 1);
+    assert_eq!(iter.count(), 1);
+}
+
+#[test]
+fn a_channel_iterator_refuses_like_the_dense_path() {
+    // A promoted NaN sample is Frame. An empty selection is Degenerate, and
+    // the empty check still precedes the area check, as it does dense.
+    let mut grid = GRID_RGB;
+    grid[2] = f32::NAN;
+    let stats = roi_statistics(ChannelSamples::new(&grid, &SELECTED, 2), 2.0);
+    assert_eq!(stats, Err(GeomError::Frame));
+    let none = [false; 6];
+    assert_eq!(
+        roi_statistics(ChannelSamples::new(&GRID_RGB, &none, 0), f64::NAN),
+        Err(GeomError::Degenerate)
+    );
+}
+
+#[test]
+fn the_two_signs_of_zero_are_distinct_extrema() {
+    // total_cmp keeps -0.0 below 0.0 in the extrema, while their mean is
+    // the positive zero that the addition produces.
+    let stats = roi(&[-0.0, 0.0], 1.0);
+    assert_eq!(bits(stats.min), bits(-0.0));
+    assert_eq!(bits(stats.max), bits(0.0));
+    assert_eq!(bits(stats.mean), bits(0.0));
+    assert_eq!(bits(stats.sd), bits(0.0));
+    // One negative zero keeps the first-sample initialisation: the sum
+    // starts from that sample, so the mean is -0.0, not a folded +0.0.
+    let single = roi(&[-0.0], 1.0);
+    assert_eq!(bits(single.mean), bits(-0.0));
+    assert_eq!(bits(single.min), bits(-0.0));
+    assert_eq!(bits(single.max), bits(-0.0));
+    assert_eq!(bits(single.sd), bits(0.0));
+    // The same signs survive the f32 view: -0.0f32 promotes to -0.0f64.
+    let zeros = [-0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let promoted = roi(ChannelSamples::new(&zeros, &SELECTED, 0), 1.0);
+    assert_eq!(bits(promoted.min), bits(-0.0));
+    assert_eq!(bits(promoted.max), bits(0.0));
+    assert_eq!(bits(promoted.mean), bits(0.0));
+    assert_eq!(bits(promoted.sd), bits(0.0));
 }
 
 #[test]

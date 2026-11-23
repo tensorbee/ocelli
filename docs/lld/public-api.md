@@ -1,7 +1,7 @@
 # Public API
 
-**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205
-**Last updated:** 2026-11-13
+**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247
+**Last updated:** 2026-11-20
 
 The viewport, scene and tool surface. It is a new API, HLD section 2.1.
 F-101 built the wire. F-104 moved every boundary number into one Rust table
@@ -110,6 +110,19 @@ _pad: [u32; 3]
 means refining. `readViewportState` reads a 96-byte copy into plain numbers.
 `drainRing` reads a copied event buffer. Neither function views wasm memory.
 `coreAvailable()` stays false until a built module is loaded.
+
+## The Rust crate exports F-247 adds
+
+`ocelli-pixel` exports `PresentationMask`, `MaskDisplay`, `MaskHit` and
+`MaskError` from its `mask` module, and `cie_lab_to_linear_srgb` and
+`encode_srgb` from `icc`.
+`ocelli-dicom` exports `has_presentation_mask` and `presentation_mask`
+beside `read_overlays`, and `ocelli-render` exports `mask_display_bytes`
+beside `display_index`. These are Rust-side exports for the two drawing
+consumers. `@ocelli/core` gains nothing: the mask never crosses the
+wasm boundary, no new command kind, ring kind or TypeScript declaration
+exists for it, and the page sees only the toggle, the two reply headers and
+the notice text.
 
 ## Options and refusals
 
@@ -315,7 +328,17 @@ F-075 adds `roi_statistics`, `histogram` and `suv_bw` in `ocelli-geom`. The mean
 
 F-077 adds `livewire_path` and `livewire_mask` in `ocelli-geom`. The path is 4-connected. The cost is the sum of the pixels entered, and the start pixel adds nothing. The mask marks visited pixels and does not fill an interior. An empty path is `Degenerate`. `polygon_area` and `spline_point` stay the F-076 functions. There is no TypeScript copy.
 
-F-078 adds `arrowMark`, `labelMark`, `keyImageMark`, `etdrsRegion` and `etdrsMarks` in `packages/core`. They return display-list marks for the F-071 layer. The arrow head is at most 12 pixels and at most a quarter of the shaft. A key image stores the text `KEY`. ETDRS radii are 0.5, 1.5 and 3 mm, and a boundary belongs to the outer side. The spokes are exact axis offsets. The SR content tree remains F-094.
+F-263 phase 1 adds `closed_spline_ring`, `SplineType` and `SPLINE_CHORDS`
+beside `spline_point` in `ocelli-geom`, and `livewire_costs`,
+`livewire_search`, `LivewireField`, `LivewireWindow` and
+`LIVEWIRE_BYTE_CAP` beside `livewire_path`, whose F-077 signature and
+contract do not change. `packages/core` gains
+`nearestControlPointIndex` and the `SPLINE_ADD_DISTANCE_PX` and
+`SPLINE_DELETE_DISTANCE_PX` constants beside `etdrsMarks`, whose ETDRS
+spokes move from axis offsets to the reference's 45, 135, 225 and 315
+degree diagonals from the 0.5 mm circle to the 3 mm circle.
+
+F-078 adds `arrowMark`, `labelMark`, `keyImageMark`, `etdrsRegion` and `etdrsMarks` in `packages/core`. They return display-list marks for the F-071 layer. The arrow head is at most 12 pixels and at most a quarter of the shaft. A key image stores the text `KEY`. ETDRS radii are 0.5, 1.5 and 3 mm, and a boundary belongs to the outer side. The spokes were exact axis offsets, which the F-263 paragraph above moves to the reference's diagonals. The SR content tree remains F-094.
 
 F-079 adds `ultrasound_direction` and `redact_rect` in `ocelli-geom`. The angle is the image plane and the length includes `z`. A missed rectangle sets `applied` false and leaves the buffer unchanged. A non-finite sample in the intersection writes nothing. `distance` stays the F-070 function. There is no TypeScript copy.
 
@@ -592,3 +615,23 @@ F-205 keeps them page-local to the folder viewer in one versioned, validated
 schema, and this panel's preferences are retired by name. Secondary capture stays on the
 document panel. The section does not parse DICOM tags and it does not
 add a writer. Tiers A, B and C are not applicable.
+
+## Rust frame admission and ICC metadata
+
+`ocelli_cache::DecodedFrame::new(description, plane, samples)` returns
+`Result<DecodedFrame, ShapeRejection>`. The rejection exposes its `ShapeError`
+and returns the original `samples: Vec<u8>`. Description validity and byte
+count precede exact sample length and plane dimensions, so refusal reasons are
+stable when more than one property disagrees. The description is the decoded
+output layout, including an interleaved RGB decoder output.
+
+`ocelli_dicom::icc_profile_element(&MetadataSet)` returns
+`Option<&MetadataElement>` for the top-level ICC Profile element. It allows a
+caller to distinguish absence from every present value through one lookup.
+The existing `has_icc_profile` and `icc_profile` helpers remain available.
+
+`ocelli_wasm::SessionError::Shape` reports a committed buffer whose byte count
+is neither four nor twelve times its extent's pixel count. A rejection occurs
+before storing or caching samples. The current bulk slot is consumed once,
+and a valid prior display remains intact. JavaScript commit exports retain
+their existing numeric refusal result.

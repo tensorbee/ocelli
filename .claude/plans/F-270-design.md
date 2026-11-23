@@ -585,3 +585,8 @@ Stated plainly rather than guessed.
 - The round-5 reviewer's exact 300-position XOR sets and mask sequence are not recoverable, so its 89 of 136, 90 of 300 and 181 of 300 stand as its measurements while this session's catalogue, every position of ten fixtures with a stated seed, stands as this plan's, the two agreeing in shape. The per-case records live in the round-6 scratch harness, not in the repository, and no tracked test re-runs the catalogue, because the without-check variant exists only as a scratch copy of the vendored crate.
 - The damage catalogue covers single-byte XOR after SOD and physical truncation. Other damage classes, multi-byte corruption, header-field damage and appended garbage, are not catalogued, and no claim is made about the check's behaviour on them.
 - Whether any published vendored test pins the block-wide bias was answered in the round-2 session: none does, the published suite passes on the patched copy once the three `TileCodingParams` constructors carry the pairs their fallback used to supply, and AC9 records the reason.
+
+## Carried to S49, 2026-11-23
+
+The operator closed S48 with the ready set and carried F-270. Its AC12
+acceptance needs a quiet host.

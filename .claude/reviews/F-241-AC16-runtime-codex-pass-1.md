@@ -1,0 +1,11 @@
+# F-241 AC16 actual Chrome colour observation
+
+The actual 60-frame observation passed at candidate c694ff6e4c401207276fa4ae791e6c1a5a7d62a0. Syntax, labelled CPU control, lint and actual browser each returned own0, with stable recorded source and artifact hashes. The separately owned reference page receives the exact audited MP4 bytes in a Blob. The actual Folder page remains unchanged. Both sides independently qualify every frame through the embedded pixel code before any byte comparison.
+
+Chrome 157.0.8103.80 observed 245,760 pixels per channel. Largest absolute R/G/B differences are 1, 1 and 0. Means are 0.5142130533854167, 0.00026041666666666666 and 0. All alpha values are opaque and alpha is excluded from those means. These are unscored byte differences under HLD decision D14, not a threshold, performance baseline or full F-241 acceptance. The neutral-chroma luma-marker input does not establish general chroma-filter agreement.
+
+The b28f first attempt failed before any frame because the reference video could not load inside the Folder page. Source inspection found the page does not allow embedded media. The reference was moved into its own test page. No product policy or gate changed. The fb1a retry stopped at an undeclared bare Blob lint error before browser execution. The existing browser namespace window.Blob repair preserves lint configuration. All failed receipts remain separate from the successful c694 result. Owned cleanup fulfilled after the failed and successful browser attempts.
+
+Independent source reviews are in the AC16 colour pass1/pass2 and reference-isolation records. The standalone CLI requires an output report before starting the observation. The two-pixel hand control has absolute totals 15, 20, 15 and maxima 10, 20, 10. An isolated signed-difference function mutation fails its intended assertion with own1, leaving accepted source untouched.
+
+Exact successful receipts and per-frame figures are /private/tmp/F241-root-AC16-colour-c694/results.json and colour-report.json. Native build source bridge and artifact hashes are recorded there. Candidate pixel-pipeline LLD publication is independently reviewed separately. No timing/RSS/HWM, Safari, full oracle comparison, cybersecurity suite or full sprint gate ran.

@@ -275,6 +275,8 @@ pub fn register_native_and_rle_decoders(registry: &mut Registry) -> Result<(), R
         match registry.capability(uid) {
             Capability::Available => return Err(RegistryError::AlreadyRegistered { uid }),
             Capability::KnownUnavailable => {}
+            // A video syntax is not a frame this family can claim.
+            Capability::Stream => return Err(RegistryError::StreamTransferSyntax { uid }),
             Capability::Unknown => return Err(RegistryError::UnknownTransferSyntax { uid }),
         }
     }

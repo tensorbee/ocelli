@@ -64,7 +64,18 @@ wasm-opt = [
 wasm-bindgen = { workspace = true }
 # The same versions wgpu 30.0.1 already resolves. They stay in this target
 # table so a native crate cannot name the browser types through the workspace.
-web-sys = { version = "=0.3.104", features = ["ImageData", "OffscreenCanvas", "OffscreenCanvasRenderingContext2d"] }
+#
+# Exactly the three features the render and decode workers carried before
+# F-241. The WebCodecs bindings the video bridge names are enabled by the
+# `video-worker` feature below, so the render and decode modules compile
+# web-sys exactly as they did at base, and those types need the
+# `web_sys_unstable_apis` cfg, which the wasm-video arm sets through a target
+# RUSTFLAGS for that build only.
+web-sys = { version = "=0.3.104", features = [
+  "ImageData",
+  "OffscreenCanvas",
+  "OffscreenCanvasRenderingContext2d",
+] }
 js-sys = "=0.3.104"
 # Async exports become promises through this crate. Pinned to the version
 # already in Cargo.lock beside wasm-bindgen 0.2.127.
@@ -77,10 +88,79 @@ wgpu = { workspace = true, optional = true, default-features = false, features =
 [features]
 # F-110. The shipping module is the render worker. `decode-worker` is the
 # split build: no renderer, so no wgpu and no Naga. The named user is
-# `bin/ocelli.sh wasm-decode`. It is not the default, and it enables nothing.
+# `bin/ocelli.sh wasm-decode`. It is not the default. F-202 gives it the
+# remote route's parser and image codecs, the exact set pinned below.
+#
+# F-241. AC21's measure-first verdict put the video bridge over the render
+# module's 5% tolerance, so the bridge, the demuxer and the 4:2:0
+# conversion's wasm entry live in a THIRD module, `video-worker`, loaded
+# only when a video is opened and built by `bin/ocelli.sh wasm-video`. The
+# feature implies `render-worker`, so the video worker is the full session
+# and render surface beside the decoder, and the render module itself
+# carries none of it: its dependency set is exactly what F-110 recorded.
+#
+# The web-sys entries name the WebCodecs bindings the bridge's glue compiles
+# against. They ride this feature, not the wasm32 target table, so the
+# render and decode modules enable none of them and their web-sys is what
+# it was before this story. The glue names `PlaneLayout` because every
+# `copyTo` binding's promise element type is that record, and it names no
+# `DomException`: the decoder's error callback is a `JsValue`.
+#
+# F-202. The decode-worker entries are the approved exact set: the three
+# optional edges this manifest already declares plus the codec image
+# forward, nothing else. The shared `ocelli-codec` declaration below stays
+# `default-features = false` with `video`, so the standalone video module
+# stays narrow and the standalone render module stays codec-free. No
+# declaration is added or duplicated.
 default = ["render-worker"]
-render-worker = ["dep:ocelli-render", "dep:ocelli-viewport", "dep:wgpu"]
-decode-worker = []
+render-worker = [
+  "dep:ocelli-render",
+  "dep:ocelli-viewport",
+  "dep:wgpu",
+]
+video-worker = [
+  "render-worker",
+  "dep:ocelli-codec",
+  "dep:ocelli-pixel",
+  "dep:ocelli-dicom",
+  "dep:serde",
+  "dep:serde_json",
+  # F-241. The query's region, membership and statistics providers. This is
+  # the real named edge the earlier dev-only stopgap said this feature would
+  # one day carry: the query module now compiles into the shipping video
+  # worker, so the dev-dependency is gone and the providers ride this edge
+  # and nothing else. The render and decode workers enable none of it.
+  "dep:ocelli-geom",
+  "web-sys/VideoDecoder",
+  "web-sys/VideoDecoderConfig",
+  "web-sys/VideoDecoderInit",
+  "web-sys/VideoDecoderSupport",
+  "web-sys/EncodedVideoChunk",
+  "web-sys/EncodedVideoChunkInit",
+  "web-sys/EncodedVideoChunkType",
+  "web-sys/VideoFrame",
+  "web-sys/VideoPixelFormat",
+  "web-sys/PlaneLayout",
+  "web-sys/DomRectReadOnly",
+]
+# F-242. The MPEG-2 module is the video module's build plus the Rust
+# decoder, behind one feature that implies `video-worker` and adds no
+# dependency edge: the decoder already rides the `dep:ocelli-codec` edge
+# above, inside the codec crate's `video` feature, so the resolved graph,
+# the lock and the decode_graph_check `needed` sets do not move. The named
+# user is `bin/ocelli.sh wasm-mpeg2`, which builds the fourth module into
+# `pkg-mpeg2`. The plain video build refuses an MPEG-2 source by name with
+# code 3 and a message that names the MPEG-2 module, so pkg-video keeps its
+# recorded bytes.
+mpeg2-worker = ["video-worker"]
+# F-202. The decode-worker entries are the approved exact set: the three
+# optional edges above plus the codec image forward, nothing else.
+decode-worker = [
+  "dep:ocelli-dicom",
+  "dep:ocelli-codec",
+  "dep:ocelli-pixel",
+  "ocelli-codec/image",
+]
 # HLD section 23's panic behaviour cannot be observed from a native test:
 # wasm32-unknown-unknown is `panic = "abort"` in every profile, so nothing
 # catches, and the only way to see what a trap leaves behind is to trap a real
@@ -101,6 +181,14 @@ tier-b-probe = ["render-worker"]
 [dev-dependencies]
 ocelli-pixel = { path = "../ocelli-pixel" }
 
+# The native diagnostic drives the render session, so the decode-worker
+# build, which links neither ocelli-render nor ocelli-viewport, does not
+# compile it. No feature edge changes: this declares the example's own
+# requirement.
+[[example]]
+name = "presented_frame"
+required-features = ["render-worker"]
+
 [dependencies]
 ocelli-cache = { path = "../ocelli-cache" }
 # HLD section 4's crate table puts the error model in ocelli-core, and F-005's
@@ -109,6 +197,37 @@ ocelli-cache = { path = "../ocelli-cache" }
 # dependency is F-005's panic record and is not the move
 # ci/wasm-size-budget.json now records.
 ocelli-core = { path = "../ocelli-core" }
+# F-241. The video bridge's two edges: the demuxer and the 4:2:0
+# conversion. F-202's decode worker also enables both, for the image
+# decoders and the pixel pipeline. The plan's consumer map has the bridge
+# call the same demux and the same ColorTransform, and pixel arithmetic
+# exists once,
+# in ocelli-pixel, so the conversion cannot be re-derived here. The render
+# worker enables neither, which `scripts/decode_graph_check.py` pins. The
+# demuxer comes with default features off and only the `video` feature, so
+# no image decoder enters the video graph.
+ocelli-codec = { path = "../ocelli-codec", optional = true, default-features = false, features = ["video"] }
+ocelli-pixel = { path = "../ocelli-pixel", optional = true }
+# F-241. The local Part 10 input seam: the bounded parse, projection and
+# extraction of one encoded instance through ocelli-dicom's own providers.
+# The default render worker does not link the parser. F-202's decode worker
+# links it to parse the remote route's instance. No software H.264 or HEVC
+# decoder rides this edge.
+ocelli-dicom = { path = "../ocelli-dicom", optional = true }
+# F-241. The owned kind2 DICOMweb context's JSON codec, video-worker only.
+# Both are workspace pins the lock already resolves for this crate's video
+# graph through ocelli-dicom and ocelli-viewport, so no new package or
+# version enters. The video-worker feature is their only named user, and
+# `decode-worker` enables neither.
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+# F-241. The query's region, membership and statistics providers,
+# video-worker only: the named local edge the plan requires for the query
+# module's RegionShape, region_contains and roi_statistics reuse. It is
+# enabled only through the `video-worker` feature above, so the render and
+# decode graphs name neither this crate nor anything it brings. It brings
+# no external package: glam is already in the workspace graph.
+ocelli-geom = { path = "../ocelli-geom", optional = true }
 # F-039. The first edge from this crate to the renderer. F-110 makes the edge
 # optional. The default build still takes it. `decode-worker` does not.
 ocelli-render = { path = "../ocelli-render", optional = true }

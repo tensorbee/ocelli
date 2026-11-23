@@ -169,7 +169,11 @@ share the choices the browser keeps only when they run on the same
 The page opens a local folder or the synthetic study, and with
 `OCELLI_VIEWER_STUDIES_SERVICE_URL` and `OCELLI_VIEWER_WADO_URI_URL` set it
 also offers a DICOMweb source, described under Start the local series viewer
-below. The Use book the viewer serves at `/use` and the More page at `/more`
+below. The viewer draws the file's DICOM overlay planes and display shutter
+with one toolbar toggle on the local route, described on the More page. The
+remote display does not yet apply display shutters or overlay planes, and a
+remote frame says so on screen. The Use book the viewer
+serves at `/use` and the More page at `/more`
 carry the user-facing detail.
 
 ### The boundary demo
@@ -291,7 +295,9 @@ or an HTML `pre` element.
 The local folder viewer serves each of its three pages under a separate hash
 policy. It hashes the inline script, import map and style text from its embedded
 pages at first use, so rebuilding after a page edit also updates the hashes.
-It needs no `'wasm-unsafe-eval'`, because decoding runs in the local process.
+The page needs no `'wasm-unsafe-eval'`. Ordinary image decoding runs in the
+local process. The video worker loads its own wasm module under its own
+response policy.
 Run its release-browser probe with `node examples/folder-viewer/csp-probe.mjs`
 after building the library with `npm run build`.
 
@@ -306,10 +312,38 @@ in up to nine viewports, from 1 by 1 to 3 by 3. Each viewport has its own
 series, image, zoom, pan and window, and Link can make the others follow the
 outlined one's scroll, window and zoom. The preview registers all six decoder
 families of `ocelli-codec`. It opens the monochrome frames of eighteen of the
-nineteen known transfer syntaxes: the seventeen with a registered decoder and
+nineteen image transfer syntaxes: the seventeen with a registered decoder and
 Deflated Explicit VR Little Endian, whose whole data set `parse_part10`
-inflates before the raw decoder reads it. JPEG XL JPEG Recompression is the
-only one refused for every frame. Supported colour frames draw through the
+inflates before the raw decoder reads it. The registry also knows the sixteen
+video transfer syntaxes. The F-241 video decoder, integrated in this tree and
+still in progress, plays H.264 and supported HEVC streams in MP4 or MPEG-TS,
+selecting exact samples from the stream table. This does not claim support for every video profile or browser.
+A browser worker's `VideoDecoder` supplies I420, NV12 or I420P10 planes to the
+local process, which converts them through `ocelli-pixel` and serves the
+preview, readout and measurement consumers. Browser decoder availability,
+unsupported output formats and unsupported colour declarations have named
+refusals. A local MPEG-2 file, in MP4, MPEG-TS, a program stream, a bare PES
+or an elementary stream, plays in the folder viewer through F-242's decoder,
+written in Rust from ITU-T H.262 and run in the local process, so no browser
+decoder is involved. An MP4 whose container colour box contradicts its
+MPEG-2 stream, and a colour MPEG-2 file of odd visible size, are refused by
+name. The decoder's own refusals are named too: a profile other than Main,
+a level identification above High, 4:2:2 or 4:4:4 chroma, a
+sequence_scalable_extension, a size above its level's bound, and a corrupt
+slice, which is refused with the last good frame kept. A MONOCHROME2
+MPEG-2 file draws its Y plane through the
+monochrome chain and says its chroma was not drawn. `@ocelli/core` decodes
+MPEG-2 through the separate MPEG-2 module, built by `bin/ocelli.sh
+wasm-mpeg2`: an MPEG-2 instance or DICOMweb input is opened with that
+MPEG-2 build as its `moduleUrl`, and an extracted MPEG-2 stream is opened
+with it as the `mpeg2ModuleUrl` option. A MONOCHROME2 MPEG-2 instance
+plays in `@ocelli/core`, and its `readValue` and `regionStatistics`
+queries are refused as unavailable. A raw stream open has no instance
+declarations, so it is treated as YBR_PARTIAL_420 and its photometric
+reads so. Open a MONOCHROME2 file
+as an instance to draw its Y plane. Safari runtime and
+video timing and memory acceptance remain unperformed. JPEG XL JPEG Recompression is the
+only image one refused for every frame. Supported colour frames draw through the
 library colour stage. A JPEG-LS frame whose LSE preset asks for a MAXVAL,
 RESET or threshold the decoder does not apply is refused rather than drawn,
 and so is a JPEG-LS scan that runs out of data or carries padding beyond its
@@ -317,20 +351,24 @@ final byte after its last sample. A damaged scan that reads as a valid scan
 of another image cannot be detected by any decoder. Compressed files whose Basic Offset Table is empty open as PS3.5
 A.4 requires, single-frame and multi-frame, including multi-frame JPEG,
 JPEG-LS and JPEG 2000 files whose frames span several Fragments, which are
-split at their codestream start and end markers. It listens on this
+split at their codestream start and end markers. The viewer also opens a
+waveform file of one of the five admitted ECG storage classes as a drawn ECG
+signal, locally and from the DICOMweb source, with its own channel, grid,
+amplitude and caliper controls, and a recording over the total-sample bound is
+refused by name. It listens on this
 machine only.
 
 ```bash
 cargo run --release -p ocelli-folder-viewer
 ```
 
-With `OCELLI_VIEWER_STUDIES_SERVICE_URL` and `OCELLI_VIEWER_WADO_URI_URL` set to absolute http or https URLs, the viewer shows a DICOMweb source that searches studies, series and instances and fetches one selected instance the native backend parses and validates. Remote images are not displayed yet, and the local study, its marks, documents and checks stay as they are. Choosing a local source cancels a pending remote request and releases a staged body, so a late remote reply cannot claim the local image is unchanged. The remote panel itself returns to its idle line. With neither value set the viewer runs local only, the remote panel stays hidden, and the native DICOMweb POST routes are refused. Setting only one value, or an invalid value, stops startup with a fixed message that does not echo the value.
+With `OCELLI_VIEWER_STUDIES_SERVICE_URL` and `OCELLI_VIEWER_WADO_URI_URL` set to absolute http or https URLs, the viewer shows a DICOMweb source that searches studies, series and instances and fetches one selected instance the native backend parses and validates. Display draws the fetched remote instance in the active cell through the browser decode and render workers, and the local study, its marks, documents and checks stay as they are. Choosing a local source cancels a pending remote request and releases a staged body, so a late remote reply cannot claim the local image is unchanged. The remote panel itself returns to its idle line. With neither value set the viewer runs local only, the remote panel stays hidden, and the native DICOMweb POST routes are refused. Setting only one value, or an invalid value, stops startup with a fixed message that does not echo the value.
 
-The debug build is about ten times slower on a window step. Each file is posted once while the process holds it, and posted again after eviction or a restart. `OCELLI_CACHE_MIB` sets that cache in mebibytes and the default is 256. A multiframe in which any frame's window comes from a per-frame functional group also keeps every frame's inspect reply, so the page can ask for a frame's window list by file id after the posted bytes are dropped. The parts no frame changes are kept once. No other file keeps one. This pool is outside `OCELLI_CACHE_MIB`, is charged at the bytes it holds, stays under a fixed 16 MiB across every file, and `GET /held` reports it as `kept`. Replies that would pass that cap after the files holding nothing are dropped are not kept, and that file's `/inspect` by id answers 410 once its bytes are gone. A forget drops a file's replies, and so does a file the cache has evicted, when it is next asked for. The folder viewer keeps at most four request bodies at once, which is the coefficient of `S_max` in the resident set bound, and decodes on two threads, which is `P` in that bound. Every preview decodes on those threads, one that carries the file's bytes included, and a decode permit ends with its decode, so a client that stops reading holds no permit. A request body is freed on the thread that allocated it. A decoded frame's sample buffer that leaves the cache is parked on a free list keyed by its exact byte length when cached bytes plus free bytes still fit the budget, and is freed otherwise. That list is inside the same 256 MiB budget, and the cache evicts to make room for a frame or for a free buffer. A decode takes a parked buffer of its length when there is one. When no free buffer has the length and a held file's frame does not fit beside the cached and free bytes, its decode takes the samples of the least recently used cached frame of that length only when no reply is still reading that frame, and allocates otherwise. A preview that carries the file's bytes never evicts and never takes a cached frame's samples, because its frame is not stored. At most two automatic series windows are computed at once, each holding up to 4 MiB outside `OCELLI_CACHE_MIB` while it runs, which is the bound's term `P * 4 MiB`, and a third waits for one of them to finish. Every grey byte the folder viewer holds counts against one fixed cap of 17,400,000 bytes, which is the bound's grey term `P * N_max`, with `N_max` the 3000 by 2900 frame the bound is stated for. A reply's grey counts from the moment its render is admitted until it is written. Each decode thread keeps at most one written grey to render into next, and that grey counts for as long as it is kept. A decode thread frees the grey it kept while any preview waits for room, and before it renders a grey less than half that size. A frame of more than 17,400,000 pixels, whose grey alone is over the cap, draws alone. Its grey is admitted only when no other grey is held, and while it is held no other grey is admitted, so grey bytes stay within the larger of the cap and that one frame. Its decode thread frees that grey after the write and does not keep it. Previews that wait for room are served in the order they first waited. A waiting preview is admitted only when every preview that waited before it has been admitted or has stopped waiting, and only when its grey fits. A preview that fits is admitted at once only when no preview waits, so it cannot pass one that waited first. No frame is refused for its size below the preview library's limit of 67,108,864 pixels. The resident bound is stated for frames within the design size. A frame over the design size can raise resident memory above that bound. Measured on the release binary with a synthetic 4740 by 5928 frame, the preview answered 200 with 28,098,720 grey bytes in 49.8 ms decoded and 25.5 ms cached. A smaller preview waited while that grey was held and was served 3.8 ms after it was released. Two such previews read together peaked at 28,098,720 grey bytes, one frame. With two clients previewing two such frames in a loop and reading every reply, twenty 512 by 512 previews sent among them all answered 200, the slowest in 42.0 ms. A preview whose grey does not fit waits for room for up to the 60 second write timeout, and answers 503 busy if none comes. A whole reply must be written within that timeout. `GET /held` reports `grey`, every grey byte under the cap, and `grey_replies`, the part held by replies not yet written. A page that abandons a request closes its connection, which releases its grey at once, within a millisecond when measured. A client that keeps a connection open without reading holds its grey until the write timeout, measured at 60.0 seconds. When such clients fill the cap, other previews wait up to the write timeout and then answer 503 busy. Measured with twenty such clients, five of six later previews answered 503 busy at 60.0 seconds and one was served at 58.95 seconds, when a stalled write timed out. While body-form previews wait, a file post can wait as long, because each of up to four waiting previews keeps its request body slot. Measured with four waiting, a file post waited 58.99 seconds. The folder viewer binary uses mimalloc as its global allocator. The pin is exact in the workspace manifest. No other crate does.
+The debug build is about ten times slower on a window step. Each file is posted once while the process holds it, and posted again after eviction or a restart. `OCELLI_CACHE_MIB` sets that cache in mebibytes and the default is 256. A multiframe in which any frame's window comes from a per-frame functional group also keeps every frame's inspect reply, so the page can ask for a frame's window list by file id after the posted bytes are dropped. The parts no frame changes are kept once. No other file keeps one. This pool is outside `OCELLI_CACHE_MIB`, is charged at the bytes it holds, stays under a fixed 16 MiB across every file, and `GET /held` reports it as `kept`. Replies that would pass that cap after the files holding nothing are dropped are not kept, and that file's `/inspect` by id answers 410 once its bytes are gone. A forget drops a file's replies, and so does a file the cache has evicted, when it is next asked for. The folder viewer keeps at most four request bodies at once, which is the coefficient of `S_max` in the resident set bound, and ordinary image decoding runs on two threads, which is `P` in that bound. Ordinary image previews decode on those threads, one that carries the file's bytes included, and a decode permit ends with its decode, so a client that stops reading holds no permit. A request body is freed on the thread that allocated it. A decoded frame's sample buffer that leaves the cache is parked on a free list keyed by its exact byte length when cached bytes plus free bytes still fit the budget, and is freed otherwise. That list is inside the same 256 MiB budget, and the cache evicts to make room for a frame or for a free buffer. A decode takes a parked buffer of its length when there is one. When no free buffer has the length and a held file's frame does not fit beside the cached and free bytes, its decode takes the samples of the least recently used cached frame of that length only when no reply is still reading that frame, and allocates otherwise. A preview that carries the file's bytes never evicts and never takes a cached frame's samples, because its frame is not stored. At most two automatic series windows are computed at once, each holding up to 4 MiB outside `OCELLI_CACHE_MIB` while it runs, which is the bound's term `P * 4 MiB`, and a third waits for one of them to finish. Every grey byte the folder viewer holds counts against one fixed cap of 17,400,000 bytes, which is the bound's grey term `P * N_max`, with `N_max` the 3000 by 2900 frame the bound is stated for. A reply's grey counts from the moment its render is admitted until it is written. Each decode thread keeps at most one written grey to render into next, and that grey counts for as long as it is kept. A decode thread frees the grey it kept while any preview waits for room, and before it renders a grey less than half that size. A frame of more than 17,400,000 pixels, whose grey alone is over the cap, draws alone. Its grey is admitted only when no other grey is held, and while it is held no other grey is admitted, so grey bytes stay within the larger of the cap and that one frame. Its decode thread frees that grey after the write and does not keep it. Previews that wait for room are served in the order they first waited. A waiting preview is admitted only when every preview that waited before it has been admitted or has stopped waiting, and only when its grey fits. A preview that fits is admitted at once only when no preview waits, so it cannot pass one that waited first. No frame is refused for its size below the preview library's limit of 67,108,864 pixels. The resident bound is stated for frames within the design size. A frame over the design size can raise resident memory above that bound. Measured on the release binary with a synthetic 4740 by 5928 frame, the preview answered 200 with 28,098,720 grey bytes in 49.8 ms decoded and 25.5 ms cached. A smaller preview waited while that grey was held and was served 3.8 ms after it was released. Two such previews read together peaked at 28,098,720 grey bytes, one frame. With two clients previewing two such frames in a loop and reading every reply, twenty 512 by 512 previews sent among them all answered 200, the slowest in 42.0 ms. A preview whose grey does not fit waits for room for up to the 60 second write timeout, and answers 503 busy if none comes. A whole reply must be written within that timeout. `GET /held` reports `grey`, every grey byte under the cap, and `grey_replies`, the part held by replies not yet written. A page that abandons a request closes its connection, which releases its grey at once, within a millisecond when measured. A client that keeps a connection open without reading holds its grey until the write timeout, measured at 60.0 seconds. When such clients fill the cap, other previews wait up to the write timeout and then answer 503 busy. Measured with twenty such clients, five of six later previews answered 503 busy at 60.0 seconds and one was served at 58.95 seconds, when a stalled write timed out. While body-form previews wait, a file post can wait as long, because each of up to four waiting previews keeps its request body slot. Measured with four waiting, a file post waited 58.99 seconds. The folder viewer binary uses mimalloc as its global allocator. The pin is exact in the workspace manifest. No other crate does.
 
-Opening another folder or the synthetic study tells the process to forget the folder the page left. The page sends that folder's file ids to `POST /forget`, and the process drops each posted file and every decoded frame of it, so `GET /held` then counts only the folder now open. A reply for the folder left that arrives late does not post its file again. A decode already running for a forgotten file stores nothing. Its request is still answered, with 410 Gone when its render had to wait for grey room, or 503 if that wait runs out. Each page load sends a random token with every file it posts, and leaving the page sends one short beacon naming that token, so the process forgets every file that page posted and no other page's. A list of ids would not do, because Chromium allows only 64 KiB of beacons in flight at once. A forget that fails is not retried, and the cache budget, which `OCELLI_CACHE_MIB` sets, and the 16 MiB reply pool still bound what the process holds.
+Opening another folder or the synthetic study tells the process to forget the folder the page left. The page sends that folder's file ids to `POST /forget`, and the process drops each posted file and every decoded frame of it, so `GET /held` then counts only the folder now open. A reply for the folder left that arrives late does not post its file again. A decode already running for a forgotten file stores nothing. Its request is still answered, with 410 Gone when its render had to wait for grey room, or 503 if that wait runs out. Each page load sends a random token with every file it posts, and leaving the page sends one short beacon naming that token, so the process forgets every file that page posted and no other page's. A list of ids would not do, because Chromium allows only 64 KiB of beacons in flight at once. A page the browser restores from the back/forward cache posts nothing between that beacon and its return. On the persisted `pageshow` it re-opens the folder or synthetic study it last began reading, re-posting the File objects it kept from that open, exactly as a fresh open of the same list would, so the largest series is drawn and marks, selection, frame and window start afresh. A file the browser refuses to read after the page was away, such as one rewritten on disk, is counted in the status line among the files that could not be read. The page is served with `Cache-Control: no-store`, which Chromium may treat as a reason not to keep it, and a real restore was not observed: the browser case dispatches the two events itself. A forget that fails is not retried, and the cache budget, which `OCELLI_CACHE_MIB` sets, and the 16 MiB reply pool still bound what the process holds.
 
-Choosing the same folder again reads its files again, and every grey the page keeps is keyed by the file object that folder choice gave it, never by the file's name, size or time. The series list's thumbnails are keyed by series and drawn again on every open. A file rewritten on disk after the folder was opened is found when the window regains focus, when the page becomes visible again, when a series is selected or when another viewport becomes active. The page then reads one byte of each file of the active series, one at a time, and a file the browser refuses to read is forgotten by the process and shown as "This file changed or was removed on disk after the folder was opened. Open the folder again to see it." In Four images the sentence is in that file's tile and the other tiles still draw. The status line counts such files in the active series. A modification time that moved counts as a change even when the bytes are the same. Three limits hold. A rewrite that keeps the file's modification time is not detected, and the page keeps showing the bytes it already holds until the folder is opened again. A change is noticed at the next focus, return to the page, series selection or change of active viewport, not as it happens. Only Chromium was measured, and other browsers may behave differently.
+Choosing the same folder again reads its files again, and every grey the page keeps is keyed by the file object that folder choice gave it, never by the file's name, size or time. The series list's thumbnails are keyed by series and drawn again on every open. A file rewritten on disk after the folder was opened is found when the window regains focus, when the page becomes visible again, when a series is selected or when another viewport becomes active. The page then reads one byte of each file of the active series, one at a time, and a file the browser refuses to read is forgotten by the process and shown as "This file changed or was removed on disk after the folder was opened. Open the folder again to see it." In Four images the sentence is in that file's tile and the other tiles still draw. The window the series was drawn at stays. A changed file never recomputes it and never contributes to it, a reply that would carry its old bytes is thrown away and the window is asked again without it, and the window reflects the files as read during this open, so it may differ from a reopen, where opening the folder again computes it again from the files as they are then. The status line counts such files in the active series. A modification time that moved counts as a change even when the bytes are the same. Three limits hold. A rewrite that keeps the file's modification time is not detected, and the page keeps showing the bytes it already holds until the folder is opened again. A change is noticed at the next focus, return to the page, series selection or change of active viewport, not as it happens. Only Chromium was measured, and other browsers may behave differently.
 
 The process prints one line, the page URL, and nothing else. It has the form
 `http://127.0.0.1:12345/`. The port is chosen at startup unless
@@ -369,12 +407,16 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    Frame of Reference UID and the cosine of the angle between their planes
    is above 0.9, which is under about 26 degrees. Window copies the source's
    window when a W/L drag ends, on a window row, on a region window and on
-   Reset. A preset is not sent to a viewport whose image the local process
-   does not offer it on, which is any image that is not CT. A file window is
-   sent by its place in the list, and a viewport whose image lists fewer
-   windows shows its first usable one. A window is copied only between images
-   of the same kind, colour to colour or monochrome to monochrome. Reset is copied as Reset, so a monochrome viewport whose image stores no
-   window returns to its own series' automatic window. Zoom
+   Reset. File windows copy the source's centre, width and VOI function as
+   numbers, so linked series with different window lists show the same values.
+   A copied region window reads `manual` in the target, since its region was
+   measured on the source image.
+   Reset copies the source's own file window or its series' automatic window.
+   A source that cannot name a usable window leaves the other viewports as
+   they are. A preset is sent only where the local process offers it, which
+   is CT. Windows copy between images of the same kind, monochrome or colour,
+   and keep each target's inversion. A colour Reset copies its file state.
+   Zoom
    copies the source's zoom over each viewport's own fit, and pan is not
    copied. A click on a series row is a new load and copies nothing.
    Reference lines, on at load, draw a yellow line in each other viewport
@@ -398,7 +440,9 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    what it does. The groups are the navigation tools (Scroll, Pan, Zoom,
    W/L, Region window `Y`), the drawing tools (Length, Angle `Q`, Cobb `J`,
    Bidirectional `B`, Rectangle, Ellipse, Freeform, Arrow `U`, Probe `X`,
-   Text), the view (Invert, Rotate 90, Flip horizontal, Flip vertical), the
+   Circle ROI, Height, Spline ROI, Livewire contour, ETDRS grid, Drag
+   probe and Text, whose six new controls have no key yet), the view (Invert,
+   Rotate 90, Flip horizontal, Flip vertical), the
    display (Pointer cross, Magnifier, Corners, Orientation letters), the
    layout (Layout `G`, which opens a 3 by 3 picker, Four images `Shift G`,
    which shows four neighbouring images in the outlined viewport, Link and
@@ -435,12 +479,23 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    window, and a file window past the next image's list shows that image's
    first usable one. A series change and Reset return to the first usable file
    window, or to the automatic window when the monochrome file stores none. The bottom right corner names the window shown: the preset, the file
-   window's name, `Auto window`, `Auto window, this image`, `region` or `manual`. A window row or a region window that
+   window's name, `Auto window`, `Auto window, this image`, `region` or `manual`.
+   A linked copy of a region window reads `manual` in the receiving viewport.
+   A window row or a region window that
    the local process refuses leaves the image and the window as they were and
-   puts the reason in the sentence line. Region window is a drag of a
-   rectangle. The window then runs from the least to the greatest modality
-   value whose pixel centre is inside it, with padding left out, and keeps the
-   function already shown. The local process finds the two values through `POST
+   puts the reason in the sentence line. The same rule now holds for a W/L
+   drag, for Reset's window part and for a linked copy: each commits only
+   when its own reply arrives, so a refused window change leaves the state
+   and the shown image alone. Region window is a drag of a
+   rectangle. Wait for a selected image to finish loading before drawing the
+   rectangle. If another image loads during a drag, draw a fresh rectangle
+   after it appears. On monochrome images the window runs from the least to the
+   greatest modality value whose pixel centre is inside it, with padding left
+   out. On colour images it uses Rec. 709 luminance of the display RGB over
+   the rectangle and applies that one window to all three channels. An applied
+   ICC profile is part of that RGB, so profiled colour can differ from
+   cornerstone3D 5.8.2, which applies no profile. The function already shown
+   is kept. The local process finds the two values through `POST
    /region`, and `windowRegion` from `@ocelli/core` makes the window. The
    process serves the built `packages/core/dist` under `/lib/`, so run `npm run
    build -w @ocelli/core` before starting the viewer, or the region window
@@ -499,7 +554,26 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    corner line shows the reason while that holds. Opening another series and
    Reset return to fit. The
    viewport clips an image that is larger than the pane.
-8. Headers shows the data set as stored. A count on the Headers button is the
+8. Headers shows the data set as stored, in the columns Tag, VR, Name, VM and
+   Value. A row inside a sequence item carries its path, such as
+   `(0008,1140)[1].(0008,1155)` with items counted from 0, and is indented by
+   its depth. VM counts values per PS3.5 6.4, so a sequence, a binary value
+   and an LT are one value and an empty value is none. A private element has
+   no keyword and shows its private creator in Name. Pixel Data and a binary
+   value over 64 bytes show a byte count. A value over 1024 characters ends
+   in `[truncated]`, past 4096 rows a final row says further elements were
+   left out, sequences show in full to the parser's 64 levels, and a declared
+   character set that is not applied gets a notice row. The filter keeps the
+   rows whose tag, VR, name, creator or value holds its text, the counter
+   says which match of how many is highlighted, and Enter, Shift+Enter,
+   Previous and Next move between matches. Over a displayed DICOMweb frame
+   the sheet lists the staged instance's rows, walked by the decode worker
+   from the parse it kept at staging, so nothing is fetched again, Checks
+   says conformance checks run on local files, and the count on the
+   Headers button hides. The sheet names a refusal by its reason. After any
+   other failure, a worker fault or a Show local while the rows are still
+   coming, it says to display again and reopen the sheet. A worker fault
+   returns the cell to its local image. A count on the Headers button is the
    number of findings in the shown file's conformance report, whether the file
    is drawn or shows a fault such as a colour or refused frame, and the sheet
    lists them in Checks above the table, each with its tag, rule and the DICOM
@@ -513,7 +587,34 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    shows its fault, so scrolling asks for nothing, and keeps it until the next
    open. Opening the sheet asks for its file at once. The
    checks need `npm run build` first, and without it Checks says so and the
-   count stays hidden. The corners show the current image's
+   count stays hidden.
+   Compare is a collapsed section in the Headers sheet, and its two
+   pickers choose the files. It compares the metadata of two local
+   instances row by row, and four copy controls put the results on the
+   clipboard: Copy tag copies the selected row's tag, Copy A value and
+   Copy B value copy the selected row's value on that side, and Copy
+   comparison copies the whole comparison as tab-separated lines with
+   the columns path, result, A value and B value. A refused comparison
+   offers nothing to copy. Copy deliberately places patient attributes
+   on the system clipboard, readable by other applications, only on
+   user click. A copy from Copy tag, Copy A value or Copy B value is
+   the text the table shows: a long value is clipped at 1024 characters
+   with " [truncated]", and bulk data shows as a byte count, so a copy
+   is not the full stored value, and Copy comparison carries the same
+   shown values. Copy comparison writes a backslash as two backslashes
+   and a tab, carriage return or line feed as `\t`, `\r` or `\n`, so
+   every value keeps its own column.
+   The comparison is refused as incomplete when either side carries a
+   notice row, a row cap or a depth cap, or an out-of-order stream, which
+   holds after a video is prepared as a video source too. File meta is
+   not compared. Pixel Data is never compared, and a remote frame is
+   refused by name. Private
+   creators align by creator, and a creator reserved more than once in
+   one container keys like a creator-less block, so its declarations and
+   data elements pair by raw address and an identical pair reads equal.
+   Trailing padding is not a difference, and a leading space still counts.
+   DS and IS values compare as their stored text, not as numbers. The
+   corners show the current image's
    labels, with a person name in family, given order and a date as
    year-month-day. They also show the birth date, sex, age, study time,
    institution, slice location and thickness, kVp, mAs, TR and TE when the
@@ -540,7 +641,9 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    it with its unit: HU on a CT whose Rescale Type is HU, or is absent on a CT that is
    not multi-energy, `unspecified` for Rescale Type `US`, the Units
    attribute on a PET, `padding` for a padded sample, and `not held`
-   for a file the process could not hold. The cross, its readout and the
+   for a file the process could not hold. A pixel hidden by the display
+   shutter still reports its image value, because masking hides
+   presentation and is not redaction. The cross, its readout and the
    magnifier hide when the picture moves under a still pointer, after a
    zoom, a fit, a turn or flip, Four images, a layout change, a side
    panel, full screen or a window resize, and come back with the next
@@ -581,15 +684,36 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    selected mark shows a handle on each of its points. Drag a handle to move
    that point, and the mark is measured again on release. While a drawing tool
    is active, drag moves the whole mark. Press Delete, Backspace or Remove to
-   remove it. A moved mark stays inside its image. Save marks downloads one
-   DICOM SR TID 1500 file per study for the Freeform, Rectangle, Ellipse,
-   Length and Text marks, and one Key Object Selection file per study for the
-   key images. Nothing is written into the opened folder. Put the downloaded
-   files in the folder and open it again to see the marks on their images, or
-   read them into the open study with Load marks. A length is saved with its
-   number in mm when its spacing is a patient spacing, and without one at the
-   detector or in pixels. Angle, Cobb, Bidirectional, Arrow and Probe are not
-   saved, and the status line counts them. Colour and text size are not
+   remove it. A moved mark stays inside its image. The circle reports the
+   radius, the area and the statistics of the index-space ellipse the
+   spacing gives. The height reports the row span between its two points,
+   in millimetres or pixels, not the distance. The spline evaluates the
+   closed ring through three or more control points over the Catmull-Rom,
+   Linear, B-spline and Cardinal types. Shift click adds a control point
+   and Ctrl click, Cmd click on a Mac, deletes one. A chord press on the
+   spline itself away from a control point does nothing. The livewire
+   searches
+   the cheapest path between anchors over the window the viewport shows
+   and closes on a double click, Enter, or a click within ten canvas
+   pixels of the first anchor. The ETDRS grid needs isotropic Pixel
+   Spacing or Imager Pixel Spacing, and its pointer readout names the
+   region. The drag probe shows the column, row and modality value while
+   held and keeps nothing. Save marks downloads one DICOM SR TID 1500 file
+   per study for the Freeform, Rectangle, Ellipse, Length, Text, Circle,
+   Height, Cobb, Bidirectional, Arrow, Probe, Spline and Livewire marks,
+   and one Key Object Selection file per study for the key images. Nothing
+   is written into the opened folder. Put the downloaded files in the
+   folder and open it again to see the marks on their images, or read them
+   into the open study with Load marks. A length or height is saved with
+   its number in mm when its spacing is a patient spacing, and without one
+   at the detector or in pixels. The same gate withholds the circle's
+   perimeter, area and radius, and a bidirectional whose axes it withholds
+   is not saved, while the circle's statistics are modality values and
+   save regardless. A spline
+   or livewire saves its evaluated ring, closed, and comes back as a
+   freeform. The angle is not saved, because no cited plain angle
+   measurement code exists, and the status line names that. The ETDRS grid
+   and the drag probe are not saved either. Colour and text size are not
    saved. One study's SR holds fewer than 4000 content items, about 700
    marks, and a larger save writes nothing and says so. Deleting every mark of
    a study is saved too, as an SR with no marks. A folder's marks are saved
@@ -608,6 +732,21 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    a study is not saved, because a Key Object Selection must name at least one
    image, so the earlier file still flags its images, and the status line says
    so. Save marks and Load marks need `npm run build` first.
+ 10. The tools panel has a HISTOGRAM section. It shows the current frame's
+    distribution of modality values, PS3.3 C.11.1 stage 1, over 256 fixed
+    bins, drawn as bars, with the active window drawn over them as a band.
+    The caption names the shape, the image position the page already shows,
+    the unit, the least and greatest value, the bin width, the count and,
+    when pixels were left out, the padding tally. The graph follows the
+    scrubber, the active cell, the series selection and a selected
+    Rectangle, Ellipse or Freeform mark, whose distribution runs over that
+    mark's own samples. A window change moves the band. Nothing but a frame
+    or mark change moves the bars. A colour image, a frame or
+    region where every sample is a padding value, an image above the 4096 by
+    4096 sample walk limit, and a remote frame each refuse by name in the
+    note line, and a remote frame sends no request at all. The panel asks
+    once the frame has settled, after scrubbing, and never asks twice for
+    the same frame and mark.
 
 The top of the page offers Synthetic study or Folder. Synthetic study is a
 generated CT and it is not a patient. More names library behaviour this image
@@ -639,7 +778,12 @@ Opening such a series decodes those images before its first image is drawn,
 so scrolling keeps the same window and the same relative brightness. A window
 in the file is always used as it is. A thumbnail, and a series whose window
 the local process refuses, use each image's own automatic window, and the
-corner then says `Auto window, this image`. The percentiles are nearest rank,
+corner then says `Auto window, this image`. A file found changed after the
+folder was opened never recomputes the window the series was drawn at and
+never contributes to it, a reply that would carry its old bytes is thrown
+away and the window is asked again without it, and the window reflects the
+files as read during this open, so it may differ from a reopen, where
+opening the folder again computes it again from the files as they are then. The percentiles are nearest rank,
 the function is LINEAR_EXACT, and `ocelli_pixel::AutoWindowPool` computes
 them. cornerstone3D 5.8.2 takes each image's own minimum and maximum instead,
 so this is not a parity row.
@@ -653,7 +797,8 @@ cargo build --release -p ocelli-folder-viewer
 
 ## Use the library
 
-Rust crates do the parse, the decode and the pixel arithmetic. The TypeScript
+Rust crates own parsing and pixel arithmetic. Image codecs decode in Rust,
+and video uses the browser's `VideoDecoder` in a worker. The TypeScript
 packages are the shell a page embeds. Nothing here is published yet. Depend on
 the crates by path inside this workspace.
 
@@ -670,6 +815,32 @@ bytes go to the decoder registry in `ocelli-codec`. Stored samples go through
 `ocelli_pixel::LutChain` only. That type runs the modality stage, the VOI
 stage and the presentation stage, in DICOM PS3.3 C.11 order. A second window
 formula is a defect.
+
+The sixteen video transfer syntaxes of PS3.6 Table A-1 are known to the
+registry and report `Capability::Stream`. No frame of a video decodes alone,
+so `ocelli_codec::Registry::decode` refuses a video syntax with
+`CodecError::StreamSyntax`. `ocelli_dicom::video_stream` takes the projected
+metadata, the Pixel Data element and the transfer syntax UID, refuses a
+non-video syntax by name, and extracts one video's stream as the concatenation
+of the encapsulated Pixel Data fragments after the Basic Offset Table,
+truncated to (7FE0,0003) when it is present with a value, an empty value
+being the absent element, PS3.5 8.2, A.4 and 7.4.5.
+`ocelli_pixel::ColorTransform::map_video_planes` converts the decoded 4:2:0
+planes of a `YBR_PARTIAL_420` object once, with the matrix and range the
+stream's own colour description selects, PS3.5 8.2.8, and refuses a frame
+whose Bits Stored disagrees with the planes' depth. The F-241 candidate's
+`loadVideo` API loads a separate video wasm module into a worker. It accepts
+an extracted stream, Part 10 instance bytes or a bounded WADO-URI/WADO-RS
+instance retrieval. An MPEG-2 stream starts the worker with the separate
+MPEG-2 module named by the `mpeg2ModuleUrl` option, and refuses by name when
+that option is absent. That module is built by `bin/ocelli.sh wasm-mpeg2`
+into `pkg-mpeg2`, beside the video module, and carries the Rust MPEG-2
+decoder. The worker decodes by sample index, converts through
+`ocelli-pixel` and publishes to its transferred canvas. `VideoSource` exposes
+play, pause, rate, loop, frame range, exact frame selection, presentation,
+raw RGB readout and region statistics. Its browser decoder and format limits
+also apply to this library route. These source APIs do not close the remaining
+browser and measurement acceptance work.
 
 The `?` below belongs in a function whose error type accepts both
 `ocelli_dicom::ParseError` and `ocelli_pixel::PixelError`.

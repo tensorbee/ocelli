@@ -12,9 +12,9 @@
 use bytemuck::{Pod, Zeroable};
 use ocelli_core::{Display, Stored, exact_f32_integer};
 use ocelli_pixel::{
-    ColorTransform, DecodedLayout, DecodedPhotometric, LutChain, PaletteColorLut,
+    ColorTransform, DecodedLayout, DecodedPhotometric, LutChain, MaskDisplay, PaletteColorLut,
     PhotometricInterpretation, PixelDataEncoding, PlanarConfiguration, Rgb, SampleLayout,
-    VoiFunction,
+    VoiFunction, encode_srgb,
 };
 use ocelli_viewport::presentation::Colormap;
 
@@ -360,6 +360,7 @@ fn resolve_palette(
         | PhotometricInterpretation::YbrFull
         | PhotometricInterpretation::YbrFull422
         | PhotometricInterpretation::YbrPartial422
+        | PhotometricInterpretation::YbrPartial420
         | PhotometricInterpretation::YbrIct
         | PhotometricInterpretation::YbrRct
         | PhotometricInterpretation::Xyb => 3,
@@ -496,6 +497,41 @@ fn round_half_even(value: f32) -> f32 {
     let half = floor * 0.5;
     let even = (half.floor() - half).to_bits() == 0.0_f32.to_bits();
     if even { floor } else { floor + 1.0 }
+}
+
+/// The final display bytes of one resolved mask display value, F-247.
+///
+/// The one quantizer both real consumers share, the native preview route
+/// and the CPU raster, resolved once per accepted mask before any pixel
+/// loop. A P-Value scales into the chain's own P-value space,
+/// `v * 255 / 65535`, PS3.3 C.7.6.11's units, and `display_index` rounds
+/// it, then the byte replicates. Linear channels clamp to 0 to 1, the
+/// landed IEC 61966-2-1 encode runs, the value scales by 255 and
+/// `display_index` rounds it. A mask texel is never colormapped and never
+/// user-inverted, because it is a chosen display value and not a file
+/// value.
+#[must_use]
+pub fn mask_display_bytes(display: MaskDisplay) -> [u8; 3] {
+    match display {
+        MaskDisplay::PValue(raw) => {
+            // `display_index` answers in 0 to 255 by construction, so the
+            // conversion cannot fail.
+            let byte =
+                u8::try_from(display_index(f32::from(raw) * 255.0 / 65_535.0, 255)).unwrap_or(0);
+            [byte, byte, byte]
+        }
+        MaskDisplay::LinearRgb(channels) => {
+            let channel = |linear: f32| {
+                let encoded = encode_srgb(linear.clamp(0.0, 1.0)) * 255.0;
+                u8::try_from(display_index(encoded, 255)).unwrap_or(0)
+            };
+            [
+                channel(channels[0]),
+                channel(channels[1]),
+                channel(channels[2]),
+            ]
+        }
+    }
 }
 
 /// Table address. `display` itself is not modified.

@@ -1,0 +1,32 @@
+{
+  "bytes": 2943774,
+  "tolerance": 0.05,
+  "ceiling_bytes": 3090962,
+  "note": "Recorded measurement, not a guess. Re-baselined with --accept-video under the approved F-241 video-only size record amendment, which writes this file and nothing else. The prior 2426458-byte ceiling remains a historical failed check, not a success reinterpreted after the fact.",
+  "cause": "The Part10 wasm entry makes the native parse, projection and stream-extraction provider reachable in the video module, adding 613009 bytes over its actual pre-seam build. Path remapping then removed 6002 bytes. This is a deliberate size-record amendment for required functionality on the already selected native Part10 path and separate lazy video module. No optimization or new decoder implementation is part of it.",
+  "measured_history": [
+    {"record": "original separate-video record", "bytes": 2310913},
+    {"record": "before the wasm Part10 seam, source a8d31c30", "bytes": 2336767, "sha256": "1297357fdab1f57f9119cf72fb3fd47cd1f75e0b4fe1e8865335c43b19ec171a"},
+    {"record": "Part10 seam before remapping, source 5da715b9", "bytes": 2949776, "sha256": "96072cba12e6909f6ecea4e2b6f572853588500bcd08844162c905320a928536"},
+    {"record": "remapped video, build 10dc3db1", "bytes": 2943774, "sha256": "cc8dd3f96723872d4b6e02a4585d1fb0743296cdfafb6d4825b14750aa9b251f"}
+  ],
+  "deltas": {
+    "seam_bytes": 613009,
+    "remap_bytes": -6002,
+    "total_over_original_record": 632861
+  },
+  "artifact_sha256": "cc8dd3f96723872d4b6e02a4585d1fb0743296cdfafb6d4825b14750aa9b251f",
+  "source_provenance": {
+    "source_checkpoint": "a5b92d40a6d7667ad869068b165e71dbe77335c2",
+    "release_build": "10dc3db1d618978fa5cda3196b36b716750191bc",
+    "bridge": "The five-path repair between checkpoint and build changes checker/tests/release instructions and generated adapters only. Rust, Cargo, shaders and the build caller are byte-identical. This is an explicit artifact bridge through a5b/plan-only changes with identical compile inputs, not a new rebuild claim.",
+    "attribution": "The historical pre-remap 5da release's stripped named-symbol listing covers 43300 bytes across 55 text symbols in the video module, including 1231 bytes across its seven video exports. It cannot quantify the remaining anonymous parser functions. Attribution is the actual input/source/dependency change and observed whole-module delta, with no invented function-level cost or performance claim."
+  },
+  "previous_record": {
+    "bytes": 2310913,
+    "tolerance": 0.05,
+    "note": "Recorded measurement, not a guess. F-241's AC21 measured the video-in-render variant at 2310914 bytes over a real base of 2206200, a delta of 104714 bytes, inside the 5 per cent tolerance of that base but over the render gate's recorded ceiling of 2258755, so the decided branch moved the bridge, the demuxer and the 4:2:0 conversion's wasm entry to this third module. Measured by bin/ocelli.sh wasm-video on 2026-11-12 as crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm. The module is the render surface beside the decoder: the feature implies render-worker, so the session, the canvas and the renderer ride with it, and the budget records that honestly.",
+    "not_the_cause": "The decode module was remeasured the same day at 16455 bytes, its recorded baseline exactly. The render module was remeasured the same day at 2206200, byte for byte its base size.",
+    "bearing_on_gate_A4": "2310913 bytes is 2.20 MiB. The same gate A4 reading as the render budget's note applies, and cold start was not remeasured."
+  }
+}

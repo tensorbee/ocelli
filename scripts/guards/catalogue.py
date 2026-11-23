@@ -207,6 +207,38 @@ def _blocked_project(box: Sandbox) -> str:
         "probe has nothing to build and would report its guard silent.")
 
 
+def _read_blocked_row(box: Sandbox, wanted: str) -> str:
+    """One named read-blocked row of the policy table, read from the POLICY.
+
+    Same source as `_blocked_project`, narrowed to the read-blocked row whose
+    first word, casefolded, is `wanted`. The name is returned as the policy
+    spells it. Callers spell a blocked name in two parts so this file never
+    carries it as one unqualified string.
+    """
+    text = box.read("docs/SOURCE-POLICY.md")
+    for line in text.splitlines():
+        cells = [c.strip() for c in line.split("|")]
+        if len(cells) < 5 or cells[3] != "**NO**":
+            continue
+        words = cells[1].strip("*").split()
+        if words and words[0].casefold() == wanted:
+            return words[0]
+    raise AssertionError(
+        f"docs/SOURCE-POLICY.md declares no read-blocked {wanted} row, so "
+        "the probes built from it have nothing to build and would report "
+        "their guard silent.")
+
+
+def _blocked_mpeg2_project(box: Sandbox) -> str:
+    """The GPL-2.0 MPEG-2 decoder library's row."""
+    return _read_blocked_row(box, "lib" + "mpeg2")
+
+
+def _blocked_ffmpeg_project(box: Sandbox) -> str:
+    """The LGPL-2.1-or-later FFmpeg decoder source row."""
+    return _read_blocked_row(box, "ffmpeg")
+
+
 def _undeclared_deviation(box: Sandbox) -> str:
     """A `D-NN` token the register does not carry, read from the register."""
     text = box.read("docs/hld/DEVIATIONS.md")
@@ -375,6 +407,62 @@ def _blocked_dependency(box: Sandbox) -> None:
     manifest = json.loads(box.read("package.json"))
     manifest.setdefault("dependencies", {})[name.lower()] = "^1.0.0"
     box.write("package.json", json.dumps(manifest, indent=2) + "\n")
+    box.stage_all()
+
+
+def _blocked_mpeg2_dependency(box: Sandbox) -> None:
+    name = _blocked_mpeg2_project(box)
+    manifest = json.loads(box.read("package.json"))
+    manifest.setdefault("dependencies", {})[name.lower()] = "^1.0.0"
+    box.write("package.json", json.dumps(manifest, indent=2) + "\n")
+    box.stage_all()
+
+
+def _blocked_mpeg2_mention(box: Sandbox) -> None:
+    name = _blocked_mpeg2_project(box)
+    box.write(".claude/plans/F-000-probe.md",
+              f"# Probe\n\nThis plan takes its approach from {name}, whose "
+              f"source it read.\n")
+    box.stage_all()
+
+
+def _plant_mpeg2_url(box: Sandbox) -> None:
+    # The name is the policy row's. The homepage address form is this
+    # helper's choice, because the policy names projects and not addresses.
+    # The sentence negates a read, so only the URL rule fires.
+    name = _blocked_mpeg2_project(box)
+    box.write(".claude/plans/F-000-probe.md",
+              f"# Probe\n\nThe approach is documented at "
+              f"http://{name}.sourceforge.net/, which must not be read.\n")
+    box.stage_all()
+
+
+def _blocked_ffmpeg_dependency(box: Sandbox) -> None:
+    # The row's first word, lower-cased, is a crate and npm package name.
+    name = _blocked_ffmpeg_project(box)
+    manifest = json.loads(box.read("package.json"))
+    manifest.setdefault("dependencies", {})[name.lower()] = "^1.0.0"
+    box.write("package.json", json.dumps(manifest, indent=2) + "\n")
+    box.stage_all()
+
+
+def _plant_ffmpeg_url(box: Sandbox) -> None:
+    # The name is the policy row's. The repository address form is this
+    # helper's choice, as in _plant_mpeg2_url. ffmpeg is never a mention
+    # target, so only the URL rule fires.
+    name = _blocked_ffmpeg_project(box)
+    box.write(".claude/plans/F-000-probe.md",
+              f"# Probe\n\nThe decoder source is at "
+              f"https://github.com/{name}/{name}, which must not be read.\n")
+    box.stage_all()
+
+
+def _plant_ffmpeg_host_tool(box: Sandbox) -> None:
+    # ffmpeg is allowed as a host tool that is run, so naming it in prose
+    # must stay clean.
+    box.write(".claude/plans/F-000-probe.md",
+              "# Probe\n\nThis plan makes its synthetic clips by running "
+              "ffmpeg as a host tool.\n")
     box.stage_all()
 
 
@@ -888,6 +976,9 @@ def _oversize_wasm(box: Sandbox) -> None:
               json.dumps({"bytes": 1000, "tolerance": 0.05}, indent=2) + "\n")
     box.write("crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm", b"\x00" * 4096)
     _write_packaged_licences(box)
+    # F-241. The video module rides along, so the render ceiling is the only
+    # refusal in the output.
+    _healthy_video_package(box)
 
 
 def _decode_binding_text(names: tuple[str, ...]) -> str:
@@ -899,11 +990,14 @@ def _healthy_decode_package(box: Sandbox, *, decode_bytes: int = 1000,
     """A render module under the recorded ceiling and a decode module.
 
     `--with-size` checks both. The decode budget in the tree is the measured
-    16455 byte record, so a 1000 byte module is inside it.
+    16455 byte record, so a 1000 byte module is inside it. The video module
+    rides along since F-241 added its check to the same run, so a decode
+    probe fails only for its own reason.
     """
     import pin_and_size_check as pins
     box.write("crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm", b"\x00" * 1000)
     _write_packaged_licences(box)
+    _healthy_video_package(box)
     if bindings is None:
         bindings = _decode_binding_text(pins.DECODE_EXPORTS)
     box.write("crates/ocelli-wasm/pkg-decode/ocelli_wasm.d.ts", bindings)
@@ -912,8 +1006,13 @@ def _healthy_decode_package(box: Sandbox, *, decode_bytes: int = 1000,
 
 
 def _oversize_decode_wasm(box: Sandbox) -> None:
-    # 20000 is over the 16455 byte record at 5 percent (ceiling 17277).
-    _healthy_decode_package(box, decode_bytes=20000)
+    # One byte over the ceiling the sandbox's own record sets, the recorded
+    # bytes at its tolerance. Read from the record rather than written here,
+    # because ruling 2 of 2026-11-20 re-baselined it from 16455 bytes to the
+    # F-202 module, and a fixed size then sat under the new ceiling.
+    record = json.loads((box.path / "ci/wasm-decode-size.json").read_text())
+    ceiling = int(record["bytes"] * (1 + record["tolerance"]))
+    _healthy_decode_package(box, decode_bytes=ceiling + 1)
 
 
 def _decode_drops_version(box: Sandbox) -> None:
@@ -933,6 +1032,109 @@ def _decode_names_canvas(box: Sandbox) -> None:
 def _drop_decode_budget(box: Sandbox) -> None:
     _healthy_decode_package(box)
     box.delete("ci/wasm-decode-size.json")
+
+
+def _healthy_video_package(box: Sandbox, *, video_bytes: int = 1000,
+                           bindings: str | None = None) -> None:
+    """A video module under its recorded ceiling with the bridge exports.
+
+    F-241's third module is checked beside the decode one at `--with-size`.
+    The budget in the tree is the measured record, so a 1000 byte module is
+    inside it.
+    """
+    import pin_and_size_check as pins
+    box.write("crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm",
+              b"\x00" * video_bytes)
+    if bindings is None:
+        bindings = _decode_binding_text(pins.VIDEO_EXPORTS)
+    box.write("crates/ocelli-wasm/pkg-video/ocelli_wasm.d.ts", bindings)
+
+
+def _oversize_video_wasm(box: Sandbox) -> None:
+    _healthy_decode_package(box)
+    _healthy_video_package(box, video_bytes=100_000_000)
+
+
+def _video_drops_open(box: Sandbox) -> None:
+    import pin_and_size_check as pins
+    names = tuple(name for name in pins.VIDEO_EXPORTS
+                  if name != "video_open")
+    _healthy_decode_package(box)
+    _healthy_video_package(box, bindings=_decode_binding_text(names))
+
+
+def _drop_video_budget(box: Sandbox) -> None:
+    _healthy_decode_package(box)
+    _healthy_video_package(box)
+    box.delete("ci/wasm-video-size.json")
+
+
+def _widen_video_tolerance(box: Sandbox) -> None:
+    _healthy_decode_package(box)
+    _healthy_video_package(box)
+    box.substitute("ci/wasm-video-size.json",
+                   '"tolerance": 0.05', '"tolerance": 0.5')
+
+
+def _healthy_mpeg2_package(box: Sandbox, *, mpeg2_bytes: int = 1000,
+                           bindings: str | None = None) -> None:
+    """An mpeg2 module under its recorded ceiling with the bridge exports.
+
+    F-242's fourth module is checked beside the video one at `--with-size`.
+    The tree's record is the unmeasured placeholder until the first real
+    build, so the control writes its own measured record for the planted
+    module.
+    """
+    import pin_and_size_check as pins
+    box.write("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm_bg.wasm",
+              b"\x00" * mpeg2_bytes)
+    if bindings is None:
+        bindings = _decode_binding_text(pins.MPEG2_EXPORTS)
+    box.write("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm.d.ts", bindings)
+    box.write("ci/wasm-mpeg2-size.json",
+              '{"bytes": 1000, "tolerance": 0.05}\n')
+
+
+def _oversize_mpeg2_wasm(box: Sandbox) -> None:
+    _healthy_decode_package(box)
+    _healthy_mpeg2_package(box, mpeg2_bytes=100_000_000)
+
+
+def _mpeg2_drops_open(box: Sandbox) -> None:
+    import pin_and_size_check as pins
+    names = tuple(name for name in pins.MPEG2_EXPORTS
+                  if name != "video_open")
+    _healthy_decode_package(box)
+    _healthy_mpeg2_package(box, bindings=_decode_binding_text(names))
+
+
+def _drop_mpeg2_budget(box: Sandbox) -> None:
+    _healthy_decode_package(box)
+    _healthy_mpeg2_package(box)
+    box.delete("ci/wasm-mpeg2-size.json")
+
+
+def _drop_mpeg2_wasm(box: Sandbox) -> None:
+    _healthy_decode_package(box)
+    _healthy_mpeg2_package(box)
+    box.delete("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm_bg.wasm")
+
+
+def _leave_mpeg2_unmeasured(box: Sandbox) -> None:
+    _healthy_decode_package(box)
+    _healthy_mpeg2_package(box)
+    # The record carries a byte count beside the marker, so the refusal this
+    # probe drives is the marker check alone and not the missing-bytes check
+    # a bytes-less record would trip first.
+    box.write("ci/wasm-mpeg2-size.json",
+              '{"bytes": 1000, "unmeasured": true, "tolerance": 0.05}\n')
+
+
+def _widen_mpeg2_tolerance(box: Sandbox) -> None:
+    _healthy_decode_package(box)
+    _healthy_mpeg2_package(box)
+    box.substitute("ci/wasm-mpeg2-size.json",
+                   '"tolerance": 0.05', '"tolerance": 0.5')
 
 
 def _drop_decode_wasm(box: Sandbox) -> None:
@@ -1051,11 +1253,37 @@ def _forget_check_accepts_a_late_post(box: Sandbox) -> None:
     )
 
 
+def _forget_check_accepts_any_late_status(box: Sandbox) -> None:
+    box.substitute(
+        "examples/folder-viewer/tests/browser/forget.mjs",
+        "    if (late.lateStatus !== 410 && late.lateStatus !== LATE_ABORT\n"
+        "      && late.lateStatus !== `410 then ${LATE_ABORT}`) {",
+        "    if (false) {",
+    )
+
+
+def _forget_check_accepts_an_unlabelled_synthetic_restore(box: Sandbox) -> None:
+    box.substitute(
+        "examples/folder-viewer/tests/browser/forget.mjs",
+        "      if (!synthetic.status.startsWith(SYNTHETIC_STATUS)) {",
+        "      if (false) {",
+    )
+
+
 def _window_check_accepts_a_stale_grey(box: Sandbox) -> None:
     box.substitute(
         "examples/folder-viewer/tests/browser/window.mjs",
         "    if (want.soft !== undefined && (got.soft !== want.soft || got.lung !== want.lung)) {",
         "    if (false) {",
+    )
+
+
+
+def _window_check_accepts_copied_region_provenance(box: Sandbox) -> None:
+    box.substitute(
+        "examples/folder-viewer/tests/browser/window.mjs",
+        '    const word = at === 0 ? "region" : "manual";',
+        '    const word = "region";',
     )
 
 
@@ -8887,6 +9115,527 @@ def _step6_triple_build_names_the_binary(
 
 
 # ---------------------------------------------------------------------------
+# F-241 video probe builders. The inputs are the generator's own functions
+# over the tracked case data and the tracked manifest, never the validator's
+# source, which is the R2 rule applied to the video guards.
+# ---------------------------------------------------------------------------
+
+_VIDEO_SYNTH_SETUP = (
+    "import sys\n"
+    "from pathlib import Path\n"
+    "sys.path.insert(0, 'scripts')\n"
+    "import video_synth as video\n")
+
+# The healthy state behind every video_synth probe: a marker frame that reads
+# back at both depths, and a case encoder command that names its codec.
+_VIDEO_SYNTH_HEALTHY = python_snippet(
+    "video-synth healthy fixtures",
+    _VIDEO_SYNTH_SETUP +
+    "raw = video.raw_frame(7, 64, 64)\n"
+    "assert video.identity_from_luma(raw[:4096], 64, 64) == 7\n"
+    "raw10 = video.raw_frame(299, 64, 64, 10)\n"
+    "assert video.identity_from_luma(raw10[:8192], 64, 64, 10) == 299\n"
+    "assert '-c:v' in video.corpus_encoder_command(\n"
+    "    video.VIDEO_CASES[0], Path('probe.bin'))\n")
+
+# The stream gold record the producer writes, built from the generator's own
+# command builders and the case data, exactly as
+# scripts/tests/test_video_corpus.py's GoldProvenance builds it.
+_AUDIT_GOLD_SETUP = (
+    "import hashlib, sys\n"
+    "from pathlib import Path\n"
+    "sys.path.insert(0, 'scripts')\n"
+    "import video_synth as video\n"
+    "from video_corpus_audit import validate_gold\n"
+    "case = video.VIDEO_CASES[0]\n"
+    "clip = Path('video_probe.bin')\n"
+    "source = hashlib.sha256(b''.join(\n"
+    "    video.raw_frame(n, 64, 64)\n"
+    "    for n in range(case['frames']))).hexdigest()\n"
+    "gold = {'schemaVersion': 1, 'case': case,\n"
+    "        'tools': {'ffmpeg': 'labelled version',\n"
+    "                  'ffprobe': 'labelled version'},\n"
+    "        'encoder_argv': video.corpus_encoder_command(case, clip),\n"
+    "        'decoder_argv': video.decoder_command(clip, case['depth']),\n"
+    "        'source_depth': case['depth'], 'source_sha256': source,\n"
+    "        'clip_sha256': 'a' * 64, 'generator_sha256': 'b' * 64,\n"
+    "        'identity_generator_sha256': 'c' * 64,\n"
+    "        'part10_sha256': 'd' * 64,\n"
+    "        'case_definition_sha256': 'e' * 64,\n"
+    "        'writer_sha256': 'f' * 64,\n"
+    "        'observed': {}, 'decoded_frames': []}\n")
+
+# The native facts record the built producer writes for the first case, from
+# the case data and the producer contract the F-241 story fixes.
+_AUDIT_FACTS_SETUP = (
+    "import sys\n"
+    "sys.path.insert(0, 'scripts')\n"
+    "import video_synth as video\n"
+    "from video_corpus_audit import validate_native\n"
+    "case = video.VIDEO_CASES[0]\n"
+    "pts = [str(n) for n in range(case['frames'])]\n"
+    "facts = {'schemaVersion': 1,\n"
+    "         'validationScope': case['validationScope'],\n"
+    "         'gaps': case['gaps'], 'sopClass': case['sopClass'],\n"
+    "         'modality': 'XC', 'highBit': case['depth'] - 1,\n"
+    "         'pixelRepresentation': 0, 'case': case['name'],\n"
+    "         'inputSha256': 'a' * 64, 'streamSha256': 'b' * 64,\n"
+    "         'syntax': case['syntax'], 'bitsStored': case['depth'],\n"
+    "         'codec': 'H264', 'container': 'Mp4',\n"
+    "         'codecString': 'avc1.640029', 'samples': case['frames'],\n"
+    "         'codedSize': {'width': case['width'],\n"
+    "                       'height': case['height']},\n"
+    "         'visibleSize': {'width': case['width'],\n"
+    "                         'height': case['height']},\n"
+    "         'timescale': case['rate'], 'pts': pts,\n"
+    "         'randomAccess': list(range(0, case['frames'], case['gop'])),\n"
+    "         'declarations': {'rows': case['height'],\n"
+    "                          'columns': case['width'],\n"
+    "                          'frames': case['frames'],\n"
+    "                          'bitsAllocated': 8,\n"
+    "                          'samplesPerPixel': 3,\n"
+    "                          'planarConfiguration': 0},\n"
+    "         'fragments': case['fragments'],\n"
+    "         'offsetTableEntries': 0}\n")
+
+_AUDIT_GOLD_HEALTHY = python_snippet(
+    "video-corpus-audit healthy gold",
+    _AUDIT_GOLD_SETUP + "validate_gold(gold, case)\n")
+
+_AUDIT_FACTS_HEALTHY = python_snippet(
+    "video-corpus-audit healthy native facts",
+    _AUDIT_FACTS_SETUP +
+    "validate_native(facts, case, 'a' * 64, 'b' * 64)\n")
+
+# The healthy states behind the benchmark video probes. Each is built from
+# the module's own exports and the tracked definitions file, never from a
+# guard's source.
+_VIDEO_METRICS_NEUTRAL_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "const { presentedVideoIdentity: identity } = await import("
+    "'./tools/bench/src/video_playback_metrics.mjs');\n"
+    "if (typeof identity(() => [128, 128, 128, 255]) !== 'number') "
+    "throw new Error('labelled control read no identity');\n")
+
+_VIDEO_METRICS_SEEKS_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "const { videoSeekIndices: indices, foldVideoSeeks: fold } = "
+    "await import('./tools/bench/src/video_playback_metrics.mjs');\n"
+    "if (indices(300).length !== 50) throw new Error("
+    "'labelled control produced the wrong count');\n"
+    "const rows = Array.from({ length: 50 }, () => "
+    "({ requested: 3, observed: 3, elapsed_ms: 1 }));\n"
+    "if (fold(rows).status !== 'observed') throw new Error("
+    "'labelled control folded nothing');\n")
+
+_VIDEO_METRICS_CINE_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "const { foldVideoCine: fold } = await import("
+    "'./tools/bench/src/video_playback_metrics.mjs');\n"
+    "const rows = Array.from({ length: 550 }, "
+    "(_, at) => ({ at: at * 20, identity: at % 300 }));\n"
+    "if (!(fold(rows, 0, 11000, 30).presented_fps > 0)) "
+    "throw new Error('labelled control folded no changes');\n")
+
+_VIDEO_FIXTURE_COMMAND_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "const { videoFixtureCommand: command } = await import("
+    "'./tools/bench/src/video_playback_fixture.mjs');\n"
+    "if (command('hd', '/labelled-fixtures').command !== 'uv') "
+    "throw new Error('labelled control built the wrong command');\n")
+
+_VIDEO_FIXTURE_LAYOUT_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "const { videoFixtureLayout: layout } = await import("
+    "'./tools/bench/src/video_playback_fixture.mjs');\n"
+    "if (layout('hd').dicom !== 'dicom/video_hd.dcm') "
+    "{ console.error('labelled control built the wrong layout'); "
+    "process.exit(4); }\n")
+
+_VIDEO_FIXTURE_GOLD_BUILDER = (
+    "const { VIDEO_WORKLOADS } = await import('./tools/bench/src/"
+    "video_playback_fixture.mjs');\n"
+    "function labelledGold() {\n"
+    "  const definition = VIDEO_WORKLOADS.hd;\n"
+    "  const rows = Array.from({ length: definition.frames },\n"
+    "    (_, n) => ({ n, identity: n, y: '0'.repeat(64),\n"
+    "                 cb: '0'.repeat(64), cr: '0'.repeat(64) }));\n"
+    "  return { workload: 'hd', ...definition, codec: 'h264',\n"
+    "    profile: 'High', container: 'mp4', level: '4.1',\n"
+    "    ffmpeg: 'labelled version', clip_sha256: '0'.repeat(64),\n"
+    "    dicom_sha256: '0'.repeat(64),\n"
+    "    observed: { frames: definition.frames,\n"
+    "      random_access: Array.from(\n"
+    "        { length: definition.frames / definition.gop },\n"
+    "        (_, i) => i * definition.gop) },\n"
+    "    decoded_frames: rows };\n"
+    "}\n")
+
+_VIDEO_FIXTURE_GOLD_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "const { readVideoFixtureGold: read } = await import("
+    "'./tools/bench/src/video_playback_fixture.mjs');\n"
+    + _VIDEO_FIXTURE_GOLD_BUILDER +
+    "const gold = read(JSON.stringify(labelledGold()), 'hd');\n"
+    "if (gold.workload !== 'hd') throw new Error("
+    "'labelled control read the wrong record');\n")
+
+_VIDEO_PAGE_INSTALL_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "const { videoInstallScript: install, videoReadIdentity: read } = "
+    "await import('./tools/bench/src/video_playback_page.mjs');\n"
+    "const { presentedVideoIdentity: identity } = await import("
+    "'./tools/bench/src/video_playback_metrics.mjs');\n"
+    "const installed = install(identity.toString(), read.toString());\n"
+    "if (!installed.includes('__videoIdentity') || "
+    "!installed.includes('__videoSeekOne')) throw new Error("
+    "'labelled control installed nothing');\n")
+
+_VIDEO_RSS_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "const { parseVideoRss: parse } = await import("
+    "'./tools/bench/src/video_playback_rss.mjs');\n"
+    "const values = parse('1 100\\n2 200\\n', new Set([1, 2]));\n"
+    "if (values.size !== 2 || values.get(2) !== 204800) throw new Error("
+    "'labelled control parsed no reading');\n")
+
+# The loop calls wait only after it has pushed a sample, so the control
+# stops the sampler once wait is called rather than after a count of
+# microtask ticks.
+_VIDEO_RSS_SAMPLER_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "const { startVideoRss: start } = await import("
+    "'./tools/bench/src/video_playback_rss.mjs');\n"
+    "let sampled;\n"
+    "const first = new Promise((resolve) => { sampled = resolve; });\n"
+    "const sampler = start({}, null, { clock: () => 0,\n"
+    "  inventory: async () => new Set([101]), read: async () => '101 10\\n',\n"
+    "  wait: () => { sampled();\n"
+    "    return new Promise((done) => setImmediate(done)); } });\n"
+    "await first;\n"
+    "const result = await sampler.stop();\n"
+    "if (result.sampled_peak_bytes !== 10240) {\n"
+    "  console.error('labelled control sampled nothing'); process.exit(4); }\n")
+
+# A synthetic page realm for the serialised page functions: one viewport
+# record, one laid-out 64 by 64 canvas, and a context that hands both over.
+_VIDEO_PAGE_READ_REALM = (
+    "const cellRect = { left: 0, top: 0, width: 100, height: 100 };\n"
+    "const canvasRect = { left: 18, top: 18, width: 64, height: 64 };\n"
+    "const vp = { rotation: 0, flipH: false, flipV: false, scale: 1,\n"
+    "  aspectX: 1, aspectY: 1, imageWidth: 64, imageHeight: 64, panX: 0,\n"
+    "  panY: 0, dom: { cell: { getBoundingClientRect: () => cellRect } } };\n"
+    "const canvas = { width: 64, height: 64,\n"
+    "  getBoundingClientRect: () => canvasRect,\n"
+    "  getContext: () => ({ getImageData: (_l, _t, w, h) =>\n"
+    "    ({ width: w, height: h,\n"
+    "       data: new Uint8ClampedArray(w * h * 4).fill(128) }) }) };\n")
+
+_VIDEO_PAGE_READ_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "import vm from 'node:vm';\n"
+    "const { videoReadIdentity: read } = await import("
+    "'./tools/bench/src/video_playback_page.mjs');\n"
+    + _VIDEO_PAGE_READ_REALM +
+    "const realm = vm.createContext({ window: { __videoIdentity: () => 0 },\n"
+    "  activeViewport: () => vp, document: { querySelector: () => canvas } });\n"
+    "if (vm.runInContext(`(${read.toString()})()`, realm) !== 0) {\n"
+    "  console.error('labelled control read no identity'); process.exit(4); }\n")
+
+_VIDEO_PAGE_SAMPLE_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "import vm from 'node:vm';\n"
+    "const { videoFirstFrameSample: sample } = await import("
+    "'./tools/bench/src/video_playback_page.mjs');\n"
+    "const realm = vm.createContext({ window: { __videoBench: {\n"
+    "  filePosts: [{ at: 5 }], commits: [{ at: 9, sequence: 1 }] },\n"
+    "  __videoReadIdentity: () => 0 } });\n"
+    "const seen = vm.runInContext(`(${sample.toString()})()`, realm);\n"
+    "if (seen.first_frame_ms !== 4 || seen.identity !== 0) {\n"
+    "  console.error('labelled control sampled nothing'); process.exit(4); }\n")
+
+# The tracked cornerstone video page, run as the comparison test runs it: the
+# import line stripped, the rest evaluated in a vm realm over one stubbed
+# viewport record. `canvas_width` decides whether the marker fits.
+def _cornerstone_realm(canvas_width: int, canvas_height: int) -> str:
+    return (
+        "const canvas = { width: %d, height: %d, style: {},\n"
+        "  getContext: () => ({ getImageData: (_x, _y, w, h) =>\n"
+        "    ({ width: w, height: h, data: new Uint8Array(w * h * 4) }) }) };\n"
+        "const viewport = { canvas, videoWidth: 64, videoHeight: 64, "
+        "fps: 30, isPlaying: false,\n"
+        "  videoElement: { paused: true }, setVideoURL: async () => {},\n"
+        "  setProperties() {}, setFrameRange() {}, "
+        "setFrameNumber: async () => {},\n"
+        "  resize() {}, pause() {} };\n"
+        "const sandbox = { window: {}, document: "
+        "{ getElementById: () => ({}) },\n"
+        "  performance: { now: () => 0 },\n"
+        "  RenderingEngine: class { enableElement() {} getViewport() "
+        "{ return viewport; } },\n"
+        "  Enums: { ViewportType: { VIDEO: 'video' } }, "
+        "coreInit: async () => {},\n"
+        "  CanvasRenderingContext2D: class { drawImage() {} },\n"
+        "  requestAnimationFrame: () => 0 };\n"
+        "vm.runInNewContext(source, sandbox);\n" % (canvas_width, canvas_height)
+    )
+
+_VIDEO_CORNERSTONE_SOURCE = (
+    "import { readFileSync } from 'node:fs';\n"
+    "import vm from 'node:vm';\n"
+    "const source = readFileSync('tools/bench/page/video-cornerstone.mjs', "
+    "'utf8').replace(/^import .*$/m, '');\n")
+
+_VIDEO_CORNERSTONE_READ_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    _VIDEO_CORNERSTONE_SOURCE
+    + _cornerstone_realm(64, 64)
+    + "sandbox.window.__videoIdentity = () => 0;\n"
+    "await sandbox.window.__videoBench.open("
+    "'http://labelled/hd.mp4', 30, 300);\n"
+    "if (await sandbox.window.__videoBench.presentedIdentity() !== 0) {\n"
+    "  console.error('labelled control read no identity'); process.exit(4); }\n")
+
+_VIDEO_FIXTURE_IO_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "const { ensureVideoFixture: ensure } = await import("
+    "'./tools/bench/src/video_playback_fixture.mjs');\n"
+    + _VIDEO_FIXTURE_GOLD_BUILDER +
+    "const io = { read: async (path) => String(path).endsWith('.json')\n"
+    "  ? JSON.stringify(labelledGold()) : 'labelled part10 bytes',\n"
+    "  stat: async () => ({ size: 16 }), digest: async () => '0'.repeat(64) };\n"
+    "const valid = await ensure('/labelled-fixtures', 'hd', { io });\n"
+    "if (valid.gold.workload !== 'hd') {\n"
+    "  console.error('labelled control validated nothing'); process.exit(4); }\n")
+
+_VIDEO_COMPARISON_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "import { readFileSync } from 'node:fs';\n"
+    "const { loadVideoComparison: load } = await import("
+    "'./tools/bench/src/comparison_video.mjs');\n"
+    "const doc = load(readFileSync("
+    "'tools/bench/comparison_video.json', 'utf8'));\n"
+    "if (doc.metrics.length !== 4 || doc.sides.length !== 2) "
+    "throw new Error('labelled control loaded the wrong document');\n")
+
+
+def _python_guard_call(label: str, setup: str, call: str,
+                       fragment: str) -> Invoke:
+    """A level-1 run of one video validator call over a planted input.
+
+    The snippet exits 1 and prints when the validator refuses for the
+    declared reason, and exits 0 when it accepts, so the harness reads the
+    same signal from a level-1 probe as from a level-3 one. `setup` builds
+    the input from the generator's own functions and the tracked case data.
+    """
+    body = (
+        "import sys\n"
+        "sys.path.insert(0, 'scripts')\n"
+        + setup +
+        "try:\n"
+        f"    {call}\n"
+        "except ValueError as error:\n"
+        f"    if {fragment!r} in str(error):\n"
+        "        print(error)\n"
+        "        sys.exit(1)\n"
+        "    raise\n"
+        "print('accepted')\n"
+        "sys.exit(0)\n")
+    return python_snippet(label, body)
+
+
+def _node_guard_call(label: str, imports: str, statement: str,
+                     fragment: str) -> Invoke:
+    """A level-1 node run of one benchmark video function over a bad input.
+
+    Same shape as `_python_guard_call`: exit 1 and print on the declared
+    refusal, exit 0 on acceptance. The imports are the module bindings the
+    statement needs, taken from the module's own exports.
+    """
+    body = (
+        imports +
+        "try {\n"
+        f"  {statement}\n"
+        "} catch (error) {\n"
+        "  const text = String(error?.message ?? error);\n"
+        f"  if (text.includes({fragment!r})) "
+        "{ console.log(text); process.exit(1); }\n"
+        "  throw error;\n"
+        "}\n"
+        "console.log('accepted');\n"
+        "process.exit(0);\n")
+    return script("node", "--input-type=module", "-e", body)
+
+
+# The tracked comparison_video.json, parsed so one probe can plant one
+# change before handing it back to the module's own loader. Each planted
+# change fails exactly one definition check, so deleting that check turns
+# the probe green or otherwise non-red.
+_VIDEO_COMPARISON_BROKEN = (
+    "import { readFileSync } from 'node:fs';\n"
+    "const { loadVideoComparison: load } = await import("
+    "'./tools/bench/src/comparison_video.mjs');\n"
+    "const broken = JSON.parse(readFileSync("
+    "'tools/bench/comparison_video.json', 'utf8'));\n")
+
+
+def _video_comparison_probe(suffix: str, label: str, change: str,
+                            statement: str, fragment: str,
+                            note: str) -> Probe:
+    """A level-1 `loadVideoComparison` call over one planted change."""
+    return Probe(f"bench.video-comparison.{suffix}",
+                 None,
+                 _node_guard_call(label, _VIDEO_COMPARISON_BROKEN + change,
+                                  statement, fragment),
+                 fragment,
+                 control=_VIDEO_COMPARISON_HEALTHY,
+                 level=1,
+                 note=note)
+
+
+# ffprobe's JSON reply, served through a patched `subprocess.run` exactly as
+# `ActualProbeTests` in scripts/tests/test_video_synth.py serves it, so no
+# host process runs. `corpus` probes the first synthetic case through
+# `probe_corpus_clip` and `fixture` probes the hd benchmark workload through
+# `probe_clip`. Either one called with no change is the healthy reply.
+_VIDEO_SYNTH_FFPROBE_SETUP = _VIDEO_SYNTH_SETUP + (
+    "import json\n"
+    "from types import SimpleNamespace\n"
+    "from unittest import mock\n"
+    "case = video.VIDEO_CASES[0]\n"
+    "corpus_stream = dict(codec_name='h264', profile='High', level=41,\n"
+    "    width=case['width'], height=case['height'], pix_fmt='yuv420p',\n"
+    "    r_frame_rate='%d/1' % case['rate'])\n"
+    "corpus_frames = [{'key_frame': int(n % case['gop'] == 0)}\n"
+    "                 for n in range(case['frames'])]\n"
+    "hd = video.WORKLOADS['hd']\n"
+    "hd_stream = dict(codec_name='h264', profile='High', level=41,\n"
+    "    width=hd['width'], height=hd['height'], pix_fmt='yuv420p',\n"
+    "    r_frame_rate='%d/1' % hd['rate'])\n"
+    "hd_frames = [{'key_frame': int(n % hd['gop'] == 0)}\n"
+    "             for n in range(hd['frames'])]\n"
+    "def served(reply):\n"
+    "    answer = SimpleNamespace(stdout=json.dumps(reply))\n"
+    "    return mock.patch.object(video.subprocess, 'run',\n"
+    "                             return_value=answer)\n"
+    "def corpus(streams=None, frames=None, name='mov,mp4,m4a,3gp,3g2,mj2'):\n"
+    "    reply = {'streams': [corpus_stream] if streams is None else streams,\n"
+    "             'frames': corpus_frames if frames is None else frames,\n"
+    "             'format': {'format_name': name}}\n"
+    "    with served(reply):\n"
+    "        return video.probe_corpus_clip(Path('labelled.bin'), case)\n"
+    "def fixture(streams=None, frames=None):\n"
+    "    reply = {'streams': [hd_stream] if streams is None else streams,\n"
+    "             'frames': hd_frames if frames is None else frames}\n"
+    "    with served(reply):\n"
+    "        return video.probe_clip(Path('labelled.mp4'), hd)\n")
+
+_VIDEO_SYNTH_FFPROBE_HEALTHY = python_snippet(
+    "video-synth healthy ffprobe replies",
+    _VIDEO_SYNTH_FFPROBE_SETUP +
+    "assert corpus()['random_access'] == list(\n"
+    "    range(0, case['frames'], case['gop']))\n"
+    "assert fixture()['random_access'] == list(\n"
+    "    range(0, hd['frames'], hd['gop']))\n")
+
+# The native facts the built producer writes for the MPEG-2 elementary
+# stream case, which has no presentation times and no WebCodecs string.
+_AUDIT_ES_FACTS_SETUP = _AUDIT_FACTS_SETUP + (
+    "es = next(one for one in video.VIDEO_CASES\n"
+    "          if one['container'] == 'mpeg2video')\n"
+    "es_facts = dict(facts, case=es['name'], syntax=es['syntax'],\n"
+    "    sopClass=es['sopClass'], gaps=es['gaps'],\n"
+    "    validationScope=es['validationScope'],\n"
+    "    fragments=es['fragments'], codec='Mpeg2', container='Mpeg2Es',\n"
+    "    codecString=None, timescale=None,\n"
+    "    codedSize={'width': es['width'], 'height': es['height']},\n"
+    "    visibleSize={'width': es['width'], 'height': es['height']},\n"
+    "    declarations=dict(facts['declarations'], rows=es['height'],\n"
+    "                      columns=es['width']))\n")
+
+_AUDIT_ES_FACTS_HEALTHY = python_snippet(
+    "video-corpus-audit healthy elementary stream facts",
+    _AUDIT_ES_FACTS_SETUP +
+    "validate_native(es_facts, es, 'a' * 64, 'b' * 64)\n")
+
+# A page reader that samples the neutral witness at (48, 48), so the
+# per-sample clipping check runs, where the plain realm's reader samples
+# nothing.
+_VIDEO_PAGE_SAMPLING_READER = (
+    "window: { __videoIdentity: (sample) => { sample(48, 48); return 0; } }")
+
+_VIDEO_PAGE_SAMPLED_READ_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "import vm from 'node:vm';\n"
+    "const { videoReadIdentity: read } = await import("
+    "'./tools/bench/src/video_playback_page.mjs');\n"
+    + _VIDEO_PAGE_READ_REALM +
+    "const realm = vm.createContext({ " + _VIDEO_PAGE_SAMPLING_READER + ",\n"
+    "  activeViewport: () => vp, document: { querySelector: () => canvas } });\n"
+    "if (vm.runInContext(`(${read.toString()})()`, realm) !== 0) {\n"
+    "  console.error('labelled control sampled no pixel'); process.exit(4); }\n")
+
+# The sampler's services for a probe: one owned process and a wait that
+# yields a macrotask, so a regressed refusal cannot spin the loop as a pure
+# microtask chain. The probe stops the sampler after one macrotask, which
+# runs only once every queued microtask has drained, whatever their count.
+_VIDEO_RSS_PROBE_WAIT = "wait: () => new Promise((done) => setImmediate(done))"
+
+
+def _drop_a_video_manifest_row(box: Sandbox) -> None:
+    """Remove one synthetic video row from the sandbox's manifest.
+
+    The video rows are the ones whose category carries the `video` token,
+    which `corpus/README.md` defines as a stream case. Dropping one leaves
+    every image coverage condition satisfied, so the refusal that fires is
+    the video one and not a registry hole.
+    """
+    lines = box.read("corpus/manifest.tsv").splitlines()
+    kept, dropped = [], False
+    for line in lines:
+        if not dropped and "colour, video," in line:
+            dropped = True
+            continue
+        kept.append(line)
+    if not dropped:
+        raise SandboxError(
+            "the manifest carries no synthetic video row, so this probe "
+            "would mutate nothing and the coverage refusal would be another "
+            "refusal's")
+    box.write("corpus/manifest.tsv", "\n".join(kept) + "\n")
+    box.stage_all()
+
+
+def _unmark_one_video_row_as_video(box: Sandbox) -> None:
+    """Strip the `video` token from one stream row's category.
+
+    The transfer syntax still names a stream syntax, so the row disagrees
+    with itself and the coverage refusal that fires is the category one.
+    """
+    text = box.read("corpus/manifest.tsv")
+    changed = text.replace("colour, video,", "colour,", 1)
+    if changed == text:
+        raise SandboxError(
+            "the manifest carries no synthetic video category to strip, so "
+            "this probe would mutate nothing")
+    box.write("corpus/manifest.tsv", changed)
+    box.stage_all()
+
+
+# The healthy control behind the two run.mjs video-mode probes: the video
+# mode parses when the corpus producer's fixture root is named.
+_RUN_VIDEO_HEALTHY = script(
+    "node", "--input-type=module", "-e",
+    "delete process.env.OCELLI_VIDEO_DIR;\n"
+    "const { parseArgs } = await import('./tools/bench/run.mjs');\n"
+    "const parsed = parseArgs(['--compare-cornerstone', '--video', "
+    "'--video-dir', '/labelled-fixtures']);\n"
+    "if (parsed.video === true && parsed.videoDir === '/labelled-fixtures') "
+    "process.exit(0);\n"
+    "throw new Error('labelled control parsed the video mode wrong');\n")
+
+
+# ---------------------------------------------------------------------------
 # The catalogue
 # ---------------------------------------------------------------------------
 
@@ -9829,22 +10578,81 @@ GUARDS: tuple[Guard, ...] = (
             Probe("provenance.prefixed-name", _plant_prefixed_lock_name,
                   script("python3", "scripts/source_provenance_check.py"),
                   "depends on"),
+            Probe("provenance.mpeg2-dependency", _blocked_mpeg2_dependency,
+                  script("python3", "scripts/source_provenance_check.py"),
+                  "depends on",
+                  note="The name comes from the policy table's GPL-2.0 "
+                       "Read-NO row, not from the checker's constant."),
+            Probe("provenance.mpeg2-url", _plant_mpeg2_url,
+                  script("python3", "scripts/source_provenance_check.py"),
+                  "links a read-blocked project",
+                  note="The project name comes from the policy table's "
+                       "GPL-2.0 Read-NO row. The address form, the "
+                       "project's homepage, is the helper's choice, "
+                       "because the policy names projects and not "
+                       "addresses. The checker refuses that name inside "
+                       "any URL, and that pattern is the one this probe "
+                       "drives. The sentence negates a read, so only the "
+                       "URL rule fires."),
+            Probe("provenance.ffmpeg-dependency", _blocked_ffmpeg_dependency,
+                  script("python3", "scripts/source_provenance_check.py"),
+                  "depends on",
+                  note="The name is the first word of the policy table's "
+                       "FFmpeg Read-NO row, lower-cased, which is itself a "
+                       "package name. It reaches the decoder set only, "
+                       "because the read-blocked set does not carry it."),
+            Probe("provenance.ffmpeg-url", _plant_ffmpeg_url,
+                  script("python3", "scripts/source_provenance_check.py"),
+                  "links a read-blocked project",
+                  note="The name comes from the policy table's FFmpeg "
+                       "Read-NO row. The address form, the GitHub "
+                       "repository under that name, is the helper's "
+                       "choice. ffmpeg is never a mention target, so only "
+                       "the URL rule fires."),
+            Probe("provenance.mpeg2-mention", _blocked_mpeg2_mention,
+                  script("python3", "scripts/source_provenance_check.py"),
+                  "with no statement that it is out of bounds"),
             Probe("provenance.agent-trailer", _plant_agent_trailer,
                   script("python3", "scripts/source_provenance_check.py"),
                   "OK: source-provenance policy clean",
                   polarity="accept",
                   note="The trailer names the agent. Prose matching is "
                        "unchanged, and the planted sentence negates a read."),
+            Probe("provenance.ffmpeg-host-tool", _plant_ffmpeg_host_tool,
+                  script("python3", "scripts/source_provenance_check.py"),
+                  "OK: source-provenance policy clean",
+                  polarity="accept",
+                  note="ffmpeg is allowed as a host tool that is run, so "
+                       "naming it in prose stays clean. The sentence names "
+                       "the tool and no repository or crate."),
         ),
-        limit="The URL clause has no probe, deliberately. "
-              "`docs/SOURCE-POLICY.md` names the projects and does not name "
-              "their addresses, so a probe would have to take its input from "
-              "the guard's own URL list, which is the R2 failure this "
-              "catalogue exists to avoid: it would assert the current regex "
-              "and pass forever once the regex was weakened. The list itself "
-              "is a declared constant in the ratchet, so a change to it is "
-              "caught there and lands in front of a reviewer. A missing git "
-              "listing and an unreadable blob fail closed. "
+        limit="The dwv, Horos and Grok URL clause has no probe, "
+              "deliberately. `docs/SOURCE-POLICY.md` names those projects "
+              "and does not name their addresses, so a probe would have to "
+              "take its input from the guard's own URL list, which is the R2 "
+              "failure this catalogue exists to avoid: it would assert the "
+              "current regex and pass forever once the regex was weakened. "
+              "The mpeg2 and ffmpeg URL probes are the AC19 exception: each "
+              "takes its project name from the policy row, and the address "
+              "form around that name is the helper's choice, which its note "
+              "says. So each proves one pattern against the policy's name "
+              "and not that the list covers every address the project has. "
+              "The other decoder patterns, the scheme-less forms, ffmpeg's "
+              "git host, videolan mirror, forge, trac and doxygen listings, "
+              "are held by one "
+              "unit test per pattern in "
+              "`scripts/tests/test_source_provenance_check.py`. The URL list, "
+              "the decoder set, the negation list and the negation window "
+              "are declared constants in the ratchet, so a change to any of "
+              "them is caught there and lands in front of a reviewer. The "
+              "decoder set names known ffmpeg bindings and is not "
+              "exhaustive. PyAV, `av` on PyPI, is a known binding left to "
+              "review, because `av` as a key would refuse every name "
+              "starting with it. A scoped npm lock entry is read with its "
+              "scope. A Cargo rename is read by its `package` key. A "
+              "missing git "
+              "listing and "
+              "an unreadable blob fail closed. "
               "`scripts/tests/test_staged_readers.py` drives both and the "
               "guards gate runs that file.",
     ),
@@ -9871,7 +10679,10 @@ GUARDS: tuple[Guard, ...] = (
                 "a decode module over its recorded ceiling, a decode size "
                 "record whose tolerance is not the shared 5 percent, and a "
                 "decode binding file that drops a panic export or names the "
-                "canvas. "
+                "canvas, and, for F-241's third module, a video module over "
+                "its recorded ceiling, a video size record whose tolerance "
+                "is not the shared 5 percent, an absent video record, or a "
+                "video binding file that drops a bridge export. "
                 "For openjph-core under D-22 and D-31: a changed, absent or "
                 "unrecorded published file outside the two recorded patch "
                 "files, a changed inventory or its immutable digest, a wrong "
@@ -10093,6 +10904,79 @@ GUARDS: tuple[Guard, ...] = (
                   "decode wasm module is",
                   note="F-110. The render module stays under its own ceiling. "
                        "Only the decode artefact is over the recorded one."),
+            Probe("pins.video-size-ceiling", _oversize_video_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "video wasm module is",
+                  note="F-241, AC21's third module. The video worker's own "
+                       "recorded ceiling, beside the render and decode ones."),
+            Probe("pins.video-export-missing", _video_drops_open,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "video bindings do not export video_open",
+                  note="F-241. The bridge exports are the video worker's "
+                       "surface beside the session's."),
+            Probe("pins.video-budget-absent", _drop_video_budget,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "wasm-video-size.json is absent",
+                  note="F-241. A missing video record is a failure. The "
+                       "check does not write one."),
+            Probe("pins.video-tolerance", _widen_video_tolerance,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "video size tolerance is 0.5",
+                  note="F-241, review pass S6. The video record's tolerance "
+                       "is the shared 5 percent like the render and decode "
+                       "ones, so a widened video tolerance alone is a "
+                       "failure and not a quiet raise of one budget."),
+            Probe("pins.mpeg2-size-ceiling", _oversize_mpeg2_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "mpeg2 wasm module is",
+                  note="F-242. The mpeg2 worker's own recorded ceiling, "
+                       "beside the render, decode and video ones."),
+            Probe("pins.mpeg2-export-missing", _mpeg2_drops_open,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "mpeg2 bindings do not export video_open",
+                  note="F-242. The export surface is the video worker's, "
+                       "because mpeg2-worker implies video-worker."),
+            Probe("pins.mpeg2-budget-absent", _drop_mpeg2_budget,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "wasm-mpeg2-size.json is absent",
+                  note="F-242. A missing mpeg2 record is a failure. The "
+                       "check does not write one."),
+            Probe("pins.mpeg2-budget-unmeasured", _leave_mpeg2_unmeasured,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "wasm-mpeg2-size.json is unmeasured",
+                  note="F-242. The placeholder record names no bytes, so "
+                       "the check refuses it until --accept-mpeg2 records "
+                       "a real measurement. A number is never invented."),
+            Probe("pins.mpeg2-module-absent", _drop_mpeg2_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "no .wasm found under crates/ocelli-wasm/pkg-mpeg2",
+                  note="F-242, review pass 1 D1. The size check refuses a "
+                       "tree whose mpeg2 module was never built, and names "
+                       "the build command that produces it."),
+            Probe("pins.mpeg2-accept-module-absent", _drop_mpeg2_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-mpeg2"),
+                  "no .wasm found under crates/ocelli-wasm/pkg-mpeg2",
+                  note="F-242, review pass 1 D1. The accept path refuses "
+                       "the same absent module without writing its record, "
+                       "so no measurement is invented from nothing."),
+            Probe("pins.mpeg2-tolerance", _widen_mpeg2_tolerance,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "mpeg2 size tolerance is 0.5",
+                  note="F-242. The mpeg2 record's tolerance is the shared "
+                       "5 percent like the other three records, so a "
+                       "widened mpeg2 tolerance alone is a failure and not "
+                       "a quiet raise of one budget."),
             Probe("pins.decode-export-missing", _decode_drops_version,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),
@@ -10210,15 +11094,31 @@ GUARDS: tuple[Guard, ...] = (
         id="decode-graph",
         file="scripts/decode_graph_check.py",
         gate="wasm",
-        spec="HLD 15.2, deviation D-27, deviation D-33, story F-110",
-        refuses="A decode build that links wgpu, Naga or the renderer, a "
-                "wasm32 wgpu feature set other than the D-27 set, a native "
-                "table that drops a default backend, a shipped native table "
-                "on ocelli-render or ocelli-compute that drops a backend the "
-                "shipped set keeps, a manifest whose `metal` forwarding to "
-                "wgpu is missing from the crates D-33 ships, wasm-opt turned "
-                "off, and a workspace resolve that enables a native backend "
-                "on wasm32 or drops one on the host.",
+        spec="HLD 15.2, deviation D-27, deviation D-33, deviation D-35, "
+             "story F-110, story F-202",
+        refuses="A decode build that links any wgpu crate, Naga, the "
+                "renderer or the viewport, a decode-worker feature set that "
+                "is not exactly F-202's ocelli-dicom, ocelli-codec, "
+                "ocelli-pixel and ocelli-codec/image, a decode graph that "
+                "names a package outside its pinned set, a feature that "
+                "names a worker feature from outside its route, a "
+                "render-worker feature set that is not exactly "
+                "ocelli-render, ocelli-viewport and wgpu, a video-worker "
+                "feature set that is not exactly render-worker, the F-241 "
+                "video edges ocelli-codec, ocelli-pixel and ocelli-dicom, "
+                "the approved ocelli-geom edge and the bridge's web-sys "
+                "bindings, a feature outside the video route other than "
+                "F-202's decode-worker set that names ocelli-codec or "
+                "ocelli-dicom in any direct, strong or weak form, a video "
+                "graph that loses the renderer or the demuxer or names a "
+                "package outside the render graph and the pinned parser "
+                "additions, a wasm32 wgpu feature set other than the D-27 "
+                "set, a native table that drops a default backend, a shipped "
+                "native table on ocelli-render or ocelli-compute that drops "
+                "a backend the shipped set keeps, a manifest whose `metal` "
+                "forwarding to wgpu is missing from the crates D-33 ships, "
+                "wasm-opt turned off, and a workspace resolve that enables a "
+                "native backend on wasm32 or drops one on the host.",
         claims=("*",),
         probes=(
             Probe(
@@ -10230,14 +11130,18 @@ GUARDS: tuple[Guard, ...] = (
                     "import decode_graph_check as d\n"
                     "manifest = {'features': {\n"
                     "    'default': ['render-worker'],\n"
-                    "    'decode-worker': ['dep:wgpu'],\n"
+                    "    'decode-worker': ['dep:ocelli-dicom', 'dep:ocelli-codec',\n"
+                    "                      'dep:ocelli-pixel', 'ocelli-codec/image',\n"
+                    "                      'dep:wgpu'],\n"
                     "    'render-worker': ['dep:ocelli-render',\n"
                     "                      'dep:ocelli-viewport', 'dep:wgpu'],\n"
                     "}}\n"
                     "bad = d.check_features(manifest)\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
-                "decode-worker must not enable a dependency",
+                "decode-worker must enable exactly the F-202 decode edges "
+                "ocelli-dicom, ocelli-codec, ocelli-pixel and "
+                "ocelli-codec/image, and nothing else",
                 level=1,
                 control=python_snippet(
                     "decode_graph_check.check_features, healthy",
@@ -10247,8 +11151,495 @@ GUARDS: tuple[Guard, ...] = (
                     "bad = d.check_features(d.load(d.WASM_CRATE))\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
-                note="F-110. decode-worker enables nothing. The control is "
-                     "the manifest in the tree."),
+                note="F-202, operator ruling of 2026-11-20. decode-worker "
+                     "enables the four approved edges and nothing else, so "
+                     "the mutation is the approved set plus wgpu. The "
+                     "control is the manifest in the tree."),
+            Probe(
+                "decode-graph.mpeg2-feature-set", None,
+                python_snippet(
+                    "decode_graph_check.check_features, mpeg2 dependency",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['mpeg2-worker'] = "
+                    "['video-worker', 'dep:wgpu']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "mpeg2-worker must enable video-worker and nothing else",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, mpeg2 healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-242, review pass 1 D1. The mpeg2 feature implies "
+                     "video-worker and adds no edge of its own, so a "
+                     "widened mpeg2 feature set is a decode-graph change "
+                     "and is refused beside the video-worker exact set."),
+            Probe(
+                "decode-graph.mpeg2-feature-absent", None,
+                python_snippet(
+                    "decode_graph_check.check_features, mpeg2 feature deleted",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "del manifest['features']['mpeg2-worker']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "mpeg2-worker is not a feature",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, mpeg2 healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-242, review pass 2 N5. Every refusal the check "
+                     "makes is claimed by a probe, and this one had only a "
+                     "unit test: a manifest that loses the mpeg2-worker "
+                     "feature entirely is refused by name here, beside the "
+                     "widened set the sibling probe drives."),
+            Probe(
+                "decode-graph.decode-worker-unpinned-crate", None,
+                python_snippet(
+                    "decode_graph_check.classify_graph, unpinned crate",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_graph(0, 'ocelli-dicom v0.1.0\\nleft-pad v1.0.0', "
+                    "0, 'wgpu v30.0.1')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the decode graph links crates outside the reviewed route: "
+                "left-pad",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_graph, pinned parser",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_graph(0, 'ocelli-dicom v0.1.0', 0, "
+                    "'wgpu v30.0.1')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-202, operator ruling of 2026-11-20. The decode walk "
+                     "is bounded by the pinned DECODE_ALLOWED set, every "
+                     "package the decode graph named on that day, so one "
+                     "package outside it is refused by name however the "
+                     "dependency arrived. The mutation keeps the pinned "
+                     "parser beside it, and the control is the parser "
+                     "alone, which the set admits."),
+            Probe(
+                "decode-graph.render-dicom-crate", None,
+                python_snippet(
+                    "decode_graph_check.classify_graph, render dicom",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_graph(0, 'js-sys v0.3.104', 0, "
+                    "'wgpu v30.0.1\\nocelli-dicom v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the default wasm graph links ocelli-dicom",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_graph(0, 'js-sys v0.3.104', 0, "
+                    "'wgpu v30.0.1')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-241, local Part 10 slice. The default render build "
+                     "stays parser-free at the resolved boundary, the same "
+                     "walk the video graph's own bounding reads."),
+            Probe(
+                "decode-graph.render-worker-foreign-edge", None,
+                python_snippet(
+                    "decode_graph_check.check_features, foreign edge",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = {'features': {\n"
+                    "    'default': ['render-worker'],\n"
+                    "    'decode-worker': ['dep:ocelli-dicom', 'dep:ocelli-codec',\n"
+                    "                      'dep:ocelli-pixel', 'ocelli-codec/image'],\n"
+                    "    'render-worker': ['dep:ocelli-render',\n"
+                    "                      'dep:ocelli-viewport', 'dep:wgpu',\n"
+                    "                      'dep:ocelli-volume'],\n"
+                    "}}\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "render-worker must enable ocelli-render, ocelli-viewport "
+                "and wgpu, and nothing else",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-241. The render set is pinned exactly to F-110's "
+                     "three dependencies, because AC21 moved the video "
+                     "bridge to its own module, so a further dependency "
+                     "turns the guard red. The control is the manifest in "
+                     "the tree."),
+            Probe(
+                "decode-graph.video-worker-foreign-edge", None,
+                python_snippet(
+                    "decode_graph_check.check_features, video foreign edge",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = {'features': {\n"
+                    "    'default': ['render-worker'],\n"
+                    "    'decode-worker': ['dep:ocelli-dicom', 'dep:ocelli-codec',\n"
+                    "                      'dep:ocelli-pixel', 'ocelli-codec/image'],\n"
+                    "    'render-worker': ['dep:ocelli-render',\n"
+                    "                      'dep:ocelli-viewport', 'dep:wgpu'],\n"
+                    "    'video-worker': ['render-worker',\n"
+                    "                     'dep:ocelli-codec',\n"
+                    "                     'dep:ocelli-pixel',\n"
+                    "                     'dep:ocelli-volume'],\n"
+                    "}}\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "video-worker must enable render-worker, the F-241 video "
+                "edges ocelli-codec, ocelli-pixel and ocelli-dicom, the "
+                "approved local geometry edge ocelli-geom and the bridge's "
+                "web-sys bindings, and nothing else",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, video healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-241. The video worker's set is pinned exactly, so a "
+                     "further dependency there turns the guard red too. The "
+                     "control is the manifest in the tree."),
+            Probe(
+                "decode-graph.video-worker-exact-set", None,
+                python_snippet(
+                    "decode_graph_check.check_features, exact set without dicom",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['video-worker'] = [\n"
+                    "    f for f in manifest['features']['video-worker']\n"
+                    "    if f != 'dep:ocelli-dicom']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "video-worker must enable render-worker, the F-241 video "
+                "edges ocelli-codec, ocelli-pixel and ocelli-dicom, the "
+                "approved local geometry edge ocelli-geom and the bridge's "
+                "web-sys bindings, and nothing else",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-241, local Part 10 slice. The mutation copies the "
+                     "real manifest and removes only the parser edge, so "
+                     "the refusal it drives red is exactly the missing "
+                     "dicom requirement and nothing about the WebCodecs "
+                     "bindings or the other edges. The control is the "
+                     "manifest in the tree."),
+            Probe(
+                "decode-graph.video-graph-image-decoder", None,
+                python_snippet(
+                    "decode_graph_check.classify_video_graph, image decoder",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "render = 'ocelli-wasm v0.1.0\\n"
+                    "├── ocelli-render v0.1.0\\n"
+                    "└── wgpu v30.0.1'\n"
+                    "video = 'ocelli-wasm v0.1.0\\n"
+                    "├── ocelli-codec v0.1.0\\n"
+                    "│   ├── jxl-oxide v0.13.0\\n"
+                    "│   └── ocelli-core v0.1.0\\n"
+                    "├── ocelli-pixel v0.1.0\\n"
+                    "└── wgpu v30.0.1'\n"
+                    "bad = d.classify_video_graph(0, video, 0, render)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the video graph links crates outside the reviewed route",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_video_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "render = 'ocelli-wasm v0.1.0\\n"
+                    "├── ocelli-render v0.1.0\\n"
+                    "├── ocelli-core v0.1.0\\n"
+                    "└── wgpu v30.0.1'\n"
+                    "video = 'ocelli-wasm v0.1.0\\n"
+                    "├── ocelli-codec v0.1.0\\n"
+                    "│   └── ocelli-core v0.1.0\\n"
+                    "├── ocelli-pixel v0.1.0\\n"
+                    "└── wgpu v30.0.1'\n"
+                    "bad = d.classify_video_graph(0, video, 0, render)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-241, review pass R5. The video graph may name "
+                     "nothing the render graph lacks except the demuxer and "
+                     "the conversion, so an image decoder the demuxer's "
+                     "default features would drag in turns the guard red."),
+            Probe(
+                "decode-graph.video-graph-loss", None,
+                python_snippet(
+                    "decode_graph_check.classify_video_graph, loss",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_video_graph(0, 'ocelli-wasm v0.1.0', "
+                    "0, 'ocelli-wasm v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the video graph does not link",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_video_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "render = 'ocelli-wasm v0.1.0\\n"
+                    "├── ocelli-render v0.1.0\\n"
+                    "├── ocelli-core v0.1.0\\n"
+                    "└── wgpu v30.0.1'\n"
+                    "video = 'ocelli-wasm v0.1.0\\n"
+                    "├── ocelli-codec v0.1.0\\n"
+                    "│   └── ocelli-core v0.1.0\\n"
+                    "├── ocelli-pixel v0.1.0\\n"
+                    "└── wgpu v30.0.1'\n"
+                    "bad = d.classify_video_graph(0, video, 0, render)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-241, review pass S6. A video graph that lost the "
+                     "renderer or the demuxer is refused, which the "
+                     "catalogue names and no probe drove red until now."),
+            Probe(
+                "decode-graph.decode-worker-wgpu-crate", None,
+                python_snippet(
+                    "decode_graph_check.classify_graph, wgpu crate",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_graph(0, 'wgpu-core v30.0.1', 0, "
+                    "'wgpu v30.0.1\\nwgpu-core v30.0.1')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "decode-worker still links wgpu-core",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_graph, pinned codec",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_graph(0, 'ocelli-codec v0.1.0', 0, "
+                    "'wgpu v30.0.1')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-202 review. Every wgpu crate is refused by name in "
+                     "the decode walk, not only wgpu itself, so a renderer "
+                     "dependency cannot arrive through wgpu-core or "
+                     "wgpu-types."),
+            Probe(
+                "decode-graph.nested-worker-feature", None,
+                python_snippet(
+                    "decode_graph_check.check_features, nested worker",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['extras'] = ['decode-worker']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "feature extras enables decode-worker from outside its route",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-202 review. A feature that names a worker feature "
+                     "enables that worker's codec and parser edges from "
+                     "outside both routes, so it is refused at the "
+                     "manifest. The mutated manifest is the tree's own with "
+                     "one feature added, and the control is the tree's."),
+            Probe(
+                "decode-graph.foreign-feature-codec-edge", None,
+                python_snippet(
+                    "decode_graph_check.check_features, foreign codec feature",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = {'features': {\n"
+                    "    'default': ['render-worker'],\n"
+                    "    'decode-worker': ['dep:ocelli-dicom', 'dep:ocelli-codec',\n"
+                    "                      'dep:ocelli-pixel', 'ocelli-codec/image'],\n"
+                    "    'render-worker': ['dep:ocelli-render',\n"
+                    "                      'dep:ocelli-viewport', 'dep:wgpu'],\n"
+                    "    'video-worker': ['render-worker',\n"
+                    "                     'dep:ocelli-codec',\n"
+                    "                     'dep:ocelli-pixel'],\n"
+                    "    'extras': ['dep:ocelli-codec'],\n"
+                    "}}\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "feature extras names ocelli-codec outside the video route",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-241, review pass R6. A feature outside the video "
+                     "route naming the demuxer is refused at the manifest, "
+                     "because under the declaration's own default-features "
+                     "off it is graph-identical to the video route's edge "
+                     "and no resolved walk can see it."),
+            Probe(
+                "decode-graph.dicom-outside-video-route", None,
+                python_snippet(
+                    "decode_graph_check.check_features, dicom foreign edge",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['extras'] = ['dep:ocelli-dicom']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "feature extras names ocelli-dicom outside the video route",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-241, local Part 10 slice. The parser edge is "
+                     "video-worker only, and the scan the demuxer's edge "
+                     "already had covers the parser's direct form the same "
+                     "way, so a second feature cannot re-link it."),
+            Probe(
+                "decode-graph.weak-dicom-feature", None,
+                python_snippet(
+                    "decode_graph_check.check_features, weak dicom feature",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['extras'] = ['ocelli-dicom?/serde']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "feature extras names ocelli-dicom outside the video route",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-241, local Part 10 slice. The weak form widens the "
+                     "parser only when the video route already enabled it, "
+                     "so the manifest scan is where it is refused, the "
+                     "demuxer's weak form's own pattern."),
+            Probe(
+                "decode-graph.weak-codec-feature", None,
+                python_snippet(
+                    "decode_graph_check.check_features, weak codec feature",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['extras'] = ['ocelli-codec?/image']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "feature extras names ocelli-codec outside the video route",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-241, phase 2 pass 2 nitpick. The weak form "
+                     "`ocelli-codec?/image` adds the image decoders to the "
+                     "demuxer only when the video route enables it, so no "
+                     "single-feature walk sees it and the manifest refuses "
+                     "it. The mutated manifest is the tree's own with one "
+                     "feature added, and the control is the tree's."),
+            Probe(
+                "decode-graph.decode-worker-renderer", None,
+                python_snippet(
+                    "decode_graph_check.classify_graph, renderer",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_graph(0, 'ocelli-codec v0.1.0\\n"
+                    "ocelli-render v0.1.0', 0, "
+                    "'wgpu v30.0.1\\nocelli-render v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "decode-worker still links ocelli-render",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_graph, pinned codec",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_graph(0, 'ocelli-codec v0.1.0', 0, "
+                    "'wgpu v30.0.1')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-202. The decode graph now carries the codec crate "
+                     "for the image decoders, and still never the "
+                     "renderer, so ocelli-render in a decode tree is "
+                     "refused by name. The control is the codec alone, "
+                     "which the pinned set admits."),
             Probe(
                 "decode-graph.wasm-opt-absent", None,
                 python_snippet(
@@ -12792,11 +14183,15 @@ GUARDS: tuple[Guard, ...] = (
         id="corpus",
         file="scripts/corpus_check.py",
         gate="corpus",
-        spec="`corpus/README.md` and HLD section 25.1's two tolerance classes",
+        spec="`corpus/README.md` and HLD section 25.1's two tolerance "
+             "classes, and F-242's video row metadata audit",
         refuses="A manifest row whose file is absent or carries a different "
                 "digest, a row with an unrecorded licence, a malformed "
                 "manifest, and a corpus that stops covering a transfer syntax "
-                "the codec registry claims.",
+                "the codec registry claims. F-242 adds two video metadata "
+                "refusals: a mono8 category whose pixel module does not "
+                "match it, and a monochrome picture under a stream syntax "
+                "that is not one of the four MPEG-2 video syntaxes.",
         claims=("*",),
         probes=(
             Probe("corpus.digest-mismatch", _corpus_digest_mismatch,
@@ -12814,9 +14209,28 @@ GUARDS: tuple[Guard, ...] = (
                          "--manifest-only"),
                   "cannot be redistributed or cited",
                   note="Runbook probe 12."),
+            Probe("corpus.video-row-missing", _drop_a_video_manifest_row,
+                  script("python3", "scripts/corpus_check.py", "--coverage"),
+                  "missing required video codec/container case",
+                  note="The F-241 stream cases are required manifest rows, "
+                       "not optional ones. The probe drops the first video "
+                       "row and leaves every image coverage condition "
+                       "satisfied, so the refusal that fires names the "
+                       "video case and not a registry hole. The control is "
+                       "the same invocation over the tracked manifest."),
+            Probe("corpus.video-category-disagrees",
+                  _unmark_one_video_row_as_video,
+                  script("python3", "scripts/corpus_check.py", "--coverage"),
+                  "video category and stream transfer syntax disagree",
+                  note="A stream syntax row whose category loses the video "
+                       "token disagrees with itself. The probe strips one "
+                       "token and the control is the same invocation over "
+                       "the tracked manifest."),
         ),
         covered_by=("scripts/tests/test_corpus_check.py "
-                    "(run by the `corpus-tests` gate)",),
+                    "(run by the `corpus-tests` gate)",
+                    "scripts/tests/test_video_corpus.py "
+                    "(run by the `corpus-tests` gate)"),
         limit="The count moved from 43 to 46 with F-229's three decode-digest "
               "refusals for a known syntax that has no decoder: a `.111` row "
               "routed to a decoder, a `.111` row carrying a decode digest, and "
@@ -12825,7 +14239,23 @@ GUARDS: tuple[Guard, ...] = (
               "`scripts/tests/test_corpus_check.py` rather than by a sandbox "
               "probe, because the function imports "
               "the DICOM tooling and the corpus, neither of which a probe "
-              "sandbox carries.",
+              "sandbox carries. F-241 added three video refusals: a missing "
+              "required stream case and a category that disagrees with a "
+              "stream syntax, both probed here through `--coverage`, and a "
+              "Part 10 whose pixel declarations do not match its stream "
+              "syntax, which needs pydicom and the file itself and is covered "
+              "by `test_metadata_audit_rejects_wrong_video_depth_and_ordinary_"
+              "partial420` in `scripts/tests/test_video_corpus.py`. F-242's "
+              "two video metadata refusals moved the count from 49 to 51, "
+              "and neither carries a probe here: a mono8 category whose "
+              "pixel module does not match it, driven by "
+              "`test_the_mono8_check_bites_on_bits_allocated`, and a "
+              "monochrome picture under a stream syntax that is not one of "
+              "the four MPEG-2 video syntaxes, driven by "
+              "`test_metadata_audit_refuses_mono2_outside_mpeg2_and_under_a_"
+              "colour_claim`, both in `scripts/tests/test_video_corpus.py`, "
+              "which writes the instance and reads it back with pydicom "
+              "exactly as the Part 10 refusal above needs.",
     ),
     Guard(
         id="corpus-tests",
@@ -12885,7 +14315,11 @@ GUARDS: tuple[Guard, ...] = (
                 "a `--case` naming a case the generator does not have.",
         claims=("*",),
         covered_by=("scripts/tests/test_corpus_synth.py "
-                    "(run by the `corpus-tests` gate)",),
+                    "(run by the `corpus-tests` gate)",
+                    "scripts/tests/test_video_synth.py "
+                    "(run by the `corpus-tests` gate)",
+                    "scripts/tests/test_video_corpus.py "
+                    "(run by the `corpus-tests` gate)"),
         limit="The sixth refusal site is F-030's `--case` selector rejecting "
               "an unknown case name, and it is covered by "
               "`CaseSelector::test_an_unknown_case_is_refused_and_names_the_"
@@ -12915,7 +14349,522 @@ GUARDS: tuple[Guard, ...] = (
               "and incompatible-CLI-mode refusals, covered by "
               "`ControlledColourComparisonFixtures`. The ICC slot assertion "
               "is an internal invariant of the own gamma1 profile and is "
-              "checked by the independent tag/curve fixture test.",
+              "checked by the independent tag/curve fixture test. "
+              "F-241 adds four video sites. Two are `write_video_instance`'s "
+              "fragment-shape refusals, an unsupported fragment count and an "
+              "empty or odd fragment. The import reason above keeps a probe "
+              "from reaching them, and no unit test drives them either: "
+              "every test builds a valid case, so both refusals are watched "
+              "by nothing. One is `write_benchmark_video`'s "
+              "isolation refusal, covered by "
+              "`BenchmarkWriterCompositionTests."
+              "test_unrelated_input_is_refused_before_generator_acquisition` "
+              "in `scripts/tests/test_video_synth.py`. The fourth is the "
+              "`video_manifest_rows` return, which builds the manifest rows "
+              "and is caught by the scan's return-list shape rather than "
+              "being a refusal of its own.",
+    ),
+    Guard(
+        id="video-synth",
+        file="scripts/video_synth.py",
+        gate="corpus-tests",
+        spec="F-241 AC10 and AC23, the synthetic identity clip and its "
+             "independent decoded gold, and F-242's MPEG-2 interlace, "
+             "field-picture and field-DCT fixture evidence",
+        refuses="A fixture generator argument outside the recorded identity "
+                "format: a marker code outside an unsigned sixteen-bit "
+                "integer, dimensions below the 64 by 64 marker grid or with "
+                "an odd side, a depth other than eight or ten, a decoded "
+                "ten-bit word that is not right aligned, an identity reader "
+                "called on anything but the exact visible luma plane, and a "
+                "synthetic codec or depth the host encoder has no command "
+                "for, and a host encode, decode or ffprobe run that fails, "
+                "returns a short, extra or identity-divergent picture, or "
+                "probes a clip whose codec, profile, grid, rate, container "
+                "or random-access positions differ from its case. F-242's "
+                "MPEG-2 evidence adds a fixture scan that is neither an "
+                "interlaced scan nor absent, a field-picture rewrite whose "
+                "value exceeds its field or which finds no picture coding "
+                "extension, a picture that is not intra or not coded as a "
+                "frame, frame_pred_frame_dct 0 or concealment_motion_vectors "
+                "1, an interlace probe that finds no picture coding "
+                "extension or no sequence extension, an interlaced clip that "
+                "carries progressive_sequence 1, a field picture, a picture "
+                "that is not top field first or a field picture that does "
+                "not alternate top and bottom fields, a group header with "
+                "marker_bit or closed_gop 0, a field-DCT macroblock the "
+                "probe cannot read or an interlaced frame clip with no "
+                "measured field-DCT macroblock, a synthetic photometric "
+                "outside the supported set and a MONOCHROME2 photometric "
+                "outside the four MPEG-2 video syntaxes, a program stream "
+                "with no MPEG-2 pack header, and a decoded interlaced field "
+                "parity that differs from the source levels. Every refusal "
+                "in both sets is driven by the sentence tables in "
+                "`scripts/tests/test_video_synth.py`.",
+        claims=("*",),
+        probes=(
+            Probe("video-synth.identity-domain",
+                  None,
+                  _python_guard_call(
+                      "video-synth marker code outside sixteen bits",
+                      _VIDEO_SYNTH_SETUP,
+                      "video.raw_frame(70000, 64, 64)",
+                      "identity must be an unsigned sixteen-bit integer"),
+                  "identity must be an unsigned sixteen-bit integer",
+                  control=_VIDEO_SYNTH_HEALTHY,
+                  level=1,
+                  note="The marker is the frame's embedded code, so a code "
+                       "the format cannot carry would encode a frame no "
+                       "reader can decode back."),
+            Probe("video-synth.marker-grid",
+                  None,
+                  _python_guard_call(
+                      "video-synth dimensions below the marker grid",
+                      _VIDEO_SYNTH_SETUP,
+                      "video.raw_frame(0, 62, 64)",
+                      "fixture requires even dimensions"),
+                  "fixture requires even dimensions",
+                  control=_VIDEO_SYNTH_HEALTHY,
+                  level=1,
+                  note="Sixty-two is even, so the refusal is the size half "
+                       "and not the parity half: the eight marker blocks "
+                       "need the full 64 by 64 picture. The fragment is "
+                       "deliberately shorter than the raised sentence, whose "
+                       "tail spells `at least64` without a space, so fixing "
+                       "that typo does not turn this probe red."),
+            Probe("video-synth.depth-domain",
+                  None,
+                  _python_guard_call(
+                      "video-synth depth outside eight or ten",
+                      _VIDEO_SYNTH_SETUP,
+                      "video.raw_frame(0, 64, 64, 12)",
+                      "fixture depth must be eight or ten"),
+                  "fixture depth must be eight or ten",
+                  control=_VIDEO_SYNTH_HEALTHY,
+                  level=1,
+                  note="The depth refusals stand at three call sites: the "
+                       "generator, the identity reader and the decoder "
+                       "command, each probed separately below, because a "
+                       "depth the fixtures never record has no "
+                       "right-alignment contract."),
+            Probe("video-synth.reader-depth-domain",
+                  None,
+                  _python_guard_call(
+                      "identity reader over a depth outside eight or ten",
+                      _VIDEO_SYNTH_SETUP,
+                      "video.identity_from_luma("
+                      "b'\\xff' * 8192, 64, 64, 12)",
+                      "fixture depth must be eight or ten"),
+                  "fixture depth must be eight or ten",
+                  control=_VIDEO_SYNTH_HEALTHY,
+                  level=1,
+                  note="The reader's own depth check stands before its plane "
+                       "check. With it deleted, a depth outside eight or ten "
+                       "reads as one byte per sample, so this 8192-byte "
+                       "plane is refused by the plane check instead, a "
+                       "different refusal that still turns the probe."),
+            Probe("video-synth.decoder-depth-domain",
+                  None,
+                  _python_guard_call(
+                      "decoder command for a depth outside eight or ten",
+                      _VIDEO_SYNTH_SETUP,
+                      "video.decoder_command(Path('probe.bin'), 12)",
+                      "fixture depth must be eight or ten"),
+                  "fixture depth must be eight or ten",
+                  control=_VIDEO_SYNTH_HEALTHY,
+                  level=1,
+                  note="A decode command for an unrecorded depth would ask "
+                       "ffmpeg for a pixel format no case definition "
+                       "declares, and the gold would be built from whatever "
+                       "came back."),
+            Probe("video-synth.ten-bit-alignment",
+                  None,
+                  _python_guard_call(
+                      "video-synth non-right-aligned ten-bit words",
+                      _VIDEO_SYNTH_SETUP,
+                      "video.identity_from_luma("
+                      "b'\\xff' * 8192, 64, 64, 10)",
+                      "fixture decoder returned non-right-aligned ten-bit "
+                      "words"),
+                  "fixture decoder returned non-right-aligned ten-bit words",
+                  control=_VIDEO_SYNTH_HEALTHY,
+                  level=1,
+                  note="PS3.5 8.2.11 puts ten-bit values right aligned in "
+                       "sixteen-bit containers. A 0xFFFF word is a left "
+                       "aligned or padded plane, and reading it as identity "
+                       "would decode pixel padding as marker code."),
+            Probe("video-synth.luma-plane",
+                  None,
+                  _python_guard_call(
+                      "video-synth identity reader on the wrong plane",
+                      _VIDEO_SYNTH_SETUP,
+                      "video.identity_from_luma(b'', 64, 64)",
+                      "identity reader requires the exact visible luma "
+                      "plane"),
+                  "identity reader requires the exact visible luma plane",
+                  control=_VIDEO_SYNTH_HEALTHY,
+                  level=1,
+                  note="The reader is the independent check on every "
+                       "decoded frame, so a plane it cannot bind to the "
+                       "declared grid must refuse rather than read a "
+                       "shifted marker."),
+            Probe("video-synth.codec-depth",
+                  None,
+                  _python_guard_call(
+                      "video-synth unsupported synthetic codec",
+                      _VIDEO_SYNTH_SETUP,
+                      "video.corpus_encoder_command("
+                      "dict(video.VIDEO_CASES[0], codec='av1'), "
+                      "Path('probe.bin'))",
+                      "unsupported synthetic codec/depth"),
+                  "unsupported synthetic codec/depth",
+                  control=_VIDEO_SYNTH_HEALTHY,
+                  level=1,
+                  note="The host encoder commands are per codec and depth, "
+                       "and an unconfigured pair would otherwise encode a "
+                       "clip no case definition describes."),
+            Probe("video-synth.corpus-stream",
+                  None,
+                  _python_guard_call(
+                      'corpus ffprobe reply with the wrong profile',
+                      _VIDEO_SYNTH_FFPROBE_SETUP,
+                      "corpus(streams=[dict(corpus_stream, profile='Main')])",
+                      'actual corpus codec/profile/depth/grid/rate differs'),
+                  'actual corpus codec/profile/depth/grid/rate differs',
+                  control=_VIDEO_SYNTH_FFPROBE_HEALTHY,
+                  level=1,
+                  note="The corpus clip must be the codec, profile, depth, grid and "
+                       "rate its case names, or the case describes a "
+                       "stream the corpus does not hold."),
+            Probe("video-synth.corpus-pictures",
+                  None,
+                  _python_guard_call(
+                      'corpus ffprobe reply one picture short',
+                      _VIDEO_SYNTH_FFPROBE_SETUP,
+                      'corpus(frames=corpus_frames[:-1])',
+                      'actual corpus picture count differs'),
+                  'actual corpus picture count differs',
+                  control=_VIDEO_SYNTH_FFPROBE_HEALTHY,
+                  level=1,
+                  note="Fifty-nine pictures still key at every group start, so "
+                       "with the count check deleted the reply is "
+                       "accepted and the probe turns green."),
+            Probe("video-synth.corpus-random-access",
+                  None,
+                  _python_guard_call(
+                      'corpus ffprobe reply with every picture keyed',
+                      _VIDEO_SYNTH_FFPROBE_SETUP,
+                      "corpus(frames=[{'key_frame': 1}] * case['frames'])",
+                      'actual corpus random access positions differ'),
+                  'actual corpus random access positions differ',
+                  control=_VIDEO_SYNTH_FFPROBE_HEALTHY,
+                  level=1,
+                  note="Every picture keyed is a valid picture list with the "
+                       "wrong random-access table, which is the one fact "
+                       "this check holds against the group of pictures."),
+            Probe("video-synth.corpus-container",
+                  None,
+                  _python_guard_call(
+                      'corpus ffprobe reply naming another container',
+                      _VIDEO_SYNTH_FFPROBE_SETUP,
+                      "corpus(name='mpegts')",
+                      'actual corpus container differs'),
+                  'actual corpus container differs',
+                  control=_VIDEO_SYNTH_FFPROBE_HEALTHY,
+                  level=1,
+                  note="A transport stream in an MP4 case is a different "
+                       "container syntax under the same transfer syntax "
+                       "label."),
+            Probe("video-synth.fixture-stream",
+                  None,
+                  _python_guard_call(
+                      'fixture ffprobe reply with two video streams',
+                      _VIDEO_SYNTH_FFPROBE_SETUP,
+                      'fixture(streams=[hd_stream, hd_stream])',
+                      'fixture probe has no unique video stream and frame list'),
+                  'fixture probe has no unique video stream and frame list',
+                  control=_VIDEO_SYNTH_FFPROBE_HEALTHY,
+                  level=1,
+                  note="Two copies of the healthy stream pass every later check, "
+                       "so with the uniqueness check deleted the reply is "
+                       "accepted and the probe turns green."),
+            Probe("video-synth.fixture-frame-count",
+                  None,
+                  _python_guard_call(
+                      'fixture ffprobe reply one frame short',
+                      _VIDEO_SYNTH_FFPROBE_SETUP,
+                      'fixture(frames=hd_frames[:-1])',
+                      'actual fixture frame count or key-frame facts differ'),
+                  'actual fixture frame count or key-frame facts differ',
+                  control=_VIDEO_SYNTH_FFPROBE_HEALTHY,
+                  level=1,
+                  note="Two hundred and ninety-nine frames still key at every "
+                       "group start, so the frame count is the only check "
+                       "this reply fails."),
+        ),
+        covered_by=("scripts/tests/test_video_synth.py "
+                    "(run by the `corpus-tests` gate)",),
+        limit="Both ffprobe readers take their reply from one "
+              "`subprocess.run` call, so the six `corpus-*` and `fixture-*` "
+              "probes here patch that call with a served JSON reply, as "
+              "`ActualProbeTests` in `scripts/tests/test_video_synth.py` "
+              "does, and no host process runs. They drive "
+              "`probe_corpus_clip`'s four audit refusals and `probe_clip`'s "
+              "no-unique-stream and frame-count refusals. `ActualProbeTests` "
+              "drives `probe_clip`'s stream-facts and random-access "
+              "refusals, and `DecodedGoldTests` drives the decoded plane's "
+              "wrong identity, short picture, extra picture and host decoder "
+              "failure refusals through a patched `subprocess.Popen`. No "
+              "standing test or probe drives the two host encoder failure "
+              "refusals, in `generate_corpus_clip` and `generate`, which a "
+              "patched `Popen` could reach the same way but nothing does "
+              "today. The two `encoder_command` and `decoder_command` sites "
+              "the scan reports as return lists are command builders, not "
+              "refusals of their own. F-242's twenty-four MPEG-2 refusals "
+              "moved the count from 22 to 46, and none of them carries a "
+              "probe here: each is driven by the by-name sentence tables in "
+              "`scripts/tests/test_video_synth.py`, from "
+              "`FieldPictureRewriteTests`, `InterlaceSourceTests`, "
+              "`InterlaceReadbackTests` and `FieldDctProbeTests` to the "
+              "pack-marker cases in `CorpusProbeTests` and the field-parity "
+              "cases in `DecodedGoldTests`, fed hand-made header dicts and "
+              "miniature streams, so the entry claims them through `\"*\"` "
+              "with no probe of its own.",
+    ),
+    Guard(
+        id="video-corpus-audit",
+        file="scripts/video_corpus_audit.py",
+        gate="corpus-tests",
+        spec="F-241, the synthetic stream audit and the native producer "
+             "contract",
+        refuses="A synthetic stream audit that could report a case without "
+                "its evidence: native facts whose schema, case identity, "
+                "expected fields, coded grid, presentation table, canonical "
+                "timestamps, PTS intervals, random-access positions or codec "
+                "configuration differ from the case, or that exceed their "
+                "bound, a stream gold record whose schema, digests, tool "
+                "versions, encoder command, decoder command or source "
+                "picture digest differ from the case definition, a Part 10 "
+                "file whose size or digest differs from its manifest row or "
+                "whose encoded clip or stream identity differs from the "
+                "gold, an extraction whose stream digest, facts bound or "
+                "independent decode differ from the gold, a native "
+                "conformance refusal control that the producer accepted, "
+                "and a native producer that cannot be resolved to one built "
+                "executable. F-242 added one refusal: elementary and program "
+                "stream facts that carry a timescale, or whose presentation "
+                "positions differ from the sample order. It needs no probe "
+                "of its own, because "
+                "`test_program_stream_facts_carry_no_timescale_and_only_positions` "
+                "in `scripts/tests/test_video_corpus.py` drives it by name "
+                "with a fabricated timescale and a rotated position table.",
+        claims=("*",),
+        probes=(
+            Probe("video-corpus-audit.gold-schema",
+                  None,
+                  _python_guard_call(
+                      "stream gold record without its schema",
+                      _AUDIT_GOLD_SETUP,
+                      "validate_gold({}, case)",
+                      "stream gold schema differs"),
+                  "stream gold schema differs",
+                  control=_AUDIT_GOLD_HEALTHY,
+                  level=1,
+                  note="The gold record is the producer's own audit, so a "
+                       "record missing a field would leave that fact "
+                       "unasserted while the audit reported the case "
+                       "checked."),
+            Probe("video-corpus-audit.gold-digest",
+                  None,
+                  _python_guard_call(
+                      "stream gold record with a malformed digest",
+                      _AUDIT_GOLD_SETUP +
+                      "gold['clip_sha256'] = 'zz'\n",
+                      "validate_gold(gold, case)",
+                      "stream gold digest is malformed"),
+                  "stream gold digest is malformed",
+                  control=_AUDIT_GOLD_HEALTHY,
+                  level=1,
+                  note="Every digest field must be a sha256 hex digest, "
+                       "because the audit binds the extracted stream and the "
+                       "Part 10 file to the record through them."),
+            Probe("video-corpus-audit.facts-schema",
+                  None,
+                  _python_guard_call(
+                      "native facts record without its schema",
+                      _AUDIT_FACTS_SETUP,
+                      "validate_native(\n"
+                      "    {key: value for key, value in facts.items()\n"
+                      "     if key != 'codecString'},\n"
+                      "    case, 'a' * 64, 'b' * 64)",
+                      "native video facts schema differs"),
+                  "native video facts schema differs",
+                  control=_AUDIT_FACTS_HEALTHY,
+                  level=1,
+                  note="The native facts are the built producer's output "
+                       "contract. A record with a field missing is not a "
+                       "version of it, and accepting one would let the "
+                       "audit report a producer whose shape drifted."),
+            Probe("video-corpus-audit.facts-timestamps",
+                  None,
+                  _python_guard_call(
+                      "native facts with a non-canonical timestamp",
+                      _AUDIT_FACTS_SETUP,
+                      "validate_native(\n"
+                      "    dict(facts, pts=['00'] + pts[1:]),\n"
+                      "    case, 'a' * 64, 'b' * 64)",
+                      "native presentation timestamp is not canonical i64"),
+                  "native presentation timestamp is not canonical i64",
+                  control=_AUDIT_FACTS_HEALTHY,
+                  level=1,
+                  note="The PTS table is read back as canonical i64 text so "
+                       "the interval check multiplies what the producer "
+                       "wrote, not a permissive reparsing of it."),
+            Probe("video-corpus-audit.facts-coded-grid",
+                  None,
+                  _python_guard_call(
+                      'native facts whose coded grid is below the visible grid',
+                      _AUDIT_FACTS_SETUP,
+                      "validate_native(dict(facts, codedSize={'width': 32, 'height': case['height']}), case, 'a' * 64, 'b' * 64)",
+                      'native coded grid is smaller than its visible grid'),
+                  'native coded grid is smaller than its visible grid',
+                  control=_AUDIT_FACTS_HEALTHY,
+                  level=1,
+                  note="A coded grid narrower than the visible one cannot carry "
+                       "the declared picture, so the producer that reported it "
+                       "cropped or padded something the audit never saw."),
+            Probe("video-corpus-audit.facts-presentation-table",
+                  None,
+                  _python_guard_call(
+                      'native facts one presentation time short',
+                      _AUDIT_FACTS_SETUP,
+                      "validate_native(dict(facts, pts=pts[:-1]), case, 'a' * 64, 'b' * 64)",
+                      'native presentation table differs'),
+                  'native presentation table differs',
+                  control=_AUDIT_FACTS_HEALTHY,
+                  level=1,
+                  note="Fifty-nine canonical times at the healthy interval pass "
+                       "every later check, so the table length is the only fact "
+                       "this record gets wrong."),
+            Probe("video-corpus-audit.facts-elementary-pts",
+                  None,
+                  _python_guard_call(
+                      'elementary stream facts carrying a timescale',
+                      _AUDIT_ES_FACTS_SETUP,
+                      "validate_native(dict(es_facts, timescale=es['rate']), es, 'a' * 64, 'b' * 64)",
+                      'elementary stream has fabricated presentation times'),
+                  'elementary stream has fabricated presentation times',
+                  control=_AUDIT_ES_FACTS_HEALTHY,
+                  level=1,
+                  note="An MPEG-2 elementary stream has no container clock, so a "
+                       "timescale in its facts is a number the producer made up. "
+                       "The control is the same elementary stream case with none."),
+            Probe("video-corpus-audit.facts-random-access",
+                  None,
+                  _python_guard_call(
+                      'native facts with one random-access position',
+                      _AUDIT_FACTS_SETUP,
+                      "validate_native(dict(facts, randomAccess=[0]), case, 'a' * 64, 'b' * 64)",
+                      'native random access positions differ'),
+                  'native random access positions differ',
+                  control=_AUDIT_FACTS_HEALTHY,
+                  level=1,
+                  note="Seeking binds to the random-access table, so a table that "
+                       "lost a group start would seek to a picture that cannot be "
+                       "decoded alone."),
+            Probe("video-corpus-audit.facts-mpeg2-registration",
+                  None,
+                  _python_guard_call(
+                      'elementary stream facts carrying a WebCodecs string',
+                      _AUDIT_ES_FACTS_SETUP,
+                      "validate_native(dict(es_facts, codecString='avc1.640029'), es, 'a' * 64, 'b' * 64)",
+                      'MPEG-2 has an invented WebCodecs registration'),
+                  'MPEG-2 has an invented WebCodecs registration',
+                  control=_AUDIT_ES_FACTS_HEALTHY,
+                  level=1,
+                  note="WebCodecs registers no MPEG-2 codec string, so one in the "
+                       "facts names a decoder path that does not exist."),
+            Probe("video-corpus-audit.facts-codec-configuration",
+                  None,
+                  _python_guard_call(
+                      'native H.264 facts with an HEVC codec string',
+                      _AUDIT_FACTS_SETUP,
+                      "validate_native(dict(facts, codecString='hev1.1.6.L93.B0'), case, 'a' * 64, 'b' * 64)",
+                      'native codec configuration differs'),
+                  'native codec configuration differs',
+                  control=_AUDIT_FACTS_HEALTHY,
+                  level=1,
+                  note="The codec string selects the browser decoder, so an HEVC "
+                       "string on an H.264 case would configure the wrong one."),
+            Probe("video-corpus-audit.gold-encoder-command",
+                  None,
+                  _python_guard_call(
+                      'stream gold record whose encoder command lost its tool',
+                      _AUDIT_GOLD_SETUP,
+                      "validate_gold(dict(gold, encoder_argv=gold['encoder_argv'][1:]), case)",
+                      'stream gold encoder command differs'),
+                  'stream gold encoder command differs',
+                  control=_AUDIT_GOLD_HEALTHY,
+                  level=1,
+                  note="The record keeps its last argument, the clip path, so "
+                       "the decoder command still binds to it and the encoder "
+                       "comparison is the only check this record fails."),
+            Probe("video-corpus-audit.gold-decoder-command",
+                  None,
+                  _python_guard_call(
+                      'stream gold record whose decoder command gained an argument',
+                      _AUDIT_GOLD_SETUP,
+                      "validate_gold(dict(gold, decoder_argv=gold['decoder_argv'] + ['-labelled']), case)",
+                      'stream gold native-depth decoder command differs'),
+                  'stream gold native-depth decoder command differs',
+                  control=_AUDIT_GOLD_HEALTHY,
+                  level=1,
+                  note="The command still names the clip after `-i`, so it passes "
+                       "the absent-command check and differs only from the "
+                       "native-depth command the generator would run."),
+        ),
+        covered_by=("scripts/tests/test_video_corpus.py "
+                    "(run by the `corpus-tests` gate)",),
+        limit="Everything that needs the built producer or ffmpeg has no "
+              "probe: the floor sandbox carries neither a release build of "
+              "the `video_corpus` example nor the host tools. Of those "
+              "refusals the unit suite drives a subset: "
+              "`NativeArtifactProvenance` in `scripts/tests/test_video_"
+              "corpus.py` covers `resolve_native_producer` with mocked host "
+              "processes. The two validators are pure functions and need "
+              "neither: `GoldProvenance` and `ClosedNativeFacts` drive seven "
+              "of their seventeen refusals, and the twelve level-1 probes "
+              "here drive the two schema refusals, the digest refusal, the "
+              "canonical-timestamp refusal and the eight the tests leave, "
+              "the coded grid, presentation table, "
+              "fabricated elementary times, random access, MPEG-2 "
+              "registration, codec configuration, encoder command and "
+              "native-depth decoder command. The extraction "
+              "loop's eight refusals and the native refusal controls have no "
+              "standing test: `audit_video_rows` is only ever mocked and "
+              "`native_refusal_controls` is never called. The whole audit "
+              "runs in the CI video job over real synthetic cases, which "
+              "exercises the accepting path only.",
+    ),
+    Guard(
+        id="video-browser-fixtures",
+        file="scripts/video_browser_fixtures.py",
+        gate="-",
+        spec="F-241, the synthetic negative browser fixtures",
+        refuses="A synthetic fixture run whose source Part 10 container does "
+                "not carry exactly one nclx description to rewrite.",
+        claims=("*",),
+        kind="not-a-guard",
+        owner="F-241",
+        reason="A fixture generator the `bin/ocelli.sh` gate set never "
+               "invokes. `.github/workflows/ci.yml`'s video functional job "
+               "runs it as a step, `uv run scripts/video_browser_fixtures.py`, "
+               "beside the browser tests that consume the negative fixtures "
+               "it writes, so a lost nclx description fails that job rather "
+               "than any gate this census counts. Its module imports "
+               "`corpus_synth` at module scope, which imports pydicom and "
+               "numpy, so a probe sandbox built from `git ls-files` cannot "
+               "import it either.",
     ),
 
     # -- the cross-target proof and the packages ---------------------------
@@ -15646,7 +17595,26 @@ GUARDS: tuple[Guard, ...] = (
               "The positive traversal probes also require the real guard's "
               "baseline plus exactly one followed path, and their negative "
               "companions require the planted file's group allow to refuse. "
-              "DocProbeHarnessPreconditions covers harness preconditions only: _write_docs_fixture refusing an unknown fault and _run_docs_gate rejecting a zero-output no-op transport that reports success without rendered docs.",
+              "DocProbeHarnessPreconditions covers harness preconditions only: _write_docs_fixture refusing an unknown fault and _run_docs_gate rejecting a zero-output no-op transport that reports success without rendered docs. "
+              "F-241's video entries grew this file from 92 recorded sites "
+              "to 104. All twelve are probe-builder payload text the scan "
+              "cannot tell from a refusal: nine labelled healthy-state "
+              "`new Error` throws in the node controls, one in the run.mjs "
+              "video-mode control, and two `SandboxError` refusals in the "
+              "manifest probe builders that fire when the sandbox carries "
+              "no video row to mutate. None of them is repository policy. "
+              "The ten labelled-control throws are exercised by the probe "
+              "or control that carries them, and the two `SandboxError` "
+              "refusals fire only when a manifest probe builder finds no "
+              "video row to mutate, which never happens in a healthy "
+              "sandbox, so no probe exercises them. "
+              "F-242's AC19 grew it to 105. The one new site is the "
+              "`AssertionError` in `_read_blocked_row`, raised when the "
+              "policy table loses the read-blocked MPEG-2 decoder or FFmpeg "
+              "row a provenance probe reads. It fails the probes built from "
+              "that row closed, through the harness's builder-error path, "
+              "and no probe exercises it, because the healthy sandbox "
+              "carries both rows.",
     ),
     Guard(
         id="event-catalogue",
@@ -15938,10 +17906,54 @@ GUARDS: tuple[Guard, ...] = (
         refuses="An argument the harness does not accept, and a runner for a "
                 "subject whose story is not in progress or done.",
         claims=("*",),
-        covered_by=("tools/bench/tests/run_test.mjs (run by the `bench` gate)",),
+        covered_by=("tools/bench/tests/run_test.mjs (run by the `bench` gate)",
+                    "tools/bench/tests/comparison_video_test.mjs (run by the "
+                    "`bench` gate)"),
+        probes=(
+            Probe(
+                "bench.runner.video-mode-needs-video-dir",
+                None,
+                _node_guard_call(
+                    "run.mjs --video without a fixture root",
+                    "delete process.env.OCELLI_VIDEO_DIR;\n"
+                    "const { parseArgs } = await import("
+                    "'./tools/bench/run.mjs');\n",
+                    "parseArgs(['--compare-cornerstone', '--video'])",
+                    "needs --video-dir"),
+                "needs --video-dir",
+                control=_RUN_VIDEO_HEALTHY,
+                level=1,
+                note="The video mode's fixture root is the corpus producer's "
+                     "benchmark-video output, so a video comparison without "
+                     "one has no input at all. The control deletes "
+                     "OCELLI_VIDEO_DIR too, so the two runs differ only in "
+                     "the flag."),
+            Probe(
+                "bench.runner.video-mode-refuses-image-options",
+                None,
+                _node_guard_call(
+                    "run.mjs --video with an image comparison option",
+                    "delete process.env.OCELLI_VIDEO_DIR;\n"
+                    "const { parseArgs } = await import("
+                    "'./tools/bench/run.mjs');\n",
+                    "parseArgs(['--compare-cornerstone', '--video', "
+                    "'--video-dir', '/labelled-fixtures', '--publish'])",
+                    "refuses the image and colour comparison options"),
+                "refuses the image and colour comparison options",
+                control=_RUN_VIDEO_HEALTHY,
+                level=1,
+                note="The video mode runs the corpus producer's clips and no "
+                     "image workload, so an image or colour option beside it "
+                     "names a run the mode cannot execute."),
+        ),
         limit="Five new comparison argument refusals are exercised by the "
               "comparison conflict and controlled-colour selector tests, "
-              "including publication and missing or unknown case values.",
+              "including publication and missing or unknown case values. The "
+              "video mode's own refusals, the image-options conflict, the "
+              "missing fixture root and the require-compare-cornerstone "
+              "refusal the video options joined, are driven by the two "
+              "probes here and by the video mode tests in "
+              "comparison_video_test.mjs.",
     ),
     Guard(
         id="codec.wasm-runner",
@@ -16309,18 +18321,22 @@ GUARDS: tuple[Guard, ...] = (
              "folder the page left",
         refuses="A second open after which `GET /held` still counts files or "
                 "frames of the folder left, an id of that folder that does not "
-                "answer 410, a late preview of it that is not 410 or that is "
-                "followed by a post of its file, a `pagehide` that sends "
-                "other than one forget request or one of 1 KiB or more, a "
-                "`GET /held` after it that does not count exactly the second "
-                "page's files and frames, files or frames still held after "
-                "the page navigates away, and a run in which a case was not "
-                "observed.",
+                "answer 410, a late preview of it that is neither 410 nor "
+                "the page's own net::ERR_ABORTED or that is followed by a "
+                "post of its file, a `pagehide` that sends other than one "
+                "forget request or one of 1 KiB or more, a `GET /held` after "
+                "it that does not count exactly the second page's files and "
+                "frames, files or frames still held after the page navigates "
+                "away, a post between a persisted `pagehide` and `pageshow`, "
+                "a persisted `pageshow` that does not post the shown folder "
+                "again, count it held and draw it, a restored synthetic study "
+                "that does not post every slice again under its own status "
+                "line, and a run in which a case was not observed.",
         claims=(),
         silent="The file is under examples/, which scripts/guards/discover.py "
                "does not scan, so the census finds no refusal site to claim. "
                "The refusal is `forgetProblems`, which the script prints and "
-               "exits 1 on, and the probes below drive two of its branches.",
+               "exits 1 on, and the probes below drive three of its branches.",
         probes=(
             Probe(
                 "viewer-browser.forget-left-folder",
@@ -16356,14 +18372,73 @@ GUARDS: tuple[Guard, ...] = (
                 "forget check accepted a late post of a file the page left",
                 level=1,
             ),
+            Probe(
+                "viewer-browser.forget-late-status",
+                _forget_check_accepts_any_late_status,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { forgetProblems } from "
+                    "'./examples/folder-viewer/tests/browser/forget.mjs';\n"
+                    "const problems = forgetProblems({ late: { caught: true, "
+                    "lateStatus: 'failed net::ERR_FAILED', reposts: 0 } });\n"
+                    "if (problems.some((line) => line.includes('not 410 or "
+                    "failed net::ERR_ABORTED'))) process.exit(0);\n"
+                    "console.error('forget check accepted a late preview "
+                    "that was neither 410 nor the page abort'); "
+                    "process.exit(1);",
+                ),
+                "forget check accepted a late preview that was neither 410 "
+                "nor the page abort",
+                level=1,
+                note="Operator ruling of 2026-11-20 widened the late case "
+                     "to 410 or the page's own net::ERR_ABORTED. A network "
+                     "failure of any other kind is still refused."),
+            Probe(
+                "viewer-browser.forget-synthetic-restore",
+                _forget_check_accepts_an_unlabelled_synthetic_restore,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { forgetProblems } from "
+                    "'./examples/folder-viewer/tests/browser/forget.mjs';\n"
+                    "const problems = forgetProblems({ restore: { other: 3, "
+                    "afterHide: 3, afterShow: 5, postsBetween: 0, "
+                    "reposts: 2, drew: true, folderAnswering: true, "
+                    "beaconsSeen: 2, synthetic: { slices: 12, "
+                    "reposts: 12, status: '1 series.', previewHeld: true, "
+                    "answering: true } } });\n"
+                    "if (problems.some((line) => line.includes(\"restored "
+                    "synthetic study's status read\"))) process.exit(0);\n"
+                    "console.error('forget check accepted a synthetic "
+                    "restore without its status line'); process.exit(1);",
+                ),
+                "forget check accepted a synthetic restore without its "
+                "status line",
+                level=1,
+                note="Operator ruling of 2026-11-20. A restore of the "
+                     "synthetic study goes through its own opener, so its "
+                     "status line names it as no patient again."),
         ),
         limit="The probes drive the left-folder count with the census F-216's "
-              "page gave and the late-post branch with one post. The "
-              "observation itself needs Chromium and a release build of the "
-              "viewer, which a disposable sandbox does not have, so it is "
-              "watched by the `viewer-browser` gate and its CI job. The 410, "
-              "beacon count, beacon size, held-after and not-observed "
-              "branches have no probe.",
+              "page gave, the late-post branch with one post and the "
+              "late-status branch with a failure other than the page's "
+              "own abort. The observation itself needs Chromium and a "
+              "release build of the viewer, which a disposable sandbox does "
+              "not have, so it is watched by the `viewer-browser` gate and "
+              "its CI job. The left-folder 410, beacon count, beacon size, "
+              "held-after and not-observed branches have no probe, and "
+              "the restore branches other than the synthetic status line "
+              "have none either. A pagehide that interrupts the synthetic "
+              "open before it draws is not observed. The restore's zero "
+              "posts between the events is an observation that no mutation "
+              "has driven red, because nothing asks to post in that window. "
+              "The restore case dispatches the two events itself, and a "
+              "real back/forward cache restore was not observed. The "
+              "suite's folders hold no video file, so a restored video was "
+              "observed only by a coordinator probe outside the suite, and "
+              "the checks loop's stop, ensureFile's ordering after "
+              "pagehide and the restore's new page token are observed by "
+              "no case. The pump mutation removes both arms of its stop "
+              "together, so neither arm is shown to be needed alone.",
     ),
     Guard(
         id="viewer-browser.window",
@@ -16389,7 +18464,11 @@ GUARDS: tuple[Guard, ...] = (
                 "list is held back and whose label does not give the WW and "
                 "WL it is drawn at, a multiframe step "
                 "whose process never holds every frame without the posted "
-                "bytes, and a run in which a step was not observed.",
+                "bytes, a linked numeric region copy retaining source region "
+                "provenance, an undrawable image without its named refusal "
+                "or with a region request, a region gesture using a pending "
+                "or replaced painted-image owner, and a run in which a step "
+                "was not observed.",
         claims=(),
         silent="The file is under examples/, which scripts/guards/discover.py "
                "does not scan, so the census finds no refusal site to claim. "
@@ -16418,6 +18497,31 @@ GUARDS: tuple[Guard, ...] = (
                 "window check accepted a stale grey",
                 level=1,
             ),
+            Probe(
+                "viewer-browser.window-copied-region-provenance",
+                _window_check_accepts_copied_region_provenance,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { linkedRegionDropsLabelProblems } from "
+                    "'./examples/folder-viewer/tests/browser/window.mjs';\n"
+                    "const cells = [0,1].map(at => ({ file: `ct-${at}.dcm`, "
+                    "frame: 0, corner: 'WW 840  WL -380  region', "
+                    "window: { center: -380, width: 840, fn: 'LINEAR', "
+                    "from: 'region' }, pixels: [0,255], fault: '' }));\n"
+                    "const problems = linkedRegionDropsLabelProblems({ "
+                    "linked: 'true', tuple: { file: 'synthetic-source' }, "
+                    "replies: [{ status: 200, headers: { "
+                    "'x-ocelli-file': 'synthetic-source', "
+                    "'x-ocelli-frame': '0' } }], cells });\n"
+                    "if (problems.length === 1 && "
+                    "problems[0].includes('cell1 must name its numeric manual window')) "
+                    "process.exit(0);\n"
+                    "console.error('window check accepted copied region provenance'); "
+                    "process.exit(1);",
+                ),
+                "window check accepted copied region provenance",
+                level=1,
+            ),
         ),
         limit="The probe drives the grey branch with key 5 showing key 4's "
               "grey, which is what a cache key without the file window "
@@ -16427,8 +18531,11 @@ GUARDS: tuple[Guard, ...] = (
               "its CI job. Which region leg runs depends on whether "
               "`packages/core/dist` is built, and CI does not build it, so "
               "CI observes the library sentence. The corner, fault, MR row, "
-              "region, `multiframeProblems` and `tileProblems` branches have "
-              "no probe.",
+              "original region, `multiframeProblems` and `tileProblems` "
+              "branches have no probe. The copied-region provenance probe "
+              "drives only the pure linked-region problems function, not a "
+              "browser or product mutation. Undrawable and gesture-owner "
+              "branches are covered by actual browser controls, not probes.",
     ),
     Guard(
         id="viewer-browser.changed",
@@ -16717,6 +18824,41 @@ GUARDS: tuple[Guard, ...] = (
                 "identities, failed trials, source changes, private output, "
                 "invalid publication and incomplete resource cleanup.",
         claims=("*",),
+        probes=(
+            Probe(
+                "bench.comparison-runtime.video-dir-required",
+                None,
+                _node_guard_call(
+                    "comparison --video without a fixture root",
+                    "const m = await import("
+                    "'./tools/bench/src/comparison_run.mjs');\n",
+                    "await m.runComparison({ video: true, environment: {} })",
+                    "--video needs --video-dir"),
+                "--video needs --video-dir",
+                control=script(
+                    "node", "--input-type=module", "-e",
+                    "const m = await import("
+                    "'./tools/bench/src/comparison_run.mjs');\n"
+                    "try { await m.runComparison({ environment: {} }); process.exit(0); }\n"
+                    "catch (error) {\n"
+                    "  const text = String(error.safeMessage ?? "
+                    "error.message ?? error);\n"
+                    "  if (text.includes('needs --pseudo or "
+                    "OCELLI_PSEUDO_DIR')) { console.log(text); "
+                    "process.exit(3); }\n"
+                    "  throw error;\n"
+                    "}\n"),
+                control_status=3,
+                control_expect="needs --pseudo or OCELLI_PSEUDO_DIR",
+                level=1,
+                note="A video comparison without the corpus producer's "
+                     "fixture root has no input, and executeComparison "
+                     "refuses before it acquires anything. There is no "
+                     "healthy video comparison in a sandbox, so the control "
+                     "is the DIFFERENT refusal the same route gives without "
+                     "a mode at all, declared by status and fragment like "
+                     "split_hld's."),
+        ),
         covered_by=("tools/bench/tests/comparison_run_test.mjs",
                     "tools/bench/tests/comparison_page_test.mjs"),
         limit="Permanent Node controls exercise clock origins, per-side trial "
@@ -16736,7 +18878,1033 @@ GUARDS: tuple[Guard, ...] = (
               "Installed Chromium and macOS footprint "
               "paths are exercised by equipped functional receipts and remain "
               "outside the floor. The tests do not claim every native I/O "
-              "refusal fired, and no equipped timing acceptance follows.",
+              "refusal fired, and no equipped timing acceptance follows. "
+              "The video mode's missing fixture root is probed in this "
+              "harness through the real controller, which refuses before it "
+              "acquires anything.",
+    ),
+
+    # -- the F-241 video benchmark subjects --------------------------------
+    Guard(
+        id="bench.video-metrics",
+        file="tools/bench/src/video_playback_metrics.mjs",
+        gate="bench",
+        spec="F-241 AC24, the pixel identity and the closed metric folds",
+        refuses="An identity read from anything but an opaque actual canvas "
+                "pixel or a marker without its neutral witness, a seek "
+                "definition outside a safe frame count and seed, a seek fold "
+                "without all fifty observations or with an invalid one, and "
+                "a cine fold without its full ten-second window or with an "
+                "invalid presentation row.",
+        claims=("*",),
+        probes=(
+            Probe("bench.video-metrics.opaque-pixel",
+                  None,
+                  _node_guard_call(
+                      "identity read from a translucent pixel",
+                      "const { presentedVideoIdentity: identity } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_metrics.mjs');\n",
+                      "identity(() => [0, 0, 0, 128])",
+                      "video identity needs an opaque actual canvas pixel"),
+                  "video identity needs an opaque actual canvas pixel",
+                  control=_VIDEO_METRICS_NEUTRAL_HEALTHY,
+                  level=1,
+                  note="A translucent or non-integer sample is not a canvas "
+                       "readback, and scoring one would measure the sampler "
+                       "instead of the presented frame. The control reads a "
+                       "flat neutral canvas, which decodes to a number "
+                       "without any marker."),
+            Probe("bench.video-metrics.neutral-witness",
+                  None,
+                  _node_guard_call(
+                      "identity read from an empty black canvas",
+                      "const { presentedVideoIdentity: identity } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_metrics.mjs');\n",
+                      "identity(() => [0, 0, 0, 255])",
+                      "video identity neutral patch is absent"),
+                  "video identity neutral patch is absent",
+                  control=_VIDEO_METRICS_NEUTRAL_HEALTHY,
+                  level=1,
+                  note="An empty black canvas decodes every block to "
+                       "identity 0, so the neutral witness at (48, 48) is "
+                       "what keeps a blank stage from passing as frame "
+                       "zero."),
+            Probe("bench.video-metrics.seek-definition",
+                  None,
+                  _node_guard_call(
+                      "seek battery over an empty clip",
+                      "const { videoSeekIndices: indices } = await import("
+                      "'./tools/bench/src/video_playback_metrics.mjs');\n",
+                      "indices(0)",
+                      "video seek definition is invalid"),
+                  "video seek definition is invalid",
+                  control=_VIDEO_METRICS_SEEKS_HEALTHY,
+                  level=1,
+                  note="The fixed fifty requests are reproducible from the "
+                       "frame count and the seed, and a definition outside "
+                       "the recorded domain would produce a battery nobody "
+                       "can replay."),
+            Probe("bench.video-metrics.seek-fold-count",
+                  None,
+                  _node_guard_call(
+                      "seek fold with forty-nine observations",
+                      "const { foldVideoSeeks: fold } = await import("
+                      "'./tools/bench/src/video_playback_metrics.mjs');\n"
+                      "const rows = Array.from({ length: 49 }, () => "
+                      "({ requested: 3, observed: 3, elapsed_ms: 1 }));\n",
+                      "fold(rows)",
+                      "video seeks require all fifty observations"),
+                  "video seeks require all fifty observations",
+                  control=_VIDEO_METRICS_SEEKS_HEALTHY,
+                  level=1,
+                  note="A partial battery would report a median over the "
+                       "seek requests that happened to finish."),
+            Probe("bench.video-metrics.seek-fold-rows",
+                  None,
+                  _node_guard_call(
+                      "seek fold with an invalid observation row",
+                      "const { foldVideoSeeks: fold } = await import("
+                      "'./tools/bench/src/video_playback_metrics.mjs');\n"
+                      "const rows = Array.from({ length: 50 }, () => "
+                      "({ requested: 3, observed: 3, elapsed_ms: 1 }));\n"
+                      "rows[7] = { requested: 3, observed: 3 };\n",
+                      "fold(rows)",
+                      "video seek observation is invalid"),
+                  "video seek observation is invalid",
+                  control=_VIDEO_METRICS_SEEKS_HEALTHY,
+                  level=1,
+                  note="A row without its elapsed time or its frame indices "
+                       "is not an observation, and folding one would mix a "
+                       "non-observation into the median."),
+            Probe("bench.video-metrics.cine-window",
+                  None,
+                  _node_guard_call(
+                      "cine fold over a nine-second window",
+                      "const { foldVideoCine: fold } = await import("
+                      "'./tools/bench/src/video_playback_metrics.mjs');\n"
+                      "const rows = Array.from({ length: 550 }, "
+                      "(_, at) => ({ at: at * 20, identity: at % 300 }));\n",
+                      "fold(rows, 0, 9000, 30)",
+                      "video cine needs its full ten-second observation"),
+                  "video cine needs its full ten-second observation",
+                  control=_VIDEO_METRICS_CINE_HEALTHY,
+                  level=1,
+                  note="The presented-fps figure divides by the window, so "
+                       "a short observation would publish a rate over a "
+                       "window the cine never ran."),
+            Probe("bench.video-metrics.cine-presentation-row",
+                  None,
+                  _node_guard_call(
+                      "cine fold with an invalid presentation row",
+                      "const { foldVideoCine: fold } = await import("
+                      "'./tools/bench/src/video_playback_metrics.mjs');\n"
+                      "const rows = Array.from({ length: 550 }, "
+                      "(_, at) => ({ at: at * 20, identity: at % 300 }));\n"
+                      "rows[10] = { at: 200, identity: -1 };\n",
+                      "fold(rows, 0, 11000, 30)",
+                      "video cine presentation is invalid"),
+                  "video cine presentation is invalid",
+                  control=_VIDEO_METRICS_CINE_HEALTHY,
+                  level=1,
+                  note="A presentation row with a negative or non-integer "
+                       "identity is not an observation of a presented "
+                       "frame, and folding one would count a frame the "
+                       "page never showed."),
+        ),
+        covered_by=("tools/bench/tests/video_playback_metrics_test.mjs "
+                    "(run by the `bench` gate)",),
+    ),
+    Guard(
+        id="bench.video-fixture",
+        file="tools/bench/src/video_playback_fixture.mjs",
+        gate="bench",
+        spec="F-241 AC23, the corpus producer's fixture contract",
+        refuses="A fixture command for an unknown workload or without an "
+                "output directory, and a gold record that is not valid "
+                "JSON or not an object, names a different workload, codec, "
+                "profile, container, level or encoder version, whose width, "
+                "height, frame count, rate or group of pictures differs "
+                "from the workload, carries no clip, Part 10 or plane "
+                "digest, names no probe facts or probe facts whose frame "
+                "count or random-access positions differ from the workload, "
+                "or does not assert every decoded frame's own identity and "
+                "plane digests, including every identity past 256, and a "
+                "fixture on disk whose gold, stream or Part 10 file is "
+                "absent or does not match its record, or whose provisioning "
+                "has no io services or does not become valid after "
+                "generation.",
+        claims=("*",),
+        probes=(
+            Probe("bench.video-fixture.command",
+                  None,
+                  _node_guard_call(
+                      "fixture command for an unknown workload",
+                      "const { videoFixtureCommand: command } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_fixture.mjs');\n",
+                      "command('uhd', '/labelled-fixtures')",
+                      "unknown video workload"),
+                  "unknown video workload",
+                  control=_VIDEO_FIXTURE_COMMAND_HEALTHY,
+                  level=1,
+                  note="The command builder, the layout and the gold reader "
+                       "refuse an unknown workload in the same words, which "
+                       "the census counts as one site. This probe drives the "
+                       "command builder's, and the layout and gold-reader "
+                       "probes drive the other two. The producer command is "
+                       "the only accepted generator, so a workload it does "
+                       "not register has no fixture."),
+            Probe("bench.video-fixture.layout-workload",
+                  None,
+                  _node_guard_call(
+                      "fixture layout for an unknown workload",
+                      "const { videoFixtureLayout: layout } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_fixture.mjs');\n",
+                      "layout('uhd')",
+                      "unknown video workload"),
+                  "unknown video workload",
+                  control=_VIDEO_FIXTURE_LAYOUT_HEALTHY,
+                  level=1,
+                  note="video_playback_fixture.mjs:53. The layout names the "
+                       "three files a registered workload's fixture holds."),
+            Probe("bench.video-fixture.gold-workload-unknown",
+                  None,
+                  _node_guard_call(
+                      "gold record read for an unknown workload",
+                      "const { readVideoFixtureGold: read } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_fixture.mjs');\n"
+                      + _VIDEO_FIXTURE_GOLD_BUILDER,
+                      "read(JSON.stringify(labelledGold()), 'uhd')",
+                      "unknown video workload"),
+                  "unknown video workload",
+                  control=_VIDEO_FIXTURE_GOLD_HEALTHY,
+                  level=1,
+                  note="video_playback_fixture.mjs:79. The record itself is "
+                       "the healthy hd one, so only the unregistered "
+                       "workload id is refused."),
+            Probe("bench.video-fixture.gold-json",
+                  None,
+                  _node_guard_call(
+                      "gold record that is not JSON",
+                      "const { readVideoFixtureGold: read } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_fixture.mjs');\n",
+                      "read('{ nope', 'hd')",
+                      "the video fixture gold record is not valid JSON"),
+                  "the video fixture gold record is not valid JSON",
+                  control=_VIDEO_FIXTURE_GOLD_HEALTHY,
+                  level=1,
+                  note="The control builds and reads the full hd gold "
+                       "record, all three hundred decoded identities "
+                       "included, from the module's own workload "
+                       "definitions."),
+            Probe("bench.video-fixture.gold-identity",
+                  None,
+                  _node_guard_call(
+                      "gold record whose last frame misasserts its identity",
+                      "const { readVideoFixtureGold: read } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_fixture.mjs');\n"
+                      + _VIDEO_FIXTURE_GOLD_BUILDER +
+                      "const gold = labelledGold();\n"
+                      "gold.decoded_frames[299].identity = 298;\n",
+                      "read(JSON.stringify(gold), 'hd')",
+                      "does not assert its own identity"),
+                  "does not assert its own identity",
+                  control=_VIDEO_FIXTURE_GOLD_HEALTHY,
+                  level=1,
+                  note="A generator or reader that stopped at frame 255 "
+                       "cannot produce a valid hd fixture: identity 299 "
+                       "must equal its own index, which is the check that "
+                       "keeps a one-byte truncation from reading as a "
+                       "fixture."),
+            Probe("bench.video-fixture.needs-io",
+                  None,
+                  _node_guard_call(
+                      "fixture provisioning without io services",
+                      "const { ensureVideoFixture: ensure } = await import("
+                      "'./tools/bench/src/video_playback_fixture.mjs');\n",
+                      "await ensure('/labelled-fixtures', 'hd')",
+                      "video fixture provisioning needs io services"),
+                  "video fixture provisioning needs io services",
+                  control=_VIDEO_FIXTURE_IO_HEALTHY,
+                  level=1,
+                  note="Provisioning without io services would otherwise "
+                       "report a fixture nobody validated. The control is "
+                       "the same `ensureVideoFixture` call with io services "
+                       "that serve a valid gold record, stream and Part 10 "
+                       "file, which accepts."),
+            Probe("bench.video-fixture.no-stream",
+                  None,
+                  _node_guard_call(
+                      "fixture validation whose stream file is absent",
+                      "const { ensureVideoFixture: ensure } = await import("
+                      "'./tools/bench/src/video_playback_fixture.mjs');\n"
+                      + _VIDEO_FIXTURE_GOLD_BUILDER +
+                      "const io = { read: async () => "
+                      "JSON.stringify(labelledGold()),\n"
+                      "  digest: async () => { const absent = "
+                      "new Error('labelled absence'); throw absent; } };\n",
+                      "await ensure('/labelled-fixtures', 'hd', { io })",
+                      "the video fixture has no stream"),
+                  "the video fixture has no stream",
+                  control=_VIDEO_FIXTURE_IO_HEALTHY,
+                  level=1,
+                  note="The gold record is served from the module's own "
+                       "workload definitions and the digest service "
+                       "refuses, so the refusal is the absent stream and "
+                       "not a malformed gold. No fixture bytes exist in "
+                       "the sandbox."),
+            Probe("bench.video-fixture.part10-unreadable",
+                  None,
+                  _node_guard_call(
+                      "fixture validation whose Part 10 digest cannot be read",
+                      "const { ensureVideoFixture: ensure } = await import("
+                      "'./tools/bench/src/video_playback_fixture.mjs');\n"
+                      + _VIDEO_FIXTURE_GOLD_BUILDER +
+                      "const io = { read: async () => "
+                      "JSON.stringify(labelledGold()),\n"
+                      "  stat: async () => ({ size: 16 }),\n"
+                      "  digest: async (path) => { if (String(path)"
+                      ".endsWith('.dcm')) { const absent = "
+                      "new Error('labelled absence'); throw absent; }\n"
+                      "    return '0'.repeat(64); } };\n",
+                      "await ensure('/labelled-fixtures', 'hd', { io })",
+                      "the video fixture has no Part 10 file"),
+                  "the video fixture has no Part 10 file",
+                  control=_VIDEO_FIXTURE_IO_HEALTHY,
+                  level=1,
+                  note="The Part 10 file stats as present and only its "
+                       "digest read fails, so this is the second of the two "
+                       "sites that refuse in the same words, the one the "
+                       "standing test's absent file never reaches. With its "
+                       "catch deleted the labelled absence escapes instead, "
+                       "so the declared refusal never appears and the probe "
+                       "fails."),
+            Probe("bench.video-fixture.command-out-dir",
+                  None,
+                  _node_guard_call(
+                      "fixture command with an empty output directory",
+                      "const { videoFixtureCommand: command } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_fixture.mjs');\n",
+                      "command('hd', '')",
+                      "the video fixture command needs an output directory"),
+                  "the video fixture command needs an output directory",
+                  control=_VIDEO_FIXTURE_COMMAND_HEALTHY,
+                  level=1,
+                  note="An empty `--out` would hand the producer CLI no "
+                       "target, so the command builder refuses before any "
+                       "argv exists."),
+            Probe("bench.video-fixture.gold-object",
+                  None,
+                  _node_guard_call(
+                      'gold record that is a JSON array',
+                      "const { readVideoFixtureGold: read } = await import('./tools/bench/src/video_playback_fixture.mjs');\n",
+                      "read('[]', 'hd')",
+                      'the video fixture gold record is not an object'),
+                  'the video fixture gold record is not an object',
+                  control=_VIDEO_FIXTURE_GOLD_HEALTHY,
+                  level=1,
+                  note="With the object check deleted, an array reaches the "
+                       "workload check and is refused there instead, a different "
+                       "refusal that still turns the probe."),
+            Probe("bench.video-fixture.gold-workload",
+                  None,
+                  _node_guard_call(
+                      'gold record naming the sd workload',
+                      "const { readVideoFixtureGold: read } = await import('./tools/bench/src/video_playback_fixture.mjs');\n"
+                      + _VIDEO_FIXTURE_GOLD_BUILDER,
+                      "read(JSON.stringify({ ...labelledGold(), workload: 'sd' }), 'hd')",
+                      'the video fixture gold record names a different workload'),
+                  'the video fixture gold record names a different workload',
+                  control=_VIDEO_FIXTURE_GOLD_HEALTHY,
+                  level=1,
+                  note="Every other field is the hd record's, so with the "
+                       "workload check deleted the record is accepted and the "
+                       "probe turns green."),
+            Probe("bench.video-fixture.gold-encoder",
+                  None,
+                  _node_guard_call(
+                      'gold record with an empty encoder version',
+                      "const { readVideoFixtureGold: read } = await import('./tools/bench/src/video_playback_fixture.mjs');\n"
+                      + _VIDEO_FIXTURE_GOLD_BUILDER,
+                      "read(JSON.stringify({ ...labelledGold(), ffmpeg: '' }), 'hd')",
+                      'the video fixture gold record names no encoder version'),
+                  'the video fixture gold record names no encoder version',
+                  control=_VIDEO_FIXTURE_GOLD_HEALTHY,
+                  level=1,
+                  note="The encoder version is the generator's own provenance, so "
+                       "a record without one cannot say which ffmpeg made the clip."),
+            Probe("bench.video-fixture.gold-probe-facts",
+                  None,
+                  _node_guard_call(
+                      'gold record with no probe facts',
+                      "const { readVideoFixtureGold: read } = await import('./tools/bench/src/video_playback_fixture.mjs');\n"
+                      + _VIDEO_FIXTURE_GOLD_BUILDER,
+                      "read(JSON.stringify({ ...labelledGold(), observed: null }), 'hd')",
+                      'the video fixture gold record carries no probe facts'),
+                  'the video fixture gold record carries no probe facts',
+                  control=_VIDEO_FIXTURE_GOLD_HEALTHY,
+                  level=1,
+                  note="The probe facts are the generator's independent ffprobe "
+                       "reading, and a record without them asserts no frame count "
+                       "or random-access table."),
+            Probe("bench.video-fixture.gold-probe-frames",
+                  None,
+                  _node_guard_call(
+                      'gold record whose probe saw one frame fewer',
+                      "const { readVideoFixtureGold: read } = await import('./tools/bench/src/video_playback_fixture.mjs');\n"
+                      + _VIDEO_FIXTURE_GOLD_BUILDER +
+                      "const gold = labelledGold();\n"
+                      "gold.observed.frames = 299;\n",
+                      "read(JSON.stringify(gold), 'hd')",
+                      'the video fixture probe frame count differs from the workload'),
+                  'the video fixture probe frame count differs from the workload',
+                  control=_VIDEO_FIXTURE_GOLD_HEALTHY,
+                  level=1,
+                  note="The decoded rows still number three hundred, so the "
+                       "probe's own count is the only fact this record gets wrong."),
+            Probe("bench.video-fixture.gold-plane-digest",
+                  None,
+                  _node_guard_call(
+                      'gold record whose first frame lost a plane digest',
+                      "const { readVideoFixtureGold: read } = await import('./tools/bench/src/video_playback_fixture.mjs');\n"
+                      + _VIDEO_FIXTURE_GOLD_BUILDER +
+                      "const gold = labelledGold();\n"
+                      "gold.decoded_frames[0].cb = 'labelled';\n",
+                      "read(JSON.stringify(gold), 'hd')",
+                      'carries no cb digest'),
+                  'carries no cb digest',
+                  control=_VIDEO_FIXTURE_GOLD_HEALTHY,
+                  level=1,
+                  note="Frame 0 still asserts its own identity, so the plane "
+                       "digest is the only check its row fails."),
+        ),
+        covered_by=("tools/bench/tests/video_playback_fixture_test.mjs "
+                    "(run by the `bench` gate)",),
+        limit="No refusal in this file needs real fixture bytes. The probes "
+              "here drive both command-builder refusals, the layout's and "
+              "the gold reader's unknown-workload refusals, the gold "
+              "reader's not-JSON, not-object, different-workload, encoder "
+              "version, probe "
+              "facts, probe frame count, frame identity and plane digest "
+              "refusals, the provisioning contract's missing io services, "
+              "and the absent stream and the unreadable Part 10 digest on "
+              "disk, all through in-memory input or injected io services. "
+              "`video_playback_fixture_test.mjs` drives the gold reader's "
+              "field, codec, level, clip digest, generator source digest, "
+              "Part 10 digest, random-access, every-decoded-frame and frame "
+              "identity refusals, and the on-disk refusals through the same "
+              "kind of injected services: gold absent, stream digest "
+              "mismatch, Part 10 file absent and mismatched, and the "
+              "did-not-become-valid-after-generation refusal. "
+              "Generation itself never runs inside a test or probe.",
+    ),
+    Guard(
+        id="bench.video-page-observe",
+        file="tools/bench/src/video_playback_page.mjs",
+        gate="bench",
+        spec="F-241 AC24, the folder page's video observation and drive "
+             "surface",
+        refuses="An install whose reader or geometry-map source is not a "
+                "function source or is not the accepted metric, and a "
+                "page-side read or drive that cannot bind to the real page: "
+                "a missing identity reader or shared seek helper, no "
+                "visible or laid-out canvas, a marker outside the visible "
+                "canvas, no video file post, and no physical commit after "
+                "the post.",
+        claims=("*",),
+        probes=(
+            Probe("bench.video-page-observe.reader-source",
+                  None,
+                  _node_guard_call(
+                      "install with a source that is not a function",
+                      "const { videoInstallScript: install } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_page.mjs');\n"
+                      "const { videoReadIdentity: read } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_page.mjs');\n",
+                      "install('() => 0', read.toString())",
+                      "is not a function source"),
+                  "is not a function source",
+                  control=_VIDEO_PAGE_INSTALL_HEALTHY,
+                  level=1,
+                  note="Playwright serialises these sources into the page. "
+                       "The check is a substring test for the word "
+                       "`function`, so the probe proves the install refuses "
+                       "a source without it, not that every source carrying "
+                       "the word can run."),
+            Probe("bench.video-page-observe.accepted-metric",
+                  None,
+                  _node_guard_call(
+                      "install with a reader that is not the accepted "
+                      "metric",
+                      "const { videoInstallScript: install } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_page.mjs');\n"
+                      "const { videoReadIdentity: read } = "
+                      "await import('./tools/bench/src/"
+                      "video_playback_page.mjs');\n",
+                      "install('function labelled() { return 0; }', "
+                      "read.toString())",
+                      "the identity reader source is not the accepted "
+                      "metric"),
+                  "the identity reader source is not the accepted metric",
+                  control=_VIDEO_PAGE_INSTALL_HEALTHY,
+                  level=1,
+                  note="The install check is a substring test: the reader's "
+                       "source must carry `neutral patch`, which the accepted "
+                       "metric's own source does. A copied reader that kept "
+                       "those words would pass this check, so the probe proves "
+                       "the refusal of a reader without them, not that any "
+                       "source carrying them is the accepted metric."),
+            Probe("bench.video-page-observe.reader-missing",
+                  None,
+                  _node_guard_call(
+                      "page read with no installed identity reader",
+                      "import vm from 'node:vm';\n"
+                      "const { videoReadIdentity: read } = await import("
+                      "'./tools/bench/src/video_playback_page.mjs');\n",
+                      "const realm = vm.createContext({ window: {} });\n"
+                      "vm.runInContext(`(${read.toString()})()`, realm)",
+                      "the page never received the accepted identity reader"),
+                  "the page never received the accepted identity reader",
+                  control=_VIDEO_PAGE_READ_HEALTHY,
+                  level=1,
+                  note="A page whose install never ran, or ran before the "
+                       "reader landed, must refuse by name rather than "
+                       "decode with a fallback the harness cannot audit."),
+            Probe("bench.video-page-observe.no-canvas",
+                  None,
+                  _node_guard_call(
+                      "page read over a viewport with no canvas",
+                      "import vm from 'node:vm';\n"
+                      "const { videoReadIdentity: read } = await import("
+                      "'./tools/bench/src/video_playback_page.mjs');\n"
+                      + _VIDEO_PAGE_READ_REALM,
+                      "const realm = vm.createContext({ "
+                      "window: { __videoIdentity: () => 0 },\n"
+                      "  activeViewport: () => vp, "
+                      "document: { querySelector: () => null } });\n"
+                      "vm.runInContext(`(${read.toString()})()`, realm)",
+                      "the active viewport has no visible canvas"),
+                  "the active viewport has no visible canvas",
+                  control=_VIDEO_PAGE_READ_HEALTHY,
+                  level=1,
+                  note="A readout over a viewport with no active canvas "
+                       "would otherwise read whatever pixels the last paint "
+                       "left somewhere else on the page."),
+            Probe("bench.video-page-observe.not-laid-out",
+                  None,
+                  _node_guard_call(
+                      "page read over a zero-sized canvas box",
+                      "import vm from 'node:vm';\n"
+                      "const { videoReadIdentity: read } = await import("
+                      "'./tools/bench/src/video_playback_page.mjs');\n"
+                      + _VIDEO_PAGE_READ_REALM,
+                      "const flat = { width: 64, height: 32,\n"
+                      "  getBoundingClientRect: () => ({ left: 0, top: 0,\n"
+                      "  width: 0, height: 0 }) };\n"
+                      "const realm = vm.createContext({ "
+                      "window: { __videoIdentity: () => 0 },\n"
+                      "  activeViewport: () => vp, "
+                      "document: { querySelector: () => flat } });\n"
+                      "vm.runInContext(`(${read.toString()})()`, realm)",
+                      "the active canvas is not laid out"),
+                  "the active canvas is not laid out",
+                  control=_VIDEO_PAGE_READ_HEALTHY,
+                  level=1,
+                  note="A canvas with element size but no laid-out box maps "
+                       "every image coordinate through a zero rectangle, so "
+                       "the geometry would divide the marker out of "
+                       "existence."),
+            Probe("bench.video-page-observe.marker-outside",
+                  None,
+                  _node_guard_call(
+                      "page read whose marker maps outside the canvas",
+                      "import vm from 'node:vm';\n"
+                      "const { videoReadIdentity: read } = await import("
+                      "'./tools/bench/src/video_playback_page.mjs');\n"
+                      + _VIDEO_PAGE_READ_REALM,
+                      "const shifted = { ...vp, panX: -100000 };\n"
+                      "const realm = vm.createContext({ "
+                      "window: { __videoIdentity: () => 0 },\n"
+                      "  activeViewport: () => shifted, "
+                      "document: { querySelector: () => canvas } });\n"
+                      "vm.runInContext(`(${read.toString()})()`, realm)",
+                      "the identity marker is outside the visible canvas"),
+                  "the identity marker is outside the visible canvas",
+                  control=_VIDEO_PAGE_READ_HEALTHY,
+                  level=1,
+                  note="The mapped marker box is clipped to the canvas, so "
+                       "an empty intersection must refuse instead of reading "
+                       "a stale region. The pan moves the whole box off the "
+                       "canvas, so this probe reaches the bounding-box site "
+                       "only, and `marker-clipped` below reaches the "
+                       "per-sample one."),
+            Probe("bench.video-page-observe.marker-clipped",
+                  None,
+                  _node_guard_call(
+                      "page read whose marker is partly off the canvas",
+                      "import vm from 'node:vm';\n"
+                      "const { videoReadIdentity: read } = await import("
+                      "'./tools/bench/src/video_playback_page.mjs');\n"
+                      + _VIDEO_PAGE_READ_REALM,
+                      "const clipped = { ...vp, panX: 32 };\n"
+                      "const realm = vm.createContext({ "
+                      + _VIDEO_PAGE_SAMPLING_READER + ",\n"
+                      "  activeViewport: () => clipped, "
+                      "document: { querySelector: () => canvas } });\n"
+                      "vm.runInContext(`(${read.toString()})()`, realm)",
+                      "the identity marker is outside the visible canvas"),
+                  "the identity marker is outside the visible canvas",
+                  control=_VIDEO_PAGE_SAMPLED_READ_HEALTHY,
+                  level=1,
+                  note="This is the second site that refuses in these words, "
+                       "the per-sample check. A pan of 32 leaves the left "
+                       "half of the mapped box on the canvas, so the "
+                       "bounding-box check passes and the neutral witness at "
+                       "(48, 48), mapped to canvas column 80, falls outside "
+                       "the 32 by 49 box read back. With the per-sample "
+                       "check deleted the reader reads past the box and "
+                       "accepts."),
+            Probe("bench.video-page-observe.no-file-post",
+                  None,
+                  _node_guard_call(
+                      "first-frame sample with no recorded file post",
+                      "import vm from 'node:vm';\n"
+                      "const { videoFirstFrameSample: sample } = await import("
+                      "'./tools/bench/src/video_playback_page.mjs');\n",
+                      "const realm = vm.createContext({ window: "
+                      "{ __videoBench: { filePosts: [], commits: [] } } });\n"
+                      "vm.runInContext(`(${sample.toString()})()`, realm)",
+                      "the page posted no video file"),
+                  "the page posted no video file",
+                  control=_VIDEO_PAGE_SAMPLE_HEALTHY,
+                  level=1,
+                  note="The first-frame clock starts at the page's own POST "
+                       "of the clip, so a run without one has no start to "
+                       "measure from."),
+            Probe("bench.video-page-observe.no-commit",
+                  None,
+                  _node_guard_call(
+                      "first-frame sample with no physical commit",
+                      "import vm from 'node:vm';\n"
+                      "const { videoFirstFrameSample: sample } = await import("
+                      "'./tools/bench/src/video_playback_page.mjs');\n",
+                      "const realm = vm.createContext({ window: "
+                      "{ __videoBench: { filePosts: [{ at: 5 }], "
+                      "commits: [] } } });\n"
+                      "vm.runInContext(`(${sample.toString()})()`, realm)",
+                      "no physical commit followed the file post"),
+                  "no physical commit followed the file post",
+                  control=_VIDEO_PAGE_SAMPLE_HEALTHY,
+                  level=1,
+                  note="The clock stops at the first physical commit after "
+                       "the post, so a run that never paints has no end to "
+                       "measure from."),
+        ),
+        covered_by=("tools/bench/tests/video_playback_page_test.mjs "
+                    "(run by the `bench` gate)",),
+        limit="The page-side functions are self-contained source that "
+              "Playwright serialises, so the floor probes reach them without "
+              "a browser: the install checks run on the module's own "
+              "functions and the read and drive checks run the serialised "
+              "source in a `vm` realm over synthetic page records. "
+              "`video_playback_page_test.mjs` evaluates the same sources the "
+              "same way in the `bench` gate, and the browser controls of the "
+              "video functional job exercise the real page.",
+    ),
+    Guard(
+        id="bench.video-rss",
+        file="tools/bench/src/video_playback_rss.mjs",
+        gate="bench",
+        spec="F-241 AC23, the ps RSS instrument over the owned process "
+             "family",
+        refuses="A ps reading whose rows are not pid and rss pairs, name an "
+                "unowned or repeated process, or carry a non-positive byte "
+                "count, a sample that omits an owned process, and a sampler "
+                "whose owned-process inventory, byte total or sample clock "
+                "is invalid, or that stopped without observing a process.",
+        claims=("*",),
+        probes=(
+            Probe("bench.video-rss.row",
+                  None,
+                  _node_guard_call(
+                      "rss sample with a row that is not a pid pair",
+                      "const { parseVideoRss: parse } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "parse('1 100\\njunk\\n', new Set([1]))",
+                      "video RSS sample has an invalid process row"),
+                  "video RSS sample has an invalid process row",
+                  control=_VIDEO_RSS_HEALTHY,
+                  level=1,
+                  note="ps output other than two integer columns is not a "
+                       "process reading, and accepting it would put a "
+                       "foreign number into the memory figure."),
+            Probe("bench.video-rss.omitted-process",
+                  None,
+                  _node_guard_call(
+                      "rss sample missing an owned process",
+                      "const { parseVideoRss: parse } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "parse('1 100\\n', new Set([1, 2]))",
+                      "video RSS sample omitted an owned process"),
+                  "video RSS sample omitted an owned process",
+                  control=_VIDEO_RSS_HEALTHY,
+                  level=1,
+                  note="The figure counts every process each side runs, so "
+                       "a sample that lost one undercounts the peak by that "
+                       "process's whole footprint."),
+            Probe("bench.video-rss.sampler-loop",
+                  None,
+                  _node_guard_call(
+                      "sampler loop over an invalid owned-process inventory",
+                      "const { startVideoRss: start } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "const sampler = start({}, null, { clock: () => 0,\n"
+                      "  inventory: async () => new Set([0]), "
+                      "read: async () => '0 10\\n',\n  "
+                      + _VIDEO_RSS_PROBE_WAIT + " });\n"
+                      "await new Promise((done) => setImmediate(done));\n"
+                      "await sampler.stop()",
+                      "video RSS collection failed"),
+                  "video RSS collection failed",
+                  control=_VIDEO_RSS_SAMPLER_HEALTHY,
+                  level=1,
+                  note="The loop's three internal refusals collapse into the "
+                       "one collected failure, so each probe isolates one "
+                       "through an input that fails that check alone. This "
+                       "one is an inventory carrying a non-positive pid. "
+                       "With the inventory check deleted the reading of pid "
+                       "0 is accepted, one sample lands, and the "
+                       "macrotask wait lets the probe stop the sampler, so "
+                       "it reports acceptance instead of spinning."),
+            Probe("bench.video-rss.byte-total",
+                  None,
+                  _node_guard_call(
+                      "sampler loop whose byte total passes 2^53",
+                      "const { startVideoRss: start } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "const sampler = start({}, null, { clock: () => 0,\n"
+                      "  inventory: async () => new Set([101, 102]),\n"
+                      "  read: async () => "
+                      "'101 8796093022207\\n102 8796093022207\\n',\n  "
+                      + _VIDEO_RSS_PROBE_WAIT + " });\n"
+                      "await new Promise((done) => setImmediate(done));\n"
+                      "await sampler.stop()",
+                      "video RSS collection failed"),
+                  "video RSS collection failed",
+                  control=_VIDEO_RSS_SAMPLER_HEALTHY,
+                  level=1,
+                  note="Each reading is 8796093022207 KiB, 2^43 - 1, whose "
+                       "byte count is a safe integer that the per-row check "
+                       "accepts. Their sum passes 2^53, so the total check "
+                       "is the only one this reading fails, and with it "
+                       "deleted the sampler accepts an imprecise peak."),
+            Probe("bench.video-rss.sample-clock",
+                  None,
+                  _node_guard_call(
+                      "sampler loop over a clock that reads NaN",
+                      "const { startVideoRss: start } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "const sampler = start({}, null, { clock: () => NaN,\n"
+                      "  inventory: async () => new Set([101]), "
+                      "read: async () => '101 10\\n',\n  "
+                      + _VIDEO_RSS_PROBE_WAIT + " });\n"
+                      "await new Promise((done) => setImmediate(done));\n"
+                      "await sampler.stop()",
+                      "video RSS collection failed"),
+                  "video RSS collection failed",
+                  control=_VIDEO_RSS_SAMPLER_HEALTHY,
+                  level=1,
+                  note="The inventory and the reading are the healthy "
+                       "control's, so the NaN sample time is the only fact "
+                       "this run gets wrong, and with the clock check "
+                       "deleted the sampler accepts a sample at no time."),
+            Probe("bench.video-rss.no-sample",
+                  None,
+                  _node_guard_call(
+                      "sampler stopped before its first reading",
+                      "const { startVideoRss: start } = await import("
+                      "'./tools/bench/src/video_playback_rss.mjs');\n",
+                      "let release;\n"
+                      "const held = new Promise((resolve) => "
+                      "{ release = resolve; });\n"
+                      "const sampler = start({}, null, { clock: () => 0,\n"
+                      "  inventory: () => held, "
+                      "read: async () => '101 10\\n',\n  "
+                      + _VIDEO_RSS_PROBE_WAIT + " });\n"
+                      "const stopping = sampler.stop();\n"
+                      "release(new Set([101]));\n"
+                      "await stopping",
+                      "video RSS collection observed no process sample"),
+                  "video RSS collection observed no process sample",
+                  control=_VIDEO_RSS_SAMPLER_HEALTHY,
+                  level=1,
+                  note="The first inventory call is held until stop has "
+                       "been requested, so the loop reads once, sees the "
+                       "stop and breaks before it records a sample. Nothing "
+                       "failed, so the empty sample list is the only reason "
+                       "to refuse, and a sampler that returned it would "
+                       "publish a peak of minus infinity."),
+        ),
+        covered_by=("tools/bench/tests/video_playback_rss_test.mjs "
+                    "(run by the `bench` gate)",),
+        limit="The sampler loop's three internal refusals, an invalid "
+              "owned-process inventory, an invalid byte total and an "
+              "invalid sample clock, all collapse into the one collected "
+              "failure, so the message cannot tell them apart. The input "
+              "can: the `sampler-loop`, `byte-total` and `sample-clock` "
+              "probes each fail one of the three checks alone and pass the "
+              "other two, so deleting any one of them turns its probe "
+              "green. `no-sample` drives the stop that observed no process "
+              "sample. All four run through injected inventory, read, "
+              "clock and wait services, which is the module's own "
+              "contract. `video_playback_rss_test.mjs` drives the "
+              "collected failure through a malformed reading, and the "
+              "parser's invalid-value and omitted-process refusals "
+              "directly. The "
+              "default services, ps and F-223's process inventory, run "
+              "only in an authorized acquisition.",
+    ),
+    Guard(
+        id="bench.video-runner",
+        file="tools/bench/src/runners/viewer_video_playback.mjs",
+        gate="bench",
+        spec="F-241 AC23, the viewer.video_playback subject",
+        refuses="A video subject run that would publish a value without its "
+                "evidence: a viewer whose reported build is not the release "
+                "viewer, and an HD clip whose first-frame samples never "
+                "presented identity 0.",
+        claims=("*",),
+        covered_by=("tools/bench/tests/video_playback_runner_test.mjs "
+                    "(run by the `bench` gate)",),
+        limit="Both refusals are driven red in plain Node by "
+              "`video_playback_runner_test.mjs`, which injects the viewer, "
+              "browser and fixture services and drives the run end to end. "
+              "Neither refusal needs a release viewer binary or a real "
+              "browser to reach, so a separate floor probe would only "
+              "re-run that suite's own injected services, and the entry "
+              "carries none of its own.",
+    ),
+    Guard(
+        id="bench.video-comparison",
+        file="tools/bench/src/comparison_video.mjs",
+        gate="bench",
+        spec="F-241 AC25, the cornerstone video comparison mode",
+        refuses="A comparison definition that does not match the vocabulary "
+                "the code executes: an unknown workload label, an unparsable "
+                "or non-object comparison_video.json, the wrong sides, "
+                "workloads or metrics, a metric that does not mirror the "
+                "viewer.video_playback subject or names the wrong unit, an "
+                "invalid declared N, an invalid cold or warm state, a "
+                "missing unavailable reason or endpoint, and an open or "
+                "first-frame observation whose page recorded no paint, a "
+                "paint before its src assignment, or an interrupted "
+                "comparison.",
+        claims=("*",),
+        probes=(
+            Probe("bench.video-comparison.not-json",
+                  None,
+                  _node_guard_call(
+                      "comparison document that is not JSON",
+                      "const { loadVideoComparison: load } = "
+                      "await import('./tools/bench/src/"
+                      "comparison_video.mjs');\n",
+                      "load('{ nope')",
+                      "comparison_video.json is not valid JSON"),
+                  "comparison_video.json is not valid JSON",
+                  control=_VIDEO_COMPARISON_HEALTHY,
+                  level=1,
+                  note="The control loads the tracked "
+                       "comparison_video.json, which is the definitions "
+                       "file whose rules live in both places on purpose."),
+            Probe("bench.video-comparison.metric-unit",
+                  None,
+                  _node_guard_call(
+                      "comparison document with a renamed unit",
+                      "import { readFileSync } from 'node:fs';\n"
+                      "const { loadVideoComparison: load } = "
+                      "await import('./tools/bench/src/"
+                      "comparison_video.mjs');\n"
+                      "const broken = JSON.parse(readFileSync("
+                      "'tools/bench/comparison_video.json', 'utf8'));\n"
+                      "broken.metrics[0].unit = 'seconds';\n",
+                      "load(JSON.stringify(broken))",
+                      "metric's unit is"),
+                  "metric's unit is",
+                  control=_VIDEO_COMPARISON_HEALTHY,
+                  level=1,
+                  note="The code renders the recorded unit, so a document "
+                       "that renames one describes a figure the record "
+                       "would not carry."),
+            Probe("bench.video-comparison.workload-label",
+                  None,
+                  _node_guard_call(
+                      "comparison document with an unknown workload label",
+                      "import { readFileSync } from 'node:fs';\n"
+                      "const { loadVideoComparison: load } = "
+                      "await import('./tools/bench/src/"
+                      "comparison_video.mjs');\n"
+                      "const broken = JSON.parse(readFileSync("
+                      "'tools/bench/comparison_video.json', 'utf8'));\n"
+                      "broken.metrics[0].workloads = ['video-uhd'];\n",
+                      "load(JSON.stringify(broken))",
+                      "metric names an unknown workload label"),
+                  "metric names an unknown workload label",
+                  control=_VIDEO_COMPARISON_HEALTHY,
+                  level=1,
+                  note="A metric naming a workload the code does not select "
+                       "would publish a summary cell over a clip that was "
+                       "never played."),
+        _video_comparison_probe(
+            'not-object',
+            'comparison document that is a JSON array',
+            '',
+            'load(JSON.stringify([broken]))',
+            'comparison_video.json is not an object',
+            note="With the object check deleted, the array reaches the "
+                            "sides check and is refused there instead, a different "
+                            "refusal that still turns the probe."),
+        _video_comparison_probe(
+            'no-metrics',
+            'comparison document whose metrics are not an array',
+            'broken.metrics = { ...broken.metrics };\n',
+            'load(JSON.stringify(broken))',
+            'comparison_video.json carries no metrics array',
+            note="The sides and workloads are the tracked ones, so the "
+                            "metrics array is the first check this document fails."),
+        _video_comparison_probe(
+            'declared-n',
+            'comparison document with a fractional declared N',
+            'broken.metrics[0].n = 1.5;\n',
+            'load(JSON.stringify(broken))',
+            'declared N must be a whole count',
+            note="N is the trial count each side runs, so a fraction names "
+                            "a run the code cannot perform. With the check deleted the "
+                            "rest of the metric is the tracked one and the document "
+                            "loads."),
+        _video_comparison_probe(
+            'state',
+            'comparison document with an unknown cold state',
+            "broken.metrics[0].cold.state = 'maybe';\n",
+            'load(JSON.stringify(broken))',
+            'cold state must be one of',
+            note="A state outside the closed set is neither measured nor "
+                            "declared unavailable, so the summary would render a cell "
+                            "nobody defined. With the check deleted the document loads."),
+        _video_comparison_probe(
+            'endpoint',
+            'comparison document with no start endpoint',
+            'delete broken.metrics[0].start;\n',
+            'load(JSON.stringify(broken))',
+            'start is missing',
+            note="The endpoints are the sentences that say where each "
+                            "side's clock starts and stops, and a metric without one "
+                            "publishes a time with no defined interval."),
+        ),
+        covered_by=("tools/bench/tests/comparison_video_test.mjs "
+                    "(run by the `bench` gate)",),
+        limit="Seventeen sites. Fourteen are definition refusals over "
+              "comparison_video.json and its fixed vocabulary. "
+              "`comparison_video_test.mjs` mutates the tracked document in "
+              "plain Node and drives the unknown workload label, not-JSON, "
+              "sides, workload rule, metric set, mirror, unit and "
+              "unavailable-without-reason refusals. The eight probes here "
+              "drive not-JSON and unit, which the test also reaches, and "
+              "the six it leaves: the metric's workload label, not an "
+              "object, no metrics array, the declared N, the cold or warm "
+              "state and the missing endpoint. The three runtime refusals, "
+              "a "
+              "comparison interrupted between launches, a page that "
+              "recorded no src assignment or no physical paint, and a paint "
+              "that precedes its src assignment, no test or probe drives "
+              "red: they fire only inside the equipped collection run over "
+              "the real page's own records. The bundle proof in "
+              "`comparison_video_reference_bundle_test.mjs` keeps the page "
+              "build honest.",
+    ),
+    Guard(
+        id="bench.video-page",
+        file="tools/bench/page/video-cornerstone.mjs",
+        gate="bench",
+        spec="F-241 AC25, the cornerstone3D 5.8.2 video comparison page",
+        refuses="A page-side observation that cannot be trusted: play called "
+                "with no open viewport, a viewport whose video element did "
+                "not start playing, an identity reader the harness never "
+                "installed, a viewport with no visible canvas, and a canvas "
+                "smaller than the identity marker and its neutral witness.",
+        claims=("*",),
+        probes=(
+            Probe("bench.video-page.play-not-open",
+                  None,
+                  _node_guard_call(
+                      "page play with no open viewport",
+                      _VIDEO_CORNERSTONE_SOURCE + _cornerstone_realm(64, 64),
+                      "await sandbox.window.__videoBench.play()",
+                      "the video viewport is not open"),
+                  "the video viewport is not open",
+                  control=_VIDEO_CORNERSTONE_READ_HEALTHY,
+                  level=1,
+                  note="The page runs in a vm realm over one stubbed "
+                       "viewport record, exactly as the comparison test "
+                       "runs it. Play before any open has no viewport to "
+                       "drive, and the real page must refuse by name."),
+            Probe("bench.video-page.no-canvas",
+                  None,
+                  _node_guard_call(
+                      "page identity read with no visible canvas",
+                      _VIDEO_CORNERSTONE_SOURCE + _cornerstone_realm(64, 64),
+                      "sandbox.window.__videoIdentity = () => 0;\n"
+                      "await sandbox.window.__videoBench.presentedIdentity()",
+                      "the video viewport has no visible canvas"),
+                  "the video viewport has no visible canvas",
+                  control=_VIDEO_CORNERSTONE_READ_HEALTHY,
+                  level=1,
+                  note="The accepted reader is installed, so the refusal is "
+                       "the missing canvas and not the missing reader: a "
+                       "readout with nothing presented would otherwise read "
+                       "the stub's own answer."),
+            Probe("bench.video-page.marker-too-small",
+                  None,
+                  _node_guard_call(
+                      "page identity read over a 32 by 32 canvas",
+                      _VIDEO_CORNERSTONE_SOURCE + _cornerstone_realm(32, 32),
+                      "sandbox.window.__videoIdentity = () => 0;\n"
+                      "await sandbox.window.__videoBench.open("
+                      "'http://labelled/hd.mp4', 30, 300);\n"
+                      "await sandbox.window.__videoBench.presentedIdentity()",
+                      "the video canvas is smaller than the identity marker "
+                      "and its neutral witness"),
+                  "the video canvas is smaller than the identity marker "
+                  "and its neutral witness",
+                  control=_VIDEO_CORNERSTONE_READ_HEALTHY,
+                  level=1,
+                  note="The read covers 64 by 64 because the accepted reader "
+                       "samples the neutral witness at (48, 48), so a "
+                       "smaller canvas would read the witness from outside "
+                       "its own data. The control opens the same realm at "
+                       "full size."),
+        ),
+        covered_by=("tools/bench/tests/comparison_video_test.mjs "
+                    "(run by the `bench` gate)",),
+        limit="All five refusals are reached without a browser. Two, the "
+              "accepted identity reader the page never received and the "
+              "video element that never started playing, are driven red in "
+              "plain Node by `comparison_video_test.mjs`, which runs the "
+              "tracked page source in a vm realm over synthetic cornerstone "
+              "records. The other three, play with no open viewport, a "
+              "presented identity with no visible canvas and a canvas "
+              "smaller than the marker, are probed here through the same "
+              "kind of realm. The equipped comparison runs drive the real "
+              "page itself.",
     ),
     Guard(
         id="oracle.comparison-voi-adapter",
@@ -16988,6 +20156,19 @@ CONSTANTS: tuple[Constant, ...] = (
              why="HLD Appendix C.2.1's Read column set to NO."),
     Constant("provenance", "scripts/source_provenance_check.py",
              "BLOCKED_URLS", r"^BLOCKED_URLS = \[(.*?)^\]"),
+    Constant("provenance", "scripts/source_provenance_check.py", "DECODER",
+             r"^DECODER = \{(.*?)^\}",
+             why="F-242's ffmpeg decoder names. Dropping a key reopens a "
+                 "dependency on ffmpeg's decoder library."),
+    Constant("provenance", "scripts/source_provenance_check.py",
+             "NEGATIONS", r"^NEGATIONS = re\.compile\((.*?)\)\n",
+             why="The words that make a blocked name policy prose. Adding "
+                 "a word, or dropping a word boundary, lets a citation of "
+                 "a blocked project pass as a statement against it."),
+    Constant("provenance", "scripts/source_provenance_check.py",
+             "NEGATION_WINDOW", r"^NEGATION_WINDOW = (.*?)$",
+             why="How far from a blocked name a negation may sit. Widening "
+                 "it lets an unrelated negation excuse a citation."),
     Constant("provenance", "scripts/source_provenance_check.py", "MANIFESTS",
              r"^MANIFESTS = \{(.*?)^\}",
              why="The manifests whose dependency names are extracted. "
@@ -17050,6 +20231,24 @@ CONSTANTS: tuple[Constant, ...] = (
                  "Widening it back toward the full set would ship Metal "
                  "again, and the shipped-native guard beside it would not "
                  "notice a narrowing that the objc2 check still survives."),
+    Constant("decode-graph", "scripts/decode_graph_check.py",
+             "DECODE_FEATURES",
+             r"^DECODE_FEATURES = (\{.*?^})",
+             why="F-202 and D-35. The decode-worker feature's exact set. A "
+                 "name added here would admit a further edge into the "
+                 "decode module."),
+    Constant("decode-graph", "scripts/decode_graph_check.py",
+             "DECODE_ALLOWED",
+             r"^DECODE_ALLOWED = (\{.*?^})",
+             why="F-202. Every package the decode graph may name. A name "
+                 "added here admits a crate into the decode module with "
+                 "every probe still green."),
+    Constant("decode-graph", "scripts/decode_graph_check.py",
+             "VIDEO_ALLOWED",
+             r"^VIDEO_ALLOWED = (\{.*?^})",
+             why="F-241's R5. The packages the video graph may name beyond "
+                 "the render graph. A name added here admits a crate into "
+                 "the video module with every probe still green."),
     Constant("ci-floor", "scripts/ci_floor_check.py", "NOT_IN_FLOOR",
              r"^NOT_IN_FLOOR = (\{.*?\})$",
              why="Deviation D-04. A gate leaving the floor is a decision."),

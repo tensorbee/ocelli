@@ -1,0 +1,47 @@
+# F-241 LW9 held failed-reply controls review
+
+Disposition: 0 defects, 1 structural smell, 0 nits. The frozen controls and their final negative are functionally sound by source/evidence inspection. The duplication smell requires the bounded consolidation below before acceptance. This is not whole-feature approval.
+
+Reviewed immutable full tree `70f6a42e7737703d8cc0284e80bc9a166c023811` against accepted `ada7a7d561e389c8455ed7919545b51afee1106d` in `/private/tmp/ocelli-s48-f241-matched-glm`. Sole delta is packages/core/browser/video.mjs, +1447/-2. I independently hashed the frozen browser blob as `e035a198fc1666918e07775139a028b781f816c62698edd0f5f6e42cb98c99aa`. Prior58 check names are an identical prefix, with LW9/LW9b/LW9c appended. The insertion-only new row bodies leave prior58 bodies intact, and the two shared opt-in modifications preserve their default behavior. The coordinator supplied a separate TS AST body-comparison receipt.
+
+## S1: consolidate the repeated causal sequence
+
+The three bodies at browser/video.mjs:11446, :11915 and :12359 duplicate roughly four hundred lines each for the same actual source setup, metadata/range capture, seed, real fault arm, failed A hold, native show5, original batch comparison, pre-release snapshots, exact release, public historical result/error, post-release preservation, zero-post retry and finally cleanup. The changed/unchanged resize stages are their real differences. Future assertion or ownership repairs currently require editing and re-reviewing three copies, increasing the places a reader must inspect for one shared guarantee.
+
+Minimum fix: one local shared runner for the actual setup/fault/hold/show/release/counters/history/cleanup sequence, with explicit no-resize, changed64x48 and unchanged64x64 stages. Preserve the exact three check names/order and all geometry-specific assertions, including changed=true/new revision/one republish versus changed=false/same revision/no republish. Do not introduce a product/runtime abstraction or alter prior58 bodies. This is an existing local structural-guidance issue, not a new ban on explicit independent cases. After consolidation, replay the positive and derive the negative from the new final source rather than reusing this candidate's receipts.
+
+## Functional source assessment
+
+The opt-in failure hold retains the actual original accepted-but-failed presentationSettled object only when ok=true and its real error sentence exists. It intercepts before settled/events diagnostics and main forwarding, with its own arm/queue/nonce namespace separate from LW8. The release shifts that original object once and re-enters the same tap. Diagnostics use requestId and renamed revision/index fields, avoiding production pending-map collisions. Original fields/events are not changed. The shown-event diagnostic decodes only the original shown reply's copied ring bytes through the built ring/event readers, before forwarding that same original reply. It never supplies substitute public events. New flags default false and only the new route enables them.
+
+Every row uses the real failed A85/40/off path: one native apply, actual publisher throw and planted-branch delta, null producer index, exactly one logical revision and no drained ring bytes. The original reply is held before A's promise and public error callback settle. Same-module state proves native A while the main getter still carries128/256/off. The physical seed hash remains unchanged during A's failed paint. Counts show no hidden show/decode in this interval.
+
+Public show5 then posts once under the actual accepted source epoch, delegates one native show, performs real decode work and publishes successfully through A's accepted native owner. The actual producer index5/newer revision and hash-qualified pixels131 at both known points are required. The original shown batch, selected by its own requestId, must equal the public named-record suffix with strict preserved prefix and duplicate-identity guards. This is not manufactured event or callback-count evidence.
+
+The no-resize row saves that successful show's association. LW9b waits for a real changed64x48 acknowledgement, its accepted epoch, index5, new revision and one further publisher call with no show/decode/post. Worker and DOM extents are both checked, opacity is full, and its local nonsquare point reader requires64x48 and the exact qualified hash. Both fixed points(56,24),(40,24) are inside this extent, with row stride taken from reader.width. It therefore avoids the square-only helper's extent assumption. LW9c requires an unchanged64x64 acknowledgement, same show revision/index and no publication/show/decode, then preserves the actual show hash and pixels. No fictitious revision advance is claimed for unchanged resize.
+
+All three take full current ring/counter/witness captures immediately before release. In particular, batch notices are captured after show5 and must name seed and show5, rather than comparing against the stale pre-show batch count. Released A resolves its own actual85/40/off result, error0 canvas blit failed, null index and one settlement. The delayed public error callback is exactly one. A had no ring bytes, so complete public named history and batch notices remain unchanged with no A batch. Source object, deep metadata, non-null range, native selection and current producer revision/physical pixels remain qualified.
+
+The behavioral association proof is separate from the producer/wrapper snapshot: same-index public show5 must produce zero further posts, native shows and decodes, resolve without rejection, and preserve pixels. In the final source its own possible rejection is caught and returned beside post counters before the intended post-count assertion, preventing an uncaptured evaluation failure from being credited as sensitivity. All three rows retain finally cleanup with the established owned wait/deadline/listener disposal, source close, supplied-worker termination and primary-error preservation.
+
+## Independent adjacent challenge
+
+A wrong main consumer could retain the current getter and return A's historical accepted state correctly while nevertheless adopting only its old null canvas association. Producer snapshots and physical pixels would remain correct, so those observations alone would miss it. The later same-index public show5 would then post instead of taking the valid duplicate fast path. The final negative deliberately isolates that private-state regression, while the changed and unchanged stages independently test different geometry effects before the same old reply arrives. No native epoch ordering, new getter or full frame export is invented.
+
+The expected131 is the prior fixture's qualified partial-range/PS3.3 native path followed by LINEAR85/40 on its unclipped converted value. The comparison binds every selected device read to its own publication hash and actual extent. In the changed stage this is a new native publication, not an assumed rescale of the old64-square pixel array. Full source colour declaration null is explicitly asserted before relying on the fallback. These controls establish the matched fixture route, not a universal decoder equivalence or new tolerance.
+
+## Final negative provenance and executions
+
+I independently compared the retained `/private/tmp/f241-LW9-negative-variant.mjs` to the immutable final browser source: removing only its injected /lib/video.js serving branch recovers the final source exactly after the temporary-location root/module anchors. The mutation bypasses acceptCanvas's old-revision guard only for presentationSettled states with an error. Getter fence and successful stale-response handling remain intact. Missing source matches are setup errors. No on-disk product dist or authored source mutation is needed.
+
+I inspected final positive run5 and final negative logs. Positive has61 ok and zero FAIL. Final negative has prior58 ok and the three new failures at the intended zero-post observation, each beforePosts2/posted3 with the retry's own captured code0 refusal and shownIndex5. The supplied OpenCode child outputs explicitly record run5 exit0 and negative exit1. The earlier uncaptured VideoError experiment is not credited. These are author child executions, not mine. The coordinator independently replayed the exact frozen candidate: syntax and browser own0, all61 checks pass, unchanged source/artifact pins and staged tree. The receipt is `/private/tmp/S48-F241-root-LW9-70f6a42e/results.json`. That passing replay does not remove S1.
+
+Matched pins remain video.ts2745082e, worker838d4a2a, dist32aa779d, distworkerb4a2a91a and video WASM2943848 bytes SHA `c3c6636e336f0d5f534b121a86c9d98a5fd5c5288dfddf6645163405c9d3e0c4`. I ran no browser, GPU, builds, runtime checks, mutations or measurements and changed no source/index files. This review is source/diff/hash and retained evidence inspection only, with no subagents. Native query, remote/folder consumers, full feature verification and runtime memory/performance acceptance remain outside scope. Standing cine timing is unscored.
+
+## Coordinator disposition
+
+S1 accepted as actionable. No component approval or integration follows. GLM
+will consolidate only the new three-case sequence, preserve prior58 bodies
+and all geometry-specific observations, then regenerate final positive and
+negative evidence. The reporting-only author CLI was deliberately stopped130
+after frozen source and completed tests, with no product change discarded.

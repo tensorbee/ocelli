@@ -291,7 +291,7 @@ The estimate, 12w, is the lead's: extraction 0.5w, demux of four containers 2.5w
 
 ## Verification and evidence reuse
 
-`bin/ocelli.sh check ocelli-codec`, `check ocelli-dicom`, `check ocelli-pixel`, `check ocelli-wasm` and `check ocelli-folder-viewer` while iterating, then the feature profile once at the integration tree. The sprint profile runs once for the sprint. AC21 runs `bin/ocelli.sh gate wasm` on base and tip. AC22 to AC25 run on the F-216 host with the release build and Chrome stable, whose version is recorded with each figure. AC12's ffmpeg comparison records ffmpeg's version and exact command line. No oracle golden row is claimed, because the reference cannot decode these files locally and its harness browser has no H.264 decoder.
+`bin/ocelli.sh check ocelli-codec`, `check ocelli-dicom`, `check ocelli-pixel`, `check ocelli-wasm` and `check ocelli-folder-viewer` while iterating, then the feature profile once at the integration tree. The sprint profile runs once for the sprint. AC21 runs `bin/ocelli.sh gate wasm` on base and tip. AC22 to AC25 run on the F-216 host with the release build and Chrome stable, whose version is recorded with each figure. AC12's ffmpeg comparison records ffmpeg's version and exact command line. No oracle golden row is claimed, because the pinned stack image loader has no decoder branch for these video transfer syntaxes. This is separate from browser VideoViewport capability, observed functionally on the recorded Chromium and Chrome builds.
 
 ## Boundary and tier
 
@@ -465,3 +465,1669 @@ No video test ran for this filing.
 ## Operator design round, 2026-11-11
 
 F-223 is removed from this story's dependencies. AC25 extends the `--compare-cornerstone` harness already on the sprint branch and does not wait on F-223's equipped acceptance, which continues as F-273.
+
+## Coordinator converted video queries proposal, 2026-11-17
+
+### Normative source, transcribed before this extension
+
+HLD `13-core-types.md`, section16, specifies:
+
+```rust
+pub enum Canvas {}
+pub enum World {}
+pub enum Index {}
+#[derive(Debug, PartialEq)]
+pub struct Pt<S> { pub x: f64, pub y: f64, pub z: f64, _s: PhantomData<S> }
+// NOTE: derive(Clone, Copy) would add an S: Clone bound that the marker
+// types do not satisfy. Implement by hand.
+impl<S> Clone for Pt<S> { fn clone(&self) -> Self { *self } }
+impl<S> Copy for Pt<S> {}
+impl<S> Pt<S> {
+    pub const fn new(x: f64, y: f64, z: f64) -> Self {
+        Self { x, y, z, _s: PhantomData }
+    }
+}
+pub struct Transform<A, B> { m: glam::DMat4, _p: PhantomData<(A, B)> }
+impl<A, B> Transform<A, B> {
+    pub fn apply(&self, p: Pt<A>) -> Pt<B> { /* ... */ }
+    pub fn inverse(&self) -> Transform<B, A> { /* ... */ }
+    pub fn then<C>(&self, next: &Transform<B, C>) -> Transform<A, C> { /* ... */ }
+}
+```
+
+HLD `14-the-boundary-in-code.md`, sections17.1 and17.3, specifies:
+
+```rust
+// wire format, little-endian
+// [u16 kind][u16 viewport_id][u32 payload_len][payload ...] repeated
+#[repr(C)]
+pub struct RingHeader {
+    pub head: u32, // producer writes
+    pub tail: u32, // consumer writes
+    pub cap: u32, // power of two
+    pub dropped: u32, // overflow count; nonzero means JS is not draining
+}
+#[repr(C)]
+pub struct Event {
+    pub kind: u32,
+    pub viewport: u32,
+    pub seq: u64,
+    pub payload: [u8; 32],
+}
+// 48-byte stride. JS reads with a DataView at header_size + i * 48.
+```
+
+Section17.4 states: "Copied into a JS-owned buffer on request. Never returned
+as a JS object graph". HLD `23-performance-rules.md`, section26, states:
+"No allocation in the render loop." and "Batch pointer events into one
+command buffer per animation frame. Never cross the boundary per event."
+
+### Proposal status, dependencies and absent specification
+
+Approved component design after pass3 and consumer delta2, no implementation
+grant yet. Implementation leases remain separately bound to their own
+reviewed private provider plans. This append does not integrate any product code or
+replace the approved folder worker-planes-to-local-held-frame route.
+
+Source facts use accepted native29fbee, accepted primary70caef and library
+accepted557905 with its separately recorded source/CPU repair. The source
+identities and reports are in canonical native/window/adoption reviews.
+This query component starts only after the library repair is accepted and
+complete provider reconciliation over shared7de8 preserves the primary
+branch's later source/lifecycle fixes. Matched artifacts remain a later
+exclusive build/browser stage.
+
+The HLD does not specify video query APIs, point coordinates, unavailable
+visible samples, ROI selection, query ordering, binary readback or temporary
+scratch. The following are explicit local choices for AC14, rather than
+claims that the HLD already settles them. AppendixB's VIDEO viewport and
+annotation tool classes are the applicable broad rows. It does not list
+individual probe or ROI classes. No broader tool-parity claim is made.
+
+### Public API and coordinates
+
+Add to VideoSource and re-export through core:
+
+```ts
+interface VideoIndexPoint { readonly column: number; readonly row: number }
+type VideoRegion =
+  | { readonly kind: "rectangle"; readonly corner: VideoIndexPoint;
+      readonly opposite: VideoIndexPoint }
+  | { readonly kind: "ellipse"; readonly center: VideoIndexPoint;
+      readonly radiusColumns: number; readonly radiusRows: number }
+  | { readonly kind: "polygon"; readonly points: readonly VideoIndexPoint[] };
+interface VideoValue {
+  readonly index: number;
+  readonly column: number;
+  readonly row: number;
+  readonly unit: "RGB";
+  readonly rgb: readonly [number, number, number];
+}
+interface VideoChannelStatistics {
+  readonly mean: number; readonly sd: number;
+  readonly min: number; readonly max: number;
+}
+interface VideoRegionStatistics {
+  readonly index: number;
+  readonly unit: "RGB";
+  readonly count: number;
+  readonly areaPx2: number;
+  readonly paddingExcluded: 0;
+  readonly r: VideoChannelStatistics;
+  readonly g: VideoChannelStatistics;
+  readonly b: VideoChannelStatistics;
+}
+// VideoSource
+readValue(column: number, row: number): Promise<VideoValue>;
+regionStatistics(region: VideoRegion): Promise<VideoRegionStatistics>;
+```
+
+Coordinates address the native converted VISIBLE image grid, whose first
+sample centre is index(0,0). readValue locally requires column/row integers
+in0..=4,294,967,295, before replacing any queued or issued query intent.
+Negative, fractional, nonfinite and2^32 inputs reject0 without retiring a
+valid pending point or independent ROI. Checked u32 encoding never truncates.
+Actual image-grid bounds remain native authority. Region coordinates are finite f64
+index points, including fractional and outside-grid points. They are neither
+CSS points nor page image-edge coordinates. There is no half-pixel shift in
+this API. The existing folder ImagePoint conversion retains its own single
+page-to-index shift. Native geometry uses Pt<Index>, never an untyped world
+or canvas point. No folder coordinate provider is copied or rewritten.
+
+Rectangle and ellipse have exactly their named fields, polygon has3..4000
+points, and ellipse radii are positive finite numbers. Snapshot input scalars
+and polygon points once at the call. Unknown keys, malformed objects and
+invalid scalar shapes reject locally0 without posting or poisoning another
+query. Native geometry remains authoritative for bounds, overflow, empty
+selection and self-intersection. Public results are immutable owned scalar
+observations. They contain no decoded frame, pixel plane or RGBA array.
+
+Values are native committed f32 RGB promoted exactly to JavaScript numbers,
+after the existing colour conversion/display scale but BEFORE ColourWindow,
+inversion and byte clipping. Do not unpack them again as integer DICOM
+samples, apply modality rescale, repeat colour conversion or reconstruct
+them from a canvas. Negative and above255 finite values remain observable.
+The unit is RGB, never HU or another clinical modality unit.
+
+areaPx2 names continuous geometric area in index-pixel units, computed by
+existing rectangle/ellipse/polygon providers. It is not sample count or a
+physical calibration claim. Even an instance with spacing still receives
+this explicitly named index area, with no guessed mm2 conversion. Folder
+calibrated measurements continue through their existing independent route.
+
+### Availability, ordering and effects
+
+A query captures the main thread's adopted source epoch, accepted physical
+index and canvas effect revision at its call. Missing association or pending
+geometry gives named query-unavailable21. Closed gives17, terminal worker
+failure gives0. A source/frame/effect change before flush or before result
+adoption gives16. Never use shownIndex alone as the data identity.
+
+Queue at most the latest point and latest region intent per animation frame.
+An older unposted intent of the SAME kind rejects16, rather than receiving
+another point's values. Invalid input does not advance this ordering. Point
+and region intents do not supersede each other. A newer valid query intent
+also prevents a delayed older result of that kind being exposed as current.
+This is read-only observation ordering, distinct from the actual-acceptance
+rules for source replacement or viewport window ownership.
+
+Use existing request ids and pending machinery. Flush surviving intents in
+one transferred owned packed buffer, at most two records. Recheck each
+captured target before packing, so all surviving records share the current
+target. No second committed-frame cache or observation owner is introduced.
+Catch preparation/post failures and settle every affected caller0, retaining
+unrelated operations. Close/error cancels queued and issued observations
+with17/0. Late replies make no state or listener change.
+
+The worker validates the captured source/index/revision against its actual
+accepted canvas association before native work. Native query code separately
+requires the live video source and Session stack epoch, selection, last_meta,
+dimensions and exactly3 committed samples per pixel to match. That second
+check must not be replaced by worker acceptedEpoch or decoder shown history.
+Epochs are equality identities, not ordered counters.
+
+Visible old3 while selection/copy5 has cleared commitment is unavailable21.
+An installed new native source while an old opened reply is held cannot
+produce old-labeled data. Queries never Scroll, decode, show, recover, draw,
+clear, adopt metadata/range, advance canvas revisions or emit synthetic frame
+events. They return their own refusal and do not overwrite global video_error
+or retire a pending open. Query refusals are returned on their own promises,
+without emitting the playback/source onError callback for normal query
+unavailability, stale intent or geometry refusal.
+
+### Providers, geometry and bounded scratch
+
+Reuse Session stored_samples and has_committed_video_frame, with the live
+native VIDEO epoch checked separately. A small validated borrowed frame view
+may carry samples and dimensions inside the native query implementation.
+It must not retain a wasm view or add another image owner.
+
+Reuse ocelli-geom RegionShape, region_bounds, region_contains,
+rectangle, ellipse, polygon_area and roi_statistics. The existing
+polygon_crosses_itself internally allocates a nonzero-edge Vec. Do not call
+that allocating entry from the query path or omit its storage accounting.
+Add a concrete caller-scratch entry in the SAME region.rs:
+
+```rust
+pub fn polygon_crosses_itself_with_scratch(
+    points: &[Pt<Index>],
+    edges: &mut Vec<(Pt<Index>, Pt<Index>)>,
+) -> Result<bool, GeomError>;
+```
+
+Both entries share one private edge-building/comparison implementation.
+The existing public entry retains its current signature, validation-before-
+allocation and allocation policy, preserving folder callers. The scratch
+entry validates the ring and capacity before writing, refuses insufficient
+capacity with GeomError::Frame, clears workspace only after those checks,
+and never allocates or grows it. It writes at most points.len() edges.
+This is a real capacity/ownership entry, not a forwarding-only alias or a
+second intersection formula. Query caller reserves it fallibly under the
+same temporary owner. Keep all existing touch, neighbour, folded-edge and
+repeated-vertex semantics, with independent fixtures through both entries.
+Containment includes sample centres on boundaries. Bounds clip iteration,
+while area remains the FULL drawn shape. A wholly outside or empty sample
+selection refuses22. Preserve existing provider semantics for zero-area
+rectangles with included samples. All three channels use the same selected
+centres, no grayscale padding or rendered-alpha mask. Any included nonfinite
+sample refuses the whole query rather than being silently excluded.
+
+Use one fallibly allocated membership bitset, not three copied RGB images
+or f64 channel vectors. Generalize the EXISTING roi_statistics input to a
+cloneable scalar iterator, retaining its two-pass arithmetic and dense-slice
+behavior. This generic has two actual input representations in this change:
+existing borrowed f64 slices and the new filtered interleaved f32 RGB view
+promoted to f64. Add no new trait or forwarding-only statistics wrapper and
+duplicate no formula. Keep all existing dense consumer results/refusals and
+iteration order. Native channel iterators borrow immutable committed samples
+and the immutable membership mask, so cloned iterators replay the same
+sequence rather than closing over mutable decoder or traversal state.
+
+Keep4096*4096 clipped bounding samples, polygon work at most2^28 for
+bounding samples times vertices, and the4000-vertex limit. Actual admitted
+converted video is at most5,592,405 pixels under its existing64MiB RGB bound,
+so its membership payload is at most699,051 bytes. The wire carries pairs,
+but existing polygon providers require contiguous Pt<Index>. Decode at most
+4000 native points, with z0, into one fallibly reserved Vec, whose4000*24
+payload is96,000 bytes at the existing type layout. Use actual checked
+size_of::<Pt<Index>>() and Vec capacities for admission, not an unsafe cast
+of packed pairs or an assumed16-byte typed point. RegionShape borrows this
+Vec and never clones it. Wire input is at most64,080 bytes and output224.
+
+One private operation-local QueryScratch owns the consumed native input,
+typed polygon points, staged edge workspace, membership mask and result Vec for the synchronous
+query call. It allocates no channel sample vectors and retains nothing per
+frame. Every grow uses checked byte arithmetic and fallible reservation.
+Account these buffers TOGETHER under a1MiB query sub-limit of the existing
+64MiB MAX_BULK_BYTES allowance, not as four independent64MiB allowances or
+a new retained/cache budget. Serialize into one pre-reserved result Vec,
+without per-record heap copies. Reserve that result buffer fallibly FIRST,
+so later allocation failures can serialize24 without allocating an error
+buffer. If even the small result reservation fails, return an empty Vec and
+let the bridge reject0 honestly rather than attempt an infallible allocation
+while reporting allocation failure. Drop all owned query scratch on every error
+or return. A foreign ticket leaves the other bulk owner untouched. Refuse an
+oversized consumed input before allocating geometry/mask, then release that
+input before serializing the small global refusal.
+
+Self-intersection checking has its own explicit earlier phase: at most4000
+edges of two Pt<Index> each, payload192,000 bytes at the current type layout.
+Input64,080, typed points96,000, edges192,000 and result224 coexist,
+native payload352,304. Charge actual edge capacity under the same owner and
+admission limit. Drop the EDGE ALLOCATION, not merely its length, before
+reserving the membership bitset. RegionShape borrows only typed points and
+does not retain edges. A refused crossing/geometry ends before membership
+allocation. There is no edge/mask capacity overlap or retained edge cache.
+
+The membership/statistics phase maximum native payload is64,080+96,000+699,051+224
+=859,355 bytes. Conservatively include the worker's received wire buffer
+64,080, up to two additional224-byte JS readback copies, and64,016 bytes
+of normalized JS coordinate payload including the point:987,899 bytes.
+Reserve those128,544 non-native payload bytes within the1MiB sub-limit,
+admitting the summed actual native Vec capacities only up to the remaining
+920,032 bytes. The earlier edge phase plus that same128,544 reserve is
+480,848 bytes. Thus allocator capacity growth is not independently allowed
+to spend another full1MiB. Fixed scalar/object headers remain qualified below.
+The main queue drops normalized geometry references once packed and stores
+only pending correlation/target information. Transfer detaches its wire
+buffer. The worker copies native readback immediately and transfers only
+that owned copy. No query await overlaps native scratch ownership, and the
+native Session borrow prevents another query allocation transaction inside
+the same call. Existing source/candidate/decoder buffers remain separately
+live under their unchanged owners, not silently reclassified as query data.
+
+These are buffer/coordinate payload bounds. Admission checks actual native
+Vec capacities, and names any additional owned allocation before introducing
+it. JS object headers, allocator overhead, garbage awaiting collection and
+the retained wasm linear-memory high-water are NOT proved by payload sums.
+Final memory acceptance must include queries overlapping allowed source or
+decoder phases under the unchanged total target. That observation remains
+deferred, not passed. Do not use a cache-budget increase, eviction or cache
+touch to fund readout. A zero decoded-cache budget still permits queries of
+the already committed frame. Include a4000-vertex accounting control,
+bulk-allocation/admission refusal with state retained, and release on every
+return. No optimisation or speed comparison is claimed.
+
+### Existing bulk channel and fixed binary readback
+
+Add video-only export video_query(ticket:u32,len:u32)->Vec<u8>, with no async
+gap. Consume through Session.take_bulk, preserving foreign tickets and
+consuming owned malformed inputs as existing bulk discipline requires.
+Do NOT call claim_owned_bytes or claim_owned, which stamp OPEN_INTENT for
+source replacement. A query must not supersede a candidate awaiting support.
+
+Reuse writeCommands/CommandSink ownership for the query entry point, with
+an operation-local sink capturing the ticket and immediately copied result.
+Do not pass query records to ordinary viewport apply_commands. Their private
+kind namespace is1=point,2=region, using the transcribed8-byte header with
+viewport1. The existing global viewport command catalogue remains unchanged.
+
+All fields are little-endian, explicitly serialized without unsafe casts.
+Each input payload starts with requestId:u64, epoch:u32, frame:u32 and
+targetRevision:u64. Point appends column:u32,row:u32. Region appends
+shape:u32,count:u32 and count pairs of f64. Shapes1/2/3 are rectangle,
+ellipse and polygon. Rectangle carries its two corners. Ellipse carries
+centre and positive radii as two pairs. Polygon carries its vertices.
+At most one record of each kind, equal target tuples and distinct ids are
+permitted, with total bytes at most65,536. Maximum normal packet is64,080
+bytes. JS ids/revisions must be safe integers, encoded with checked BigInt
+u64 conversion, without truncating them to u32 or comparing them to epochs.
+
+Readback begins version:u32=1, globalCode:u32 and recordCount:u32.
+Malformed envelopes have nonzero globalCode and no records. Otherwise each
+record has the same8-byte header and requestId:u64, ok:u32, code:u32,
+epoch:u32, frame:u32,targetRevision:u64. A successful point adds column/row
+u32 and three f32 values. A successful region adds count:u32,
+paddingExcluded:u32=0, areaPx2:f64 and mean/sd/min/max f64 for r,g,b in that
+order. Refused records have only the common payload. Maximum readback is224
+bytes. targetRevision is an ECHO of the worker-qualified target, not a native
+canvas getter or effect notification. Query readback never advances a canvas
+or source state. Reject malformed/mismatched replies0 without adopting data.
+
+Native success validates epoch/frame against the actual committed source.
+Copy returned bytes before another allocating native call and transfer only
+owned copied readback, with no wasm view across await. No native JS object
+graph, full pixel buffer or per-event pointer crossing is added. This is a
+small requested readback on the existing boundary, not a fourth data channel.
+
+Keep existing codes1..20 unchanged and add21=query unavailable,
+22=invalid/empty query,23=query limit,24=query allocation refused. Use16 for
+a stale source/target,17 for released,13 for a foreign input ticket and14
+for a busy native Session. Local normalization/transport/malformed bridge
+keeps code0. Extend the existing typed catalogue and conformance controls,
+not numeric string matching or raw input error dumps.
+
+### Independent fixtures and evidence stages
+
+Native fixture: a3-column,2-row interleaved RGB image, row-major triples:
+[(10,20,300),(20,40,-3.5),(30,60,9)],
+[(40,80,12),(50,100,15),(60,120,18)]. readValue(1,0) returns20/40/-3.5,
+readValue(2,1) returns60/120/18. Rectangle(-0.5,-0.5)..(1.5,0.5) includes
+only the first two samples, area2,count2. R mean15/sd5/min10/max20,
+G mean30/sd10/min20/max40, B mean148.25/sd151.75/min-3.5/max300.
+Ellipse centre(0.5,0),radii(0.5,0.5) includes those boundary centres,
+area PI/4. Triangle(-0.5,-0.5),(1.5,-0.5),(0.5,0.5) includes the same
+centres, area1. Rectangle(-1,-1)..(1,0.5) retains full area3,count2.
+Window/invert changes must leave these values/statistics unchanged.
+The stage citation is PS3.3 C.7.6.3.1.2 and the approved D-29 pre-window
+RGB rule. The population statistics and index geometry are the existing
+geom providers' local contracts, not invented DICOM formulas.
+
+For actual browser proof, independent ffmpeg plane inspection of existing
+identity clip SHA521ba8aa confirms frame3,index(56,24) has Y235/Cb128/Cr128.
+Record `/private/tmp/S48-F241-readout-white-plane-oracle.json` has own exit0,
+raw plane digest and the rational neutral reference547500/2147, above255.
+The forward coefficients were checked in
+[PS3.3 2026d C.7.6.3.1.2](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.7.6.3.html).
+This reference is not a claim of bit-identical converted cache channels.
+Before applying the white reference, bind the actual accepted source's
+native returned colour declaration to absent/unspecified matrix and studio
+range under the existing resolution rule. At29fbee, metadata.colour is null
+when absent or contains matrix_coefficients/full_range and their sources.
+None or unspecified matrix2 with non-full range selects the existing
+PARTIAL_RANGE PS3.3/BT601 provider. These metadata fields are declaration
+inputs, not an executed-matrix getter. The output discriminator separately
+tests their actual use. Do not infer native choice solely from ffprobe's
+missing tags, add a getter or assume an arbitrary709/full-range reference.
+At the qualified frame3 bitmap, require all native RGB channels above255,
+while the canvas bytes are255. After window/invert the same readout triple
+is unchanged while the expected physical bytes change. This distinguishes
+an unclipped query from canvas byte sampling without a new tolerance.
+
+| ID | Required observation | Wrong implementation rejected | Stage |
+|----|----------------------|-------------------------------|-------|
+| RQ1 | Exact3x2 point/ROI fixture, per-channel counts and values above255/below0, shape areas and boundary inclusion | Clipped/windowed values, planar stride, wrong row or per-channel membership | native CPU |
+| RQ2 | Existing dense statistics consumers retain values/errors/order; old and caller-scratch polygon entries retain independent crossing fixtures and insufficient-capacity refusal without growth | A second formula, denominator, hidden edge allocation or changed folder geometry | geom and unchanged native consumers |
+| RQ3 | Actual native epoch/selection/meta mismatch refuses without mutation, decode or fallback | Decoder history mislabeled as currently queryable pixels | native Session and video consumer |
+| RQ4 | Owned/foreign/reused bulk tickets, malformed lengths and query during held candidate support preserve open intent/source;4000-point storage, admission refusal and every-return release are accounted | A readout supersedes an open, releases another input or hides native geometry allocation | native plus built wasm ABI |
+| RQ5 | Point and ROI intents batch once per RAF, earlier same-kind intent16, invalid2^32/negative/fractional/nonfinite point does not retire a valid pending point or ROI, captured target changes refuse | Per-pointer crossings, truncation or values for another coordinate/source | core/actual worker CPU |
+| RQ6 | Old actual query result held across newer valid intent, show, source adoption or canvas effect is refused16 before public values | Late numeric data displayed under a new image label | CPU and real Chrome |
+| RQ7 | Visible3/current5 is unavailable until matching committed presentation, with no query-triggered Scroll/decode/show | Recovery hides missing retained data | CPU and held-copy Chrome |
+| RQ8 | Queued/issued close17 and terminal0, old ready/results ignored, postthrow settles both kinds and later valid transport recovers | Stranded callers or resurrected query lifetime | public/worker CPU |
+| RQ9 | Actual native colour declaration/fallback inputs first qualify PS3.3 studio use, then matched wasm at qualified frame3 reports unclipped white unchanged under window/invert; single-sample ROI count1/sd0/area1 | Wrong matrix context, mock or rounded RGBA stands in for native committed RGB | built Chrome |
+| RQ10 | Crop query validates native visible-grid bounds; direct same-module wrong-epoch query export refuses without new getter/second instance | Coded dimensions or worker-only source check hide native mistakes | built wasm/Chrome |
+| RQ11 | Intended stage/membership/identity mutation fails a named numerical or lifecycle assertion, exact restoration followed by green | Compiler/setup failure called semantic sensitivity | scoped native and integrated controls |
+| RQ12 | All accepted browser controls and unchanged mono/RGB/ICC/palette and folder query/calibration consumers remain, final source/artifact/graph sizes match | Query support changes image owners, unit policy or shipped module closure | combined feature tree |
+
+### Write ownership, tier and approval boundary
+
+Proposed files: existing Session/video/glue and a concrete video/query.rs,
+video.rs/protocol/worker/core index and tests, a concrete video-query.ts codec
+and test, geom stats/region/lib re-exports and their tests, optional video-worker geom dependency,
+lock/graph proof only if the actual resolved closure requires them. List
+unchanged dense callers and verify them before generalizing the provider.
+Do not edit existing viewport math, colour conversion, caches, tolerances,
+main/decode wasm budgets or folder routes. Add only the named local geom
+edge to the video graph after inspecting its actual closure, never relax
+the allowlist to make a build green.
+
+All arithmetic uses existing native providers on tiersA/B/C, with no GPU
+needed for queries. wasm-bindgen remains only in ocelli-wasm. No unsafe,
+decoded frame transfer, native object graph or render-loop allocation.
+Temporary query storage is per explicit command, not retained per frame.
+CPU tests and compilation cannot qualify actual readback bytes or canvas
+identity. Initial implementation grant, when approved, is source/CPU only.
+Matched release modules, ordinary size checks, actual Chrome and semantic
+controls require the later exclusive artifact/browser lease.
+
+LLD impact: public-api, pixel-pipeline, frame-open, build-targets and feature
+availability describe final query coordinates, units, source association,
+unavailable cases and compiled closure. README names the library readout
+methods and their index coordinates. Folder use/more documentation waits
+for its actual server-held-frame consumer, which this proposal does not
+implement or replace. DICOMweb, folder integration, corpus and benchmark
+instruments and deferred measurements remain separate open ACs.
+
+### Design review resolution
+
+Pass3 and consumer delta2 independently approve the private packed layout,
+real scalar iterators, phased allocation ownership and lifetime compatibility
+at reviewed proposal SHA42353e22. Canonical readout design pass3 records the
+reports and scope. There are no new operator questions. Implementation waits
+for complete provider reconciliation and an explicit bounded GLM grant.
+The1MiB bound is per native transaction and named associated payload, not
+a global browser transport-queue or combined high-water acceptance.
+
+
+## Coordinator publisher consumer correction, 2026-11-17
+
+Fresh matched native/API unione54eb714 passed50 of52 standing browser
+checks. The publication-order and held-recovery checks both caught a real
+consumer defect. Session commitment is absent after Scroll while the older
+physical bitmap can remain. The new native publisher correctly returnsfalse
+instead of throwing. The existing resize consumer ignoredfalse, advanced a
+successful-publication revision and claimed the current selection over a
+blank cleared canvas. The original expected-refusal assertions are retained.
+
+False from the converted publisher must follow the existing publication
+failure path in show and resize. A changed current-source resize still
+records its physical clear, with null producer index and one revision step.
+If republish returnsfalse, its own acknowledgement is unsuccessful with
+the existing error path, not a second successful-publication revision/index.
+A show whose publisher returnsfalse reports its own shown refusal0 through
+the existing failed-publication path, with no new successful revision, index
+or ring claim. This does not promise physical rollback after arbitrary
+post-write failures. Existing true results and declared legacy void-return
+behavior for show/resize remain compatible. The presentation handler still
+requires strict boolean, accepts a valid no-frame choice without paint and
+reports undefined as its named bridge error. Native publication truth,
+window ownership and source guards remain unchanged.
+
+Implementation is a bounded GLM worker.ts and worker.test.ts repair on the
+complete isolated provider union. Meaningful actual producer controls must
+exercisefalse after changed resize and show, preserving prior association
+facts and all current source/terminal behavior. The existing52 real Chrome
+controls must pass with their original assertions unchanged after a fresh
+core build. No native rebuild is needed if native source/artifacts remain
+identical. Actual window-specific controls remain subsequent work.
+
+
+## Coordinator DICOMweb video proposal, 2026-11-17
+
+Approved component design after general review1 and consumer delta2. No
+implementation grant follows this approval alone. Existing GLM leases remain
+bound to their private approved plans. This section does not change
+the folder worker-planes-to-local-held-frame route or introduce F202.
+
+### Scope and source authority
+
+Support initial and replacement library video opens from bounded WADO-URI
+Part10 and WADO-RS single-instance multipart responses. RetrieveFrames and
+rendered representations do not supply this input. Servers offering only
+rendered video remain a named gap. Native WebCodecs support/refusal and F242's
+MPEG2 boundary remain unchanged. No software video fallback is added.
+
+PS3.18 2026d [URI Service](https://dicom.nema.org/medical/dicom/current/output/chtml/part18/chapter_9.html)
+requires the study/series/object UID query context. Its URI media-type rules
+forbid transfer-syntax and charset parameters. Existing bounded
+DicomwebClient.retrieveWadoUri already requests application/dicom.
+[Instance media types](https://dicom.nema.org/medical/dicom/current/output/chtml/part18/sect_8.7.3.html)
+identify application/dicom as the PS3.10 file representation, including video
+transfer syntaxes. [Instance resource payload](https://dicom.nema.org/medical/dicom/current/output/chtml/part18/sect_10.4.3.3.html)
+contains the requested instances. These are representation requirements,
+not claims that a fetch's completion order establishes source freshness.
+
+Source facts use fullunion98887aa1, with reports
+/private/tmp/S48-F241-dicomweb-video-groundwork.md and
+/private/tmp/S48-F241-dicomweb-intent-groundwork.md. Native MIME, parsed DICOM,
+UID identity and prepared-video providers remain the only attribute authority.
+No JS MIME/Part10 parser, BitsStored guess or HTTP parameter overriding File
+Meta is introduced. All query strings/UID fixtures in tests are synthetic.
+Errors name static classes and do not echo response values or requested UIDs.
+
+### Public entry and common open ownership
+
+Add VideoDicomwebRequest and VideoSource.openDicomweb(request):Promise<void>.
+The request captures representation wado-uri or wado-rs, the existing bounded
+client's studiesServiceUrl, wadoUriUrl, injected fetch and optional cache,
+expected studyUid/seriesUid/instanceUid, and optional AbortSignal. Both base
+URLs use the existing client's configuration shape. The representation
+selects its existing retrieveWadoUri or retrieveInstance method. No client
+wrapper class, duplicate transport, arbitrary response callback or public
+native-response injection API is needed.
+
+Extend loadVideo's mutually exclusive initial input union with
+{dicomweb:VideoDicomwebRequest}. Existing raw and instance options remain.
+Normalize its identifiers, representation, endpoint configuration, callable
+fetch and signal before transferring the initial canvas, as existing inputs
+do. Capture primitive values and the fetch reference once, never reread a
+mutable request during later awaits. Malformed openDicomweb input rejects
+VideoError0 with no post, intent retirement or onError. The initial loader
+retains its existing VideoControlRefused/OcelliError normalization convention
+before canvas transfer. An already-aborted signal rejects
+the existing transport Aborted error before retiring another valid fetch.
+Closed or failed entry follows the existing open-local refusal0 policy.
+
+Use the existing source request allocator, open-intent counter and pending
+map. An open entry has a concrete fetching or posted phase. A valid fetched
+open reserves its own logical id/intent BEFORE fetching and retains that SAME
+id/intent for the eventual native post. Calling ordinary open later would
+incorrectly give an old HTTP completion a new intent, so do not implement this
+as fetch followed by an unrelated public open call.
+
+A newer normalized local or remote open retires only older FETCHING entries
+with VideoError16 and aborts their owned transport controllers. Invalid local
+input does not retire them. Already POSTED native candidates keep their
+existing actual-acceptance rules. In particular an actually accepted A may
+still adopt while a newer HTTP request is pending or later fails. A newer
+mere issue never becomes an actual native acceptance fence. No native source
+epoch is ordered numerically and no native release is used to cancel HTTP.
+
+An unposted retired body may never call the native issue seam, even if an
+injected fetch ignores abort and completes late. Remove its pending entry,
+drop body references and observe all losing asynchronous completions. Its
+promise settles exactly once. This is an explicit latest-normalized-intent
+rule for unposted transport, not a change to accepted native adoption.
+
+The bounded client's receive callback only captures its owned raw bytes and
+response kind, then returns. Native open is invoked OUTSIDE that callback
+AFTER retrieval settles and the same fetching entry/signal is rechecked.
+This prevents callback wrapping from erasing VideoError and prevents an
+HTTP abort check after receive from relabelling an actual native acceptance.
+Never mutate shared DicomwebClient callback/error semantics for this entry.
+
+Caller abort applies only while fetching, through one owned AbortController
+and an owned user-signal listener. Before posting, an abort reports existing
+transport Aborted, drops the body and makes no native call. On transition to
+posted, remove that listener and do not claim later caller abort can cancel
+or undo native acceptance. Once posted, the promise reports its own actual
+native outcome, preserving existing open semantics. This phase boundary is
+part of the API documentation, not a rollback promise. Close retires fetching
+entries17 and terminal worker failure retires them0, then uses existing
+posted-request handling. New calls after terminal state retain open0.
+
+For the initial loader, fetching explicitly includes the PRE-READY startup
+wait as well as HTTP. Reserve the same pre-post operation immediately after
+source construction, before fallible geometry setup or awaiting ready, and
+attach its abort/terminal ownership then. Native post requires actual ready
+and the completed bounded body. Do not leave the existing bare ready promise
+outside this cancellation scope. The operation owns and can dispose startup
+message/error subscriptions, observes losing promises and rechecks an already
+aborted signal when acquiring ownership. Abort while ready is held settles
+transport Aborted without fetching or posting native open. Loader failure
+cleans up the internal source and its subscriptions, preserves the primary
+refusal and terminates only a worker it owns. The existing rule is exact:
+options.worker === undefined is owned, ANY supplied factory is caller-owned.
+Do not terminate a supplied worker or claim the canvas transfer can roll back.
+Late ready/body continuations cannot reopen or post after retirement.
+
+Transport failures retain their own existing DicomwebError/OcelliError on the
+returned promise. Unposted cancellation and local preparation/postthrow do
+not synthesize playback onError callbacks. Already-posted native VideoError
+and actual worker-error handling retain their existing callback behavior.
+No new error namespace or generic CommitRefused wrapper hides native refusal.
+
+Post preparation and synchronous postMessage throw must remove the real
+pending entry, release fetching resources and settle that operation0 once.
+Refactor the common issue seam so existing local opens gain the same cleanup.
+Do not advance last-adopted state or alter an unrelated pending request.
+
+### Encoded representation and native preparation
+
+Keep the five-argument video_open_input ABI and add private input kind2.
+It carries empty raw uid and bitsStored0, just as an instance input cannot
+supply replacement pixel attributes. Extend the private worker input with
+encoded response body, representation, boundary for RS and expected UID
+identity. These are transport/request context, never JS-resolved attributes.
+
+Kind2's SINGLE existing bulk ticket owns an encoded envelope. Four explicit
+little-endian u32 words are magic0x31525744, version1, contextByteLength and
+bodyByteLength. They precede bounded UTF8 JSON context and then the complete
+raw response body, with no trailing bytes. JSON contains representation,
+expected UID triple and boundary only for RS. Unknown/missing fields, wrong
+representation/boundary combinations and malformed lengths refuse Instance20.
+Context is at most1024 bytes and body at most33554432 bytes, so maximum
+input is33555472 bytes, below the existing64MiB bulk cap. No second ticket or
+new result channel is added. Existing alloc/copy/claim ownership applies.
+
+The claim occurs ONCE through claim_owned before any owned-envelope/native
+validation, stamping exactly one native open intent. Foreign/missing/reused
+tickets preserve the existing transaction laws. An owned invalid envelope is
+a new refused candidate and may retire an older pending native candidate,
+while preserving the last accepted source. Preparation never stamps a fresh
+intent and the usual install_candidate support/acceptance pipeline is reused.
+Operation-local UTF8 opened outcomes retain their current schema/codes.
+
+URI parses one Part10 with decoded_dataset_max67108864. RS uses the existing
+native MIME parser under encoded_body_max33554432, decoded_max67108864 and
+max_parts1, requiring exactly one application/dicom part. Empty/multiple parts
+refuse. Reuse prepare_parsed_video_instance after that parse, never parse the
+same object again or feed MIME framing to the Part10 parser.
+
+Extract the existing folder expected-identity checks into the actual native
+provider and use them from BOTH folder and video. Require UI VR, one value,
+existing UID syntax/padding normalization and exact Study/Series/SOP Instance
+UID matches. Preserve the folder's current behavior and static error classes.
+For video also reject a present File Meta MediaStorageSOPInstanceUID that
+contradicts the dataset/request. File Meta supplies transfer syntax and parsed
+attributes supply the video declarations. If an RS part supplies an explicit
+transfer-syntax parameter, the native composition must reject disagreement
+with File Meta and cannot use it to override the body. Share existing MIME
+parsing, including quoted parameters, rather than introducing a second parser.
+Native identity, malformed MIME/context and limit errors map to Instance20.
+A valid still image retains NotVideo and supported video retains its own
+existing codec/colour/support refusal codes.
+
+Preparation borrows the envelope's body range rather than creating a second
+whole-body split/copy merely to remove its header. The native parsed object
+and prepared stream have their existing bounded ownership. Release raw,
+context, parser and candidate temporaries on every refusal/acceptance path.
+No extra retained cache, decoder pool, fixed allowance or wasm budget is
+approved. Browser chunks/assembly, source post clone, worker/envelope/bulk,
+parsed data and prepared stream are DISTINCT owners to enumerate in the
+implementation receipt. Per-response bounds do not prove combined memory
+high-water, especially when an injected fetch ignores cancellation. Combined
+memory acceptance remains deferred under the unchanged existing target.
+
+### Controls, write set and acceptance boundary
+
+| ID | Required observation | Plausible wrong implementation rejected |
+|----|----------------------|----------------------------------------|
+| DW1 | Initial and replacement URI/RS use only existing encoded-instance request paths and real native parsing, expected UIDs and all60 identities of the synthetic stream | Rendered bytes, MIME-as-Part10, JS attribute guess or mock substituted for native preparation |
+| DW2 | Empty/two-part RS, malformed boundaries/context, wrong UID VR/VM/value, FileMeta mismatch and part syntax disagreement refuse20 while old metadata/range/window/bitmap survive | Wrong instance or header override installs silently |
+| DW3 | Chunk cap and EOF checks retain existing bounded client behavior and abort/cancel releases its own transport resources | ContentLength trusted or unbounded response assembled |
+| DW4 | Old HTTP finishes after newer local/remote normalized open and never posts, both when abort works and when the injected provider ignores it | Late HTTP gets a fresh newer native intent |
+| DW5 | Already-posted A actually accepts while newer HTTP is pending then fails, and A still adopts its own actual result | Latest transport issue suppresses actual acceptance |
+| DW6 | Abort before post makes zero native calls, abort after post does not relabel or undo own actual result, native refusal remains VideoError rather than generic CommitRefused | Transport outcome claims native rollback or erases own refusal |
+| DW7 | Abort while initial ready is held settles without fetch/native post, startup subscriptions release, only default-created worker terminates, supplied factory survives and late ready cannot reopen. Close/error retire entries17/0 once and postthrow cleans only its own entry | Stranded initial load, wrong worker termination, leaked entry, late install or duplicate settlement |
+| DW8 | Direct built kind2 owned/foreign/malformed input controls, same-module actual support/adoption and meaningful intended stale/identity negative | CPU mock or setup exception called native/Chrome proof |
+
+Source/CPU implementation first, then an isolated matched module/core build,
+unchanged size/graph limits and exclusive actual Chrome controls. No live PACS
+or patient payload is required. No timing/RSS/HWM or benchmark acquisition is
+authorized. Existing library and folder/DICOMweb clients retain their affected
+consumer regressions. The folder video-frame route remains separate.
+
+Actual write ownership: native ocelli-dicom dicomweb/identity/frame_open and
+tests, existing folder identity caller, wasm video preparation/glue and tests,
+core video/protocol/worker/index and tests, current browser harness and final
+public-api/frame-open/build-target/availability documentation. Any resolved
+graph change requires an exact actual delta and a reviewed named local edge,
+not a widened allowlist to green. No new trait, forwarding-only wrapper,
+software decoder, dependency version, tolerance or budget change is implied.
+
+General review1 and consumer delta2 confirmed common pending-map phases,
+error/abort precedence, envelope/body lifetimes, shared native UID/MIME paths
+and the explicit initial pre-ready cleanup at reviewed SHA74db4be9. Canonical
+DICOMweb design pass2 records those scoped0D/0S/0N confirmations. There are no
+new operator questions. Any implementation needs a bounded GLM lease on a
+complete reconciled provider base and separate executed source/runtime proof.
+
+## Folder converted-frame foundation, proposed 2026-11-17
+
+Status: bounded foundation approved after independent pass3 with0D0S0N
+on2026-11-17. This grants only FH1-FH11 and their named native consumers.
+It fills in the held-frame part
+of the approved page-worker planes to local-process route. The source,
+upload, worker destination and page lifecycle contracts still need their
+own concrete design before that route can be built.
+
+### Confirmed representation and affected consumers
+
+`ColorTransform::map_video_planes` writes caller-owned `Rgb` triples. The
+current folder `HeldFrame` owns integer sample bytes with a
+`StoredPixelDescription` and byte order. Those representations cannot be
+interchanged by relabeling the bytes. Video RGB is already converted, can
+be negative or above255 and remains raw until a display draw.
+
+Use one concrete pixel-owner enum on `HeldFrame`: packed integer samples
+with their description and byte order, or converted `Vec<Rgb>`. Move the
+producer's converted vector into the latter variant. Do not retain a second
+full-frame sample owner or manufacture an integer descriptor for floats.
+Frame facts, calibration and sample-table frame identity remain explicit
+frame metadata. A converted recipe must not run a second matrix, sample
+scale or ICC transform.
+
+Make the colour recipe itself concrete: `ColourRecipe::Packed` owns one
+`Box<PackedColourRecipe>` containing the current transform, ICC disposition
+and palette-fallback fields. `ColourRecipe::ConvertedVideo` carries only the
+original source's ICC-presence boolean, never profile bytes or a transform.
+`Recipe::Colour` holds that enum directly, replacing its
+current outer box. Packed colour retains one box and converted colour needs
+none. `colour::recipe` still returns a borrowed colour recipe for value and
+statistics callers, now with an exhaustive two-case dispatch. Do not use a
+dummy transform, optional transform whose absence is ambiguous, or a second
+borrowed wrapper hierarchy.
+
+The converted construction/insertion entry takes the intended file key,
+sample index, actual sample-table count, dimensions, owned RGB vector, the
+source-derived ICC-presence flag and
+the supplied facts/calibration results together. It checks count positive,
+index below count, nonzero checked dimensions within the existing folder
+`MAX_PIXELS`, converted width no greater than the existing65536-pixel
+`BAND_PIXELS` bound, and exactly one `Rgb` per pixel before construction. Reuse
+that existing band constant rather than introducing a second numeric limit.
+The width cap keeps a complete row within the current whole-row scratch
+policy, including directly constructed converted frames. The same
+validated index is used for insertion. Zero dimensions refuse Attribute,
+checked size overflow, width beyond that band bound or the existing pixel
+cap refuses TooLarge, wrong RGB
+length refuses Decode, and zero count or index outside count refuses Frame,
+all before insertion. `HeldFrame.frames` is the
+actual table count, not a substitute DICOM Number of Frames. Source/file
+qualification remains a required precondition of the later upload design.
+
+The constructor sets converted colour recipe, preserves the supplied facts
+and calibration results without inventing attributes, and marks automatic
+window and scalar ValueFacts as ColourNotApplicable. Metadata errors keep
+their existing consumer-specific use: RGB readout does not acquire a spacing
+requirement merely because calibrated measurements need spacing. Converted
+preview keeps `Preview.icc` and its header as the source's profile presence,
+not an applied-profile flag, and reports palette fallback false. No profile
+is applied. The source inspector separately states that video colour comes
+from the stream and a present ICC profile was not applied. An inconsistent successful
+pixel-owner/recipe pairing refuses Decode before any integer unpack or RGB
+read. Existing packed recipe errors keep their refusal behavior.
+
+The affected consumers are `preview::render_held`, colour band access,
+`value::colour_value_json`, `measure::colour_statistics`, every integer
+sample accessor, `HeldFrame::charged_bytes`, cache insertion and the cached
+frame drop, retirement and byte-recycle paths. Audit their exhaustive matches
+and image fixtures together. Include `serve.rs`'s direct sample extractions,
+decode/recycle continuations, colour-workspace dispatch and grey sizing in
+that owner/accessor migration. The native folder does not depend on the wasm
+boundary crate.
+
+### Sampling, display and resource ownership
+
+Existing colour band access supplies both readout and statistics. For
+converted frames, it takes the checked row range directly from cached RGB
+and fills at most the existing bounded scratch band. It does not unpack
+integers, rescale, clip, window or apply ICC. Existing packed branches keep
+their providers. Raw observations use RGB units and report paddingExcluded
+as zero. Numerical zeros participate in the selection like other finite
+channel values.
+
+Rendering uses the existing `ColourWindow` followed by the existing renderer
+byte sink. The current integer `colour_bytes_into` entry is insufficient:
+it deliberately rejects stored colour outside the display range. A named
+converted-RGB entry may share its existing private byte sink and window
+provider. It must not add a rounding, clamp or window formula in the viewer.
+Window into bounded draw scratch while cached raw RGB remains immutable.
+
+Both colour recipe variants share the existing folder draw request policy
+and validation order: presets, window index, series window and a non-LINEAR
+function refuse ColourNotApplicable. Numeric window and invert remain
+supported, with the current omitted-field defaults128/256 and existing
+ColourWindow validation producing Window for an invalid pair. The library's
+different preset policy does not replace this folder policy. Packed draw
+output and refusal mapping remain unchanged.
+
+The new renderer entry takes immutable raw RGB, columns, a validated
+ColourWindow, existing RGB scratch and caller-owned three-byte output. It
+requires nonempty whole rows, nonzero columns and exactly three output bytes
+per input pixel, with checked arithmetic. Wrong output length refuses
+RasterError::OutputLength, invalid extent or scratch admission refuses
+RasterError::Extent. Every channel in the displayed input band must be
+finite, otherwise it refuses RasterError::Unavailable. All checks and scratch
+admission precede the first band-output write. Finite negative and above255
+inputs remain allowed and reach the shared byte sink only after the window.
+Do not use that sink's existing nonfinite-to-zero behavior for this entry.
+
+The converted folder branch maps that unavailable result to Attribute,
+extent/admission to TooLarge and an output/layout mismatch to Decode. Its
+invalid-window result remains Window from the shared request validator.
+This new branch does not change the packed renderer's existing mapping.
+A later-band failure returns no preview for publication even if earlier
+scratch bands were filled. This whole displayed-band rule is independent of
+value/ROI selection-local finite checks. Construction does not scan the
+entire vector for finiteness and thereby poison an unrelated finite query.
+
+The cache charges the active vector's actual capacity times the element
+size, plus the actual frame size and its charged recipe/value heaps. Packed
+recipe charging includes its one box and existing transform heaps. Converted
+recipe has no heap. For converted frames additionally count the actual
+capacities of owned FrameFacts strings/corner data through one concrete heap
+size calculation. Facts errors and inline calibration add no hidden heap.
+The existing packed FrameFacts heap omission is legacy scope, not evidence
+that all metadata was already charged. Preserve its existing admission terms
+apart from the actual struct-size change, and make no total resident-memory
+claim from that legacy accounting. Do not silently broaden packed charging.
+
+Converted RGB never enters the integer `Vec<u8>` recycler, free-byte counters
+or same-length byte-reclamation candidate lists. Ordinary budget eviction
+and forget can drop either owner. Refused insertion still returns the
+existing reader Arc for its own response, so the allocation releases only
+when its final reader drops. The later upload design must charge the
+producer/inflight owner before cache admission and through rejected readers.
+
+Converted-frame insertion explicitly skips `take_encoded_if_ready`, even
+when every converted frame index is cached or the source has one frame.
+Packed insertion retains the existing all-frames retirement rule. This
+discriminator belongs in the foundation, not a later source patch. It does
+not pin encoded files against ordinary LRU pressure or forget. The future
+source design must account separately for source/table owners and outstanding
+upload/preview readers, without relying on converted-cache completeness.
+
+The folder keeps its existing single page-edge to index-centre coordinate
+conversion. Library query coordinates do not replace that convention.
+Existing region membership, calibration and population statistics remain
+the providers. A selected nonfinite channel refuses the complete observation.
+An unrelated pixel outside the selection does not poison it.
+
+### Acceptance controls and boundary
+
+| ID | Required observation | Wrong implementation rejected | Stage |
+|----|----------------------|--------------------------------|-------|
+| FH1 | Converted RGB above255 and below0 is unchanged through readout and channel statistics before and after window and invert, while display bytes change | Integer relabel, clipping before readout or mutating cached RGB | Native consumers |
+| FH2 | Independent rectangle, ellipse, polygon and last-column cross-row fixtures retain the folder coordinate convention and raw channel values | Library half-pixel convention copied into the folder or wrong stride | Native consumers |
+| FH3 | Existing studio and full-range 8/10-bit plane fixtures convert once, then the produced vector moves into the held owner | Re-conversion, second scale or ICC pass | Native conversion and held-frame composition |
+| FH4 | Excess RGB capacity is charged, rejected insertion and forget release it, integer recycle behavior remains unchanged | Uncharged float owner or float allocation treated as integer bytes | Actual cache owners |
+| FH5 | Mono, RGB, palette and ICC image controls retain their existing output and refusals | New representation weakens existing image acceptance | Native regressions |
+| FH6 | A deliberate raw clipping or second-conversion mutation fails its intended raw-value assertion, exact source restored and green | A screenshot or display-byte assertion mistaken for raw preservation | Negative control |
+| FH7 | Converted renderer rejects wrong output length, empty/non-row extent and nonfinite display input before changing sentinel output, but windows finite negative/above255 RGB through the shared sink | Silent black for nonfinite, partial band write or premature clipping | Renderer provider |
+| FH8 | Converted construction rejects dimensions/count/index/sample-length mismatch, owner/recipe misuse refuses, and preset/index/series/non-LINEAR/invalid numeric-window controls retain the selected folder policy | Dummy descriptor/transform or library caller policy applied to the folder | Native consumer composition |
+| FH9 | Inserting all converted frame indices retains the encoded file absent ordinary pressure, while the packed all-frames retirement regression still passes | Converted cache completeness retires the seek source | Actual cache insertion |
+| FH10 | Converted charge includes excess RGB capacity and owned facts capacities, no float reaches byte reuse, and a refused/forgotten frame remains alive only through its actual reader Arc | Length-only charge, metadata omission or claimed immediate free with a reader alive | Native owner lifetime |
+| FH11 | Width65536 with height1 constructs and uses one supported whole-row band, width65537,height1 and width65538,height2 refuse TooLarge before insertion or scratch growth | Pixel-cap-only admission permits a row larger than the promised65536-pixel band | Native admission boundary |
+
+Use the earlier approved3x2 RGB values and independent geometry expectations
+for FH1 and FH2, with the folder's existing point conversion applied once.
+This is consumer composition evidence, not actual browser video playback.
+The future HTTP tests must call these same consumers with an actually posted
+frame and qualify its source and sample identity.
+
+No HTTP route, source-generation scheme, new decoder, dependency, memory
+budget or performance acquisition is approved by this foundation. The complete
+folder design must still specify bounded planes admission, desired-frame
+reservation, late upload refusal after seek or forget, encoded-source
+lifetime, the shared WebCodecs producer's destination and the page's actual
+cine and inspector behavior. No full-feature completion follows from FH1
+through FH6 alone. Memory and timing observations remain deferred.
+
+
+## Folder source and planes transport proposal, 2026-11-17
+
+Status: approved after independent pass3 with0D0S0N on2026-11-17.
+Implementation proceeds through the bounded handoffs below. The approved
+FH1-FH11 foundation is separate. This section supplies the concrete native
+source, reservation and transport contract missing from the original route A.
+The shared producer and page composition below are contract requirements,
+with a separate implementation handoff after this design is clean.
+
+### Existing authority and chosen owners
+
+The normative source remains the transcribed HLD boundary and codec rules,
+PS3.3 colour rule, original route A and operator decision2 above. They do not
+specify HTTP tokens or source ownership. Those are project choices here.
+The native folder never depends on ocelli-wasm. Browser decoding still uses
+the existing Rust WebCodecs producer, not a second JavaScript demuxer or
+planner. A native or browser source is never identified by a file name,
+last-modified time, currentTime or decoder history alone.
+
+Extend the existing value at HeldKey::File(FileId) to ordinary PostedBytes
+or a prepared folder video source. Keep the same non-reused FileId and page
+ownership, not a second independently evicted source map. The prepared owner
+holds one extracted stream vector, one SampleTable, transfer syntax, Bits
+Stored, narrow source declarations, source ICC presence and bounded original
+metadata-only bytes. It owns no decoded frame. The metadata bytes come from a new narrow native helper over the SAME parsed
+object. After prepare_parsed_video_instance has extracted its stream and all
+source declarations, consume ParsedDicom::into_object, remove top-level Pixel
+Data, Float Pixel Data and Double Float Pixel Data, then call the existing
+dicom-object write_all into a bounded fallibly growing Vec writer. The
+metadata File Meta retains the original transfer syntax. dicom-object0.10.1
+writes encapsulated-syntax data sets without a pixel decoder. No parsed-object
+clone or fragment owner survives. Serialization failure or capacity beyond
+the source metadata cap refuses before installation. The existing
+split_pixel_payload walker is NOT used here: it supports uncompressed syntax
+and defined-length Pixel Data, so it cannot strip these video objects. The
+original posted body is
+released after successful replacement and its last existing reader.
+
+A new concrete SampleTable owned-heap-size method counts actual capacities
+of samples, reassembled TS bytes, codec string and description. The source
+charge includes those heaps, stream and metadata byte capacities and actual
+source structure. Sample ranges for TS continue to use sample_data and its
+reassembled owner. Never infer capacity from slice length or clone the table
+for another owner. This source charge replaces the old posted byte charge
+under the same LRU key. Existing packed files retain their accounting.
+
+Preparation uses the actual parsed object and prepare_parsed_video_instance,
+then codec demux. It captures metadata-only bytes and ICC presence from that
+same file. Existing frame_facts and calibration_inputs remain the metadata
+providers, evaluated for the requested sample through a narrow helper over
+the retained metadata bytes. Their existing invalid/out-of-declared-range
+metadata results remain explicit, while table sample count and index govern
+video identity. A wrong DICOM Number of Frames does not shorten the table,
+invent valid per-frame metadata or prevent RGB readout. No metadata result
+becomes a fabricated spacing or calibration success.
+
+Preparation is outside the cache lock under an existing decode permit.
+Before replacing the entry, recheck under the cache lock that the exact
+original PostedBytes owner remains live for that FileId and page. A missing,
+evicted, forgotten or already replaced entry refuses. No Flight/doomed
+entry or surviving Arc alone authorizes replacement. Invalid preparation
+leaves the existing entry untouched. Concurrent preparations may reuse a
+prepared winner only when it is the same FileId and same live source.
+
+Source stream and metadata byte limits derive from the existing64MiB video
+bulk/input ceiling. Visible pixels use the existing library converted-frame
+ceiling,64MiB divided by12, plus folder MAX_PIXELS and BAND_PIXELS width.
+This route does not raise those limits or promise larger browser frames.
+Dimension multiplication, sample count conversion and all charge arithmetic
+are checked. Named too-large or allocation refusals precede installation.
+Ordinary LRU eviction and forget may revoke a source. Converted completeness
+never retires it. A cached converted frame may remain readable afterwards,
+but another decode/upload requires a newly posted live source identity.
+
+### Page slots and wanted-frame authority
+
+The existing page supports at most nine viewports. Keep at most nine fixed
+video reservation slots per live PageToken, within existing page ownership
+and sweep lifetime. Each slot contains a safe integer issue high-water mark
+and optional selected FileId, table sample index and worker epoch echo.
+A page owns one increasing issue counter per slot across file changes and
+worker replacement. Exhaustion refuses before mutation, never wraps.
+
+A valid want names page, slot0..8, live source FileId, sample index, issue and
+worker epoch. Native route headers are X-Ocelli-File, X-Ocelli-Page,
+X-Ocelli-Frame, X-Ocelli-Video-Slot, X-Ocelli-Video-Issue and
+X-Ocelli-Video-Epoch. Slot, sample and epoch are canonical unsigned decimal
+u32 values, with slot additionally0..8. Issue is canonical decimal in
+1..=Number.MAX_SAFE_INTEGER. Page and FileId retain their existing parsers.
+Duplicate, missing or unusable required headers refuse without changing
+a reservation. All scalar validation and sample bounds checks precede changing
+the slot. A strictly newer issue replaces its wanted tuple. The same issue
+and identical tuple is an idempotent retry. A lower issue or same issue with
+a different tuple refuses stale. Two viewports of one source are independent.
+A native cache hit is reported for the exact tuple, not inferred from the
+worker's previously shown index. A miss authorizes only that exact upload.
+
+Selection of another file in a slot and explicit release use a newer issue
+to clear the old wanted tuple before any new decode. Retain the high-water
+mark until the page loses its final live file or is forgotten. File forget
+revokes every slot selecting it. Page forget removes its slots and files.
+Source eviction invalidates wants through live-source lookup even if a slot
+still contains the old identity. Sweeping never leaves slot maps for pages
+that hold nothing. A late want cannot create page/source ownership anew.
+
+Uploads qualify live page/source and the exact wanted tuple before body
+admission and again atomically with cache insertion after conversion.
+Recheck source owner identity after any cache reservation that can evict it.
+The final commit requires BOTH source and new frame to remain admitted.
+If their charges cannot coexist, refuse cache admission and acknowledge no
+frame. Do not publish200 from the foundation's response-local Arc when cache
+insertion was refused. No stale upload may recreate an absent FileId.
+
+A source Arc borrowed for preparation, delivery or upload remains an owner
+after eviction. Pair each such borrow with an RAII inflight charge until its
+final request reader drops. A conservative full source charge per outstanding
+lease is permitted and explicitly overcounts shared live allocations. Do not
+claim it is exact process RSS or a new cache budget. Plane bodies, temporary
+10-bit words and RGB capacity are separately charged to their actual owners.
+Conversion uses the existing two decode permits, never32 connection-sized
+RGB allocations. Rejected insertion retains its RGB charge until the final
+actual reader drops. No cache lock is held over body reads, conversion or HTTP.
+
+### Concrete HTTP shape and bounded admission
+
+Use POST /video-source with existing file and page headers and an empty body
+to prepare or describe a live source. Return its source identity, actual
+sample count, timing, coded/visible sizes, colour and diagnostics. POST
+/video-stream with the same live identity and empty body returns those exact
+extracted encoded bytes to the page worker once. Its UID and Bits Stored are
+native response metadata, never caller authority. Both routes refuse gone
+rather than reposting a source internally. They never return decoded pixels
+to the main thread. The worker fetches the encoded body itself.
+
+POST /video-want carries the validated slot/issue/sample/epoch headers and
+no body. POST /video-release carries page/slot/new issue and no body. Returns
+carry only qualified scalar identities and hit/miss or named refusal.
+Native FileId and worker epoch are distinct namespaces. An epoch is compared
+only inside the source/slot/issue tuple, never used as a FileId substitute.
+
+POST /video-frame names the same FileId and page in existing HTTP headers.
+Its slot, issue, sample and epoch headers duplicate their binary fields and
+must match exactly. Its fixed48-byte little-endian header contains magic:u32=0x3146564f,
+version:u32=1, issue:u64, slot:u32, sample:u32, format:u32, columns:u32,
+rows:u32, payloadLength:u32, workerEpoch:u32 and reserved:u32=0. Format1 is
+I420,2 is NV12 and3 is I420P10. Header and body must agree exactly, including
+no trailing bytes. Require positive even visible dimensions, supported width
+and pixel ceiling, and source visible dimensions/depth agreement. Payload
+is tightly packed Y,Cb,Cr for I420, Y,CbCr for NV12 and little-endian
+16-bit Y,Cb,Cr for I420P10. Eight-bit payload is pixels*3/2 bytes and
+10-bit payload is pixels*3 bytes, with checked arithmetic and exact lengths.
+No arbitrary strides, plane offsets, RGB payload or unsupported format is
+silently normalized.
+
+Before collecting the body, require usable Content-Length, qualified file,
+page and slot headers and a live wanted reservation. Cap the declared length
+at48 plus three times the existing converted-pixel ceiling. After reading
+the fixed header, compare exact dimensions/format-derived length before
+reserving the payload. Reject malformed or oversized input before a body-sized allocation. The
+existing bounded header read-ahead may already contain a small body prefix,
+which remains charged. It is not permission to reserve or collect the full
+planes before the fixed-header checks. BodyCharge records actual collected
+capacity. Do not use the
+generic1GiB BODY_CAP as the video planes limit or allocate a full generic body
+then announce a smaller route limit. Malformed input is400, oversized413,
+gone410, stale409 and unavailable permit/cache503, with static named reasons.
+
+A small pure tight-plane/depth helper in ocelli-pixel is the shared lower
+provider for format, checked plane ranges and10-bit word assembly. Both the
+existing wasm build_planes wrapper and native upload use it. Native conversion
+uses the existing ColorTransform video matrix, DisplayScale and map_video_planes
+once. Caller error mapping remains explicit and existing library codes stay
+unchanged. No new dependency, trait, matrix or quantization formula is added.
+Move the converted Vec<Rgb> into the approved foundation constructor, supplying
+actual table count, index, source ICC presence and metadata results.
+
+On a video frame miss, /preview, /value, /measure and region consumers return
+video-frame-required, never feed stream syntax to the image registry. Hits
+use the actual converted held owner and existing consumers. Successful upload
+returns only the accepted tuple. The page then requests its normal preview.
+An intervening eviction may require another qualified want/decode. Preview
+publication still checks the page's current file/frame/window/geometry issue.
+Upload acknowledgement alone is not a physical-presentation event.
+
+Coordinator note of 2026-11-21: the existing region consumer changed under
+F-279, whose approved plan windows a colour region through Rec. 709
+luminance rather than refusing it (F-279 plan, the operator decision and the
+`POST /region` row). A converted video frame hit therefore answers 200 with
+its luminance extremes, and the native-source stream test in `serve.rs` now
+pins that reply, one pixel at 224.2517865709613 within one f32 ulp, where
+it first pinned the pre-F-279 refusal of 400.
+
+### Shared producer and page composition requirements
+
+Add a concrete Library versus Folder destination to the existing Rust
+WebCodecs session. Open/support/plan/queue/output selection/copy/close/flush
+and decoder backstop remain the same providers. The transport deadline below
+is separate. Open a lazy private Folder worker and wasm instance per occupied
+video slot, at most nine per page. Each instance has its own existing VIDEO,
+WAITS and OPEN_INTENT globals. Reusing the producer implementation does not
+mean sharing one mutable session between slots. Hide/removal, page unload
+and slot release close that decoder, abort its owned uploads and terminate
+its page-owned worker. File replacement in a slot releases its former source
+before installing the replacement. Native issue revocation is independent.
+
+The private folder open export binds an immutable Folder upload callback for
+that open, with the native file/page/slot destination. A private folder show
+entry takes sample and already reserved issue, snapshots them with the actual
+worker epoch/target/generation before any copy await, and passes only that
+captured tuple and its owned buffer to the callback. It never reads a mutable
+latest issue to label an older copy. The normal library exports retain their
+existing destination and signatures. At the existing CopiedFrame seam,
+after VideoFrame has closed and before wasm land_frame conversion, the Folder
+branch posts the owned tight planes directly from the worker. For Folder
+only, allocate48 plus allocationSize once and give copyTo a Uint8Array view
+of the payload range at offset48. After closing the frame, fill the fixed
+header and fetch the whole owned buffer. No Blob, concatenation or second
+full planes vector is used to prepend the header. Library keeps its existing
+offset0 ArrayBuffer copy and landing. The copied-frame representation records
+the payload offset and length explicitly, never treats the prefix as a plane.
+A private upload callback stays in the worker and receives no wasm view. It does not
+commit a hidden wasm RGB frame, create a library canvas or convert twice.
+The same source/target/generation and WAITS checks apply before upload and
+after its response. Native reservation checks independently govern insertion.
+Each upload owns an AbortController and a15-second settlement deadline,
+matching the existing native request read-timeout duration but separate from
+the decoder backstop. Timeout refuses with a static upload-timeout transport
+reason and settles the owning show once. A promise race bounds settlement
+even if fetch ignores abort. Completion, supersession, release and source
+replacement clear the timer and active callback references, abort only the
+owned controller and drop worker-held plane references. If the browser still
+owns an ignored fetch, it can retain its request body until that fetch ends,
+which is a transport owner, not a claimed freed allocation. Late success or
+failure cannot change WAITS, source/shown state, native reservation or public
+events. Supersession/release also settle the old show by their existing names.
+A worker reports a complete scalar timeout tuple containing file, page,
+slot, issue and epoch. It never mints a page issue. The page compares it to
+its CURRENT complete slot tuple. Only an identical current tuple may cause
+the page-owned counter to advance and send a higher-issue release, gating
+further use until that release or a successful newer want/release. If a newer
+want or worker tuple already exists, the old timeout causes no native mutation.
+A failed release leaves only its still-matching current tuple unusable. A
+late release response never clears or marks a newer tuple unusable. Abort
+alone is never treated as native revocation. Controlled timers and held responses test this lifetime
+without latency or throughput acquisition.
+
+Folder held fast paths require the native want's actual cache hit. Decoder
+history or video.shown cannot suppress a required upload after eviction.
+The worker aborts its owned fetch on supersession/release, but native authority
+is revoked by the new issue, not assumed from abort. Only the default-owned
+worker is terminated by its owning lifecycle. No VideoFrame, planes, RGB,
+ImageBitmap or decoder canvas is posted to the page. Main-thread messages are
+bounded commands, metadata and scalar outcomes only.
+
+Integrate video ensure-frame before the existing requestGrey/preview chain.
+Keep normal window, readout, region statistics and per-sample annotation
+identities. Window or invert on a held frame redraws raw RGB without decode.
+Native source/table fields drive inspector and sample expansion, including
+stream-authoritative mismatch diagnostics and ignored ICC presence. Cine uses
+successive stream PTS/timescale intervals, keeps the previous image on a late
+frame and advances no sample silently. Missing/unusable stream timing is a
+named fallback to the existing slider, never currentTime-derived identity.
+
+Serve the actual private page worker, wasm glue/module and all real imported
+core modules. Update the existing LIBRARY_FILES import-closure test to cover
+the complete module graph without weakening it. No broad security/CSP suite
+is part of this assignment. Existing serving policy is preserved.
+
+### Route acceptance controls and implementation boundary
+
+| ID | Required observation | Wrong implementation rejected |
+|----|----------------------|-------------------------------|
+| FV1 | Real synthetic H264/HEVC preparation serializes pixel-free metadata and later reads per-sample facts, using the same parsed object's UID, stream, table, colour and TS reassembled ownership | Browser attributes override source or table ranges use wrong owner |
+| FV2 | Two slots independently upload different samples of one file, same-slot newer issue retires only its predecessor | One global wanted frame per file |
+| FV3 | Hold old body, then seek, switch file, forget or evict source, release body and reject without cache resurrection | Admission-only check or Flight treated as durable authority |
+| FV4 | Hold conversion before insertion and repeat FV3, including coincident worker epochs in different files | Check-before-conversion race or epoch-only identity |
+| FV5 | Source+frame cannot coexist, insertion refuses and no200 acknowledgement is emitted | Response-local reader mistaken for cache admission |
+| FV6 | Source/table/metadata/vector capacity and evicted-source reader charges remain until actual release | Slice length charge or off-cache Arc hidden from accounting |
+| FV7 | Header limit, exact tight layouts, even dimensions, depth and trailing controls fail before payload allocation or conversion as applicable | Generic1GiB body collection or malformed plane normalization |
+| FV8 | Actual shared producer closes frame before upload on success, copy throw and rejection, with no wasm conversion on Folder destination | Second decoder, duplicate conversion or leaked VideoFrame |
+| FV9 | Cache eviction followed by same-index want miss performs a new upload, held window/invert does no decode | shown-history fast path or decode for presentation-only change |
+| FV10 | Actual Chrome folder pixels, sample labels, native value/ROI and annotations refer to the same embedded sample code through rapid seeks | currentTime identity, canvas-derived values or stale public adoption |
+| FV11 | Stream timing and mismatch inspector are functionally exercised, unsupported decoder keeps last frame with its named refusal | DICOM Cine Rate overrides stream or blank failure |
+| FV12 | Existing image fixtures, module closure and library browser lifetime/window/query controls remain unchanged | Folder destination weakens the shipping library route |
+| FV13 | Two occupied page slots own independent real workers, concurrent different-frame shows and replacement in one leave the other usable | Nine native slots backed by one mutable VIDEO session |
+| FV14 | Held upload times out and settles once even when fetch ignores abort, release/supersession clear timers and late200 changes no state | Decoder backstop mistaken for an HTTP deadline |
+| FV15 | Folder copy writes into the48-byte-prefixed payload view, closes before fetch and posts exact native envelope, library copy remains offset0 | Full-plane concatenation, prefix interpreted as pixels or mutable latest issue labels an old copy |
+| FV16 | Delay timeout41 until want42 succeeds, then deliver timeout and late HTTP result, leaving42 usable with no release43 for41. Current41 timeout separately sends a qualified higher release, including failure handling | Stale timeout or release response revokes a newer slot |
+
+These controls require actual native HTTP and final matched Chrome composition,
+not helper tests alone. Source and reservation, transport/native conversion,
+shared producer, page composition and benchmark instrument are separate GLM
+handoffs after design review. Performance, cine throughput, latency, RSS/HWM
+and comparison acquisitions remain deferred. Functional scheduler controls
+supply no performance score. No complete-feature claim follows from this draft.
+
+
+## Native page-slot storage amendment, proposed 2026-11-18
+
+Status: approved after independent review, 0 defects and 0 smaller issues.
+Controller implementation is authorized within this bounded amendment.
+Native C1 source preparation proceeds separately. This makes the previously
+approved per-page nine-slot authority a concrete accounted owner, based on
+actual CacheState.pages, holds, keep_inspect and Lru admission behavior.
+
+Use one CacheState-owned Vec<PageVideoSlots>. Each record contains PageToken
+and an inline array of nine slots. Each slot contains a safe issue high-water
+mark and an optional scalar FileId/sample/worker-epoch tuple. Released means
+wanted=None with its high-water retained. It owns no source, frame, String,
+Box, Arc or separate map node. No reference into this Vec survives unlocking.
+Lookup is a bounded linear scan, with no speed or optimization claim.
+
+Share the existing KEPT_INSPECT_CAP16MiB retained-metadata allowance:
+
+    retained inspect heaps + actual slot Vec capacity * size_of(record)
+        <= existing KEPT_INSPECT_CAP
+
+The fixed Vec header is inline CacheState bookkeeping. Existing map/allocator
+and request-reader qualifications remain explicit. This is a retained-payload
+bound, not measured process RSS. No new retained budget is added and no
+inspection or high-water protection is disabled to admit a controller.
+
+This explicitly changes mixed video/inspect admission: slots consume some
+existing inspect quota. An image-only viewer with no slot allocation retains
+its previous behavior. Existing live inspect replies and live controllers
+are kept. New inspect replies and new controllers may refuse when their
+combined retained payload cannot fit. Admission may sweep dead replies and
+dead controllers, never evict a live controller or live reply for room.
+Existing slot updates/releases require no allocation and remain available
+when the shared pool is full. GET /held's retained metadata count includes
+both owners, so the old field does not silently omit controller storage.
+
+When growth is needed, build a fallibly reserved candidate Vec without
+changing the live vector. Check its actual resulting capacity and the shared
+quota before publishing, copy only the small scalar records, then swap under
+the existing cache mutex. Account this candidate as a temporary inflight owner
+until swap or refusal. At most one growth transaction exists because that
+same mutex serializes it. The old retained vector and new temporary allocation
+may coexist. No process-peak success is inferred from the retained cap, and
+final memory acceptance remains deferred. On refusal, existing records and
+high-water values remain byte-identical. The implementation must release a
+failed candidate and its charge on every return. Remaining spare capacity
+following record removal stays charged. When no controllers remain, replace
+the Vec with a new empty one to release its allocation.
+
+A page is live while any FileId associated with that PageToken has actual
+held bytes/source OR a held frame. Check holds under the cache mutex, not
+membership in the lazily swept pages map. Evicting the last video source
+while an ordinary packed file or its decoded frame remains does not reset
+that page's marks. Audit pruning after complete LRU removal/replacement,
+frame reclamation, encoded retirement and explicit forget transactions.
+Forget of a source revokes wants naming it. Frame eviction alone does not
+revoke a want whose source remains live. Final actual held ID disappearance
+prunes the controller even below the old4096 membership sweep threshold.
+An inflight reader never authorizes recreation of the page or source.
+
+A release may arrive before the first delayed want. On a live page, validate
+slot and safe issue before allocation, admit a controller within the same
+quota if absent, and record the released high-water. An absent controller is
+not permission to acknowledge release as a no-op. Lower wants then refuse.
+Equal release is idempotent only for an already released identical issue.
+Equal issue against an active want is a changed operation and refuses. No
+live page means no controller creation. Quota refusal is a real failure,
+which the page's existing current-tuple rule must preserve as unusable until
+a successful newer want/release. Old timeout and release responses cannot
+mutate a newer slot, as FV16 already specifies.
+
+Required controls add to FV2-FV7/FV16:
+
+- Video A and ordinary B share a page. Evict A, retain B bytes or only B's
+  decoded frame, and retain all high-water marks. A fresh source C cannot
+  accept an older or changed equal want. No source is pinned.
+- Receive release42 before delayed want41 on an otherwise live page with no
+  controller. Record42/None, then refuse41. Full-quota admission failure must
+  not be reported as successful release.
+- Remove the last actual held ID while stale pages-map rows remain, then
+  refuse a late old want/upload without recreating authority.
+- Fill the shared quota with live inspect heaps plus actual slot capacity.
+  Existing update/release succeeds, a new controller refuses atomically and
+  accepted inspection replies remain usable. Image-only controls retain old
+  admission and census behavior when slot allocation is zero.
+- Remove one controller while another survives and keep spare capacity
+  charged. Release the allocation when the final controller leaves. Check
+  temporary-growth charge and exact rollback after a refused candidate.
+- Hold an upload across vector growth, removal or same-slot supersession.
+  Its copied scalar tuple must be requalified at final insert, preserving
+  another slot. No pointer or borrow into the vector crosses that gap.
+
+This amendment grants no benchmark or process-memory acquisition. The actual
+allocation/lifetime tests are functional owner accounting, not an RSS figure.
+
+Native C1 implementation confirmed the locked dicom-object dependency is0.10.0.
+The metadata-only path uses that pinned version's existing write_all writer.
+No dependency version change is required.
+
+Private Folder show outcome clarification, 2026-11-18, approved under the
+existing operation-local refusal ownership contract. The new private
+video_show_folder resolves UTF8 JSON status bytes, accepted:true/code:0 on
+success or accepted:false/code/error from that show's own Result. It never
+reconstructs its result from global REFUSAL after an await and does not write
+that compatibility slot. Existing Library video_show keeps its numeric return
+and existing global semantics. This prevents a superseded old show from
+relabeling a newer Folder refusal. The worker captures its complete wanted
+tuple before awaiting and uses only that operation's status, with upload
+transport failures retaining their own captured code and static sentence.
+Source and consumer controls, independent review and final matched runtime
+verification remain required for this clarification.
+
+## Native pre-page integration amendment, 2026-11-18
+
+Status: approved after independent design review, 0 defects and 0 smaller issues.
+Bounded native C4 implementation is authorized.
+
+The page's actual inspect/grouping and metadata-reader consumers require these
+native facts and owners before video activation. The existing source, cache,
+slot and upload contracts remain authority. No operator budget, tolerance,
+decoder capability or ordinary-image degradation policy changes.
+
+Add an additive inspect JSON boolean named videoTransferSyntax. Compute it
+from the actual parsed object's resolved transfer syntax through the existing
+codec_for_transfer_syntax provider. This says only that the transfer syntax
+belongs to a video family. It does not say that declarations are valid, that
+the source is admitted or that a decoder supports it. Produce it in the
+existing file inspection and file-post flow, including held0, with no second
+parse or JavaScript UID list. MPEG-2 and malformed genuine video remain true
+when their envelope parsed and their resolved transfer syntax is a video one.
+Ordinary images remain false and retain their existing held0 body fallback.
+
+Before groupSeries expands a held video, the page can request /video-source
+for actual table count and timing. Keep the raw DICOM declarations separate
+for the inspector. Held0 video has no live source authority and must report
+its named cache-unavailable state. It cannot silently take ordinary-image
+body decode, repost itself or infer an actual sample count from declarations.
+Only the existing video-not-video refusal permits ordinary source fallback.
+Every other genuine-video refusal remains a named video failure.
+
+PreparedFolderVideo already retains metadata-only Part10 bytes with all
+three pixel payload tags removed. Add a narrow metadata reader owner for the
+existing /headers and /inspect-with-FileId consumers: ordinary PostedBytes reader
+or charged SourceLease borrowing those retained metadata bytes. It must not
+change the general file_bytes API, encoded export, preview or original-file
+ownership. No uncharged source Arc escapes. Source leases retain conservative
+full-owner charging through the actual metadata read and drop, even after
+eviction. A request lease grants no authority to recreate an absent FileId.
+Live prepared metadata must not report410 merely because PostedBytes was
+replaced, which currently causes the page to repost and change a live FileId.
+A truly missing ID still reports gone. Metadata inspection preserves the raw
+declared frame count and is never the actual video table authority. Existing
+/inspect frame-range refusals remain unchanged. File-level video inspection
+uses its baseline frame rather than pretending a table-valid frame has
+undeclared DICOM frame metadata. Per-frame facts and calibration still use
+the accepted ConvertedFrame caller policies, including empty facts and
+explicit calibration refusal beyond the declared metadata range.
+
+The existing held_or_body_json helper also serves /conformance. Do not feed
+metadata-only bytes into conformance. Keep its original-byte file_bytes
+semantics and the page's existing410-to-original-File body fallback, which
+does not repost /file or change FileId. Narrow the metadata reader to the
+two named metadata consumers.
+
+Serve the actual core import closure for accepted library and worker source.
+The missing stems are video, video-dicomweb, video-folder,
+video-folder.worker, video-outcome, video-protocol, video-query and
+video.worker. The real worker entry is /lib/ocelli-core/video.worker.js.
+video-folder.worker.js is its imported concrete owner, not a second worker.
+Keep the existing module closure control strict. Additional page-client
+imports must join the same audited closure when that client lands.
+
+Serve only the two fixed separate video module paths
+/lib/ocelli-video/ocelli_wasm.js and
+/lib/ocelli-video/ocelli_wasm_bg.wasm, backed by the existing pkg-video
+directory. Glue resolves its wasm sibling normally. JS and wasm have their
+correct content types. Missing built artifacts return the existing named
+build-unavailable behavior, never a fake module or an implicit build.
+No source-supplied file path chooses a served artifact.
+
+Controls pair ordinary mono/RGB and genuine malformed/unsupported video
+classification, including held0, without changing ordinary preview behavior.
+Exercise actual /headers and /inspect with its FileId header before preparation, after live
+preparation and while a charged metadata reader survives forget/eviction.
+The live source's FileId must not change or trigger a repost, raw declared
+metadata must not become sample-table count, and true gone stays gone.
+Check actual served JavaScript closure and fixed video glue/wasm artifact
+routing, preserving existing library controls and missing-build refusals.
+These are functional source and native HTTP checks. Browser composition,
+release rebuild and memory/timing acquisitions remain separate evidence.
+
+## Folder page controller and consumer completion, 2026-11-18
+
+Status: approved after independent review, 0 defects and 0 smaller issues.
+Page controller and consumer implementation is authorized within this contract.
+
+The actual page call map is recorded in the existing local F-241 handoff.
+This completes the approved single-viewer route, not a second viewer or
+decoder. Keep DOM, existing window ownership, coordinate transforms,
+annotations and grey painting in page.html. Put native control transport
+and worker ownership in one private core page-client module, without adding
+it to the public index API. Its real filename joins the strict served closure.
+
+Own exactly nine cell controllers outside blankViewport/resetViewports.
+Each keeps its safe page issue high-water for the entire PAGE_TOKEN lifetime,
+including hidden cells, folder changes and worker replacement. Exhaustion
+refuses without wrap or claimed revocation. Each occupied video cell owns at
+most one lazy actual video.worker.js and its wasm instance. Correlate ready,
+open, show and terminal replies to the exact Worker and an immutable
+worker-lifetime context plus command ID. Epoch alone is insufficient.
+
+Classify from native videoTransferSyntax before groupSeries. Ordinary files,
+including held0, keep their existing path. Held video requests /video-source
+before expansion and shares one immutable source description per File,
+including its actual count and visible grid. Keep raw declared metadata
+separate for diagnostics. A genuine video preparation/refusal is never sent
+to ordinary image decode. Held0 video reports cache unavailability with no
+repost or fabricated actual sample count. Existing unknown/nonimage refusal
+behavior stays explicit. A video thumbnail may use only an already held
+native preview. A missing thumbnail is named unavailable until its sample is
+held. Thumbnails create no decoder pool and steal no occupied cell.
+
+Every cell has one active production/control turn. Foreground work has
+priority, at most one newest queued foreground intent is retained, and
+auxiliary work is bounded by the existing four-tile and three-prefetch
+limits. Only explicit render/navigation/window-trial work owns the
+replaceable foreground slot. Painted-frame readout or measurement first
+tries already held native data without a new want or decoder operation.
+If restoration is needed, it is subordinate auxiliary work. It waits and
+requalifies after explicit rendering or reports unavailable. It never
+retires, replaces or forces retry of a queued render/window trial. Include
+readout/measurement restoration within the same total of at most seven
+queued auxiliary items, with obsolete reads removed and full-queue refusal
+rather than unbounded mark work. Every queued item captures its
+FileId/sample, page load, viewport/image/window or tile identity and abort
+signal. Remove obsolete queued work rather than accumulating old folders.
+Four tiles already request sequentially and use this same cell owner,
+including mixed files. Prefetch may not rebind a foreground source while
+the foreground consumer is reading its preview. Ordinary-image scheduling
+and global completed-grey caching remain unchanged.
+
+A foreground supersession can cancel an active auxiliary turn. For the
+same accepted worker/source, add a private folderRetarget command that
+carries the complete validated new tuple. It is a worker intent, not native
+reservation success. It updates the latest valid show intent and
+settles/cancels the prior owned show/upload16 without decoding, converting,
+publishing, minting an issue or opening a source. Lower or changed-equal
+tuples refuse without cancelling current work. Exact-source and worker
+qualification remain mandatory. A native cache hit therefore can retire old
+worker work without issuing folderShow. The existing producer may finish an
+old copy, but its callback has no current owner and cannot upload or change
+a newer result. A real miss invokes the same existing folderShow only after
+its qualified native want acknowledgement. No new native decoder/planner
+or cancel algorithm is introduced.
+
+Source replacement first makes old work unusable, advances the page issue
+and sends native release before the replacement decode. It also retires
+the old worker/open/upload owners. Native revoke and browser abort are
+independent. A retained FileId or source lease is not permission to recreate
+a gone source. Only a still-current unchanged original File may explicitly
+repost after a true source410, adopt the new FileId, prepare/open and reserve
+again. Notify other cells bound to the old identity, preserve issue marks
+and never repost a changed or closed File.
+
+All turns capture actual accepted worker epoch and full file/page/slot/
+issue/sample/epoch before awaits. Native want replies must match that exact
+tuple and boolean hit. Native misses must produce again regardless of
+decoder history. Keep producer ownership through the relevant native
+preview/value/measure request reaching its response, rather than starting
+same-cell speculative eviction before that consumer acquired its frame.
+Recheck the actual page consumer before adopting body bytes or results.
+A concurrent eviction can cause a current retry or named refusal, never an
+infinite unqualified recovery or a fabricated cached success.
+
+Ensure also precedes the foreground takeGrey fast path. A completed page
+grey does not prove native raw RGB remains available. Pending video grey
+work must not share a cancellable reservation promise across cells under
+the global image/window cache key. Completed greys may remain shared.
+Live and trial window previews retain the real originating cell and current
+window-choice token even when their synthetic view record lacks cell.
+
+Native readout and measurement restoration binds the accepted painted
+File/sample, not merely currentImage navigation intent. A historical mark
+on an undisplayed frame uses only already held native data or reports
+unavailable, rather than hijacking the active cell. Existing region-window
+monochrome policy is unchanged here. Keep native RGB units, calibrated
+versus unavailable geometry and the existing single image-edge/index shift.
+
+Store one accepted painted identity per viewport only after an actual
+qualified draw. During pending or refused video work, retain the old
+bitmap, its labels, overlays, annotations, spacing facts and readout
+identity. Navigation intent stays separate. Video failure displays its named
+notice and stops/refuses that cine step without hiding the retained bitmap
+or pretending the requested sample published. Per-frame shown facts come
+from that accepted preview, never baseline file inspection. A later
+successful ordinary or video paint replaces the accepted identity.
+
+For timeout, compare the complete captured tuple AND current Worker
+context. Old41 after42, including42 pending, does nothing and mints no43.
+Only current41 can advance its page-owned counter and send higher release,
+leaving its reservation unusable while pending. Release acknowledgement or
+failure qualifies the exact release operation before changing anything.
+A late release or old worker event cannot clear or poison a newer want.
+Close/hide/file change/folder reset/pagehide dispose owned pending waits,
+signals, uploads and workers while keeping issue marks. Other visible
+cells remain usable. Pagehide retains the existing final page-forget
+beacon, without claiming asynchronous release completed.
+
+One video timing helper serves fileInterval, stepInterval and cine labels.
+Validate the native decimal i64 PTS strings and positive timescale.
+Subtract BigInt timestamps before converting a bounded whole/remainder
+millisecond ratio to Number. For a wrap within one source/range containing at least two samples, use
+the final adjacent interval pts[to]-pts[to-1], requiring it to be positive.
+Do not search earlier intervals. A singleton Folder range explicitly uses
+the named slider fallback. This caller policy deliberately differs from
+the existing Library singleton-range average fallback, which this page
+change does not modify. Forward steps use their actual positive PTS
+difference. Missing/non-increasing timing, source boundaries and an
+interval beyond the host timer range give an explicit slider fallback,
+not DICOM Frame Time, currentTime identity or timer overflow. Preserve
+ordinary-image timing and the reader's existing explicit slider choice.
+A late frame is awaited, never skipped to catch up. These controls are
+functional scheduling evidence, not throughput or latency measurements.
+
+Required controls cover two independent real cells, hidden/replaced worker
+epoch reuse, old timeout/release after a newer pending want, cached-grey/
+native-miss restoration, foreground preemption of bounded auxiliary work,
+mixed-file sequential tiles, held-only thumbnails, synthetic window-trial
+ownership, old painted labels/marks/readout through refusal, native
+classification before grouping and both held0 policies. PTS controls near
+both i64 endpoints must retain a small correct interval and ordinary cine
+behavior. Final actual Chrome/native HTTP composition and intended identity
+mutations remain required. No benchmark or process-memory acquisition is
+granted by this amendment.
+
+### AC9 numeric refusal transport clarification
+
+The existing requirement to name an unsupported matrix includes its numeric
+value on the Folder path. Native preparation preserves the existing shared
+`PixelError::UnsupportedMatrixCoefficients(u16)` as a typed source refusal.
+The existing `video-colour` HTTP400 response carries
+`X-Ocelli-Video-Matrix` only for that refusal, as canonical decimal u16.
+The response sentence and private page client name `matrix_coefficients` and
+that value. Other colour failures omit this header and keep the static generic
+refusal. No arbitrary metadata or error string crosses this error path.
+This completes AC9's existing policy and introduces no new matrix selection.
+An actual native HTTP control pairs supported1/2/5/6 with refused9/65535.
+The private page consumer validates the bounded header and uses its own static
+sentence. Independent implementation review remains required.
+
+## Synthetic corpus and evidence completion amendment
+
+**Status**: approved after independent pass2, 0 defects, 0 smaller issues and
+0 nitpicks. This grants scoped corpus source work, not a coverage pass.
+
+The existing corpus gate requires every one of its nineteen image syntaxes and
+rejects unknown syntax rows. Video has a separate stream capability. Keep the
+image list, every existing manifest row, image decode digest and reference
+attempt unchanged. Add the sixteen existing video registry UIDs as a distinct
+known stream set. Do not classify them as image decoders or known-unavailable
+image syntax. New stream rows require a `video` category token, and an image
+syntax carrying that token is refused. `YBR_PARTIAL_420` becomes a colour
+metadata value only on an actual stream row, with the exact video declarations
+and unsigned 8-bit or 10-in-16 descriptor appropriate to its syntax.
+
+The positive generated matrix is H.264 High4.1 in MP4 and MPEG-TS, HEVC Main
+in MP4 and MPEG-TS, HEVC Main10 in MP4 and MPEG-TS, and MPEG-2 Main/Main in
+MPEG-ES and MPEG-TS. Use .102 for the H.264 MP4 row, .102.1 for its fragmented
+TS row, .107 and .108 for the respective HEVC depths, .100 and .100.1 for
+MPEG-2. All eight positive stream rows have an empty Basic Offset Table.
+The .1 rows have three even-length fragments. Non-fragmentable rows have one
+fragment. Do not reuse an encapsulation helper's populated offset-table
+default. The audit reads the actual parsed pixel sequence's offset table and
+fragment count before shared preparation, without parsing a second time.
+A nonempty offset table is a failed conformance row, with a dedicated MPEG-2
+negative control. This audit does not change the product stream extractor's
+existing input policy. Frame count remains the decoded picture count, never
+a fragment count. The small H.264 and HEVC clips have
+60 pictures at25fps with a GOP12. MPEG-2 uses720 by576 at25fps,60 pictures,
+with GOP12. The existing eight-block marker supplies all identities.
+
+This is per-codec and per-container corpus coverage. It does not assert valid
+encodes of all sixteen profile UIDs. Keep that distinction explicit in the
+coverage report. In particular, .103 has the BD timing and resolution limits,
+.105 requires stereo packing and .106 requires a dependent MVC view. Do not
+relabel a 2D clip to manufacture these conformance rows. Existing Annex B
+parser fixtures remain parser controls. Bare H.264 and HEVC are not claimed as
+conforming DICOM positive corpus rows. Missing stereo fixtures remain a named
+conformance gap rather than a passed decode or a new supported-view claim.
+
+The native generator and audit share one video case definition. Add the video
+case producers to `scripts/corpus_synth.py`, reusing its deterministic UIDs,
+metadata writer and existing encapsulation utilities. Reuse the original
+identity generator and the new host fixture helper rather than duplicating
+its eight-block algorithm. All Part10 files, clips and decoded gold are written
+under ignored corpus data. Only generator source and manifest rows are tracked.
+No sample carries patient data. Pixel declarations and actual ffprobe codec,
+profile, visible grid, rate, sample count and random access positions must agree.
+Record exact host commands and versions, source and encoded digests and each
+actual decoded plane digest. The gold contains each actual decoded identity,
+not a claimed identity derived from frame position. A wrong frame, a short
+picture, an extra picture or a nonzero decoder exit refuses publication.
+
+Keep image decode-gold handling on its current route. Add a separate stream
+audit that validates encapsulation and source metadata, extracts the actual
+stream using the existing native provider, and verifies independent host
+ffmpeg plane digests and all picture identities. MPEG-2 native extraction and
+demux are testable now, while actual Ocelli MPEG-2 decoding remains F-242.
+Host ffmpeg is an independent fixture tool, never a shipped decoder. Add a
+bounded host example `ocelli-dicom/examples/video_corpus.rs` which uses the
+existing preparation and demux providers once to write the extracted stream
+and only the closed technical source facts. It accepts only synthetic input
+paths named by the corpus audit, uses the existing64MiB bound and invokes no
+image decoder. The audit compares actual native facts with independently
+probed codec/container/depth/grid/count facts before decoding the extracted
+stream through host ffmpeg. An unsupported or invalid native extraction is a
+failed row, never an audit skip. A positive corpus audit is not WebCodecs,
+wasm, Safari or GPU evidence.
+
+For Main10 the fixture input and gold remain tight `yuv420p10le`, right-aligned
+unsigned words with levels64/356/648/940 and neutral512. Do not convert its
+gold to8bit or use8bit digests for it. The independent reader checks actual
+10bit words and the same sixteen-bit identity. The existing8bit cases keep
+their original I420 levels16/89/162/235 and neutral128. Both depths record
+actual per-plane digests at native depth, source depth and exact decoder argv.
+
+Every new manifest row still enters the reference harness. Preserve its
+existing attempted, failed, unsupported and compared accounting. Do not add
+invented entries to `tools/oracle/unsupported.json`, and do not exclude stream
+rows before a reference attempt. Only an observed row-specific reference error
+may qualify a new unsupported entry. Those actual Chrome/oracle observations
+remain pending while browser work is deferred. No reference golden image or
+candidate comparison is claimed for an unsupported video row.
+
+Controls must reject an unknown UID, a stream row without its video token,
+an image row relabelled as video, a missing required codec/container case,
+wrong depth or photometric declarations, non-fragmentable multi-fragment data,
+a damaged digest, an identity wrapped at256 and fabricated stereo coverage.
+Existing nineteen-image coverage and decode tests remain green. Retain semantic
+mutation failures and exact restoration. No tolerance, gate or image coverage
+requirement changes, no performance acquisition and no completion claim.
+
+Normative grounding rechecked against PS3.5 2026d. Section8.2.5 leaves MPEG-2
+container choice unconstrained, including MPEG-ES. Sections8.2.7 and8.2.10
+require MP4 or MPEG-TS for H.264 and HEVC. Section8.2.11 specifies the
+Main10 unsigned16/10/9 descriptor. Sections8.2.8 and8.2.9 distinguish the
+stereo requirements. See [MPEG-2](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.5.html),
+[H.264](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.7.html),
+[HEVC](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.10.html),
+[Main10](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.11.html),
+[High4.2](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.8.html)
+and [StereoHigh](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.9.html).
+
+
+### Corpus audit scope and Main10 IOD discrepancy
+
+These are transfer-syntax, encapsulation and stream fixtures. They are not a
+full SOP/IOD conformance certificate. Use the nominal Video Photographic
+Image Storage SOP with ModalityXC, as PS3.3 A.32.7.4.1 requires. Preserve
+Main10's actual16/10/9 descriptor and right-aligned10bit gold. PS3.3 2026d
+C.8.12.1.1.2 enumerates8/8/7 for the VL Image Module while PS3.5 8.2.11
+specifies16/10/9 for Main10. Record that discrepancy as `iod-depth-conflict`
+on the two Main10 cases and their manifest/audit facts. Do not invent a fully
+conforming alternative SOP or relabel the samples as8bit. The closed audit
+facts declare `validationScope: stream-transfer-syntax`, compare the actual
+parsed SOP/modality/descriptor to the case definition and preserve the named
+gap. Eight stream codec/container cases do not assert eight full-IOD passes.
+This clarifies evidence scope and does not change the product conversion or
+refusal policy. See [VL Image Module](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_C.8.12.html),
+[Video Photographic Modality](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_A.32.7.4.html)
+and [Main10](https://dicom.nema.org/medical/dicom/current/output/chtml/part05/sect_8.2.11.html).
+
+## Coordinator publication scope amendment, 2026-11-18
+
+The shared local publication path retains the last successfully painted image
+while a newer ordinary-image or video request is pending. During that interval,
+the image number, frame number, acquisition facts and committed window corner
+all describe that retained painted image. They switch together when the new
+image publishes. A selected image with no prior successful paint may use its
+scan metadata until its first reply. A late or refused reply publishes no
+replacement. This extends the explicit video wording to the shared ordinary
+image path already implemented by `displayedImage` and `paintOverlays`.
+
+The adjacent F-267 held-frame browser contract must observe both selected and
+painted identities, hold the exact synthetic file/frame request, prove an
+actual retained canvas witness and assert the retained image's own facts
+before release, then the new image's facts after publication. An unqualified
+hold and guessed prefetch delay cannot establish that interval. The historical
+F-267 scan-metadata fallback still applies when there is no matching committed
+paint, rather than relabelling an old visible image as the pending selection.
+This is a publication-contract amendment requiring independent review, not a
+pixel tolerance or gate change.
+
+## Carried to S49, 2026-11-23
+
+The operator closed S48 with the ready set and carried F-241. DICOM video
+is integrated in the folder viewer and `@ocelli/core`. The S48 whole-sprint
+review found AC18, AC22, AC24 and AC27 open, beside partial rows, the Safari
+evidence and the deferred measurements. F-242 depends on this story.

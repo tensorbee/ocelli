@@ -1,0 +1,37 @@
+# F202 physical-aspect design independent review, pass 1
+
+Current disposition: 0 defects, 1 smell, 0 nitpicks. Resolve the local-policy ambiguity below before dispatch. This is design review, not implementation, artifact or F202 acceptance.
+
+Reviewed root-amended `/private/tmp/F202-physical-aspect-design-amendment.md`, SHA256 `abf021d2dd2c32fcff1e804ecfc0ccba7b058e6dcf260291faa295af43603898`, and preceding source audit. Actual native/worker/local consumers inspected from immutable `c1ac768ac1f4c2ec3946fb2a670aa831de561009`, with canonical F202 fixed76 facts and current-frame ownership requirements. Read DICOM expert guidance and primary PS3.3 10.7. No native/browser/build/tests or runtime observations were acquired. Ordinary primary-standard page retrieval and immutable Git/source inspection only. No source or index edits.
+
+## S1. Sharing a strict result must not silently tighten existing local evidence policy
+
+The shared resolver section requires exact DS VM2 and wrong-VR refusal, while promising local preview public-facts/calibration preservation. The actual local provider is more permissive: preview.rs spacing_pair (2580 onward) removes empty text components before checking count and never checks the element VR. top_level_pair (2614 onward) likewise has no DS VR guard. MetadataElement::semantic_text (metadata.rs249) accepts retained Text for multiple VRs, not just DS.
+
+Concrete discriminators are Pixel Spacing DS text components `["1", "", "2"]`, and Pixel Spacing LO text `["1", "2"]`. Current spacing_pair can return Pair1/2. The proposed strict remote result must classify these unavailable. Directly replacing local spacing_pair with that result changes current local facts and shape despite the compatibility promise.
+
+Minimal clarification: share resolved element/provenance and appropriate existing parsing primitives, with separate explicit local-legacy and new strict-remote policy at the callers. State that the shared strict display disposition does not replace local spacing_pair behavior, and preserve both concrete local positives while remote controls require unavailable/unit fallback. Alternatively deliberately changing local malformed-input policy requires an explicit scope ruling and regressions. No operator choice is necessary for retaining the stated compatibility.
+
+## Source and policy conclusions
+
+- Existing local preview resolves Pixel Measures/Pixel Spacing per-frame/shared/top-level, then uses top-level Imager only when Pixel Spacing is absent. Present unusable Pixel does not fall through. greyAspect (page4172) uses square fallback unless both values are positive. PAR is not consumed. Deferring PAR therefore preserves the current local capability. Do not call detector evidence patient calibration.
+- PS3.3 10.7.1.3 defines row then column and permits zero only on corresponding singleton dimensions. The draft separates this validity from display fallback correctly. PS3.3 10.7.1.1 also warns that Pixel Spacing presence alone does not establish calibration history. The proposal does not authorize new millimetre measurements. [Primary standard](https://dicom.nema.org/medical/dicom/current/output/chtml/part03/sect_10.7.html).
+- MultiframeMetadata::resolve validates frame/group structure and preserves precedence/duplicate provenance. Present invalid per-frame values must remain that frame's unavailable/refusal result, never silently use common evidence. The existing PresentationCache actually sizes from parsed Per-Frame items, not unbacked NumberOfFrames. Extending that combined fixed-size record under a checked byte/capacity ceiling is coherent. The new cap is a proposed allocation policy, not a claim that current cache_presentations already enforces it.
+- Current fixed facts record remains exactly76 and reserved0. A strict outer aspect member, read by the serialized decode operation for the same frame, avoids a hidden ABI tail. Producer/consumer own-key validation and page one-shot authority must move together. The private reader must remain staged-owner/frame qualified, not a table export.
+- Session commit_cached_frame first performs selected admission and then caches samples. show_resident requires current selection and real key/epoch/content/extent. A separate kept aspect must travel with accepted facts and be applied only after the actual successful native hit. A metadata-map entry alone proves no cache residency. Existing generic paths must retain their behavior.
+- View::set_spacing is infallible but unvalidated. View::fit may fall back to scale1, and camera_matrix may return a centre matrix for unrepresentable coefficients. Consequently a merely finite-positive step pair or finite matrix is not a valid admission proof. The amendment's candidate-View/actual-Fit/nonsingular requirement is material and correct. Implementation must validate the candidate using the actual upcoming Fit canvas dimensions and rotation, including f32 map representability, before selected admission. Checking only the old fitted scale or treating centre-matrix fallback as success does not satisfy it. Keep geometry validation failures on a named existing refusal or explicitly reviewed new static refusal. Native setters alone are not evidence.
+- Applying validated spacing and zero index shift after successful selected/native resident adoption, with no later fallible geometry step, can preserve refusal atomicity. If new validation depends on post-admission work, use the specified candidate-commit approach instead. Cold payload allocation/refusal must follow existing bulk cleanup rules and cannot mutate the View early.
+- The 4x4 display arithmetic is independently correct: row2/column1 gives physical4x8, scale50 in CSS400square, bounds200x400 and horizontal margins100. Reversed spacing yields400x200 and vertical margins100. Resident0 must restore200x400 with decode log[0,1] and parseCount1. Actual pixel/background assertions plus native placement are required, not metadata-only checks. These are hand-derived expectations, not executed observations.
+
+No new dependency, PAR implementation, calibration promise, tolerance/budget change or public command is justified. Exact specialized export/adapter definitions and static aspect transport codes remain implementation details subject to review, with current ticket/selection/source/intent refusal behavior preserved. The retained/source-release, stale facts, malformed override, unit fallback, resident eviction and normal window87/128/87 controls are appropriate bounded acceptance obligations.
+
+## Source identities
+
+- `crates/ocelli-dicom/src/multiframe.rs` SHA256 `02629ba4e8e56dea2a6b86cd57903471289d2057ac6178b23f179633682395ee`.
+- `examples/folder-viewer/src/preview.rs` SHA256 `5db407b80a8c95436c4f9e0a7defa98e812255b46a516fd97e0c6e1d6198a05f`.
+- `crates/ocelli-dicom/src/frame_geometry.rs` SHA256 `1f76590c49419c64e038cf4b8e3c7607d6ea305e46d8431f79293600c15c9f3b`.
+- `crates/ocelli-wasm/src/remote.rs` SHA256 `61bc3f7b0487411538d3ca3804fa17696889e3cf12838e025ca57dfd071ed238`.
+- `crates/ocelli-wasm/src/session.rs` SHA256 `4dc55fea084b87236a8ed5e487da87dbaacea94ab93806a4626cc433a7dc7675`.
+- `crates/ocelli-viewport/src/view.rs` SHA256 `beacd39e7f7bd7c9ef07724150ca40532b086b2e79b4bb9eebbdb88a6c296c36`.
+- `examples/folder-viewer/src/decode-worker.js` SHA256 `e9bf47c83dbaf15f568b5d0ee303950607c58a9c556aebffffa00c0cfd53f09c`.
+- `examples/folder-viewer/src/render-worker.js` SHA256 `f9059fccb9b027917b0839116edd909fe67d7ecdaee40746d5ab5a05fbd94c2c`.

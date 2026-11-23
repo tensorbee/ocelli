@@ -1,0 +1,11 @@
+# F-241 default fetch receiver independent review
+
+Final result: **0 defects, 0 smaller issues, 0 nitpicks** on the bounded repair. Review candidate `704d81f0dcffc591ee411e26cdd82d4d5cc5b667`, with page repair at `9c48df902797f118713a019aaf466c22acd43ed7`, against exact prior union `0058867e331bdc732a0b4af0ef05b6d75bc1fa79`. The independently reviewed fixture generator is a separate component.
+
+Both private controllers were invoking a saved default platform fetch as a controller method. That supplies the controller object as the receiver, which is not the native Window or WorkerGlobalScope receiver. Capturing the saved function in a local const and invoking that local bare removes the accidental receiver without changing path, headers, body, cancellation, acknowledgement, retry or lifecycle policy.
+
+The page control exercises new FolderVideoPage with its default global fetch, rather than an explicitly injected fake that could conceal the problem. Its receiver-sensitive function asserts undefined this and the actual source POST path before returning a valid bounded descriptor. The worker control likewise constructs FolderVideoWorker through the default global fetch and requires a successful open followed by successful show/upload. The existing upload helper already receives the saved fetch as an argument and invokes its local parameter bare. No remaining this.#fetch call exists in either repaired controller. Both new controls restore global state through the existing teardown or their own finally.
+
+The first page-only review independently identified the same unfixed /video-stream call in the worker as an adjacent problem. The coordinator then confirmed it in actual Chrome and repaired that call with a corresponding default-transport control. The final worker repair closes that concern. The coordinator reports old-source semantic failures,65 controller controls passing and actual H264/negative-matrix/MPEG2 smoke behavior. Those are coordinator-owned receipts, not test or Chrome executions performed here.
+
+The reviewer changed no product source, ran no Cargo/browser/GPU/measurement and makes no general browser completion claim. The pre-existing DICOMweb injected-fetch contract is outside this narrow review.

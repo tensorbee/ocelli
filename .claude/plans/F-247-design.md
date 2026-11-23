@@ -24,6 +24,123 @@ for that landing. F-202's plan is authoritative for the worker protocol, the
 facts record and the page's remote section, and this plan changes none of it
 except where a delta is named.
 
+## Lead amendment after the design re-review, 2026-11-20
+
+The independent re-review of both staged plans returned verdict F-247 D0 S3
+N1 in its first pass and F-247 D0 S4 N1 in its second. This amendment
+applies the findings of both passes. It changes no approved
+decision, no acceptance value and no tolerance. Completion, implementation
+and merging stay blocked. Where an earlier sentence is superseded, this
+amendment names it and the earlier text stays.
+
+### S, line citations re-pinned against composition 82d5cfa7
+
+The plan's prose below still describes what the tree does, and the following
+citations moved under F-202, F-241, F-281 and the composed pages. Each new
+number was re-verified this session by the symbol's text on this tree,
+including the one the re-review believed still held and did not. The earlier
+sentences stay as written:
+
+| Cited | Symbol | Verified location on this tree |
+|-------|--------|--------------------------------|
+| `preview.rs:724` | `charged_bytes` | `preview.rs:836` |
+| `preview.rs:804` | `decode_held` | `preview.rs:923` |
+| `preview.rs:992` | `finish_decode` | `preview.rs:1113` |
+| `preview.rs:1340` | `render_held` | `preview.rs:1458` |
+| `preview.rs:1486` | `grey_from_table` | `preview.rs:1605` |
+| `preview.rs:1533` | `grey_from_samples` | `preview.rs:1653` |
+| `preview.rs:145` to `:172` | `Preview` | `preview.rs:143` to `:187` |
+| `serve.rs:2460` | `from_preview` | `serve.rs:2898` |
+| `serve.rs:2699` onward | the reply header block | `write_reply_by` at `serve.rs:3099`, the `X-Ocelli-*` pushes from `:3130` |
+| `page.html:766` | `#remote-state` | `page.html:805` |
+| `page.html:799`, handler `:1756` to `:1758` | `toggle-corners` | `page.html:849`, handler `:3966` to `:3970` |
+| `page.html:3188` | `applyGrey` | `page.html:6021` |
+| `page.html:3220` | `cacheKey` | `page.html:6117` |
+| `page.html:3865` | `drawGrey` | `page.html:6866` |
+| `page.html:4423` | the palette fallback append to `windowLine` | `page.html:7475` |
+| `session.rs:851` | `Session::draw_cpu_mono` | `session.rs:1007` |
+| `session.rs:907` | `Session::draw_cpu_rgb` | `session.rs:1063` |
+| `cpu.rs:653` | `write_mono_linear` | `cpu.rs:786` |
+| `cpu.rs:695` | `write_color_linear` | `cpu.rs:828` |
+| `cpu.rs:758` | `fill_display` | `cpu.rs:891` |
+| `cpu.rs:776` | `fill_rgb_planes` | `cpu.rs:909` |
+| `cpu.rs:827` | `shade` | `cpu.rs:960` |
+| `cpu.rs:994` | `index_map` | `cpu.rs:1196` |
+| `frame_open.rs:1194` to `:1224` | `project_metadata` and its copy walk | `frame_open.rs:1803` to `:1839` |
+| `bin/ocelli.sh:236` onward | the `viewer-browser` registration | the suite list in the gate table at `bin/ocelli.sh:70` and the gate arm at `:309`, because `bin/ocelli.sh:236` is now F-281's `wasm_remap_config` call |
+
+The re-review listed `frame_open.rs:1194` as still pointing at the named
+symbol. On this tree that line is `burned_in_of`, and `project_metadata`
+stands at `frame_open.rs:1803` with its copy-except-pixel-data walk through
+`:1839`, so this session's grep wins and the row above records the
+correction.
+
+### S, the F-202 dependency state
+
+Superseded: the preamble sentence "The story depends on F-202 (approved, not
+yet built)" and the dependency sentence "F-202 is approved and not built,
+and the remote half of this plan waits for it." F-202 is composed on the
+sprint composition tree 82d5cfa7 and not yet complete. The remote half of
+this plan designs against the composed F-202, and its acceptance rows wait
+for F-202's completion.
+
+### S, the correction section's evidence path
+
+Superseded: the sentence in "Coordinator fixture arithmetic correction,
+2026-11-18" that cites `/private/tmp/F246-F247-independent-mask-fixture`,
+and this amendment's earlier citations of
+`.claude/reviews/F-247-design-codex-pass-4.md` and
+`.claude/reviews/F-246-design-codex-pass-3.md` for the same evidence, which
+re-review pass 2 found misattributed: pass-4 confirmed the moved
+local-route wording and pass-3 recomputed the superseded F-246 fixture, and
+neither holds the 2026-11-18 LINEAR_EXACT correction's arithmetic. The
+correction's evidence is the staged reviews
+`.claude/reviews/F-246-F-247-mask-fixture-arithmetic-codex-pass-1.md` and
+`.claude/reviews/F-246-F-247-mask-fixture-arithmetic-codex-pass-2.md`,
+staged in the canonical sprint index, pass-1 listed in its tree 5d0480c2
+and pass-2 present as blob de718ee3 in the repository's objects, and
+carried into the composition by the coordinator. The correction's own
+numbers recompute exactly here: LINEAR_EXACT centre 127.5 width 255 maps
+stored 0 to 0 and stored 128 to 128, the half blend is 191.5,
+`reference_ramp_index` takes 191.5 / 255 * 1024 = 769.004 to bin 769,
+769 / 1023 * 255 = 191.686 and rounds half to even to 192, and the rejected
+191.25 lands on bin 768 exactly for byte 191.
+
+### N, the viewer subjects
+
+Superseded: AC19's "All six viewer subjects" and the S5 bullet's "all six
+viewer subjects". Superseded also: this amendment's first-pass widening of
+AC19 to all seven subjects, which re-review pass 2 rejects, because
+`viewer.video_playback` rides the video route that is F-241's, the mask
+applies to image frames, and an acceptance row's observation set is not the
+implementer's to widen. `tools/bench/subjects.json` on this tree carries
+seven `viewer.*` subjects, the six rows AC19 names plus
+`viewer.video_playback`. AC19's observation cell reads "over the six named
+of the seven viewer subjects", recording that a seventh subject exists
+without adding it to the row. Widening stays the lead's call.
+
+### S, the leftover worker.mjs names
+
+Superseded: the `examples/folder-viewer/tests/browser/worker.mjs` names in
+AC14's observation cell, in the write set's round-3 repair paths and in the
+Tests table's differential row, which re-review pass 2 flags for this plan
+as pass 1 flagged for F-246. F-202's composed landing built no `worker.mjs`
+suite. The browser rows belong in `tests/browser/remote-display.mjs`, which
+already drives the real decode worker, render worker and canvas in the
+pinned browser, by the same reasoning the F-246 amendment of 2026-11-20
+uses.
+
+### AC12's comparison domain
+
+The re-review's note on AC12 holds: the byte-for-byte route comparison
+between the local preview's `display_index` and the remote raster's
+`reference_ramp_index` holds only at values where the two quantizers agree.
+When the AC12 fixture is written, its values are pinned with both quantizers
+shown, in the two-quantizer table form the F-246 amendment of 2026-11-20
+uses, so a value where the quantizers diverge cannot masquerade as a route
+divergence. AC21's 191.5 is one of the agreeing values, and that is part of
+why it pins the identity case.
+
 ## Lead amendment after design round 1
 
 The round-1 review's rulings, each with the place it lands in this revision.
@@ -147,7 +264,22 @@ wire reservation and explicit shared files. The local post-pass belongs in
 finish_preview for both channel counts, including render_held's early
 colour return. F-246's display variant substitutes before interpolation,
 using the same decision. AC21 now uses exact unrounded display identity
-values instead of treating a rounded128 as the LINEAR40/400 float.
+values instead of treating a rounded 128 as the LINEAR 40/400 float.
+
+## Coordinator fixture arithmetic correction, 2026-11-18
+
+The shared mask fixture uses LINEAR_EXACT centre 127.5 width 255 over output
+0 to 255. PS3.3 C.11.2.1.3.2 then maps stored 0 to 0 and stored 128 to 128 before
+quantization. The previous centre 128 width 256 mapped 128 to 127.5, so the
+masked half blend was 191.25 and the Grey result 191, not 192. Rounding that
+visible texel early would instead produce 192, rewarding the wrong order.
+The corrected identity gives 191.5 and Grey 192, preserving the intended
+fixture. The separate LINEAR 40/400 and user-invert controls stay unchanged.
+Exact rational and independently stepped IEEE32 checks are at
+`/private/tmp/F246-F247-independent-mask-fixture`. This factual correction
+changes no tolerance or feature policy. Independent arithmetic review is
+required before implementing either affected fixture. No native sampling,
+browser acceptance or deferred performance observation is claimed here.
 
 ## Normative source, transcribed
 
@@ -410,7 +542,7 @@ stays absent (`overlay.rs:302` to `:304`). The inclusive edge rule is the
 reader's landed policy: `ShutterShape::Rectangular` is documented
 "Inclusive opening edges" (`overlay.rs:213`) and `shape_hides` hides only
 outside the closed interval (`overlay.rs:843`), recorded in
-the inclusive-edge paragraph in docs/lld/overlays.md at16. This story introduces no new edge rule.
+the inclusive-edge paragraph in docs/lld/overlays.md at 16. This story introduces no new edge rule.
 
 The reader's tests are `crates/ocelli-dicom/tests/overlay.rs` with an
 `OverlayCase` builder that already carries `overlay_frames`, `frame_origin`
@@ -652,8 +784,9 @@ overlay.
 - `crates/ocelli-render/src/cpu.rs`, `set_mask` and the substitution in the
   nearest shade closures and the two fill functions.
 - The local route: the probe, the mask built in `finish_decode`, carried on
-  `HeldFrame`, applied as a post-pass over the grey buffer in
-  `render_held`, the `hide_presentation_mask` request flag and reply
+  `HeldFrame`, applied in `finish_preview` for both grey and RGB output,
+  including the early colour return from `render_held`, the
+  `hide_presentation_mask` request flag and reply
   headers in `serve.rs` and `preview.rs`.
 - The remote route, after F-202 lands: the mask built per decode in
   `remote.rs`, carried in the frame message, held by the render session
@@ -669,7 +802,7 @@ overlay.
 The rendering consumers resolve a MaskDisplay once per accepted mask,
 before the pixel loop. PValue(raw) uses existing display_index(raw*255/65535,
 255), then replicates that display byte. LinearRgb clamps linear channels,
-uses the existing IEC encode_srgb implementation, scales by255 and uses
+uses the existing IEC encode_srgb implementation, scales by 255 and uses
 display_index, with no new encode formula. Expose that existing function
 from ocelli-pixel's icc module and re-export it for these two real consumers.
 The resolved mask texel is a final display byte represented as f32 for a
@@ -735,10 +868,10 @@ when `hides(pixel)` it returns the shutter display, else when
 display is the raw PValue or CIELab-derived f32 linear RGB triple,
 or None when no value resolves. Neither ocelli-pixel nor ocelli-dicom
 imports ocelli-render to quantize it. Consumers own final display encoding.
-The little-endian wire has u32 columns, rows, flags, then two fixed16-byte
+The little-endian wire has u32 columns, rows, flags, then two fixed 16-byte
 display slots. Each slot has u8 kind (0=PValue,1=LinearRgb), reserved u8=0,
 u16 raw P-value and three f32 linear channels. Unused fields are zero.
-A shutter slot absent by flags is all zero. Header is44 bytes, followed by
+A shutter slot absent by flags is all zero. Header is 44 bytes, followed by
 packed overlay bits and packed shutter bits, each ceil(pixels/8) when
 present. Reject nonfinite RGB or unknown kinds as Display, invalid reserved
 bits/flags as Flags, and checked size overflow as Extent. An absent display value sends no shutter
@@ -807,9 +940,10 @@ already holds with `read_overlays(parsed, frame)` and `presentation_mask`,
 stores it on `HeldFrame` as
 `mask: Result<Option<PresentationMask>, OverlayReason>` and counts its
 heap bytes in `charged_bytes` (`preview.rs:724`). A reader refusal stores
-the reason and no mask, so the image still draws. `render_held` applies
-the post-pass over the produced grey buffer when the request does not hide
-the mask and the mask is present: for each source pixel, `display_value`
+the reason and no mask, so the image still draws. `finish_preview` applies
+the post-pass to both grey and RGB output, including `render_held`'s early
+colour return, when the request does not hide the mask and the mask is
+present: for each source pixel, `display_value`
 returns raw MaskDisplay. The local render consumer resolves it to display
 bytes with the same consumer helper as the CPU raster, then replaces the
 output after chain and inversion. F-246's resampled display route resolves
@@ -827,8 +961,8 @@ new headers, `X-Ocelli-Overlay-Bits` with the set overlay bit count and
 Each part below waits for F-202's landing and is written against its
 approved design.
 
-- `remote.rs` reserves the wire maximum44+2*ceil(pixels/8) with checked
-  arithmetic when staging a masked instance. At8192*8192 that is16,777,260
+- `remote.rs` reserves the wire maximum 44+2*ceil(pixels/8) with checked
+  arithmetic when staging a masked instance. At 8192*8192 that is 16,777,260
   bytes. No render-loop allocation occurs. Masked-frame decode may allocate
   outside the render loop. Unmasked frames retain no mask buffer. Do not
   claim no allocation at every frame step merely because a wire buffer was
@@ -941,7 +1075,12 @@ ocelli-dicom overlay` stays green after the D5 repair, because its
 fixtures all declare frames the overlay covers. The `FrameRequest` gains
 one `bool` field with a false default, so the 117 `FrameRequest::default()`
 sites compile unchanged and keep masks on. The `HeldFrame` grows by one
-field and its charged bytes grow by the mask when present. The grey cache
+field and its charged bytes grow by the mask when present. Coordinator note
+of 2026-11-21: three inline fields landed, the mask result, the shutter
+absent value and the overlay bits, and `size_of::<HeldFrame>()` is charged
+as before. The growth moved a 662 byte header margin in F-216's inflight
+test past the frame overhead, so that test now pins the frame step's used
+bytes to the held frame's own charged bytes rather than to the cached file. The grey cache
 key gains a term, which invalidates nothing across a restart because the
 cache is process-local. `Cargo.lock` gains no new external package.
 
@@ -1002,8 +1141,8 @@ value never becomes black silently.
 
 Validation before an idle or cached return. The mask's wire form is checked
 against the committed frame's pixel count before the session stores it. The
-preview post-pass checks the grey buffer's length against the mask's pixel
-count before the first write. The sequence valid draw, incompatible
+preview post-pass validates output shape and source pixel count for both
+grey and RGB before the first write. The sequence valid draw, incompatible
 request, valid retry is exercised before and after settlement in the
 browser cases.
 
@@ -1016,14 +1155,14 @@ stored -160, -60, 40, 240 are 0, 64, 128, 255.
 
 | ID | Trigger and expected behavior | Test / observation | Wrong implementation rejected | Evidence stage / owner |
 |----|-------------------------------|---------------------|-------------------------------|------------------------|
-| AC1 | A 4 by 4 monochrome frame of stored 40 everywhere draws 128 in every pixel. Overlay group `6000`, rows 2, columns 2, origin `1\1`, Overlay Data OB bytes0x01,0x00 (one meaningful byte plus even-length pad), so overlay pixel (1,1) is set, which maps to image (1,1) by `image = overlay + origin - 1`. The drawn canvas shows 255 at image pixel (1,1) and 128 elsewhere, with no request flag sent, the default state | `crates/ocelli-dicom/tests/overlay.rs` mask builder fixture first, then the browser case reading the real canvas bytes through a scratch canvas, citing PS3.3 C.9.2 | A text or stub panel counted as drawing, or a 0-based reading of `1\1` that applies the origin without the minus one and so lights (2,2) instead of (1,1) | Implementation, then integrated browser |
+| AC1 | A 4 by 4 monochrome frame of stored 40 everywhere draws 128 in every pixel. Overlay group `6000`, rows 2, columns 2, origin `1\1`, Overlay Data OB bytes 0x01,0x00 (one meaningful byte plus even-length pad), so overlay pixel (1,1) is set, which maps to image (1,1) by `image = overlay + origin - 1`. The drawn canvas shows 255 at image pixel (1,1) and 128 elsewhere, with no request flag sent, the default state | `crates/ocelli-dicom/tests/overlay.rs` mask builder fixture first, then the browser case reading the real canvas bytes through a scratch canvas, citing PS3.3 C.9.2 | A text or stub panel counted as drawing, or a 0-based reading of `1\1` that applies the origin without the minus one and so lights (2,2) instead of (1,1) | Implementation, then integrated browser |
 | AC2 | The same plane with origin `0\0`. The overlay's (1,1) maps to image (0,0), outside the 4 by 4 image, so no image pixel is masked, `outside_count` is 1, and the canvas shows 128 everywhere | The builder fixture and the browser case, citing the C.9.2 origin note | An origin clamped to `1\1`, which draws the bit at (1,1), or bits wrapped into the image | Implementation, then integrated browser |
 | AC3 | A 4 by 1 frame, stored -160, -60, 40, 240. The chain bytes are 0, 64, 128, 255, from HLD 18.3's rows 0.000, 63.910, 127.819, 255.000 through `display_index`. A rectangular shutter left 2, right 4, upper 1, lower 4, presentation value `0xFFFF`, so byte 255. Column 1 is the only hidden column, because column 1 is below `left` 2 and columns 2 to 4 are inside the inclusive opening, the reader's landed policy. Drawn bytes are 255, 64, 128, 255 | Fixture citing PS3.3 C.7.6.11 and HLD 18.3, then the browser bytes | An exclusive left edge, which hides column 2 as well and draws 255, 255, 128, 255, or a shutter that never applies | Implementation, then integrated browser |
 | AC4 | A 4 by 4 frame of stored 40 everywhere, so the image is 128 everywhere, with a rectangular shutter left 2, right 4, upper 1, lower 4 and a circular shutter centre row 2, column 3, radius 2, combined, presentation value `0xFFFF`, byte 255. The rect opening is columns 2 to 4, rows 1 to 4. The circle opening is `(row - 2)^2 + (column - 3)^2 <= 4`, which covers (1,2), (1,3), (1,4), (2,1) to (2,4), (3,2), (3,3), (3,4) and (4,3), the last on the radius because the comparison is at-most. Visible is the intersection: 128 at rows 1 to 3 columns 2 to 4 and at (4,3). Hidden: 255 at all of column 1, at (4,2) and at (4,4) | Fixture citing the C.7.6.11 combined-shape sentence, then the browser bytes | A union of openings, which would show (4,4) as 128, a circle whose radius comparison is exclusive, which shows (4,3) as 255, or a row and column swap of `(0018,1610)`, which reads the centre as row 3, column 2 and shows (2,4) as 255 instead of 128 | Implementation, then integrated browser |
-| AC5 | A 4 by 4 frame of stored 40 everywhere, drawing 128. A bitmap shutter on group `6000` with the bit at image (1,1), plus a real graphic plane on group `6002` with the bit at (2,2), presentation value `0x0000`, byte 0. The mask's overlay count is 1, at (2,2), the shutter count is 1, at (1,1), the drawn bytes are 0 at (1,1) and 255 at (2,2) and 128 elsewhere | Fixture citing PS3.3 C.7.6.15, asserting the counts and the bytes | A builder leaving the bitmap group in the plane list is rejected only by overlay-count2 versus1. Shutter precedence still draws0 at(1,1). A separate wrong shutter-value mutation is rejected by that pixel drawing255 | Implementation, then integrated browser |
-| AC6 | Presentation values `0xFFFF`, `0x8000` and `0x01FF` draw 255, 128 and 2 through `display_index(v * 255 / 65535, 255)`: `0xFFFF` gives 255.0, `0x8000` gives 127.50195 in f32 and rounds to 128, `0x01FF` gives 1.98833 and rounds to 2, where the shift `v >> 8` gives 1. A MONOCHROME1 frame of stored -160, -60, 40, 240, window 40 and 400, with the AC3 shutter geometry but presentation0x8000, draws128,191,127,0, column 1 at the un-inverted mask byte and columns 2 to 4 at the inverted chain bytes | Fixture with the scaling shown working in a comment, citing C.7.6.11's P-value range, `lut.rs:456` and `colour.rs:518`, plus the browser bytes for the invert case | The shift rule, which draws 1 at `0x01FF`, or the chain's invert applied to the shutter value, which would draw127 in the hidden column, while a dropped mask draws255 | Implementation, then integrated browser |
+| AC5 | A 4 by 4 frame of stored 40 everywhere, drawing 128. A bitmap shutter on group `6000` with the bit at image (1,1), plus a real graphic plane on group `6002` with the bit at (2,2), presentation value `0x0000`, byte 0. The mask's overlay count is 1, at (2,2), the shutter count is 1, at (1,1), the drawn bytes are 0 at (1,1) and 255 at (2,2) and 128 elsewhere | Fixture citing PS3.3 C.7.6.15, asserting the counts and the bytes | A builder leaving the bitmap group in the plane list is rejected only by overlay-count 2 versus 1. Shutter precedence still draws 0 at(1,1). A separate wrong shutter-value mutation is rejected by that pixel drawing 255 | Implementation, then integrated browser |
+| AC6 | Presentation values `0xFFFF`, `0x8000` and `0x01FF` draw 255, 128 and 2 through `display_index(v * 255 / 65535, 255)`: `0xFFFF` gives 255.0, `0x8000` gives 127.50195 in f32 and rounds to 128, `0x01FF` gives 1.98833 and rounds to 2, where the shift `v >> 8` gives 1. A MONOCHROME1 frame of stored -160, -60, 40, 240, window 40 and 400, with the AC3 shutter geometry but presentation 0x8000, draws 128,191,127,0, column 1 at the un-inverted mask byte and columns 2 to 4 at the inverted chain bytes | Fixture with the scaling shown working in a comment, citing C.7.6.11's P-value range, `lut.rs:456` and `colour.rs:518`, plus the browser bytes for the invert case | The shift rule, which draws 1 at `0x01FF`, or the chain's invert applied to the shutter value, which would draw 127 in the hidden column, while a dropped mask draws 255 | Implementation, then integrated browser |
 | AC7 | A shutter with no `(0018,1622)` and no `(0018,1624)`. The image draws with no neutralization, the notice line names the absent value, and any overlay still draws | Fixture plus the browser corner text, citing C.7.6.11's "undefined if absent" and F-193's AC4 | An invented 0 or an invented `0xFFFF` written into the hidden pixels | Implementation, then integrated browser |
-| AC8 | A colour frame with a rectangular shutter. With presentation value `0x8000` the hidden pixels draw 128, 128, 128, the monochrome value replicated. With `(0018,1624)` of `0x0000, 0x8080, 0x8080` they draw 0, 0, 0, and with `0x8000, 0x8080, 0x8080` they draw 119, 119, 119, both through the C.10.7.1.1 decode and the landed D50 matrix, computed below. `0xFFFF, 0x8080, 0x8080` draws 255, 255, 255, confirming white maps to1 at ICC PCS white0.9642,1,0.8249 with round-to-nearest. This uses the F-271 kept matrix, or re-derive if that outcome changes | Fixture citing C.7.6.11's colour display sentence, C.10.7.1.1 and the matrix constant at `icc.rs`, then the browser bytes | One channel masked, a colour frame refused by name, or the CIELab value ignored so `0x8000, 0x8080, 0x8080` draws 128 | Implementation, then integrated browser |
+| AC8 | A colour frame with a rectangular shutter. With presentation value `0x8000` the hidden pixels draw 128, 128, 128, the monochrome value replicated. With `(0018,1624)` of `0x0000, 0x8080, 0x8080` they draw 0, 0, 0, and with `0x8000, 0x8080, 0x8080` they draw 119, 119, 119, both through the C.10.7.1.1 decode and the landed D50 matrix, computed below. `0xFFFF, 0x8080, 0x8080` draws 255, 255, 255, confirming white maps to 1 at ICC PCS white 0.9642,1,0.8249 with round-to-nearest. This uses the F-271 kept matrix, or re-derive if that outcome changes | Fixture citing C.7.6.11's colour display sentence, C.10.7.1.1 and the matrix constant at `icc.rs`, then the browser bytes | One channel masked, a colour frame refused by name, or the CIELab value ignored so `0x8000, 0x8080, 0x8080` draws 128 | Implementation, then integrated browser |
 | AC9 | A two frame object with `Number of Frames in Overlay` 2, no `(60xx,0051)`, each plane 1 by 2, data bytes `0x09, 0x01`. The planes' bits are contiguous: plane 0 at bit 0, plane 1 at bit 2, per `plane_bits`' `offset = pixels * plane_index`. Frame 0 draws the overlay at (1,1), bit 0, and frame 1 at (1,2), bit 3, so frame 0 shows 255, 128 and frame 1 shows 128, 255, and stepping frames updates the mask | Fixture citing C.9.2's data order and the reader's contiguous offset at `overlay.rs:588` to `:593` and `overlay_second_frame_uses_its_own_bits`, then the browser step case | A byte-padded offset that starts plane 1 at bit 8, which lights frame 1 at (1,1) from byte 1's bit 0 and shows 255, 128 there, or one mask for all frames | Implementation, then integrated browser |
 | AC10 | A multi-frame object with a top-level overlay and no `(60xx,0015)` or `(60xx,0051)`. `read_overlays(&parsed, 1)` on a 2-frame object returns the plane with its bit set, per C.9.2.1.4, and the viewer draws the overlay on every frame. Today the plane is dropped from frame 1 on, which is the D5 defect the reader repair removes | Reader fixture at frame 1 of 2, written first and observed red on the current tree, then the browser step case, citing C.9.2.1.4 | The current tree's behaviour, a mask on frame 0 only | Implementation |
 | AC11 | A frame whose overlay sits in its per-frame functional groups is refused `FrameOverlayUnsupported` by the reader. The probe sees an overlay-group element inside the requested frame's item, using the same predicate as set_has_overlay_group, and calls read_overlays. Presence of (5200,9230) alone does not trigger it, the showcase draws the frame unmasked and names the reason in the notice | Fixture reusing the reader's refusal plus the browser notice text | A probe that skips the functional groups check, so the frame draws silently unmasked, or a blank frame, or a preview refusal | Implementation, then integrated browser |
@@ -1036,9 +1175,9 @@ stored -160, -60, 40, 240 are 0, 64, 128, 255.
 | AC18 | The More matrix row for F-247 at `more.html:159` names the delivered workflow and states the divergence from cornerstone3D 5.8.2, which parses the overlay plane module and draws neither overlays nor shutters. The More section, the Use book and README match the delivered behaviour | The More snapshot check and a read of the three documents | An overstated row, a parity claim, or the "Not yet" text left standing | Integration and docs |
 | AC19 | All six viewer subjects are recorded before and after through the F-245 acquisition procedure on an idle host, because both the decode path and the render path change: `viewer.open`, `viewer.first_image`, `viewer.window_step`, `viewer.scroll_rate`, `viewer.resident_memory` and `viewer.colour_frame`, compared against the existing bands in `ci/bench-baseline.json`, with the raw records. The render budget `ci/wasm-size-budget.json` and the decode budget `ci/wasm-decode-size.json` are named and measured at implementation through `bin/ocelli.sh gate wasm`. A run on a host that is not idle is a recorded observation and leaves the row open | `bin/ocelli.sh bench` over the six subjects, `tools/bench/subjects.json`, and the two budget records | A debug timing, an unrun measurement claimed green, a changed tolerance, or a budget edit instead of a re-measure | External, idle host required |
 | AC20 | No new deviation, no tolerance change, no `unsafe`, `wasm-bindgen` only in `ocelli-wasm`, no pixel byte crossing to the main thread on either route | `python3 scripts/deviation_check.py`, `bin/ocelli.sh gate unsafe`, `bin/ocelli.sh gate bindgen pins`, and the suite's transfer assertions | A deviation invented for a routine choice, or a mask buffer posted to the page | Implementation and gates |
-| AC21 | A 2 by 1 source, stored 0 at texel 0 and 128 at texel 1, LINEAR_EXACT centre128 width256, so the unrounded display floats are exactly0 and128. A shutter hides texel 0 with presentation `0xFFFF`, mask value 255. At one to one, linear mode reads only the masked texel, because a zero fraction does not read the next texel, and draws 255. Linear mode over a single target pixel whose centre lands on source index 0.5, the 2 to 1 downscale, blends the substituted values: 0.5 * 255 + 0.5 * 128 = 191.5 exactly in f32, and the Grey ramp maps 191.5 to 192, from `reference_ramp_index`'s coordinate 191.5 / 255 = 0.75098, times 1024 floor 769, over 1023, times 255 = 191.686, rounded half to even | `crates/ocelli-render/tests/mask.rs`, hand computed and mutation killed | A blend that uses the hidden texel's image value, which draws 0.5 * 0 + 0.5 * 128 = 64, or a centre-only rule, which draws64 at the two-to-one centre | Implementation |
-| AC22 | The mask is applied after the colormap. On the remote route a pseudo-colour palette frame with a shutter draws the hidden pixels at the mask value, not the palette colour at the mask index, because substitution happens in the active final-display RGB provider after the palette stage. For remote monochrome Stops, test Nearest and Linear with a mask128 and Stops mapping128 to red255,0,0: the mask stays grey128. Linear maps visible texels to RGB first, substitutes mask in that final display domain, then blends channels, matching colour. Grey remains an identity control | Fixture per route citing PS3.4 N.2's order note and C.7.6.11's display-space values | The mask value fed through the palette or the preset table, which tints a 128 grey to the palette's colour at 128 | Implementation, then integrated for the remote row |
-| AC23 | The mask is not inverted by the user's invert toggle. A MONOCHROME1 frame with a shuttered column of presentation0x8000, mask128, draws128 there with invert off and with invert on, on both routes, while the unmasked columns flip between the two states | Fixture per route plus the browser bytes both ways | The mask value passed through the inversion, which draws127 in the hidden column when invert is on | Implementation, then integrated browser |
+| AC21 | A 2 by 1 source, stored 0 at texel 0 and 128 at texel 1, LINEAR_EXACT centre 127.5 width 255, so the unrounded display floats are exactly 0 and 128. A shutter hides texel 0 with presentation `0xFFFF`, mask value 255. At one to one, linear mode reads only the masked texel, because a zero fraction does not read the next texel, and draws 255. Linear mode over a single target pixel whose centre lands on source index 0.5, the 2 to 1 downscale, blends the substituted values: 0.5 * 255 + 0.5 * 128 = 191.5 exactly in f32, and the Grey ramp maps 191.5 to 192, from `reference_ramp_index`'s coordinate 191.5 / 255 = 0.75098, times 1024 floor 769, over 1023, times 255 = 191.686, rounded half to even | `crates/ocelli-render/tests/mask.rs`, hand computed and mutation killed | A blend that uses the hidden texel's image value, which draws 0.5 * 0 + 0.5 * 128 = 64, or a centre-only rule, which draws 64 at the two-to-one centre | Implementation |
+| AC22 | The mask is applied after the colormap. On the remote route a pseudo-colour palette frame with a shutter draws the hidden pixels at the mask value, not the palette colour at the mask index, because substitution happens in the active final-display RGB provider after the palette stage. For remote monochrome Stops, test Nearest and Linear with a mask 128 and Stops mapping 128 to red 255,0,0: the mask stays grey 128. Linear maps visible texels to RGB first, substitutes mask in that final display domain, then blends channels, matching colour. Grey remains an identity control | Fixture per route citing PS3.4 N.2's order note and C.7.6.11's display-space values | The mask value fed through the palette or the preset table, which tints a 128 grey to the palette's colour at 128 | Implementation, then integrated for the remote row |
+| AC23 | The mask is not inverted by the user's invert toggle. A MONOCHROME1 frame with a shuttered column of presentation 0x8000, mask 128, draws 128 there with invert off and with invert on, on both routes, while the unmasked columns flip between the two states | Fixture per route plus the browser bytes both ways | The mask value passed through the inversion, which draws 127 in the hidden column when invert is on | Implementation, then integrated browser |
 | AC24 | After F-202, the page never receives the mask. The relayed facts object the page reads carries the plain `presentation` notice field and no mask field, and no transfer list of any page-inbound message contains the mask buffer | The browser suite's wrapped `MessagePort.prototype.postMessage` observation, the F-202 AC12 mechanism, plus a source check on both worker scripts' field allowlists | The render worker relaying the mask field it consumed, or the decode worker putting the mask inside the facts object | Implementation, then integrated browser |
 
 Rows AC1 to AC11, AC21 and the fixture halves of AC22 and AC23 name their
@@ -1084,7 +1223,7 @@ The smallest implementation in the transcribed source, in build order.
    Fixtures in `crates/ocelli-render/tests/mask.rs` drive a small raster
    with a mask at identity and scaled views, including AC21's linear edge.
 4. **The local route.** The probe, `finish_decode`'s build and carriage,
-   `render_held`'s post-pass, `serve.rs`'s request flag and reply headers,
+   `finish_preview`'s post-pass, `serve.rs`'s request flag and reply headers,
    and the Rust route fixtures in `examples/folder-viewer/tests/` pin the
    bytes and the headers.
 5. **The page.** The toggle, the cache key term, the notice line, and the
@@ -1119,8 +1258,8 @@ filter radius and needs a second rule beside the nearest path's.
 
 Declared dependencies. F-193 is done and is the reader. F-245 is
 integrated. F-202 is approved and not built, and the remote half of this
-plan waits for it. F-246 is a draft by another designer in this round,
-and its interpolation control calls the raster's landed
+plan waits for it. F-246's design is approved. Its interpolation control
+calls the raster's landed
 `set_interpolation` from the page, so the two stories meet at `cpu.rs`
 with serialized edits by both stories.
 
@@ -1171,7 +1310,7 @@ ocelli-pixel/src/lib.rs(F-277). Whichever lands second re-reads and verifies.
 9. `crates/ocelli-render/src/lib.rs`, the export
 10. `crates/ocelli-render/tests/mask.rs` (new), the raster fixtures
 11. `examples/folder-viewer/src/preview.rs`, the probe call, the
-    `HeldFrame` carriage, the `render_held` post-pass,
+    `HeldFrame` carriage, the `finish_preview` post-pass,
     `FrameRequest.hide_presentation_mask` and the `Preview` fields
 12. `examples/folder-viewer/src/serve.rs`, the request flag, the reply
     headers
@@ -1377,5 +1516,14 @@ with its fixtures (OQ1, D6, AC8), one toggle draws `G` and `R` alike with
 the Use book's R-plane sentence (OQ2), the linear edge substitutes the
 masked texels' display values before the blend with AC21's hand-computed
 row (OQ3, S2), and the session keeps the mask and the enable flag behind
-one export with a flag-only toggle path (OQ4, S7, D8). Status stays draft
-for the coordinator's round-2 review, not for any open decision.
+one export with a flag-only toggle path (OQ4, S7, D8). Independent design
+confirmation is recorded in F-247-design-codex-pass-3.md. The local-route
+wording now names the controlling finish_preview path for both channels.
+
+## Carried to S49, 2026-11-23
+
+The operator closed S48 with the ready set and carried F-247's remote half.
+The local half is integrated. AC12, AC14, AC15, AC19 and AC24, the remote
+rows, are open and wait on F-202's remote route. Until they land every remote
+frame states that its shutter or overlay is not applied. Video frames carry no
+shutter or overlay mask, which this plan does not yet name.

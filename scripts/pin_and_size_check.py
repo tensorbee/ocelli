@@ -92,12 +92,17 @@ BUDGET = ROOT / "ci" / "wasm-size-budget.json"
 PKG = ROOT / "crates" / "ocelli-wasm" / "pkg"
 DECODE_BUDGET = ROOT / "ci" / "wasm-decode-size.json"
 DECODE_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-decode"
-# The decode bindings. Canvas exports belong to the render worker.
+# The decode bindings. Canvas exports belong to the render worker. F-249
+# adds the Headers sheet's three: the walk over the staged instance, the row
+# JSON's address and its release after the worker's copy out.
 DECODE_EXPORTS = (
     "install_panic_hook",
     "ocelli_version",
     "panic_record_len",
     "panic_record_ptr",
+    "metadata",
+    "metadata_ptr",
+    "release_metadata",
 )
 DECODE_ABSENT = ("attachOffscreenCanvas",)
 RITK_VENDOR = ROOT / "vendor" / "ritk-codecs-0.6.0"
@@ -566,7 +571,9 @@ def check_decode_exports(pkg: Path) -> list[str]:
     text = dts.read_text()
     problems = []
     for name in DECODE_EXPORTS:
-        if f"export function {name}" not in text:
+        # The opening parenthesis ends the name, so `metadata` is not found
+        # inside `metadata_ptr`.
+        if f"export function {name}(" not in text:
             problems.append(f"decode bindings do not export {name}")
     for name in DECODE_ABSENT:
         if name in text:
@@ -689,6 +696,16 @@ def check_wasm_paths(*, wasm_dir: Path | None = None,
         if required not in packages:
             problems.append(f"no .wasm found under {required}. "
                             f"Run `bin/ocelli.sh {command}` first.")
+    # S48 review S4. pkg-video and pkg-mpeg2 are shipped modules, so a
+    # present directory must carry its module. The release stage builds
+    # only the render and decode packs and the size jobs build what their
+    # step names, so the requirement rides presence rather than the tree.
+    for name, command in (("pkg-video", "wasm-video"),
+                          ("pkg-mpeg2", "wasm-mpeg2")):
+        required = wasm_dir / name
+        if required.is_dir() and required not in packages:
+            problems.append(f"no .wasm found under {required}. "
+                            f"Run `bin/ocelli.sh {command}` first.")
     for package in packages:
         for path in sorted(package.rglob("*")):
             if not path.is_file():
@@ -749,9 +766,10 @@ def check_size(accept: bool) -> list[str]:
         verb = "re-baselined" if accept else "baselined"
         print(f"  wasm size {verb} at {size:,} bytes "
               f"({size / 1_048_576:.2f} MiB)")
-        if accept:
-            return []
-        return check_decode_size()
+        # The first baseline and the render re-baseline both still judge the
+        # decode, video and mpeg2 modules against their own unedited
+        # records, N4.
+        return check_decode_size() + check_video_size() + check_mpeg2_size()
 
     baseline = json.loads(BUDGET.read_text())["bytes"]
     ceiling = int(baseline * (1 + TOLERANCE))
@@ -766,7 +784,188 @@ def check_size(accept: bool) -> list[str]:
             f"re-baseline with --accept-size and record why.")
     if not accept:
         problems.extend(check_decode_size())
+        problems.extend(check_video_size())
+        problems.extend(check_mpeg2_size())
     return problems
+
+
+VIDEO_BUDGET = ROOT / "ci" / "wasm-video-size.json"
+VIDEO_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-video"
+# The video exports, from the bridge in crates/ocelli-wasm/src/video. The
+# video worker also carries the session surface, which the render exports
+# already name.
+VIDEO_EXPORTS = (
+    "video_open",
+    "video_show",
+    "video_metadata",
+    "video_error",
+    "video_error_code",
+    "video_release",
+)
+
+
+def check_video_exports(pkg: Path, label: str = "video",
+                        exports: tuple[str, ...] | None = None) -> list[str]:
+    """The video bindings export the bridge and the session surface.
+
+    F-242's mpeg2 module shares the surface, the feature implies
+    video-worker, so the same binding text is checked under its own label
+    and against its own declared list: the mpeg2 call passes
+    `MPEG2_EXPORTS`, the place an mpeg2-only export lands tomorrow.
+    """
+    names = VIDEO_EXPORTS if exports is None else exports
+    dts = pkg / "ocelli_wasm.d.ts"
+    if not dts.is_file():
+        return [f"{dts} is absent. The {label} pack did not emit bindings."]
+    text = dts.read_text()
+    problems = []
+    for name in names:
+        # The opening parenthesis ends the name, so `video_error` is not
+        # found inside `video_error_code`.
+        if f"export function {name}(" not in text:
+            problems.append(f"{label} bindings do not export {name}")
+    return problems
+
+
+def check_video_size() -> list[str]:
+    """F-241's third module, AC21's branch past the render tolerance.
+
+    The budget is the first measurement of the video worker, recorded when
+    the module first built. It is never edited by hand.
+    """
+    size = wasm_bytes(VIDEO_PKG)
+    if size is None:
+        return [f"no .wasm found under {VIDEO_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-video` first."]
+    if not VIDEO_BUDGET.exists():
+        return ["ci/wasm-video-size.json is absent. Record the measured "
+                "video module with `python3 scripts/pin_and_size_check.py "
+                "--accept-video` after `bin/ocelli.sh wasm-video`. "
+                "Do not invent the byte count."]
+    recorded = json.loads(VIDEO_BUDGET.read_text())
+    baseline = recorded["bytes"]
+    tolerance = recorded["tolerance"]
+    if tolerance != TOLERANCE:
+        return [f"video size tolerance is {tolerance}, not {TOLERANCE}."]
+    ceiling = int(baseline * (1 + tolerance))
+    print(f"  video wasm size {size:,} bytes, baseline {baseline:,}, "
+          f"ceiling {ceiling:,}")
+    problems = []
+    if size > ceiling:
+        problems.append(
+            f"video wasm module is {size:,} bytes, over the "
+            f"{ceiling:,} byte ceiling ({tolerance:.0%} above the "
+            f"{baseline:,} byte baseline). Either reduce it or "
+            f"re-baseline the video module with --accept-video and record "
+            f"why in the design plan. The render budget is a different "
+            f"record and is never re-baselined for a video overrun.")
+    problems.extend(check_video_exports(VIDEO_PKG))
+    return problems
+
+
+def accept_video_budget() -> list[str]:
+    """Re-baseline the video module from its own measured artefact.
+
+    D7's accept path: the video record is written from `pkg-video` and
+    nothing else is touched. The render and decode budgets are different
+    records and are never written here.
+    """
+    size = wasm_bytes(VIDEO_PKG)
+    if size is None:
+        return [f"no .wasm found under {VIDEO_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-video` first."]
+    VIDEO_BUDGET.parent.mkdir(parents=True, exist_ok=True)
+    VIDEO_BUDGET.write_text(json.dumps({
+        "bytes": size,
+        "tolerance": TOLERANCE,
+        "note": "Recorded measurement, not a guess. Re-baselined with "
+                "--accept-video, which writes this file and nothing else.",
+    }, indent=2) + "\n")
+    print(f"  video wasm re-baselined at {size:,} bytes "
+          f"({size / 1_048_576:.2f} MiB)")
+    return []
+
+
+MPEG2_BUDGET = ROOT / "ci" / "wasm-mpeg2-size.json"
+MPEG2_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-mpeg2"
+# F-242. The export surface is identical because mpeg2-worker implies
+# video-worker, so the same six video exports plus the session surface are
+# the binding text to check.
+MPEG2_EXPORTS = VIDEO_EXPORTS
+
+
+def check_mpeg2_size() -> list[str]:
+    """F-242's fourth module, the operator decision's lazy MPEG-2 split.
+
+    The budget is the first measurement of the mpeg2 worker, recorded when
+    the module first built. It is never edited by hand.
+    """
+    size = wasm_bytes(MPEG2_PKG)
+    if size is None:
+        return [f"no .wasm found under {MPEG2_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-mpeg2` first."]
+    if not MPEG2_BUDGET.exists():
+        return ["ci/wasm-mpeg2-size.json is absent. Record the measured "
+                "mpeg2 module with `python3 scripts/pin_and_size_check.py "
+                "--accept-mpeg2` after `bin/ocelli.sh wasm-mpeg2`. "
+                "Do not invent the byte count."]
+    recorded = json.loads(MPEG2_BUDGET.read_text())
+    if recorded.get("unmeasured") or "bytes" not in recorded:
+        return ["ci/wasm-mpeg2-size.json is unmeasured. Record the "
+                "measured mpeg2 module with `python3 "
+                "scripts/pin_and_size_check.py --accept-mpeg2` after "
+                "`bin/ocelli.sh wasm-mpeg2`. Do not invent the byte count."]
+    baseline = recorded["bytes"]
+    tolerance = recorded["tolerance"]
+    if tolerance != TOLERANCE:
+        return [f"mpeg2 size tolerance is {tolerance}, not {TOLERANCE}."]
+    ceiling = int(baseline * (1 + tolerance))
+    print(f"  mpeg2 wasm size {size:,} bytes, baseline {baseline:,}, "
+          f"ceiling {ceiling:,}")
+    problems = []
+    if size > ceiling:
+        problems.append(
+            f"mpeg2 wasm module is {size:,} bytes, over the "
+            f"{ceiling:,} byte ceiling ({tolerance:.0%} above the "
+            f"{baseline:,} byte baseline). Either reduce it or "
+            f"re-baseline the mpeg2 module with --accept-mpeg2 and record "
+            f"why in the design plan. The video budget is a different "
+            f"record and is never re-baselined for an mpeg2 overrun.")
+    problems.extend(check_video_exports(MPEG2_PKG, "mpeg2", MPEG2_EXPORTS))
+    return problems
+
+
+def accept_mpeg2_budget() -> list[str]:
+    """Re-baseline the mpeg2 module from its own measured artefact.
+
+    D7's accept path: the mpeg2 record is written from `pkg-mpeg2` and
+    nothing else is touched. The render, decode and video budgets are
+    different records and are never written here.
+    """
+    size = wasm_bytes(MPEG2_PKG)
+    if size is None:
+        return [f"no .wasm found under {MPEG2_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-mpeg2` first."]
+    # The record's cause sentence is the operator decision's own provenance,
+    # written once when the placeholder was planted. An accept rewrites the
+    # measurement, never the reason the module exists, so the cause carries
+    # over and only a record with none leaves none.
+    cause = None
+    if MPEG2_BUDGET.exists():
+        cause = json.loads(MPEG2_BUDGET.read_text()).get("cause")
+    MPEG2_BUDGET.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "bytes": size,
+        "tolerance": TOLERANCE,
+        "note": "Recorded measurement, not a guess. Re-baselined with "
+                "--accept-mpeg2, which writes this file and nothing else.",
+    }
+    if cause is not None:
+        record["cause"] = cause
+    MPEG2_BUDGET.write_text(json.dumps(record, indent=2) + "\n")
+    print(f"  mpeg2 wasm re-baselined at {size:,} bytes "
+          f"({size / 1_048_576:.2f} MiB)")
+    return []
 
 
 
@@ -896,6 +1095,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scan-wasm-paths", action="store_true",
                         help="scan built package bytes only, without pins or record writes")
     parser.add_argument(
+        "--accept-video", action="store_true",
+        help="re-baseline the video module from pkg-video, writing "
+             "ci/wasm-video-size.json and nothing else. The render and "
+             "decode budgets are never touched.")
+    parser.add_argument(
+        "--accept-mpeg2", action="store_true",
+        help="re-baseline the mpeg2 module from pkg-mpeg2, writing "
+             "ci/wasm-mpeg2-size.json and nothing else. The render, "
+             "decode and video budgets are never touched.")
+    parser.add_argument(
         "--require-redistribution", action="store_true",
         help="refuse a vendored package whose licence notice is absent. "
              "/release passes this. No development profile does.")
@@ -915,9 +1124,23 @@ def main(argv: list[str] | None = None) -> int:
     problems.extend(check_openjph_vendor())
     if args.require_redistribution:
         problems.extend(check_openjph_redistribution())
-    if args.with_size or args.accept_size:
+    # F-281's pre-write refusal guards every budget write, the video and
+    # mpeg2 accept paths included. One scan runs before any write:
+    # --accept-video or --accept-mpeg2 alone proves the packages clean
+    # before it touches its record, and an accept flag combined with
+    # --with-size skips the write instead of writing first and failing
+    # after. --scan-wasm-paths above stays the read-only early exit and
+    # never writes a budget.
+    path_problems: list[str] | None = None
+    if (args.accept_video or args.accept_mpeg2 or args.with_size
+            or args.accept_size):
         path_problems = check_wasm_paths()
         problems.extend(path_problems)
+    if args.accept_video and not path_problems:
+        problems += accept_video_budget()
+    if args.accept_mpeg2 and not path_problems:
+        problems += accept_mpeg2_budget()
+    if args.with_size or args.accept_size:
         if not (args.accept_size and path_problems):
             problems += check_size(args.accept_size)
         problems += check_package_licences()

@@ -454,7 +454,11 @@ const PCS_TO_SRGB: [[f32; 3]; 3] = [
 ///
 /// Not tabulated. Its input is the continuous linear output of the matrix,
 /// and a table over it would change the values.
-fn encode_srgb(linear: f32) -> f32 {
+///
+/// Public since F-247: the mask's display resolution in `ocelli-render`
+/// reuses this one encode rather than growing a second copy of it.
+#[must_use]
+pub fn encode_srgb(linear: f32) -> f32 {
     if linear <= 0.003_130_8 {
         12.92 * linear
     } else {
@@ -462,6 +466,49 @@ fn encode_srgb(linear: f32) -> f32 {
         // glam's libm backend is the one `lut.rs` already uses.
         Vec2::splat(linear).powf(1.0 / 2.4).x * 1.055 - 0.055
     }
+}
+
+/// One `(0018,1624)` triplet through PS3.3 C.10.7.1.1's decode, the CIELab
+/// inverse and the landed `PCS_TO_SRGB` matrix, into linear sRGB channels.
+///
+/// F-247. L is linearly scaled to 16 bits over 0.0 to 100.0. a* and b* are
+/// each scaled and offset to the unsigned range, with the neutral at
+/// `0x8080`, which decodes to exactly 0 because `0x8080` is `128 * 257` and
+/// `65535` is `255 * 257`. The inverse uses the ICC PCS D50 white, the same
+/// white the landed matrix inverts, so a neutral triplet maps to neutral
+/// linear channels within the matrix's own precision. The caller clamps and
+/// encodes with [`encode_srgb`], the one encode this crate owns.
+#[must_use]
+pub fn cie_lab_to_linear_srgb(lab: [u16; 3]) -> [f32; 3] {
+    // C.10.7.1.1: L over 0 to 100, a* and b* over -128 to 127.
+    let l_star = f32::from(lab[0]) * 100.0 / 65_535.0;
+    let a_star = f32::from(lab[1]) * 255.0 / 65_535.0 - 128.0;
+    let b_star = f32::from(lab[2]) * 255.0 / 65_535.0 - 128.0;
+    let fy = (l_star + 16.0) / 116.0;
+    let fx = a_star / 500.0 + fy;
+    let fz = fy - b_star / 200.0;
+    // The CIELab inverse. Above the epsilon the cube answers, below it the
+    // linear branch: the epsilon is (6/29)^3, and the linear branch's scale
+    // is the inverse of the forward slope, 116 * 27 / 24389.
+    const EPSILON: f32 = 216.0 / 24_389.0;
+    const LINEAR_SCALE: f32 = 3_132.0 / 24_389.0;
+    let inverse = |f: f32| {
+        let cube = f * f * f;
+        if cube > EPSILON {
+            cube
+        } else {
+            (f - 16.0 / 116.0) * LINEAR_SCALE
+        }
+    };
+    // The ICC PCS D50 white, the same white AC8's arithmetic shows.
+    let x = inverse(fx) * 0.964_22;
+    let y = inverse(fy);
+    let z = inverse(fz) * 0.825_21;
+    [
+        PCS_TO_SRGB[0][0] * x + PCS_TO_SRGB[0][1] * y + PCS_TO_SRGB[0][2] * z,
+        PCS_TO_SRGB[1][0] * x + PCS_TO_SRGB[1][1] * y + PCS_TO_SRGB[1][2] * z,
+        PCS_TO_SRGB[2][0] * x + PCS_TO_SRGB[2][1] * y + PCS_TO_SRGB[2][2] * z,
+    ]
 }
 
 /// The matrix product with the colourants as columns, ICC.1:2022 Annex F.3.

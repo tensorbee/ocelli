@@ -71,6 +71,10 @@ REGISTRY_TRANSFER_SYNTAXES = (
     "1.2.840.10008.1.2.4.112",    # JPEG XL
 )
 
+# Stream capability is distinct from the nineteen image syntax requirement.
+VIDEO_TRANSFER_SYNTAXES = tuple("1.2.840.10008.1.2.4." + suffix for suffix in
+    ("100", "100.1", "101", "101.1", "102", "102.1", "103", "103.1", "104", "104.1", "105", "105.1", "106", "106.1", "107", "108"))
+
 # Known syntaxes with no frame decoder. A corpus row is still required.
 # `.111` stays unregistered because jxl-jbr 0.2.1 src/reconstruct.rs:457
 # panics with `is_last not found` on a malformed DHT. The refusal text is
@@ -79,6 +83,13 @@ UNAVAILABLE_REGISTRY_SYNTAXES = (
     "1.2.840.10008.1.2.4.111",
 )
 UNAVAILABLE_REFUSAL = "known DICOM transfer syntax has no registered decoder"
+
+# Plan item 5. PS3.3 C.7.6.3.1.3 declares Planar Configuration only when
+# Samples per Pixel is greater than 1, so the 8-bit monochrome MPEG-2 wrapper
+# carries no such element. PS3.5 8.2.5 and 8.2.6 accept that wrapper under
+# all four MPEG-2 video syntaxes, non-fragmentable and fragmentable. The
+# list is canonical in video_synth, whose case_photometric enforces the same
+# rule, and is imported at the use site below.
 
 # The `category` column is a comma-separated token list. Two facts are read out
 # of it, and both are properties the manifest can be asked about with no corpus
@@ -89,8 +100,12 @@ LAYER_TOKENS = ("synthetic", "real")
 # for colour and ultrasound. An untested class has an untested tolerance, so
 # the corpus is not done until both are present.
 MONOCHROME_16_BIT = "mono16"
+# The 8-bit monochrome video wrapper of plan item 5. A MONOCHROME2 instance
+# under an MPEG-2 stream syntax is not colour, so it needs its own class token
+# to stay countable in the tolerance-class audit below.
+MONOCHROME_8_BIT = "mono8"
 COLOUR_OR_ULTRASOUND = ("colour", "us")
-CLASS_TOKENS = (MONOCHROME_16_BIT,) + COLOUR_OR_ULTRASOUND
+CLASS_TOKENS = (MONOCHROME_16_BIT, MONOCHROME_8_BIT) + COLOUR_OR_ULTRASOUND
 
 # Documentary tokens that a later edit to the SAME row can falsify. Unlike
 # `burned-in-unchecked`, which only story E22.3 can settle, `chroma-untested`
@@ -168,7 +183,7 @@ def metadata_problems(rows: list[dict[str, str]], base: Path) -> list[str]:
 
     problems: list[str] = []
     tags = ["Modality", "SamplesPerPixel", "PhotometricInterpretation",
-            "BitsAllocated"]
+            "BitsAllocated", "BitsStored", "HighBit", "PixelRepresentation", "PlanarConfiguration"]
     for row in rows:
         relative = row["path"]
         path = base / relative
@@ -201,8 +216,34 @@ def metadata_problems(rows: list[dict[str, str]], base: Path) -> list[str]:
                 photometric in MONOCHROME_PHOTOMETRIC):
             problems.append(
                 f"{relative}: mono16 category does not match the pixel module")
+        if MONOCHROME_8_BIT in claimed and not (
+                samples == 1 and bits_allocated == 8 and
+                photometric in MONOCHROME_PHOTOMETRIC):
+            problems.append(
+                f"{relative}: mono8 category does not match the pixel module")
 
+        stream = syntax in VIDEO_TRANSFER_SYNTAXES
+        if stream:
+            expected_depth = 10 if syntax.endswith(".108") else 8
+            expected = (3, "YBR_PARTIAL_420", 16 if expected_depth == 10 else 8, expected_depth, expected_depth - 1, 0, 0)
+            if samples == 1 and photometric == "MONOCHROME2":
+                from video_synth import MONO_VIDEO_MPEG2_SYNTAXES
+                if syntax not in MONO_VIDEO_MPEG2_SYNTAXES:
+                    problems.append(
+                        f"{relative}: monochrome video is only accepted under "
+                        f"an MPEG-2 stream syntax")
+                # An absent PlanarConfiguration reads as -1 here, and PS3.3
+                # C.7.6.3.1.3 wants it absent when Samples per Pixel is 1.
+                expected = (1, "MONOCHROME2", 8, 8, 7, 0, -1)
+            try:
+                actual = (samples, photometric, bits_allocated, int(ds.get("BitsStored", 0)), int(ds.get("HighBit", -1)),
+                          int(ds.get("PixelRepresentation", -1)), int(ds.get("PlanarConfiguration", -1)))
+            except (TypeError, ValueError):
+                actual = None
+            if "video" not in claimed or actual != expected:
+                problems.append(f"{relative}: video declarations do not match the stream syntax")
         is_colour = (
+            (stream and photometric == "YBR_PARTIAL_420" and samples == 3) or
             (photometric == "PALETTE COLOR" and samples == 1) or
             (photometric in COLOUR_PHOTOMETRIC - {"PALETTE COLOR"} and
              samples == 3)
@@ -272,15 +313,24 @@ def coverage(rows: list[dict[str, str]]) -> int:
             "no case for these transfer syntaxes the codec registry claims:")
         problems += [f"    {uid}" for uid in missing]
 
-    unknown = sorted(present - set(REGISTRY_TRANSFER_SYNTAXES))
+    unknown = sorted(present - set(REGISTRY_TRANSFER_SYNTAXES) - set(VIDEO_TRANSFER_SYNTAXES))
     if unknown:
         problems.append(
             "these transfer syntaxes are in the manifest and not in the "
             "registry, so either the registry list or the row is wrong:")
         problems += [f"    {uid}" for uid in unknown]
 
+    video_rows = {row["path"]: row for row in rows if row["transfer_syntax"] in VIDEO_TRANSFER_SYNTAXES}
+    from video_synth import VIDEO_CASES
+    for case in VIDEO_CASES:
+        row = video_rows.get("synthetic/" + case["name"])
+        if row is None or row["transfer_syntax"] != case["syntax"] or not set(case["gaps"]).issubset(tokens(row)) or f"{case['codec']}-{case['container']}-{case['depth']}bit" not in tokens(row):
+            problems.append(f"missing required video codec/container case: {case['name']}")
     for row in rows:
         found = tokens(row)
+        stream = row["transfer_syntax"] in VIDEO_TRANSFER_SYNTAXES
+        if stream != ("video" in found):
+            problems.append(f"{row['path']}: video category and stream transfer syntax disagree")
         layers = found & set(LAYER_TOKENS)
         if len(layers) != 1:
             problems.append(
@@ -304,9 +354,10 @@ def coverage(rows: list[dict[str, str]]) -> int:
     def satisfies(subset: list[dict[str, str]], wanted: tuple[str, ...]) -> bool:
         return any(tokens(row) & set(wanted) for row in subset)
 
-    real = [row for row in rows if "real" in tokens(row)]
+    image_rows = [row for row in rows if row["transfer_syntax"] not in VIDEO_TRANSFER_SYNTAXES]
+    real = [row for row in image_rows if "real" in tokens(row)]
     for label, subset, why in (
-            ("the corpus", rows, "an untested class has an untested tolerance"),
+            ("the corpus", image_rows, "an untested class has an untested tolerance"),
             ("the real layer", real,
              "a class only ever exercised against bytes this repository "
              "generated has never seen a vendor's padding or odd-length "
@@ -328,9 +379,10 @@ def coverage(rows: list[dict[str, str]]) -> int:
           f"{len(real)} of them real")
     print(f"  transfer syntaxes: {len(REGISTRY_TRANSFER_SYNTAXES) - len(missing)}"
           f" of {len(REGISTRY_TRANSFER_SYNTAXES)}")
+    print(f"  stream codec/container cases: {len(video_rows)} of {len(VIDEO_CASES)} required, not sixteen profile conformance claims")
     print(f"  monochrome 16-bit rows: "
-          f"{sum(1 for r in rows if MONOCHROME_16_BIT in tokens(r))}")
-    class_two = [r for r in rows if tokens(r) & set(COLOUR_OR_ULTRASOUND)]
+          f"{sum(1 for r in image_rows if MONOCHROME_16_BIT in tokens(r))}")
+    class_two = [r for r in image_rows if tokens(r) & set(COLOUR_OR_ULTRASOUND)]
     real_class_two = [r for r in class_two if "real" in tokens(r)]
     real_chroma = [r for r in real_class_two if "colour" in tokens(r)]
     print(f"  colour or ultrasound rows: {len(class_two)} "
@@ -548,7 +600,8 @@ def verify_decode_digests(rows: list[dict[str, str]]) -> int:
             print(f"  {problem}")
         return 1
     print(f"OK: {checked} syntax decode digests match")
-    return 0
+    from video_corpus_audit import audit_video_rows
+    return audit_video_rows(rows, corpus_dir())
 
 
 def add(args: argparse.Namespace) -> int:

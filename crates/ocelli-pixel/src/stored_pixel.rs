@@ -48,6 +48,11 @@ pub enum PhotometricInterpretation {
     YbrFull422,
     /// Video-range YCbCr with 4:2:2 source sampling.
     YbrPartial422,
+    /// Video-range YCbCr with 4:2:0 source sampling, the photometric
+    /// interpretation of the PS3.5 8.2 video transfer syntaxes, F-241.
+    /// Encapsulated only, PS3.5 8.2, and converted from the three decoded
+    /// planes rather than stored samples.
+    YbrPartial420,
     /// JPEG 2000 irreversible colour transform evidence.
     YbrIct,
     /// JPEG 2000 reversible colour transform evidence.
@@ -64,6 +69,7 @@ impl PhotometricInterpretation {
             | Self::YbrFull
             | Self::YbrFull422
             | Self::YbrPartial422
+            | Self::YbrPartial420
             | Self::YbrIct
             | Self::YbrRct
             | Self::Xyb => 3,
@@ -96,7 +102,9 @@ impl SampleLayout {
             || (samples_per_pixel == 3 && planar_configuration.is_none())
             || (matches!(
                 photometric_interpretation,
-                PhotometricInterpretation::YbrFull422 | PhotometricInterpretation::YbrPartial422
+                PhotometricInterpretation::YbrFull422
+                    | PhotometricInterpretation::YbrPartial422
+                    | PhotometricInterpretation::YbrPartial420
             ) && !matches!(planar_configuration, Some(PlanarConfiguration::Interleaved)))
         {
             return Err(PixelError::InvalidPlanarConfiguration);
@@ -132,8 +140,11 @@ impl SampleLayout {
     /// stays 3, because that is what the data set carries and what
     /// [`SampleLayout::new`] validated.
     ///
-    /// A reader that sizes a buffer from Samples per Pixel alone over-reads by
-    /// half a frame, which is the trap
+    /// The 4:2:0 video space has no stored form at all, PS3.5 8.2, so its
+    /// answer is Samples per Pixel's 3 only to stay total, the same rule
+    /// [`crate::ColorTransform::accept_source`] refuses the space by. A
+    /// reader that sizes a buffer from Samples per Pixel alone over-reads by
+    /// half a frame on a 4:2:2 space, which is the trap
     /// `scripts/tests/test_corpus_synth.py::test_ybr_full_422_frame_is_two_bytes_per_pixel`
     /// asserts about the corpus.
     ///
@@ -150,10 +161,16 @@ impl SampleLayout {
         }
     }
 
+    /// Whether the photometric interpretation subsamples chroma, the same
+    /// three spaces the colour stage's `ColorSpace::is_subsampled` names.
+    /// The 4:2:0 video space is one of them, so an odd Columns is refused for
+    /// it like the 4:2:2 ones, [`SampleLayout::new`] keeping it interleaved.
     const fn is_subsampled(self) -> bool {
         matches!(
             self.photometric_interpretation,
-            PhotometricInterpretation::YbrFull422 | PhotometricInterpretation::YbrPartial422
+            PhotometricInterpretation::YbrFull422
+                | PhotometricInterpretation::YbrPartial422
+                | PhotometricInterpretation::YbrPartial420
         )
     }
 }

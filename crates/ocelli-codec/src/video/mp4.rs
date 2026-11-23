@@ -15,8 +15,8 @@ use super::{
     CodecConfig, ColourDescription, ColourSource, SampleFormat, SampleTable, VideoCodec,
     VideoContainer, VideoError,
     bits::{be, be_u8, be_u16, be_u32, be_u64, to_usize},
-    h264, h265, mpeg2,
-    table::{Decoded, MAX_SAMPLES, StreamInfo, presentation_order},
+    first_vcl_nal, h264, h265, leading_parameter_sets, mpeg2, sample_head,
+    table::{Decoded, MAX_SAMPLES, MAX_TABLE_SAMPLES, StreamInfo, presentation_order},
 };
 
 /// The fixed fields of a visual sample entry before its child boxes: six
@@ -51,10 +51,20 @@ impl Mp4Box {
 /// a type, a size of 1 meaning a 64-bit size follows the type, and a size of
 /// 0 meaning the box runs to the end of its parent. A `uuid` box carries a
 /// 16-byte extended type after that.
-fn children(data: &[u8], range: Range<usize>) -> Result<Vec<Mp4Box>, VideoError> {
+///
+/// `top_level` admits PS3.5 A.4's pad byte: the stream of an odd-length
+/// video carries exactly one trailing zero byte after its last complete
+/// box, so the byte after the last box of the whole stream is that pad and
+/// the top-level call ends its walk there. A nested list that runs one zero
+/// byte past its last child is a truncated child instead, and any other
+/// remainder too short for a box header is a truncated one everywhere.
+fn children(data: &[u8], range: Range<usize>, top_level: bool) -> Result<Vec<Mp4Box>, VideoError> {
     let mut found = Vec::new();
     let mut position = range.start;
     while position < range.end {
+        if top_level && range.end - position == 1 && data.get(position) == Some(&0) {
+            break;
+        }
         let size32 = be_u32(data, position, "MP4 box header")?;
         let kind = be::<4>(data, position + 4, "MP4 box header")?;
         let (mut header, size) = match size32 {
@@ -93,7 +103,7 @@ fn malformed(structure: &'static str, reason: &'static str) -> VideoError {
 }
 
 fn find(data: &[u8], parent: &Mp4Box, kind: &[u8; 4]) -> Result<Option<Mp4Box>, VideoError> {
-    Ok(children(data, parent.range())?
+    Ok(children(data, parent.range(), false)?
         .into_iter()
         .find(|candidate| &candidate.kind == kind))
 }
@@ -115,9 +125,237 @@ fn handler(data: &[u8], trak: &Mp4Box) -> Result<[u8; 4], VideoError> {
     be::<4>(hdlr.bytes(data), FULL_BOX + 4, "MP4 handler box")
 }
 
+/// Marks the samples whose IDR slice header carries
+/// `no_output_of_prior_pics_flag` 1, R11, from the avcC record's own
+/// parameter sets with every sample's in-band ones joined, R19. The MP4
+/// path reads each start sample's slice header against those parameter
+/// sets here, so a header that does not parse against them leaves its
+/// sample unmarked and the backstop covers what the plan does not know.
+fn mark_discarding_idrs(
+    data: &[u8],
+    record: Option<Range<usize>>,
+    sample_format: SampleFormat,
+    decoded: &mut [Decoded],
+) {
+    let mut sps_table = vec![None; h264::SPS_IDS];
+    let mut pps_table = vec![None; h264::PPS_IDS];
+    // The avcC record's own parameter sets seed the tables. An avc3
+    // entry, ISO/IEC 14496-15 5.4.1, the clause the WebCodecs AVC
+    // registration of June 2026 names for the avc1 and avc3 codec strings,
+    // not available to read, carries its parameter sets in the samples, so
+    // its record may have no arrays at all and the samples' own are all
+    // there is.
+    if let Some(record) = record.and_then(|range| data.get(range)) {
+        // A malformed later entry preserves the valid prefix already seeded.
+        // The walk still considers the samples' own sets, S2.
+        let _ = seed_avcc_record(record, &mut sps_table, &mut pps_table);
+    }
+    for sample in decoded {
+        let Some(bytes) = data.get(sample.range.clone()) else {
+            continue;
+        };
+        // R19: the parameter sets before the first VCL unit of every
+        // sample in decode order activate as a decode of the stream does,
+        // S3, matching the Annex B walks.
+        for nal in leading_parameter_sets(bytes, VideoCodec::H264, sample_format) {
+            match nal.first().copied().unwrap_or(0) & 0x1F {
+                7 => {
+                    if let Ok((id, sps)) = h264::parse_sps(nal)
+                        && let Some(slot) = sps_table.get_mut(id)
+                    {
+                        *slot = Some(sps);
+                    }
+                }
+                8 => {
+                    if let Ok((id, pps)) = h264::parse_pps(nal)
+                        && let Some(slot) = pps_table.get_mut(id)
+                    {
+                        *slot = Some(pps);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !sample.starts_decode {
+            continue;
+        }
+        if let Some(nal) = first_vcl_nal(bytes, VideoCodec::H264, sample_format)
+            && let Ok(slice) = h264::parse_slice(nal, &sps_table, &pps_table)
+        {
+            sample.no_output_of_prior_pics = slice.idr && slice.no_output_of_prior_pics;
+        }
+    }
+}
+
+/// Seeds every SPS and PPS from the avcC record's length-prefixed arrays.
+/// An error stops seeding, and the caller still considers in-band sets, S2.
+fn seed_avcc_record(
+    record: &[u8],
+    sps_table: &mut [Option<h264::Sps>],
+    pps_table: &mut [Option<h264::Pps>],
+) -> Result<(), VideoError> {
+    let sps_count = be_u8(record, 5, "avcC record")? & 0x1F;
+    let mut offset = 6_usize;
+    for _ in 0..sps_count {
+        let length = usize::from(be_u16(record, offset, "avcC record")?);
+        offset = offset
+            .checked_add(2)
+            .ok_or_else(|| truncated("avcC record"))?;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| truncated("avcC record"))?;
+        let (id, sps) = record
+            .get(offset..end)
+            .ok_or_else(|| truncated("avcC record"))
+            .and_then(h264::parse_sps)?;
+        if let Some(slot) = sps_table.get_mut(id) {
+            *slot = Some(sps);
+        }
+        offset = end;
+    }
+    let pps_count = be_u8(record, offset, "avcC record")?;
+    offset = offset
+        .checked_add(1)
+        .ok_or_else(|| truncated("avcC record"))?;
+    for _ in 0..pps_count {
+        let length = usize::from(be_u16(record, offset, "avcC record")?);
+        offset = offset
+            .checked_add(2)
+            .ok_or_else(|| truncated("avcC record"))?;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| truncated("avcC record"))?;
+        let (id, pps) = record
+            .get(offset..end)
+            .ok_or_else(|| truncated("avcC record"))
+            .and_then(h264::parse_pps)?;
+        if let Some(slot) = pps_table.get_mut(id) {
+            *slot = Some(pps);
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
+/// Marks the samples whose IRAP slice header carries
+/// `no_output_of_prior_pics_flag` 1, R18, from the hvcC record's own
+/// parameter set arrays with every sample's in-band ones joined, R19.
+/// The MP4 path reads each start sample's slice header against those
+/// parameter sets here, so a header that does not parse against them
+/// leaves its sample unmarked and the backstop covers what the plan does
+/// not know.
+fn mark_discarding_iraps(
+    data: &[u8],
+    record: Option<Range<usize>>,
+    sample_format: SampleFormat,
+    decoded: &mut [Decoded],
+) {
+    let mut sps_table = vec![None; h265::SPS_IDS];
+    let mut pps_table = vec![None; h265::PPS_IDS];
+    // The hvcC record's own parameter set arrays seed the tables. An hev1
+    // entry, ISO/IEC 14496-15 E.3, the clause the WebCodecs HEVC
+    // registration of June 2026 names for the hvc1 and hev1 codec strings,
+    // not available to read, carries its parameter sets in the samples, so
+    // its record may have no arrays at all and the samples' own are all
+    // there is.
+    if let Some(record) = record.and_then(|range| data.get(range)) {
+        // A record that does not parse whole seeds nothing and the walk
+        // carries on into the samples' own sets, S2.
+        let _ = seed_hvcc_record(record, &mut sps_table, &mut pps_table);
+    }
+    for sample in decoded {
+        let Some(bytes) = data.get(sample.range.clone()) else {
+            continue;
+        };
+        // R19: the parameter sets before the first VCL unit of every
+        // sample in decode order activate as a decode of the stream does,
+        // S3, matching the Annex B walks.
+        for nal in leading_parameter_sets(bytes, VideoCodec::H265, sample_format) {
+            match (nal.first().copied().unwrap_or(0) >> 1) & 0x3F {
+                33 => {
+                    if let Ok((id, sps)) = h265::parse_sps(nal)
+                        && let Some(slot) = sps_table.get_mut(id)
+                    {
+                        *slot = Some(sps);
+                    }
+                }
+                34 => {
+                    if let Ok((id, pps)) = h265::parse_pps(nal)
+                        && let Some(slot) = pps_table.get_mut(id)
+                    {
+                        *slot = Some(pps);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !sample.starts_decode {
+            continue;
+        }
+        if let Some(vcl) = first_vcl_nal(bytes, VideoCodec::H265, sample_format) {
+            let kind = (vcl.first().copied().unwrap_or(0) >> 1) & 0x3F;
+            if let Some((_, _, no_output)) =
+                h265::first_slice_poc_lsb(vcl, kind, &sps_table, &pps_table)
+                    .ok()
+                    .flatten()
+            {
+                // The sample walk's own mark, an end of sequence CRA's under
+                // C.5.2.2, stays. The header bit names a discard for an IDR
+                // or BLA only, 7.4.7.1, and a CRA's own NoOutputOfPriorPicsFlag
+                // follows its NoRaslOutputFlag, so the header bit of a CRA,
+                // nal_unit_type 21, adds nothing here.
+                sample.no_output_of_prior_pics |= no_output && kind != 21;
+            }
+        }
+    }
+}
+
+/// Seeds the parameter set tables from the hvcC record's own arrays,
+/// ISO/IEC 14496-15 8.3.3.1: numOfArrays at byte 22, then each array as a
+/// type byte with NAL_unit_type in its low six bits, a 16-bit count, and
+/// each unit behind a 16-bit length. An error only stops the seeding, S2.
+fn seed_hvcc_record(
+    record: &[u8],
+    sps_table: &mut [Option<h265::Sps>],
+    pps_table: &mut [Option<h265::Pps>],
+) -> Result<(), VideoError> {
+    let arrays = be_u8(record, 22, "hvcC record")?;
+    let mut position = 23usize;
+    for _ in 0..arrays {
+        let kind = be_u8(record, position, "hvcC record")? & 0x3F;
+        let count = be_u16(record, position + 1, "hvcC record")?;
+        position += 3;
+        for _ in 0..count {
+            let length = usize::from(be_u16(record, position, "hvcC record")?);
+            let unit = record
+                .get(position + 2..position + 2 + length)
+                .ok_or_else(|| truncated("hvcC record"))?;
+            match kind {
+                33 => {
+                    if let Ok((id, sps)) = h265::parse_sps(unit)
+                        && let Some(slot) = sps_table.get_mut(id)
+                    {
+                        *slot = Some(sps);
+                    }
+                }
+                34 => {
+                    if let Ok((id, pps)) = h265::parse_pps(unit)
+                        && let Some(slot) = pps_table.get_mut(id)
+                    {
+                        *slot = Some(pps);
+                    }
+                }
+                _ => {}
+            }
+            position += 2 + length;
+        }
+    }
+    Ok(())
+}
+
 /// Reads the first video track of an MP4 file.
 pub(crate) fn demux(data: &[u8], codec: VideoCodec) -> Result<SampleTable, VideoError> {
-    let top = children(data, 0..data.len())?;
+    let top = children(data, 0..data.len(), true)?;
     if top.iter().any(|candidate| &candidate.kind == b"moof") {
         return Err(fragmented());
     }
@@ -129,7 +367,7 @@ pub(crate) fn demux(data: &[u8], codec: VideoCodec) -> Result<SampleTable, Video
     // A movie extends box only says fragments may follow. The samples of a
     // file without any movie fragment box are all in the sample tables, so it
     // is read like any other.
-    let tracks = children(data, moov.range())?;
+    let tracks = children(data, moov.range(), false)?;
     let mut video = None;
     let mut has_audio = false;
     for trak in tracks.iter().filter(|candidate| &candidate.kind == b"trak") {
@@ -152,7 +390,70 @@ pub(crate) fn demux(data: &[u8], codec: VideoCodec) -> Result<SampleTable, Video
         });
     }
     let decoded = sample_table(data, &stbl)?;
-    let (info, description, sample_format) = entry.configuration(data, &decoded)?;
+    let entry_config = entry.configuration(data, &decoded)?;
+    let EntryConfig {
+        info,
+        description,
+        sample_format,
+        description_has_sps,
+    } = entry_config;
+    // The stream's own start points, scanned once here so a plan never
+    // re-reads the samples. The container's `stss` claim stays beside it.
+    // The end of sequence facts ride the same walk, R11: an end of
+    // sequence NAL unit before a CRA picture gives it NoRaslOutputFlag 1,
+    // H.265 8.1.3, whether it shares the CRA's own sample or closes the
+    // one before it. A CRA first in the bitstream has NoRaslOutputFlag 1
+    // on its own, 8.1.3, which is the walk's own start for an HEVC stream
+    // and nothing for H.264, whose pictures carry no such flag.
+    let mut after_end_of_sequence = codec == VideoCodec::H265;
+    let mut decoded = decoded
+        .into_iter()
+        .map(|mut sample| {
+            let head = data
+                .get(sample.range.clone())
+                .map(|bytes| sample_head(bytes, codec, sample_format));
+            sample.starts_decode = head.is_some_and(|head| head.starts_decode);
+            let (eos_before, eos_after) = data
+                .get(sample.range.clone())
+                .map(|bytes| match codec {
+                    VideoCodec::H265 => h265::end_of_sequence_facts(bytes, sample_format),
+                    _ => (false, false),
+                })
+                .unwrap_or((false, false));
+            if let Some(head) = head {
+                if head.cra {
+                    if eos_before || after_end_of_sequence {
+                        sample.no_rasl_output = true;
+                        // C.5.2.2: that CRA's NoOutputOfPriorPicsFlag is 1
+                        // whatever its own slice header says, so the
+                        // pictures waiting before it are not output and the
+                        // plan flushes them first.
+                        sample.no_output_of_prior_pics = true;
+                    }
+                } else if head.starts_decode && codec == VideoCodec::H265 {
+                    // An IDR or BLA picture carries NoRaslOutputFlag 1,
+                    // H.265 8.1.3, so its marks are the byte stream walk's.
+                    // An H.264 IDR carries no such flag, h264's own walk
+                    // marking none, so the branch is the codec's.
+                    sample.no_rasl_output = true;
+                }
+            }
+            after_end_of_sequence = eos_after;
+            sample
+        })
+        .collect::<Vec<_>>();
+    // The flag 1 of each start picture's own slice header or dec_ref_pic_marking, R11
+    // and R18: the H.264 record is an avcC and the HEVC record an hvcC, so
+    // each codec is read by its own scan.
+    match entry.codec {
+        VideoCodec::H264 => {
+            mark_discarding_idrs(data, entry.record.clone(), sample_format, &mut decoded);
+        }
+        VideoCodec::H265 => {
+            mark_discarding_iraps(data, entry.record.clone(), sample_format, &mut decoded);
+        }
+        VideoCodec::Mpeg2 => {}
+    }
     let (samples, timescale) = presentation_order(decoded, Some(timescale))?;
     let colour = merge_colour(info.colour, info.code_points_signalled, entry.colour);
     Ok(SampleTable {
@@ -168,12 +469,15 @@ pub(crate) fn demux(data: &[u8], codec: VideoCodec) -> Result<SampleTable, Video
                 _ => text,
             }),
             description,
+            description_has_sps,
             sample_format,
             coded_size: info.coded_size,
             visible_size: info.visible_size,
             colour,
+            container_colour: entry.colour,
             has_audio,
             interlaced: info.interlaced,
+            reorder_frames: info.reorder_frames,
         },
     })
 }
@@ -231,6 +535,16 @@ struct SampleEntry {
     colour: Option<ColourDescription>,
 }
 
+/// What a sample entry's decoder configuration gives the table: the
+/// stream's own facts, the description record the file carries, how its
+/// samples are framed, and whether that record carries an SPS, R20.
+struct EntryConfig {
+    info: StreamInfo,
+    description: Option<Vec<u8>>,
+    sample_format: SampleFormat,
+    description_has_sps: bool,
+}
+
 impl SampleEntry {
     /// "Sample description atom": version and flags, a 32-bit entry count,
     /// then the entries, each a box whose type names the format.
@@ -239,14 +553,14 @@ impl SampleEntry {
         if count == 0 {
             return Err(malformed("MP4 sample description", "no sample entry"));
         }
-        let entries = children(data, stsd.body + FULL_BOX + 4..stsd.end)?;
+        let entries = children(data, stsd.body + FULL_BOX + 4..stsd.end, false)?;
         let entry = entries
             .first()
             .ok_or_else(|| malformed("MP4 sample description", "no sample entry"))?;
         if entry.bytes(data).len() < VISUAL_SAMPLE_ENTRY {
             return Err(truncated("MP4 visual sample entry"));
         }
-        let boxes = children(data, entry.body + VISUAL_SAMPLE_ENTRY..entry.end)?;
+        let boxes = children(data, entry.body + VISUAL_SAMPLE_ENTRY..entry.end, false)?;
         let child = |kind: &[u8; 4]| {
             boxes
                 .iter()
@@ -292,11 +606,7 @@ impl SampleEntry {
 
     /// The decoder configuration from the record, or for MPEG-2 from the
     /// first sample's sequence header.
-    fn configuration(
-        &self,
-        data: &[u8],
-        decoded: &[Decoded],
-    ) -> Result<(StreamInfo, Option<Vec<u8>>, SampleFormat), VideoError> {
+    fn configuration(&self, data: &[u8], decoded: &[Decoded]) -> Result<EntryConfig, VideoError> {
         let record = self
             .record
             .clone()
@@ -311,15 +621,40 @@ impl SampleEntry {
                 // bits of byte 4, numOfSequenceParameterSets in the low five
                 // bits of byte 5, then each SPS behind a 16-bit length.
                 let length_size = length_size(be_u8(record, 4, "avcC record")?)?;
-                if be_u8(record, 5, "avcC record")? & 0x1F == 0 {
-                    return Err(malformed("avcC record", "no sequence parameter set"));
-                }
-                let sps_length = usize::from(be_u16(record, 6, "avcC record")?);
-                let sps = record
-                    .get(8..8 + sps_length)
-                    .ok_or_else(|| truncated("avcC record"))?;
+                let count = be_u8(record, 5, "avcC record")? & 0x1F;
+                // An avc3 entry, ISO/IEC 14496-15 5.4.1, the clause the
+                // WebCodecs AVC registration of June 2026 names for the
+                // avc1 and avc3 codec strings, not available to read,
+                // carries its parameter sets in the samples, so an
+                // empty record is not a refusal and the first sample's own
+                // SPS describes the stream. An avc1 record still must carry
+                // one. The description stays the record the file carries
+                // either way, because the samples are length prefixed and
+                // the WebCodecs AVC registration reads a description's
+                // absence as Annex B chunks.
+                let sps = if count == 0 {
+                    if &self.kind == b"avc3" {
+                        // The clause puts a numOfPictureParameterSets byte
+                        // after the empty SPS array, so the record carries
+                        // it even with none, S1.
+                        let _ = be_u8(record, 6, "avcC record")?;
+                        first_sample_sps(data, decoded, self.codec, length_size)?
+                    } else {
+                        return Err(malformed("avcC record", "no sequence parameter set"));
+                    }
+                } else {
+                    let sps_length = usize::from(be_u16(record, 6, "avcC record")?);
+                    record
+                        .get(8..8 + sps_length)
+                        .ok_or_else(|| truncated("avcC record"))?
+                };
                 let (_, sps) = h264::parse_sps(sps)?;
-                Ok((sps.stream_info("avc1"), Some(record.to_vec()), length_size))
+                Ok(EntryConfig {
+                    info: sps.stream_info("avc1"),
+                    description: Some(record.to_vec()),
+                    sample_format: length_size,
+                    description_has_sps: count != 0,
+                })
             }
             VideoCodec::H265 => {
                 // HEVCDecoderConfigurationRecord, ISO/IEC 14496-15 8.3.3.1,
@@ -328,9 +663,36 @@ impl SampleEntry {
                 // as a byte with NAL_unit_type in its low six bits, a 16-bit
                 // count and each unit behind a 16-bit length.
                 let length_size = length_size(be_u8(record, 21, "hvcC record")?)?;
-                let sps = hvcc_sps(record)?;
+                let record_sps = hvcc_sps(record);
+                // An hev1 entry, ISO/IEC 14496-15 E.3, the clause the
+                // WebCodecs HEVC registration of June 2026 names for the
+                // hvc1 and hev1 codec strings, not available to read,
+                // carries its parameter sets in the samples, so a
+                // record that parses whole without an SPS array is not a
+                // refusal and the first sample's own SPS describes the
+                // stream. An hvc1 record still must carry one, and a record
+                // that does not parse whole is a refusal either way, S1.
+                // The description stays the record the file carries either
+                // way, because the samples are length prefixed and the
+                // WebCodecs HEVC registration reads a description's absence
+                // as Annex B chunks.
+                let sps = match record_sps {
+                    Ok(Some(sps)) => sps,
+                    Ok(None) if &self.kind == b"hev1" => {
+                        first_sample_sps(data, decoded, self.codec, length_size)?
+                    }
+                    Ok(None) => {
+                        return Err(malformed("hvcC record", "no sequence parameter set"));
+                    }
+                    Err(error) => return Err(error),
+                };
                 let (_, sps) = h265::parse_sps(sps)?;
-                Ok((sps.stream_info("hvc1"), Some(record.to_vec()), length_size))
+                Ok(EntryConfig {
+                    info: sps.stream_info("hvc1"),
+                    description: Some(record.to_vec()),
+                    sample_format: length_size,
+                    description_has_sps: record_sps.is_ok_and(|sps| sps.is_some()),
+                })
             }
             VideoCodec::Mpeg2 => {
                 // The sequence header travels in the samples, so the first
@@ -340,7 +702,12 @@ impl SampleEntry {
                     .and_then(|sample| data.get(sample.range.clone()))
                     .ok_or(VideoError::Empty)?;
                 let (_, info) = mpeg2::access_units(first)?;
-                Ok((info, None, SampleFormat::StartCodes))
+                Ok(EntryConfig {
+                    info,
+                    description: None,
+                    sample_format: SampleFormat::StartCodes,
+                    description_has_sps: false,
+                })
             }
         }
     }
@@ -356,10 +723,16 @@ fn length_size(byte: u8) -> Result<SampleFormat, VideoError> {
     }
 }
 
-/// The first SPS NAL unit, nal_unit_type 33, of the hvcC arrays.
-fn hvcc_sps(record: &[u8]) -> Result<&[u8], VideoError> {
+/// The first SPS NAL unit, nal_unit_type 33, of the hvcC arrays, or None
+/// when the record parses whole and carries no SPS array. The whole
+/// declared array walk completes before a retained SPS returns, so a
+/// record with an unchecked tail is a refusal even when an SPS was
+/// already found, and a read past the record's own end is still a
+/// refusal, S1.
+fn hvcc_sps(record: &[u8]) -> Result<Option<&[u8]>, VideoError> {
     let arrays = be_u8(record, 22, "hvcC record")?;
     let mut position = 23usize;
+    let mut sps = None;
     for _ in 0..arrays {
         let kind = be_u8(record, position, "hvcC record")? & 0x3F;
         let count = be_u16(record, position + 1, "hvcC record")?;
@@ -369,13 +742,39 @@ fn hvcc_sps(record: &[u8]) -> Result<&[u8], VideoError> {
             let unit = record
                 .get(position + 2..position + 2 + length)
                 .ok_or_else(|| truncated("hvcC record"))?;
-            if kind == 33 {
-                return Ok(unit);
+            if kind == 33 && sps.is_none() {
+                sps = Some(unit);
             }
             position += 2 + length;
         }
     }
-    Err(malformed("hvcC record", "no sequence parameter set"))
+    Ok(sps)
+}
+
+/// The first in-band SPS of the first sample in decode order, for an avc3
+/// or hev1 entry whose record carries none. The entry types carry their
+/// parameter sets in the samples, ISO/IEC 14496-15 5.4.1 and E.3, the
+/// clauses the WebCodecs AVC and HEVC registrations of June 2026 name for
+/// the codec strings, not available to read, so the sample's own set
+/// describes the stream.
+fn first_sample_sps<'a>(
+    data: &'a [u8],
+    decoded: &[Decoded],
+    codec: VideoCodec,
+    format: SampleFormat,
+) -> Result<&'a [u8], VideoError> {
+    let first = decoded.first().ok_or(VideoError::Empty)?;
+    let bytes = data
+        .get(first.range.clone())
+        .ok_or_else(|| truncated("MP4 sample data"))?;
+    leading_parameter_sets(bytes, codec, format)
+        .into_iter()
+        .find(|nal| match codec {
+            VideoCodec::H264 => nal.first().copied().unwrap_or(0) & 0x1F == 7,
+            VideoCodec::H265 => (nal.first().copied().unwrap_or(0) >> 1) & 0x3F == 33,
+            VideoCodec::Mpeg2 => false,
+        })
+        .ok_or_else(|| malformed("MP4 sample entry", "no in-band sequence parameter set"))
 }
 
 /// The codec of an mp4v entry from its esds box: version and flags, then an
@@ -456,7 +855,7 @@ fn colr_box(data: &[u8], colr: &Mp4Box) -> Result<Option<ColourDescription>, Vid
 /// Every sample of the track in decode order with its file range, its
 /// composition time and its sync flag.
 fn sample_table(data: &[u8], stbl: &Mp4Box) -> Result<Vec<Decoded>, VideoError> {
-    let boxes = children(data, stbl.range())?;
+    let boxes = children(data, stbl.range(), false)?;
     let child = |kind: &[u8; 4]| {
         boxes
             .iter()
@@ -494,6 +893,9 @@ fn sample_table(data: &[u8], stbl: &Mp4Box) -> Result<Vec<Decoded>, VideoError> 
                 key: (0, time),
                 pts: Some(time),
                 random_access: true,
+                starts_decode: true,
+                no_output_of_prior_pics: false,
+                no_rasl_output: false,
             });
             time = time
                 .checked_add(i64::from(delta))
@@ -577,6 +979,12 @@ fn sample_table(data: &[u8], stbl: &Mp4Box) -> Result<Vec<Decoded>, VideoError> 
                 })?;
             sample.random_access = true;
         }
+    } else {
+        // Absent stss, every sample claims random access from the container,
+        // and the scan below decides which of them actually start a decode.
+        decoded
+            .iter_mut()
+            .for_each(|sample| sample.random_access = true);
     }
 
     // "Sample-to-chunk atom" with "Chunk offset atom": chunks of samples at
@@ -685,6 +1093,13 @@ impl SampleSizes {
         )?;
         if count > MAX_SAMPLES {
             return Err(VideoError::TooManySamples);
+        }
+        // A constant sample size is backed by `count * constant` bytes of
+        // file alone, so a small file with a one-byte constant could ask for
+        // a table of `count` records here. The allocation bound refuses that
+        // before `sample_table` sizes its `Vec` from the count.
+        if count > MAX_TABLE_SAMPLES {
+            return Err(VideoError::SampleTableTooLarge);
         }
         // Each count is bounded by bytes that exist before anything is
         // allocated for it: a table of four bytes a sample, or samples of a

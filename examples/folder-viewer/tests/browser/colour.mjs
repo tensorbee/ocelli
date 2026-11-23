@@ -18,6 +18,10 @@ import { pathToFileURL } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+// The held colour region's wrap runs in the page, where the frame callback
+// is a browser global.
+/* global requestAnimationFrame */
+import { cellTuple, dragImage, heldCleanup, holdRequests, receiptProblems, settled } from "./window.mjs";
 
 function iccSentence(spec) {
   return (spec.icc || spec.profile) && !spec.iccApplied
@@ -146,13 +150,28 @@ export function makeColourFixtures(scratch) {
 }
 
 function instrument() {
-  window.__colour = { requests: [], serial: 0, paints: [] };
+  window.__colour = { requests: [], regions: [], serial: 0, paints: [] };
   const fetchOriginal = window.fetch.bind(window);
   window.fetch = async function (input, init) {
     const path = new URL(typeof input === "string" ? input : input.url, location.href).pathname;
+    if (path === "/region") {
+      const headers = new Headers(init?.headers);
+      const request = { generation: currentGeneration, id: headers.get("X-Ocelli-File"), frame: headers.get("X-Ocelli-Frame"), rect: headers.get("X-Ocelli-Region"), consumed: false };
+      window.__colour.regions.push(request);
+      const response = await fetchOriginal(input, init);
+      request.status = response.status;
+      const json = response.json;
+      response.json = async function (...args) {
+        const result = await Reflect.apply(json, this, args);
+        request.result = result;
+        request.consumed = true;
+        return result;
+      };
+      return response;
+    }
     if (path !== "/preview") return fetchOriginal(input, init);
     const headers = new Headers(init?.headers);
-    const request = { sequence: window.__colour.requests.length, generation: currentGeneration, id: headers.get("X-Ocelli-File"), frame: headers.get("X-Ocelli-Frame") || "0", center: headers.get("X-Ocelli-Window-Center"), width: headers.get("X-Ocelli-Window-Width"), preset: headers.get("X-Ocelli-Window-Preset"), invert: headers.get("X-Ocelli-Invert") || "0" };
+    const request = { sequence: window.__colour.requests.length, generation: currentGeneration, id: headers.get("X-Ocelli-File"), frame: headers.get("X-Ocelli-Frame") || "0", center: headers.get("X-Ocelli-Window-Center"), width: headers.get("X-Ocelli-Window-Width"), fn: headers.get("X-Ocelli-Window-Function"), preset: headers.get("X-Ocelli-Window-Preset"), invert: headers.get("X-Ocelli-Invert") || "0" };
     window.__colour.requests.push(request);
     const response = await fetchOriginal(input, init);
     request.status = response.status;
@@ -272,6 +291,52 @@ async function colourRegion(page, spec) {
   await readout(page, 1, "R 200.0 G 100.0 B 50.0");
 }
 
+// F-279 AC2. Rec.709 luminance gives 18.596 and 117.65. The approved
+// mid-span rule gives centre68.123/width99.054. PS3.3 C.11.2.1.2 LINEAR
+// ((x - 67.623) / 98.054 + .5)*255, clamped and rounded to a byte,
+// gives [0,4,30] and [255,212,82]. These are independent hand values.
+export async function colourRegionWindow(page, spec) {
+  const after = await checkpoint(page);
+  const source = await page.evaluate(() => {
+    const image = currentImage(activeViewport());
+    return { id: filePosts.get(image.file), frame: String(image.frame), name: image.file.name, generation: currentGeneration, regionFloor: window.__colour.regions.length };
+  });
+  assert.equal(source.name, `${spec.name}.dcm`, "AC2 actual region source");
+  assert.equal(source.frame, "0", "AC2 actual single-frame source");
+  assert(source.id, "AC2 source is held by native viewer");
+  await page.locator("#tool-wlregion").click();
+  await moveImage(page, [0.05, 0.05], [1.95, 1.95]);
+  await page.waitForFunction(want => window.__colour.regions.slice(want.regionFloor).some(request => request.id === want.id && request.frame === want.frame && request.generation === want.generation && request.consumed), source);
+  const regions = await page.evaluate(want => window.__colour.regions.slice(want.regionFloor).filter(request => request.id === want.id && request.frame === want.frame && request.generation === want.generation), source);
+  assert.equal(regions.length, 1, "AC2 exactly one source file/frame region request");
+  const region = regions[0];
+  assert.equal(region.status, 200, "AC2 region status");
+  assert.equal(region.consumed, true, "AC2 page consumed the actual region JSON");
+  assert.deepEqual(region.result, { min: 18.596, max: 117.65, count: 4 }, "AC2 Rec.709 region extent");
+  const rect = region.rect.split(",").map(Number);
+  assert.equal(rect.length, 4);
+  // Actual pointer conversion can place fractional endpoints anywhere in
+  // these outer half-pixels. Exactly the four declared pixel centres lie
+  // in this rectangle. A neighbouring or one-row rectangle cannot pass.
+  assert(rect.every(Number.isFinite) && rect[0] >= 0 && rect[0] < .5 && rect[1] >= 0 && rect[1] < .5 && rect[2] > 1.5 && rect[2] <= 2 && rect[3] > 1.5 && rect[3] <= 2, "AC2 request rectangle includes all four pixel centres");
+  const expected = { center: 68.123, width: 99.054, rgb: [0, 4, 30, 255, 212, 82, 0, 4, 30, 255, 212, 82] };
+  await waitColourPaint(page, spec, after, expected);
+  const previews = await page.evaluate(({ after, source }) => window.__colour.requests.filter(request => request.sequence >= after && request.id === source.id && request.frame === source.frame && request.generation === source.generation && request.bytes), { after, source });
+  assert(previews.length > 0, "AC2 a new source preview was consumed");
+  for (const request of previews) {
+    assert.equal(request.center, "68.123", "AC2 one shared window centre");
+    assert.equal(request.width, "99.054", "AC2 one shared window width");
+    assert.equal(request.fn, "LINEAR", "AC2 existing LINEAR function preserved");
+    assert.equal(request.preset, null, "AC2 no colour preset");
+    assert.equal(request.invert, "0");
+  }
+  const window = await page.evaluate(() => ({ value: { ...activeViewport().overrideWindow }, corner: document.querySelector(".cell.active .overlay.br").textContent.split("\n")[0], fault: activeViewport().dom.fault.hidden ? "" : activeViewport().dom.fault.textContent }));
+  assert.deepEqual(window.value, { center: 68.123, width: 99.054, fn: "LINEAR", from: "region" }, "AC2 committed source window");
+  assert.equal(window.corner, "WW 99.054  WL 68.123  region", "AC2 visible source region label");
+  assert.equal(window.fault, "");
+  return { source, region, previewCount: previews.length, corner: window.corner };
+}
+
 // Link tests use real controls and actual drags. Copying a window is a
 // transport invariant, so each recipient must draw the same specified window
 // while the other kind's literal pixels and state remain untouched.
@@ -345,7 +410,13 @@ async function linkedWindows(page, data) {
   await page.locator("#reset").click();
   await expectCell(page, ct, 2);
   await expectCell(page, ct2, 3);
-  assert.deepEqual(await page.evaluate(() => [2, 3].map((cell) => viewports[cell].overrideWindow)), [null, null], "CT reset propagates defaults");
+  // F-274 AC11. The Reset is copied numerically now: cell 2 returns to its
+  // own file state and cell 3 receives cell 2's file pair, centre 40 width
+  // 400 with the file's LINEAR function, not a place in cell 3's own list.
+  // The copied pair draws the same grey as cell 3's own window here, because
+  // both files store centre 40 width 400 LINEAR.
+  assert.deepEqual(await page.evaluate(() => [2, 3].map((cell) => viewports[cell].overrideWindow)),
+    [null, { center: 40, width: 400, fn: "LINEAR", from: "manual" }], "CT reset copies the source's pair");
 }
 async function expectTiles(page, expected) {
   await page.waitForFunction((wanted) => {
@@ -469,8 +540,66 @@ async function corruptedReplyControl(page, spec) {
   }
 }
 
+// AC3's colour arm. On a colour image every preset row is disabled and
+// chooseRow returns on a disabled row, so the newer choice is a Reset
+// (round 2 ruling D5). The colour region's extent reply is held, the Reset
+// commits through the entry point, and the released region never wins.
+// The region control degrades without the library build exactly as the
+// existing region control does.
+export async function observeHeldColourRegionThenReset(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true });
+  let hold = null, primary = null;
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await page.goto(url);
+    await page.locator("#folder").setInputFiles(folder);
+    await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("1 series."));
+    await page.waitForFunction(() => {
+      const vp = activeViewport();
+      return vp.dom.canvas.width === 32 && vp.dom.fault.hidden;
+    }, null, { timeout: 8000 });
+    await settled(page);
+    const served = await page.evaluate(async () => (await window.fetch("/lib/ocelli-core/index.js")).ok);
+    if (!served) return { served: false };
+    const tuple = await cellTuple(page, 0);
+    hold = await holdRequests(page, { ...tuple, path: "/region" });
+    await page.keyboard.press("y");
+    await dragImage(page, [8, 8], [24, 24]);
+    await hold.admitted;
+    // Review pass 2, N4. overrideWindow was already null before Reset, so
+    // the old wait proved nothing about the commit. The wait is the choice
+    // epoch passing the value captured before Reset, the entry point's own
+    // bump.
+    const choiceBefore = await page.evaluate(() => activeViewport().windowChoice || 0);
+    await page.click("#reset");
+    await page.waitForFunction((at) => (activeViewport().windowChoice || 0) > at, choiceBefore, { timeout: 8000 });
+    hold.release();
+    const terminals = await hold.receipts();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await settled(page);
+    const state = await page.evaluate(() => ({
+      override: activeViewport().overrideWindow,
+      corner: document.querySelector(".cell.active .overlay.br").textContent,
+      fault: activeViewport().dom.fault.hidden ? "" : activeViewport().dom.fault.textContent,
+    }));
+    return { served: true, held: hold.entries.length, tuple, terminals, state };
+  } catch (error) { primary = { error }; throw error; }
+  finally { await heldCleanup([async () => { if (hold) await hold.dispose(); }, () => browser.close()], primary); }
+}
+
+export function heldColourRegionThenResetProblems(seen) {
+  if (!seen.served) return [];
+  const problems = receiptProblems(seen, true);
+  if (seen.held !== 1) problems.push(`the colour region held ${seen.held} requests, wanted the one extent`);
+  if (seen.state.override) problems.push(`the released colour region committed ${JSON.stringify(seen.state.override)}, wanted the Reset to win`);
+  if (String(seen.state.corner || "").includes("region")) problems.push("the corner still names the region after the Reset won");
+  if (seen.state.fault) problems.push(`the colour region left the fault ${JSON.stringify(seen.state.fault)}`);
+  return problems;
+}
+
 export async function observeColour(url, chromium, data) {
   const browser = await chromium.launch({ headless: true });
+  let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     page.setDefaultTimeout(20000);
@@ -520,6 +649,9 @@ export async function observeColour(url, chromium, data) {
     const rgb = data.fixtures.find((entry) => entry.name === "rgb-interleaved");
     await openFixture(page, rgb);
     await readout(page, 1, "R 200.0 G 100.0 B 50.0");
+    await openFixture(page, data.region);
+    const regionWindow = await colourRegionWindow(page, data.region);
+    console.log(`colour region window: ${JSON.stringify(regionWindow)}`);
     await openFixture(page, data.region);
     await colourRegion(page, data.region);
     await openFixture(page, data.fixtures.find((entry) => entry.name === "ybr-full"));
@@ -573,12 +705,62 @@ export async function observeColour(url, chromium, data) {
     await corruptedReplyControl(page, rgb);
     assert.deepEqual(errors, [], "browser page errors");
     return { chromium: browser.version(), fixtures: data.fixtures.length, corruptedReplyRejected: true };
-  } finally { await browser.close(); }
+  } catch (error) { primary = error; throw error; }
+  finally {
+    await heldCleanup([() => browser.close()], primary === null ? null : { error: primary });
+  }
+}
+
+// The held colour region's own folder: one single-frame RGB slice whose two
+// column bands give a region drag a derivable extent. Its bytes come from
+// this builder, never from the page.
+function writeColourOnlyFolder(folder) {
+  writeFileSync(join(folder, "colour-0.dcm"), colourOnlySlice({ sop: "2.25.213140", series: "2.25.21314", number: 1, instance: 1 }));
+}
+
+// One 32 by 32 RGB interleaved 8-bit slice, explicit VR little endian, no
+// patient attributes, two constant column bands.
+function colourOnlySlice({ sop, series, number, instance }) {
+  const sopClass = "1.2.840.10008.5.1.4.1.1.7";
+  const meta = Buffer.concat([
+    longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
+    shortEl(0x0002, 0x0002, "UI", uid(sopClass)),
+    shortEl(0x0002, 0x0003, "UI", uid(sop)),
+    shortEl(0x0002, 0x0010, "UI", uid("1.2.840.10008.1.2.1")),
+    shortEl(0x0002, 0x0012, "UI", uid("2.25.213")),
+  ]);
+  const pixels = Buffer.alloc(32 * 32 * 3);
+  for (let at = 0; at < 32 * 32; at += 1) {
+    const band = at % 32 < 16 ? [16, 16, 16] : [240, 240, 240];
+    pixels[at * 3] = band[0];
+    pixels[at * 3 + 1] = band[1];
+    pixels[at * 3 + 2] = band[2];
+  }
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"),
+    shortEl(0x0002, 0x0000, "UL", u32(meta.length)), meta,
+    shortEl(0x0008, 0x0016, "UI", uid(sopClass)),
+    shortEl(0x0008, 0x0018, "UI", uid(sop)),
+    shortEl(0x0020, 0x000e, "UI", uid(series)),
+    shortEl(0x0020, 0x0011, "IS", text(String(number))),
+    shortEl(0x0020, 0x0013, "IS", text(String(instance))),
+    shortEl(0x0028, 0x0002, "US", u16(3)),
+    shortEl(0x0028, 0x0004, "CS", text("RGB")),
+    shortEl(0x0028, 0x0006, "US", u16(0)),
+    shortEl(0x0028, 0x0010, "US", u16(32)),
+    shortEl(0x0028, 0x0011, "US", u16(32)),
+    shortEl(0x0028, 0x0100, "US", u16(8)),
+    shortEl(0x0028, 0x0101, "US", u16(8)),
+    shortEl(0x0028, 0x0102, "US", u16(7)),
+    shortEl(0x0028, 0x0103, "US", u16(0)),
+    longEl(0x7fe0, 0x0010, "OW", pixels),
+  ]);
 }
 
 async function main() {
   const scratch = mkdtempSync(join(tmpdir(), "ocelli-colour-"));
-  let server;
+  const colourOnly = mkdtempSync(join(tmpdir(), "ocelli-f280-colour-"));
+  let server, colourServer;
   try {
     const data = makeColourFixtures(scratch);
     const { chromium } = await loadPlaywright();
@@ -586,9 +768,24 @@ async function main() {
     server = await startViewer(binary);
     const seen = await observeColour(server.url, chromium, data);
     console.log(JSON.stringify(seen));
+    // AC3's colour arm, beside F-279's colour controls. Its own viewer
+    // process, so the held region request is this observation's alone.
+    writeColourOnlyFolder(colourOnly);
+    colourServer = await startViewer(binary);
+    const colourRegion = await observeHeldColourRegionThenReset(colourServer.url, chromium, colourOnly);
+    console.log(colourRegion.served
+      ? `held colour region then reset: override ${JSON.stringify(colourRegion.state.override)}, held ${colourRegion.held}`
+      : "held colour region then reset: library missing");
+    const problems = heldColourRegionThenResetProblems(colourRegion);
+    if (problems.length) {
+      for (const problem of problems) console.error(problem);
+      process.exitCode = 1;
+    }
   } finally {
     if (server) await stopByPid(server.pid);
+    if (colourServer) await stopByPid(colourServer.pid);
     rmSync(scratch, { recursive: true, force: true });
+    rmSync(colourOnly, { recursive: true, force: true });
   }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch((error) => { console.error(error.stack || error.message); process.exitCode = 1; });

@@ -50,6 +50,11 @@ export const USAGE = `bin/ocelli.sh bench [options]
 
   --compare-cornerstone  compare both local viewers, requires --pseudo or OCELLI_PSEUDO_DIR
   --pseudo <dir>         local comparison input root, never written to reports
+  --video                the video comparison mode of --compare-cornerstone, requires
+                         --video-dir or OCELLI_VIDEO_DIR, runs the corpus producer's
+                         clips on both sides through each side's real video route
+  --video-dir <dir>      the video fixture root the corpus producer wrote, never
+                         written to reports
   --colour-case <id>     supplemental controlled colour case, never published
   --publish              write the generated tracked comparison pair
   --software             permit and name SwiftShader for comparison
@@ -89,6 +94,8 @@ export function parseArgs(argv) {
     compareCornerstone: false,
     colourCase: null,
     pseudo: null,
+    video: false,
+    videoDir: null,
     publish: false,
     software: false,
     list: false,
@@ -116,6 +123,8 @@ export function parseArgs(argv) {
     const arg = argv[index];
     switch (arg) {
       case "--compare-cornerstone": options.compareCornerstone = true; break;
+      case "--video": options.video = true; break;
+      case "--video-dir": options.videoDir = value(++index, arg); break;
       case "--colour-case": options.colourCase = value(++index, arg); break;
       case "--pseudo": options.pseudo = value(++index, arg); break;
       case "--publish": options.publish = true; break;
@@ -183,11 +192,20 @@ export function parseArgs(argv) {
     if (options.compare || options.accept || options.subject || options.story || options.why || options.list || options.only.length || options.tolerance !== null || Object.keys(options.tolerances).length || options.toleranceWhy) {
       throw new Error("--compare-cornerstone refuses baseline and subject comparison options");
     }
+    if (options.video) {
+      if (options.publish || options.colourCase || options.pseudo !== null || options.software) {
+        throw new Error("--video refuses the image and colour comparison options. The video mode runs the corpus producer's clips and no image workload");
+      }
+      options.videoDir ??= process.env.OCELLI_VIDEO_DIR ?? null;
+      if (!options.videoDir) {
+        throw new Error("--video needs --video-dir or OCELLI_VIDEO_DIR, the root the corpus producer's benchmark-video command wrote");
+      }
+    }
     if (options.publish && options.colourCase) throw new Error("--publish refuses supplemental colour cases");
     if (options.publish && !options.build) throw new Error("--publish refuses --no-build for a comparison");
     if (!argv.includes("--out")) options.out = join(DEFAULT_OUT, "compare");
-  } else if (options.pseudo !== null || options.publish || options.software || options.colourCase !== null) {
-    throw new Error("--pseudo, --publish, --software and --colour-case require --compare-cornerstone");
+  } else if (options.pseudo !== null || options.publish || options.software || options.colourCase !== null || options.video || options.videoDir !== null) {
+    throw new Error("--pseudo, --video, --video-dir, --publish, --software and --colour-case require --compare-cornerstone");
   }
   if (options.accept && (!options.story || !options.why)) {
     throw new Error(

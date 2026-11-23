@@ -5,6 +5,7 @@ import dcmjs from "dcmjs";
 import { readKeyObjects, readTid1500Groups, type ContentItem, type DocumentReference } from "@ocelli/core";
 
 import {
+  SAVED_KINDS,
   buildDocuments,
   froundPoints,
   groupToMark,
@@ -12,6 +13,7 @@ import {
   notePartialReports,
   rememberReport,
   stableTracking,
+  TRACKING_PREFIX,
   placeDocuments,
   readDocument,
   type Mark,
@@ -184,7 +186,11 @@ describe("a mark as a TID 1410 group", () => {
   });
 
   it("does not write a kind it does not save", () => {
-    for (const type of ["angle", "cobb", "bidirectional", "arrow", "probe"]) {
+    // P1-AC8. A kind the page does not save writes no group. Phase 1
+    // saves cobb, bidirectional, arrow and probe, so the refused set is
+    // the angle, the ETDRS grid and the drag probe, the three the
+    // not-saved sentence names.
+    for (const type of ["angle", "etdrs", "dragprobe"]) {
       expect(markToGroup(mark(type, [{ x: 1, y: 1 }, { x: 2, y: 2 }]), ct)).toBeNull();
     }
   });
@@ -1068,5 +1074,629 @@ describe("per-folder document state", () => {
     expect(read()).toBe("2.25.801");
     stable.clear();
     expect(read()).toBe("2.25.802");
+  });
+});
+
+// F-263 phase 1. Every code below is dcmjs 0.52.0's own, read from
+// `build/dcmjs.es.js` this session: the measurement codes at 17150 to
+// 17199 in the circle builder's order, the bidirectional writer at
+// 17380 to 17428, the probe's `Point$1` at 18031 to 18075, and the Cobb
+// angle at 22070 to 22088. Graphic Data follows PS3.3 2026d C.18.6-1 and
+// C.18.6.1.2: a CIRCLE is the central pixel then a perimeter pixel, an
+// ELLIPSE the major axis endpoints then the minor, and a POLYLINE is
+// closed when its first and last vertices are the same.
+
+const circleReply = (source: string, row: number, column: number) => ({
+  shape: "circle",
+  calibration: { source, row_mm: row, column_mm: column },
+  radius: { value: 3, unit: "mm", text: "3.0 mm" },
+  area: { value: 28.274333882308138, unit: "mm²", text: "28.27 mm²" },
+  stats: { count: 56, padding_excluded: 0, unit: "HU", mean: 99, sd: 5.8918830363717944, min: 88, max: 110 },
+  draw: { kind: "ellipse", cx: 100, cy: 50, rx: 3, ry: 6 },
+});
+
+function item(group: ContentItem | null, valueType: string, index = 0): ContentItem {
+  const found = (group?.children || []).filter((child) => child.valueType === valueType)[index];
+  if (found === undefined) {
+    throw new Error("expected a " + valueType + " at " + String(index));
+  }
+  return found;
+}
+
+function conceptOf(item: ContentItem): { scheme: string; value: string } {
+  return { scheme: item.concept.scheme, value: item.concept.value };
+}
+
+describe("the phase 1 saved kinds", () => {
+  it("probe_is_point_riding_the_center_num", () => {
+    // P1-AC7. Exactly `Point$1`'s shape, 18031 to 18075: one NUM
+    // (111010, DCM, "Center") whose value is 0 with the unit
+    // (1, UCUM, "no units"), the POINT as the NUM's INFERRED FROM child
+    // with the SELECTED FROM IMAGE inside it. The live modality value
+    // -924 is not written as a NUM, and there is no group-level SCOORD.
+    const group = markToGroup(
+      mark("probe", [{ x: 30, y: 40 }], { result: { shape: "probe", value: -924 } }),
+      ct,
+    );
+    if (!group) throw new Error("expected a group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toBeUndefined();
+    const num = item(group, "NUM");
+    expect(conceptOf(num)).toEqual({ scheme: "DCM", value: "111010" });
+    if (num.valueType !== "NUM") throw new Error("expected a NUM");
+    expect(num.number).toBe(0);
+    expect(num.unit).toBe("1");
+    expect(num.unitMeaning).toBe("no units");
+    const graphic = num.children.find((child) => child.valueType === "SCOORD");
+    if (!graphic || graphic.valueType !== "SCOORD") throw new Error("expected a SCOORD");
+    expect(graphic.graphic).toBe("POINT");
+    expect(graphic.points).toEqual([[30, 40]]);
+    expect(graphic.relationship).toBe("INFERRED_FROM");
+    const referenced = graphic.children.find(
+      (child) => child.valueType === "IMAGE" && child.relationship === "SELECTED_FROM",
+    );
+    expect(referenced).toBeDefined();
+    // The reader answers the probe mark back.
+    const read = groupToMark(group);
+    if (!("mark" in read)) throw new Error("expected a mark");
+    expect(read.mark.type).toBe("probe");
+    expect(read.mark.points).toEqual([{ x: 30, y: 40 }]);
+    expect(read.reference).toEqual({ sopInstance: ct.sopInstance });
+  });
+
+  it("circle_writes_seven_nums_in_dcmjs_order_and_the_circle_rides_the_first", () => {
+    // P1-AC8 on isotropic spacing. The NUM set is Perimeter, Area, Radius,
+    // Maximum, Minimum, Mean, Standard Deviation in dcmjs's order, with
+    // hand-written values: Perimeter 2 * PI * 3 = 18.84955592153876, the
+    // Area PI * 9 = 28.274333882308138, the Radius 3, and the statistics
+    // of the plan's fixture. The Perimeter and the Radius take the
+    // calibration unit mm, the Area is that length squared in mm2, and
+    // the statistics the modality unit HU, whose UCUM code is
+    // dcmjs's [hnsf'U]. The CIRCLE SCOORD, centre then rim, rides the
+    // first NUM as its INFERRED FROM child, dcmjs 17908.
+    const group = markToGroup(
+      mark("circle", [{ x: 100, y: 50 }, { x: 103, y: 50 }], { result: circleReply("pixel-spacing", 1, 1) }),
+      ct,
+    );
+    if (!group) throw new Error("expected a group");
+    expect(group.children.filter((child) => child.valueType === "NUM")).toHaveLength(7);
+    const codes = group.children
+      .filter((child) => child.valueType === "NUM")
+      .map((child) => child.concept.value);
+    expect(codes).toEqual([
+      "131191004",
+      "42798000",
+      "131190003",
+      "56851009",
+      "255605001",
+      "373098007",
+      "386136009",
+    ]);
+    const values = group.children
+      .filter((child) => child.valueType === "NUM")
+      .map((child) => (child.valueType === "NUM" ? child.number : null));
+    expect(values).toEqual([
+      18.8495559215,
+      28.2743338823,
+      3,
+      110,
+      88,
+      99,
+      5.89188303637,
+    ]);
+    const first = item(group, "NUM");
+    const graphic = first.children.find((child) => child.valueType === "SCOORD");
+    if (!graphic || graphic.valueType !== "SCOORD") throw new Error("expected a SCOORD");
+    expect(graphic.graphic).toBe("CIRCLE");
+    expect(graphic.points).toEqual([[100, 50], [103, 50]]);
+    expect(graphic.relationship).toBe("INFERRED_FROM");
+    // The reader answers the circle mark back, centre then rim.
+    const read = groupToMark(group);
+    if (!("mark" in read)) throw new Error("expected a mark");
+    expect(read.mark.type).toBe("circle");
+    expect(read.mark.points).toEqual([{ x: 100, y: 50 }, { x: 103, y: 50 }]);
+  });
+
+  it("circle_on_anisotropic_spacing_writes_the_ellipse_major_axis_first", () => {
+    // P1-AC8. On "0.5\1.0" the circle draws the index-space ellipse
+    // rx = 3 / 1 = 3 and ry = 3 / 0.5 = 6, so the saved graphic is the
+    // ELLIPSE (100,44) (100,56) (97,50) (103,50), the major axis
+    // endpoints first, C.18.6.1.2.
+    const group = markToGroup(
+      mark("circle", [{ x: 100, y: 50 }, { x: 103, y: 50 }], { result: circleReply("pixel-spacing", 0.5, 1) }),
+      ct,
+    );
+    if (!group) throw new Error("expected a group");
+    const num = item(group, "NUM");
+    const graphic = num.children.find((child) => child.valueType === "SCOORD");
+    if (!graphic || graphic.valueType !== "SCOORD") throw new Error("expected a SCOORD");
+    expect(graphic.graphic).toBe("ELLIPSE");
+    expect(graphic.points).toEqual([[100, 44], [100, 56], [97, 50], [103, 50]]);
+  });
+
+  it("a_numberless_circle_writes_the_group_level_image_region_and_counts_without_number", () => {
+    // Review S4. A circle whose reply carries no statistics at all (the
+    // measure reply still pending or refused) keeps its group: TID 1410
+    // row 5 permits one group-level SCOORD (111030, DCM, "Image Region")
+    // with its row 6 SELECTED FROM IMAGE, which the plan's transcription
+    // marks MC against rows 7, 7b and 8b. The group holds that one
+    // CIRCLE, centre then rim per C.18.6.1.2, zero NUMs, and
+    // buildDocuments counts the mark in withoutNumber instead of
+    // dropping it from every count. The reader answers the circle mark
+    // back from the group's own Image Region.
+    const numberless = {
+      shape: "circle",
+      calibration: { source: "pixel-spacing", row_mm: 1, column_mm: 1 },
+      radius: { value: 3, unit: "mm", text: "3.0 mm" },
+      area: { value: 28.274333882308138, unit: "mm²", text: "28.27 mm²" },
+      draw: { kind: "ellipse", cx: 100, cy: 50, rx: 3, ry: 6 },
+    };
+    const group = markToGroup(
+      mark("circle", [{ x: 100, y: 50 }, { x: 103, y: 50 }], { result: numberless }),
+      ct,
+    );
+    if (!group) throw new Error("expected a group");
+    expect(group.children.filter((child) => child.valueType === "NUM")).toHaveLength(0);
+    const region = item(group, "SCOORD");
+    expect(region.concept).toEqual({ scheme: "DCM", value: "111030", meaning: "Image Region" });
+    if (region.valueType !== "SCOORD") throw new Error("expected a SCOORD");
+    expect(region.graphic).toBe("CIRCLE");
+    expect(region.points).toEqual([[100, 50], [103, 50]]);
+    expect(region.relationship).toBe("CONTAINS");
+    const referenced = region.children.find(
+      (child) => child.valueType === "IMAGE" && child.relationship === "SELECTED_FROM",
+    );
+    expect(referenced).toBeDefined();
+    const built = buildDocuments({
+      entries: [
+        {
+          image: ct,
+          marks: [mark("circle", [{ x: 100, y: 50 }, { x: 103, y: 50 }], { result: numberless })],
+          key: false,
+        },
+      ],
+      // A first save names no predecessor document, the plan's TID 1500
+      // transcription holding no predecessor row for one.
+      predecessors: {},
+      contentDate: "20261120",
+      contentTime: "090000",
+    });
+    expect(built.withoutNumber).toBe(1);
+    expect(built.saved.marks).toBe(1);
+    // The reader answers the circle mark back, centre then rim.
+    const read = groupToMark(group);
+    if (!("mark" in read)) throw new Error("expected a mark");
+    expect(read.mark.type).toBe("circle");
+    expect(read.mark.points).toEqual([{ x: 100, y: 50 }, { x: 103, y: 50 }]);
+  });
+
+  it("an_uncoded_statistics_unit_refuses_the_statistics_nums_and_the_count_names_them", () => {
+    // Review S5. With patient millimetre spacing the geometry NUMs
+    // survive, so the group is a TID 1501 group of NUMs whose CIRCLE
+    // rides the first, and the four statistics NUMs are refused because
+    // the reply's statistics unit has no entry in dcmjs 0.52.0's own
+    // unitCodeMap, 16928 to 16954 over knownUnits 16803 to 16926, the
+    // page's map of the reference's code values. The three geometry NUMs
+    // stay in dcmjs's circle order,
+    // 17868 to 17896: Perimeter 2 * PI * 3 = 18.8495559215, Area
+    // PI * 9 = 28.2743338823, Radius 3. buildDocuments counts the four
+    // dropped NUMs in uncodedStats, the count the status line names,
+    // and withoutNumber stays silent because numbers did survive.
+    const suv = {
+      ...circleReply("pixel-spacing", 1, 1),
+      stats: { count: 56, padding_excluded: 0, unit: "SUV", mean: 99, sd: 5.8918830363717944, min: 88, max: 110 },
+    };
+    const circle = mark("circle", [{ x: 100, y: 50 }, { x: 103, y: 50 }], { result: suv });
+    const group = markToGroup(circle, ct);
+    if (!group) throw new Error("expected a group");
+    const nums = group.children.filter((child) => child.valueType === "NUM");
+    expect(nums).toHaveLength(3);
+    expect(nums.map((child) => child.concept.value)).toEqual([
+      "131191004",
+      "42798000",
+      "131190003",
+    ]);
+    expect(nums.map((child) => (child.valueType === "NUM" ? child.number : null))).toEqual([
+      18.8495559215,
+      28.2743338823,
+      3,
+    ]);
+    const first = nums[0];
+    if (!first) throw new Error("expected a NUM");
+    const graphic = first.children.find((child) => child.valueType === "SCOORD");
+    if (!graphic || graphic.valueType !== "SCOORD") throw new Error("expected a SCOORD");
+    expect(graphic.graphic).toBe("CIRCLE");
+    const built = buildDocuments({
+      entries: [{ image: ct, marks: [circle], key: false }],
+      predecessors: {},
+      contentDate: "20261120",
+      contentTime: "090000",
+    });
+    expect(built.uncodedStats).toBe(4);
+    expect(built.withoutNumber).toBe(0);
+    expect(built.saved.marks).toBe(1);
+    // The status line names the dropped statistics, page.html's remark
+    // on built.uncodedStats: "4 statistics were not saved, because the
+    // circle's statistics unit has no coded UCUM form."
+  });
+
+  it("an_added_reference_unit_codes_the_statistics_nums", () => {
+    // Review S1. The page's map was narrower than the reference's, so a
+    // PET circle whose statistics unit is one of dcmjs 0.52.0's own code
+    // values was refused below the floor the reference sets. The map now
+    // carries every knownUnits code value, and this case pins one of the
+    // added units, deriving the expected code from the transcription in
+    // mark-documents.mjs: knownUnits 16803 to 16926 holds Bq/ml
+    // (Becquerels/milliliter) under CodingSchemeDesignator UCUM with
+    // CodingSchemeVersion 1.4, so the four statistics NUMs are written
+    // with that code and meaning and uncodedStats stays silent. The
+    // seven NUMs are dcmjs's circle order, 17868 to 17896: Perimeter
+    // 2 * PI * 3 = 18.8495559215, Area PI * 9 = 28.2743338823, Radius 3,
+    // Maximum 110, Minimum 88, Mean 99 and Standard Deviation
+    // 5.89188303637, each value through toPrecision(12), recomputed in
+    // node beside the assertion.
+    const pet = {
+      ...circleReply("pixel-spacing", 1, 1),
+      stats: { count: 56, padding_excluded: 0, unit: "Bq/ml", mean: 99, sd: 5.8918830363717944, min: 88, max: 110 },
+    };
+    const circle = mark("circle", [{ x: 100, y: 50 }, { x: 103, y: 50 }], { result: pet });
+    const group = markToGroup(circle, ct);
+    if (!group) throw new Error("expected a group");
+    const nums = group.children.filter((child) => child.valueType === "NUM");
+    expect(nums).toHaveLength(7);
+    expect(nums.map((child) => child.concept.value)).toEqual([
+      "131191004",
+      "42798000",
+      "131190003",
+      "56851009",
+      "255605001",
+      "373098007",
+      "386136009",
+    ]);
+    expect(nums.map((child) => (child.valueType === "NUM" ? child.number : null))).toEqual([
+      18.8495559215,
+      28.2743338823,
+      3,
+      110,
+      88,
+      99,
+      5.89188303637,
+    ]);
+    // The Perimeter and the Radius are lengths and ride the calibration
+    // unit mm, the Area is pi times the radius squared and rides that
+    // length squared, mm2, review D3, and the four statistics NUMs the
+    // modality unit, so the added unit's code rides the statistics half
+    // only.
+    expect(nums.slice(0, 3).map((child) => (child.valueType === "NUM" ? child.unit : null))).toEqual([
+      "mm",
+      "mm2",
+      "mm",
+    ]);
+    for (const num of nums.slice(3)) {
+      if (num.valueType !== "NUM") throw new Error("expected a NUM");
+      expect(num.unit).toBe("Bq/ml");
+      expect(num.unitMeaning).toBe("Becquerels/milliliter");
+    }
+    const built = buildDocuments({
+      entries: [{ image: ct, marks: [circle], key: false }],
+      predecessors: {},
+      contentDate: "20261120",
+      contentTime: "090000",
+    });
+    expect(built.uncodedStats).toBe(0);
+    expect(built.withoutNumber).toBe(0);
+    expect(built.saved.marks).toBe(1);
+  });
+
+  it("height_cobb_and_arrow_are_polylines_with_their_num_children", () => {
+    // P1-AC8. The height rides the LENGTH 410668003 rule with its 2.0 mm;
+    // the Cobb angle is 285285000 SCT with the deg UCUM unit and 30
+    // degrees, under the patient gate; the arrow saves the two shaft
+    // points, the barbs being display geometry, with the note as the
+    // Comment TEXT child.
+    const height = markToGroup(
+      mark("height", [{ x: 10, y: 20 }, { x: 10, y: 24 }], {
+        result: {
+          shape: "height",
+          calibration: { source: "pixel-spacing", row_mm: 0.5, column_mm: 1 },
+          height: { value: 2, unit: "mm", text: "2.0 mm" },
+        },
+      }),
+      ct,
+    );
+    if (!height) throw new Error("expected a group");
+    expect(flat(height)).toEqual([10, 20, 10, 24]);
+    const heightNum = item(height, "NUM");
+    expect(conceptOf(heightNum)).toEqual({ scheme: "SCT", value: "410668003" });
+    if (heightNum.valueType !== "NUM") throw new Error("expected a NUM");
+    expect(heightNum.number).toBe(2);
+    expect(heightNum.unit).toBe("mm");
+    const cobb = markToGroup(
+      mark("cobb", [{ x: 10, y: 10 }, { x: 20, y: 10 }, { x: 10, y: 20 }, { x: 20, y: 26 }], {
+        result: {
+          shape: "cobb",
+          calibration: { source: "pixel-spacing", row_mm: 0.5, column_mm: 1 },
+          angle: { value: 30, unit: "°", text: "30.0°" },
+        },
+      }),
+      ct,
+    );
+    if (!cobb) throw new Error("expected a group");
+    expect(flat(cobb)).toEqual([10, 10, 20, 10, 10, 20, 20, 26]);
+    const cobbNum = item(cobb, "NUM");
+    expect(conceptOf(cobbNum)).toEqual({ scheme: "SCT", value: "285285000" });
+    if (cobbNum.valueType !== "NUM") throw new Error("expected a NUM");
+    expect(cobbNum.number).toBe(30);
+    expect(cobbNum.unit).toBe("deg");
+    expect(cobbNum.unitMeaning).toBe("°");
+    const arrow = markToGroup(
+      mark("arrow", [{ x: 1, y: 2 }, { x: 9, y: 8 }], { text: "watch this" }),
+      ct,
+    );
+    if (!arrow) throw new Error("expected a group");
+    expect(flat(arrow)).toEqual([1, 2, 9, 8]);
+    // TID 1410 is Order Non-Significant, PS3.16 2026d, so the Comment is
+    // addressed by concept, not by position: the tracking identifier is
+    // row 2's HAS OBS CONTEXT TEXT, and the Comment 121106 is a CONTAINS
+    // TEXT the writer appends after the region.
+    const comment = arrow.children.find(
+      (child) => child.valueType === "TEXT" && child.concept.value === "121106",
+    );
+    if (!comment || comment.valueType !== "TEXT") throw new Error("expected a Comment TEXT");
+    expect(comment.concept.value).toBe("121106");
+    expect(comment.text).toBe("watch this");
+    // The reader answers each kind back by its suffix.
+    const heightRead = groupToMark(height);
+    expect("mark" in heightRead ? heightRead.mark.type : "").toBe("height");
+    const cobbRead = groupToMark(cobb);
+    expect("mark" in cobbRead ? cobbRead.mark.type : "").toBe("cobb");
+    const arrowRead = groupToMark(arrow);
+    expect("mark" in arrowRead ? arrowRead.mark.type : "").toBe("arrow");
+  });
+
+  it("bidirectional_is_one_group_of_two_nums_without_a_group_region", () => {
+    // P1-AC8. dcmjs 17380 to 17428: two NUMs, Long Axis 103339001 then
+    // Short Axis 103340004, each with an INFERRED FROM POLYLINE of its
+    // two endpoints and the SELECTED FROM IMAGE inside that. No ELLIPSE
+    // and no group-level Image Region, which makes the group a TID 1501
+    // group. The reader answers the four point mark, long axis first.
+    const group = markToGroup(
+      mark("bidirectional", [{ x: 10, y: 20 }, { x: 30, y: 20 }, { x: 20, y: 15 }, { x: 20, y: 25 }], {
+        result: {
+          shape: "bidirectional",
+          calibration: { source: "pixel-spacing", row_mm: 1, column_mm: 1 },
+          length: { value: 20, unit: "mm", text: "20.0 mm" },
+          width: { value: 10, unit: "mm", text: "10.0 mm" },
+        },
+      }),
+      ct,
+    );
+    if (!group) throw new Error("expected a group");
+    expect(group.children.find((child) => child.valueType === "SCOORD")).toBeUndefined();
+    expect(group.children.filter((child) => child.valueType === "NUM")).toHaveLength(2);
+    const long = item(group, "NUM", 0);
+    const short = item(group, "NUM", 1);
+    expect(conceptOf(long)).toEqual({ scheme: "SCT", value: "103339001" });
+    expect(conceptOf(short)).toEqual({ scheme: "SCT", value: "103340004" });
+    if (long.valueType !== "NUM" || short.valueType !== "NUM") throw new Error("expected NUMs");
+    expect(long.number).toBe(20);
+    expect(short.number).toBe(10);
+    const longGraphic = long.children.find((child) => child.valueType === "SCOORD");
+    const shortGraphic = short.children.find((child) => child.valueType === "SCOORD");
+    if (!longGraphic || longGraphic.valueType !== "SCOORD") throw new Error("expected a SCOORD");
+    if (!shortGraphic || shortGraphic.valueType !== "SCOORD") throw new Error("expected a SCOORD");
+    expect(longGraphic.points).toEqual([[10, 20], [30, 20]]);
+    expect(shortGraphic.points).toEqual([[20, 15], [20, 25]]);
+    const read = groupToMark(group);
+    if (!("mark" in read)) throw new Error("expected a mark");
+    expect(read.mark.type).toBe("bidirectional");
+    expect(read.mark.points).toEqual([
+      { x: 10, y: 20 },
+      { x: 30, y: 20 },
+      { x: 20, y: 15 },
+      { x: 20, y: 25 },
+    ]);
+  });
+
+  it("spline_and_livewire_save_the_closed_ring_and_reload_as_freeform", () => {
+    // P1-AC8. The evaluated ring, closed, as a POLYLINE, like the
+    // freeform. The control points are not written to the document. On
+    // load both come back as freeform marks.
+    const ring = [{ x: 5, y: 5 }, { x: 9, y: 5 }, { x: 9, y: 9 }];
+    for (const type of ["spline", "livewire"]) {
+      const group = markToGroup(mark(type, ring, { result: { shape: type } }), ct);
+      if (!group) throw new Error("expected a group");
+      expect(region(group).graphic).toBe("POLYLINE");
+      expect(flat(group)).toEqual([5, 5, 9, 5, 9, 9, 5, 5]);
+      expect(group.children.filter((child) => child.valueType === "NUM")).toHaveLength(0);
+      const read = groupToMark(group);
+      if (!("mark" in read)) throw new Error("expected a mark");
+      expect(read.mark.type).toBe("contour");
+      expect(read.mark.points).toEqual([{ x: 5, y: 5 }, { x: 9, y: 5 }, { x: 9, y: 9 }]);
+    }
+  });
+
+  it("angle_is_refused_by_name_and_the_not_saved_set_names_three", () => {
+    // P1-AC8. The angle is refused by name: no cited plain angle code
+    // exists this session, dcmjs's own Angle riding the Cobb code at
+    // 22255 being a shape the plan does not copy. The not-saved kinds
+    // are the angle, the ETDRS grid and the drag probe, and nothing
+    // saved.
+    expect(markToGroup(mark("angle", [{ x: 1, y: 1 }, { x: 2, y: 2 }, { x: 3, y: 3 }]), ct)).toBeNull();
+    for (const saved of ["contour", "rect", "ellipse", "length", "text", "circle", "height", "cobb", "bidirectional", "arrow", "probe", "spline", "livewire"]) {
+      expect(SAVED_KINDS.includes(saved)).toBe(true);
+    }
+    for (const refused of ["angle", "etdrs", "dragprobe"]) {
+      expect(SAVED_KINDS.includes(refused)).toBe(false);
+    }
+  });
+
+  it("the_patient_gate_withholds_the_geometry_numbers_and_keeps_the_statistics", () => {
+    // P1-AC9. A detector frame's circle keeps its Mean, Maximum, Minimum
+    // and Standard Deviation, because those are modality values in the
+    // modality's own unit, and loses its Perimeter, Area and Radius; the
+    // CIRCLE SCOORD then rides the first surviving NUM. The height, the
+    // Cobb angle and the two axes are withheld under the patient gate,
+    // and since review D6's ruling the bidirectional's group is
+    // withheld whole.
+    const detector = circleReply("detector", 0.5, 0.5);
+    const group = markToGroup(
+      mark("circle", [{ x: 100, y: 50 }, { x: 103, y: 50 }], { result: detector }),
+      ct,
+    );
+    if (!group) throw new Error("expected a group");
+    const nums = group.children.filter((child) => child.valueType === "NUM");
+    expect(nums).toHaveLength(4);
+    expect(nums.map((child) => child.concept.value)).toEqual([
+      "56851009",
+      "255605001",
+      "373098007",
+      "386136009",
+    ]);
+    const first = nums[0];
+    if (!first) throw new Error("expected a NUM");
+    const graphic = first.children.find((child) => child.valueType === "SCOORD");
+    expect(graphic).toBeDefined();
+    const height = markToGroup(
+      mark("height", [{ x: 10, y: 20 }, { x: 10, y: 24 }], {
+        result: {
+          shape: "height",
+          calibration: { source: "detector", row_mm: 0.5, column_mm: 0.5 },
+          height: { value: 2, unit: "mm at the detector", text: "2.0 mm at the detector" },
+        },
+      }),
+      ct,
+    );
+    if (!height) throw new Error("expected a group");
+    expect(height.children.filter((child) => child.valueType === "NUM")).toHaveLength(0);
+    // Review D6's ruling: the patient gate withholds the two axes, so
+    // the group is withheld whole. TID 1410 row 5 permits one Image
+    // Region and the two polylines would need two, so the writer writes
+    // nothing rather than a group-level Image Region, and buildDocuments
+    // counts the mark as not saved.
+    const bidirectional = markToGroup(
+      mark("bidirectional", [{ x: 10, y: 20 }, { x: 30, y: 20 }, { x: 20, y: 15 }, { x: 20, y: 25 }], {
+        result: {
+          shape: "bidirectional",
+          calibration: { source: "uncalibrated", row_mm: 1, column_mm: 1 },
+          length: { value: 20, unit: "px", text: "20.0 px" },
+          width: { value: 10, unit: "px", text: "10.0 px" },
+        },
+      }),
+      ct,
+    );
+    expect(bidirectional).toBeNull();
+    // The reader still answers the two bare polylines a foreign writer
+    // may hold, long axis first, so the shape is read even though this
+    // page no longer writes it.
+    const read = groupToMark({
+      relationship: null,
+      valueType: "CONTAINER",
+      concept: { scheme: "DCM", value: "125007", meaning: "Measurement Group" },
+      children: [
+        { relationship: "HAS_OBS_CONTEXT", valueType: "TEXT", concept: { scheme: "DCM", value: "112039", meaning: "Tracking Identifier" }, text: TRACKING_PREFIX + "bidirectional", children: [] },
+        {
+          relationship: "CONTAINS",
+          valueType: "SCOORD",
+          concept: { scheme: "DCM", value: "111030", meaning: "Image Region" },
+          graphic: "POLYLINE",
+          points: [[10, 20], [30, 20]],
+          children: [{ relationship: "SELECTED_FROM", valueType: "IMAGE", concept: { scheme: "DCM", value: "121112", meaning: "Source of Measurement" }, sopClass: CT, sopInstance: ct.sopInstance, children: [] }],
+        },
+        {
+          relationship: "CONTAINS",
+          valueType: "SCOORD",
+          concept: { scheme: "DCM", value: "111030", meaning: "Image Region" },
+          graphic: "POLYLINE",
+          points: [[20, 15], [20, 25]],
+          children: [{ relationship: "SELECTED_FROM", valueType: "IMAGE", concept: { scheme: "DCM", value: "121112", meaning: "Source of Measurement" }, sopClass: CT, sopInstance: ct.sopInstance, children: [] }],
+        },
+      ],
+    });
+    if (!("mark" in read)) throw new Error("expected a mark");
+    expect(read.mark.type).toBe("bidirectional");
+    // The gate counts in buildDocuments' withoutNumber, and the withheld
+    // bidirectional is counted as not saved, by kind, review D6's
+    // ruling, not silently dropped.
+    const built = buildDocuments({
+      entries: [
+        {
+          image: ct,
+          marks: [
+            mark("circle", [{ x: 100, y: 50 }, { x: 103, y: 50 }], { result: detector }),
+            mark("height", [{ x: 10, y: 20 }, { x: 10, y: 24 }], {
+              result: {
+                shape: "height",
+                calibration: { source: "detector", row_mm: 0.5, column_mm: 0.5 },
+                height: { value: 2, unit: "mm at the detector", text: "2.0 mm at the detector" },
+              },
+            }),
+            mark("bidirectional", [{ x: 10, y: 20 }, { x: 30, y: 20 }, { x: 20, y: 15 }, { x: 20, y: 25 }], {
+              result: {
+                shape: "bidirectional",
+                calibration: { source: "uncalibrated", row_mm: 1, column_mm: 1 },
+                length: { value: 20, unit: "px", text: "20.0 px" },
+                width: { value: 10, unit: "px", text: "10.0 px" },
+              },
+            }),
+          ],
+          key: false,
+        },
+      ],
+      // buildDocuments requires predecessors, the record of the documents
+      // this page saved or read for each study earlier, lead amendment 3.
+      // This is a first save, and the plan's TID 1500 transcription, rows
+      // 1 to 9, names no predecessor document for it, so the record is
+      // empty and the written report names none.
+      predecessors: {},
+      contentDate: "20261119",
+      contentTime: "090000",
+    });
+    expect(built.withoutNumber).toBe(2);
+    expect(built.saved.marks).toBe(2);
+    expect(built.unsaved).toEqual({ bidirectional: 1 });
+  });
+
+  it("the_probe_and_circle_round_trip_through_the_core_bytes", () => {
+    // The core's encode writes a NUM's INFERRED FROM SCOORD children and
+    // its decode reads them back, tid1500.ts 532 to 573 and 949 to 991,
+    // so the TID 1501 shapes survive the document.
+    const built = buildDocuments({
+      entries: [
+        {
+          image: ct,
+          marks: [
+            mark("probe", [{ x: 30, y: 40 }], { result: { shape: "probe", value: -924 } }),
+            mark("circle", [{ x: 100, y: 50 }, { x: 103, y: 50 }], { result: circleReply("pixel-spacing", 1, 1) }),
+          ],
+          key: false,
+        },
+      ],
+      // buildDocuments requires predecessors, the record of the documents
+      // this page saved or read for each study earlier, lead amendment 3.
+      // This is a first save, and the plan's TID 1500 transcription, rows
+      // 1 to 9, names no predecessor document for it, so the record is
+      // empty and the written report names none.
+      predecessors: {},
+      contentDate: "20261119",
+      contentTime: "090000",
+    });
+    expect(built.failed).toBe("");
+    expect(built.saved.marks).toBe(2);
+    const document = built.documents[0];
+    if (!document) throw new Error("expected a report");
+    const report = readTid1500Groups(document.bytes);
+    if (!report) throw new Error("expected a readable report");
+    expect(report.groups).toHaveLength(2);
+    const kinds = report.groups.map((group) => {
+      const found = groupToMark(group);
+      return "mark" in found ? found.mark.type : found.reason;
+    });
+    expect(kinds).toEqual(["probe", "circle"]);
+    const circleGroup = report.groups[1];
+    if (!circleGroup) throw new Error("expected a circle group");
+    const circle = groupToMark(circleGroup);
+    if (!("mark" in circle)) throw new Error("expected a mark");
+    expect(circle.mark.type).toBe("circle");
+    expect(circle.mark.points).toEqual([{ x: 100, y: 50 }, { x: 103, y: 50 }]);
   });
 });

@@ -255,6 +255,133 @@ census review, the unchanged named oracle gate passed on staged tree
 `3aec4ae5e5967354a2023ab2a27d088608b5bae7`, including all 29 comparator
 mutations. The unmeasured qualifiers remain part of that passing result.
 
+## Synthetic video cases
+
+Twelve rows under `synthetic/`, defined in `scripts/video_corpus_cases.json`
+and written by `case_video` in `scripts/corpus_synth.py` through
+`scripts/video_synth.py`. Each row is an XC Video Photographic instance of 60
+frames at 25 fps whose Pixel Data is one externally coded clip. `h264` and
+`hevc` clips are 64 by 64 and `mpeg2` clips are 720 by 576. ffmpeg and
+ffprobe run as host tools only, and `corpus_encoder_command` builds the
+encoder argv for each case.
+
+| Row | Codec | Container | Notes |
+|-----|-------|-----------|-------|
+| `video_h264_mp4.dcm` | `h264` | MP4 | |
+| `video_h264_ts.dcm` | `h264` | MPEG-TS | three Fragments |
+| `video_hevc_main_mp4.dcm` | `hevc` | MP4 | |
+| `video_hevc_main_ts.dcm` | `hevc` | MPEG-TS | |
+| `video_hevc_main10_mp4.dcm` | `hevc` | MP4 | 10-bit, `iod-depth-conflict` |
+| `video_hevc_main10_ts.dcm` | `hevc` | MPEG-TS | 10-bit, `iod-depth-conflict` |
+| `video_mpeg2_es.dcm` | `mpeg2` | elementary stream | progressive |
+| `video_mpeg2_ts.dcm` | `mpeg2` | MPEG-TS | three Fragments |
+| `video_mpeg2_es_interlaced.dcm` | `mpeg2` | elementary stream | interlaced frame pictures |
+| `video_mpeg2_es_fields.dcm` | `mpeg2` | elementary stream | interlaced field pictures, all-intra, gop 1 |
+| `video_mpeg2_ps.dcm` | `mpeg2` | program stream | |
+| `video_mpeg2_es_mono2.dcm` | `mpeg2` | elementary stream | `MONOCHROME2` |
+
+Every frame carries its own identity. `raw_frame` draws a 64 by 64 marker at
+the top left of an otherwise neutral studio-range I420 picture, and
+`identity_from_luma` reads it back from decoded luma alone: eight blocks in
+four columns and two rows, most significant pair first, each from its
+central 8 by 8 square, a pixel identity and never a timestamp or reported
+frame index. The two interlaced cases instead band every source row outside
+the marker block: even rows carry luma 100 and odd rows luma 156, both
+studio range and 56 apart. Chroma is field-distinct too: one 4:2:0 chroma
+row covers two luma rows, so below the marker block's 32 chroma rows the
+even rows of cb and cr carry 100 and the odd rows 156. `decoded_gold` then
+reads whole-row means below the marker block on every decoded frame, in
+the luma plane and in both chroma planes, and refuses a frame whose two
+parities are not near their own levels within a tolerance of 12, so a
+decoder that swaps field parity, or decodes one field and line-doubles it,
+cannot pass as evidence, and neither can a chroma field swap or a
+line-doubled chroma field.
+
+`generate_corpus_clip` encodes into a temporary directory and publishes
+nothing until independent decoded evidence exists. ffprobe confirms codec,
+profile, size, pixel format, rate, picture count, container and random
+access positions, and `decoded_gold` asserts frame n decodes to identity n
+and hashes the y, cb and cr planes of every frame. For the two interlaced
+cases the published clip's own MPEG-2 headers are also read back with the
+repository's bit helpers, never ffprobe's labels: an interlaced
+frame-picture clip must carry progressive_sequence 0, top_field_first 1 and
+progressive_frame 0 on every picture, and the field-picture clip must
+alternate top and bottom field pictures with top_field_first 0. What the
+readback saw is recorded in the gold. The gold sidecar next to
+the clip records tool versions, the source, clip, generator and identity
+generator digests, and encoder and decoder argv with bare file names, so
+two runs into two directories write byte-identical gold.
+
+Six rows are MPEG-2. `video_mpeg2_es.dcm` is a progressive elementary
+stream and `video_mpeg2_ts.dcm` puts the same coding in a transport stream.
+`video_mpeg2_ps.dcm` is muxed through ffmpeg's `vob` muxer, the name ffmpeg
+gives the program stream container, and the probe accepts both `mpegps` and
+`mpeg` spellings when it checks the result, and also reads the first pack
+header, whose marker bits 01 after the pack start code distinguish an
+MPEG-2 pack from an MPEG-1 one. `video_mpeg2_es_interlaced.dcm`
+codes interlaced frame pictures. `setfield=tff` marks each input frame top
+field first, because ffmpeg's `-top` is a decoder option. The encode
+carries `+ilme+ildct` and every picture is coded with `frame_pred_frame_dct`
+0. Field DCT is measured: the generator parses the first macroblock of
+every I-picture slice per H.262 6.2.4 and 6.2.5 with the repository's bit
+helpers and counts `dct_type` 1. The count is measured at generation and
+recorded in the gold sidecar, so this prose cannot go stale, and a
+non-zero count means field DCT is present over the field-distinct source,
+so a native decoder that mis-places field-DCT rows changes the y digest.
+A count of zero refuses publication. Field motion is not exercised. The
+clip carries 55 P pictures with 3888 forward-predicted macroblocks, and
+ffmpeg coded every one of them with frame motion, which was measured with
+ffmpeg's `-debug mb_type` and is not deduced from the content. This row
+evidences interlaced sequence and picture headers,
+top-field-first ordering and measured field DCT.
+
+`video_mpeg2_es_fields.dcm` is the field-picture row, and ffmpeg's
+`mpeg2video` encoder cannot code field pictures. `_field_planes` splits
+every source frame into its even-row top field and odd-row bottom field,
+each a tight I420 picture of half the height, and the clip is encoded as
+one half-height progressive I picture per field, at twice the case rate.
+The case declares `gop` 1 because that is the truth about the clip: every
+frame is all-intra and carries a group header, so every frame is a random
+access point. The case declares `allIntra` as well, and the probe requires
+an all-intra declaration to put a random access point on every frame.
+`_rewrite_field_picture_stream` then rewrites the header bits
+into field-picture syntax, valid only because every picture is intra, coded
+with `frame_pred_frame_dct` 1 and carries `concealment_motion_vectors` 0,
+which makes an intra macroblock's syntax the same in a frame picture and a
+field picture. The rewrite keeps the sequence header, sequence extension
+and group header only before top fields, drops the sequence display
+extension whole, so the clip declares no colour description, and rewrites
+the group `time_code`, which counted at the doubled 50 Hz picture rate and
+has no part in decoding, to the 25-bit value 4096: a zero count whose
+Table 6-11 `marker_bit`, at header bit 12, stays set because H.262 5.3
+forbids a `marker_bit` 0, while `closed_gop` and `broken_link` stay as
+encoded. Every group header of a published clip is read back with its
+`marker_bit` and `closed_gop` intact.
+
+Two evidence gaps are recorded here. The field-picture clip is all-intra,
+so a second field never predicts from its first, and the field-picture
+evidence covers I field pairs only (H.262 7.6.2.1 and 7.6.3.5). And no
+MPEG-2 bare PES or MP4 corpus row exists for AC6's five containers.
+
+`write_video_instance` wraps each clip under PS3.5 8.2.5/7/10/11 as one
+stream, never one Fragment per picture, in the Fragment count the case
+declares. The colour rows declare `YBR_PARTIAL_420` with three samples per
+pixel and `PlanarConfiguration` 0. `video_mpeg2_es_mono2.dcm` declares
+`MONOCHROME2` with one sample per pixel and no Planar Configuration
+element, because PS3.3 C.7.6.3.1.3 declares Planar Configuration only when
+Samples per Pixel is greater than 1, and the corpus check accepts that
+wrapper under all four MPEG-2 video syntaxes, non-fragmentable and
+fragmentable (PS3.5 8.2.5 and 8.2.6). It declares the single Y plane as the
+frame, and the chroma it still carries is decoded but never drawn.
+
+The native audit closes the loop. `validate_native` in
+`scripts/video_corpus_audit.py` checks the facts the native side reports
+for a row against the case definition and the input and stream digests:
+codec and container tokens, frame count, visible and coded grids, canonical
+presentation timestamps, random access positions and the wrapper's own
+declarations, including the absent Planar Configuration reported as a JSON
+null. An elementary stream must report no fabricated presentation times.
+
 ## Permanent quirk captures
 
 `corpus/quirks.json` is the one tracked registry connecting a field defect's

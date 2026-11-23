@@ -3,12 +3,18 @@
 //! Stored order is the order of the `FrameKey` list. Image position is not
 //! an argument, so this file cannot sort by it. Prefetch radius is one.
 //! A miss returns no samples. `scroll_by` clamps.
+//!
+//! F-279 makes the constructor checked, so the fixture grid is one row by
+//! three columns and every frame's three sample bytes agree with it.
 
-use ocelli_cache::{ContentId, DecodedFrame, FrameKey, FrameSource, ImageCache, SeriesId};
+use ocelli_cache::{
+    ContentId, DecodedFrame, FrameKey, FrameSource, ImageCache, SeriesId, ShapeError,
+    ShapeRejection,
+};
 use ocelli_pixel::{
     ImageDimensions, ImageOrientationPatient, ImagePlane, ImagePositionPatient,
-    PhotometricInterpretation, PixelRepresentation, PixelSpacing, SampleLayout, StoredBits,
-    StoredPixelDescription,
+    PhotometricInterpretation, PixelError, PixelRepresentation, PixelSpacing, SampleLayout,
+    StoredBits, StoredPixelDescription,
 };
 use ocelli_viewport::scroll::{ScrollError, StackSequence};
 
@@ -16,27 +22,63 @@ fn key(instance: u32) -> FrameKey {
     FrameKey::new(SeriesId(1), instance, 0)
 }
 
-fn description() -> Result<StoredPixelDescription, ocelli_pixel::PixelError> {
+/// Why a fixture frame or its attributes were refused, named for the failure
+/// output.
+enum FixtureError {
+    /// A description, layout or plane helper refused its own attributes.
+    Pixel(PixelError),
+    /// The constructor refused the assembled frame.
+    Shape(ShapeError),
+}
+
+// The test harness reads these payloads through Debug. An explicit formatter
+// retains both underlying reasons without a dead-code lint allowance.
+impl core::fmt::Debug for FixtureError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Pixel(error) => f.debug_tuple("Pixel").field(error).finish(),
+            Self::Shape(error) => f.debug_tuple("Shape").field(error).finish(),
+        }
+    }
+}
+
+impl From<PixelError> for FixtureError {
+    fn from(error: PixelError) -> Self {
+        Self::Pixel(error)
+    }
+}
+
+impl From<ShapeRejection> for FixtureError {
+    fn from(rejection: ShapeRejection) -> Self {
+        Self::Shape(rejection.error)
+    }
+}
+
+fn description() -> Result<StoredPixelDescription, PixelError> {
+    // F-279: the constructor refuses a disagreeing buffer, so the grid is
+    // one row by three columns, three bytes at an 8-bit container, which is
+    // the length every fixture's samples carry. The scroll semantics under
+    // test do not read the grid's shape.
     let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)?;
     let bits = StoredBits::new(8, 8, 7, PixelRepresentation::Unsigned)?;
     Ok(StoredPixelDescription::new(
-        ImageDimensions::new(1, 1)?,
+        ImageDimensions::new(1, 3)?,
         layout,
         bits,
     ))
 }
 
-fn plane() -> Result<ImagePlane, ocelli_pixel::PixelError> {
+fn plane() -> Result<ImagePlane, PixelError> {
     ImagePlane::new(
         ImagePositionPatient::new([0.0, 0.0, 0.0])?,
         ImageOrientationPatient::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])?,
         PixelSpacing::new(1.0, 1.0)?,
-        ImageDimensions::new(1, 1)?,
+        ImageDimensions::new(1, 3)?,
     )
 }
 
-fn frame(samples: Vec<u8>) -> Result<DecodedFrame, ocelli_pixel::PixelError> {
-    Ok(DecodedFrame::new(description()?, plane()?, samples))
+fn frame(samples: Vec<u8>) -> Result<DecodedFrame, FixtureError> {
+    Ok(DecodedFrame::new(description()?, plane()?, samples)?)
 }
 
 /// The content id of `encoded` under one SOP Instance UID and transfer
@@ -47,7 +89,7 @@ fn content(encoded: &[u8]) -> ContentId {
 
 /// What a caller that decoded `encoded` presents to the lookup, with the
 /// description and plane `frame` builds.
-fn source(encoded: &[u8]) -> Result<FrameSource, ocelli_pixel::PixelError> {
+fn source(encoded: &[u8]) -> Result<FrameSource, PixelError> {
     Ok(FrameSource {
         content: content(encoded),
         description: description()?,
@@ -87,7 +129,7 @@ fn prefetch_radius_is_one() {
 }
 
 #[test]
-fn a_miss_returns_no_neighbour_bytes() -> Result<(), ocelli_pixel::PixelError> {
+fn a_miss_returns_no_neighbour_bytes() -> Result<(), FixtureError> {
     let keys = [key(10), key(20), key(30)];
     let mut sequence = StackSequence::new(&keys);
     sequence.scroll_by(1);
@@ -102,7 +144,7 @@ fn a_miss_returns_no_neighbour_bytes() -> Result<(), ocelli_pixel::PixelError> {
 }
 
 #[test]
-fn a_resident_frame_returns_its_own_samples() -> Result<(), ocelli_pixel::PixelError> {
+fn a_resident_frame_returns_its_own_samples() -> Result<(), FixtureError> {
     let keys = [key(10), key(20), key(30)];
     let mut sequence = StackSequence::new(&keys);
     sequence.scroll_by(1);
@@ -119,8 +161,7 @@ fn a_resident_frame_returns_its_own_samples() -> Result<(), ocelli_pixel::PixelE
 }
 
 #[test]
-fn a_stale_source_is_refused_and_a_matching_one_is_served() -> Result<(), ocelli_pixel::PixelError>
-{
+fn a_stale_source_is_refused_and_a_matching_one_is_served() -> Result<(), FixtureError> {
     // F-224: the scroll lookup presents the source the displayed frame was
     // decoded from. A frame from other bytes is refused with `Stale` and
     // never serves its samples, which rejects mapping `Stale` to a hit.
@@ -140,7 +181,7 @@ fn a_stale_source_is_refused_and_a_matching_one_is_served() -> Result<(), ocelli
 }
 
 #[test]
-fn scroll_by_clamps_and_an_empty_sequence_is_empty() -> Result<(), ocelli_pixel::PixelError> {
+fn scroll_by_clamps_and_an_empty_sequence_is_empty() -> Result<(), FixtureError> {
     let keys = [key(10), key(20), key(30)];
     let mut sequence = StackSequence::new(&keys);
     sequence.scroll_by(-1);

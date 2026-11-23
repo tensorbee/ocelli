@@ -910,3 +910,378 @@ fn round_trip_case(
     let right = index_bits(&reference, 32, 16, 3.0, 4.0);
     assert_eq!(left, right);
 }
+
+/// One presentation record for the video restore fixtures. Every field is a
+/// parameter, so each refusal variant changes exactly one thing.
+fn video_presentation_record(
+    modality: serde_json::Value,
+    voi: serde_json::Value,
+    photometric: &str,
+    evidence: serde_json::Value,
+    colormap: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "magic": "OCS1",
+        "version": 1,
+        "viewportId": 7,
+        "displayArea": {
+            "cssWidth": 300.0,
+            "cssHeight": 200.0,
+            "columns": 30,
+            "rows": 20,
+            "columnMillimetres": 1.0,
+            "rowMillimetres": 1.0,
+            "shiftColumn": 0.0,
+            "shiftRow": 0.0,
+            "fitted": true,
+            "anchorX": 150.0,
+            "anchorY": 100.0,
+            "fitScale": 1.0
+        },
+        "camera": {
+            "panX": 0.0,
+            "panY": 0.0,
+            "zoom": 1.0,
+            "radians": 0.0,
+            "flipHorizontal": false,
+            "flipVertical": false
+        },
+        "presentation": {
+            "modality": modality,
+            "voi": voi,
+            "photometric": photometric,
+            "evidence": evidence,
+            "colormap": colormap
+        }
+    })
+}
+
+fn compatible_video_presentation() -> serde_json::Value {
+    video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 400.0,
+            "function": "linear",
+            "ymin": 0.0,
+            "ymax": 255.0
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "absent" }),
+        "grey",
+    )
+}
+
+/// The F-241 snapshot contract of 2026-11-17. A compatible candidate
+/// assigns, and the policy marker is never part of the record, so the
+/// restored viewport is still the video constructor's. A valid generic
+/// shape that is not a compatible video candidate refuses with the existing
+/// `ChainUnavailable` code 8 and leaves the initial choice in place, and
+/// structural decode errors keep their own codes.
+#[test]
+fn a_video_viewport_restores_a_compatible_candidate_and_refuses_other_shapes() {
+    let built = StackViewport::try_video(7);
+    assert!(built.is_ok());
+    let Ok(mut viewport) = built else { return };
+    assert!(viewport.is_video());
+
+    // The compatible candidate: identity rescale 1/0, no LUT sequence, a
+    // finite LINEAR width of at least 1, range 0..=255, nominal
+    // Monochrome2, Grey, absent evidence.
+    let bytes = to_bytes(&compatible_video_presentation());
+    assert!(viewport.restore(&bytes).is_ok());
+    assert!(
+        viewport.is_video(),
+        "the restore never replaces the policy marker"
+    );
+    assert_eq!(
+        viewport.presentation().chain().voi().window(),
+        Some((40.0, 400.0, VoiFunction::Linear))
+    );
+    // The video viewport's own snapshot is a compatible candidate too, and
+    // it round-trips the choice it was taken with.
+    let saved = require_snapshot(&viewport);
+    assert!(viewport.restore(&saved).is_ok());
+    assert_eq!(
+        viewport.presentation().chain().voi().window(),
+        Some((40.0, 400.0, VoiFunction::Linear))
+    );
+
+    // Explicit Identity and Inverse evidence are compatible as well.
+    let identity = to_bytes(&video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 400.0,
+            "function": "linear",
+            "ymin": 0.0,
+            "ymax": 255.0
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "shape", "shape": "identity" }),
+        "grey",
+    ));
+    assert!(viewport.restore(&identity).is_ok());
+    let inverse = to_bytes(&video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 400.0,
+            "function": "linear",
+            "ymin": 0.0,
+            "ymax": 255.0
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "shape", "shape": "inverse" }),
+        "grey",
+    ));
+    assert!(viewport.restore(&inverse).is_ok());
+    assert!(viewport.presentation().explicit_inverse());
+    assert!(viewport.is_video());
+
+    // Every other valid generic shape refuses with 8, and the stored choice
+    // stays the restored inverse evidence's chain.
+    let before = viewport.presentation().chain().clone();
+    let width_below_one = to_bytes(&video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 0.5,
+            "function": "linear",
+            "ymin": 0.0,
+            "ymax": 255.0
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "shape", "shape": "identity" }),
+        "grey",
+    ));
+    let non_identity_rescale = to_bytes(&video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 2.0, "intercept": -1024.0 }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 400.0,
+            "function": "linear",
+            "ymin": 0.0,
+            "ymax": 255.0
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "shape", "shape": "identity" }),
+        "grey",
+    ));
+    let modality_lut = to_bytes(&video_presentation_record(
+        serde_json::json!({
+            "kind": "lut",
+            "entryCount": 3,
+            "firstMappedInput": 0,
+            "bitsPerEntry": 8,
+            "values": [1.0, 2.0, 3.0]
+        }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 400.0,
+            "function": "linear",
+            "ymin": 0.0,
+            "ymax": 255.0
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "shape", "shape": "identity" }),
+        "grey",
+    ));
+    let voi_lut = to_bytes(&video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+        serde_json::json!({
+            "kind": "lut",
+            "entryCount": 3,
+            "firstMappedInput": 0,
+            "bitsPerEntry": 8,
+            "values": [1.0, 2.0, 3.0]
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "shape", "shape": "identity" }),
+        "grey",
+    ));
+    let sigmoid = to_bytes(&video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 400.0,
+            "function": "sigmoid",
+            "ymin": 0.0,
+            "ymax": 255.0
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "shape", "shape": "identity" }),
+        "grey",
+    ));
+    let linear_exact = to_bytes(&video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 400.0,
+            "function": "linear_exact",
+            "ymin": 0.0,
+            "ymax": 255.0
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "shape", "shape": "identity" }),
+        "grey",
+    ));
+    let other_range = to_bytes(&video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 400.0,
+            "function": "linear",
+            "ymin": 0.0,
+            "ymax": 1.0
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "shape", "shape": "identity" }),
+        "grey",
+    ));
+    let monochrome1 = to_bytes(&video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 400.0,
+            "function": "linear",
+            "ymin": 0.0,
+            "ymax": 255.0
+        }),
+        "monochrome1",
+        serde_json::json!({ "kind": "shape", "shape": "identity" }),
+        "grey",
+    ));
+    let stops = to_bytes(&video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 400.0,
+            "function": "linear",
+            "ymin": 0.0,
+            "ymax": 255.0
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "shape", "shape": "identity" }),
+        "stops",
+    ));
+    let sequence_evidence = to_bytes(&video_presentation_record(
+        serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+        serde_json::json!({
+            "kind": "window",
+            "center": 40.0,
+            "width": 400.0,
+            "function": "linear",
+            "ymin": 0.0,
+            "ymax": 255.0
+        }),
+        "monochrome2",
+        serde_json::json!({ "kind": "sequence" }),
+        "grey",
+    ));
+    let refusals = [
+        width_below_one,
+        non_identity_rescale,
+        modality_lut,
+        voi_lut,
+        sigmoid,
+        linear_exact,
+        other_range,
+        monochrome1,
+        stops,
+        sequence_evidence,
+    ];
+    for bytes in refusals {
+        assert_eq!(
+            viewport.restore(&bytes),
+            Err(SnapshotError::ChainUnavailable),
+            "the candidate is valid generic but not a video choice"
+        );
+        assert_eq!(viewport.presentation().chain(), &before);
+        assert!(viewport.is_video());
+    }
+
+    // Structural decode errors keep their own codes on a video viewport.
+    let bad_magic = {
+        let mut record = compatible_video_presentation();
+        if let Some(slot) = record.get_mut("magic") {
+            *slot = serde_json::json!("OCS2");
+        }
+        record
+    };
+    assert_eq!(
+        viewport.restore(&to_bytes(&bad_magic)),
+        Err(SnapshotError::BadMagic)
+    );
+    assert_eq!(viewport.restore(b"[]"), Err(SnapshotError::Json));
+
+    // A generic viewport restores the same refused shapes unchanged.
+    let built = StackViewport::try_identity(7);
+    assert!(built.is_ok());
+    let Ok(mut generic) = built else { return };
+    assert!(
+        generic
+            .restore(&to_bytes(&video_presentation_record(
+                serde_json::json!({ "kind": "rescale", "slope": 2.0, "intercept": -1024.0 }),
+                serde_json::json!({
+                    "kind": "window",
+                    "center": 40.0,
+                    "width": 400.0,
+                    "function": "linear",
+                    "ymin": 0.0,
+                    "ymax": 255.0
+                }),
+                "monochrome2",
+                serde_json::json!({ "kind": "shape", "shape": "identity" }),
+                "grey",
+            )))
+            .is_ok()
+    );
+    assert!(
+        generic
+            .restore(&to_bytes(&video_presentation_record(
+                serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+                serde_json::json!({
+                    "kind": "window",
+                    "center": 40.0,
+                    "width": 400.0,
+                    "function": "linear",
+                    "ymin": 0.0,
+                    "ymax": 255.0
+                }),
+                "monochrome2",
+                serde_json::json!({ "kind": "shape", "shape": "identity" }),
+                "stops",
+            )))
+            .is_ok()
+    );
+    assert!(
+        generic
+            .restore(&to_bytes(&video_presentation_record(
+                serde_json::json!({ "kind": "rescale", "slope": 1.0, "intercept": 0.0 }),
+                serde_json::json!({
+                    "kind": "window",
+                    "center": 40.0,
+                    "width": 400.0,
+                    "function": "sigmoid",
+                    "ymin": 0.0,
+                    "ymax": 255.0
+                }),
+                "monochrome2",
+                serde_json::json!({ "kind": "shape", "shape": "identity" }),
+                "grey",
+            )))
+            .is_ok()
+    );
+}

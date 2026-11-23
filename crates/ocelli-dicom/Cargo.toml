@@ -28,10 +28,20 @@ ocelli-core = { path = "../ocelli-core" }
 # ocelli-pixel already owns, so PS3.3 C.7.6.2.1.1 exists exactly once.
 ocelli-pixel = { path = "../ocelli-pixel" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# F-265 writes the waveform record header through `serde_json::to_writer`
+# into a bounded `std::io::Write`, so this std crate names the feature it
+# uses instead of inheriting it from whichever neighbour happens to be in
+# the build. The workspace entry stays alloc-only for the no_std crates,
+# none of which reaches this crate. The decode worker and the native
+# binaries already carried std through oxideav-core. The video worker did
+# not, so its serde_json gains std here: 3073895 bytes measured against the
+# 3090962 byte ceiling of ci/wasm-video-size.json.
+serde_json = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
 uriparse = { workspace = true }
 
 [dev-dependencies]
+# Synthetic video audit binds closed native facts to the exact input and stream.
+sha2 = { workspace = true }
 ocelli-codec = { path = "../ocelli-codec" }
 proptest = { workspace = true }

@@ -20,6 +20,104 @@ this plan consumes row data instead. F-249 alone owns Headers on remote
 frames. F-250's dependency on F-202 is indirect through F-249, not a new
 Headers gate. Every synthetic Part10 element has legal even-length padding.
 
+## Lead amendment, binding to F-249's parsed walk, 2026-11-21
+
+F-249's slice 1 review moved this plan's binding to F-249's parsed walk,
+because an object carries no record of the order its elements were read in.
+compare_json, the only public entry, parses each side with `parse_part10` and
+passes `metadata_rows_parsed` of each parse to compare_rows, so an
+out-of-order or repeated-tag stream yields its notice row, the one with an
+empty tag before the data set's first row, and the comparison is refused as
+Incomplete like any other notice. compare_rows takes each side's rows beside
+its object, the rows to compare and the object for the original-value lookup
+clipped and bulk rows need, with the signature given under "Concrete internal
+entry" below. Its unit tests build the rows with `metadata_rows` over an
+in-memory object, which holds no read order and so is never out of order.
+F-249's `metadata_rows_json_parsed`, `metadata_rows_parsed_with_pixel_lengths`
+and `metadata_rows_json_parsed_with_pixel_lengths` complete the functions
+item 1 of F-249's "What F-250 binds to" names. The Incomplete refusal is on
+any row of kind `notice`, at any path, and the earlier wording "unapplied
+charset notice" and "charset Notice" below is edited to say so. The
+signature, the refusal wording and the unit tests' inputs are the three
+changes, edited in place below.
+
+## Lead amendment after slice 1 implementation, 2026-11-21
+
+Rulings on the questions slice 1 raised, recorded by the coordinator.
+
+- The wire row carries tag, name, result, a and b, as the concrete example
+  shows. The sentence that the name and creator cells come from the aligned
+  MetadataRow names the source of those values and adds no wire field.
+- Pixel Data present on one side only is not compared: the result is null
+  and the present side shows its byte-count note.
+- Clipped and bulk full-value equality applies the same trailing pad rule
+  as the row text of that VR, so a pad-only difference past the cap is
+  equal and a leading space still counts.
+- A sequence parent never reads equal over pixels it did not compare. A
+  nested Pixel Data held by one side only is a presence difference, so the
+  parent is changed. Held by both, it is not compared, so an otherwise
+  equal parent has a null result, and a differing sibling still makes the
+  parent changed.
+- The route reads each side through `viewer.metadata_reader`, with
+  `busy_reply()` on its error, exactly as `/headers` does since F-241,
+  not through `file_bytes`, so a posted video that has since been prepared
+  as a video source is compared through its metadata Part 10 rather than
+  answered 410 while it is still held. This supersedes the plan's
+  `file_bytes` wording in the route paragraph and Approach step 3. A
+  prepared side's Pixel Data row is never compared, and a top-level Pixel
+  Data held by one side only is not compared, so no false change follows.
+  The Incomplete refusal's code is `compare-incomplete`, distinct from the
+  malformed-body code `compare`.
+- Preparing a video source rewrites its metadata in ascending tag order,
+  which drops F-249's out-of-order notice. So `PreparedFolderVideo::prepare`
+  records the parse's `tags_out_of_order()` before the rewrite, the
+  metadata reader exposes it, and the route refuses `compare-incomplete`
+  when either side carries it. The same id answers the same before and
+  after preparation. This touches F-241's `video_source.rs` and `held.rs`
+  by one stored flag and one accessor. `/headers` and `/inspect` on a
+  prepared source lose the same notice today, which is recorded as an
+  F-249 follow-up rather than widened into this story. One known window
+  is accepted: when the original walk reaches the 4096-row cap only because
+  of its Pixel Data row, the posted form shows the row-cap marker and is
+  refused, while the prepared form, which has no Pixel Data, walks under
+  the cap and compares. Nothing wrong is published in either form, Pixel
+  Data is never compared, and `/headers` shows the same marker difference.
+- A creator reserved more than once in one container, legal under PS3.5
+  7.8.1 and shown by F-249 with no notice, keys like a creator-less block:
+  its declarations and data elements keep their raw element as the slot,
+  so they pair by raw address and an identical pair reads equal. This
+  supersedes the slice 1 review pass 1 ruling that refused such a side as
+  Incomplete, which refused legal files even against themselves. The
+  Incomplete refusal stays limited to notices, caps and paths that cannot
+  be resolved.
+- Private sequences align by a canonical key that substitutes the creator
+  at every private segment and keeps item ordinals, so children of private
+  sequences at different raw addresses align. A row whose parent or path
+  cannot be resolved refuses the comparison as Incomplete.
+
+## Lead amendment after the page slice, 2026-11-21
+
+Rulings on the page implementation's questions, recorded by the coordinator.
+
+- The 410 retry re-ensures both sides as Approach step 4 says, because the
+  route cannot name which side is gone. A side that was still held gets a
+  new id in `filePosts` for the rest of the page, which is accepted.
+- The Compare section is a `<details>` that starts collapsed, so the
+  Headers table keeps its height and F-249's navigation checks hold.
+- The comparison table is not filtered. The plan forbids changing the
+  Headers filter, so "reusing the filter" is read as reusing the row data
+  only.
+- A remote side is another viewport's remote frame, offered as its own
+  choice and refused by name with no request, because the sheet cannot open
+  on a remote-owned viewport.
+- AC9's "F-249 Headers continues to show remote metadata" is shown today as
+  local Headers painting beside a remote frame elsewhere, and is re-run when
+  F-249's remote Headers half lands.
+- The status sentences and the Result column spellings (equal, changed,
+  absent-a, absent-b, not compared) are fixed strings, and the copy
+  controls are Copy tag, Copy A value, Copy B value and Copy comparison,
+  whose TSV columns are path, result, A value and B value.
+
 ## Normative source, transcribed
 
 ### HLD section 7, rendering (`docs/hld/05-rendering.md`)
@@ -321,7 +419,7 @@ only on user click. This is product behavior, not a log permission.
   in `examples/folder-viewer/src/compare.rs`, re-exported by `lib.rs`
   beside `headers_json`. It parses both sides with `parse_part10`, walks
   both data sets in tag order, and returns the row JSON. CompareError::Parse(PreviewError) preserves parse refusal. Add
-  CompareError::Incomplete for a row/depth cap or unapplied charset notice.
+  CompareError::Incomplete for a row/depth cap or any row of kind notice.
   The route maps that to400 compare-incomplete with a fixed reason, no
   metadata values. Re-export CompareError beside compare_json in lib.rs.
   No PreviewError behavior or variant changes are needed.
@@ -406,16 +504,18 @@ change that displayed raw address but never the canonical result. Add the
 swapped-private-reservation fixture assertions for both orders.
 
 
-Concrete internal entry: compare_rows(a:&DefaultDicomObject,
+Concrete internal entry: compare_rows(a_rows:&[MetadataRow],
+a:&DefaultDicomObject, b_rows:&[MetadataRow],
 b:&DefaultDicomObject)->Result<Vec<CompareRow>,CompareError> in compare.rs.
-It calls F-249 metadata_rows once per side and indexes those rows by the
+compare_json passes F-249's metadata_rows_parsed of each parse as the rows
+and the parse's object beside it. compare_rows indexes those rows by the
 frozen canonical key (including creator substitutions at private path
 segments). Indexing existing rows is not another metadata projection.
 Store each row's original object path beside its canonical key so clipped
 and bulk equality can locate the actual original value without formatting
 it again. The public compare_json parses and calls this entry.
 
-If either walker yields RowCap,DepthCap or charset Notice, refuse the whole
+If either walker yields RowCap, DepthCap or any row of kind Notice, refuse the whole
 comparison as Incomplete. Headers remains available with its disclosure,
 but this story never reports equal or absent from an incomplete side.
 The comparison table stays clear and Copy disabled. Parent SQ results are
@@ -426,9 +526,10 @@ Any absent/changed descendant or different item count makes the parent
 changed. A sequence with all aligned equal descendants is equal.
 
 
-Consume F-249's MetadataRow, metadata_rows/metadata_rows_with_pixel_lengths,
-public caps, kind/clipped/bulk flags, frozen 0-based paths, private keys and
-charset notice rows. metadata_element_text was dropped by F-249 as redundant
+Consume F-249's MetadataRow, the parsed walk metadata_rows_parsed, which
+compare_json calls on each parse, metadata_rows over in-memory objects for
+compare_rows' unit tests only, public caps, kind/clipped/bulk flags, frozen
+0-based paths, private keys and notice rows. metadata_element_text was dropped by F-249 as redundant
 and is not a dependency. Reuse one walker, never a second projection or the
 old capped(Vec<HeaderRow>) helper. Render a separate comparison table,
 reusing row data and filter, not the five-column paintHeaderRows painter.
@@ -442,6 +543,21 @@ Clipped and bulk rows compare their full dicom-object stored values, so an
 LT differing after character1024 and same-length OB>64 differing at one byte
 read changed even when their cell texts match. These are explicit controls,
 not a claim that a text diff cannot distinguish absent and present-empty.
+
+Two stored forms that decode to one shown text with no notice compare
+equal. F-249's plan records the known cases after its review pass 9: under
+GB2312, GBK and GB18030 the pair A3A0 and A1A1 both show U+3000. Under ISO
+2022 IR 87,
+the ten extension cells that encode again into rows 1 to 84 show the same
+text as their JIS X 0208 cell, nine in NEC row 13 such as 2D70 and 2262,
+both U+2252, and IBM 7C7B and 224C, both U+FFE2. Under ISO 2022 IR 87,
+after F-249's review pass 10, `ESC $ @` 1978 text is read with the 1983
+index, so every `ESC $ @` cell shows as the same `ESC $ B` cell does, the 22
+swapped pairs such as 3033 and the cells 1978 does not assign included, and
+`ESC ( J` text is read as ASCII, so its 5C and 7E show as under ISO-IR 6.
+After review pass 11, the JIS X 0212 cell `ESC $ ( D` 2237 and `ESC $ B`
+2141 both show U+FF5E.
+F-250 compares each such pair equal, and does not add a check of its own.
 
 Private payload keys are(group,creator,element&0xff), with creator-less
 block identity retained per F-249. Private Creator declarations themselves
@@ -506,8 +622,8 @@ pending requests and clears rows/Copy. Reopen uses the newly selected file.
 
 Invariants spanning consumers: both tables show the same F-249 row value.
 Ordinary equality is VR,VM and that trimmed text. Only clipped/bulk values
-use original stored-value comparison. Incomplete row/depth/charset walks
-refuse before any result or Copy target is published. The status line never carries a value,
+use original stored-value comparison. A walk with a row cap, depth cap or
+any notice row refuses before any result or Copy target is published. The status line never carries a value,
 because a refused or copied value is arbitrary text of unknown origin, the
 rule the page states at `page.html:1043` to `:1045`.
 
@@ -537,13 +653,20 @@ A repeated410 refuses with rows clear and Copy disabled. Test both sides
 retiring together, and neither side's old id reused, through the real page
 and handle_connection_with. Fixed errors contain no sentinel values.
 
-AC12: different-length values beyond the row/depth cap and an unapplied
-charset on either side refuse compare-incomplete, with no equal/absent rows
+AC12: a row cap, depth cap or any notice row on either side, different-length
+values beyond a cap included, refuses compare-incomplete, with no equal/absent rows
 or clipboard target. Positive control: complete supported-charset trees
 compare normally. SQ parent aggregation is equal for children differing only
 by legal trailing padding or swapped private reservations, and changed for
 one changed child/item count. These are Rust and browser cases where parsing
 permits the shape, with in-memory rows for unreachable parser depth cases.
+Four Part 10 pairs go through compare_json, each asserted compare-incomplete
+with no equal or absent rows and no clipboard target: an out-of-order stream
+whose empty-tag notice row is the only notice, a nested declaration that
+leaks past its item, an earlier-text DICOMDIR whose record text was decoded
+before its top-level declaration, and an element holding a byte the set in
+force cannot decode, F-249 review pass 7's S3. The mutation "compare_json
+uses `metadata_rows(object)`" must turn the out-of-order pair red.
 
 
 AC10: browser compare.mjs captures console and pageerror across success,
@@ -585,7 +708,7 @@ The smallest implementation in the transcribed source, in build order.
    ascending tag order through a merged iteration, emits one row per tag
    with the path spelling of `push_dataset`, and computes each row's result
    from the selected row policy. Per-side text comes from F-249's MetadataRow value. The full-value comparator accesses the original element only for clipped or bulk equality, with no second text projection. Present Pixel Data emits the byte-count note
-   with a null result. Sequence results aggregate the aligned descendant results bottom-up. Any row/depth/charset incompleteness refuses the comparison before publication. Watch the fixture pass, then mutate one
+   with a null result. Sequence results aggregate the aligned descendant results bottom-up. A row cap, depth cap or any notice row refuses the comparison before publication. Watch the fixture pass, then mutate one
    comparison in the rule, watch the fixture go red, and revert.
 3. **The route.** One dispatch arm and one `compare_route` in `serve.rs`,
    following `headers_route`'s shapes: the body JSON, `FileId::parse`, two
@@ -736,8 +859,8 @@ to `:242`.
 
 | Category | What it proves | Where |
 |----------|----------------|-------|
-| unit | compare_rows over parsed/in-memory DicomObject inputs: trimmed text, VR/VM, present-empty/absent, clipped/bulk stored equality, private canonical paths, parent aggregation, incomplete refusal and non-exhaustive primitive refusal. Unsupported carriers stay model-unit evidence only, not compare_json coverage | compare.rs test module |
-| fixture | The AC1 rows hand-computed from planted bytes, each citing PS3.5 6.2 for the text pad rules and PS3.18 F.2.2 and F.2.5 for the carriers, run through `compare_json` end to end, including the route's 400, 410 and not-Part-10 shapes through handle_connection_with | `examples/folder-viewer/tests/compare.rs`, new |
+| unit | compare_rows over rows built with metadata_rows from in-memory DicomObject inputs, which carry no read order, beside those objects: trimmed text, VR/VM, present-empty/absent, clipped/bulk stored equality, private canonical paths, parent aggregation, incomplete refusal and non-exhaustive primitive refusal. Unsupported carriers stay model-unit evidence only, not compare_json coverage | compare.rs test module |
+| fixture | The AC1 rows hand-computed from planted bytes, each citing PS3.5 6.2 for the text pad rules and PS3.18 F.2.2 and F.2.5 for the carriers, run through `compare_json` end to end, including the route's 400, 410 and not-Part-10 shapes through handle_connection_with, and AC12's four Part 10 pairs asserted Incomplete: the out-of-order stream whose empty-tag row is the only notice, the leaking nested declaration, the earlier-text DICOMDIR and the undecodable byte. The mutation "compare_json uses `metadata_rows(object)`" must turn the out-of-order pair red | `examples/folder-viewer/tests/compare.rs`, new |
 | browser | AC1 to AC4, AC6 over the real served page with the real clipboard, the route intercepted for the held and failing cases | `examples/folder-viewer/tests/browser/compare.mjs`, new, registered in the `viewer-browser` arm |
 | integration | The existing suites green on the final source (AC5) | `bin/ocelli.sh gate viewer-browser` |
 
@@ -806,6 +929,7 @@ None. The recovered lead round-2 rulings settle the trimmed-text comparison,
 full stored comparison for clipped/bulk rows, private keys, picker scope,
 stale selection behavior and F-249 ownership. Coordinator choices: TSV uses
 escaped displayed values, comparison does not promise numeric DS/IS equality,
-and a VR mismatch including UN is changed. These choices require independent
-review before approval. No future implementation may reuse the earlier raw
-spelling OQ1 recommendation or invent a second text projection.
+and a VR mismatch including UN is changed. Independent design confirmation
+is recorded in F-250-design-codex-pass-4.md. No future implementation may
+reuse the earlier raw spelling OQ1 recommendation or invent a second text
+projection.

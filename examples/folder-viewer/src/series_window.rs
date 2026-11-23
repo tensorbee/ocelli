@@ -352,15 +352,18 @@ pub(crate) fn fold(
     else {
         return Folded::Skipped;
     };
-    let Ok(count) = held.description.sample_count() else {
+    let Ok(packed) = held.packed() else {
+        return Folded::Skipped;
+    };
+    let Ok(count) = packed.description.sample_count() else {
         return Folded::Skipped;
     };
     if scratch.len() != count {
         scratch.resize(count, Stored(0.0));
     }
-    if held
+    if packed
         .description
-        .unpack(&held.samples, held.byte_order, scratch)
+        .unpack(&packed.samples, packed.byte_order, scratch)
         .is_err()
     {
         return Folded::Skipped;

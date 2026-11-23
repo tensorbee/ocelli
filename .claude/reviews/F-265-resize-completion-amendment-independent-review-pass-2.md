@@ -1,0 +1,13 @@
+# F265 resize completion amendment independent design review, pass 2
+
+Result: **0 defects, 0 smells, 0 nitpicks. Pass 1 D1 closed. Design amendment approved for coordinator adoption.**
+
+Reviewed corrected outside draft `/private/tmp/F265-resize-completion-amendment-draft.md`, SHA-256 `98e34cfd9081b3192d3d34093b1a0ff20c5a14ddb168130d5fe1cd64dfe70cb4`, against preserved prior draft `/private/tmp/F265-resize-completion-amendment-before-scope-repair.md`, SHA-256 `05dc7d95940d6dea099492efe7341847d10117202af4285cf35a28f1e5527ed6`, and the already reviewed complete proposal.
+
+The exact repair explicitly scopes ordinary accepted-view restoration and valid-later-request behavior to resize. It preserves existing ordinary ecg-view source retirement and false-status behavior, including first draw, rather than implicitly promising a new retry protocol. The new pair-terminal fault behavior applies to post-paint context failure, which is correctly distinguished from no-touch source refusal. This resolves the unsupported ecg-view refusal transport/adoption promise identified in pass 1.
+
+The failed-canvas UI lifetime is also made concrete. Before pair retirement, capture the current owner. A displayed owner survives only as the existing page-side object with frameFailed, no native/input authority or waveform UI/data references, and vp.remoteDisplayed true. This maintains local paint fences and existing Show local reachability while the opaque error card covers local content. A pending owner fails without remote publication, and another pair's owner is unaffected. No new tombstone construct or automatic poison-to-remoteRelease path is introduced. Existing remoteSyncActions derives Show local availability from owner presence, so retaining this failed page owner is compatible with the actual consumer.
+
+The pure native preview, shared checked byte arithmetic, resize wire schemas, current-choice view recovery, cancelled physical finalizers, pair-scoped quiescence and fixed storage policy remain as reviewed in pass 1. No tolerance, budget, fixture gold or unrelated protocol change is added. The proposal explicitly supersedes the prior local plan's absolute failure rollback interpretation with ordinary no-touch admission plus terminal viewport failure after mutation begins. It does not claim native allocation success or an authoritative old bitmap that does not exist.
+
+Read-only design/source review only. No product/index changes, runtime/tests, builds, native/browser/GLM execution, measurements or nested agents. This approval permits adopting the amendment and assigning implementation under the normal workflow. It does not approve unimplemented code, certify runtime behavior or close AC28.

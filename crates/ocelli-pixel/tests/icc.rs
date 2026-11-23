@@ -1245,3 +1245,35 @@ fn a_ybr_partial_422_frame_with_a_profile_converts_then_profiles() {
     assert_eq!(replies(row(&destination, 0)), [238, 204, 170]);
     assert_eq!(replies(row(&destination, 1)), [198, 152, 94]);
 }
+
+/// The 4:2:0 video space keeps no profile, D-30's named omission: after
+/// `with_icc` the transform answers `icc()` with `None`, so a caller states
+/// that the profile was not taken rather than it staying quiet, and a
+/// stored-sample space keeps the transform it was given.
+#[test]
+fn the_video_space_names_an_unapplied_profile_and_the_others_keep_theirs() {
+    let profile = srgb_profile(curv(&[0x0100]), curv(&[0x0100]), curv(&[0x0100]));
+    let parsed = require_ok!(IccProfile::parse(&profile));
+
+    // The video space, resolved the way the planes route does.
+    let layout = require_ok!(SampleLayout::new(
+        3,
+        PhotometricInterpretation::YbrPartial420,
+        Some(PlanarConfiguration::Interleaved),
+    ));
+    let video = require_ok!(ColorTransform::resolve(
+        layout,
+        PixelDataEncoding::Encapsulated,
+        DecodedPhotometric::Preserved,
+        DecodedLayout::Preserved,
+        None,
+    ));
+    let attached = video.with_icc(IccTransform::from(parsed.clone()));
+    assert!(attached.icc().is_none());
+
+    let kept = require_ok!(ybr_with_profile(
+        PhotometricInterpretation::YbrPartial422,
+        &profile,
+    ));
+    assert!(kept.icc().is_some());
+}

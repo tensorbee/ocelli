@@ -1,7 +1,7 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227
-**Last updated:** 2026-11-11
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-279
+**Last updated:** 2026-11-18
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -20,7 +20,7 @@ crate links no `wgpu`, and is `#![cfg_attr(not(test), no_std)]` over `alloc`.
 | `Admission<K, V>` | What one `insert` evicted, displaced or refused. Deviation D-24 |
 | `CacheTier` | Section 8's three tiers, `Encoded`, `Decoded` and `Gpu` |
 | `Pressure` | One tier's reading: the tier, the bytes used and the budget |
-| `DecodedFrame` | F-032. The decoded tier's value type. Its `bytes` is the sample buffer length |
+| `DecodedFrame` | F-032. A decoded buffer whose length and plane agree with its description, checked since F-279. Its `bytes` is the sample buffer length |
 | `ImageCache` | F-032, generic over the tier's value since F-231. An `Lru<FrameKey, HeldValue<V>>` returning events. The value is the private `HeldValue<V>`, the content id beside the `V` |
 | `CacheEvent` | F-032 and F-226. One variant per `Admission` field: `Evicted`, `Displaced`, `Refused`, plus `Released` from a series release |
 | `RingEvent` | F-032. Section 17.3's 48-byte event envelope, `#[repr(C)]` and `Pod` |
@@ -29,6 +29,26 @@ crate links no `wgpu`, and is `#![cfg_attr(not(test), no_std)]` over `alloc`.
 | `ContentId` | F-224. FNV-1a 64 over the length-prefixed SOP Instance UID, transfer syntax UID and encoded bytes |
 | `FrameSource` | F-224. What a lookup presents: the content id, the description and the plane the caller holds |
 | `FrameLookup` | F-224. `Hit`, `Miss`, or `Stale` with the sample length of the frame it removed |
+
+## Shape admission
+
+`DecodedFrame::new` returns `Result<DecodedFrame, ShapeRejection>`. It checks
+`description.sample_count()` first, then the checked container-byte count,
+then exact buffer length, then plane dimensions. `ShapeError` distinguishes
+`Description(PixelError)`, `Length { expected, actual }` and
+`PlaneDimensions { expected, actual }`. Every rejection returns the original
+sample vector in `ShapeRejection.samples`, with its allocation and contents
+unchanged. A rejected value never reaches cache admission.
+
+The description names the decoded output layout. A JPEG frame declared
+YBR_FULL_422 whose decoder produces interleaved RGB needs an RGB output
+description, rather than the source's subsampled description.
+
+The committed tier's session admission checks four or twelve bytes per extent
+pixel before remembering samples or inserting a cache entry. Byte products are
+checked in `u64` before conversion to `usize`. A mismatch is
+`SessionError::Shape`. It consumes the rejected bulk slot and preserves the
+previous samples, metadata, generation, visible output and cache entry.
 
 ## What `bytes` means, which is the promise the budget keeps
 
@@ -291,6 +311,13 @@ the ids that held nothing, which include another generation's ids and a
 repeat. This is the only forget path. The test-only `forget_file` it replaced
 is gone.
 
+When the page marks a file changed, the pooled series window the series was
+drawn at stays for the open, the changed file never recomputes it and never
+contributes bytes to it, a series-window reply that would carry the refused
+file's old bytes is discarded and the pool asked again without the file, and
+the window reflects the files as read during this open, so it may differ
+from a reopen, where opening the folder again computes it again.
+
 A forget wins against a decode already in flight. `preview_source` counts
 each decode it hands posted bytes to in `in_flight`, and a forget of an id
 with a non-zero count adds it to `doomed`. `store_frame_with` stores nothing
@@ -300,7 +327,7 @@ to wait for grey room. Then nothing was stored, so the round after the wait
 finds the id gone and answers 410 Gone, as F-216 does for any file forgotten
 during that wait, or 503 if the wait itself runs out. Each decode's place in the count is a `Flight` that the
 route keeps until after its store, on the direct path, the decode workers
-and `/value` and `/measure`, and the last one out for an id takes it out of
+and `/value`, `/measure`, `/region` and `/histogram`, and the last one out for an id takes it out of
 both sets. A flight lasts from the lookup that hands out the posted bytes until
 after the store, and on the decode workers through the grey wait that
 follows it, so both sets are bounded by the requests in flight, which F-216 caps
@@ -313,8 +340,10 @@ post, so `ensureFile` refuses a file of an open the page has left and a late
 began is forgotten at once.
 
 Leaving the page forgets by page rather than by id. Each page load makes a
-random token of 32 lowercase hex digits and sends it as `X-Ocelli-Page` with
-every `/file` post, and `CacheState` records it beside the id. On `pagehide`
+random token of 32 lowercase hex digits, and a page the browser restores
+from its back/forward cache makes a new one, so the reopened video manager's
+issue marks start under a token the server has never seen. The page sends
+the token as `X-Ocelli-Page` with every `/file` post, and `CacheState` records it beside the id. On `pagehide`
 the page sends one beacon whose body is `page <token>`, and
 `Viewer::forget_page` forgets every id recorded under that token through the
 same `forget_ids` as `/forget` by id, so a doomed decode and the counts are

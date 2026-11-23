@@ -1,0 +1,13 @@
+# F-241 native numeric matrix refusal independent review
+
+Result: **0 defects, 0 suggestions, 0 nitpicks. Approvable within the bounded native transport scope.**
+
+Reviewed immutable candidate `75ad453628d4564974c1a19771003a6d8d309ca7` against accepted `782b5fa5c57417f070de9ea878d8db4290a450f1`. Exactly three paths differ: video_source.rs, video_upload.rs and serve.rs. Canonical plan SHA-256 at this read is `20ae1f71d9eca63572caa7a1ac86f5159f4c5404243f5ebcf55ea8ef02e29caf`. Existing AC9 requires the unsupported matrix name and value. This review covers preservation and delivery of that native fact, not final page presentation.
+
+The source retains only the existing PixelError::UnsupportedMatrixCoefficients(u16) as SourceError::Matrix(u16). All other provider errors retain their existing named class. No new colour algorithm, tolerance, supported-matrix set or decoder was introduced. The scalar comes from the actual resolved stream colour provider, not an HTTP caller or an arbitrary metadata string.
+
+Refusal conversion keeps status400 and video-colour, adding Some(value) only for this specific variant. Every prior refusal constructor and conversion explicitly sets matrix to None. Reply uses the existing boxed VideoReplyOwner sum rather than growing every Reply with another option field. UnsupportedMatrix is neither a stream lease nor a JSON allocation owner. Reply::bytes continues returning its ordinary body for this variant, so Content-Length matches the bounded named numeric sentence. The header value is u16::to_string, giving a canonical decimal with no raw attribute text or header-framing input. Ordinary replies and all matrix-free video replies retain their existing byte selection and headers. Stream UID/Bits Stored delivery remains on the separate Stream variant.
+
+The added actual HTTP fixture edits the nclx matrix field in big endian, first confirms the actual demuxer reports that value, then exercises /video-source. Supported1/2/5/6 return200 without a refusal matrix header. Refused9/65535 require400, video-colour, the exact numeric X-Ocelli-Video-Matrix and the exact named numeric body. This challenges a lost value and wrong native field rather than deriving expected numbers from the refusal formatter. The source charge returns to zero after each refused/successful request. Existing ordinary response semantics are unchanged by inspection of the literal diff.
+
+No edits, native build or test execution, browser/GPU, performance/memory acquisition or security/broad suite were performed for this read-only review. Root's clippy and mutation execution claims remain root evidence. The page/client must still validate and present the delivered numeric fact under its own integration review before AC9 is claimed end to end.

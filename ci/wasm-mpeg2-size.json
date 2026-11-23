@@ -1,0 +1,6 @@
+{
+  "bytes": 3177941,
+  "tolerance": 0.05,
+  "note": "Recorded measurement, not a guess. First measurement, taken by operator decision on 2026-11-22 as crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm_bg.wasm at 3,177,941 bytes. Not a re-baseline: the module had no earlier record. --accept-mpeg2 writes this file and nothing else.",
+  "cause": "The operator decision of 2026-11-22: the 7d probe's combined build measured 3,155,038 bytes, a 64,076 byte overrun of the video record's 3,090,962 byte ceiling, so the Rust MPEG-2 decoder moves to its own lazy module built by bin/ocelli.sh wasm-mpeg2, and the plain video build refuses MPEG-2 by name with code 3."
+}

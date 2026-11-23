@@ -300,6 +300,21 @@ the decoded held frames remain. The viewer asks with the id first. On 410
 it retries once with the original File as the `/conformance` body. It does
 not repost to `/file` and does not create a new held id.
 
+`POST /metadata/compare` beside `/headers` compares the metadata of two
+held files. The body is JSON naming two held file ids, `a` and `b`. Each
+side is read through the metadata reader, as `/headers` reads it, so a
+video that has since been prepared as a source is compared through its
+metadata rather than answered 410 while it is still held. A malformed body
+is 400 `compare`, an id the process no longer holds is 410 `file-gone`, a
+reader that cannot be acquired is the busy 503, a side that is not Part 10
+is refused with `not-part10`, and an incomplete comparison is 400
+`compare-incomplete`. `compare-incomplete` covers a notice row, a row or
+depth cap, or an out-of-order stream, including after a video is prepared.
+`/headers` by file id passes the flag the preparation recorded too, so a
+prepared source's sheet keeps the out-of-order notice.
+Pixel Data is never compared, and file meta is not compared. The route
+decodes no pixels, and nothing it compares reaches a log.
+
 The page asks for the report of the file the active viewport shows once
 that file has stayed stable for 300 ms. Delayed background requests wait
 during file posts and thumbnails. One request is in flight at a time. Reports are cached

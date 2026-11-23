@@ -100,10 +100,12 @@ pub use caps::{
 pub use clip::ClipPlane;
 pub use colour::{
     ColourLut, ColourLutError, IccProfilePresence, PresetId, colour_lut_for, display_index,
+    mask_display_bytes,
 };
 pub use contour::{ContourDrawError, ContourView};
 pub use cpu::{
-    CpuRaster, RasterColor, RasterError, RasterGrid, RasterQuality, RasterResult, colour_bytes_into,
+    CpuRaster, RasterColor, RasterError, RasterGrid, RasterQuality, RasterResult,
+    colour_bytes_into, converted_rgb_bytes_into,
 };
 pub use extent::{ExtentError, css_from_device, device_extent};
 pub use fusion::{

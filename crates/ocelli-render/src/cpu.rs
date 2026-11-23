@@ -7,9 +7,9 @@
 
 use ocelli_core::{Canvas, Index, Pt, Stored, Transform, exact_f32_integer};
 use ocelli_pixel::{
-    ColorTransform, ColourWindow, DecodedLayout, DecodedPhotometric, LutChain,
-    PhotometricInterpretation, PixelDataEncoding, PixelError, PlanarConfiguration, Rgb,
-    SampleLayout,
+    ColorTransform, ColourWindow, DecodedLayout, DecodedPhotometric, LutChain, MaskHit,
+    PhotometricInterpretation, PixelDataEncoding, PixelError, PlanarConfiguration,
+    PresentationMask, Rgb, SampleLayout,
 };
 use ocelli_viewport::presentation::{Colormap, Presentation};
 use ocelli_viewport::view::{CoordinateError, INDEX_TO_IMAGE_CENTRE, View};
@@ -153,6 +153,9 @@ pub struct CpuRaster {
     allocations: u32,
     interpolation: Interpolation,
     display_scratch: Vec<f32>,
+    /// The frame's presentation mask, set at accept time, PS3.3 C.9.2 and
+    /// C.7.6.11. Applied after the colormap and never user-inverted.
+    mask: Option<PresentationMask>,
 }
 
 impl CpuRaster {
@@ -179,6 +182,7 @@ impl CpuRaster {
             allocations: 0,
             interpolation: Interpolation::Nearest,
             display_scratch: Vec::new(),
+            mask: None,
         };
         raster.resize_storage(css_width, css_height, dpr)?;
         Ok(raster)
@@ -257,6 +261,19 @@ impl CpuRaster {
             self.invalidate();
         }
         Ok(())
+    }
+
+    /// Set or clear the frame's presentation mask, F-247.
+    ///
+    /// PS3.3 C.9.2, C.7.6.11 and C.7.6.15. The mask applies after the
+    /// colormap and the preset table, and the user's invert toggle never
+    /// inverts it, because the substituted value is a chosen display byte
+    /// in the chain's own output space. The clone happens at accept time,
+    /// outside any draw, and the call marks the frame dirty through
+    /// [`Self::invalidate`].
+    pub fn set_mask(&mut self, mask: Option<&PresentationMask>) {
+        self.mask = mask.cloned();
+        self.invalidate();
     }
 
     /// Replace the current generation and drop any settled frame.
@@ -430,6 +447,118 @@ impl CpuRaster {
         )
     }
 
+    /// Draw already-converted interleaved RGB, the video route's own output,
+    /// the coordinator amendment of 2026-11-15, carrying the F-241 window
+    /// owner's choice of 2026-11-17.
+    ///
+    /// The samples are the stage-4 output `map_video_planes` produced, kept
+    /// unclipped in whatever cache or readout holds them. This entry applies
+    /// no second colour conversion, normalisation, clipping or quantisation:
+    /// the geometry, the gate and the final byte sink are the ones every
+    /// other draw uses, and `byte_from_channel` is the only step that clips,
+    /// saturating at 0 and 255, which the matrix's own rounding overshoot
+    /// needs. A channel that is not finite is refused here, and so is a
+    /// sample count that is not three per source pixel. A value outside
+    /// `0..=255` is not refused, because that is the overshoot the sink
+    /// exists to clip and not a wrong picture.
+    ///
+    /// `window` is the transient [`ColourWindow`] derived from the window
+    /// owner's current pair and explicit inversion, D-29's own arithmetic and
+    /// identity bypasses. It is applied to the existing prepared RGB scratch
+    /// after the samples land there and before `write_color`, so the final
+    /// byte sink stays the only clip and a stored 300 can still window to
+    /// 129 instead of pre-clipping to 255 first. A skipped identity window
+    /// writes nothing. The window is one per-call value: no second transform,
+    /// no full-frame cache and no render-loop allocation are introduced, and
+    /// the stored samples stay byte-identical and unclipped.
+    ///
+    /// This entry does not accept a profile transform as already-converted
+    /// data and no `RasterColor` names one: the converted route has no
+    /// transform, so the native RGB, ICC and palette guards are untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::Extent`] for an empty or overflowing grid, a target
+    /// outside the canvas or a settled target unequal to its extent, or source
+    /// scratch not reserved for the selected interpolation.
+    /// [`RasterError::OutputLength`] when `out` is not exactly four bytes per target pixel.
+    /// [`RasterError::Stale`] when the settled generation is stale.
+    /// [`RasterError::Length`] when `stored` is not three samples per source pixel.
+    /// [`RasterError::Unavailable`] when a channel is not finite.
+    pub fn raster_converted_rgb_into(
+        &mut self,
+        view: &View,
+        window: &ColourWindow,
+        stored: &[Stored],
+        grid: RasterGrid,
+        quality: RasterQuality,
+        out: &mut [u8],
+    ) -> Result<RasterResult, RasterError> {
+        let RasterGrid { source, target } = grid;
+        let gated = self.gate(target, quality, out)?;
+        Self::accept_converted_source(stored, source)?;
+        let pixels = pixel_count(source)?;
+        let display_len = pixels.checked_mul(3).ok_or(RasterError::Extent)?;
+        if self.rgb_scratch.len() < pixels
+            || (self.interpolation == Interpolation::Linear
+                && self.display_scratch.len() < display_len)
+        {
+            return Err(RasterError::Extent);
+        }
+        if let Some(done) = gated {
+            return Ok(done);
+        }
+        {
+            let Some(destination) = self.rgb_scratch.get_mut(..pixels) else {
+                return Err(RasterError::Extent);
+            };
+            for (rgb, triple) in destination.iter_mut().zip(stored.chunks_exact(3)) {
+                let Some(r) = triple.first() else {
+                    return Err(RasterError::Length);
+                };
+                let Some(g) = triple.get(1) else {
+                    return Err(RasterError::Length);
+                };
+                let Some(b) = triple.get(2) else {
+                    return Err(RasterError::Length);
+                };
+                *rgb = Rgb {
+                    r: r.0,
+                    g: g.0,
+                    b: b.0,
+                };
+            }
+            // The owner's window runs on the prepared scratch, before the
+            // byte sink. A skipped identity window writes nothing here.
+            window.apply_in_place(destination);
+        }
+        let map = index_map(view, source)?;
+        self.write_color(source, target, &map, out)?;
+        Ok(self.finish(target, quality))
+    }
+
+    /// The converted route's transient [`ColourWindow`], D-29.
+    ///
+    /// The renderer derives it from the window owner's current pair and
+    /// explicit inversion. The arithmetic is [`ColourWindow::new`]'s alone:
+    /// PS3.3 C.11.2.1.2 LINEAR per converted channel over `0..=255`, then the
+    /// inverse, with cornerstone3D's identity bypass for the initial 128/256
+    /// window. Nothing here substitutes a default pair, so a caller without
+    /// an owner's real choice has no window to draw with.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::Unavailable`] when [`ColourWindow::new`] refuses the
+    /// pair, which the video policy's finite LINEAR width of at least 1
+    /// never lets happen.
+    pub fn converted_colour_window(
+        center: f32,
+        width: f32,
+        invert: bool,
+    ) -> Result<ColourWindow, RasterError> {
+        ColourWindow::new(center, width, invert).map_err(|_| RasterError::Unavailable)
+    }
+
     /// Monochrome samples are one stored value per source pixel.
     ///
     /// # Errors
@@ -461,6 +590,27 @@ impl CpuRaster {
         interleaved_native_rgb()?
             .accept_source(stored, pixels, columns)
             .map_err(color_error)
+    }
+
+    /// Accept finite converted RGB triples without clipping or allocating.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::Extent`] for an empty or overflowing grid,
+    /// [`RasterError::Length`] for a sample count other than three per pixel,
+    /// and [`RasterError::Unavailable`] for a non-finite channel.
+    pub fn accept_converted_source(stored: &[Stored], source: [u32; 2]) -> Result<(), RasterError> {
+        source_extent(source)?;
+        let expected = pixel_count(source)?
+            .checked_mul(3)
+            .ok_or(RasterError::Extent)?;
+        if stored.len() != expected {
+            return Err(RasterError::Length);
+        }
+        if stored.iter().any(|sample| !sample.0.is_finite()) {
+            return Err(RasterError::Unavailable);
+        }
+        Ok(())
     }
 
     /// Display value at one target pixel, before the colour table.
@@ -628,7 +778,18 @@ impl CpuRaster {
         };
         let chain = presentation.chain();
         let ramp = crate::colour::linear_byte_ramp(chain);
+        let mask = self.mask.as_ref();
         self.shade(source, target, map, out, |texel| {
+            // F-247. The mask substitutes after the colormap, so its value
+            // never passes through the preset table and the user's invert
+            // toggle never reaches it.
+            if let Some(mask) = mask {
+                let pixel = u32::try_from(texel).unwrap_or(u32::MAX);
+                if let Some(display) = mask.display_value(pixel) {
+                    let [r, g, b] = crate::colour::mask_display_bytes(display);
+                    return Ok([r, g, b, 255]);
+                }
+            }
             rgba_of_preset(table, chain, stored, texel, ramp)
         })
     }
@@ -644,7 +805,17 @@ impl CpuRaster {
             return self.write_color_linear(source, target, map, out);
         }
         let scratch = &self.rgb_scratch;
+        let mask = self.mask.as_ref();
         self.shade(source, target, map, out, |texel| {
+            // F-247. The mask substitutes after the palette stage, at the
+            // final display byte, so it is never tinted by the palette.
+            if let Some(mask) = mask {
+                let pixel = u32::try_from(texel).unwrap_or(u32::MAX);
+                if let Some(display) = mask.display_value(pixel) {
+                    let [r, g, b] = crate::colour::mask_display_bytes(display);
+                    return Ok([r, g, b, 255]);
+                }
+            }
             let rgb = scratch.get(texel).copied().unwrap_or(Rgb::BLACK);
             Ok(rgba_from_rgb(rgb))
         })
@@ -659,7 +830,29 @@ impl CpuRaster {
         map: &Transform<Canvas, Index>,
         out: &mut [u8],
     ) -> Result<(), RasterError> {
+        // F-247. A masked Stops frame blends post-colormap channels: the
+        // display-float blend below would feed the mask value through the
+        // preset table, which tints a grey 128 mask to the Stops colour at
+        // 128. PS3.4 N.2's order note keeps the shutter a display value.
+        if self.mask.is_some()
+            && let Colormap::Stops = presentation.colormap()
+        {
+            return self.write_mono_linear_colour_domain(
+                presentation,
+                stored,
+                source,
+                target,
+                map,
+                out,
+            );
+        }
         self.fill_display(presentation, stored)?;
+        // F-247. The masked Grey linear path substitutes into the chain's
+        // own output space before the blend, so AC21's hand-computed edge
+        // addresses the substituted value through the preset table after
+        // the blend. The masked Stops path below never reads the masked
+        // floats and skips this substitution.
+        self.substitute_mask_display(stored.len());
         let ramp = crate::colour::linear_byte_ramp(presentation.chain());
         let count = stored.len();
         let mut y = 0_u32;
@@ -701,6 +894,77 @@ impl CpuRaster {
     ) -> Result<(), RasterError> {
         let pixels = pixel_count(source)?;
         self.fill_rgb_planes(pixels)?;
+        self.write_blended_planes(source, target, map, out)
+    }
+
+    /// The masked Stops linear draw, F-247.
+    ///
+    /// Visible texels are colormapped to RGB first, each masked texel's own
+    /// final display RGB is substituted in [`Self::fill_rgb_planes`], the
+    /// one substitution pass, then the channels blend, matching the colour
+    /// route's substitution order. The display floats the chain produced
+    /// are read for the visible texels only, so [`Self::fill_display`]'s
+    /// own mask substitution does not run here, and the pipeline's own
+    /// rounding is the only rounding an image texel keeps. The preset table
+    /// runs once per visible texel and never on a mask value.
+    fn write_mono_linear_colour_domain(
+        &mut self,
+        presentation: &Presentation,
+        stored: &[Stored],
+        source: [u32; 2],
+        target: [u32; 2],
+        map: &Transform<Canvas, Index>,
+        out: &mut [u8],
+    ) -> Result<(), RasterError> {
+        let pixels = stored.len();
+        self.fill_display(presentation, stored)?;
+        if self.rgb_scratch.len() < pixels {
+            return Err(RasterError::Extent);
+        }
+        {
+            let mask = self.mask.as_ref();
+            let chain = presentation.chain();
+            let table = &self.stops;
+            let ramp = crate::colour::linear_byte_ramp(chain);
+            let floats = &*self.display_scratch;
+            let scratch = &mut self.rgb_scratch;
+            for (index, slot) in scratch.iter_mut().take(pixels).enumerate() {
+                let pixel = u32::try_from(index).unwrap_or(u32::MAX);
+                // The masked texel's RGB comes from `fill_rgb_planes`' one
+                // substitution, so the stale scratch byte it leaves here is
+                // never read and the preset table never runs on a mask
+                // value.
+                if mask.and_then(|mask| mask.hit(pixel)).is_some() {
+                    continue;
+                }
+                let display = floats.get(index).copied().unwrap_or(0.0);
+                let rgb =
+                    crate::colour::preset_rgb(table, chain, display, ramp).map_err(|error| {
+                        match error {
+                            ColourLutError::Length => RasterError::Length,
+                            ColourLutError::Unavailable => RasterError::Unavailable,
+                        }
+                    })?;
+                *slot = rgb;
+            }
+        }
+        self.fill_rgb_planes(pixels)?;
+        self.write_blended_planes(source, target, map, out)
+    }
+
+    /// The three-plane channel blend both linear colour draws share.
+    ///
+    /// The planes are the per-corner final display values, already
+    /// post-palette or post-substitution, so the blend happens in the
+    /// colour domain and the byte sink is the only clip.
+    fn write_blended_planes(
+        &self,
+        source: [u32; 2],
+        target: [u32; 2],
+        map: &Transform<Canvas, Index>,
+        out: &mut [u8],
+    ) -> Result<(), RasterError> {
+        let pixels = pixel_count(source)?;
         let mut y = 0_u32;
         while y < target[1] {
             let css_y = css_of(y, target[1], self.device[1], self.dpr)?;
@@ -773,17 +1037,78 @@ impl CpuRaster {
         Ok(())
     }
 
+    /// The masked Grey linear path's substitution, F-247.
+    ///
+    /// A masked texel's display value substitutes into the chain's own
+    /// output space, the post-inversion P-values, before the blend. Its
+    /// image value never enters the blend, so nothing leaks, and the preset
+    /// table after the blend addresses the substituted value the way
+    /// AC21's hand-computed edge pins. The mask answers with
+    /// `MaskHit`, the one decision, and the two byte triples resolve once.
+    /// A `LinearRgb` display value rides a colour frame and no builder
+    /// emits one for a monochrome frame, so the single blend channel takes
+    /// the red channel of the resolved triple.
+    fn substitute_mask_display(&mut self, pixels: usize) {
+        let Some(mask) = self.mask.as_ref() else {
+            return;
+        };
+        let shutter = mask
+            .shutter_display()
+            .map(crate::colour::mask_display_bytes);
+        let overlay = crate::colour::mask_display_bytes(mask.overlay_display());
+        for (index, slot) in self.display_scratch.iter_mut().take(pixels).enumerate() {
+            let pixel = u32::try_from(index).unwrap_or(u32::MAX);
+            let Some(hit) = mask.hit(pixel) else {
+                continue;
+            };
+            let bytes = match hit {
+                MaskHit::Shutter => shutter.unwrap_or(overlay),
+                MaskHit::Overlay => overlay,
+            };
+            *slot = f32::from(bytes[0]);
+        }
+    }
+
     fn fill_rgb_planes(&mut self, pixels: usize) -> Result<(), RasterError> {
         let needed = pixels.checked_mul(3).ok_or(RasterError::Extent)?;
         if self.display_scratch.len() < needed {
             return Err(RasterError::Extent);
         }
+        // F-247. A masked texel substitutes its own final display RGB in
+        // the post-palette domain before the channel blend, so its image
+        // value never enters the blend and the palette never tints it. The
+        // mask answers with `MaskHit`, the one decision, and the two byte
+        // triples resolve once.
+        let mask = self.mask.as_ref();
+        let shutter = mask
+            .and_then(|mask| mask.shutter_display())
+            .map(crate::colour::mask_display_bytes);
+        let overlay = mask.map(|mask| crate::colour::mask_display_bytes(mask.overlay_display()));
         for index in 0..pixels {
-            let rgb = self
-                .rgb_scratch
-                .get(index)
-                .copied()
-                .ok_or(RasterError::Length)?;
+            let pixel = u32::try_from(index).unwrap_or(u32::MAX);
+            let rgb = match mask.and_then(|mask| mask.hit(pixel)) {
+                Some(MaskHit::Shutter) => {
+                    let bytes = shutter.unwrap_or([0, 0, 0]);
+                    Rgb {
+                        r: f32::from(bytes[0]),
+                        g: f32::from(bytes[1]),
+                        b: f32::from(bytes[2]),
+                    }
+                }
+                Some(MaskHit::Overlay) => {
+                    let bytes = overlay.unwrap_or([0, 0, 0]);
+                    Rgb {
+                        r: f32::from(bytes[0]),
+                        g: f32::from(bytes[1]),
+                        b: f32::from(bytes[2]),
+                    }
+                }
+                None => self
+                    .rgb_scratch
+                    .get(index)
+                    .copied()
+                    .ok_or(RasterError::Length)?,
+            };
             let Some(red) = self.display_scratch.get_mut(index) else {
                 return Err(RasterError::Length);
             };
@@ -940,6 +1265,75 @@ pub fn colour_bytes_into(
     map_colour(transform, window, stored, destination, columns)?;
     for (rgb, bytes) in destination.iter().zip(out.chunks_exact_mut(3)) {
         bytes.copy_from_slice(&rgb_bytes(*rgb));
+    }
+    Ok(())
+}
+
+/// Stage-4 output bytes for one band of already-converted RGB.
+///
+/// F-241's folder converted-frame foundation. The input is raw stage-4
+/// output, the same values `map_video_planes` produced and a converted cache
+/// holds: they can be negative, above 255, and they stay raw until a display
+/// draw. This entry applies no colour conversion, rescale, palette or ICC
+/// step, because the converted route has none: the geometry-free counterpart
+/// of [`CpuRaster::raster_converted_rgb_into`], sharing that entry's window
+/// owner and this module's one byte sink, `byte_from_channel`, which stays
+/// the only clip. No second window, rounding or clamp formula exists here.
+///
+/// `rgb` is the band's raw triples, row major, and stays immutable: the
+/// window runs on a copy in `scratch`, the caller's existing RGB scratch,
+/// so a cached frame's RGB is never mutated by a draw. `out` is three bytes
+/// for each input pixel. Every check runs before the first output write:
+/// the output length, the nonempty whole-row extent and the checked size,
+/// then the scratch admission, then finiteness of every channel of the
+/// displayed band. A refusal leaves `out` untouched.
+///
+/// Finite values below 0 and above 255 are not refused: they are the
+/// overshoot the window and the byte sink exist to place. A channel that is
+/// not finite is refused here rather than silently drawn black, which is
+/// the shared sink's own non-finite policy and not this entry's.
+///
+/// # Errors
+///
+/// [`RasterError::OutputLength`] when `out` is not exactly three bytes per
+/// input pixel. [`RasterError::Extent`] when the band is empty, `columns`
+/// is zero, the band is not whole rows of `columns`, the checked size
+/// overflows, or the scratch cannot be reserved. [`RasterError::Unavailable`]
+/// when any channel of the band is not finite.
+pub fn converted_rgb_bytes_into(
+    window: &ColourWindow,
+    rgb: &[Rgb],
+    columns: u32,
+    scratch: &mut Vec<Rgb>,
+    out: &mut [u8],
+) -> Result<(), RasterError> {
+    let expected = rgb.len().checked_mul(3).ok_or(RasterError::Extent)?;
+    if out.len() != expected {
+        return Err(RasterError::OutputLength);
+    }
+    let columns = usize::try_from(columns).map_err(|_| RasterError::Extent)?;
+    if rgb.is_empty() || columns == 0 || !rgb.len().is_multiple_of(columns) {
+        return Err(RasterError::Extent);
+    }
+    if scratch.len() < rgb.len() {
+        scratch
+            .try_reserve_exact(rgb.len() - scratch.len())
+            .map_err(|_| RasterError::Extent)?;
+        scratch.resize(rgb.len(), Rgb::BLACK);
+    }
+    if !rgb
+        .iter()
+        .all(|pixel| pixel.r.is_finite() && pixel.g.is_finite() && pixel.b.is_finite())
+    {
+        return Err(RasterError::Unavailable);
+    }
+    // The cached RGB stays immutable. The window runs on the scratch copy
+    // and the byte sink is the only step after it.
+    let destination = scratch.get_mut(..rgb.len()).ok_or(RasterError::Extent)?;
+    destination.copy_from_slice(rgb);
+    window.apply_in_place(destination);
+    for (pixel, bytes) in destination.iter().zip(out.chunks_exact_mut(3)) {
+        bytes.copy_from_slice(&rgb_bytes(*pixel));
     }
     Ok(())
 }

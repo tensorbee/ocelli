@@ -17,8 +17,6 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::Instant;
 
-use dicom_core::dictionary::{DataDictionary, DataDictionaryEntry};
-use dicom_core::header::{DataElement, EmptyObject, Header};
 use dicom_core::{DicomValue, PrimitiveValue, Tag, VR};
 use dicom_object::mem::{InMemDicomObject, InMemElement};
 use dicom_object::{DefaultDicomObject, StandardDataDictionary};
@@ -30,19 +28,23 @@ use ocelli_codec::{
 };
 use ocelli_core::Stored;
 use ocelli_dicom::{
-    CineTiming, DispatchPath, EncapsulatedFrameIndex, FrameGeometry, FunctionalGroupSource,
-    MetadataElement, MetadataSet, MetadataValue, MultiframeMetadata, ParseError, SeriesOpenReason,
-    TopLevelFallback, check_conformance, cine_timing, parse_decimal_string, parse_part10,
+    CineTiming, DispatchPath, EncapsulatedFrameIndex, FrameGeometry, FramePresentationError,
+    FunctionalGroupSource, MetadataElement, MetadataSet, MetadataValue, MultiframeMetadata,
+    OverlayReason, ParseError, SeriesOpenReason, TopLevelFallback, check_conformance, cine_timing,
+    first_usable_window_index, frame_has_modality_lut_sequence, frame_rescale, frame_voi_function,
+    frame_window_slots, group_has, has_presentation_mask,
+    metadata_rows_json_parsed_with_recorded_order, parse_decimal_string, parse_part10,
+    presentation_mask, read_overlays, resolved_slots,
 };
 use ocelli_pixel::{
     AutoWindow, ByteOrder, DecodedLayout, DecodedPhotometric, ImageDimensions, ImagePlane,
-    LutChain, ModalityTransform, PhotometricInterpretation, PixelDataEncoding, PlanarConfiguration,
-    PresentationLutEvidence, PresentationLutShape, SampleLayout, StoredBits,
-    StoredPixelDescription, StoredRange, StoredSampleTable, VoiFunction, VoiTransform, auto_window,
+    LutChain, MaskDisplay, MaskHit, ModalityTransform, PhotometricInterpretation,
+    PixelDataEncoding, PlanarConfiguration, PresentationLutEvidence, PresentationLutShape,
+    PresentationMask, SampleLayout, StoredBits, StoredPixelDescription, StoredRange,
+    StoredSampleTable, VoiFunction, VoiTransform, auto_window,
 };
-use ocelli_render::display_index;
+use ocelli_render::{display_index, mask_display_bytes};
 use ocelli_viewport::presentation::WindowPreset;
-use ocelli_viewport::view::f32_from_f64;
 
 use crate::colour::{ColourRecipe, ColourScratch, ColourUnavailableReason};
 
@@ -62,14 +64,11 @@ const PIXEL_REPRESENTATION: Tag = Tag(0x0028, 0x0103);
 const SAMPLES_PER_PIXEL: Tag = Tag(0x0028, 0x0002);
 const PHOTOMETRIC: Tag = Tag(0x0028, 0x0004);
 const NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
-const RESCALE_SLOPE: Tag = Tag(0x0028, 0x1053);
-const RESCALE_INTERCEPT: Tag = Tag(0x0028, 0x1052);
 const WINDOW_CENTER: Tag = Tag(0x0028, 0x1050);
 const WINDOW_WIDTH: Tag = Tag(0x0028, 0x1051);
 const VOI_FUNCTION: Tag = Tag(0x0028, 0x1056);
 const WINDOW_EXPLANATION: Tag = Tag(0x0028, 0x1055);
 const LUT_EXPLANATION: Tag = Tag(0x0028, 0x3003);
-const MODALITY_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3000);
 const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
 const FRAME_VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x9132);
 pub(crate) const PIXEL_VALUE_TRANSFORMATION: Tag = Tag(0x0028, 0x9145);
@@ -135,10 +134,7 @@ pub const FRAME_LIST_CAP: usize = 65536;
 /// The longest UID, in characters. PS3.5 Table 6.2-1: UI is "64 bytes
 /// maximum", and PS3.5 9.1 counts every digit, separator and padding.
 pub(crate) const UID_MAX_CHARS: usize = 64;
-const MAX_PIXELS: u32 = 8_192 * 8_192;
-const MAX_HEADER_ROWS: usize = 4096;
-const VALUE_CAP: usize = 1024;
-const BULK_TEXT_CAP: usize = 64;
+pub(crate) const MAX_PIXELS: u32 = 8_192 * 8_192;
 
 /// One display frame ready to draw.
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +182,14 @@ pub struct Preview {
     /// frame, 0 when it gives none or they cannot be paired. Always 0 for
     /// colour, which does not offer the file's window pairs.
     pub window_count: u32,
+    /// Set overlay bits the drawn frame's mask carried, for
+    /// `X-Ocelli-Overlay-Bits`, PS3.3 C.9.2, F-247. Counted once at decode
+    /// onto the held frame, never per reply.
+    pub overlay_bits: u32,
+    /// The drawn shutter outcome, for `X-Ocelli-Shutter`, PS3.3 C.7.6.11,
+    /// F-247. The header writes the state's token, and a refusal writes
+    /// `refused-<token>` so the page's notice can repeat it.
+    pub shutter_state: ShutterState,
 }
 
 /// The automatic window a preview was drawn at, F-227.
@@ -213,6 +217,38 @@ impl AutoSource {
             Self::None => "none",
             Self::Series => "series",
             Self::Image => "image",
+        }
+    }
+}
+
+/// The drawn shutter outcome, the plan's `X-Ocelli-Shutter` vocabulary in
+/// one place, F-247. The header writes `applied`, `absent-value`, `none`
+/// or `refused-<token>`, and the page's notice repeats a refusal's token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutterState {
+    /// A shutter display resolved and the shutter drew, C.7.6.11.
+    Applied,
+    /// A shutter shape was present and no display value resolved,
+    /// C.7.6.11's undefined case. No pixel is neutralized and an overlay
+    /// still draws.
+    AbsentValue,
+    /// No shutter drew.
+    None,
+    /// The frame's overlay attributes were refused and no mask drew. The
+    /// token is the reason's, written as `refused-<token>`.
+    Refused(&'static str),
+}
+
+impl ShutterState {
+    /// The header value without a refusal's `refused-` prefix, which the
+    /// one reply writer assembles, F-247.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::AbsentValue => "absent-value",
+            Self::None => "none",
+            Self::Refused(token) => token,
         }
     }
 }
@@ -289,7 +325,8 @@ pub struct FrameFacts {
     /// struct size and the tokens' own bytes then ride the heap the way
     /// the edge letters' do. Tokens present leave the box's 136 bytes, the
     /// measured `size_of::<CornerTokens>()`, and the token strings' own
-    /// bytes uncharged per held frame.
+    /// bytes uncharged for legacy packed frames. Converted frames charge
+    /// their actual owned capacities through `FrameFacts::heap_bytes`.
     pub corners: Option<Box<CornerTokens>>,
 }
 
@@ -324,6 +361,10 @@ pub struct FrameRequest {
     /// own automatic window. It is not combined with a preset, a numeric
     /// window or a file window index.
     pub series_window: Option<(f32, f32)>,
+    /// Hide the presentation mask, `X-Ocelli-Overlays: 0`, F-247. The
+    /// default draws the overlay planes and the display shutter, PS3.3
+    /// C.9.2 and C.7.6.11.
+    pub hide_presentation_mask: bool,
 }
 
 impl PreviewError {
@@ -345,6 +386,7 @@ impl PreviewError {
             Self::Degenerate => "degenerate",
             Self::Modality => "modality",
             Self::Region => "region",
+            Self::VideoFrameRequired => "video-frame-required",
         }
     }
 }
@@ -354,6 +396,9 @@ impl PreviewError {
 /// No variant carries bytes, names, or sample values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PreviewError {
+    /// The prepared video source needs an authorized worker plane upload.
+    #[error("this video sample requires a decoded-plane upload")]
+    VideoFrameRequired,
     /// The bytes are not a Part 10 object this build can read.
     #[error("the file is not a DICOM Part 10 object this preview can read")]
     NotPart10,
@@ -397,6 +442,20 @@ pub enum PreviewError {
     /// A region window rectangle holds no pixel centre, or only padding.
     #[error("the region holds no pixel with a value to window")]
     Region,
+}
+
+/// The shared resolvers' two refusal classes map onto this preview's own:
+/// an attribute that cannot be read is [`PreviewError::Attribute`], and a
+/// policy refusal over readable values is [`PreviewError::Window`], the
+/// same answers the deleted private resolvers gave.
+impl From<FramePresentationError> for PreviewError {
+    fn from(error: FramePresentationError) -> Self {
+        match error {
+            FramePresentationError::Attribute => Self::Attribute,
+            FramePresentationError::Window => Self::Window,
+            _ => Self::Attribute,
+        }
+    }
 }
 
 /// Decode frame 0 with the file window.
@@ -667,18 +726,41 @@ fn note_borrowed_decode() {
     BORROWED_DECODES.with(|cell| cell.set(cell.get().wrapping_add(1)));
 }
 
+/// Why a frame the probe found carries no mask, F-247.
+///
+/// A present mask never goes missing silently. The token reaches the reply
+/// header as `refused-<token>` and the page's corner notice names it, the
+/// same honest answer a reader refusal gives, so a builder refusal cannot
+/// draw the frame unmasked with no notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MaskRefusal {
+    /// The reader refused the frame's overlay attributes, F-193's closed
+    /// reasons, PS3.3 C.9.2 and C.7.6.11.
+    Reader(OverlayReason),
+    /// The builder refused the pixel extent, the wire's own packing bound
+    /// `u32::MAX / 8`, PS3.3 C.9.2. Rows and columns are `u16`, so this is
+    /// a frame the viewer will rarely hold, and it is the builder's one
+    /// reachable refusal.
+    Extent,
+}
+
+impl MaskRefusal {
+    /// The stable token the reply header and the notice name.
+    pub(crate) const fn token(self) -> &'static str {
+        match self {
+            Self::Reader(reason) => reason.token(),
+            Self::Extent => "mask-extent",
+        }
+    }
+}
+
 /// One decoded frame held so a later window does not decode it again.
 ///
 /// The samples are decoder output. Display bytes are not stored, because a
 /// window change maps the decoded samples through their recipe again.
 pub(crate) struct HeldFrame {
-    /// Decoder output for this frame. Its capacity is charged in
-    /// [`HeldFrame::charged_bytes`].
-    pub(crate) samples: Vec<u8>,
-    /// Image Pixel evidence for [`Self::samples`].
-    pub(crate) description: StoredPixelDescription,
-    /// Byte order of [`Self::samples`]. Native words are already little endian.
-    pub(crate) byte_order: ByteOrder,
+    /// Exactly one owned representation, never integer-described float bytes.
+    pub(crate) pixels: HeldPixels,
     /// Request-independent chain inputs, or the refusal that blocks every window.
     pub(crate) recipe: Result<Recipe, PreviewError>,
     /// Spacing and edge letters. Returned only after the chain is built.
@@ -697,42 +779,240 @@ pub(crate) struct HeldFrame {
     /// here. `select_calibration` runs per request. The inputs own no heap,
     /// so [`HeldFrame::charged_bytes`] counts them in the struct size.
     pub(crate) calibration: Result<CalibrationInputs, PreviewError>,
-    /// Number of Frames, or 1 when that attribute is absent.
+    /// Packed Number of Frames, or the converted source's actual table count.
     pub(crate) frames: u32,
     /// Columns.
     pub(crate) width: u32,
     /// Rows.
     pub(crate) height: u32,
+    /// The frame's presentation mask, or the refusal that leaves the
+    /// frame drawn unmasked and named, F-247. Built once at decode from
+    /// the parse the decode already holds, PS3.3 C.9.2, C.7.6.11 and
+    /// C.7.6.15.
+    pub(crate) mask: Result<Option<PresentationMask>, MaskRefusal>,
+    /// A shutter shape was present and no display value resolved,
+    /// C.7.6.11's undefined case. The notice names it and no pixel is
+    /// neutralized, while an overlay still draws.
+    pub(crate) shutter_absent_value: bool,
+    /// The set overlay bits the mask carries, counted once at decode. The
+    /// reply header reads this, so a reply never walks the pixels again.
+    pub(crate) overlay_bits: u32,
+}
+
+pub(crate) struct PackedPixels {
+    pub(crate) samples: Vec<u8>,
+    pub(crate) description: StoredPixelDescription,
+    pub(crate) byte_order: ByteOrder,
+}
+
+pub(crate) enum HeldPixels {
+    Packed(PackedPixels),
+    ConvertedRgb(Vec<ocelli_pixel::Rgb>),
+}
+
+/// An already converted sample and source-derived metadata, moved into one owner.
+pub(crate) struct ConvertedFrame {
+    pub(crate) index: u32,
+    pub(crate) frames: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgb: Vec<ocelli_pixel::Rgb>,
+    pub(crate) source_icc: bool,
+    pub(crate) facts: Result<FrameFacts, PreviewError>,
+    pub(crate) calibration: Result<CalibrationInputs, PreviewError>,
 }
 
 impl HeldFrame {
-    pub(crate) fn channels(&self) -> usize {
-        if matches!(
-            self.description.layout.photometric_interpretation(),
-            PhotometricInterpretation::Monochrome1 | PhotometricInterpretation::Monochrome2
-        ) {
-            1
-        } else {
-            3
+    pub(crate) fn packed(&self) -> Result<&PackedPixels, PreviewError> {
+        match &self.pixels {
+            HeldPixels::Packed(packed) => Ok(packed),
+            HeldPixels::ConvertedRgb(_) => Err(PreviewError::Decode),
         }
     }
 
-    /// The bytes the cache charges for this frame.
-    ///
-    /// The capacity of the sample buffer, the struct itself, and the heap
-    /// bytes of the value facts when the frame has them.
+    /// Only packed storage participates in the integer recycler.
+    pub(crate) fn take_packed_samples(&mut self) -> Option<Vec<u8>> {
+        match &mut self.pixels {
+            HeldPixels::Packed(packed) => Some(std::mem::take(&mut packed.samples)),
+            HeldPixels::ConvertedRgb(_) => None,
+        }
+    }
+
+    pub(crate) fn into_packed_samples(mut self) -> Option<Vec<u8>> {
+        self.take_packed_samples()
+    }
+
+    pub(crate) fn packed_len(&self) -> Option<usize> {
+        self.packed().ok().map(|packed| packed.samples.len())
+    }
+
+    pub(crate) fn validate_owner(&self) -> Result<(), PreviewError> {
+        let recipe = self.recipe.as_ref().map_err(|error| *error)?;
+        match (&self.pixels, recipe) {
+            (HeldPixels::Packed(_), Recipe::Monochrome(_))
+            | (HeldPixels::Packed(_), Recipe::Colour(ColourRecipe::Packed(_)))
+            | (HeldPixels::ConvertedRgb(_), Recipe::Colour(ColourRecipe::ConvertedVideo { .. })) => {
+                Ok(())
+            }
+            _ => Err(PreviewError::Decode),
+        }
+    }
+
+    pub(crate) fn converted(input: ConvertedFrame) -> Result<Self, PreviewError> {
+        let ConvertedFrame {
+            index,
+            frames,
+            width,
+            height,
+            rgb,
+            source_icc,
+            facts,
+            calibration,
+        } = input;
+        if frames == 0 || index >= frames {
+            return Err(PreviewError::Frame);
+        }
+        if width == 0 || height == 0 {
+            return Err(PreviewError::Attribute);
+        }
+        let pixels = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .ok_or(PreviewError::TooLarge)?;
+        if u64::from(width) * u64::from(height) > u64::from(MAX_PIXELS)
+            || usize::try_from(width).map_err(|_| PreviewError::TooLarge)?
+                > crate::colour::BAND_PIXELS
+        {
+            return Err(PreviewError::TooLarge);
+        }
+        if rgb.len() != pixels {
+            return Err(PreviewError::Decode);
+        }
+        Ok(Self {
+            pixels: HeldPixels::ConvertedRgb(rgb),
+            recipe: Ok(Recipe::Colour(ColourRecipe::ConvertedVideo { source_icc })),
+            facts,
+            calibration,
+            auto: Err(PreviewError::ColourNotApplicable),
+            value: Err(PreviewError::ColourNotApplicable),
+            frames,
+            width,
+            height,
+            // A converted video frame has no parse to read an overlay or a
+            // shutter from, and the mask applies to image frames.
+            mask: Ok(None),
+            shutter_absent_value: false,
+            overlay_bits: 0,
+        })
+    }
+
+    pub(crate) fn channels(&self) -> usize {
+        match &self.pixels {
+            HeldPixels::Packed(packed)
+                if matches!(
+                    packed.description.layout.photometric_interpretation(),
+                    PhotometricInterpretation::Monochrome1 | PhotometricInterpretation::Monochrome2
+                ) =>
+            {
+                1
+            }
+            _ => 3,
+        }
+    }
+
     pub(crate) fn charged_bytes(&self) -> usize {
         let value = self.value.as_ref().map_or(0, |facts| facts.heap_bytes());
         let colour = match &self.recipe {
             Ok(Recipe::Colour(recipe)) => recipe.heap_bytes(),
             _ => 0,
         };
-        self.samples
-            .capacity()
+        // F-247. The mask's bit buffers charge the way the value facts and
+        // the colour recipe are charged. The benchmark workload has no
+        // overlays, so no measured band moves from mask bytes.
+        let mask = match &self.mask {
+            Ok(Some(mask)) => mask.heap_bytes(),
+            _ => 0,
+        };
+        let pixels = match &self.pixels {
+            HeldPixels::Packed(packed) => packed.samples.capacity(),
+            HeldPixels::ConvertedRgb(rgb) => rgb
+                .capacity()
+                .saturating_mul(size_of::<ocelli_pixel::Rgb>())
+                .saturating_add(self.facts.as_ref().map_or(0, FrameFacts::heap_bytes)),
+        };
+        // Packed facts heaps are a pre-existing omission, outside this change.
+        pixels
             .saturating_add(size_of::<Self>())
             .saturating_add(value)
             .saturating_add(colour)
+            .saturating_add(mask)
     }
+}
+
+/// One MONOCHROME2 MPEG-2 frame, F-242 plan item 5: the decoded Y plane is
+/// the frame, its stored values unchanged, so studio-range black stays
+/// stored value 16 and the window decides how it is shown.
+///
+/// PS3.5 8.2.5 allows MONOCHROME2 for single component MPEG-2 data with
+/// Bits Allocated 8 and Bits Stored 8, so the description is 8-bit unsigned
+/// MONOCHROME2 at the stream's visible size, which PS3.5 8.2.8 makes the
+/// stream's and not the declared Rows and Columns. The recipe, the facts,
+/// the automatic window and the value facts come from the same
+/// [`prepare_held`] every image frame uses, over the source's
+/// metadata-only Part 10, so the frame meets the monochrome LUT chain of
+/// PS3.3 C.11 and no colour arithmetic.
+pub(crate) fn held_from_video_luma(
+    metadata_part10: &[u8],
+    index: u32,
+    frames: u32,
+    width: u32,
+    height: u32,
+    luma: Vec<u8>,
+) -> Result<HeldFrame, PreviewError> {
+    if frames == 0 || index >= frames {
+        return Err(PreviewError::Frame);
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if width == 0 || height == 0 {
+        return Err(PreviewError::Attribute);
+    }
+    if pixels > u64::from(MAX_PIXELS)
+        || usize::try_from(width).map_err(|_| PreviewError::TooLarge)? > crate::colour::BAND_PIXELS
+    {
+        return Err(PreviewError::TooLarge);
+    }
+    if u64::try_from(luma.len()).ok() != Some(pixels) {
+        return Err(PreviewError::Decode);
+    }
+    let parsed = parse_part10(metadata_part10).map_err(part10_error)?;
+    let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)
+        .map_err(|_| PreviewError::Attribute)?;
+    let stored_bits = StoredBits::new(8, 8, 7, ocelli_pixel::PixelRepresentation::Unsigned)
+        .map_err(|_| PreviewError::Attribute)?;
+    let dimensions = ImageDimensions::new(height, width).map_err(|_| PreviewError::Attribute)?;
+    let description = StoredPixelDescription::new(dimensions, layout, stored_bits);
+    let frame_index = usize::try_from(index).map_err(|_| PreviewError::Frame)?;
+    let prepared = prepare_held(parsed.object(), &description, &luma, frame_index, None);
+    Ok(HeldFrame {
+        pixels: HeldPixels::Packed(PackedPixels {
+            samples: luma,
+            description,
+            byte_order: ByteOrder::LittleEndian,
+        }),
+        recipe: prepared.recipe,
+        facts: prepared.facts,
+        auto: prepared.auto,
+        value: prepared.value,
+        calibration: prepared.calibration,
+        frames,
+        width,
+        height,
+        // A video frame has no overlay planes or shutter to read, as the
+        // converted route says.
+        mask: Ok(None),
+        shutter_absent_value: false,
+        overlay_bits: 0,
+    })
 }
 
 /// Existing monochrome admission allowance, unchanged by colour support.
@@ -745,7 +1025,7 @@ pub(crate) fn monochrome_held_overhead() -> usize {
 /// Chain inputs that do not depend on the request.
 pub(crate) enum Recipe {
     Monochrome(MonochromeRecipe),
-    Colour(Box<ColourRecipe>),
+    Colour(ColourRecipe),
 }
 
 pub(crate) struct MonochromeRecipe {
@@ -947,6 +1227,16 @@ fn frame_parts(
     ))
 }
 
+/// F-247's local route extends the decode's parameter list with the frame's
+/// mask and its shutter-absent-value flag beside the object, frame parts,
+/// samples, frame index, decode facts and colour recipe the function always
+/// carried. Every parameter is consumed, the caller is the one
+/// `finish_decode` site, and no plan-named request or options struct groups
+/// them, so the count is carried explicitly instead of wrapped.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "F-247's local route adds the mask and shutter_absent_value beside the object, parts, samples, frame index, decode facts and colour recipe"
+)]
 fn held_from_samples(
     object: &DefaultDicomObject,
     parts: FrameParts,
@@ -954,7 +1244,16 @@ fn held_from_samples(
     frame_index: usize,
     decoded: DecodeFacts,
     colour: Option<(MetadataSet, Result<ColourRecipe, PreviewError>)>,
+    mask: Result<Option<PresentationMask>, MaskRefusal>,
+    shutter_absent_value: bool,
 ) -> Result<HeldFrame, PreviewError> {
+    // F-247. The reply header's bit count is walked once here, at decode,
+    // never per reply.
+    let mask_count = mask
+        .as_ref()
+        .ok()
+        .and_then(|mask| mask.as_ref())
+        .map_or(0, PresentationMask::overlay_set_bits);
     let prepared = prepare_held(object, &parts.description, &samples, frame_index, colour);
     let mut description = parts.description;
     if decoded.photometric == DecodedPhotometric::Rgb {
@@ -975,9 +1274,11 @@ fn held_from_samples(
         .map_err(|_| PreviewError::Attribute)?;
     }
     Ok(HeldFrame {
-        samples,
-        description,
-        byte_order: ByteOrder::LittleEndian,
+        pixels: HeldPixels::Packed(PackedPixels {
+            samples,
+            description,
+            byte_order: ByteOrder::LittleEndian,
+        }),
         recipe: prepared.recipe,
         facts: prepared.facts,
         auto: prepared.auto,
@@ -986,6 +1287,10 @@ fn held_from_samples(
         frames: parts.frames,
         width: parts.width,
         height: parts.height,
+        mask,
+        shutter_absent_value,
+        // The count is paid once here, at decode, and every reply reads it.
+        overlay_bits: mask_count,
     })
 }
 
@@ -1051,8 +1356,64 @@ where
         native,
         samples,
     )?;
+    // F-247. The mask is built once at decode from the parse the decode
+    // already holds. The probe avoids the metadata copy `read_overlays`
+    // pays on a frame that carries nothing to draw or refuse. A reader
+    // refusal is stored, so the image still draws and the reply names the
+    // reason.
+    let photometric = parts.description.layout.photometric_interpretation();
+    let colour_frame = !matches!(
+        photometric,
+        PhotometricInterpretation::Monochrome1 | PhotometricInterpretation::Monochrome2
+    );
+    let (mask, shutter_absent_value) = build_mask(parsed, frame, colour_frame);
     let taken = std::mem::take(samples);
-    held_from_samples(object, parts, taken, frame_index, decoded, colour)
+    held_from_samples(
+        object,
+        parts,
+        taken,
+        frame_index,
+        decoded,
+        colour,
+        mask,
+        shutter_absent_value,
+    )
+}
+
+/// The frame's presentation mask, built once at decode, F-247.
+///
+/// The overlay display is the viewer's chosen maximum, the display byte
+/// `255`, which a monochrome frame draws as 255 and a colour frame
+/// replicates to `255, 255, 255`. The display slot carries P-value units,
+/// so the chosen maximum passes as `0xFFFF`, whose consumer scale
+/// `65535 * 255 / 65535` is exactly 255.0 and addresses the byte 255. The
+/// viewer's chosen value never flips with the invert toggle, because it is
+/// a chosen display value and not a file value. A builder refusal leaves
+/// the frame drawn unmasked and named, `MaskRefusal::Extent`, the same
+/// honest answer a reader refusal gives.
+fn build_mask(
+    parsed: &ocelli_dicom::ParsedDicom,
+    frame: u32,
+    colour_frame: bool,
+) -> (Result<Option<PresentationMask>, MaskRefusal>, bool) {
+    if !has_presentation_mask(parsed, frame) {
+        return (Ok(None), false);
+    }
+    let set = match read_overlays(parsed, frame) {
+        Ok(set) => set,
+        Err(error) => return (Err(MaskRefusal::Reader(error.reason())), false),
+    };
+    match presentation_mask(&set, MaskDisplay::PValue(0xFFFF), colour_frame) {
+        Ok(mask) => {
+            let absent = set.shutter().is_some() && mask.shutter_display().is_none();
+            (Ok(Some(mask)), absent)
+        }
+        // The builder's one reachable refusal is the extent bound,
+        // `u32::MAX / 8` pixels, so the token names it. `MaskError` is
+        // non exhaustive and its other variants are wire checks the
+        // builder's own constructor inputs cannot produce.
+        Err(_) => (Err(MaskRefusal::Extent), false),
+    }
 }
 
 /// Size the sample buffer to the decoded frame.
@@ -1137,7 +1498,7 @@ fn prepare_held(
     let calibration = calibration_inputs(&metadata, &multi, frame_index);
     if let Some(recipe) = colour_recipe {
         return Prepared {
-            recipe: recipe.map(|recipe| Recipe::Colour(Box::new(recipe))),
+            recipe: recipe.map(Recipe::Colour),
             facts,
             calibration,
             auto: Err(PreviewError::ColourNotApplicable),
@@ -1153,14 +1514,15 @@ fn prepare_held(
             calibration,
         };
     }
-    let (slope, intercept) = match rescale(&multi, frame_index) {
+    let (slope, intercept) = match frame_rescale(&multi, frame_index) {
         Ok(pair) => pair,
         Err(error) => {
+            let refused = PreviewError::from(error);
             return Prepared {
-                recipe: Err(error),
+                recipe: Err(refused),
                 facts,
-                auto: Err(error),
-                value: Err(error),
+                auto: Err(refused),
+                value: Err(refused),
                 calibration,
             };
         }
@@ -1193,7 +1555,8 @@ fn prepare_held(
         frame_index,
         FRAME_VOI_LUT_SEQUENCE,
         VOI_LUT_SEQUENCE,
-    );
+    )
+    .map_err(PreviewError::from);
     let evidence = presentation(object);
     // F-210's padding reader, the one `value_facts` uses, read here on its
     // own so a unit the value refuses does not hide the padding.
@@ -1230,12 +1593,7 @@ fn modality_blocked(
     multi: &MultiframeMetadata<'_>,
     frame_index: usize,
 ) -> Result<(), PreviewError> {
-    if group_has(
-        multi,
-        frame_index,
-        PIXEL_VALUE_TRANSFORMATION,
-        MODALITY_LUT_SEQUENCE,
-    )? {
+    if frame_has_modality_lut_sequence(multi, frame_index)? {
         return Err(PreviewError::Window);
     }
     Ok(())
@@ -1284,12 +1642,9 @@ fn file_window_of(
     Result<FileWindow, PreviewError>,
     Result<AutoWindow, PreviewError>,
 ) {
-    let centers = match decimal_slots(multi, frame_index, FRAME_VOI_LUT_SEQUENCE, WINDOW_CENTER) {
-        Ok(centers) => centers,
-        Err(error) => return (Err(error), Err(error)),
-    };
-    let widths = match decimal_slots(multi, frame_index, FRAME_VOI_LUT_SEQUENCE, WINDOW_WIDTH) {
-        Ok(widths) => widths,
+    let (centers, widths) = match frame_window_slots(multi, frame_index).map_err(PreviewError::from)
+    {
+        Ok(slots) => slots,
         Err(error) => return (Err(error), Err(error)),
     };
     // Every slot empty carries no number, the same as an absent attribute.
@@ -1317,7 +1672,7 @@ fn file_window_of(
     if centers.is_empty() || centers.len() != widths.len() {
         return (Err(PreviewError::Window), Err(PreviewError::Window));
     }
-    match voi_function(multi, frame_index) {
+    match frame_voi_function(multi, frame_index) {
         Ok(function) => (
             Ok(FileWindow::Explicit {
                 centers,
@@ -1326,7 +1681,10 @@ fn file_window_of(
             }),
             Err(PreviewError::Window),
         ),
-        Err(error) => (Err(error), Err(error)),
+        Err(error) => {
+            let refused = PreviewError::from(error);
+            (Err(refused), Err(refused))
+        }
     }
 }
 
@@ -1344,6 +1702,7 @@ pub(crate) fn render_held(
     colour: &mut ColourScratch,
     grey: &mut Vec<u8>,
 ) -> Result<Preview, PreviewError> {
+    held.validate_owner()?;
     let recipe = match &held.recipe {
         Ok(recipe) => recipe,
         Err(error) => return Err(*error),
@@ -1365,8 +1724,8 @@ pub(crate) fn render_held(
                     count: 0,
                 },
                 3,
-                recipe.palette_fallback,
-                recipe.icc.present(),
+                recipe.palette_fallback(),
+                recipe.icc_present(),
             );
         }
     };
@@ -1394,7 +1753,7 @@ pub(crate) fn render_held(
     // stored integer. `display_index` quantises those entries, then each
     // sample selects one byte. Wider stored widths keep the per-sample loop.
     let table_started = profiling().then(Instant::now);
-    let table = chain.stored_sample_table(held.description.bits);
+    let table = chain.stored_sample_table(held.packed()?.description.bits);
     let table_us = table_started.map(|started| started.elapsed().as_micros());
     if let Some(table) = table {
         grey_from_table(held, &table, request.invert, grey, chain_us, table_us)?;
@@ -1431,7 +1790,7 @@ struct RenderedWindow {
 fn finish_preview(
     held: &HeldFrame,
     request: FrameRequest,
-    grey: Vec<u8>,
+    mut grey: Vec<u8>,
     window: RenderedWindow,
     channels: u8,
     palette_fallback: bool,
@@ -1449,6 +1808,15 @@ fn finish_preview(
     let calibration_mm = chosen
         .and_then(|spacing| spacing.mm)
         .map(|mm| (mm.row, mm.column));
+    // F-247. The local route's mask post-pass, on the drawn bytes at source
+    // extent, after the chain and the inversion, for both channel counts.
+    // A baked mask follows every zoom, pan, rotate, flip and device pixel
+    // ratio the page applies, and the readout never reads it.
+    let (overlay_bits, shutter_state) = if request.hide_presentation_mask {
+        (0, ShutterState::None)
+    } else {
+        apply_mask_post_pass(held, &mut grey, channels)?
+    };
     Ok(Preview {
         width: held.width,
         height: held.height,
@@ -1468,7 +1836,66 @@ fn finish_preview(
         calibration_mm,
         window_index: window.index,
         window_count: window.count,
+        overlay_bits,
+        shutter_state,
     })
+}
+
+/// The local route's mask post-pass, F-247.
+///
+/// The drawn bytes are final: the chain, the inversion and the preset table
+/// have all run, so a substituted mask value is written as specified and
+/// never passes through them again. The mask display resolves once per
+/// accepted mask, before the pixel loop. Output shape and source pixel
+/// count are validated before the first write.
+///
+/// Returns the set overlay bit count, counted at decode, and the drawn
+/// shutter outcome for the reply headers.
+fn apply_mask_post_pass(
+    held: &HeldFrame,
+    grey: &mut [u8],
+    channels: u8,
+) -> Result<(u32, ShutterState), PreviewError> {
+    let mask = match &held.mask {
+        Err(reason) => return Ok((0, ShutterState::Refused(reason.token()))),
+        Ok(None) => return Ok((0, ShutterState::None)),
+        Ok(Some(mask)) => mask,
+    };
+    let columns = usize::try_from(held.width).map_err(|_| PreviewError::Decode)?;
+    let rows = usize::try_from(held.height).map_err(|_| PreviewError::Decode)?;
+    let count = columns.checked_mul(rows).ok_or(PreviewError::Decode)?;
+    if grey.len()
+        != count
+            .checked_mul(usize::from(channels))
+            .ok_or(PreviewError::Decode)?
+    {
+        return Err(PreviewError::Decode);
+    }
+    let shutter = mask.shutter_display().map(mask_display_bytes);
+    let overlay = mask_display_bytes(mask.overlay_display());
+    let stride = usize::from(channels);
+    for (index, slot) in grey.chunks_exact_mut(stride).take(count).enumerate() {
+        let pixel = u32::try_from(index).unwrap_or(u32::MAX);
+        let Some(hit) = mask.hit(pixel) else {
+            continue;
+        };
+        let bytes = match hit {
+            MaskHit::Shutter => shutter.unwrap_or(overlay),
+            MaskHit::Overlay => overlay,
+        };
+        let Some(drawn) = bytes.get(..stride) else {
+            return Err(PreviewError::Decode);
+        };
+        slot.copy_from_slice(drawn);
+    }
+    let state = if mask.shutter_display().is_some() {
+        ShutterState::Applied
+    } else if held.shutter_absent_value {
+        ShutterState::AbsentValue
+    } else {
+        ShutterState::None
+    };
+    Ok((held.overlay_bits, state))
 }
 
 /// The pairs the file gives this frame, or 0 when it gives none or its
@@ -1501,7 +1928,8 @@ fn grey_from_table(
         indexed.push(byte);
     }
     let bake_us = bake_started.map(|started| started.elapsed().as_micros());
-    let count = held
+    let packed = held.packed()?;
+    let count = packed
         .description
         .sample_count()
         .map_err(|_| PreviewError::Attribute)?;
@@ -1509,8 +1937,8 @@ fn grey_from_table(
     let map_started = profiling().then(Instant::now);
     table
         .map_containers(
-            held.byte_order,
-            &held.samples,
+            packed.byte_order,
+            &packed.samples,
             &indexed,
             grey.as_mut_slice(),
         )
@@ -1538,7 +1966,8 @@ fn grey_from_samples(
     grey: &mut Vec<u8>,
     chain_us: Option<u128>,
 ) -> Result<(), PreviewError> {
-    let count = held
+    let packed = held.packed()?;
+    let count = packed
         .description
         .sample_count()
         .map_err(|_| PreviewError::Attribute)?;
@@ -1546,8 +1975,9 @@ fn grey_from_samples(
         scratch.resize(count, Stored(0.0));
     }
     let unpack_started = profiling().then(Instant::now);
-    held.description
-        .unpack(&held.samples, held.byte_order, scratch)
+    packed
+        .description
+        .unpack(&packed.samples, packed.byte_order, scratch)
         .map_err(|_| PreviewError::Decode)?;
     let unpack_us = unpack_started.map(|started| started.elapsed().as_micros());
     let fused_started = profiling().then(Instant::now);
@@ -1690,7 +2120,7 @@ fn select_window(
             };
             let selected = match request.window_index {
                 Some(index) => usize::try_from(index).map_err(|_| PreviewError::Window)?,
-                None => (0..centers.len()).find(|at| usable(*at)).unwrap_or(0),
+                None => first_usable_window_index(centers, widths),
             };
             let index = u32::try_from(selected).map_err(|_| PreviewError::Window)?;
             // An empty slot has no number to draw. It is refused here rather
@@ -1750,6 +2180,9 @@ fn photometric_name(photometric: PhotometricInterpretation) -> &'static str {
         PhotometricInterpretation::YbrFull => "YBR_FULL",
         PhotometricInterpretation::YbrFull422 => "YBR_FULL_422",
         PhotometricInterpretation::YbrPartial422 => "YBR_PARTIAL_422",
+        // Unreachable today: `photometric` refuses the code, and the video
+        // route names it from the library. The match stays exhaustive.
+        PhotometricInterpretation::YbrPartial420 => "YBR_PARTIAL_420",
         PhotometricInterpretation::YbrIct => "YBR_ICT",
         PhotometricInterpretation::YbrRct => "YBR_RCT",
         // XYB is not an admitted viewer space. Keep the match exhaustive.
@@ -2128,161 +2561,11 @@ fn project_elements<'a>(
     Ok(metadata)
 }
 
-fn group_has(
-    multi: &MultiframeMetadata<'_>,
-    frame: usize,
-    group: Tag,
-    attribute: Tag,
-) -> Result<bool, PreviewError> {
-    Ok(multi
-        .resolve(frame, group, attribute, TopLevelFallback::Allowed)
-        .map_err(|_| PreviewError::Attribute)?
-        .is_some())
-}
-
-fn resolved_decimals(
-    multi: &MultiframeMetadata<'_>,
-    frame: usize,
-    group: Tag,
-    attribute: Tag,
-) -> Result<Vec<f32>, PreviewError> {
-    let found = multi
-        .resolve(frame, group, attribute, TopLevelFallback::Allowed)
-        .map_err(|_| PreviewError::Attribute)?;
-    let Some(found) = found else {
-        return Ok(Vec::new());
-    };
-    // A zero-length element is present and carries no number. It means the
-    // same as an absent attribute. Any other non-text value is refused.
-    if matches!(found.element().value(), MetadataValue::Empty) {
-        return Ok(Vec::new());
-    }
-    let Some(parts) = found.element().semantic_text() else {
-        return Err(PreviewError::Attribute);
-    };
-    let mut values = Vec::new();
-    for part in parts {
-        if part.is_empty() {
-            continue;
-        }
-        let parsed = parse_decimal_string(part).ok_or(PreviewError::Attribute)?;
-        let narrow = f32_from_f64(parsed);
-        if !narrow.is_finite() {
-            return Err(PreviewError::Attribute);
-        }
-        values.push(narrow);
-    }
-    Ok(values)
-}
-
-/// Every stored value of a multi-valued attribute, empty ones included.
-///
-/// PS3.3 C.11.2.1.2.2 pairs Window Center, Window Width and Window Center &
-/// Width Explanation by position, so a reader that dropped an empty value
-/// would move every later pair onto the wrong label. Absent and zero-length
-/// give no slot. A value that is not text is refused.
-fn resolved_slots(
-    multi: &MultiframeMetadata<'_>,
-    frame: usize,
-    group: Tag,
-    attribute: Tag,
-) -> Result<Vec<String>, PreviewError> {
-    let found = multi
-        .resolve(frame, group, attribute, TopLevelFallback::Allowed)
-        .map_err(|_| PreviewError::Attribute)?;
-    let Some(found) = found else {
-        return Ok(Vec::new());
-    };
-    if matches!(found.element().value(), MetadataValue::Empty) {
-        return Ok(Vec::new());
-    }
-    let Some(parts) = found.element().semantic_text() else {
-        return Err(PreviewError::Attribute);
-    };
-    Ok(parts.into_iter().map(str::to_owned).collect())
-}
-
-/// [`resolved_slots`] read as decimals. An empty value is `None` in its
-/// slot. Any other value that is not a finite decimal is refused.
-fn decimal_slots(
-    multi: &MultiframeMetadata<'_>,
-    frame: usize,
-    group: Tag,
-    attribute: Tag,
-) -> Result<Vec<Option<f32>>, PreviewError> {
-    let mut slots = Vec::new();
-    for part in resolved_slots(multi, frame, group, attribute)? {
-        if part.is_empty() {
-            slots.push(None);
-            continue;
-        }
-        let parsed = parse_decimal_string(&part).ok_or(PreviewError::Attribute)?;
-        let narrow = f32_from_f64(parsed);
-        if !narrow.is_finite() {
-            return Err(PreviewError::Attribute);
-        }
-        slots.push(Some(narrow));
-    }
-    Ok(slots)
-}
-
-pub(crate) fn resolved_text(
-    multi: &MultiframeMetadata<'_>,
-    frame: usize,
-    group: Tag,
-    attribute: Tag,
-) -> Result<Option<String>, PreviewError> {
-    let found = multi
-        .resolve(frame, group, attribute, TopLevelFallback::Allowed)
-        .map_err(|_| PreviewError::Attribute)?;
-    let Some(found) = found else {
-        return Ok(None);
-    };
-    // A zero-length element is present and carries no token. It means the
-    // same as an absent attribute. Any other non-text value is refused.
-    if matches!(found.element().value(), MetadataValue::Empty) {
-        return Ok(None);
-    }
-    let Some(parts) = found.element().semantic_text() else {
-        return Err(PreviewError::Attribute);
-    };
-    Ok(parts
-        .into_iter()
-        .find(|part| !part.is_empty())
-        .map(str::to_owned))
-}
-
 fn function_label(function: VoiFunction) -> &'static str {
     match function {
         VoiFunction::Linear => "LINEAR",
         VoiFunction::LinearExact => "LINEAR_EXACT",
         VoiFunction::Sigmoid => "SIGMOID",
-    }
-}
-
-fn rescale(multi: &MultiframeMetadata<'_>, frame: usize) -> Result<(f32, f32), PreviewError> {
-    let slope = resolved_decimals(multi, frame, PIXEL_VALUE_TRANSFORMATION, RESCALE_SLOPE)?;
-    let intercept = resolved_decimals(multi, frame, PIXEL_VALUE_TRANSFORMATION, RESCALE_INTERCEPT)?;
-    match (slope.first().copied(), intercept.first().copied()) {
-        (None, None) => Ok((1.0, 0.0)),
-        (Some(slope), Some(intercept)) => {
-            if slope.is_finite() && intercept.is_finite() {
-                Ok((slope, intercept))
-            } else {
-                Err(PreviewError::Window)
-            }
-        }
-        _ => Err(PreviewError::Window),
-    }
-}
-
-fn voi_function(multi: &MultiframeMetadata<'_>, frame: usize) -> Result<VoiFunction, PreviewError> {
-    match resolved_text(multi, frame, FRAME_VOI_LUT_SEQUENCE, VOI_FUNCTION)? {
-        None => Ok(VoiFunction::Linear),
-        Some(text) if text == "LINEAR" => Ok(VoiFunction::Linear),
-        Some(text) if text == "LINEAR_EXACT" => Ok(VoiFunction::LinearExact),
-        Some(text) if text == "SIGMOID" => Ok(VoiFunction::Sigmoid),
-        Some(_) => Err(PreviewError::Window),
     }
 }
 
@@ -2363,6 +2646,35 @@ pub fn window_preset_from_token(text: &str) -> Result<WindowPreset, PreviewError
 }
 
 impl FrameFacts {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes = self
+            .row_spacing
+            .as_ref()
+            .map_or(0, String::capacity)
+            .saturating_add(self.column_spacing.as_ref().map_or(0, String::capacity));
+        for text in [
+            &self.edge_left,
+            &self.edge_right,
+            &self.edge_top,
+            &self.edge_bottom,
+        ] {
+            bytes = bytes.saturating_add(text.capacity());
+        }
+        if let Some(corners) = &self.corners {
+            bytes = bytes.saturating_add(size_of::<CornerTokens>());
+            for text in [
+                &corners.slice_thickness,
+                &corners.kvp,
+                &corners.exposure_mas,
+                &corners.repetition_time,
+                &corners.echo_time,
+            ] {
+                bytes = bytes.saturating_add(text.as_ref().map_or(0, String::capacity));
+            }
+        }
+        bytes
+    }
+
     fn empty() -> Self {
         Self {
             row_spacing: None,
@@ -2376,6 +2688,33 @@ impl FrameFacts {
             corners: None,
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type VideoFrameMetadata = (
+    Result<FrameFacts, PreviewError>,
+    Result<CalibrationInputs, PreviewError>,
+);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn video_frame_metadata(bytes: &[u8], index: u32) -> VideoFrameMetadata {
+    let read = || -> Result<VideoFrameMetadata, PreviewError> {
+        let parsed = ocelli_dicom::parse_part10_with_limits(
+            bytes,
+            &ocelli_dicom::ParseLimits {
+                decoded_dataset_max: crate::video_source::SOURCE_BYTE_CAP,
+            },
+        )
+        .map_err(|_| PreviewError::Attribute)?;
+        let metadata = project_metadata(parsed.object())?;
+        let multi = MultiframeMetadata::new(&metadata).map_err(|_| PreviewError::Attribute)?;
+        let index = usize::try_from(index).map_err(|_| PreviewError::Frame)?;
+        Ok((
+            frame_facts(&metadata, &multi, index),
+            calibration_inputs(&metadata, &multi, index),
+        ))
+    };
+    read().unwrap_or_else(|error| (Err(error), Err(error)))
 }
 
 fn frame_facts(
@@ -3268,7 +3607,11 @@ pub fn inspect_json(bytes: &[u8], frame: u32) -> Result<String, PreviewError> {
     let stripped = bytes_without_pixel_payload(bytes);
     let bytes = stripped.as_deref().unwrap_or(bytes);
     let parsed = parse_part10(bytes).map_err(part10_error)?;
-    InspectParts::new(parsed.object())?.reply(frame)
+    InspectParts::new(
+        parsed.object(),
+        ocelli_codec::video::codec_for_transfer_syntax(parsed.transfer_syntax().uid()).is_some(),
+    )?
+    .reply(frame)
 }
 
 /// Every frame's inspect reply for a multiframe whose windows come from a
@@ -3368,7 +3711,10 @@ pub(crate) fn inspect_post(
         Ok(parsed) => parsed,
         Err(error) => return (Err(part10_error(error)), None),
     };
-    let parts = match InspectParts::new(parsed.object()) {
+    let parts = match InspectParts::new(
+        parsed.object(),
+        ocelli_codec::video::codec_for_transfer_syntax(parsed.transfer_syntax().uid()).is_some(),
+    ) {
         Ok(parts) => parts,
         Err(error) => return (Err(error), None),
     };
@@ -3474,7 +3820,7 @@ impl InspectParts {
         Ok((fields, windows))
     }
 
-    fn new(object: &DefaultDicomObject) -> Result<Self, PreviewError> {
+    fn new(object: &DefaultDicomObject, video_transfer_syntax: bool) -> Result<Self, PreviewError> {
         let mut sop = text_or_empty(object, SOP_INSTANCE)?;
         if sop.is_empty() {
             sop = object
@@ -3600,6 +3946,25 @@ impl InspectParts {
             "windowFunction",
             &text_or_empty(object, VOI_FUNCTION)?,
             false,
+        );
+        out.push_str(",\"videoTransferSyntax\":");
+        out.push_str(if video_transfer_syntax {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"waveform\":");
+        out.push_str(
+            if ocelli_dicom::is_waveform_storage(
+                &optional_text(object, SOP_CLASS)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
+            ) {
+                "true"
+            } else {
+                "false"
+            },
         );
         out.push_str(",\"monochrome\":");
         out.push_str(if monochrome { "true" } else { "false" });
@@ -3787,6 +4152,7 @@ fn push_window_rows(out: &mut String, (rows, luts): (Vec<WindowRow>, Vec<String>
         out.push_str(row.width.as_deref().unwrap_or("null"));
         push_field(out, "explanation", &row.explanation, false);
         push_field(out, "label", &row.label, false);
+        push_field(out, "fn", row.function, false);
         out.push('}');
     }
     out.push_str("],\"voiLuts\":[");
@@ -3840,6 +4206,8 @@ struct WindowRow {
     width: Option<String>,
     explanation: String,
     label: String,
+    /// The frame-resolved function, empty when a present code is refused.
+    function: &'static str,
 }
 
 /// The rows and the VOI LUT explanations of one frame, or `None` when an
@@ -3852,6 +4220,11 @@ fn window_rows(
     let widths = resolved_slots(multi, frame, FRAME_VOI_LUT_SEQUENCE, WINDOW_WIDTH).ok()?;
     let explanations =
         resolved_slots(multi, frame, FRAME_VOI_LUT_SEQUENCE, WINDOW_EXPLANATION).ok()?;
+    // An unknown function does not discard an otherwise readable pair list.
+    // Empty signals that no numeric linked copy can be made from these rows.
+    let function = frame_voi_function(multi, frame)
+        .map(function_label)
+        .unwrap_or("");
     let blank = |slots: &[String]| slots.iter().all(String::is_empty);
     let mut rows = Vec::new();
     // Pairs that cannot be paired, or that carry no number at all, are not
@@ -3870,6 +4243,7 @@ fn window_rows(
                 width: clean_decimal(width),
                 explanation,
                 label,
+                function,
             });
         }
     }
@@ -4093,6 +4467,32 @@ pub fn plane_token(plane: &ImagePlane) -> String {
     out
 }
 
+/// File meta and data set rows for the headers table, with the flag a video
+/// source's preparation recorded.
+///
+/// The bytes are parsed the way [`headers_json`] parses them. A caller whose
+/// bytes are a prepared source's metadata Part 10, rewritten in tag order,
+/// passes the flag the preparation recorded, so the out-of-order notice names
+/// the original stream's order even though the rewritten bytes cannot show
+/// it. A caller whose bytes are the original stream passes false.
+///
+/// Pixel data is reported as a byte count. Other values are the stored text.
+/// The caller must not write the JSON to a log.
+///
+/// # Errors
+///
+/// Returns [`PreviewError::NotPart10`] when the bytes are not a Part 10 object.
+pub fn headers_json_with_recorded_order(
+    bytes: &[u8],
+    recorded_out_of_order: bool,
+) -> Result<String, PreviewError> {
+    let parsed = parse_part10(bytes).map_err(part10_error)?;
+    Ok(metadata_rows_json_parsed_with_recorded_order(
+        &parsed,
+        recorded_out_of_order,
+    ))
+}
+
 /// File meta and data set rows for the headers table.
 ///
 /// Pixel data is reported as a byte count. Other values are the stored text.
@@ -4102,27 +4502,7 @@ pub fn plane_token(plane: &ImagePlane) -> String {
 ///
 /// Returns [`PreviewError::NotPart10`] when the bytes are not a Part 10 object.
 pub fn headers_json(bytes: &[u8]) -> Result<String, PreviewError> {
-    let parsed = parse_part10(bytes).map_err(part10_error)?;
-    let object = parsed.object();
-    let dict = StandardDataDictionary;
-    let mut rows = Vec::new();
-    for element in object.meta().to_element_iter() {
-        if capped(&mut rows) {
-            break;
-        }
-        push_row(
-            &mut rows,
-            &dict,
-            element.tag(),
-            element.vr(),
-            "",
-            meta_text(&element),
-        );
-    }
-    for element in object.iter() {
-        push_dataset(&mut rows, &dict, element, "", 0);
-    }
-    Ok(rows_json(&rows))
+    headers_json_with_recorded_order(bytes, false)
 }
 
 /// The F-225 conformance report of one Part 10 object, as JSON.
@@ -4139,13 +4519,6 @@ pub fn headers_json(bytes: &[u8]) -> Result<String, PreviewError> {
 pub fn conformance_json(bytes: &[u8]) -> Result<String, PreviewError> {
     let parsed = parse_part10(bytes).map_err(part10_error)?;
     Ok(check_conformance(&parsed).to_json())
-}
-
-struct HeaderRow {
-    tag: String,
-    vr: String,
-    name: String,
-    value: String,
 }
 
 fn text_or_empty(object: &DefaultDicomObject, tag: Tag) -> Result<String, PreviewError> {
@@ -4195,231 +4568,6 @@ pub(crate) fn json_string(out: &mut String, text: &str) {
         }
     }
     out.push('"');
-}
-
-fn rows_json(rows: &[HeaderRow]) -> String {
-    let mut out = String::from("[");
-    for (index, row) in rows.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"tag\":");
-        json_string(&mut out, &row.tag);
-        out.push_str(",\"vr\":");
-        json_string(&mut out, &row.vr);
-        out.push_str(",\"name\":");
-        json_string(&mut out, &row.name);
-        out.push_str(",\"value\":");
-        json_string(&mut out, &row.value);
-        out.push('}');
-    }
-    out.push(']');
-    out
-}
-
-fn push_dataset(
-    rows: &mut Vec<HeaderRow>,
-    dict: &StandardDataDictionary,
-    element: &InMemElement<StandardDataDictionary>,
-    prefix: &str,
-    depth: u32,
-) {
-    if capped(rows) {
-        return;
-    }
-    let shown = format!("{prefix}{}", tag_text(element.tag()));
-    push_row(
-        rows,
-        dict,
-        element.tag(),
-        element.vr(),
-        &shown,
-        dataset_text(element),
-    );
-    if depth >= 6 {
-        return;
-    }
-    let Some(items) = element.value().items() else {
-        return;
-    };
-    for (index, item) in items.iter().enumerate() {
-        let next = format!("{shown}[{index}].");
-        for child in item.iter() {
-            push_dataset(rows, dict, child, &next, depth + 1);
-        }
-    }
-}
-
-fn push_row(
-    rows: &mut Vec<HeaderRow>,
-    dict: &StandardDataDictionary,
-    tag: Tag,
-    vr: VR,
-    shown: &str,
-    value: String,
-) {
-    if capped(rows) {
-        return;
-    }
-    let label = if shown.is_empty() {
-        tag_text(tag)
-    } else {
-        shown.to_owned()
-    };
-    rows.push(HeaderRow {
-        tag: label,
-        vr: VR::to_string(vr).to_owned(),
-        name: dict
-            .by_tag(tag)
-            .map(|entry| entry.alias().to_owned())
-            .unwrap_or_default(),
-        value: clip_text(&value),
-    });
-}
-
-fn capped(rows: &mut Vec<HeaderRow>) -> bool {
-    if rows.len() < MAX_HEADER_ROWS {
-        return false;
-    }
-    let already = rows
-        .last()
-        .is_some_and(|row| row.value == "further elements omitted");
-    if !already {
-        rows.push(HeaderRow {
-            tag: String::new(),
-            vr: String::new(),
-            name: String::new(),
-            value: "further elements omitted".to_owned(),
-        });
-    }
-    true
-}
-
-fn tag_text(tag: Tag) -> String {
-    format!(
-        "({group:04X},{element:04X})",
-        group = tag.group(),
-        element = tag.element()
-    )
-}
-
-fn clip_text(text: &str) -> String {
-    if text.chars().count() <= VALUE_CAP {
-        return text.to_owned();
-    }
-    let mut kept: String = text.chars().take(VALUE_CAP).collect();
-    kept.push_str(" [truncated]");
-    kept
-}
-
-fn meta_text(element: &DataElement<EmptyObject, [u8; 0]>) -> String {
-    if element.tag() == PIXEL_DATA {
-        return primitive_note(element.value(), true);
-    }
-    if let Some(note) = bulk_if_large(element.vr(), element.value()) {
-        return note;
-    }
-    match element.to_str() {
-        Ok(text) => text.into_owned(),
-        Err(_) => primitive_note(element.value(), true),
-    }
-}
-
-fn dataset_text(element: &InMemElement<StandardDataDictionary>) -> String {
-    if element.tag() == PIXEL_DATA {
-        return pixel_note(element);
-    }
-    if element.vr() == VR::SQ {
-        let count = element
-            .value()
-            .items()
-            .map(|items| items.len())
-            .unwrap_or(0);
-        return format!("{count} items");
-    }
-    if let DicomValue::Primitive(value) = element.value()
-        && let Some(note) = bulk_if_large_primitive(element.vr(), value)
-    {
-        return note;
-    }
-    match element.to_str() {
-        Ok(text) => text.into_owned(),
-        Err(_) => pixel_note(element),
-    }
-}
-
-fn bulk_if_large(vr: VR, value: &DicomValue<EmptyObject, [u8; 0]>) -> Option<String> {
-    let DicomValue::Primitive(primitive) = value else {
-        return None;
-    };
-    bulk_if_large_primitive(vr, primitive)
-}
-
-fn bulk_if_large_primitive(vr: VR, value: &PrimitiveValue) -> Option<String> {
-    match vr {
-        VR::OB | VR::OW | VR::OF | VR::OD | VR::OL | VR::OV | VR::UN => {
-            let bytes = primitive_len(value)?;
-            if bytes > BULK_TEXT_CAP {
-                Some(format!("{bytes} bytes"))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn primitive_note(value: &DicomValue<EmptyObject, [u8; 0]>, force: bool) -> String {
-    let DicomValue::Primitive(primitive) = value else {
-        return "0 bytes".to_owned();
-    };
-    match primitive_len(primitive) {
-        Some(bytes) if force || bytes > BULK_TEXT_CAP => format!("{bytes} bytes"),
-        Some(_) => primitive.to_str().into_owned(),
-        None => "value omitted".to_owned(),
-    }
-}
-
-fn pixel_note(element: &InMemElement<StandardDataDictionary>) -> String {
-    if let Some(fragments) = element.value().fragments() {
-        let mut total = 0_usize;
-        for fragment in fragments {
-            match total.checked_add(fragment.len()) {
-                Some(sum) => total = sum,
-                None => return "byte length overflowed".to_owned(),
-            }
-        }
-        return format!("{total} bytes");
-    }
-    if let DicomValue::Primitive(value) = element.value() {
-        match primitive_len(value) {
-            Some(bytes) => format!("{bytes} bytes"),
-            None => "value omitted".to_owned(),
-        }
-    } else {
-        "0 bytes".to_owned()
-    }
-}
-
-fn primitive_len(value: &PrimitiveValue) -> Option<usize> {
-    match value {
-        PrimitiveValue::Empty => Some(0),
-        PrimitiveValue::U8(items) => Some(items.len()),
-        PrimitiveValue::U16(items) => items.len().checked_mul(2),
-        PrimitiveValue::I16(items) => items.len().checked_mul(2),
-        PrimitiveValue::U32(items) => items.len().checked_mul(4),
-        PrimitiveValue::I32(items) => items.len().checked_mul(4),
-        PrimitiveValue::F32(items) => items.len().checked_mul(4),
-        PrimitiveValue::U64(items) => items.len().checked_mul(8),
-        PrimitiveValue::I64(items) => items.len().checked_mul(8),
-        PrimitiveValue::F64(items) => items.len().checked_mul(8),
-        PrimitiveValue::Str(_)
-        | PrimitiveValue::Strs(_)
-        | PrimitiveValue::Tags(_)
-        | PrimitiveValue::Date(_)
-        | PrimitiveValue::DateTime(_)
-        | PrimitiveValue::Time(_) => None,
-    }
 }
 
 #[cfg(test)]
@@ -4604,6 +4752,86 @@ pub(crate) mod tests {
     }
     use crate::{FrameRequest, inspect_json, slice};
     use ocelli_viewport::presentation::WindowPreset;
+
+    #[test]
+    fn waveform_inspect_classifies_storage_without_requiring_image_pixels() -> Result<(), String> {
+        use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+        use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+        for (class, expected) in [
+            ("1.2.840.10008.5.1.4.1.1.9.1.2", true),
+            ("1.2.840.10008.5.1.4.1.1.9.1.4", true),
+            ("1.2.840.10008.5.1.4.1.1.601.5", false),
+            ("1.2.840.10008.5.1.4.1.1.2", false),
+        ] {
+            // Metadata discovery is deliberately broader than the five-class
+            // display reader. No pixel or waveform payload is read here.
+            let mut object = InMemDicomObject::new_empty();
+            object.put(DataElement::new(
+                Tag(0x0008, 0x0016),
+                VR::UI,
+                PrimitiveValue::from(class),
+            ));
+            object.put(DataElement::new(
+                Tag(0x0008, 0x0018),
+                VR::UI,
+                PrimitiveValue::from("2.25.265001"),
+            ));
+            let object = object
+                .with_meta(FileMetaTableBuilder::new().transfer_syntax("1.2.840.10008.1.2.1"))
+                .map_err(|_| "synthetic metadata failed".to_owned())?;
+            let mut bytes = Vec::new();
+            object
+                .write_all(&mut bytes)
+                .map_err(|_| "synthetic encoding failed".to_owned())?;
+            let reply =
+                inspect_json(&bytes, 0).map_err(|_| "synthetic inspect refused".to_owned())?;
+            let json: serde_json::Value =
+                serde_json::from_str(&reply).map_err(|_| "inspect JSON failed".to_owned())?;
+            assert_eq!(
+                json.get("waveform"),
+                Some(&serde_json::Value::Bool(expected))
+            );
+            assert_eq!(
+                json.get("monochrome"),
+                Some(&serde_json::Value::Bool(false))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_spacing_empty_components_and_non_ds_text_keep_their_policy() {
+        use dicom_core::{PrimitiveValue, Tag, VR};
+        use ocelli_dicom::{MetadataElement, MetadataSet, MultiframeMetadata};
+        for (vr, values) in [(VR::DS, vec!["1", "", "2"]), (VR::LO, vec!["1", "2"])] {
+            let mut set = MetadataSet::new();
+            let element = MetadataElement::from_primitive(
+                vr,
+                &PrimitiveValue::Strs(
+                    values
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+            );
+            assert!(set.insert(Tag(0x0028, 0x0030), element).is_ok());
+            let multi = MultiframeMetadata::new(&set)
+                .unwrap_or_else(|_| unreachable!("metadata-only singleton"));
+            assert!(
+                matches!(super::spacing_pair(&multi, 0, Tag(0x0028, 0x9110), Tag(0x0028, 0x0030)),
+                Ok(super::SpacingRead::Pair(row, column)) if row == "1" && column == "2")
+            );
+            // The Pixel resolver filters empty components. The independent
+            // legacy top-level reader requires exactly two original values.
+            let top_level = if vr == VR::DS {
+                None
+            } else {
+                Some(("1".to_owned(), "2".to_owned()))
+            };
+            assert_eq!(super::top_level_pair(&set, Tag(0x0028, 0x0030)), top_level);
+        }
+    }
 
     #[test]
     fn inspect_drops_the_pixel_payload() -> Result<(), String> {
@@ -4799,6 +5027,571 @@ pub(crate) mod tests {
         if accepted == 0 {
             return Err("the corpus had no file the walker accepts".to_owned());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod converted_foundation_tests {
+    use super::*;
+    use crate::held::{FileId, PreviewSource, Viewer, ViewerConfig};
+    use crate::measure::{MeasureShape, measure_json};
+    use crate::value::{ImagePoint, value_json};
+    use ocelli_pixel::{ColorTransform, Rgb, VideoColour, VideoPlanes};
+    use serde_json::Value;
+
+    fn rgb_fixture() -> Vec<Rgb> {
+        // Independent RGB observations specified by F-241 query fixture.
+        [
+            (10.0, 20.0, 300.0),
+            (20.0, 40.0, -3.5),
+            (30.0, 60.0, 9.0),
+            (40.0, 80.0, 12.0),
+            (50.0, 100.0, 15.0),
+            (60.0, 120.0, 18.0),
+        ]
+        .into_iter()
+        .map(|(r, g, b)| Rgb { r, g, b })
+        .collect()
+    }
+
+    fn input(rgb: Vec<Rgb>, width: u32, height: u32) -> ConvertedFrame {
+        ConvertedFrame {
+            index: 0,
+            frames: 2,
+            width,
+            height,
+            rgb,
+            source_icc: true,
+            facts: Ok(FrameFacts::empty()),
+            calibration: Ok(CalibrationInputs {
+                pixel_spacing: SpacingInput::Absent,
+                imager_spacing: SpacingInput::Absent,
+                magnification: FactorInput::Absent,
+            }),
+        }
+    }
+
+    fn held() -> Result<HeldFrame, String> {
+        HeldFrame::converted(input(rgb_fixture(), 3, 2)).map_err(|e| format!("{e:?}"))
+    }
+
+    fn json(text: Result<String, PreviewError>) -> Result<Value, String> {
+        serde_json::from_str(&text.map_err(|e| format!("{e:?}"))?).map_err(|e| format!("{e:?}"))
+    }
+
+    fn json_field(value: &Value, path: &str) -> Result<Value, String> {
+        value
+            .pointer(path)
+            .cloned()
+            .ok_or_else(|| format!("missing JSON field {path}"))
+    }
+
+    fn points(pairs: &[(f64, f64)]) -> Vec<ImagePoint> {
+        pairs.iter().map(|&(x, y)| ImagePoint { x, y }).collect()
+    }
+
+    fn draw(frame: &HeldFrame, request: FrameRequest) -> Result<Preview, PreviewError> {
+        render_held(
+            frame,
+            request,
+            &mut Vec::new(),
+            &mut ColourScratch::default(),
+            &mut Vec::new(),
+        )
+    }
+
+    #[test]
+    fn raw_rgb_survives_window_invert_and_supplied_metadata_errors() -> Result<(), String> {
+        let mut frame = held()?;
+        let p = points(&[(0.5, 0.5), (1.5, 0.5)]);
+        let before = json(value_json(&frame, 0, &p))?;
+        assert_eq!(json_field(&before, "/unit")?, "RGB");
+        assert_eq!(
+            json_field(&before, "/points/0/rgb")?,
+            serde_json::json!([10, 20, 300])
+        );
+        assert_eq!(
+            json_field(&before, "/points/1/rgb")?,
+            serde_json::json!([20, 40, -3.5])
+        );
+        let first = draw(&frame, FrameRequest::default()).map_err(|e| format!("{e:?}"))?;
+        assert!(first.icc);
+        assert!(!first.palette_fallback);
+        assert_eq!(
+            first.grey.get(..6).ok_or("short first preview")?,
+            &[10, 20, 255, 20, 40, 0]
+        );
+        let changed = draw(
+            &frame,
+            FrameRequest {
+                window_center: Some(128.0),
+                window_width: Some(128.0),
+                invert: true,
+                ..FrameRequest::default()
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            changed.grey.get(..6).ok_or("short changed preview")?,
+            &[255, 255, 0, 255, 255, 255]
+        );
+        assert_eq!(json(value_json(&frame, 0, &p))?, before);
+        frame.calibration = Err(PreviewError::Attribute);
+        frame.facts = Err(PreviewError::Attribute);
+        assert_eq!(json(value_json(&frame, 0, &p))?, before);
+        assert_eq!(
+            measure_json(
+                &frame,
+                0,
+                MeasureShape::Rectangle,
+                &points(&[(0.0, 0.0), (2.0, 1.0)])
+            ),
+            Err(PreviewError::Attribute)
+        );
+        assert!(matches!(
+            draw(&frame, FrameRequest::default()),
+            Err(PreviewError::Attribute)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rectangle_ellipse_polygon_and_last_column_use_folder_coordinates_once() -> Result<(), String>
+    {
+        let frame = held()?;
+        // Page-edge rectangle0,0..2,1 becomes index corners(-.5,-.5)..(1.5,.5).
+        // Ellipse center(.5,0),radii(.5,.5) has both first-row points on its boundary.
+        let selections = [
+            (MeasureShape::Rectangle, points(&[(0.0, 0.0), (2.0, 1.0)])),
+            (MeasureShape::Ellipse, points(&[(0.5, 0.0), (1.5, 1.0)])),
+            (
+                MeasureShape::Freeform,
+                points(&[(0.0, 0.0), (2.0, 0.0), (1.0, 1.0)]),
+            ),
+        ];
+        for (shape, p) in selections {
+            let observed = json(measure_json(&frame, 0, shape, &p))?;
+            assert_eq!(json_field(&observed, "/stats/count")?, 2);
+            assert_eq!(json_field(&observed, "/stats/unit")?, "RGB");
+            assert_eq!(json_field(&observed, "/stats/padding_excluded")?, 0);
+            let area = match shape {
+                MeasureShape::Rectangle => 2.0,
+                MeasureShape::Ellipse => std::f64::consts::PI / 4.0,
+                MeasureShape::Freeform => 1.0,
+                _ => return Err("unexpected fixture shape".into()),
+            };
+            assert_eq!(json_field(&observed, "/area/value")?.as_f64(), Some(area));
+            assert_eq!(json_field(&observed, "/area/unit")?, "px²");
+            for (channel, expected) in [
+                ("r", [15.0, 5.0, 10.0, 20.0]),
+                ("g", [30.0, 10.0, 20.0, 40.0]),
+                ("b", [148.25, 151.75, -3.5, 300.0]),
+            ] {
+                for (field, value) in ["mean", "sd", "min", "max"].into_iter().zip(expected) {
+                    assert_eq!(
+                        json_field(&observed, &format!("/stats/channels/{channel}/{field}"))?
+                            .as_f64(),
+                        Some(value),
+                        "{shape:?} {channel} {field}"
+                    );
+                }
+            }
+        }
+        let crossing = json(measure_json(
+            &frame,
+            0,
+            MeasureShape::Rectangle,
+            &points(&[(2.0, 0.0), (3.0, 2.0)]),
+        ))?;
+        assert_eq!(json_field(&crossing, "/stats/count")?, 2);
+        for (channel, value) in [("r", 45.0), ("g", 90.0), ("b", 13.5)] {
+            assert_eq!(
+                json_field(&crossing, &format!("/stats/channels/{channel}/mean"))?.as_f64(),
+                Some(value)
+            );
+        }
+        let changed = FrameRequest {
+            window_center: Some(85.0),
+            window_width: Some(40.0),
+            invert: true,
+            ..FrameRequest::default()
+        };
+        draw(&frame, changed).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            json(measure_json(
+                &frame,
+                0,
+                MeasureShape::Rectangle,
+                &points(&[(2.0, 0.0), (3.0, 2.0)])
+            ))?,
+            crossing
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selection_local_finiteness_is_independent_of_display_band_refusal() -> Result<(), String> {
+        let mut rgb = rgb_fixture();
+        rgb.get_mut(5).ok_or("fixture pixel5")?.b = f32::NAN;
+        let frame = HeldFrame::converted(input(rgb, 3, 2)).map_err(|e| format!("{e:?}"))?;
+        assert!(value_json(&frame, 0, &points(&[(0.5, 0.5)])).is_ok());
+        assert!(
+            measure_json(
+                &frame,
+                0,
+                MeasureShape::Rectangle,
+                &points(&[(0.0, 0.0), (2.0, 1.0)])
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            value_json(&frame, 0, &points(&[(2.5, 1.5)])),
+            Err(PreviewError::Attribute)
+        );
+        assert_eq!(
+            measure_json(
+                &frame,
+                0,
+                MeasureShape::Rectangle,
+                &points(&[(2.0, 0.0), (3.0, 2.0)])
+            ),
+            Err(PreviewError::Attribute)
+        );
+        assert!(matches!(
+            draw(&frame, FrameRequest::default()),
+            Err(PreviewError::Attribute)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn converted_constructor_has_explicit_count_dimensions_length_and_width_admission()
+    -> Result<(), String> {
+        let checks = [
+            (0, 0, 3, 2, PreviewError::Frame),
+            (2, 2, 3, 2, PreviewError::Frame),
+            (0, 2, 0, 2, PreviewError::Attribute),
+            (0, 2, 3, 0, PreviewError::Attribute),
+            (0, 2, u32::MAX, u32::MAX, PreviewError::TooLarge),
+            (0, 2, 65537, 1, PreviewError::TooLarge),
+            (0, 2, 65538, 2, PreviewError::TooLarge),
+            (0, 2, 3, 2, PreviewError::Decode),
+        ];
+        for (index, frames, width, height, error) in checks {
+            let mut candidate = input(Vec::new(), width, height);
+            candidate.index = index;
+            candidate.frames = frames;
+            assert!(matches!(HeldFrame::converted(candidate),Err(actual) if actual==error));
+        }
+        let frame = HeldFrame::converted(input(
+            vec![Rgb::BLACK; crate::colour::BAND_PIXELS],
+            65536,
+            1,
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+        let recipe = crate::colour::recipe(&frame)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("not colour")?;
+        let mut scratch = ColourScratch::default();
+        crate::colour::map_band(&frame, recipe, 0, 1, &mut scratch)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(scratch.rgb.len(), crate::colour::BAND_PIXELS);
+        Ok(())
+    }
+
+    #[test]
+    fn maximum_width_cross_row_preserves_flat_stride_and_band_bound() -> Result<(), String> {
+        let mut rgb = vec![Rgb::BLACK; crate::colour::BAND_PIXELS * 2];
+        *rgb.get_mut(65535).ok_or("fixture pixel65535")? = Rgb {
+            r: 30.0,
+            g: 60.0,
+            b: 9.0,
+        };
+        *rgb.get_mut(131071).ok_or("fixture pixel131071")? = Rgb {
+            r: 60.0,
+            g: 120.0,
+            b: 18.0,
+        };
+        let frame = HeldFrame::converted(input(rgb, 65536, 2)).map_err(|e| format!("{e:?}"))?;
+        let observed = json(measure_json(
+            &frame,
+            0,
+            MeasureShape::Rectangle,
+            &points(&[(65535.0, 0.0), (65536.0, 2.0)]),
+        ))?;
+        assert_eq!(json_field(&observed, "/stats/count")?, 2);
+        assert_eq!(json_field(&observed, "/stats/channels/r/mean")?, 45.0);
+        assert_eq!(json_field(&observed, "/stats/channels/b/mean")?, 13.5);
+        assert_eq!(crate::colour::rows_per_band(frame.width), Ok(1));
+        Ok(())
+    }
+
+    #[test]
+    fn converted_folder_policy_and_owner_mismatch_refuse_without_pixel_access() -> Result<(), String>
+    {
+        let mut frame = held()?;
+        for request in [
+            FrameRequest {
+                window_index: Some(0),
+                ..FrameRequest::default()
+            },
+            FrameRequest {
+                window_preset: Some(WindowPreset::Lung),
+                ..FrameRequest::default()
+            },
+            FrameRequest {
+                series_window: Some((1.0, 2.0)),
+                ..FrameRequest::default()
+            },
+            FrameRequest {
+                window_function: Some(VoiFunction::Sigmoid),
+                ..FrameRequest::default()
+            },
+        ] {
+            assert!(matches!(
+                draw(&frame, request),
+                Err(PreviewError::ColourNotApplicable)
+            ));
+        }
+        assert!(matches!(
+            draw(
+                &frame,
+                FrameRequest {
+                    window_width: Some(0.0),
+                    ..FrameRequest::default()
+                }
+            ),
+            Err(PreviewError::Window)
+        ));
+        let bytes = crate::slice(0).ok_or("no synthetic slice")?;
+        let packed = decode_held(
+            &bytes,
+            0,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut |_| {},
+            &mut |_, _| Vec::new(),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        frame.recipe = packed.recipe;
+        assert!(matches!(
+            draw(&frame, FrameRequest::default()),
+            Err(PreviewError::Decode)
+        ));
+        assert_eq!(
+            value_json(&frame, 0, &points(&[(0.5, 0.5)])),
+            Err(PreviewError::Decode)
+        );
+        assert!(frame.packed().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn actual_cache_moves_rgb_charges_capacity_and_retains_encoded_for_all_frames()
+    -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 1024 * 1024,
+        });
+        let id = viewer.insert_file(vec![9; 32]).ok_or("file not admitted")?;
+        let mut rgb = Vec::with_capacity(32);
+        rgb.extend(rgb_fixture());
+        let pointer = rgb.as_ptr();
+        let capacity = rgb.capacity();
+        let first = viewer
+            .store_converted_frame(id, input(rgb, 3, 2))
+            .map_err(|e| format!("{e:?}"))?;
+        let HeldPixels::ConvertedRgb(held_rgb) = &first.pixels else {
+            return Err("wrong owner".into());
+        };
+        assert_eq!(held_rgb.as_ptr(), pointer);
+        assert_eq!(
+            first.charged_bytes(),
+            size_of::<HeldFrame>() + capacity * size_of::<Rgb>()
+        );
+        let mut second = input(rgb_fixture(), 3, 2);
+        second.index = 1;
+        let last = viewer
+            .store_converted_frame(id, second)
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(
+            viewer.file_bytes(id).is_some(),
+            "converted cache completeness retired encoded source"
+        );
+        assert!(matches!(
+            viewer.preview_source(id, 1),
+            PreviewSource::Hit(_)
+        ));
+        let weak = std::sync::Arc::downgrade(&last);
+        viewer.forget(&[id]);
+        assert!(
+            weak.upgrade().is_some(),
+            "reader still owns RGB after forget"
+        );
+        drop(last);
+        assert!(weak.upgrade().is_none());
+        assert!(
+            viewer.free_sample_ptr(72).is_none(),
+            "float bytes reached recycler"
+        );
+        drop(first);
+        assert!(viewer.free_sample_ptr(72).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn refused_cache_reader_and_invalid_index_do_not_create_entries() -> Result<(), String> {
+        let viewer = Viewer::new(ViewerConfig { cache_bytes: 0 });
+        let id = FileId::parse("1.1").ok_or("id")?;
+        let frame = viewer
+            .store_converted_frame(id, input(rgb_fixture(), 3, 2))
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(viewer.preview_source(id, 0), PreviewSource::Gone));
+        let weak = std::sync::Arc::downgrade(&frame);
+        assert!(weak.upgrade().is_some());
+        drop(frame);
+        assert!(weak.upgrade().is_none());
+        let mut invalid = input(rgb_fixture(), 3, 2);
+        invalid.index = 2;
+        assert!(matches!(
+            viewer.store_converted_frame(id, invalid),
+            Err(PreviewError::Frame)
+        ));
+        assert!(matches!(viewer.preview_source(id, 2), PreviewSource::Gone));
+        Ok(())
+    }
+
+    #[test]
+    fn converted_facts_heap_charge_counts_capacity_and_corner_box() -> Result<(), String> {
+        let mut candidate = input(rgb_fixture(), 3, 2);
+        let mut facts = FrameFacts::empty();
+        facts.row_spacing = Some(String::with_capacity(41));
+        facts.edge_left = String::with_capacity(17);
+        let mut corners = CornerTokens::empty();
+        corners.kvp = Some(String::with_capacity(29));
+        let expected = facts.row_spacing.as_ref().map_or(0, String::capacity)
+            + facts.edge_left.capacity()
+            + corners.kvp.as_ref().map_or(0, String::capacity)
+            + size_of::<CornerTokens>();
+        facts.corners = Some(Box::new(corners));
+        let heap = facts.heap_bytes();
+        assert_eq!(heap, expected);
+        assert!(heap >= 41 + 17 + 29 + size_of::<CornerTokens>());
+        candidate.facts = Ok(facts);
+        let frame = HeldFrame::converted(candidate).map_err(|e| format!("{e:?}"))?;
+        let HeldPixels::ConvertedRgb(rgb) = &frame.pixels else {
+            return Err("wrong owner".into());
+        };
+        assert_eq!(
+            frame.charged_bytes(),
+            size_of::<HeldFrame>() + rgb.capacity() * size_of::<Rgb>() + heap
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn plane_conversion_moves_once_through_held_consumers_for_studio_and_full_8_10_bit()
+    -> Result<(), String> {
+        for (bits, full_range) in [(8, false), (8, true), (10, false), (10, true)] {
+            let layout = SampleLayout::new(
+                3,
+                PhotometricInterpretation::YbrPartial420,
+                Some(PlanarConfiguration::Interleaved),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let transform = ColorTransform::resolve(
+                layout,
+                PixelDataEncoding::Encapsulated,
+                DecodedPhotometric::Preserved,
+                DecodedLayout::Preserved,
+                None,
+            )
+            .map_err(|e| format!("{e:?}"))?
+            .with_video_colour(Some(VideoColour {
+                matrix_coefficients: 1,
+                full_range,
+            }))
+            .map_err(|e| format!("{e:?}"))?
+            .with_sample_scale(
+                ocelli_pixel::DisplayScale::from_bits(bits).map_err(|e| format!("{e:?}"))?,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let mut rgb = vec![Rgb::BLACK; 4];
+            let expected: f32 = if full_range { 255.0 } else { 0.0 };
+            if bits == 8 {
+                let y = [if full_range { 255 } else { 16 }; 4];
+                let chroma = [128];
+                transform
+                    .map_video_planes(
+                        &VideoPlanes::I420 {
+                            y: &y,
+                            cb: &chroma,
+                            cr: &chroma,
+                        },
+                        2,
+                        &mut rgb,
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+            } else {
+                let y = [if full_range { 1023 } else { 64 }; 4];
+                let chroma = [512];
+                transform
+                    .map_video_planes(
+                        &VideoPlanes::I420P10 {
+                            y: &y,
+                            cb: &chroma,
+                            cr: &chroma,
+                        },
+                        2,
+                        &mut rgb,
+                    )
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            // H.273 full-range neutral white is exactly255, studio neutral black0.
+            for pixel in &rgb {
+                assert_eq!(
+                    [pixel.r.to_bits(), pixel.g.to_bits(), pixel.b.to_bits()],
+                    [expected.to_bits(); 3]
+                );
+            }
+            let pointer = rgb.as_ptr();
+            let frame = HeldFrame::converted(input(rgb, 2, 2)).map_err(|e| format!("{e:?}"))?;
+            let HeldPixels::ConvertedRgb(pixels) = &frame.pixels else {
+                return Err("wrong owner".into());
+            };
+            assert_eq!(pixels.as_ptr(), pointer);
+            let observed = json(value_json(&frame, 0, &points(&[(0.5, 0.5)])))?;
+            for channel in 0..3 {
+                assert_eq!(
+                    json_field(&observed, &format!("/points/0/rgb/{channel}"))?.as_f64(),
+                    Some(f64::from(expected))
+                );
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn later_display_band_refusal_never_returns_a_partial_preview() -> Result<(), String> {
+        let mut rgb = vec![Rgb::BLACK; crate::colour::BAND_PIXELS * 2];
+        rgb.get_mut(131071).ok_or("fixture last pixel")?.g = f32::INFINITY;
+        let frame = HeldFrame::converted(input(rgb, 65536, 2)).map_err(|e| format!("{e:?}"))?;
+        let mut colour = ColourScratch::default();
+        let mut output = Vec::new();
+        assert!(matches!(
+            render_held(
+                &frame,
+                FrameRequest::default(),
+                &mut Vec::new(),
+                &mut colour,
+                &mut output
+            ),
+            Err(PreviewError::Attribute)
+        ));
+        assert!(value_json(&frame, 0, &points(&[(0.5, 0.5)])).is_ok());
+        assert_eq!(
+            value_json(&frame, 0, &points(&[(65535.5, 1.5)])),
+            Err(PreviewError::Attribute)
+        );
         Ok(())
     }
 }

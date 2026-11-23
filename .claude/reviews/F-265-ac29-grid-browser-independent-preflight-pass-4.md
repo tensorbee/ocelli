@@ -1,0 +1,31 @@
+# F265 AC29 grid browser preflight, pass 4
+
+**0D / 0S / 2N** in the hygiene slice of the AC29 mixed-unit paper-grid observer. The file is clean for merge into the composition: the three pass 3 nits are repaired as claimed, the two lifecycle combinations I named are driven and their golds recompute from the plan to the rows run 5 observed, and every pre-existing gold table is unchanged by the shared zero-row restructure. The two nits are comment-level, two model self-checks that read as product claims where the canvas observation beside them already carries the claim, and one residual own-lane asymmetry in the brown expectation, and neither changes what the file proves.
+
+Reviewed staged tree `59acaf8f72bc56a5d89da093bed505d4c23373a4` over HEAD `6134e92edc349885c0fbb1b648f5807e101b82a8` in `/private/tmp/ocelli-s48-f265-grid-browser-glm`. File `examples/folder-viewer/tests/browser/waveform.mjs`, SHA256 `3216d00f31e6dd2e65fcb54d00519790ed95ebf07ee6917e362b89c9e7b92e0f`, 1072 lines. Author: GLM through OpenCode. Reviewer: Claude independent reviewer (fresh context). Source-only review, `node --check` and `node_modules/.bin/eslint` on the one file clean, run by me from inside the worktree. No browser, build or tree write. The diff from pass 3's tree `bae394cb16e8ab2a555150abbbc6771dd5bafcb2` is 74 insertions and 11 deletions in the one file, and `cmp` of the 382-line prefix and the 13-line `finally` tail against the base tree `30f48b23cf66b35456f01c1b796f5c0822a8ae2f` reports both identical. Evidence inspected, not rerun: `/private/tmp/F265-claude-ac29-browser/results-run5.json` and `waveform-run5.log`, own exit 0 on the matched viewer.
+
+## Pass 3 findings, disposition
+
+N1, the per-lane brown rule: one `zeroRows` set at 496 collects every visible lane's zero rows at 533 to 534, the red deletion runs once over it at 549, and the observability rule tests the same set at 567. The two rules now describe the same strokes. Run 5's red row counts and brown sets for every pre-existing case equal run 4's, 88, 88, 68, 64, 56, 68, 32 and 0, so the restructure is invariant on the tables the earlier passes verified. Closed.
+
+N2, the scheme designator: `99OCELLI` at 421 with the PS3.3 section 8.2 reason in the comment at 415. Closed.
+
+N3, the unasserted time grid: `timeStart === 0` is in the offset wait at 895 and in every later wait at 916, 925 and 942. Closed.
+
+## The two combinations, checked against the plan
+
+Record switch with the offset live, 905 to 931. Fixture (b) is loaded while fixture (a) holds offset -20, the wait requires offset 0, scale 1 and `timeStart` 0, and the column is compared to fixture (b)'s own offset 0 golds and classified. Returning to fixture (a) without a reset, the column is compared to its clean scale 1 golds. Run 5 reads 68 red rows and fixture (b)'s brown rows and lattice for the switch and 88 for the return. This observes `page.html:5583`'s `defaultWaveformView(record.header)` per install, the lifecycle I challenged in pass 3, in both directions.
+
+Scale 2 at offset -20, 936 to 960. I recomputed the case from the plan's two sentences, the baseline `laneBottom + ownMin * base - offset` unmoved by the scale and the pitches and trace y multiplied by it. V1 zero line 110, lines 14 to 134 every 24, its one major at 110 under the brown stroke, trace 50. V2 zero line 308, lines 164 to 284, major at 188, trace 248. P1 zero line 470, one line at 350, trace 440. R1 zero line 560, lines 456 to 600 every 8, majors 480, 520, 560 and 600, trace 520, which sits on the 520 major and excludes it, with 560 brown and 600 the bottom edge. Brown rows 109, 110, 307, 308, 469, 470, 559 and 560, red set 57 rows, observable majors V2 at 188 and R1 at 480. Run 5 observed exactly these, `redRowCount` 57, the same brown rows as the offset case, and lattice sums 126 for the two majors and 62 for every minor. No line sits under another lane's zero rows in this case, so the shared set and the old per-lane rule agree here, as they do in every case the file drives.
+
+## N1. Two model self-checks at the scale and offset step read as product claims
+
+Lines 947 to 951. `assert.deepEqual(zoomOffsetGolds.lanes.map(l => l.baseline), offsetGolds.lanes.map(l => l.baseline), 'amplitude scale 2 does not relocate the offset zero lines')` compares two outputs of `gridGolds`, and the pitch table at 949 to 951 compares `gridGolds` to literals. Both pass on a blank canvas. The canvas observations at 953 and 954 carry both claims, the brown rows equal to the offset case's prove the zero lines unmoved and the red set at the 24 px lattice proves the pitches, so nothing is unverified. The hidden case labels its equivalent checks `model self-check` at 925 to 927 of pass 3's file, and these two should carry the same label so the evidence reader does not count them as observations.
+
+## N2. The brown expectation still tests only the lane's own trace
+
+Line 540. `brown.add` runs when the lane's own plateau is off its own zero line, so a trace from another lane crossing a zero line, which the plan's no-per-lane-clipping sentence permits and which the offset case shows happening for grid lines at R1's 456, would leave `#7f4c00` expected on rows the white stroke has mixed, and the brown `deepEqual` would fail spuriously. The analogous asymmetry for red rows is what pass 3's N1 repaired, and the trace rows are already collected globally in `traceRows`, so the fix is to test `traceRows` for the two zero rows after the loop instead of the own-lane comparison inside it. No fixture trips it, checked for the offset and scale-at-offset cases where traces leave their lanes, and it can only fail, never pass wrongly.
+
+## What holds
+
+Eleven findings over three passes are closed and the two combinations I named are driven. At laneH 150 and 200, under offset -20 and under scale 2 at that offset, every line class the canvas can show is observed and every exclusion is declared with its reason. The record switch observes a fresh view per record in both directions. The fixtures are conformant General ECG objects with both Type 1 elements, ascending tags and a 99-prefixed private scheme. The pre-existing assertions are untouched. The file can be merged into the composition as it stands, with the two nits carried as hygiene.

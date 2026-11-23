@@ -20,6 +20,7 @@ import type { PointerDispatchOptions } from "./pointer.js";
 import type { ResidentFrameRequest } from "./frame-cache.js";
 import type { SecondaryCaptureRequest } from "./secondary-capture.js";
 import type { KeyObjectRequest } from "./tid2010.js";
+import type { VideoSourceOptions, VideoDicomwebRequest } from "./video.js";
 
 const OPTION_TEXT_LIMIT = 64;
 
@@ -193,6 +194,42 @@ type MissingResidentFrame = Exclude<
 >;
 const residentFrameComplete: [MissingResidentFrame] extends [never] ? true : never = true;
 
+export const VIDEO_SOURCE_OPTION_KEYS = [
+  "canvas",
+  "moduleUrl",
+  "mpeg2ModuleUrl",
+  "stream",
+  "instance",
+  "dicomweb",
+  "worker",
+] as const satisfies readonly (keyof VideoSourceOptions)[];
+
+type MissingVideoSource = Exclude<
+  keyof VideoSourceOptions,
+  (typeof VIDEO_SOURCE_OPTION_KEYS)[number]
+>;
+const videoSourceComplete: [MissingVideoSource] extends [never] ? true : never = true;
+
+export const VIDEO_DICOMWEB_REQUEST_KEYS = [
+  "representation",
+  "studiesServiceUrl",
+  "wadoUriUrl",
+  "fetch",
+  "cache",
+  "studyUid",
+  "seriesUid",
+  "instanceUid",
+  "signal",
+] as const satisfies readonly (keyof VideoDicomwebRequest)[];
+
+type MissingVideoDicomwebRequest = Exclude<
+  keyof VideoDicomwebRequest,
+  (typeof VIDEO_DICOMWEB_REQUEST_KEYS)[number]
+>;
+const videoDicomwebRequestComplete: [MissingVideoDicomwebRequest] extends [never]
+  ? true
+  : never = true;
+
 /** True when every key list names every field of its type. */
 export const OPTION_LISTS_COMPLETE =
   dicomwebClientComplete &&
@@ -205,7 +242,9 @@ export const OPTION_LISTS_COMPLETE =
   keyObjectComplete &&
   secondaryCaptureComplete &&
   frameCommitComplete &&
-  residentFrameComplete;
+  residentFrameComplete &&
+  videoSourceComplete &&
+  videoDicomwebRequestComplete;
 
 /** Type name to the keys `refuseUnknownOptions` allows for that type. */
 export const OPTION_KEY_LISTS: Readonly<Record<string, readonly string[]>> = {
@@ -220,6 +259,8 @@ export const OPTION_KEY_LISTS: Readonly<Record<string, readonly string[]>> = {
   SecondaryCaptureRequest: SECONDARY_CAPTURE_REQUEST_KEYS,
   FrameCommitMeta: FRAME_COMMIT_META_KEYS,
   ResidentFrameRequest: RESIDENT_FRAME_REQUEST_KEYS,
+  VideoSourceOptions: VIDEO_SOURCE_OPTION_KEYS,
+  VideoDicomwebRequest: VIDEO_DICOMWEB_REQUEST_KEYS,
 };
 
 function shownKey(key: string | symbol): string {

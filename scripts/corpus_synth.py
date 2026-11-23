@@ -66,7 +66,10 @@ from pydicom.encaps import encapsulate
 from pydicom.uid import UID
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from corpus_check import (HEADER, MANIFEST,  # noqa: E402
+from video_synth import VIDEO_CASES, generate_corpus_clip  # noqa: E402
+import video_synth  # noqa: E402
+
+from corpus_check import (HEADER, MANIFEST, MONOCHROME_8_BIT,  # noqa: E402
                           corpus_dir, digest)
 
 # ---------------------------------------------------------------------------
@@ -1410,7 +1413,7 @@ BUILT_WITH = {
     "OpenJPEG (opj_compress CLI)": "2.5.4",
     "pyjpegls": "1.5.1",
     "DCMTK": "3.7.0",
-    "OpenJPH": "0.31.0",
+    "OpenJPH": "0.33.0",
     "imagecodecs": "2026.10.10",
     "libjxl (the library inside imagecodecs)": "0.12.0",
 }
@@ -1894,6 +1897,8 @@ def case_callables(out: Path) -> dict[str, Callable[[], None]]:
     so one story can add the five JPEG XL files without re-encoding the rest.
     """
     return {
+        **{Path(case["name"]).stem: (lambda case=case: case_video(out, case)) for case in VIDEO_CASES},
+        "video": lambda: [case_video(out, case) for case in VIDEO_CASES],
         "ct_signed_12in16_right":
             lambda: case_signed_12in16(out, 11, "ct_signed_12in16_right"),
         "ct_signed_12in16_left":
@@ -1939,14 +1944,96 @@ def require_encoders(tools: tuple[str, ...] =
                 f"OpenJPH and the OpenJPEG CLI, see corpus/README.md.")
 
 
+def write_video_instance(target: Path, stream: bytes, definition: dict) -> None:
+    """PS3.5 8.2.5/7/10/11. One stream, never one fragment per picture."""
+    ds = new_dataset(target.stem, "1.2.840.10008.5.1.4.1.1.77.1.4.1", "XC", definition["syntax"])
+    ds.Rows, ds.Columns = definition["height"], definition["width"]
+    ds.ImageType = ["DERIVED", "SECONDARY"]
+    ds.NumberOfFrames = str(definition["frames"])
+    # Both pixel-module facts come from the one source, video_synth's
+    # case_photometric. PS3.3 C.7.6.3.1.3 declares Planar Configuration only
+    # when Samples per Pixel is greater than 1, so the monochrome wrapper
+    # carries no such element.
+    photometric = video_synth.case_photometric(definition)
+    ds.SamplesPerPixel = 1 if photometric == "MONOCHROME2" else 3
+    ds.PhotometricInterpretation = photometric
+    if ds.SamplesPerPixel > 1:
+        ds.PlanarConfiguration = 0
+    ds.BitsAllocated = 16 if definition["depth"] == 10 else 8
+    ds.BitsStored = definition["depth"]
+    ds.HighBit = definition["depth"] - 1
+    ds.PixelRepresentation = 0
+    ds.FrameTime = format(1000 / definition["rate"], ".12g")
+    ds.FrameIncrementPointer = pydicom.tag.Tag(0x0018, 0x1063)
+    ds.CineRate = definition["rate"]
+    ds.LossyImageCompression = "01"
+    ds.LossyImageCompressionMethod = {"h264": "ISO_14496_10", "hevc": "ISO_23008_2", "mpeg2": "ISO_13818_2"}[definition["codec"]]
+    if definition["fragments"] == 1:
+        fragments = [even(stream)]
+    elif definition["fragments"] == 3 and len(stream) >= 6:
+        first, second = (len(stream) // 3) & ~1, (2 * len(stream) // 3) & ~1
+        fragments = [stream[:first], stream[first:second], even(stream[second:])]
+    else:
+        raise ValueError("unsupported video fragment count")
+    if not stream or any(not fragment or len(fragment) % 2 for fragment in fragments):
+        raise ValueError("empty or odd video fragment")
+    ds.PixelData = empty_table(fragments)
+    ds["PixelData"].VR = "OB"
+    ds["PixelData"].is_undefined_length = True
+    ds.add_new((0x7fe0, 0x0003), "UV", len(stream))
+    write(ds, target)
+
+
+def case_video(out: Path, definition: dict) -> None:
+    import json
+    clip = out / "video_streams" / (Path(definition["name"]).stem + ".bin")
+    gold = generate_corpus_clip(clip, definition)
+    target = out / "synthetic" / definition["name"]
+    write_video_instance(target, clip.read_bytes(), definition)
+    gold["part10_sha256"] = digest(target)
+    gold["case_definition_sha256"] = digest(Path(__file__).with_name("video_corpus_cases.json"))
+    gold["writer_sha256"] = digest(Path(__file__))
+    (clip.with_suffix(".gold.json")).write_text(json.dumps(gold, indent=2, sort_keys=True) + "\n")
+
+
+def video_class_token(case: dict) -> str:
+    """The tolerance-class token for the wrapper's declared photometric."""
+    return MONOCHROME_8_BIT if video_synth.case_photometric(case) == "MONOCHROME2" else "colour"
+
+
+def video_manifest_rows(out: Path) -> list[str]:
+    return ["\t".join(["synthetic/" + case["name"], "XC", case["syntax"],
+            f"synthetic, {video_class_token(case)}, video, {case['codec']}-{case['container']}-{case['depth']}bit" + (", iod-depth-conflict" if case["gaps"] else ""),
+            SYNTH_SOURCE, SYNTH_LICENCE, SYNTH_LICENCE_URL, digest(out / "synthetic" / case["name"]), ""])
+            for case in VIDEO_CASES]
+
+
+def write_benchmark_video(out: Path, workload: str) -> Path:
+    """Write the declared benchmark pool. Callers stage each chosen file alone."""
+    import json
+    target = out / "dicom" / f"video_{workload}.dcm"
+    permitted = {f"video_{name}.dcm" for name in video_synth.WORKLOADS}
+    if target.parent.exists() and any(path.name not in permitted or not path.is_file()
+                                      for path in target.parent.iterdir()):
+        raise ValueError("benchmark DICOM input directory is not isolated")
+    gold = video_synth.generate(out / "stream", workload)
+    definition = {**video_synth.WORKLOADS[workload], "codec": "h264", "depth": 8,
+                  "syntax": "1.2.840.10008.1.2.4.102", "fragments": 1}
+    write_video_instance(target, (out / "stream" / f"video_{workload}.mp4").read_bytes(), definition)
+    gold["dicom_sha256"] = digest(target)
+    (out / "stream" / f"video_{workload}_gold.json").write_text(json.dumps(gold, indent=2) + "\n")
+    return target
+
+
 def generate(out: Path) -> Path:
     """Write the whole synthetic layer under `out`, replacing what is there."""
     require_encoders()
     out = Path(out)
     for subdirectory in ("synthetic", "syntax"):
         shutil.rmtree(out / subdirectory, ignore_errors=True)
-    for build in case_callables(out).values():
-        build()
+    for name, build in case_callables(out).items():
+        if name != "video":
+            build()
     return out
 
 
@@ -2088,7 +2175,7 @@ def manifest_rows(out: Path) -> list[str]:
             row["category"], SYNTH_SOURCE, SYNTH_LICENCE, SYNTH_LICENCE_URL,
             digest(target), "",
         ]))
-    return lines
+    return lines + video_manifest_rows(out)
 
 
 def write_manifest(rows: list[str]) -> None:
@@ -2316,7 +2403,13 @@ def main() -> int:
                         help="print the names --case accepts")
     parser.add_argument("--comparison-colour", choices=tuple(COMPARISON_COLOUR_CASES),
                         help="write one controlled colour comparison dataset, requires --out")
+    parser.add_argument("--benchmark-video", choices=tuple(video_synth.WORKLOADS))
     args = parser.parse_args()
+    if args.benchmark_video:
+        if not args.out or any((args.case, args.manifest_rows, args.write_manifest, args.tool_versions, args.list_cases, args.comparison_colour)):
+            parser.error("--benchmark-video requires --out and no corpus mode")
+        print(write_benchmark_video(Path(args.out).expanduser(), args.benchmark_video))
+        return 0
     if args.comparison_colour:
         if (not args.out or args.case or args.manifest_rows or args.write_manifest or
                 args.tool_versions or args.list_cases):

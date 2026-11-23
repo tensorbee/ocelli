@@ -55,6 +55,19 @@ pub(crate) fn configured_main_policy(page: &str, origins: &[String]) -> String {
     policy
 }
 
+/// The policy for the two worker script responses, `/render-worker.js` and
+/// `/decode-worker.js`, served on those two responses only.
+///
+/// `'wasm-unsafe-eval'` is needed by the worker response alone, per F-228's
+/// measured evidence in `examples/viewer-react/csp-probe.mjs` that the
+/// worker's wasm compile obeys the worker response's policy, not the page's.
+/// The main page policy keeps no `'wasm-unsafe-eval'` and the page keeps no
+/// `worker-src` beyond `script-src`'s fallback. The page's own policy and its
+/// hashes are unchanged.
+pub(crate) fn worker_policy() -> &'static str {
+    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'"
+}
+
 fn push_hash(policy: &mut String, body: &str) {
     policy.push_str(" 'sha256-");
     policy.push_str(&sha256_base64(body.as_bytes()));

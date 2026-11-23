@@ -3,10 +3,13 @@
 //! The HLD does not give these formulas. The local rules for statistics and
 //! SUVbw are in `.claude/plans/F-075-design.md`. SUVlbm and SUVbsa follow
 //! `.claude/plans/F-195-design.md` and share this decay. SUV is a separate
-//! path and this module does not call the modality LUT. An empty sample list
-//! is degenerate. The standard deviation divides by the count. The area is
-//! the caller's number.
+//! path and this module does not call the modality LUT. An empty sample
+//! sequence is degenerate. The standard deviation divides by the count. The
+//! area is the caller's number.
+//!
 //! A histogram writes the caller's bins only after the samples validate.
+
+use core::borrow::Borrow;
 
 use glam::DVec2;
 
@@ -119,30 +122,70 @@ fn square_root(value: f64) -> f64 {
 
 /// Summarise finite samples.
 ///
+/// `samples` is any cloneable `IntoIterator` whose items borrow an `f64`:
+/// the existing borrowed dense slices and vectors, and the query path's
+/// filtered channel views promoted to `f64` on the fly. The input is
+/// replayed twice for the two passes, so a clone of it must yield the same
+/// immutable ordered values. A clone that carries its own independent
+/// cursor position is valid, including a clone taken mid-iteration: it
+/// replays the same remaining ordered sequence. The prohibited case is
+/// shared mutable traversal or decoder state behind the references, which
+/// cannot replay. The named borrowed instantiations clone without copying
+/// samples into a buffer: dense callers keep their borrows and promoted
+/// callers keep streaming, with no `Vec` per channel. The public bounds
+/// also admit owned inputs such as a `Vec<f64>`, whose clone does copy
+/// its samples, so the no-copy statement holds for the borrowed inputs
+/// named here, not for every type the bounds admit.
+///
+/// The arithmetic, its order and the refusals are the ones this function
+/// has always had. The sum starts from the first sample, not from a fold
+/// over an added zero. Extrema compare with `total_cmp`, so the two signs
+/// of zero are distinct and `-0.0` sorts below `0.0`. The count is counted
+/// as the samples stream and refuses a sequence longer than `u32::MAX`,
+/// which is the same [`GeomError::Frame`] the length conversion used to
+/// return. An empty sequence is still checked first and stays
+/// [`GeomError::Degenerate`].
+///
 /// # Errors
 ///
 /// [`GeomError::Degenerate`] when `samples` is empty.
-/// [`GeomError::Frame`] when a sample, the area, or a total is non-finite.
-pub fn roi_statistics(samples: &[f64], area: f64) -> Result<RoiStats, GeomError> {
-    let Some(first) = samples.first().copied() else {
+/// [`GeomError::Frame`] when a sample, the area, or a total is non-finite,
+/// or when there are more than `u32::MAX` samples.
+pub fn roi_statistics<I>(samples: I, area: f64) -> Result<RoiStats, GeomError>
+where
+    I: IntoIterator,
+    <I as IntoIterator>::Item: core::borrow::Borrow<f64>,
+    I: Clone,
+{
+    // The first pass consumes a clone. The caller's value is kept intact so
+    // the second pass replays it, which is the cloneable-replay contract.
+    let mut iter = samples.clone().into_iter();
+    // Empty is the one Degenerate refusal and stays ahead of everything.
+    let Some(first) = iter.next() else {
         return Err(GeomError::Degenerate);
     };
     if !area.is_finite() {
         return Err(GeomError::Frame);
     }
-    let Ok(count) = u32::try_from(samples.len()) else {
-        return Err(GeomError::Frame);
-    };
+    let first = *first.borrow();
     if !first.is_finite() {
         return Err(GeomError::Frame);
     }
     let mut sum = first;
     let mut min = first;
     let mut max = first;
-    for &sample in samples.iter().skip(1) {
+    // `usize` counting with a checked ceiling stands in for the old length
+    // conversion. Exceeding `u32::MAX` is Frame, as it always was.
+    let mut counted = 1_usize;
+    for sample in iter {
+        let sample = *sample.borrow();
         if !sample.is_finite() {
             return Err(GeomError::Frame);
         }
+        counted = match counted.checked_add(1) {
+            Some(next) if u32::try_from(next).is_ok() => next,
+            _ => return Err(GeomError::Frame),
+        };
         sum += sample;
         if sample.total_cmp(&min).is_lt() {
             min = sample;
@@ -151,10 +194,15 @@ pub fn roi_statistics(samples: &[f64], area: f64) -> Result<RoiStats, GeomError>
             max = sample;
         }
     }
+    let Ok(count) = u32::try_from(counted) else {
+        return Err(GeomError::Frame);
+    };
     let mean = sum / f64::from(count);
+    // The second pass replays the same immutable ordered values from the
+    // start. The accumulator still starts at zero, as it always has.
     let mut acc = 0.0;
-    for &sample in samples {
-        let delta = sample - mean;
+    for sample in samples {
+        let delta = *sample.borrow() - mean;
         acc += delta * delta;
     }
     let variance = acc / f64::from(count);

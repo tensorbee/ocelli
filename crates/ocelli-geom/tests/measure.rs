@@ -504,3 +504,204 @@ fn a_parameter_outside_the_segment_is_degenerate() {
         Err(GeomError::Degenerate)
     );
 }
+
+// F-263 phase 1, the closed spline rings. The golds are the design plan's
+// rational areas, `.claude/plans/F-263-design.md` P1-AC3 and P1-AC10 to
+// P1-AC12, recomputed by exact rational arithmetic over the transcribed
+// bases: the Catmull-Rom square's 21-chord polygon is exactly
+// 79671100/583443, the B-spline square's exactly 118523200/1750329 and the
+// Cardinal scale 1.0 square's exactly 220300/1323. Each acceptance row also
+// states the continuous rational, 410/3, 610/9 and 500/3, shown by hand:
+// the Catmull-Rom bulge outside each edge is the integral of
+// `(5t - 5t^2)(5 + 30t - 30t^2)` = 55/6, so 100 + 4 * 55/6 = 410/3. A
+// 21-chord polygon under-closes that continuous integral by the exact
+// chord truncations 66110/583443 = 0.11331012626769024, 110210/1750329 =
+// 0.062965305379731468 and 200/1323 = 0.15117157974300832, so the
+// continuous comparisons carry those deficits plus rounding slack, not
+// 1e-9. The discrete assertions use 1e-9 because the shoelace sum's
+// rounding stays far below it, and the last ulp depends on the sum's
+// order, which `float_cmp` forbids comparing exactly across implementations.
+mod f263_spline {
+    use ocelli_core::{Pt, World};
+    use ocelli_geom::{
+        GeomError, SPLINE_CHORDS, SplineType, closed_spline_ring, polygon_area, spline_point,
+    };
+
+    fn world(x: f64, y: f64) -> Pt<World> {
+        Pt::new(x, y, 0.0)
+    }
+
+    fn square() -> Vec<Pt<World>> {
+        // The plan's square, one turn counter-clockwise.
+        vec![
+            world(0.0, 0.0),
+            world(10.0, 0.0),
+            world(10.0, 10.0),
+            world(0.0, 10.0),
+        ]
+    }
+
+    #[test]
+    fn the_catmull_rom_square_has_84_vertices_and_the_rational_area() -> Result<(), GeomError> {
+        let ring = closed_spline_ring(&square(), SplineType::CatmullRom)?;
+        assert_eq!(ring.len(), 84, "21 chords per curve segment, 4 segments");
+        assert_eq!(SPLINE_CHORDS, 21);
+        // P1-AC3: the 21-chord polygon's exact rational area, recomputed
+        // by exact rational arithmetic over the plan's transcribed basis:
+        // 79671100/583443 = 136.55335654039897.
+        let area = polygon_area(&ring)?;
+        assert!(
+            (area - 136.55335654039897).abs() < 1e-9,
+            "area {area} against 79671100/583443"
+        );
+        // P1-AC3 also states the continuous 410/3, the hand integral of
+        // `(5t - 5t^2)(5 + 30t - 30t^2)` = 55/6 per edge over the square's
+        // 100. The 21-chord polygon under-closes that integral by exactly
+        // 66110/583443 = 0.11331012626769024, the chord truncation, so the
+        // polygon must sit strictly inside the continuous area and no
+        // further than that deficit plus the 1e-9 rounding slack.
+        assert!(
+            area < 410.0 / 3.0 && 410.0 / 3.0 - area < 66110.0 / 583443.0 + 1e-9,
+            "area {area} against the continuous 410/3 within the chord truncation 66110/583443"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_catmull_rom_ring_passes_through_the_control_points() -> Result<(), GeomError> {
+        let ring = closed_spline_ring(&square(), SplineType::CatmullRom)?;
+        // At t = 0 the basis puts weight 1 on p_i alone, so each segment's
+        // first vertex is that control point exactly.
+        let first = ring.first().ok_or(GeomError::Degenerate)?;
+        assert_eq!((first.x, first.y), (0.0, 0.0));
+        let second = ring.get(21).ok_or(GeomError::Degenerate)?;
+        assert_eq!((second.x, second.y), (10.0, 0.0));
+        let third = ring.get(42).ok_or(GeomError::Degenerate)?;
+        assert_eq!((third.x, third.y), (10.0, 10.0));
+        let fourth = ring.get(63).ok_or(GeomError::Degenerate)?;
+        assert_eq!((fourth.x, fourth.y), (0.0, 10.0));
+        Ok(())
+    }
+
+    #[test]
+    fn the_catmull_rom_bulge_is_outside_the_bottom_edge() -> Result<(), GeomError> {
+        let ring = closed_spline_ring(&square(), SplineType::CatmullRom)?;
+        // Segment 0 runs (0,0) to (10,0) with ghosts (0,10) before and
+        // (10,10) after. The plan's P1-AC3 bulge integral names the closed
+        // forms y = -(5t - 5t^2) and dx/dt = 5 + 30t - 30t^2, whose x is
+        // 5t + 15t^2 - 10t^3, the bulge below the edge, which is why the
+        // ring area exceeds the square's 100. The vertices sit at
+        // t = k/21 and 21 is odd, so none sits at t = 1/2: the closest
+        // pair are ring[10] and ring[11] at t = 10/21 and 11/21. Hand
+        // evaluation at t = 10/21: x = 5(10/21) + 15(10/21)^2
+        // - 10(10/21)^3 = 43550/9261 and y = -(5(10/21) - 5(10/21)^2)
+        // = -550/441, below the edge.
+        let mid = ring.get(10).ok_or(GeomError::Degenerate)?;
+        assert!((mid.x - 43550.0 / 9261.0).abs() < 1e-12, "x {}", mid.x);
+        assert!((mid.y + 550.0 / 441.0).abs() < 1e-12, "y {}", mid.y);
+        // At t = 1/2 the same closed forms give x = 2.5 + 3.75 - 1.25 = 5
+        // and y = -(2.5 - 1.25) = -1.25, evaluated through `spline_point`
+        // on the segment's own four points, ghost first.
+        let segment = [
+            world(0.0, 10.0),
+            world(0.0, 0.0),
+            world(10.0, 0.0),
+            world(10.0, 10.0),
+        ];
+        let half = spline_point(&segment, 1, 0.5)?;
+        assert!((half.x - 5.0).abs() < 1e-12, "x {}", half.x);
+        assert!((half.y + 1.25).abs() < 1e-12, "y {}", half.y);
+        Ok(())
+    }
+
+    #[test]
+    fn the_linear_ring_is_the_control_polygon() -> Result<(), GeomError> {
+        let ring = closed_spline_ring(&square(), SplineType::Linear)?;
+        // P1-AC10: LinearSpline.js fixes resolution 0 and scale 0, so the
+        // ring is the 4 control points and the area is exactly 100.
+        assert_eq!(ring.len(), 4);
+        let area = polygon_area(&ring)?;
+        assert!((area - 100.0).abs() < 1e-12, "area {area}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_bspline_square_has_84_vertices_and_the_rational_area() -> Result<(), GeomError> {
+        let ring = closed_spline_ring(&square(), SplineType::BSpline)?;
+        assert_eq!(ring.len(), 84);
+        // P1-AC11: the 21-chord polygon's exact rational area,
+        // 118523200/1750329 = 67.71481247239805, against the continuous
+        // 610/9 = 67.77777777777778. The polygon under-closes the
+        // continuous area by exactly 110210/1750329 =
+        // 0.062965305379731468, the chord truncation, so it must sit
+        // strictly inside 610/9 and no further than that deficit plus the
+        // 1e-9 rounding slack.
+        let area = polygon_area(&ring)?;
+        assert!(
+            (area - 67.71481247239805).abs() < 1e-9,
+            "area {area} against 118523200/1750329"
+        );
+        assert!(
+            area < 610.0 / 9.0 && 610.0 / 9.0 - area < 110210.0 / 1750329.0 + 1e-9,
+            "area {area} against the continuous 610/9 within the chord truncation 110210/1750329"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_cardinal_square_at_scale_one_has_the_rational_area() -> Result<(), GeomError> {
+        let ring = closed_spline_ring(&square(), SplineType::Cardinal(1.0))?;
+        assert_eq!(ring.len(), 84);
+        // P1-AC12: the 21-chord polygon's exact rational area,
+        // 220300/1323 = 166.51549508692366, against the continuous
+        // 500/3 = 166.66666666666666, computed by exact rational
+        // arithmetic this session. The polygon under-closes the continuous
+        // area by exactly 200/1323 = 0.15117157974300832, the chord
+        // truncation, so it must sit strictly inside 500/3 and no further
+        // than that deficit plus the 1e-9 rounding slack.
+        let area = polygon_area(&ring)?;
+        assert!(
+            (area - 166.51549508692366).abs() < 1e-9,
+            "area {area} against 220300/1323"
+        );
+        assert!(
+            area < 500.0 / 3.0 && 500.0 / 3.0 - area < 200.0 / 1323.0 + 1e-9,
+            "area {area} against the continuous 500/3 within the chord truncation 200/1323"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cardinal_scale_one_starts_on_the_control_point() -> Result<(), GeomError> {
+        let ring = closed_spline_ring(&square(), SplineType::Cardinal(1.0))?;
+        // At t = 0 the scale-1 Cardinal weights are (0, 1, 0, 0), so the
+        // first vertex is the control point exactly, unlike the B-spline,
+        // whose t = 0 weights (1/6, 4/6, 1/6, 0) pull it inside.
+        let first = ring.first().ok_or(GeomError::Degenerate)?;
+        assert_eq!((first.x, first.y), (0.0, 0.0));
+        let bspline = closed_spline_ring(&square(), SplineType::BSpline)?;
+        // (1/6)*0 + (4/6)*0 + (1/6)*10 + 0*10 over x, and the same over y
+        // with the ghost (0,10): (10/6, 10/6).
+        let first = bspline.first().ok_or(GeomError::Degenerate)?;
+        assert!((first.x - 10.0 / 6.0).abs() < 1e-12, "x {}", first.x);
+        assert!((first.y - 10.0 / 6.0).abs() < 1e-12, "y {}", first.y);
+        Ok(())
+    }
+
+    #[test]
+    fn fewer_than_three_control_points_refuse() {
+        let two = [world(0.0, 0.0), world(10.0, 0.0)];
+        assert_eq!(
+            closed_spline_ring(&two, SplineType::CatmullRom),
+            Err(ocelli_geom::GeomError::Degenerate)
+        );
+    }
+
+    #[test]
+    fn a_non_finite_cardinal_scale_refuses() {
+        assert_eq!(
+            closed_spline_ring(&square(), SplineType::Cardinal(f64::NAN)),
+            Err(ocelli_geom::GeomError::Frame)
+        );
+    }
+}

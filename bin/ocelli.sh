@@ -57,7 +57,7 @@ USAGE
 GATES=(
   "fmt|no|cargo fmt --all --check"
   "clippy|no|cargo clippy --workspace --all-targets -- -D warnings"
-  "test|no|cargo test --workspace"
+  "test|no|cargo test --workspace, beside it the video-worker and mpeg2-worker suites of ocelli-wasm (F-242)"
   "vendor-tests|no|both vendored crates' library tests, offline and locked (F-239, D-31)"
   "bindgen|no|wasm-bindgen confined to ocelli-wasm (HLD 15.3, decision D2)"
   "unsafe|no|no unsafe outside the two permitted files (HLD 27.2 R5)"
@@ -67,7 +67,7 @@ GATES=(
   "errors|no|error codes agree across Rust, TypeScript and the registry (HLD 23)"
   "panic|no|the wasm panic record survives the trap and needs no export (HLD 23)"
   "bench|no|the benchmark harness's registry, refusals and pins (E1.6, HLD 26)"
-  "viewer-browser|no|the folder viewer in headless Chromium: aspect.mjs, readout.mjs, link.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, conformance.mjs, colour.mjs, auto.mjs, dicomweb.mjs, one-to-one.mjs, preferences.mjs and launcher.mjs (F-208, F-209, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205)"
+  "viewer-browser|no|the folder viewer in headless Chromium: aspect.mjs, readout.mjs, link.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, marks-tools.mjs, conformance.mjs, colour.mjs, overlays.mjs, auto.mjs, histogram.mjs, dicomweb.mjs, one-to-one.mjs, preferences.mjs, window-link.mjs, waveform.mjs, waveform-refusals.mjs, waveform-readouts.mjs, waveform-decimation.mjs, remote-display.mjs, worker.mjs, remote-waveform.mjs at DPR1/2, waveform-boundary.mjs, waveform-geometry.mjs, waveform-painters.mjs, waveform-lifecycle.mjs, metadata.mjs, compare.mjs and launcher.mjs (F-208, F-209, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205, F-202, F-265, F-248, F-263, F-247, F-280, F-249, F-250)"
   "provenance|no|source-provenance policy, read-blocked projects (HLD C.2.1)"
   "licences|no|one allowlist over Rust, npm and Python manifests"
   "licences-wheels|no|installed Python wheels and the libraries they bundle"
@@ -78,7 +78,7 @@ GATES=(
   "skills|no|Codex and OpenCode adapters match canonical sources and marked examples run"
   "lint|no|eslint, including the cached-wasm-view ban (HLD 17.2)"
   "types|no|tsc --build across the TypeScript workspaces"
-  "wasm|no|wasm-pack build, the decode split and the size budget (E1.2, F-110)"
+  "wasm|no|wasm-pack build, the decode split, the video and mpeg2 modules and their wasm32 lints, and the size budget (E1.2, F-110, F-241, F-242)"
   "native|no|the cross-target build proof and per-target features (E1.7, HLD 4)"
   "device|no|only ocelli-render creates a GPU device (E1.8, HLD 31)"
   "packages|no|npm tarball contents, exports, a consumer install (E1.3), and the viewer build with the wasm pkg absent and with a stand-in pkg"
@@ -176,6 +176,14 @@ run_gate() {
     # it. All CPU-only. The instrument's own measurement still runs
     # separately on the developer host; a gate run is not a measurement.
     test)        cargo test --workspace &&
+                 # F-242, review pass 2 S5. The workspace suite above runs
+                 # default features, and `mod video` compiles only under
+                 # video-worker, so the two video builds' own suites run
+                 # here beside it. The mpeg2-worker arm is the build the
+                 # colour rule at open, the shuffled presentation order
+                 # and the shell UID list tests declare.
+                 cargo test -p ocelli-wasm --no-default-features --features video-worker &&
+                 cargo test -p ocelli-wasm --no-default-features --features mpeg2-worker &&
                  cargo clippy -p ocelli-pixel --features icc-instrument --all-targets -- -D warnings &&
                  cargo test -p ocelli-pixel --features icc-instrument &&
                  cargo test -p ocelli-pixel --features icc-instrument --example verify_icc_inverse ;;
@@ -312,6 +320,17 @@ run_gate() {
                    echo "Run: (cd tools/bench && npm ci && npx playwright install chromium)" >&2
                    return 1
                  fi
+                 if [ ! -x node_modules/.bin/tsc ]; then
+                   echo "The root workspace TypeScript compiler is not installed." >&2
+                   echo "Run: npm ci" >&2
+                   return 1
+                 fi
+                 # These normal-worker consumers use the current tree's Core
+                 # leaf modules and both release WASM builds. A missing asset
+                 # is an error, never an optional browser skip.
+                 "$0" wasm &&
+                 "$0" wasm-decode &&
+                 npm run build --workspace @ocelli/core &&
                  node examples/folder-viewer/tests/browser/aspect.mjs &&
                  node examples/folder-viewer/tests/browser/readout.mjs &&
                  node examples/folder-viewer/tests/browser/link.mjs &&
@@ -320,12 +339,35 @@ run_gate() {
                  node examples/folder-viewer/tests/browser/corners.mjs &&
                  node examples/folder-viewer/tests/browser/changed.mjs &&
                  node examples/folder-viewer/tests/browser/marks.mjs &&
+                 node examples/folder-viewer/tests/browser/marks-tools.mjs &&
                  node examples/folder-viewer/tests/browser/conformance.mjs &&
                  node examples/folder-viewer/tests/browser/colour.mjs &&
+                 node examples/folder-viewer/tests/browser/overlays.mjs &&
                  node examples/folder-viewer/tests/browser/auto.mjs &&
+                 node examples/folder-viewer/tests/browser/histogram.mjs &&
                  node examples/folder-viewer/tests/browser/dicomweb.mjs &&
                  node examples/folder-viewer/tests/browser/one-to-one.mjs &&
                  node examples/folder-viewer/tests/browser/preferences.mjs &&
+                 viewer_browser_binary="$(node --input-type=module -e '
+                   import { ensureViewerBinary } from "./tools/bench/src/viewer_work.mjs";
+                   process.stdout.write(await ensureViewerBinary("release", true));
+                 ')" &&
+                 node examples/folder-viewer/tests/browser/window-link.mjs &&
+                 node examples/folder-viewer/tests/browser/window-link.mjs --browser --viewer "$viewer_browser_binary" &&
+                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform.mjs &&
+                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-refusals.mjs &&
+                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-readouts.mjs &&
+                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-decimation.mjs &&
+                 F202_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/remote-display.mjs &&
+                 F202_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/worker.mjs &&
+                 F265_VIEWER_BINARY="$viewer_browser_binary" F265_DPR=1 node examples/folder-viewer/tests/browser/remote-waveform.mjs &&
+                 F265_VIEWER_BINARY="$viewer_browser_binary" F265_DPR=2 node examples/folder-viewer/tests/browser/remote-waveform.mjs &&
+                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-boundary.mjs &&
+                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-geometry.mjs &&
+                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-painters.mjs &&
+                 F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-lifecycle.mjs &&
+                 node examples/folder-viewer/tests/browser/metadata.mjs &&
+                 node examples/folder-viewer/tests/browser/compare.mjs &&
                  node examples/folder-viewer/tests/browser/launcher.mjs ;;
     bench)       python3 scripts/bench_check.py &&
                  python3 -m unittest discover -s scripts/tests \
@@ -351,6 +393,15 @@ run_gate() {
                    tools/bench/tests/comparison_run_test.mjs \
                    tools/bench/tests/comparison_sampler_context_test.mjs \
                    tools/bench/tests/comparison_colour_test.mjs \
+                   tools/bench/tests/video_playback_metrics_test.mjs \
+                   tools/bench/tests/video_playback_rss_test.mjs \
+                   tools/bench/tests/video_playback_fixture_test.mjs \
+                   tools/bench/tests/video_playback_page_test.mjs \
+                   tools/bench/tests/video_playback_decode_test.mjs \
+                   tools/bench/tests/video_playback_runner_test.mjs \
+                   tools/bench/tests/video_playback_composition_test.mjs \
+                   tools/bench/tests/comparison_video_test.mjs \
+                   tools/bench/tests/comparison_video_reference_bundle_test.mjs \
                    tools/bench/tests/export_active_window_check_test.mjs ;;
     provenance)  python3 scripts/source_provenance_check.py &&
                  python3 -B -m unittest discover -s scripts/tests \
@@ -384,13 +435,33 @@ run_gate() {
     #
     # Chained on `&&` for the reason the backlog arm gives.
     # F-110. The graph check is first so a decode build that still links
-    # Naga fails before either release link. The two packs are serial.
+    # Naga fails before either release link. The four packs are serial.
+    #
+    # F-241, the phase 2 pass 2 ruling R9. The gate lints what ships: the
+    # video module's own build, wasm32 with the video-worker feature and
+    # the unstable-apis cfg its arm sets, because no host lint compiles the
+    # web-sys glue. `--no-deps` keeps the lint to ocelli-wasm, so the
+    # pre-existing wasm32 `needless_return` in ocelli-render's tier_b.rs
+    # stays outside this line. F-242's mpeg2 module ships its own web-sys
+    # glue behind `mpeg2-worker`, so the gate lints that build the same way.
     wasm)        python3 scripts/decode_graph_check.py &&
                  "$0" wasm &&
                  "$0" wasm-decode &&
+                 "$0" wasm-video &&
+                 "$0" wasm-mpeg2 &&
+                 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg web_sys_unstable_apis" \
+                   cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
+                   --no-default-features --features video-worker --no-deps \
+                   -- -D warnings &&
+                 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg web_sys_unstable_apis" \
+                   cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
+                   --no-default-features --features mpeg2-worker --no-deps \
+                   -- -D warnings &&
                  python3 scripts/pin_and_size_check.py --with-size &&
                  python3 -B -m unittest discover -s scripts/tests \
-                   -p test_pin_and_size_check.py ;;
+                   -p test_pin_and_size_check.py &&
+                 python3 -B -m unittest discover -s scripts/tests \
+                   -p test_decode_graph_check.py ;;
     # The unit suite travels with the gate whose arm runs the check, the
     # same pattern as test_bench_check.py in `bench` and
     # test_pin_and_size_check.py in `wasm`. Chained on `&&` for the reason
@@ -751,6 +822,62 @@ case "$command" in
     wasm_remap_config || exit 1
     wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-decode -- \
       --no-default-features --features decode-worker --config "$WASM_REMAP"
+    ;;
+
+  wasm-video)
+    command -v wasm-pack >/dev/null || {
+      echo "wasm-pack is not installed. See docs/DEVELOPER_SETUP.md" >&2
+      exit 1
+    }
+    # F-241, AC21's third module. The video worker is loaded only when a
+    # video is opened. It is the render surface beside the decoder, so the
+    # feature implies render-worker, and its size budget is recorded in
+    # ci/wasm-video-size.json from its first measurement. Release, same
+    # profile.
+    #
+    # F-241, the phase 2 review's ruling. The WebCodecs bindings the bridge
+    # names sit behind the `web_sys_unstable_apis` cfg in web-sys, and that
+    # cfg must be set when web-sys itself compiles, which no build script
+    # can do for a dependency. The flag is a target rustflag on this build
+    # only, the way F-233 scopes its SIMD flags, so the render and decode
+    # modules compile exactly as at base and no crate outside web-sys
+    # changes what it compiles.
+    #
+    # F-281. The same shared remap composition the render and decode callers
+    # use: the helper validates the environment, the target rustflag env keeps
+    # the WebCodecs cfg scoped to this one build, and the config array rides
+    # wasm-pack's own Cargo `--` after the feature selection, so the env form
+    # and the config array merge rather than replace each other.
+    wasm_remap_config || exit 1
+    CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg web_sys_unstable_apis" \
+      wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-video -- \
+      --no-default-features --features video-worker --config "$WASM_REMAP"
+    ;;
+
+  wasm-mpeg2)
+    command -v wasm-pack >/dev/null || {
+      echo "wasm-pack is not installed. See docs/DEVELOPER_SETUP.md" >&2
+      exit 1
+    }
+    # F-242, the operator decision of 2026-11-22. The 7d probe linked the
+    # Rust MPEG-2 decoder into the video module and the combined build
+    # measured 3,155,038 bytes, a 64,076 byte overrun of the video record's
+    # 3,090,962 byte ceiling, so the decoder moves to this fourth module,
+    # loaded only when an MPEG-2 source is opened. The feature implies
+    # video-worker, so the module is the video build plus the decoder, and
+    # the plain video build refuses MPEG-2 by name with code 3, keeping
+    # pkg-video's recorded bytes. Size budget recorded in
+    # ci/wasm-mpeg2-size.json from its first measurement. Release, same
+    # profile.
+    #
+    # The wasm-video rulings carry over unchanged: the same shared remap
+    # composition, and the WebCodecs target rustflag scoped to this one
+    # build, because the bindings ride video-worker, which mpeg2-worker
+    # implies.
+    wasm_remap_config || exit 1
+    CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg web_sys_unstable_apis" \
+      wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-mpeg2 -- \
+      --no-default-features --features mpeg2-worker --config "$WASM_REMAP"
     ;;
 
   native)

@@ -5,15 +5,178 @@
 **Sprint**: S48
 **Estimate**: 3w, provisional scheduling estimate, re-estimate if the bounded display path exceeds it.
 
+## Lead amendment after the design re-review, 2026-11-20
+
+The independent re-review of both staged plans returned verdict F-246 D1 S2
+N1 in its first pass and F-246 D1 S2 N4 in its second, which confirms the
+replacement fixture's arithmetic as settled. This amendment applies the
+findings of both passes as a lead amendment the process allows. It changes no approved decision and no tolerance. Completion,
+implementation and merging stay blocked. Where an earlier sentence is
+superseded, this amendment names it and the earlier text stays.
+
+### D1, the noninteger LUT-order fixture, replaced
+
+Superseded: the paragraph after the acceptance inventory that begins "The
+additional fixture uses stored values [[0,1],[2,5]]", through its sentence
+"Use this row through the actual native and remote display consumers."
+
+The rule the review states: for each named consumer, the quantizer that
+consumer applies, and inputs whose correct-order and wrong-order values land
+on distinct bytes under that quantizer. The two consumers on composition
+82d5cfa7 quantize Grey differently. The native preview rounds once through
+`display_index(display, 255)` (`display_byte`, `preview.rs:1709`, rule at
+`colour.rs:519`), half up. The remote `CpuRaster` with the Grey preset and a
+LINEAR window over output 0..255 takes `linear_byte_ramp` (`colour.rs:433`,
+selected at `cpu.rs:763` and `cpu.rs:796`) through `preset_index`
+(`colour.rs:425`) to `reference_ramp_index` (`colour.rs:449`), the pinned
+1024-bin ramp: coordinate `display / 255` clamped to half a bin, bin
+`floor(coordinate * 1024)`, byte `round_half_even(bin / 1023 * 255)`.
+
+The old inputs fail the rule on the ramp consumer. Their correct blend
+4335/32 = 135.46875 and their corners-rounded-first blend 1085/8 = 135.625
+both fall in ramp bin 544 (coordinates 0.53125 and 0.53186), byte 136 under
+both, so the row could not reject blending pre-rounded bytes on exactly the
+consumer where the ramp applies, and a test asserting 135 there would fail a
+correct implementation.
+
+The replacement keeps every structural choice and changes only the stored
+values and the window centre: stored [[0,3],[2,4]], rescale 1/0, LINEAR
+centre 2.75 width 4, output 0..255, Grey, no invert and no mask. The weights
+at index (.25, .75), target 4x4 pixel (1, 2), stay the AC2 weights
+(.1875,.0625,.5625,.1875).
+
+PS3.3 C.11.2.1.2 gives c' = 2.25, w' = 3, lower 0.75 and upper 3.75. The
+corner display values are f(0) = 0 by the ymin branch, f(3) = 191.25,
+f(2) = 106.25 and f(4) = 255 by the ymax branch, saturating both ends as
+before. Exact rational arithmetic per order:
+
+- Correct, window each corner then blend once:
+  0.0625 * 191.25 + 0.5625 * 106.25 + 0.1875 * 255 = 3825/32 = 119.53125.
+- Corners rounded to bytes first, then blended:
+  0.0625 * 191 + 0.5625 * 106 + 0.1875 * 255 = 955/8 = 119.375.
+- Stored values blended first, then windowed: the stored blend is
+  33/16 = 2.0625, and ((2.0625 - 2.25) / 3 + 0.5) * 255 = 1785/16 = 111.5625.
+- Nearest at that point selects stored 2, display value 106.25.
+
+Every value is dyadic and every per-operation binary32 evaluation in the
+tree's own operation order (`apply_window`, `lut.rs:798`, `blend_points`,
+`interpolation.rs:214`) returns the identical value, checked this session
+with exact f32 emulation, without a new tolerance.
+
+Both consumers' bytes, recomputed by exact arithmetic:
+
+| Order | Value | Native rounding | Native byte | Ramp coordinate | Ramp bin | Ramp byte |
+|-------|-------|------------|-------------|-----------------|---------|-----------|
+| Correct | 119.53125 | floor(120.03125) | 120 | 0.46875 exactly | 480 | 120 |
+| Corners-first | 119.375 | floor(119.875) | 119 | 0.468137 | 479 | 119 |
+| Stored-first | 111.5625 | floor(112.0625) | 112 | 0.4375 exactly | 448 | 112 |
+| Nearest | 106.25 | floor(106.75) | 106 | 0.416667 | 426 | 106 |
+
+The correct order and the corners-first wrong order straddle the half-integer
+119.5 and the ramp bin boundary 480 * 255 / 1024 = 119.53125, which the
+correct value sits on exactly, so both consumers separate them: native 120
+against 119, ramp 120 against 119. The stored-first wrong order draws 112 on
+both consumers and Nearest draws 106 on both. The corner bytes agree between
+the two quantizers, 0, 191, 106 and 255, so the corners-first blend is one
+number and the row needs no per-consumer split: 191.25 rounds to 191 under
+`display_index` through floor(191.75) and under the ramp through coordinate
+0.75 exactly, bin 768, byte round of 191.427, and 106.25 rounds to 106 under
+both through bin 426 and byte round of 106.203. The ramp's round-half-even
+byte rule meets no exact tie at any value in the table, so the half-even and
+half-up readings agree everywhere here. One sensitivity to name when the
+test is written: the correct value's ramp coordinate times 1024 is exactly
+480.0, the lower edge of bin 480, so an implementation that accumulates the
+blend in a different order and loses one ulp reads bin 479 and byte 119,
+the same byte as the corners-first wrong order. The assertion pins the
+tree's own operation order, which the amendment paragraph above already
+fixes. Mutation of a weight, origin, row
+stride, mode invalidation and late-response guard keeps failing the
+intended semantic assertion, unchanged from the superseded paragraph.
+
+### S, the browser suites that exist
+
+Superseded: the `worker.mjs` names in the write set ("browser/
+interpolation.mjs, worker.mjs, readout.mjs, preferences.mjs, aspect.mjs"),
+in AC9's observation cell and in the Tests table's browser row. F-202's
+composed landing built no `worker.mjs` suite. The suites that exist are
+`tests/browser/remote-display.mjs`, `src/render-worker.test.ts`,
+`src/decode-worker.test.ts` and `src/page-remote.test.ts`, and each
+control's row belongs in the one that already owns its layer:
+
+- AC9's remote selection lifecycle, choose Linear after a settled Nearest,
+  next frame publishes changed pixels, identical repeat does not republish,
+  observed through generations, events and the canvas, extends
+  `tests/browser/remote-display.mjs`, which already drives the real decode
+  worker, render worker and canvas in the pinned browser. That is the
+  observation AC9 names.
+- The `commands` envelope's `interpolation` and `interpolationGeneration`
+  fields, their validation and the mode-only empty batch are pinned in
+  `src/render-worker.test.ts`, where F-202's `commands` envelope and worker
+  field rules are unit tested.
+- The page's interpolation generation paired with F-202's remote source
+  generation, and the generation-tagged error restore, are pinned in
+  `src/page-remote.test.ts`, which holds the page's remote-section tests.
+- The write set entry for `src/decode-worker.test.ts` is dropped. It
+  carries no F-246 control, because this story changes no decode-side
+  message or field, and a write set names files the story writes.
+
+The Tests table's browser row reads "interpolation.mjs and
+remote-display.mjs" on the same reasoning: the new local suite covers the
+selector and per-viewport rows, and F-202's existing remote suite covers
+AC9.
+
+### S, the correction section's evidence path
+
+Superseded: the sentence in "Coordinator fixture arithmetic correction,
+2026-11-18" that cites `/private/tmp/F246-F247-independent-mask-fixture`,
+and this amendment's earlier citation of
+`.claude/reviews/F-246-design-codex-pass-3.md` for the same evidence, which
+re-review pass 2 found misattributed: that review examined the
+pre-correction plan and recomputed the superseded `[[0,1],[2,5]]` fixture,
+the very paragraph this amendment supersedes as non-discriminating, so it
+holds no arithmetic for the 2026-11-18 LINEAR_EXACT correction. The
+correction's evidence is the staged reviews
+`.claude/reviews/F-246-F-247-mask-fixture-arithmetic-codex-pass-1.md` and
+`.claude/reviews/F-246-F-247-mask-fixture-arithmetic-codex-pass-2.md`,
+whose reviewers recomputed the corrected fixture's exact fractions and
+elementary binary32 operations. Both are staged in the canonical sprint
+index, pass-1 listed in its tree 5d0480c2 and pass-2 present as blob
+de718ee3 in the repository's objects, and they are carried into the
+composition by the coordinator.
+
+### N, the packed discriminants verified
+
+The sentence "Keep the eleven packed discriminants and Rust parser
+unchanged" holds on this tree. `PackedCommand` declares eleven kinds, Fit
+through Scroll (`packages/core/src/commands.ts:23`), and the parser matches
+`KIND_FIT` 1 through `KIND_SCROLL` 11
+(`crates/ocelli-viewport/src/boundary.rs:25` to `:45`, decoded at
+`crates/ocelli-viewport/src/commands.rs:718`). Nothing is struck.
+
+## Coordinator fixture arithmetic correction, 2026-11-18
+
+The shared mask fixture uses LINEAR_EXACT centre 127.5 width 255 over output
+0 to 255. PS3.3 C.11.2.1.3.2 then maps stored 0 to 0 and stored 128 to 128 before
+quantization. The previous centre 128 width 256 mapped 128 to 127.5, so the
+masked half blend was 191.25 and the Grey result 191, not 192. Rounding that
+visible texel early would instead produce 192, rewarding the wrong order.
+The corrected identity gives 191.5 and Grey 192, preserving the intended
+fixture. The separate LINEAR 40/400 and user-invert controls stay unchanged.
+Exact rational and independently stepped IEEE32 checks are at
+`/private/tmp/F246-F247-independent-mask-fixture`. This factual correction
+changes no tolerance or feature policy. Independent arithmetic review is
+required before implementing either affected fixture. No native sampling,
+browser acceptance or deferred performance observation is claimed here.
+
 ## Normative source, transcribed
 
-`docs/hld/05-rendering.md`, section7:
+`docs/hld/05-rendering.md`, section 7:
 
 ```text
 **Two capability tiers, one codebase.** Tier A is WebGPU: compute shaders, storage buffers, 3D textures to 2048. Tier B is WebGL2 through wgpu's downlevel profile: fragment shaders only, no compute, no storage buffers, a conservative 3D-texture floor of 256. Every feature declares the tier it needs; the tier resolves once at startup.
 ```
 
-`docs/hld/23-performance-rules.md`, section26:
+`docs/hld/23-performance-rules.md`, section 26:
 
 > No allocation in the render loop.
 > One queue.submit() per frame.
@@ -33,8 +196,8 @@ D-11 pins actual parity to cornerstone3D 5.8.2 rather than the nonexistent
 version in the imported appendix. D-07 and F-X005 permit honest CPU volume
 unavailability. User-facing delivery is in the single showcase viewer.
 
-`docs/hld/15-lut-chain.md`, section18.2, exact existing VOI formulas,
-and section18.3, its four required reference rows. Consumers reuse the one
+`docs/hld/15-lut-chain.md`, section 18.2, exact existing VOI formulas,
+and section 18.3, its four required reference rows. Consumers reuse the one
 LutChain and never recompute these in JavaScript.
 
 ```text
@@ -171,12 +334,12 @@ The native request rasterizes the whole unrotated image, never a cropped
 viewport. For target integer device coordinate (dx,dy), the source
 corner-origin coordinate is ((dx+0.5)*sourceWidth/targetWidth,
 (dy+0.5)*sourceHeight/targetHeight). Nearest passes that to texel_of.
-Linear subtracts0.5 on both axes before the existing kernel. Pan/crop,
+Linear subtracts 0.5 on both axes before the existing kernel. Pan/crop,
 rotation and flips are shell placement of that whole output, not additional
 native sampling inputs. Source dimensions remain unchanged.
 
 For fit/zoom, compute unrotated targetWidth/Height by rounding the desired
-picture extent times DPR, at least1, checked against the target cap. Lay
+picture extent times DPR, at least 1, checked against the target cap. Lay
 out the canvas at exactly targetWidth/DPR by targetHeight/DPR. Use those
 actual two axis scales in canvasPoint, annotation and reference-line
 placement rather than assuming the old scalar scale still describes the
@@ -185,7 +348,7 @@ Add independently derived anisotropic source-to-canvas and inverse cases.
 
 One-to-one requests the unrotated alongColumns/alongRows extent from the
 existing oneToOneExtents. The page copies that returned raster at integer
-indices with only90-degree permutations/flips into the aligned backing,
+indices with only 90-degree permutations/flips into the aligned backing,
 and places it at existing integer device ox/oy. Remove the legacy
 oneToOneSource nearest lookup for these replies. Pan changes placement,
 not sampling, and reuses the same target raster when its extent is stable.
@@ -240,8 +403,8 @@ second independent purpose while rendering this request. Map the two needed sour
 channel with the existing ColourWindow, then blend. Source-row cache validity
 includes held frame identity, frame index, selected window/invert/ICC and mask.
 All capacities remain charged by the existing workspace_bytes fields.
-With one-row bands the raw sum is at most48*65535=3,145,680 bytes. The
-previous-row portion is3*65535 Stored values, below the existing
+With one-row bands the raw sum is at most 48*65535=3,145,680 bytes. The
+previous-row portion is 3*65535 Stored values, below the existing
 N_MAX_PIXELS scratch allowance. ColourScratch's one-row capacities are
 no larger than its existing whole-row BAND_PIXELS reservation. Therefore
 this adds no separate retained allocation beyond the already simultaneously
@@ -285,26 +448,36 @@ with explicit tests for a newer intent racing an older failure.
 
 | ID | Trigger and expected behavior | Observation | Wrong implementation rejected | Stage / owner |
 |----|-------------------------------|-------------|-------------------------------|---------------|
-| AC1 | 2x2 display values [[0,100],[200,255]], target1x1. Linear blend138.75, final grey139, Nearest255 at the same geometric centre | Native fixture and real local browser canvas. Choose LINEAR_EXACT centre127.5 width255 with rescale1/0 for this display identity | CSS-only selector, blending pre-rounded bytes, wrong coordinate origin | implementation then integrated / GLM |
-| AC2 | At source index(.25,.75), weights(.1875,.0625,.5625,.1875), linear166.5625 before final quantization. Swapping axes gives116.5625 | Fixture and target4x4 pixel(1,2) on AC1 source | Centre-only test hides swapped axes | implementation / GLM |
-| AC3 | Unknownmode2, partial headers, duplicate mode and target overflow refuse before output/configuration changes, including after settlement | Route tests plus native and actual wasm valid/refused/valid retry | Same-mode idle bypasses validation or refusal remembers bad mode | implementation and integrated / GLM |
+| AC1 | 2x2 display values [[0,100],[200,255]], target 1x1. Linear blend 138.75, final grey 139, Nearest 255 at the same geometric centre | Native fixture and real local browser canvas. Choose LINEAR_EXACT centre 127.5 width 255 with rescale 1/0 for this display identity | CSS-only selector, blending pre-rounded bytes, wrong coordinate origin | implementation then integrated / GLM |
+| AC2 | At source index(.25,.75), weights(.1875,.0625,.5625,.1875), linear 166.5625 before final quantization. Swapping axes gives 116.5625 | Fixture and target 4x4 pixel(1,2) on AC1 source | Centre-only test hides swapped axes | implementation / GLM |
+| AC3 | Unknown mode 2, partial headers, duplicate mode and target overflow refuse before output/configuration changes, including after settlement | Route tests plus native and actual wasm valid/refused/valid retry | Same-mode idle bypasses validation or refusal remembers bad mode | implementation and integrated / GLM |
 | AC4 | Source larger than target, last centre with zero neighbour weight, fractional footprint outside image, negative/nonfinite mapped point | Shared kernel and both real consumers, opaque black for Outside, no clamping | Browser smoothing clamps an edge, downsampling is a stub | implementation / GLM |
 | AC5 | Switch modes on local RGB, palette and ICC data at a fractional scale, then window/invert | Independent hand-derived channel fixtures through map_band and final canvas, compare native and remote where F-202 supports that state | ICC or window twice, palette index interpolated before palette lookup | implementation and integrated / GLM |
 | AC6 | Two viewports use different modes through window, scroll, tile, fit, rotation, flip and linked zoom | Browser interpolation.mjs per-viewport pixels and selected values | Global mode or a link overwrites the target choice | integrated / GLM |
 | AC7 | Held Linear reply, then Nearest/frame/source/resize change, then release old reply | Match file id, frame and all display headers, count held request. Assert pixels, labels, source dimensions and selector follow newest result | Prefetch held instead of display, stale resize mutates the sink | integrated / GLM |
-| AC8 | One-to-one non-square pixels on DPR1 and2, Linear and Nearest produce their declared anisotropic column samples, marks/readout retain source coordinates | Real browser aligned output, independently calculated source point | Legacy JS nearest gather silently ignores Linear, target dimensions replace source | integrated / GLM |
+| AC8 | One-to-one non-square pixels on DPR 1 and 2, Linear and Nearest produce their declared anisotropic column samples, marks/readout retain source coordinates | Real browser aligned output, independently calculated source point | Legacy JS nearest gather silently ignores Linear, target dimensions replace source | integrated / GLM |
 | AC9 | F-202 remote monochrome and RGB: choose Linear after settled Nearest, next frame publishes changed pixels, identical repeat does not republish | Actual built wasm boundary/canvas and worker.mjs, inspect generation/events plus canvas | Export changes a field without invalidation or missing mono reservation causes Extent | integrated / GLM |
 | AC10 | Largest admitted source width and target product limit, over-limit refusal, failure during reservation, valid retry | Native capacity counters and peak memory through viewer.resident_memory, actual wasm allocation refusal | Full-frame display scratch growth or uncharged second preview | implementation and measured / GLM |
 | AC11 | Waveform/video/orthographic refusal, then supported image retry | Named UI refusal plus existing SecondInterpolant tests unchanged | Forced nearest presented as successful Linear | integrated / GLM |
-| AC12 | Explicit identity display fixture: LINEAR_EXACT centre128 width256, source0 and128, first hidden with mask255. At index0.5 blend191.5, grey192. This fixture does not use LINEAR40/400, whose unrounded centre is127.819548 and would blend191.409774, grey191. Stops mask retains own color. Invert control: LINEAR_EXACT centre64 width255, stored0 gives63.5, user invert gives191.5. At zero fraction Linear rounds192 while legacy native Nearest rounds64 then inverts to191. With mask128 beside that visible texel, final blend159.75 rounds160. Inverting the mask gives159.25, rounds159 | Hand-derived fixtures through native and remote consumers, update F-247's AC21 fixture definition to this identity case and retain the unrounded legacy-window case as a separate order discriminator | Blending rounded display bytes, inverting mask, colormapping mask or claiming the two legacy rounding orders commute | integrated / second lander |
+| AC12 | Explicit identity display fixture: LINEAR_EXACT centre 127.5 width 255, source 0 and 128, first hidden with mask 255. At index 0.5 blend 191.5, grey 192. This fixture does not use LINEAR 40/400, whose unrounded centre is 127.819548 and would blend 191.409774, grey 191. Stops mask retains own color. Invert control: LINEAR_EXACT centre 64 width 255, stored 0 gives 63.5, user invert gives 191.5. At zero fraction Linear rounds 192 while legacy native Nearest rounds 64 then inverts to 191. With mask 128 beside that visible texel, final blend 159.75 rounds 160. Inverting the mask gives 159.25, rounds 159 | Hand-derived fixtures through native and remote consumers, update F-247's AC21 fixture definition to this identity case and retain the unrounded legacy-window case as a separate order discriminator | Blending rounded display bytes, inverting mask, colormapping mask or claiming the two legacy rounding orders commute | integrated / second lander |
 | AC13 | Gate, docs and built caller describe actual availability | New suite registered in viewer-browser and description, preview pins, README/Use/More updates | Library numbers presented as usable selector without canvas | integrated / coordinator |
 
-AC1's expected Linear139 differs from a corner value and rejects a label-only
-control. Add a noninteger LUT output fixture whose blend-then-quantize differs
-from quantize-then-blend, with its exact inputs/values derived from PS3.3
-C.11 before implementation. AC1's integer values alone do not establish
-that order. Mutation of a weight, origin, row stride, mode invalidation and
-late-response guard must each fail the intended semantic assertion.
+AC1's expected Linear 139 differs from a corner value and rejects a label-only
+control. Its integer values alone do not establish quantization order.
+The additional fixture uses stored values [[0,1],[2,5]], rescale 1/0,
+LINEAR centre 2.25 width 4, output 0..255, Grey, no invert and no mask.
+PS3.3 C.11.2.1.2 gives lower 0.25 and upper 3.25. The four unrounded display
+values are [0,63.75,148.75,255]. At index(.25,.75), target 4x4 pixel(1,2),
+the AC2 weights give 4335/32 =135.46875, final grey 135. Rounding the
+corners first gives [0,64,149,255], blend 1085/8 =135.625, final 136.
+Blending stored values first gives 17/8, then window 1275/8 =159.375,
+final 159. Nearest at that point selects stored 2 and gives 149.
+All four display corners and the correct weighted result are exactly
+representable in binary32. Independent per-operation binary32 evaluation
+of the specified formula gives the same values, without a new tolerance.
+Use this row through the actual native and remote display consumers.
+Mutation of a weight, origin, row stride, mode invalidation and late-response
+guard must each fail the intended semantic assertion.
 
 ## Approach
 
@@ -395,7 +568,7 @@ from CPU and browser canvas observations.
 ## Parity surface covered
 
 No separate interpolation row exists in B-parity-surface. This delivers the
-stack manipulation workflow. Cornerstone3D5.8.2 StackViewport.js
+stack manipulation workflow. Cornerstone3D 5.8.2 StackViewport.js
 setInterpolationTypeGPU sets actor interpolation and setInterpolationTypeCPU
 sets pixelReplication. Its default/reset is Linear, while Ocelli keeps the
 existing Nearest default. F-194's unclamped linear footprint remains a named
@@ -422,7 +595,7 @@ is introduced into Use or More. Search all three for stale mode claims.
 
 ## Open questions
 
-No new operator choice is proposed. Status stays draft for independent review
-of this concrete design, especially native/remote arithmetic composition,
-resource accounting and the complete draw-path inventory. Performance and
-memory evidence still require implementation-stage execution.
+No operator choice remains open. The design review and repairs are recorded
+in F-246-design-codex-pass-2.md. Performance and memory evidence still
+require implementation-stage execution, including the unchanged observation
+prerequisite before CPU sampling changes.

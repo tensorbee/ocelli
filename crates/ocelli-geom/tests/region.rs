@@ -9,7 +9,7 @@
 use ocelli_core::{Index, Pt};
 use ocelli_geom::{
     GeomError, IndexBounds, RegionShape, RoiStats, ellipse, polygon_area, polygon_crosses_itself,
-    rectangle, region_bounds, region_contains, roi_statistics,
+    polygon_crosses_itself_with_scratch, rectangle, region_bounds, region_contains, roi_statistics,
 };
 
 const SIDE: u32 = 5;
@@ -484,6 +484,191 @@ fn a_figure_of_eight_crosses_itself() -> Result<(), String> {
     let nan = [at(0.0, 0.0), at(f64::NAN, 0.0), at(0.0, 1.0)];
     if polygon_crosses_itself(&nan) != Err(GeomError::Frame) {
         return Err("a NaN ring was not Frame".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_scratch_entry_matches_the_allocating_entry() -> Result<(), String> {
+    // F-241. The query path calls the scratch entry with a workspace it
+    // owns, so both entries must refuse the same rings through the one
+    // private implementation. Every fixture is the hand-worked case of the
+    // F-211 test above, run through both entries.
+    let eight = [at(0.0, 0.0), at(4.0, 4.0), at(4.0, 0.0), at(0.0, 4.0)];
+    let edge_through_vertex = [
+        at(0.0, 0.0),
+        at(2.0, 2.0),
+        at(4.0, 4.0),
+        at(4.0, 0.0),
+        at(0.0, 4.0),
+    ];
+    let pinched = [
+        at(0.0, 0.0),
+        at(2.0, 2.0),
+        at(4.0, 0.0),
+        at(4.0, 4.0),
+        at(2.0, 2.0),
+        at(0.0, 4.0),
+    ];
+    let overlap = [
+        at(0.0, 0.0),
+        at(6.0, 0.0),
+        at(6.0, 2.0),
+        at(4.0, 0.0),
+        at(2.0, 0.0),
+        at(2.0, -2.0),
+    ];
+    let fold = [at(0.0, 0.0), at(4.0, 0.0), at(2.0, 0.0), at(2.0, 3.0)];
+    let flat = [at(0.0, 0.0), at(4.0, 0.0), at(2.0, 0.0)];
+    let next_fold = [at(0.0, 0.0), at(1.0, 0.0), at(-2.0, 0.0)];
+    let square = [at(0.0, 0.0), at(4.0, 0.0), at(4.0, 4.0), at(0.0, 4.0)];
+    let triangle = [at(0.0, 0.0), at(4.0, 0.0), at(0.0, 4.0)];
+    let closing = [
+        at(0.0, 0.0),
+        at(4.0, 0.0),
+        at(4.0, 4.0),
+        at(0.0, 4.0),
+        at(0.0, 0.0),
+    ];
+    let repeated = [
+        at(0.0, 0.0),
+        at(4.0, 0.0),
+        at(4.0, 0.0),
+        at(4.0, 4.0),
+        at(0.0, 4.0),
+    ];
+    let straight = [
+        at(0.0, 0.0),
+        at(2.0, 0.0),
+        at(4.0, 0.0),
+        at(4.0, 4.0),
+        at(0.0, 4.0),
+    ];
+    let cases: [(&str, &[Pt<Index>], bool); 12] = [
+        ("figure of eight", &eight, true),
+        ("an edge through a vertex", &edge_through_vertex, true),
+        ("a touch at a repeated vertex", &pinched, true),
+        ("a collinear overlap", &overlap, true),
+        ("neighbours that fold back", &fold, true),
+        ("a flat ring that folds back", &flat, true),
+        ("a next-neighbour fold", &next_fold, true),
+        ("a square", &square, false),
+        ("a triangle", &triangle, false),
+        ("a duplicate closing point", &closing, false),
+        ("a repeated corner", &repeated, false),
+        ("a straight run of neighbours", &straight, false),
+    ];
+    for (name, ring, expected) in cases {
+        let direct = polygon_crosses_itself(ring);
+        let mut edges = Vec::with_capacity(ring.len());
+        let scratch = polygon_crosses_itself_with_scratch(ring, &mut edges);
+        if direct != Ok(expected) {
+            return Err(format!(
+                "{name} was not {expected} through the allocating entry"
+            ));
+        }
+        if scratch != Ok(expected) {
+            return Err(format!(
+                "{name} was not {expected} through the scratch entry"
+            ));
+        }
+        // The workspace holds at most one edge per vertex and never grew
+        // past the reservation the call required.
+        if edges.capacity() < ring.len() || edges.len() > ring.len() {
+            return Err(format!("{name} broke the scratch accounting"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_short_scratch_is_refused_without_touching_the_workspace() -> Result<(), String> {
+    // The scratch entry validates the ring and the capacity before it clears
+    // or writes. A prepopulated sentinel proves the caller's workspace comes
+    // back exactly as it was for a ring-validation or short-capacity
+    // refusal. A refusal after the workspace has been cleared and filled,
+    // such as a non-finite orientation product inside the edge comparison,
+    // is not one of them and does not carry that guarantee.
+    let square = [at(0.0, 0.0), at(4.0, 0.0), at(4.0, 4.0), at(0.0, 4.0)];
+    let sentinel = (at(9.0, 9.0), at(9.0, 9.0));
+    // Capacity one short of the vertices is refused with Frame.
+    let mut edges: Vec<(Pt<Index>, Pt<Index>)> = Vec::with_capacity(square.len() - 1);
+    if edges.capacity() >= square.len() {
+        return Err("the fixture needed a genuinely short workspace".to_owned());
+    }
+    edges.push(sentinel);
+    let capacity = edges.capacity();
+    if polygon_crosses_itself_with_scratch(&square, &mut edges) != Err(GeomError::Frame) {
+        return Err("a short workspace was not refused with Frame".to_owned());
+    }
+    if edges.len() != 1 || edges.first() != Some(&sentinel) || edges.capacity() != capacity {
+        return Err("a short-capacity refusal changed the caller workspace".to_owned());
+    }
+    // The ring is validated first, so a degenerate ring refuses a workspace
+    // that would have been big enough.
+    let two = [at(0.0, 0.0), at(1.0, 0.0)];
+    let mut edges: Vec<(Pt<Index>, Pt<Index>)> = Vec::with_capacity(8);
+    edges.push(sentinel);
+    if polygon_crosses_itself_with_scratch(&two, &mut edges) != Err(GeomError::Degenerate) {
+        return Err("a two-point ring was not degenerate through the scratch entry".to_owned());
+    }
+    if edges.len() != 1 || edges.first() != Some(&sentinel) {
+        return Err("a degenerate ring changed the caller workspace".to_owned());
+    }
+    // A non-finite point is Frame, again before the workspace is touched.
+    let nan = [at(0.0, 0.0), at(f64::NAN, 0.0), at(0.0, 1.0)];
+    if polygon_crosses_itself_with_scratch(&nan, &mut edges) != Err(GeomError::Frame) {
+        return Err("a NaN ring was not Frame through the scratch entry".to_owned());
+    }
+    if edges.len() != 1 || edges.first() != Some(&sentinel) {
+        return Err("a non-finite ring changed the caller workspace".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_exact_scratch_holds_at_most_one_edge_per_vertex() -> Result<(), String> {
+    // Capacity for exactly points.len() edges is enough. The workspace is
+    // operation-local query storage: reserved for one call, dropped before
+    // the membership phase, not a reservation reused frame after frame. It
+    // is cleared, written from nothing and never grown.
+    let square = [at(0.0, 0.0), at(4.0, 0.0), at(4.0, 4.0), at(0.0, 4.0)];
+    let mut edges: Vec<(Pt<Index>, Pt<Index>)> = Vec::with_capacity(square.len());
+    if edges.capacity() != square.len() {
+        return Err("the fixture needed a workspace of exactly the ring's length".to_owned());
+    }
+    edges.push((at(7.0, 7.0), at(7.0, 7.0)));
+    let capacity = edges.capacity();
+    if polygon_crosses_itself_with_scratch(&square, &mut edges) != Ok(false) {
+        return Err("an exact workspace was refused".to_owned());
+    }
+    if edges.capacity() != capacity {
+        return Err("a successful call grew the caller workspace".to_owned());
+    }
+    // A square has one edge per vertex and no zero-length edge to skip.
+    if edges.len() != square.len() {
+        return Err("the exact workspace did not hold the square's four edges".to_owned());
+    }
+    // A ring with a repeated corner skips its zero-length edge, so fewer
+    // edges are written than vertices. Its own workspace is reserved for its
+    // own vertex count.
+    let repeated = [
+        at(0.0, 0.0),
+        at(4.0, 0.0),
+        at(4.0, 0.0),
+        at(4.0, 4.0),
+        at(0.0, 4.0),
+    ];
+    let mut edges: Vec<(Pt<Index>, Pt<Index>)> = Vec::with_capacity(repeated.len());
+    let capacity = edges.capacity();
+    if polygon_crosses_itself_with_scratch(&repeated, &mut edges) != Ok(false) {
+        return Err("a repeated corner was refused through the scratch entry".to_owned());
+    }
+    if edges.capacity() != capacity {
+        return Err("a successful call grew the caller workspace".to_owned());
+    }
+    if edges.len() != repeated.len() - 1 {
+        return Err("the zero-length edge was not skipped".to_owned());
     }
     Ok(())
 }

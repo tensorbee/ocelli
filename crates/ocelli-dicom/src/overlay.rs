@@ -10,8 +10,16 @@
 //! for this module.
 //!
 //! A 1-bit overlay may be OB or OW. OW words are little-endian packed bits.
+//!
+//! F-247 adds the frame's presentation mask builder and the presence probe
+//! beside the reader. The mask carries raw display values only, so neither
+//! this crate nor `ocelli-pixel` quantizes a P-Value or encodes a CIELab
+//! triple for the screen; the rendering consumers own that step. The CIELab
+//! decode the builder uses is `ocelli-pixel`'s, beside the landed matrix.
 
-use dicom_core::{Tag, VR};
+use dicom_core::{DicomValue, Tag, VR};
+use dicom_object::{StandardDataDictionary, mem::InMemDicomObject};
+use ocelli_pixel::{MaskDisplay, MaskError, PresentationMask, cie_lab_to_linear_srgb};
 
 use super::{
     MetadataSet, MetadataValue, ParsedDicom, SeriesOpenError, SeriesOpenReason,
@@ -30,6 +38,7 @@ const CIRCLE_CENTER: Tag = Tag(0x0018, 0x1610);
 const CIRCLE_RADIUS: Tag = Tag(0x0018, 0x1612);
 const POLYGON_VERTICES: Tag = Tag(0x0018, 0x1620);
 const SHUTTER_PRESENTATION: Tag = Tag(0x0018, 0x1622);
+const SHUTTER_PRESENTATION_COLOR: Tag = Tag(0x0018, 0x1624);
 const SHUTTER_OVERLAY_GROUP: Tag = Tag(0x0018, 0x1623);
 const PER_FRAME_FUNCTIONAL_GROUPS: Tag = Tag(0x5200, 0x9230);
 
@@ -89,6 +98,22 @@ pub enum OverlayReason {
     Polygon,
     /// A shutter attribute is present and is not a usable shape.
     Shutter,
+}
+
+impl OverlayReason {
+    /// The stable token the reply header and the notice name. A refusal
+    /// reaches the page as `refused-<token>`, F-247.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Metadata => "metadata",
+            Self::FrameOutOfRange => "frame-out-of-range",
+            Self::FrameOverlayUnsupported => "frame-overlay-unsupported",
+            Self::BitsAllocated => "bits-allocated",
+            Self::Polygon => "polygon",
+            Self::Shutter => "shutter",
+        }
+    }
 }
 
 /// Graphics or ROI. DICOM PS3.3 C.9.2.
@@ -280,6 +305,7 @@ pub struct OverlaySet {
     planes: Vec<OverlayPlane>,
     shutter: Option<Shutter>,
     presentation: Option<u16>,
+    presentation_color: Option<[u16; 3]>,
     image_rows: u16,
     image_columns: u16,
 }
@@ -301,6 +327,14 @@ impl OverlaySet {
     #[must_use = "an absent presentation value is meaningful"]
     pub const fn presentation_value(&self) -> Option<u16> {
         self.presentation
+    }
+
+    /// Shutter Presentation Color CIELab Value `(0018,1624)`, PS3.3
+    /// C.7.6.11 and C.10.7.1.1, raw. Absent and empty stay absent. The
+    /// CIELab decode is the builder's, beside the landed matrix.
+    #[must_use = "an absent colour value is meaningful"]
+    pub const fn presentation_color(&self) -> Option<[u16; 3]> {
+        self.presentation_color
     }
 
     /// Image rows from `(0028,0010)`.
@@ -345,15 +379,184 @@ pub fn read_overlays(parsed: &ParsedDicom, frame: u32) -> Result<OverlaySet, Ove
         return Err(OverlayError::new(OverlayReason::Metadata, frame));
     }
     let presentation = presentation_value(&metadata, frame)?;
+    let presentation_color = presentation_color(&metadata, frame)?;
     let mut planes = read_planes(&metadata, frame, image_rows, image_columns)?;
     let shutter = read_shutter(&metadata, &mut planes, frame, image_rows, image_columns)?;
     Ok(OverlaySet {
         planes,
         shutter,
         presentation,
+        presentation_color,
         image_rows,
         image_columns,
     })
+}
+
+/// Whether this frame's object carries anything the presentation mask would
+/// draw or refuse, F-247.
+///
+/// The probe reads `parsed.object()` directly, with no metadata copy,
+/// because [`read_overlays`] begins with [`project_metadata`], which copies
+/// every element except the pixel data. It covers the even overlay groups
+/// carrying Overlay Rows `(60xx,0010)`, the presence of Shutter Shape
+/// `(0018,1600)`, and an overlay-group element within the requested frame's
+/// item of `(5200,9230)`, detected with the same recursive predicate
+/// [`read_overlays`] applies to the projected metadata. Absent all three,
+/// the frame has nothing to draw and nothing to refuse.
+#[must_use]
+pub fn has_presentation_mask(parsed: &ParsedDicom, frame: u32) -> bool {
+    let object = parsed.object();
+    let mut functional_groups = None;
+    for element in object.iter() {
+        let tag = element.header().tag;
+        if tag == SHUTTER_SHAPE {
+            return true;
+        }
+        if overlay_group(tag.group()) && tag.element() == OVERLAY_ROWS {
+            return true;
+        }
+        if tag == PER_FRAME_FUNCTIONAL_GROUPS {
+            functional_groups = Some(element);
+        }
+    }
+    let Some(element) = functional_groups else {
+        return false;
+    };
+    let DicomValue::Sequence(sequence) = element.value() else {
+        return false;
+    };
+    let Ok(index) = usize::try_from(frame) else {
+        return false;
+    };
+    let Some(item) = sequence.items().get(index) else {
+        return false;
+    };
+    raw_item_has_overlay_group(item)
+}
+
+/// The recursive predicate over a raw object item, mirroring
+/// `set_has_overlay_group` on the projected metadata. The decision of what
+/// counts as an overlay-group element is the shared `overlay_group`.
+fn raw_item_has_overlay_group(item: &InMemDicomObject<StandardDataDictionary>) -> bool {
+    for element in item.iter() {
+        if overlay_group(element.header().tag.group()) {
+            return true;
+        }
+        if let DicomValue::Sequence(nested) = element.value() {
+            for child in nested.items() {
+                if raw_item_has_overlay_group(child) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The display mask for one frame from a read set, F-247.
+///
+/// The overlay display is the viewer's chosen colour, a policy the standard
+/// leaves undefined outside a presentation state, PS3.3 C.9.2's retired
+/// display note. `colour_frame` selects which shutter attribute resolves,
+/// C.7.6.11's monochrome and colour displays: on a monochrome frame
+/// `(0018,1622)` alone, on a colour frame `(0018,1624)` through the
+/// C.10.7.1.1 decode when present, otherwise `(0018,1622)` raw, otherwise
+/// `None`, the undefined case that hides nothing.
+///
+/// The builder reuses the reader's shape and bit arithmetic,
+/// [`OverlayPlane::bit`] and [`Shutter::hides`], and introduces no second
+/// copy of it. One pass over the image's pixels builds the union of the
+/// planes' bits and the shutter's hide bits.
+///
+/// # Errors
+///
+/// [`MaskError`] names the refusal, as [`PresentationMask::new`] does.
+pub fn presentation_mask(
+    set: &OverlaySet,
+    overlay_display: MaskDisplay,
+    colour_frame: bool,
+) -> Result<PresentationMask, MaskError> {
+    let columns = u32::from(set.image_columns());
+    let rows = u32::from(set.image_rows());
+    let shutter_display = shutter_display_of(set, colour_frame);
+    let overlay = if set.planes().is_empty() {
+        None
+    } else {
+        Some(overlay_bits(set, columns, rows))
+    };
+    let shutter = match (set.shutter(), shutter_display) {
+        (Some(shutter), Some(_)) => Some(shutter_bits(shutter, columns, rows)),
+        _ => None,
+    };
+    PresentationMask::new(
+        columns,
+        rows,
+        overlay,
+        shutter,
+        overlay_display,
+        shutter_display,
+    )
+}
+
+/// The shutter display value for one frame, C.7.6.11's monochrome and
+/// colour displays.
+fn shutter_display_of(set: &OverlaySet, colour_frame: bool) -> Option<MaskDisplay> {
+    if colour_frame && let Some(lab) = set.presentation_color() {
+        return Some(MaskDisplay::LinearRgb(cie_lab_to_linear_srgb(lab)));
+    }
+    set.presentation_value().map(MaskDisplay::PValue)
+}
+
+/// The union of the planes' bits, packed low bit first, row major.
+fn overlay_bits(set: &OverlaySet, columns: u32, rows: u32) -> Box<[u8]> {
+    let pixels = columns.saturating_mul(rows);
+    let bytes = usize::try_from(pixels.div_ceil(8)).unwrap_or(0);
+    let mut bits = vec![0_u8; bytes];
+    let mut row = 1_u32;
+    while row <= rows {
+        let mut column = 1_u32;
+        while column <= columns {
+            let image_row = i32::try_from(row).unwrap_or(0);
+            let image_column = i32::try_from(column).unwrap_or(0);
+            if set
+                .planes()
+                .iter()
+                .any(|plane| plane.bit(image_row, image_column))
+            {
+                let index = (row - 1) * columns + (column - 1);
+                if let Some(byte) = bits.get_mut(usize::try_from(index / 8).unwrap_or(0)) {
+                    *byte |= 1_u8 << (index % 8);
+                }
+            }
+            column += 1;
+        }
+        row += 1;
+    }
+    bits.into_boxed_slice()
+}
+
+/// The shutter's hide bits, packed the same way.
+fn shutter_bits(shutter: &Shutter, columns: u32, rows: u32) -> Box<[u8]> {
+    let pixels = columns.saturating_mul(rows);
+    let bytes = usize::try_from(pixels.div_ceil(8)).unwrap_or(0);
+    let mut bits = vec![0_u8; bytes];
+    let mut row = 1_u32;
+    while row <= rows {
+        let mut column = 1_u32;
+        while column <= columns {
+            let image_row = i32::try_from(row).unwrap_or(0);
+            let image_column = i32::try_from(column).unwrap_or(0);
+            if shutter.hides(image_row, image_column) {
+                let index = (row - 1) * columns + (column - 1);
+                if let Some(byte) = bits.get_mut(usize::try_from(index / 8).unwrap_or(0)) {
+                    *byte |= 1_u8 << (index % 8);
+                }
+            }
+            column += 1;
+        }
+        row += 1;
+    }
+    bits.into_boxed_slice()
 }
 
 fn map_series(error: SeriesOpenError, frame: u32) -> OverlayError {
@@ -445,8 +648,22 @@ fn read_group(
     let position = one_us(metadata, Tag(group, OVERLAY_BIT_POSITION), frame)?;
     let overlay_frames = optional_overlay_frames(metadata, group, frame)?;
     let frame_origin = optional_frame_origin(metadata, group, frame)?;
-    let Some(plane_index) = plane_index(frame, frame_origin, overlay_frames) else {
-        return Ok(None);
+    // The D5 repair, PS3.3 C.9.2.1.4: when Number of Frames in Overlay and
+    // Image Frame Origin are both absent, the overlay is not a Multi-frame
+    // Overlay and "the overlay shall be applied to all Frames in the image",
+    // so the plane answers on every frame with plane index 0 and a
+    // one-plane bit total. `optional_overlay_frames` and
+    // `optional_frame_origin` keep their present-value behaviour unchanged,
+    // and `plane_index` itself is untouched.
+    let top_level = metadata.get(Tag(group, OVERLAY_FRAMES)).is_none()
+        && metadata.get(Tag(group, OVERLAY_FRAME_ORIGIN)).is_none();
+    let plane_index = if top_level {
+        0
+    } else {
+        let Some(plane_index) = plane_index(frame, frame_origin, overlay_frames) else {
+            return Ok(None);
+        };
+        plane_index
     };
     let bits = plane_bits(
         metadata,
@@ -706,6 +923,26 @@ fn presentation_value(metadata: &MetadataSet, frame: u32) -> Result<Option<u16>,
         MetadataValue::Unsigned16(values) if values.is_empty() => Ok(None),
         MetadataValue::Unsigned16(values) => match values.as_slice() {
             [value] => Ok(Some(*value)),
+            _ => Err(OverlayError::new(OverlayReason::Shutter, frame)),
+        },
+        _ => Err(OverlayError::new(OverlayReason::Shutter, frame)),
+    }
+}
+
+fn presentation_color(
+    metadata: &MetadataSet,
+    frame: u32,
+) -> Result<Option<[u16; 3]>, OverlayError> {
+    let Some(element) = metadata.get(SHUTTER_PRESENTATION_COLOR) else {
+        return Ok(None);
+    };
+    if element.vr() != VR::US {
+        return Err(OverlayError::new(OverlayReason::Shutter, frame));
+    }
+    match element.value() {
+        MetadataValue::Empty => Ok(None),
+        MetadataValue::Unsigned16(values) => match values.as_slice() {
+            [l, a, b] => Ok(Some([*l, *a, *b])),
             _ => Err(OverlayError::new(OverlayReason::Shutter, frame)),
         },
         _ => Err(OverlayError::new(OverlayReason::Shutter, frame)),

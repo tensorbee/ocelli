@@ -1,0 +1,15 @@
+# F-265 extra native boundary controls independent review
+
+Verdict: 0 defects, 0 smells, 0 nitpicks in the seven desired-contract controls. These are independent root-authored diagnostic tests, not reader acceptance.
+
+Reviewed extra-test.rs SHA256 `3f0eb5c8b3bf90f0a917315b84d0dbb3452f9b7639d102258a098b0787cb2dfd`, its composition into diagnostic.rs, results.json and results.log. Production remains frozen4c41a931117177544eb17d58c57b852c34c3e579, with stable recorded hashes for all three original paths and the temporary test removed after execution. No control was authored or run by this reviewer.
+
+The two range controls independently reach the real parser/reader. Stored1 with gain3.40282347e38 exceeds exact f32::MAX while still rounding to finiteMAX, so Scope1 requires waveform-calibration. The separate below-bound3.40282346e38 positive has exact expected narrowed bits7f7fffff and cannot be starved by the earlier negative. These values agree with the independent range preparation and actual current parser's accepted DS representation.
+
+The compound-status control encodes real CS components INVALID and UNCALIBRATED, with complete nonidentity calibration and stored1000. Correct raw output is literal1000f32, bits447a0000, with empty unit and preserved joined statuses. The observed calibrated0.5 is therefore a meaningful wrong-path result, not a parse failure. Empty sensitivity explicitly writes the element and valid companion calibration, distinguishing present-empty from truly absent sensitivity. Both skew forms are actually emitted for the overflow/conflict control. The independent overflow-offset case contains no skew, so it proves that offset was silently defaulted separately. Both use syntactically encoded DS1e999 and real parsed objects.
+
+The display-scale positive writes top-level003A0230 with FL and literal25f32 bytes, preceding the actual Waveform Sequence. It checks Some(25), so ignoring the typed/location-correct attribute cannot pass. The original reviewed builders' valid counts, interpretation and data remain, preventing unrelated admission failures from satisfying these new assertions.
+
+Actual root execution is own101 with seven reached tests: the below-range positive passes and six semantic failures cover the five reviewed defects, with skew presence and offset tested separately. The log shows wrong successful reader results or wrong header/sample values, not builder/parse/compiler setup failures. The earlier two-case range-only receipt remains a narrower historical observation. This updates the original source review with actual semantic evidence without changing its finding counts or claiming candidate green.
+
+No reader implementation, production edits, stable-refusal expansion, full-IOD validation, serialization/route/UI, memory or performance acceptance follows. No execution, tracked source/index/canonical edit or subagent was performed by this reviewer. These tests are suitable repair contracts and still require their final green/negative/restored qualification after production repair.

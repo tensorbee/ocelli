@@ -228,6 +228,24 @@ CLIPS: list[tuple[str, list[str] | str]] = [
     ),
     ("h264_bpyramid.h264", ["-i", "@h264_bpyramid.mp4", *COPY, *H264_ANNEX_B, "-f", "h264"]),
     ("h264_bpyramid.m2t", ["-i", "@h264_bpyramid.mp4", *COPY, "-f", "mpegts"]),
+    # The open group of pictures, the bridge part's carried note and its
+    # phase 2 review ruling R4. x264's open-gop codes the group-leading
+    # pictures as non-IDR I slices, nal_unit_type 1, and the MP4 muxer still
+    # marks them in the stss, so the container's random access claim and the
+    # stream's own NAL types disagree and the bridge must prefer the stream.
+    (
+        "h264_opengop.mp4",
+        [*PICTURES, "-frames:v", "24", *x264("keyint=12:min-keyint=12:scenecut=0:bframes=2:open-gop=1")],
+    ),
+    # An anamorphic clip, the phase 2 review's D2 case. The 8:9 sample
+    # aspect makes a decoder report displayWidth 640 for coded columns of
+    # 720, and the copy's visible rectangle stays 720 columns wide either
+    # way.
+    (
+        "h264_sar.mp4",
+        ["-f", "lavfi", "-i", "testsrc2=size=720x480:rate=25", "-frames:v", "4",
+         "-vf", "setsar=8/9", *X264],
+    ),
     # The same Annex B stream as h264_gop12.h264 with its first SPS and PPS
     # swapped, a PPS before the SPS it names, which 7.4.1.2.1 allows.
     ("h264_gop12_pps_first.h264", "pps_before_sps"),
@@ -238,6 +256,16 @@ CLIPS: list[tuple[str, list[str] | str]] = [
     ),
     ("hevc_main.mp4", [*PICTURES, "-frames:v", "16", *VUI_5_1_6, "-pix_fmt", "yuv420p", *X265]),
     ("hevc_main.m2t", ["-i", "@hevc_main.mp4", *COPY, "-f", "mpegts"]),
+    # The HEVC open group of pictures, the phase 2 pass 2 review's D2. x265's
+    # open-gop codes the groups after the first as CRA pictures, and the
+    # third group's CRA is followed in decode order by RASL pictures that
+    # display before it and reference the group before, so a decode that
+    # starts at that CRA drops them.
+    (
+        "hevc_opengop.mp4",
+        [*PICTURES, "-frames:v", "24", "-pix_fmt", "yuv420p",
+         *x265("keyint=8:min-keyint=8:scenecut=0:bframes=2:open-gop=1")],
+    ),
     ("hevc_main.h265", ["-i", "@hevc_main.mp4", *COPY, *HEVC_ANNEX_B, "-f", "hevc"]),
     ("hevc_main_trailing_zero.m2t", "hevc_trailing_zero_ts"),
     ("hevc_main10.mp4", [*PICTURES, "-frames:v", "4", "-pix_fmt", "yuv420p10le", *X265]),
