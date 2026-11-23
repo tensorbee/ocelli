@@ -2665,7 +2665,7 @@
       ],
       "notes": "Worker decode, frame cache and render remainder of F-198. Browser acceptance must run in the single showcase, not the sample-only React proof. User authorized single-viewer completion and S47 to S50 allocation on 2026-11-08. Estimate is a provisional lead engineering estimate, not measured capacity or a calendar promise. Scheduling is authorized, detailed implementation design remains draft. Carried from S47 to S48 at the S47 close on 2026-11-13, with its reason under Carried forward from S47.",
       "milestone": "M21",
-      "sprint": "S48",
+      "sprint": "S49",
       "depends_fids": [
         "F-245",
         "F-198",
@@ -3184,7 +3184,7 @@
       ],
       "notes": "Decided by the operator on 2026-11-07: file a video story now. Ocelli refuses YBR_PARTIAL_420 by name after F-239, and no decoder handles the video transfer syntaxes. cornerstone3D 5.8.2 is the floor and Ocelli must be better on a stated measured axis. Questions 1 to 9 answered by the operator on 2026-11-07: WebCodecs in a worker for both targets, no shipped software H.264 or HEVC decoder, MPEG-2 decoded in Rust by F-242, the stream's colour description first, the VideoFrame held in the worker accepted as D-32, one F-ID in two parts. E4.11 rather than E4.9, which F-145's recorded defect declares. The S47 design round dropped F-223 from the dependencies on 2026-11-11, because AC25 needs only the --compare-cornerstone harness already on the sprint branch. Carried from S47 to S48 at the S47 close on 2026-11-13, with its reason under Carried forward from S47.",
       "milestone": "M20",
-      "sprint": "S48"
+      "sprint": "S49"
     },
     {
       "fid": "F-242",
@@ -3203,7 +3203,7 @@
       ],
       "notes": "Decided by the operator on 2026-11-07, F-241 question 4: a Rust MPEG-2 decoder now, so local MPEG-2 files play, beating cornerstone, its own story by question 9. No dependency unless docs/SOURCE-POLICY.md is satisfied. The patent position is what the policy's patent section relies on and is marked for verification. Open questions are the operator's. Questions 1 to 6 answered by the operator on 2026-11-07: proceed on patents with the Malaysian risk recorded, f64 IDCT, MONOCHROME2 as the Y plane, libmpeg2 and ffmpeg's decoder source read-blocked and enforced by the provenance checker, real-time thresholds, synthetic clips with a recorded assessment of the conformance streams.",
       "milestone": "M20",
-      "sprint": "S48"
+      "sprint": "S49"
     },
     {
       "fid": "F-243",
@@ -5371,7 +5371,7 @@
         "E3.6"
       ],
       "story": "One showcase viewer for local, DICOMweb and future user-facing workflows",
-      "sprint": "S48",
+      "sprint": "S49",
       "weeks": 4,
       "layer": "All",
       "milestone": "M21",
@@ -5395,7 +5395,7 @@
         "E38.4"
       ],
       "story": "Nearest and linear display interpolation controls in the showcase",
-      "sprint": "S48",
+      "sprint": "S49",
       "weeks": 3,
       "layer": "All",
       "milestone": "M21",
@@ -5418,7 +5418,7 @@
         "E38.3"
       ],
       "story": "DICOM overlay planes and display shutters drawn in the showcase",
-      "sprint": "S48",
+      "sprint": "S49",
       "weeks": 4,
       "layer": "All",
       "milestone": "M21",
@@ -5996,7 +5996,7 @@
         "E38.37"
       ],
       "story": "JPEG 2000 irreversible decode within a measured bound of OpenJPEG: the vendored ritk-codecs dequantisation and 9/7 reconstruction compared per channel against OpenJPEG on rate-truncated 8, 12 and 16-bit monochrome and colour .91 codestreams, the cause of the difference of thousands of codes at 16 bits found and fixed in the vendored decoder against ISO/IEC 15444-1 Annex E and F, and the remaining difference recorded as a D14 divergence",
-      "sprint": "S48",
+      "sprint": "S49",
       "weeks": 3,
       "layer": "Rust",
       "milestone": "M20",
@@ -6061,7 +6061,7 @@
       ],
       "notes": "Filed under the approved F-223 pixel-refusal follow-up rule. Future route choice requires normal design approval and remains draft. Provisional 3w GLM-proposed estimate, not measured effort. F-223 AC18 and AC19 remain open and named here in carry prose, without a structural dependency cycle. Stock and diagnostic refusal evidence remains retained, with no native arithmetic, package, tolerance, baseline or timing change at filing. Carried from S47 to S48 at the S47 close on 2026-11-13, with its reason under Carried forward from S47.",
       "milestone": "M20",
-      "sprint": "S48"
+      "sprint": "S49"
     },
     {
       "fid": "F-274",
@@ -6147,7 +6147,7 @@
       ],
       "notes": "Filed from the S46 whole-sprint review pass 1 smell S5, examples/folder-viewer/src/preview.rs. Estimate 1w is a provisional lead suggestion, not measured and not capacity-approved.",
       "milestone": "M20",
-      "sprint": "S48"
+      "sprint": "S49"
     },
     {
       "fid": "F-278",
@@ -6166,7 +6166,7 @@
       ],
       "notes": "Filed from the S46 whole-sprint review pass 1 smell S8 and nitpick N5. The page is generated by tools/bench/src/comparison_run.mjs, so the fix is in its generator. F-273 owns strict publication in S47 and its backlog row carries no notes, so this is its own story after F-273. Estimate 1w is a provisional lead suggestion, not measured and not capacity-approved. Carried from S47 to S48 at the S47 close on 2026-11-13, with its reason under Carried forward from S47.",
       "milestone": "M20",
-      "sprint": "S48"
+      "sprint": "S49"
     },
     {
       "fid": "F-279",
