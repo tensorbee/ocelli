@@ -937,9 +937,7 @@ async function main() {
       // The per-record console capture is the page's own, collected inside
       // its renderRow for this render call only. A message emitted before
       // renderRow's settle completes is this record's, and one deferred past
-      // that settle can land in a later record's capture. renderRow settles its capture shut before returning, so a
-      // message deferred during the render is in this record's own capture
-      // and in this record's listener window below.
+      // that settle can land in a later record's capture.
       const entry = await page.evaluate(
         (request) => globalThis.__oracleEcg.render(request),
         {
