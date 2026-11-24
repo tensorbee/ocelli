@@ -1194,6 +1194,7 @@ dependencies = [
  "oxideav-core",
  "oxideav-mjpeg",
  "ritk-codecs",
+ "serde_json",
  "sha2",
 ]
 

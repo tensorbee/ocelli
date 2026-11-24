@@ -247,9 +247,21 @@ that choice, F-227, from the operator's answers of 2026-11-05.
   left-out values only and draws its largest at the output minimum, which
   is black on MONOCHROME2 and white on MONOCHROME1, whose presentation stage
   inverts, PS3.3 C.7.6.3.1.2.
-- `auto_window` is a pool of one, the per-image window, the same code path.
+- `auto_window` is a pool of one over unpacked samples. The per-image window
+  the folder viewer computes is the frame route, `auto_window_frame`, F-277:
+  the same pool of one, reserved once at 2^20 values, whose stride
+  `count.div_ceil(2^20)` reads the stored samples straight from the decoded
+  bytes, PS3.3 C.7.6.3, so nothing proportional to the frame is ever
+  materialised for the window. At or under the cap the stride is one and
+  every sample is read, and above it the frame route and `auto_window` read
+  the samples at indices 0, stride, 2 x stride, so the window's values are
+  `auto_window`'s bit for bit on every frame size. A source that is not the
+  one described frame refuses with `AutoWindowError::FrameRead`.
 
-The folder viewer is the one caller today. It sends the series' images in
+The folder viewer is the one caller of `auto_window_frame` today. The remote
+decode route computes its per-image automatic window with `auto_window` over
+the stored scratch the decode worker holds for the frame's unpacked samples.
+The folder viewer sends the series' images in
 the page's order to `POST /series-window`, pools the sampled ones that store no
 window and no VOI LUT Sequence, skips the rest without replacing them, and
 returns the centre and width as `f32` `Display` text that the page sends back
@@ -274,9 +286,11 @@ The pool moves into each job and back. It reserves at most 2^20 `f32` values,
 of 1024 by 1024, one image kept between 209,712 and 209,716 bytes, under the
 262,144 the bound gives at `K = 16`. At most `P` rounds run at once, `P`
 F-216's permit count, and a round beyond them waits rather than being
-refused. The pools are therefore F-216's named term `P * 4 MiB`, outside
-`OCELLI_CACHE_MIB`. Four rounds asked for at once over four such series held
-8,388,608 bytes of pool at once, which is `P * 4 MiB` at `P = 2`, and left
+refused. The pools are therefore the series rounds' half of F-216's widened
+named term `2 * P * 4 MiB`, outside `OCELLI_CACHE_MIB`, the per-image decodes'
+own pools the other half. Four rounds asked for at once over four such series
+held 8,388,608 bytes of pool at once, which is the series rounds' half of the
+widened term at `P = 2`, and left
 the cache's `used`, `files` and `frames` unchanged and `inflight` 0. When the
 sampled files cannot all be held at once the rounds stop and each image keeps
 its own window. An image with any window of its own always draws it. The

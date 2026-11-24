@@ -7803,6 +7803,92 @@ mod tests {
         Ok(bytes)
     }
 
+    /// The byte position of an explicit VR OW element's value in a grey
+    /// file: the marker `OW` plus its two reserved bytes, then the 4-byte
+    /// length.
+    fn ow_value_at(file: &[u8]) -> Result<usize, String> {
+        let marker = *b"OW\0\0";
+        let at = file
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .ok_or("the pixel data element was absent")?;
+        Ok(at + 8)
+    }
+
+    /// A grey file whose Pixel Data element declares and carries only
+    /// `keep` bytes, so the decoded sample source is shorter than the
+    /// described frame.
+    fn file_with_short_pixels(file: &[u8], keep: usize) -> Result<Vec<u8>, String> {
+        let value_at = ow_value_at(file)?;
+        let head = file
+            .get(..value_at - 4)
+            .ok_or("the pixel data header was short")?
+            .to_vec();
+        let mut out = head;
+        out.extend_from_slice(&u32::try_from(keep).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(
+            file.get(value_at..value_at + keep)
+                .ok_or("the pixel data value was short")?,
+        );
+        Ok(out)
+    }
+
+    /// A grey file with a Pixel Padding Range Limit and no Pixel Padding
+    /// Value, so `read_padding` refuses with PaddingLimitWithoutValue and
+    /// the frame's padding is unreadable, PS3.3 C.7.5.1.1.2.
+    fn file_with_padding_limit_without_value(file: &[u8]) -> Result<Vec<u8>, String> {
+        // The (0028,1052) element header starts two bytes before its element
+        // number, at the group bytes, and the insertion point keeps the data
+        // set in tag order.
+        let marker = [0x52, 0x10, 0x44, 0x53];
+        let at = file
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .ok_or("the rescale intercept element was absent")?
+            .saturating_sub(2);
+        let mut out = file
+            .get(..at)
+            .ok_or("the rescale intercept header was short")?
+            .to_vec();
+        out.extend_from_slice(&[0x28, 0x00, 0x21, 0x01, b'U', b'S', 2, 0, 1, 0]);
+        out.extend_from_slice(file.get(at..).ok_or("the file tail was short")?);
+        Ok(out)
+    }
+
+    /// F-277 AC6, the page tokens through `preview_frame`. A short pixel
+    /// source is refused upstream of `file_window_of`, by the decode's
+    /// frame index, which needs the described frame's bytes before the
+    /// window is asked for, so the two short cases here pin the page's
+    /// `Decode` token at that decode refusal and not at the F-277
+    /// `FrameRead` mapping, whose coverage the direct `file_window_of` test
+    /// in `preview.rs` carries, review pass 1 D2. An unreadable padding
+    /// alone does go through the F-277 branch and refuses with the window
+    /// token: the image's own window cannot be read, while the series
+    /// window the page sends can still draw the frame.
+    #[test]
+    fn no_window_refusals_keep_the_page_tokens() -> Result<(), String> {
+        let file = grey_file_windowed(8, 8, |at| u16::try_from(at).unwrap_or(0), false)?;
+        let short = file_with_short_pixels(&file, 6)?;
+        if let Err(error) = ocelli_dicom::parse_part10(&short) {
+            return Err(format!("the short file did not parse: {error:?}"));
+        }
+        let refused = preview_frame(&short, FrameRequest::default());
+        assert_eq!(refused.err(), Some(PreviewError::Decode));
+
+        let padded = file_with_padding_limit_without_value(&file)?;
+        let padded = file_with_short_pixels(&padded, 6)?;
+        let refused = preview_frame(&padded, FrameRequest::default());
+        assert_eq!(refused.err(), Some(PreviewError::Decode));
+
+        // The unreadable padding alone refuses with the window token: the
+        // image's own window cannot be read, so the draw refuses, while the
+        // series window the page sends can still draw the frame.
+        let padded = file_with_padding_limit_without_value(&file)?;
+        let refused = preview_frame(&padded, FrameRequest::default());
+        assert_eq!(refused.err(), Some(PreviewError::Window));
+        Ok(())
+    }
+
     fn send_late(addr: std::net::SocketAddr, headers: &str) -> Result<TcpStream, String> {
         let mut late = TcpStream::connect(addr).map_err(|error| error.to_string())?;
         late.set_read_timeout(Some(Duration::from_secs(15)))

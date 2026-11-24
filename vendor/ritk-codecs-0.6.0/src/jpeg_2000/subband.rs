@@ -359,14 +359,17 @@ mod tests {
         assert_eq!((ll.h, ll.domain_y0), (64, 1));
         let cblks = band_cblks(0, ll);
         assert_eq!(cblks.len(), 4);
-        let mut blocks: Vec<(usize, usize, usize, usize)> = cblks
-            .iter()
-            .map(|c| (c.x0, c.y0, c.w, c.h))
-            .collect();
+        let mut blocks: Vec<(usize, usize, usize, usize)> =
+            cblks.iter().map(|c| (c.x0, c.y0, c.w, c.h)).collect();
         blocks.sort();
         assert_eq!(
             blocks,
-            vec![(0, 0, 63, 63), (0, 63, 63, 1), (63, 0, 1, 63), (63, 63, 1, 1)]
+            vec![
+                (0, 0, 63, 63),
+                (0, 63, 63, 1),
+                (63, 0, 1, 63),
+                (63, 63, 1, 1)
+            ]
         );
     }
 

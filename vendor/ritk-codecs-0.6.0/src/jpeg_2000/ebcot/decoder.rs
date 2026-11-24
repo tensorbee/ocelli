@@ -68,9 +68,9 @@ pub fn decode_code_block(
         .context("J2K EBCOT code-block dimensions overflow")?;
     let mut state = vec![SampleState::default(); n];
     let mut mag = vec![0u32; n]; // accumulated magnitude
-    // Per sample, the lowest plane whose coding pass coded a bit for that
-    // coefficient (T.800 D.2.1, E-6's N_b(u,v)). Updated at every `mag` write
-    // below, which is exactly the set of samples each pass codes a bit for.
+                                 // Per sample, the lowest plane whose coding pass coded a bit for that
+                                 // coefficient (T.800 D.2.1, E-6's N_b(u,v)). Updated at every `mag` write
+                                 // below, which is exactly the set of samples each pass codes a bit for.
     let mut planes = vec![0u32; n];
 
     if num_passes == 0 {

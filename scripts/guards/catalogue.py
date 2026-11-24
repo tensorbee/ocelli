@@ -1220,6 +1220,51 @@ def _decode_frame_accepts_absent_binary(box: Sandbox) -> None:
     )
 
 
+def _auto_window_peak_accepts(box: Sandbox, condition: str) -> None:
+    box.substitute(
+        "tools/bench/src/runners/viewer_auto_window_peak.mjs",
+        condition,
+        "if (false) {",
+    )
+
+
+def _auto_window_peak_accepts_a_stderr_without_the_line(box: Sandbox) -> None:
+    _auto_window_peak_accepts(
+        box,
+        "  if (lines.length !== 1) {",
+    )
+
+
+def _auto_window_peak_accepts_a_digitless_line(box: Sandbox) -> None:
+    _auto_window_peak_accepts(
+        box,
+        "  if (match === null) {",
+    )
+
+
+def _auto_window_peak_accepts_two_base_differences(box: Sandbox) -> None:
+    _auto_window_peak_accepts(
+        box,
+        "  if (!Array.isArray(differences) || differences.length !== 3) {",
+    )
+
+
+def _auto_window_peak_accepts_two_changed_differences(
+        box: Sandbox) -> None:
+    _auto_window_peak_accepts(
+        box,
+        "  if (!Array.isArray(changedDifferences) || "
+        "changedDifferences.length !== 3) {",
+    )
+
+
+def _auto_window_peak_accepts_an_invalid_case(box: Sandbox) -> None:
+    _auto_window_peak_accepts(
+        box,
+        "  if (failures.length > 0) {",
+    )
+
+
 def _aspect_check_accepts_any_ratio(box: Sandbox) -> None:
     box.substitute(
         "examples/folder-viewer/tests/browser/aspect.mjs",
@@ -18246,6 +18291,133 @@ GUARDS: tuple[Guard, ...] = (
             r"/preview carried a body \$ times while the file was held",
         ),
         covered_by=("tools/bench/tests/viewer_work_test.mjs",),
+    ),
+    Guard(
+        id="bench.auto-window-peak",
+        file="tools/bench/src/runners/viewer_auto_window_peak.mjs",
+        gate="bench",
+        spec="F-277's approved plan, rounds 4 and 5, and HLD section 26",
+        refuses="A viewer.auto_window_peak pair whose stderr does not carry "
+                "exactly one parsable high-water-mark line, whose base or "
+                "changed tree does not carry the plan's exactly three "
+                "differences, whose recorded case fails any validity "
+                "criterion of the measurement sequence, whose viewer "
+                "children survive the runner's signal, whose pgrep -P count "
+                "is not one, or whose two case files differ in byte length "
+                "or lose the pinned trailing padding element.",
+        claims=(
+            r"expected exactly one maximum resident set size line, found \$",
+            "no integer on the high-water-mark line",
+            "the base tree's diagnosis needs exactly three differences",
+            "the changed tree's verdict needs exactly three differences",
+            r"the \$ case failed its validity criteria",
+            r"the viewer children \$ did not end",
+            r"pgrep -P returned \$ pids for the time child",
+            "the case files' byte lengths differ",
+            "the no-window file's trailing padding element does not have "
+            "the pinned shape",
+        ),
+        probes=(
+            Probe(
+                "bench.auto-window-peak.hwm-line-count",
+                _auto_window_peak_accepts_a_stderr_without_the_line,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { parseHighWaterMark as parse } from "
+                    "'./tools/bench/src/runners/viewer_auto_window_peak.mjs';\n"
+                    "try { parse('123 maximum resident set size\\n"
+                    "456 maximum resident set size'); } catch (error) { "
+                    "if (String(error).includes('expected exactly one "
+                    "maximum resident set size line')) process.exit(0); "
+                    "throw error; }\n"
+                    "console.error('the high-water-mark guard accepted a "
+                    "stderr with two high-water-mark lines'); "
+                    "process.exit(1);",
+                ),
+                "the high-water-mark guard accepted a stderr with two "
+                "high-water-mark lines",
+                level=1,
+            ),
+            Probe(
+                "bench.auto-window-peak.hwm-integer",
+                _auto_window_peak_accepts_a_digitless_line,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { parseHighWaterMark as parse } from "
+                    "'./tools/bench/src/runners/viewer_auto_window_peak.mjs';\n"
+                    "try { parse('maximum resident set size'); } catch "
+                    "(error) { if (String(error).includes('no integer on "
+                    "the high-water-mark line')) process.exit(0); }\n"
+                    "console.error('the high-water-mark guard accepted a "
+                    "line without a figure'); process.exit(1);",
+                ),
+                "the high-water-mark guard accepted a line without a figure",
+                level=1,
+            ),
+            Probe(
+                "bench.auto-window-peak.base-differences",
+                _auto_window_peak_accepts_two_base_differences,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { baseDiagnosis as diagnose } from "
+                    "'./tools/bench/src/runners/viewer_auto_window_peak.mjs';\n"
+                    "try { diagnose([1, 2]); } catch (error) { "
+                    "if (String(error).includes('exactly three "
+                    "differences')) process.exit(0); throw error; }\n"
+                    "console.error('the base diagnosis accepted a tree "
+                    "without three differences'); process.exit(1);",
+                ),
+                "the base diagnosis accepted a tree without three "
+                "differences",
+                level=1,
+            ),
+            Probe(
+                "bench.auto-window-peak.changed-differences",
+                _auto_window_peak_accepts_two_changed_differences,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { changedTreeVerdict as verdict } from "
+                    "'./tools/bench/src/runners/viewer_auto_window_peak.mjs';\n"
+                    "try { verdict([1, 2, 3], [1, 2]); } catch (error) { "
+                    "if (String(error).includes('exactly three "
+                    "differences')) process.exit(0); throw error; }\n"
+                    "console.error('the changed verdict accepted a tree "
+                    "without three differences'); process.exit(1);",
+                ),
+                "the changed verdict accepted a tree without three "
+                "differences",
+                level=1,
+            ),
+            Probe(
+                "bench.auto-window-peak.case-validity",
+                _auto_window_peak_accepts_an_invalid_case,
+                script(
+                    "node", "--input-type=module", "-e",
+                    "import { assertCaseValidity as assertCase } from "
+                    "'./tools/bench/src/runners/viewer_auto_window_peak.mjs';\n"
+                    "try { assertCase({ name: 'probe' }); } catch (error) "
+                    "{ if (String(error).includes('failed its validity "
+                    "criteria')) process.exit(0); throw error; }\n"
+                    "console.error('the validity guard accepted a case "
+                    "record with nothing in it'); process.exit(1);",
+                ),
+                "the validity guard accepted a case record with nothing "
+                "in it",
+                level=1,
+            ),
+        ),
+        limit="Four claims have no probe: the did-not-end throw at runner "
+              "line 422, the pgrep count throw at line 658, the byte-length "
+              "throw at line 748 and the padding throw at line 767. The "
+              "covered_by test never drives them. Its vm harness fakes "
+              "`http.request`, `spawn` and `execFile`, so the line 658 and "
+              "line 422 throws are reachable through `measureCase` and "
+              "`signalAllChildrenAndConfirmGone` with those fakes, and no "
+              "probe drives them yet. The line 748 and line 767 throws run "
+              "before the first `measureCase`, inside `run`, which the "
+              "harness does not expose because `run` starts with "
+              "`ensureViewerBinary`.",
+        covered_by=("tools/bench/tests/viewer_auto_window_peak_test.mjs",),
     ),
     Guard(
         id="viewer-browser.aspect",

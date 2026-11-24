@@ -1724,3 +1724,16 @@ taken in the batch from a worktree at the S49 base commit `410a747f`, which
 holds no F-277 product code, with the instrument applied, using the case
 order of the approved measurement-sequence amendment. Nothing else in this
 plan changes: no criterion, threshold, budget or tolerance.
+
+## Coordinator correction, the remote route's automatic window, 2026-11-24
+
+The Scope item that says no automatic window exists in the wasm session was
+true at design time and is not since S48: `crates/ocelli-wasm/src/remote.rs`
+computes a per-image automatic window for the remote route over the frame
+it has already unpacked into `stored_scratch`, with the same 2^20 pool. That
+scratch is the remote decode's own buffer, in the browser decode worker,
+outside the folder viewer's resident bound, so this story's bound neither
+applies to it nor changes it. Product pass 2 measured that routing it
+through the frame provider unpacked the frame's samples twice for bit-identical output,
+so the remote route keeps `auto_window` over its scratch, and the test in
+`crates/ocelli-wasm/tests/remote_independent.rs` pins its window.

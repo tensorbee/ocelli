@@ -388,6 +388,7 @@ run_gate() {
                    tools/bench/tests/tier_startup_test.mjs \
                    tools/bench/tests/viewer_work_test.mjs \
                    tools/bench/tests/viewer_colour_frame_test.mjs \
+                   tools/bench/tests/viewer_auto_window_peak_test.mjs \
                    tools/bench/tests/viewer_icc_frame_guard_test.mjs \
                    tools/bench/tests/comparison_page_test.mjs \
                    tools/bench/tests/comparison_run_test.mjs \
@@ -593,7 +594,8 @@ run_gate() {
                  python3 scripts/corpus_check.py &&
                  python3 scripts/corpus_check.py --decode-digests &&
                  python3 scripts/corpus_tests.py --metadata-check &&
-                 cargo test -p ocelli-dicom --test corpus -- --ignored ;;
+                 cargo test -p ocelli-dicom --test corpus -- --ignored &&
+                 cargo test -p ocelli-codec --test mpeg2_corpus_identity -- --ignored ;;
     # F-011. The reference half renders and the comparator judges, and the gate
     # means both. Chained on `&&` for the reason the corpus arm gives above: a
     # case arm returns the status of its LAST command, so an unchained
