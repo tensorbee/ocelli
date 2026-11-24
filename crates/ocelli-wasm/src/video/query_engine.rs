@@ -1925,15 +1925,7 @@ mod tests {
             "the below-one-sample context is refused by the generic SampleShape variant"
         );
         assert_eq!(
-            evaluate_region(
-                &region,
-                &short,
-                &mut points,
-                &mut edges,
-                &mut mask,
-                0,
-                None
-            ),
+            evaluate_region(&region, &short, &mut points, &mut edges, &mut mask, 0, None),
             Err(RegionStop::SampleShape),
             "the below-one-sample context is refused by the generic region SampleShape variant"
         );

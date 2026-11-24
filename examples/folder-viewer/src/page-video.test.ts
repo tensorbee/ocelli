@@ -307,6 +307,17 @@ describe("actual preview consumer guards", () => {
     const bad = preview(new Response(new Uint8Array(6), { headers: { "X-Ocelli-Width": "2", "X-Ocelli-Height": "1", "X-Ocelli-Channels": "3" } }), mono);
     await expect(bad.call<Promise<unknown>>("requestGrey", bad.image, { view: bad.owner })).rejects.toMatchObject({ name: "VideoUnavailable" });
   });
+  it("refuses a one-channel reply to a colour row with the grid sentence and cancels its body, review N2", async () => {
+    // The grid guard requires a colour video row's reply to carry exactly
+    // the row's three channels, and it decides on the headers alone: the
+    // one-channel body is cancelled unread and the refusal names the grid.
+    const cancel = vi.fn();
+    const response = new Response(new ReadableStream({ cancel }), { headers: { "X-Ocelli-Width": "2", "X-Ocelli-Height": "1", "X-Ocelli-Channels": "1" } });
+    const p = preview(response);
+    await expect(p.call<Promise<unknown>>("requestGrey", p.image, { view: p.owner })).rejects.toMatchObject({
+      name: "VideoUnavailable", message: "The video preview grid did not match its source." });
+    expect(cancel).toHaveBeenCalledOnce();
+  });
   it("cancels a held video error body when the viewport aborts", async () => {
     const cancel = vi.fn(); const stream = new ReadableStream({ cancel }); const abort = new AbortController();
     const p = preview(new Response(stream, { status: 400 }));
