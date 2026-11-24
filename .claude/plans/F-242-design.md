@@ -438,14 +438,26 @@ both native and browser playback, the lazy MPEG-2 module and MONOCHROME2 in
 the codec and wasm session are integrated and reviewed slice by slice. The S48 whole-sprint review found
 the story incomplete. These remain.
 
-- **AC9, not run.** The corpus audit's independent decode compares ffmpeg
-  with ffmpeg's own gold and never calls Ocelli's decoder. S49 adds a
-  harness that decodes the six MPEG-2 corpus clips through `Mpeg2Session`,
+- **AC9, measured divergence, done in S49 slice B.** The corpus audit's independent decode compares ffmpeg
+  with ffmpeg's own gold and never calls Ocelli's decoder. The
+  `mpeg2_divergence` example in `ocelli-codec` now decodes the six MPEG-2 corpus clips through `Mpeg2Session`,
   keeps ffmpeg's raw planes, and records per plane and per frame the largest
   and mean absolute difference, the frame code read back from every frame,
   and the ffmpeg version and command in `docs/lld/codecs.md` under D14.
-- **AC7, native frame codes.** No native test reads frame `n`'s embedded
-  code from the six MPEG-2 corpus clips, interlaced ones included.
+- **AC7, native frame codes, done in S49 slice B.** `crates/ocelli-codec/tests/mpeg2_corpus_identity.rs` reads frame `n`'s embedded
+  code from all five colour clips in a fixed-seed shuffled order, all 60 of
+  60, with the interlaced field bands checked and each clip's Part 10
+  wrapper held to the gold's recorded `part10_sha256`. The test is
+  `#[ignore]`d with the corpus reason and run by `bin/ocelli.sh gate
+  corpus`. AC7's MONOCHROME2 clause is not pinned by that suite, because a
+  second native decode of the mono clip's stream, which is the progressive
+  clip's own stream under the MONOCHROME2 wrapper, proves nothing about
+  the monochrome chain. The clause is pinned through the real page by
+  `examples/folder-viewer/tests/browser/video.mjs`'s mono row
+  (`monochrome2Case`, slice A) and natively, on a still MONOCHROME2 frame, by
+  `examples/folder-viewer/tests/preview.rs`'s
+  `colour_server_channels_and_held_window_survive_a_refusal`, which holds
+  the preview server's one-channel reply to a MONOCHROME2 frame.
 - **AC5, IEEE 1180 statistics.** Annex A requirement 2 is recorded as
   limits, not measured values.
 - **AC14.** The reconciliation against the in-force H.262 edition is open.
@@ -463,5 +475,6 @@ the story incomplete. These remain.
   `.claude/reviews/F-242-s49-lazy-mono-pass-1.md` D1, is fixed by this
   slice A:** the page now accepts exactly one channel for a monochrome
   video row and exactly three for a colour row, pinned by the
-  `page-video.test.ts` regression, so plan item 5 and the page clause of
-  AC7 hold for the folder viewer.
+  `page-video.test.ts` regression and the MONOCHROME2 row in
+  `examples/folder-viewer/tests/browser/video.mjs`, so plan item 5 and the
+  page clause of AC7 hold for the folder viewer.

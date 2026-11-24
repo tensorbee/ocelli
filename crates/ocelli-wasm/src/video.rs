@@ -7454,6 +7454,15 @@ mod tests {
             0,
             landing.epoch
         ));
+        // A shown index other than the committed one is not the held frame,
+        // review pass 3 N1: the shown-index clause pins the commitment to
+        // the sample that committed it.
+        assert!(!super::held_frame_committed(
+            &session,
+            Some(1),
+            0,
+            landing.epoch
+        ));
         assert!(super::held_frame_answers(
             super::held_frame_committed(&session, Some(0), 0, landing.epoch),
             false
