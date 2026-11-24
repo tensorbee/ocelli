@@ -447,7 +447,7 @@ the story incomplete. These remain.
 - **AC7, native frame codes, done in S49 slice B.** `crates/ocelli-codec/tests/mpeg2_corpus_identity.rs` reads frame `n`'s embedded
   code from all five colour clips in a fixed-seed shuffled order, all 60 of
   60, with the interlaced field bands checked and each clip's Part 10
-  wrapper held to the gold's recorded `part10_sha256`. The tests are
+  wrapper held to the gold's recorded `part10_sha256`. The test is
   `#[ignore]`d with the corpus reason and run by `bin/ocelli.sh gate
   corpus`. AC7's MONOCHROME2 clause is not pinned by that suite, because a
   second native decode of the mono clip's stream, which is the progressive

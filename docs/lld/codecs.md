@@ -3223,7 +3223,7 @@ natively, on a still MONOCHROME2 frame, by `examples/folder-viewer/tests/preview
 the preview server's one-channel `X-Ocelli-Channels` reply to a
 MONOCHROME2 frame.
 
-Both tests in the suite carry
+The suite's one test carries
 `#[ignore = "requires the verified local corpus through bin/ocelli.sh gate corpus"]`,
 the convention of `crates/ocelli-dicom/tests/corpus.rs`'s corpus test, so
 an absent corpus reports `ignored` with its reason instead of an `ok` that
