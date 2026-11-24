@@ -515,6 +515,21 @@ function datasetOf(bytes: Uint8Array): Record<string, unknown> {
   return dcmjs.data.DicomMetaDictionary.naturalizeDataset(dcmjs.data.DicomMessage.readFile(copy).dict);
 }
 
+function first(value: unknown): Record<string, unknown> {
+  const item: unknown = Array.isArray(value) ? value[0] : value;
+  if (item === null || typeof item !== "object") {
+    throw new Error("expected an item");
+  }
+  return item as Record<string, unknown>;
+}
+
+function list(value: unknown): Record<string, unknown>[] {
+  if (Array.isArray(value)) {
+    return value as Record<string, unknown>[];
+  }
+  return value === undefined ? [] : [value as Record<string, unknown>];
+}
+
 describe("review pass 1", () => {
   it("saves a study whose every mark was deleted", () => {
     // D2 and lead amendment 3. PS3.16 TID 1500 row 6 may be empty, so the
@@ -1451,6 +1466,48 @@ describe("the phase 1 saved kinds", () => {
     expect("mark" in cobbRead ? cobbRead.mark.type : "").toBe("cobb");
     const arrowRead = groupToMark(arrow);
     expect("mark" in arrowRead ? arrowRead.mark.type : "").toBe("arrow");
+  });
+
+  it("cobb_saves_the_unit_scheme_version_and_a_length_saves_none", () => {
+    // P1-AC8. dcmjs's Cobb writer, 22070 to 22088, writes CodingSchemeVersion
+    // 1.4 on the Measurement Units Code Sequence item of the degree unit,
+    // Coding Scheme Version (0008,0103) being PS3.3 8.2's optional attribute
+    // of a code sequence item. The version is optional per item, so a length
+    // NUM writes none and no other mark's output changes, and the saved Cobb
+    // round trips through load, the version riding the unit code.
+    const built = report([
+      mark("cobb", [{ x: 10, y: 10 }, { x: 20, y: 10 }, { x: 10, y: 20 }, { x: 20, y: 26 }], {
+        result: {
+          shape: "cobb",
+          calibration: { source: "pixel-spacing", row_mm: 0.5, column_mm: 1 },
+          angle: { value: 30, unit: "°", text: "30.0°" },
+        },
+      }),
+      mark("length", [{ x: 0, y: 0 }, { x: 9, y: 9 }], { result: lengthReply("pixel-spacing", Math.hypot(9 * 2, 9 * 1), "mm") }),
+    ]);
+    const dataset = datasetOf(onlyBytes(built, "sr"));
+    const measurements = list(dataset.ContentSequence).find(
+      (item) => first(item.ConceptNameCodeSequence).CodeValue === "126010",
+    );
+    const groups = list(measurements?.ContentSequence);
+    const cobbGroup = groups[0];
+    const lengthGroup = groups[1];
+    if (cobbGroup === undefined || lengthGroup === undefined) {
+      throw new Error("expected a cobb group and a length group");
+    }
+    const unitOf = (group: Record<string, unknown>): Record<string, unknown> => {
+      const num = list(group.ContentSequence).find((item) => item.ValueType === "NUM");
+      return first(first(num?.MeasuredValueSequence).MeasurementUnitsCodeSequence);
+    };
+    expect(unitOf(cobbGroup)).toMatchObject({ CodeValue: "deg", CodingSchemeVersion: "1.4" });
+    expect(unitOf(lengthGroup).CodingSchemeVersion).toBeUndefined();
+    const read = readTid1500Groups(onlyBytes(built, "sr"));
+    const cobbNum = item(read?.groups[0] ?? null, "NUM");
+    if (cobbNum.valueType !== "NUM") throw new Error("expected a NUM");
+    expect(cobbNum.unitVersion).toBe("1.4");
+    const placed = load([built], [ct]);
+    const kinds = placed.marks.map((one: { mark: Mark }) => one.mark.type);
+    expect(kinds.filter((kind: string) => kind === "cobb")).toEqual(["cobb"]);
   });
 
   it("bidirectional_is_one_group_of_two_nums_without_a_group_region", () => {

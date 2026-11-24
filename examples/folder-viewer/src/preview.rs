@@ -80,6 +80,10 @@ const IMAGER_PIXEL_SPACING: Tag = Tag(0x0018, 0x1164);
 /// Estimated Radiographic Magnification Factor, PS3.3 C.8.7.5.
 const MAGNIFICATION_FACTOR: Tag = Tag(0x0018, 0x1114);
 const IMAGE_ORIENTATION: Tag = Tag(0x0020, 0x0037);
+/// Image Laterality (0020,0062), PS3.3 C.7.6.1.
+const IMAGE_LATERALITY: Tag = Tag(0x0020, 0x0062);
+/// Laterality (0020,0060), PS3.3 C.7.3.1.
+const LATERALITY: Tag = Tag(0x0020, 0x0060);
 const PIXEL_MEASURES_SEQUENCE: Tag = Tag(0x0028, 0x9110);
 const PLANE_ORIENTATION_SEQUENCE: Tag = Tag(0x0020, 0x9116);
 const SERIES_UID: Tag = Tag(0x0020, 0x000E);
@@ -3643,8 +3647,8 @@ pub(crate) struct KeptReplies {
 struct Shared {
     /// Up to and including `monochrome`.
     head: String,
-    /// `frameOfReferenceUid`, the corner fields, `presets`, `cine` and
-    /// `frameTimeMs`.
+    /// `frameOfReferenceUid`, `laterality`, the corner fields, `presets`,
+    /// `cine` and `frameTimeMs`.
     middle: String,
     /// `windowsPerFrame` and `planes`, to the closing brace.
     tail: String,
@@ -4021,6 +4025,7 @@ impl InspectParts {
             &sendable_uid(optional_text(object, FRAME_OF_REFERENCE).ok().flatten()),
             false,
         );
+        push_field(&mut middle, "laterality", &laterality_of(object), false);
         push_corner_fields(&mut middle, object);
         push_presets(&mut middle, object);
         push_cine(&mut middle, metadata.as_ref());
@@ -4056,6 +4061,18 @@ impl InspectParts {
             metadata,
         })
     }
+}
+
+/// The image's lateral side: Image Laterality (0020,0062) first, then
+/// Laterality (0020,0060) when (0020,0062) is absent, PS3.3 C.7.6.1 and
+/// C.7.3.1. Empty when neither is present. An element that cannot be read
+/// is absent, as the neighbouring fields read.
+fn laterality_of(object: &DefaultDicomObject) -> String {
+    let image = text_or_empty(object, IMAGE_LATERALITY).unwrap_or_default();
+    if !image.is_empty() {
+        return image;
+    }
+    text_or_empty(object, LATERALITY).unwrap_or_default()
 }
 
 /// `cine` and `frameTimeMs` of one object, from [`cine_timing`].

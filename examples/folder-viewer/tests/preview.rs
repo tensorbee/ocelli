@@ -2280,6 +2280,31 @@ fn inspect_reports_the_stored_study_time() -> Result<(), String> {
 }
 
 #[test]
+fn inspect_reports_the_image_laterality() -> Result<(), String> {
+    // PS3.3 C.7.6.1: Image Laterality (0020,0062) names the image's lateral
+    // side and is read first. PS3.3 C.7.3.1: Laterality (0020,0060) names
+    // the lateral side of the series and is read only when (0020,0062) is
+    // absent. With neither present the field is empty, as every other
+    // absent inspect text reads.
+    let image_left = short_le((0x0020, 0x0062), *b"CS", &text_pad("L"))?;
+    let series_right = short_le((0x0020, 0x0060), *b"CS", &text_pad("R"))?;
+    for (extra, want) in [
+        (vec![image_left.clone()], "\"laterality\":\"L\""),
+        (vec![series_right.clone()], "\"laterality\":\"R\""),
+        (vec![image_left, series_right], "\"laterality\":\"L\""),
+        (Vec::new(), "\"laterality\":\"\""),
+    ] {
+        let file = tagged_frame_with(1, &50_u16.to_le_bytes(), &extra)?;
+        let json =
+            inspect_json(&file, 0).map_err(|_| "inspect_json refused the file".to_owned())?;
+        if !json.contains(want) {
+            return Err(format!("inspect did not give {want}: {json}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn headers_json_lists_the_window_and_hides_pixels() -> Result<(), String> {
     let file = tagged_frame(1, &50_u16.to_le_bytes())?;
     let json = headers_json(&file).map_err(|_| "headers_json refused the file".to_owned())?;
