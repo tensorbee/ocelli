@@ -1471,3 +1471,41 @@ input and sidecar digests, exact producer binary hashes and direct exits.
 It reuses reference pixels without rerunning the browser and makes no new
 colour parity or whole-corpus gate claim. The normal final corpus gate
 remains separate.
+
+## ECG waveform comparison, F-288
+
+`buildPage` also builds `ecg.html` and `ecg.js`, the fourth page, and
+`node tools/oracle/src/ecg.mjs` drives it. The driver imports the F-265
+synthetic record builders from
+`examples/folder-viewer/tests/browser/waveform-records.mjs`, the same module
+the browser tests import, so both sides of every row consume the same bytes.
+It writes thirteen records into a temporary directory: R0 to R10 from the
+shared builders, plus two cornerstone-side-only records composed by the
+driver's side-effect-free record-set module
+`tools/oracle/src/ecg-records.mjs`, R3b (two groups whose group items
+differ) and R11 (a nonzero Channel Time Skew). Before the run it asserts that
+its composer with no variation is
+byte-equal to `waveform(0, 'Base', {})` and that R11 naturalises to R0's
+dataset with only `ChannelTimeSkew` 0.1 differing on the three channel items.
+
+The page naturalises one record per distinct image id through the NATURALIZED
+add path, records the ECG and CALIBRATION metadata modules, drives the legacy
+`ViewportType.ECG` viewport through `setEcg`, and for R1 additionally the
+`ViewportType.ECG_NEXT` viewport through `setDisplaySets`. It reads the drawn
+canvas back as per-row counts of trace white, baseline brown and label
+yellow plus each row's first and last white column, so no pixel leaves the
+page. Each record's console capture is settled shut inside the page after
+the readback, and the driver attributes every console and pageerror message
+its listener collects after the ready window to exactly one record, failing
+the run otherwise. R1 is the positive control: the driver
+reports no later row from a run in which AC1 failed, and it exits non-zero
+unless every record produced an observation.
+
+The output is `tools/oracle/out/ecg-comparison.json`, gitignored like the
+other oracle output. It names the pin (5.8.2, asserted against both the core
+and metadata package versions the page reports), the record set, the driver
+command above and the page's `ready()` console output, and carries one entry
+per record with the measured rows beside the hand-computed expectations
+cited from the pinned source. The measured statements themselves live in the
+F-288 plan's comparison table and the F-265 row of the showcase's More page,
+not here.

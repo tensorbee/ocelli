@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Ocelli oracle, cornerstone3D ECG waveform comparison</title>
+    <style>
+      /* The page is never looked at by a person. The two viewport cells are
+         sized from the driver's setup, and everything else is kept out of the
+         way so no stylesheet can move a pixel. */
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: #000;
+      }
+      #viewport {
+        position: absolute;
+        top: 0;
+        left: 0;
+        line-height: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="viewport"></div>
+    <script type="module" src="./ecg.js"></script>
+  </body>
+</html>

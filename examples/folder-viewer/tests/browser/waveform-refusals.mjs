@@ -1,7 +1,6 @@
 /* global seriesList */
 // F-265 AC6/7/10/14. Synthetic ordinary format refusals through the real viewer.
 import assert from 'node:assert/strict';
-import { Buffer } from 'node:buffer';
 import { createServer } from 'node:net';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -9,52 +8,9 @@ import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const root = process.env.F265_REPO || fileURLToPath(new URL('../../../../', import.meta.url));
-const { longEl, shortEl, startViewer, stopViewer } = await import(pathToFileURL(root + '/tools/bench/src/viewer_work.mjs'));
+const { startViewer, stopViewer } = await import(pathToFileURL(root + '/tools/bench/src/viewer_work.mjs'));
 const { loadPlaywright } = await import(pathToFileURL(root + '/examples/folder-viewer/tests/browser/aspect.mjs'));
-
-function text(value, nul = false) {
-  return Buffer.from(value.length % 2 ? value + (nul ? '\0' : ' ') : value, 'ascii');
-}
-function u16(value) { const bytes = Buffer.alloc(2); bytes.writeUInt16LE(value); return bytes; }
-function u32(value) { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; }
-function el(group, element, vr, value) {
-  return shortEl(group, element, vr, typeof value === 'string' ? text(value, vr === 'UI') : value);
-}
-function sequence(group, element, items) {
-  return longEl(group, element, 'SQ', Buffer.concat(items.map(value => {
-    const header = Buffer.alloc(8);
-    header.writeUInt16LE(0xfffe); header.writeUInt16LE(0xe000, 2); header.writeUInt32LE(value.length, 4);
-    return Buffer.concat([header, value]);
-  })));
-}
-
-function waveform(index, title, options = {}) {
-  const sop = options.sop || '1.2.840.10008.5.1.4.1.1.9.1.2';
-  const uid = '2.25.265600' + index;
-  const meta = Buffer.concat([longEl(2, 1, 'OB', Buffer.from([0, 1])), el(2, 2, 'UI', sop),
-    el(2, 3, 'UI', uid), el(2, 0x10, 'UI', '1.2.840.10008.1.2.1'), el(2, 0x12, 'UI', '2.25.265')]);
-  const definitions = ['I', 'II', 'III'].map(label => Buffer.concat([
-    el(0x3a, 0x203, 'SH', label), el(0x3a, 0x21a, 'US', u16(options.bits || 16)),
-    el(0x3a, 0x210, 'DS', '0.001'), el(0x3a, 0x212, 'DS', '1'), el(0x3a, 0x213, 'DS', '0'),
-    sequence(0x3a, 0x211, [Buffer.concat([el(8, 0x100, 'SH', 'mV'), el(8, 0x102, 'SH', 'UCUM'), el(8, 0x104, 'LO', 'millivolt')])]),
-    ...(options.bothSkews ? [el(0x3a, 0x214, 'DS', '0'), el(0x3a, 0x215, 'DS', '0')] : [])
-  ]));
-  // PS3.3 C.10.9.1.7: 501 samples, 3 channels, one SS16 word each.
-  // Required length = 501 * 3 * 2 = 3006 bytes. Keep malformed OW even.
-  const data = Buffer.alloc(3006 + (options.extraBytes || 0));
-  for (let sample = 0; sample < 501; sample++) for (let lane = 0; lane < 3; lane++) {
-    const offset = 2 * (sample * 3 + lane);
-    if (offset + 2 <= data.length) data.writeInt16LE(sample === 0 ? 0 : sample === 500 ? 1000 : 500, offset);
-  }
-  const group = Buffer.concat([el(0x3a, 5, 'US', u16(3)), el(0x3a, 0x10, 'UL', u32(501)),
-    el(0x3a, 0x1a, 'DS', '500'), sequence(0x3a, 0x200, definitions),
-    el(0x5400, 0x1004, 'US', u16(options.bits || 16)), el(0x5400, 0x1006, 'CS', 'SS'),
-    longEl(0x5400, 0x1010, 'OW', data)]);
-  return Buffer.concat([Buffer.alloc(128), Buffer.from('DICM'), el(2, 0, 'UL', u32(meta.length)), meta,
-    el(8, 0x16, 'UI', sop), el(8, 0x18, 'UI', uid), el(8, 0x60, 'CS', 'ECG'), el(8, 0x103e, 'LO', title),
-    el(0x20, 0xd, 'UI', '2.25.265600'), el(0x20, 0xe, 'UI', '2.25.265610' + index),
-    sequence(0x5400, 0x100, Array.from({ length: options.groups ?? 1 }, () => group))]);
-}
+import { waveform, refusalCases } from './waveform-records.mjs';
 
 async function freePort() {
   const server = createServer();
@@ -67,16 +23,7 @@ async function freePort() {
 async function main() {
   const binary = process.env.F265_VIEWER_BINARY;
   if (!binary) throw new Error('F265_VIEWER_BINARY must name a matched normal viewer build');
-  const cases = [
-    { title: 'Truncated samples', code: 'waveform-truncated', options: { extraBytes: -2 } },
-    { title: 'Extra samples', code: 'waveform-extra', options: { extraBytes: 2 } },
-    { title: 'Zero groups', code: 'waveform-groups', options: { groups: 0 } },
-    { title: 'Two groups', code: 'waveform-groups', options: { groups: 2 } },
-    { title: 'Both skew forms', code: 'waveform-skew', options: { bothSkews: true } },
-    { title: 'Respiratory class', code: 'waveform-class', options: { sop: '1.2.840.10008.5.1.4.1.1.9.6.1' } },
-    { title: 'General thirty two bit class', code: 'waveform-class', options: { sop: '1.2.840.10008.5.1.4.1.1.9.1.4' } },
-    { title: 'Unsupported sample width', code: 'waveform-interpretation', options: { bits: 32 } }
-  ];
+  const cases = refusalCases;
   let directory, viewer, browser;
   try {
     directory = await mkdtemp(join(tmpdir(), 'ocelli-f265-format-refusals-'));
