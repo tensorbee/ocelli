@@ -1024,8 +1024,9 @@ and the same `web_sys_unstable_apis` cfg applies. The plain video build
 refuses an MPEG-2 source by name with code 3 and a message that names the
 MPEG-2 module. The built pkg-video measures 3087206 bytes against the
 recorded 2943774, which leaves 3756 bytes under the record's 3090962
-ceiling. The growth arrived with F-241's owned DICOMweb input path, and
-no record attributed it by symbol, because a release build strips names.
+ceiling. The largest attributed contributor to the growth is F-241's owned
+DICOMweb input path, and no record attributed it by symbol before S49 slice C,
+because a release build strips names.
 The mpeg2 record's
 measured size is 3177941 bytes, recorded with `--accept-mpeg2`, which writes
 that file and nothing else.
@@ -1047,13 +1048,14 @@ recorded growth comes from unstripped raw cdylib builds, `cargo build
 --no-default-features --features video-worker` with
 `RUSTFLAGS='--cfg web_sys_unstable_apis'` and
 `CARGO_PROFILE_RELEASE_STRIP=none` so the name section survives, built
-without the wasm-opt remap the shipped build applies, of the
+without the `--remap-path-prefix` flags `wasm_remap_config` gives the
+shipped build, of the
 recorded pre-growth source checkpoint a5b92d40 (8729551 raw bytes) and the
 tip (8974636 raw bytes), both built on the same toolchain on 2026-11-24 and
 diffed with `twiggy diff`, the crate-hash disambiguators normalized so the
 same symbol's minus and plus rows net out. The raw delta is 245085 bytes,
 larger than the shipped 143432 because the raw build keeps the 67823 bytes
-of function-name entries that wasm-opt strips and the
+of function-name entries that the release profile's `strip = true` removes and the
 `__wasm_bindgen_unstable` section that wasm-bindgen removes, along with
 code wasm-opt shrinks. The largest net-growing symbols, in raw bytes:
 

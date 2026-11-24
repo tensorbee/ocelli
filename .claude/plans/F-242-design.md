@@ -465,8 +465,8 @@ the story incomplete. These remain.
   `docs/lld/codecs.md`.
 - **AC14.** The reconciliation against the in-force H.262 edition is open.
 - **AC13, attributed by symbol, done in S49 slice C.** `pkg-video` measures 3,087,206 bytes against a recorded
-  2,943,774 and a 3,090,962 ceiling. The growth arrived with F-241's owned
-  DICOMweb input path and was not attributed by symbol. The tip build
+  2,943,774 and a 3,090,962 ceiling. The largest attributed contributor to the growth is F-241's owned
+  DICOMweb input path, which no record attributed by symbol before this slice. The tip build
   is byte-identical to a build of the base 410a747f, so the growth predates
   the sprint, and the largest growing symbols of the recorded gap are
   attributed in `docs/lld/build-targets.md` from unstripped builds.

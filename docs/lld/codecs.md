@@ -2383,16 +2383,16 @@ reconstructed-coefficient range of -2048 through 2047, and those clipped
 coefficients feed both the implementation under test and a double-precision
 reference IDCT whose outputs are rounded and clipped to requirement 1's -256
 through 255. The all-zero input case runs once, one input that every
-condition shares.
+condition shares, and the test asserts all 64 of its outputs are 0.
 
-| Condition | Peak error, limit 1 | Peak mean square error, limit 0.06 | Overall mean square error, limit 0.02 | Peak mean error, limit 0.015 | Overall mean error, limit 0.0015 | All-zero input |
-|---|---|---|---|---|---|---|
-| -256 to 255, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
-| -5 to 5, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
-| -300 to 300, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
-| -256 to 255, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
-| -5 to 5, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
-| -300 to 300, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
+| Condition | Peak error, limit 1 | Peak mean square error, limit 0.06 | Overall mean square error, limit 0.02 | Peak mean error, limit 0.015 | Overall mean error, limit 0.0015 |
+|---|---|---|---|---|---|
+| -256 to 255, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+| -5 to 5, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+| -300 to 300, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+| -256 to 255, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+| -5 to 5, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+| -300 to 300, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
 
 Every measured value is zero because the operator decision's `f64` IDCT
 rounds once, after both passes, and so agrees with the double-precision
