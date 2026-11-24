@@ -1,6 +1,6 @@
 # F-288, Measured cornerstone comparison of ECG waveform viewing in the showcase
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.74
 **Sprint**: S49
 **Estimate**: 1w
@@ -145,6 +145,9 @@ In scope:
   (`tools/oracle/src/ecg.mjs`), both implementation-time files. The page
   exposes `window.__oracleEcg` with the same `ready()` plus per-record call
   shape the existing pages use (`tools/oracle/page/app.mjs` lines 4 to 5).
+  Both viewport classes the More row names are measured: the legacy
+  `ViewportType.ECG` pass over every record and one `ViewportType.ECG_NEXT`
+  pass over R1 (AC11).
 - `tools/oracle/build-page.mjs` gains the page in `PAGE_HTML` (line 49) and
   `entryPoints` (lines 177 to 180).
 - The record builders and the refusal case list move from the two browser
@@ -153,9 +156,13 @@ In scope:
   both test files and by the driver. The builders' bodies move without
   changing, and no assertion in the tests changes. The module also exports
   the element helpers the builders use (`u16`, `u32`, `el`, `sequence`,
-  `waveform-refusals.mjs` lines 15 to 28), from which the driver composes
-  the two cornerstone-only records R3b and R11, so no existing case's bytes
-  change.
+  `waveform-refusals.mjs` lines 15 to 28) and re-exports `longEl`, which the
+  builders import from `tools/bench/src/viewer_work.mjs` (exported at line
+  198, used at `waveform-refusals.mjs` lines 34 and 52). From these the
+  driver records R0 unchanged as the comparison base and builds the two
+  cornerstone-only records R3b and R11 with the composer that reproduces R0
+  byte for byte, each with only its own option added, so no existing case's
+  bytes change.
 - The comparison table in this plan filled with measured values, and the
   More F-265 row's pending sentence replaced by the measured sentences,
   each naming the viewport class it was measured on.
@@ -205,7 +212,7 @@ build gains one bundle in a gitignored dist tree.
 | The page's waveform load | `DefaultECGDataProvider.load` to `loadECGWaveform` (`core` `dist/esm/RenderingEngine/GenericViewport/ECG/DefaultECGDataProvider.js` lines 5 to 12, `core` `dist/esm/utilities/ECGUtilities.js` lines 13 to 49) | Core's `metaData` delegates to `@cornerstonejs/metadata` (`core` `dist/esm/metaData.js` lines 1 to 3) | Channel arrays, min and max, calibration |
 | The page's draw | `ECGViewport.setEcg` then `renderFrame` (`core` `dist/esm/RenderingEngine/ECGViewport.js` lines 176 to 195 and the `drawECGTraces` call at lines 380 to 387) | `ViewportType.ECG` resolves to the legacy class (`viewportTypeToViewportClass.js` lines 50 to 51), and the page leaves `config.rendering.useGenericViewport` unset so `getUseGenericViewport()` is false (`init.js` lines 164 to 166) and no remap runs (`BaseRenderingEngine.js` lines 179 to 209) | The drawn canvas, read back as bytes |
 | The page's ECG_NEXT pass over R1 | `setDisplaySets({ displaySetId: imageId })` (`GenericViewport/ECG/ECGViewport.js` lines 42 to 63) through `DefaultECGDataProvider.load` to `loadECGWaveform` (`DefaultECGDataProvider.js` lines 4 to 12), the id falling back to itself (`genericViewportDisplaySetAccess.js` lines 51 to 63) | One extra viewport of type `ViewportType.ECG_NEXT`, and the page records the constructed class or `viewport.type` so a remap to `ECGViewportLegacyAdapter` (`viewportTypeToViewportClass.js` lines 82 to 86) cannot pass silently | The drawn canvas and the direct `getImageData` read |
-| The driver's records | The builders of the new shared module `tests/browser/waveform-records.mjs`, plus R3b and R11 composed by the driver from the module's exported element helpers | Same bytes both sides, one temporary directory per run | Record files and their JSON expectations |
+| The driver's records | The builders of the new shared module `tests/browser/waveform-records.mjs`, R0 recorded unchanged as the comparison base, plus R3b and R11 built by the composer that reproduces R0 byte for byte, with only each record's own option added, from the module's exported element helpers, the composer asserted byte-equal to R0 with no variation | Same bytes both sides, one temporary directory per run | Record files and their JSON expectations |
 | `more.html`'s F-265 row | This plan's filled comparison table | `/implement-feature` section 7 edits the row text | The row's measured sentences |
 
 Unchanged consumers: the F-265 waveform browser tests' behaviour, whose
@@ -218,8 +225,8 @@ unaffected. The page's real draw path
 | Entry point / starting state | Input or event | Resulting state and output | Refusal and preserved state |
 |------------------------------|----------------|----------------------------|-----------------------------|
 | Page, no record | `render({ id, base64 })` for one record | The instance is naturalised under that id, the viewport loads and draws, the canvas is read back, one JSON observation is returned | A load throw is caught and returned as `outcome: "refused"` with the message class, no canvas readback for that record |
-| Page, previous record drawn | `render` for the next record | The engine is cleared and rebuilt per record, `setDisplaySets` calls `removeAllData` first (`ECGViewport.js` `GenericViewport` lines 42 to 43) | A refused record leaves no draw behind and is never reported against the next record's canvas |
-| Metadata registry | Records with distinct image ids | Each record's instance is reachable only under its own id, the builders already give distinct UIDs (`waveform-refusals.mjs` line 33) | A duplicate id across records would alias two instances, so the driver asserts id uniqueness before the run |
+| Page, previous record drawn | `render` for the next record | The engine is cleared and rebuilt per record: the legacy pass resets through `setEcg`'s `clearDisplaySets()` (`RenderingEngine/ECGViewport.js` line 177), the ECG_NEXT pass through `setDisplaySets`, which calls `removeAllData` first (`GenericViewport/ECG/ECGViewport.js` lines 42 to 43) | A refused record leaves no draw behind and is never reported against the next record's canvas |
+| Metadata registry | Records with distinct image ids | Each record's instance is reachable only under its own id, the driver gives each record a distinct image id and asserts it, and the metadata store keys by image id, so R3b and R11 sharing R0's SOP Instance UID (both built at index 0, `waveform-refusals.mjs` line 33) do not alias | A duplicate id across records would alias two instances, so the driver asserts id uniqueness before the run |
 
 The harness is otherwise stateless: nothing is cached between runs, the page
 is reloaded by the driver per run, and the invariants that span consumers
@@ -231,9 +238,9 @@ row after AC1 is reported only from a run in which AC1 passed first.
 | Resource or visible state | Acquired or staged by | Lifetime identity | Observable commit point | Failure and duplicate-operation behavior |
 |---------------------------|-----------------------|-------------------|-------------------------|------------------------------------------|
 | Temporary record directory | The driver, one `mkdtemp` per run, the pattern of `waveform.mjs` lines 60 to 63 | Run-local path | Records written and byte-length checked before the browser starts | The driver removes the directory in a `finally` block, the same discipline as `waveform.mjs` line 94 and its `finally` removals at lines 1056 to 1057 |
-| Comparison JSON | The driver, written to `tools/oracle/out/ecg-comparison.json`, inside the gitignored `tools/oracle/out` | Named by run date and the pin in a header field | The driver exits non-zero unless every record produced an observation | A rerun overwrites the file whole, the run is deterministic, no randomness enters the records |
+| Comparison JSON | The driver, written to `tools/oracle/out/ecg-comparison.json`, inside the gitignored `tools/oracle/out` | Named by run date, the pin and the page's `ready()` init console output in header fields | The driver exits non-zero unless every record produced an observation | A rerun overwrites the file whole, the run is deterministic, no randomness enters the records |
 | Built page bundle | `npm run build:page` in `tools/oracle`, into the gitignored `page/dist` | Content of the pinned sources at build time | `build-page.mjs` prints its built page count (line 215) | Rebuild is idempotent |
-| The durable statements | This plan's filled table, the `more.html` F-265 row and the matching section of `docs/lld/oracle.md` | Tracked files | The implementation commit | A measured number contradicted by a rerun stops the story and reopens the row, the plan is not edited around a failed rerun |
+| The durable statements | This plan's filled table, the `more.html` F-265 row and the matching section of `docs/lld/oracle.md` | Tracked files, each naming the cornerstone pin 5.8.2, the record set R0 to R10 plus R3b and R11, and the driver command `node tools/oracle/src/ecg.mjs` that regenerates the JSON | The implementation commit | A measured number contradicted by a rerun stops the story and reopens the row, the plan is not edited around a failed rerun |
 
 There is no browser or device setter to recover: the page requests no GPU
 context (the ECG viewport takes a 2d context, `GenericViewport/ECG/ECGViewport.js`
@@ -244,7 +251,10 @@ same list carries (line 504) is kept, per Approach step 3.
 
 ## Numbered acceptance inventory
 
-The records. R1 and R2 are `waveform(false)` and `waveform(true)` of
+The records. R0 is the refusal builder's own base record, `waveform(0,
+'Base', {})` with no case options (`waveform-refusals.mjs` lines 31 to 57),
+the comparison base for AC6 and AC10. R1 and R2 are `waveform(false)` and
+`waveform(true)` of
 `tests/browser/waveform.mjs` lines 36 to 50: three channels I, II, III, 501
 samples per channel at 500 Hz, 16-bit SS, R1 with sensitivity 0.001 mV,
 correction 1, baseline 0 and stored 0 at sample 0, 500 in the middle and
@@ -261,10 +271,12 @@ cornerstone-side only and are never run through the showcase: R3b, two
 groups whose group items differ (a different plateau value in group two),
 built because the R3 builder repeats one identical group buffer
 (`waveform-refusals.mjs` line 56), and R11, a single group with a nonzero
-Channel Sample Skew, (003A,0214) = `'0.1'`, which is 50 samples at 500 Hz,
-built because R10 writes both skew forms as `'0'` (`waveform-refusals.mjs`
-line 40). The driver composes both from the shared module's exported
-element helpers, so no existing case's bytes change.
+Channel Time Skew, (003A,0214) = `'0.1'` seconds, which is 50 samples at
+500 Hz, carried by every channel item, built because R10 writes both skew
+forms as `'0'` (`waveform-refusals.mjs` line 40). R11 is built by the
+composer that reproduces R0 byte for byte, with only the time skew option
+added, and R3b from the shared module's exported element helpers, so no
+existing case's bytes change.
 
 The showcase half of every row is the recorded behaviour of the existing
 browser tests on these same records: the R1 plateau expectation asserted by
@@ -272,24 +284,27 @@ the pixel read at `waveform.mjs` line 120, where the sampled row sits at
 `(lane + .6) * h` of a three-lane canvas (the same 0.4-of-lane fact as the
 "laneTop + .6h" comment at `waveform.mjs` lines 42 to 45) and the refusal
 codes of `waveform-refusals.mjs` lines 70 to 79, which `use.html` lines 1009
-to 1011 document.
+to 1011 document. For AC2 and AC3 the showcase half is the R2 caliper and
+baseline record: `waveform.mjs` lines 231 to 237 assert the caliper reads
+`'1 s, 2 mV'` from stored 1000 at sensitivity 0.002 over baseline -1.5, and
+lines 252 to 253 place the baseline from minimum -1.5 over range 2.
 
 | ID | Trigger and expected behavior | Test / observation | Wrong implementation rejected | Evidence stage / owner |
 |----|-------------------------------|--------------------|-------------------------------|------------------------|
-| AC1 | R1 through the legacy ECG viewport draws three lanes and a full-duration trace in each, and the stored-500 plateau of each raw lane sits 0.4 of the lane height above that lane's baseline, the same fraction the showcase's calibrated lane shows for the same record. The legacy class names the lanes "Channel 1", "Channel 2" and "Channel 3", not I, II, III: the builders write the names as Channel Label (003A,0203) (`waveform.mjs` line 37, `waveform-refusals.mjs` line 37) and write no Channel Source Sequence, so `buildEcgModuleFromInstance` yields an empty `codeMeaning` (`ecgFromInstance.js` lines 117 to 119) and `loadECGWaveform` falls back to `` `Channel ${index + 1}` `` (`ECGUtilities.js` lines 24 to 26) | The driver's pixel scan of the read-back canvas against the hand-computed layout from `computeChannelScale` (`ECGViewport.js` lines 224 to 242) and `drawECGTraces` (`ECGUtilities.js` lines 193 to 195), the names read from `viewport.getVisibleChannels()` (`ECGViewport.js` lines 212 to 217) and from a `fillText` capture like the one `waveform.mjs` lines 75 to 81 already use | A harness that reports load success without opening a drawn frame, any pixel-equality comparison of the two viewers' differently laid out canvases, and any claim that the reference draws the labels I, II, III | Implementation, then integrated |
-| AC2 | The CALIBRATION module for R1 and for R2 returns the fixed synthesized region with `physicalDeltaY = 0.001` and `physicalDeltaX = 1/500 = 0.002`, while R2's own file calibration is sensitivity 0.002 with baseline -1.5, so the module does not match the file | The driver records `metaData` CALIBRATION values per record (`ecgFromInstance.js` lines 201 to 202 and 212 to 213) against the record's own fields (`waveform.mjs` lines 44 to 45) | A claim of calibration parity with the reference, which AC26 names as rejected | Implementation, then integrated |
+| AC1 | R1 through the legacy ECG viewport draws three lanes and a full-duration trace in each, and the stored-500 plateau of each raw lane sits 0.4 of the lane height above that lane's baseline, the same fraction the showcase's calibrated lane shows for the same record. The legacy class names the lanes "Channel 1", "Channel 2" and "Channel 3", not I, II, III: the builders write the names as Channel Label (003A,0203) (`waveform.mjs` line 38, `waveform-refusals.mjs` line 37) and write no Channel Source Sequence, so `buildEcgModuleFromInstance` yields an empty `codeMeaning` (`ecgFromInstance.js` lines 117 to 119) and `loadECGWaveform` falls back to `` `Channel ${index + 1}` `` (`ECGUtilities.js` lines 24 to 26) | The driver's pixel scan of the read-back canvas against the hand-computed layout from `computeChannelScale` (`ECGViewport.js` lines 224 to 242) and `drawECGTraces` (`ECGUtilities.js` lines 193 to 195), the names read from `viewport.getVisibleChannels()` (`ECGViewport.js` lines 212 to 217) and from a `fillText` capture like the one `waveform.mjs` lines 75 to 81 already use | A harness that reports load success without opening a drawn frame, any pixel-equality comparison of the two viewers' differently laid out canvases, and any claim that the reference draws the labels I, II, III | Implementation, then integrated |
+| AC2 | The CALIBRATION module for R1 and for R2 returns the fixed synthesized region with `physicalDeltaY = 0.001` and `physicalDeltaX = 1/500 = 0.002`, while R2's own file calibration is sensitivity 0.002 with baseline -1.5, so the module does not match the file | The driver records `metaData` CALIBRATION values per record (`ecgFromInstance.js` lines 201 to 202 and 212 to 213) against the record's own fields (`waveform.mjs` line 39) | A claim of calibration parity with the reference, which AC26 names as rejected | Implementation, then integrated |
 | AC3 | R2 draws raw: the stored-1000 spike reaches 0.8 of the item height above the baseline and the rest of the trace lies on the baseline, with no -1.5 shift applied. The fraction is derived: `computeECGMinMax` starts min and max at 0 (`ECGUtilities.js` lines 50 to 62), so `itemHeight = 1000 * channelScale * 1.25` (line 98), `baseline = yOffset + 0` (line 100) and the spike sits at `baseline - 1000 * channelScale` (line 195), which is 1000 of 1250, that is 0.8 of the lane, not all of it | The pixel scan of R2's lane against that expectation, where `channel.data` is the uncalibrated word array from `convertBuffer` (`ecgFromInstance.js` lines 11 to 34), plus a non-geometric observable that rejects any calibrated value array including a sensitivity-only one: `viewport.getWaveformData().channels[i].max === 1000` and `.data[0] === 1000` for every channel (`ECGViewport.js` lines 218 to 220) | The baseline applied before scaling, the error class F-265's AC3 already named (N1), any calibrated value array, and a claim that the draw honours the file's calibration | Implementation, then integrated |
 | AC4 | R3 (two identical groups) loads and draws one group of three lanes with no surfaced refusal, and R3b (two groups whose group items differ, group two at a different plateau) still draws group one's three lanes at plateau 500, so "first group" and not "some one group" is the measured claim (`ecgFromInstance.js` line 108 reads `groups[0]`) | Channel count and lane count from the read-back canvas, the plateau pixel row, and no `outcome: "refused"` entry, against `groups[0]` (`ecgFromInstance.js` line 108) | A claim of multi-group support, a reference that draws the last group or any single group, and a claim that the reference refuses what the showcase refuses as `waveform-groups` | Implementation, then integrated |
 | AC5 | R4 (two bytes short) draws with no surfaced refusal, and the missing word is channel III's sample 500, not one per channel: channels I and II keep their final stored 1000, channel III has `data[500] === 0` and max 500, and its lane is half as tall as the other two, because its `itemHeight` halves with the range (`ECGUtilities.js` line 98). The walk is interleaved and the clamp stops it before byte offset 3004, which only channel III's last word reaches (`ecgFromInstance.js` lines 17 and 22, the zero-filled `Int16Array` at line 19), where the showcase refuses `waveform-truncated` | `getWaveformData()` per channel (`ECGViewport.js` lines 218 to 220) for `data[500]` and max, and the lane scan for the half-height third lane. The drawn trace's final x position is not an observable here: the `Int16Array(numberOfSamples)` length is fixed (line 19), so the final x is the same whether or not data is missing (`ECGUtilities.js` line 194) | A named refusal on short data, and a claim of truncation parity | Implementation, then integrated |
-| AC6 | R5 (two bytes over) draws 501 samples and ignores the extra word, with no surfaced refusal, where the showcase refuses `waveform-extra`. The measured behaviour is stated only: the extra word is ignored and the draw is unchanged from R1's geometry. The clamp at `ecgFromInstance.js` line 17 is a source note, not an observable: without it the extra word would write past the end of the fixed `Int16Array(501)` (line 19) and be silently dropped, so clamped and unclamped code produce the same draw | The drawn lane scan against the refusal builder's own base record, the same builder called with no case options, and `getWaveformData()` channel lengths of 501 (`ECGViewport.js` lines 218 to 220) | Parity of the data-length refusal | Implementation, then integrated |
+| AC6 | R5 (two bytes over) draws 501 samples and ignores the extra word, with no surfaced refusal, where the showcase refuses `waveform-extra`. The measured behaviour is stated only: the extra word is ignored and the draw is unchanged from R1's geometry. The clamp at `ecgFromInstance.js` line 17 is a source note, not an observable: without it the extra word would write past the end of the fixed `Int16Array(501)` (line 19) and be silently dropped, so clamped and unclamped code produce the same draw | The drawn lane scan against R0, the refusal builder called with no case options (`waveform(0, 'Base', {})`, `waveform-refusals.mjs` lines 31 to 57), and `getWaveformData()` channel lengths of 501 (`ECGViewport.js` lines 218 to 220) | Parity of the data-length refusal | Implementation, then integrated |
 | AC7 | R6 (zero groups) fails to load and `loadECGWaveform` throws, so the driver records `outcome: "refused"` with the message `[ECG] No ECG waveform data for <id>` (`ECGUtilities.js` lines 15 to 17). The ECG module does not resolve to null: `buildEcgModuleFromInstance` returns null (`ecgFromInstance.js` lines 106 to 107) and the provider then returns `next(...)` (line 188), which is the ecg tag module provider (`tagModules.js` lines 24 to 49 over the nine study and SOP tags of `utilities/modules/ecg.js`), so the module the page records is a non-null object of lower-camel tag values that carries no `waveformData` | The driver's caught error message, and the recorded module object showing it is non-null and lacks `waveformData` | Silence on an empty Waveform Sequence, and a claim that the two viewers refuse for the same reason. Both refuse, with different mechanisms and messages | Implementation, then integrated |
-| AC8 | R7 (32-bit words) produces no refusal and no trace, and the named difference is a silent empty draw: `convertBuffer` returns `[]` for the unsupported form as a bare `return []` with no warning (`ecgFromInstance.js` line 33), `loadECGWaveform` substitutes an empty `Int16Array(0)` per channel (`ECGUtilities.js` line 27), and the visible-channel filter drops every channel whose data is empty (`ECGUtilities.js` lines 82 to 84), where the showcase refuses `waveform-interpretation` | The driver expects no warning, no throw, every `channel.data.length === 0` in `getWaveformData()` (`ECGViewport.js` lines 218 to 220) and an empty lane scan of the canvas. The console is recorded and expected empty. If a warning appears, the run is on a path other than the one cited | A claim that unsupported sample forms refuse by name, and a claim that all waveform formats draw | Implementation, then integrated |
+| AC8 | R7 (32-bit words) produces no refusal and no trace, and the named difference is a silent empty draw: `convertBuffer` returns `[]` for the unsupported form as a bare `return []` with no warning (`ecgFromInstance.js` line 33), `loadECGWaveform` substitutes an empty `Int16Array(0)` per channel (`ECGUtilities.js` line 27), and the visible-channel filter drops every channel whose data is empty (`ECGUtilities.js` lines 82 to 84), where the showcase refuses `waveform-interpretation` | The driver expects no warning, no throw, every `channel.data.length === 0` in `getWaveformData()` (`ECGViewport.js` lines 218 to 220) and an empty lane scan of the canvas. The console capture is scoped to the R7 render call, from the naturalised add to the canvas readback, and expected empty there. The page records its `ready()` init console output separately as a header field, because `coreInit()` always writes one `console.log` (`core` `dist/esm/init.js` lines 72, 76 and 78). A warning inside the render-scoped capture means the run is on a path other than the one cited | A claim that unsupported sample forms refuse by name, and a claim that all waveform formats draw | Implementation, then integrated |
 | AC9 | R8 and R9 (storage classes outside the five admitted ones) load and draw through the `setEcg` entry with no storage-class check on that path, where the showcase refuses `waveform-class` for both. The claim is scoped to the entry: no (0008,0016) read exists in `buildEcgModuleFromInstance` (`ecgFromInstance.js` lines 103 to 179). The check lives in the display-set layer this entry bypasses: `isEcgInstance` admits exactly five classes (`metadata` `dist/esm/displayset/isEcgInstance.js` lines 1 to 9) | Successful load and a drawn lane scan per record, plus the recorded observation `isEcgInstance(naturalized)`, expected `false` for both R8 and R9, which locates the class check off the measured path | A parity claim for the five admitted classes, which AC26 names as rejected | Implementation, then integrated |
-| AC10 | R10 (both skew forms, (003A,0214) and (003A,0215) as `'0'`) draws exactly like the refusal builder's own base record, the same builder called with no case options, because neither skew tag is read on the measured path (`buildEcgModuleFromInstance` and the provider chain, `ecgFromInstance.js` lines 103 to 189, carry neither tag), where the showcase refuses `waveform-skew` when both are present. R11 (single group, Channel Sample Skew (003A,0214) = `'0.1'`, which is 50 samples at 500 Hz) also draws unchanged, so a reference that honours a nonzero skew is actually excluded and the equality is not vacuous | The R10 and R11 canvas observations equal to the base record's, from the same builder's bytes | Any claim that channel skews reach the reference draw, in either direction, and a base record from a different builder, which would not isolate the skew | Implementation, then integrated |
+| AC10 | R10 (both skew forms, (003A,0214) and (003A,0215) as `'0'`) draws exactly like R0, the refusal builder called with no case options, because neither skew tag is read on the measured path (`buildEcgModuleFromInstance` and the provider chain, `ecgFromInstance.js` lines 103 to 189, carry neither tag), where the showcase refuses `waveform-skew` when both are present. R11 (built by the composer that reproduces R0 byte for byte, with only a nonzero Channel Time Skew added, (003A,0214) = `'0.1'` seconds, which is 50 samples at 500 Hz, on every channel item) also draws unchanged, so a reference that honours a nonzero skew is actually excluded and the equality is not vacuous | The R10 and R11 canvas observations equal to R0's, from the same builder's bytes | Any claim that channel skews reach the reference draw, in either direction, and a base record from a different builder, which would not isolate the skew | Implementation, then integrated |
 | AC11 | R1 through `ViewportType.ECG_NEXT` draws the same three lanes through `CanvasECGRenderPath`, and `getImageData` on it reports dimensions `[501, 65536, 3]` with `scalarData` an empty `Int16Array(0)`. The pass loads through `setDisplaySets({ displaySetId: imageId })` (`GenericViewport/ECG/ECGViewport.js` lines 42 to 63), whose id falls back to itself (`genericViewportDisplaySetAccess.js` lines 51 to 63). The page leaves `config.rendering.useGenericViewport` unset (`init.js` lines 164 to 166), so requesting `ECG` under a generic remap would construct `ECGViewportLegacyAdapter` instead (`BaseRenderingEngine.js` lines 179 to 209, `viewportTypeToViewportClass.js` lines 82 to 86) | The driver's second viewport pass over R1, the constructed class or `viewport.type` recorded per pass so a remap cannot pass silently, and the direct `getImageData` read (`GenericViewport/ECG/ECGViewport.js` lines 196 to 227), with the legacy body for contrast (`RenderingEngine/ECGViewport.js` lines 391 to 425, which has no `scalarData` field) | The fake-volume claim resting on an unmeasured viewport, any volume read-back claim against an image data object with no samples, and a remapped legacy pass reported as the ECG_NEXT class | Implementation, then integrated |
-| AC12 | `tools/oracle/out/ecg-comparison.json` holds one entry per record, R1 to R10 plus R3b and R11, each named difference carrying its measured number, its record id and the pin, and no entry carrying an unmeasured claim | The driver's exit status plus a read of the JSON against this table | A named difference carried without its measured number, rejected by this plan's own rule in "Problem and reproducer" | Implementation |
+| AC12 | `tools/oracle/out/ecg-comparison.json` holds one entry per record, R0 to R10 plus R3b and R11, thirteen records, with R1's entry carrying both its legacy pass and its ECG_NEXT pass, each named difference carrying its measured number, its record id and the pin, and no entry carrying an unmeasured claim | The driver's exit status plus a read of the JSON against this table | A named difference carried without its measured number, rejected by this plan's own rule in "Problem and reproducer" | Implementation |
 | AC13 | The `more.html` F-265 row no longer says the comparison is pending and states, as measured, each sentence naming the viewport class it was measured on: first group only, raw draw, fixed 0.001 calibration module, silent truncation, no sample-form refusal, silent empty draw for the unsupported sample form, no storage-class check on the `setEcg` entry, Channel Label (003A,0203) unread so the legacy lanes are named Channel 1 to 3, skews unread, and the fake volume `getImageData` below the floor | A manual read of `more.html` line 162 against the filled table, recorded in the story's review with the row text and the table it was compared against. No snapshot check compares the row with the table, and none is added | A claim of calibration parity, of sweepSpeed behaviour, of waveform timing, or any unlisted below-floor item, all named rejections of AC26 | Integration and docs |
-| AC14 | The showcase half of every row is executable, not textual: every waveform invocation in the viewer-browser gate arm passes unchanged on the same builders the driver imports from the moved module: `waveform.mjs`, `waveform-refusals.mjs`, `waveform-readouts.mjs`, `waveform-decimation.mjs`, `remote-waveform.mjs` at `F265_DPR=1` and `F265_DPR=2`, `waveform-boundary.mjs`, `waveform-geometry.mjs`, `waveform-painters.mjs` and `waveform-lifecycle.mjs` (`bin/ocelli.sh` gate row at line 70 and the invocations at lines 359 to 368) | The existing test files run as they are after the builder move | Row values copied from the More row's prose instead of from executed showcase behaviour, and a builder move that changes a test's behaviour or runs a test on import | Integrated browser |
+| AC14 | The showcase half of every row is executable, not textual: every waveform invocation in the viewer-browser gate arm passes unchanged, with `waveform.mjs` and `waveform-refusals.mjs` running on the same builders the driver imports from the moved module and the other seven keeping their own builders unchanged as the regression guard for the move: `waveform-readouts.mjs`, `waveform-decimation.mjs`, `remote-waveform.mjs` at `F265_DPR=1` and `F265_DPR=2`, `waveform-boundary.mjs`, `waveform-geometry.mjs`, `waveform-painters.mjs` and `waveform-lifecycle.mjs` (`bin/ocelli.sh` gate row at line 70 and the invocations at lines 359 to 368) | The existing test files run as they are after the builder move | Row values copied from the More row's prose instead of from executed showcase behaviour, and a builder move that changes a test's behaviour or runs a test on import | Integrated browser |
 
 ## Approach
 
@@ -322,8 +337,14 @@ The smallest implementation that turns the carried claims into measurements.
    `setDisplaySets({ displaySetId: imageId })` and reads `getImageData`
    directly (AC11).
 3. Build the driver. `tools/oracle/src/ecg.mjs` imports the builders from
-   the shared module, composes R3b and R11 from the exported helpers, writes
-   R1 to R10 plus R3b and R11 into a temporary directory, serves
+   the shared module, composes R3b and R11 from the exported helpers, and
+   asserts before the run that its composer with no variation returns bytes
+   `Buffer.equals` to `waveform(i, title, {})` for the same index and title
+   and that R11, built by the same composer with only the time skew
+   option, naturalises to R0's dataset except for `ChannelTimeSkew` 0.1 on
+   each of the three channel items.
+   It writes R0 to R10 plus R3b and R11, thirteen records, into a temporary
+   directory, serves
    `page/dist` with `serveDirectory` (`tools/oracle/src/server.mjs` line 56),
    launches Playwright Chromium with the device scale pinned to 1, either
    `deviceScaleFactor: 1` as `waveform.mjs` line 70 sets or
@@ -384,7 +405,8 @@ entry, and the pinned dependency block does not move (D-11).
 ## Verification and evidence reuse
 
 Focused checks, in order: the page build (`npm run build:page` in
-`tools/oracle`), the driver run over R1 to R10 plus R3b and R11, reported
+`tools/oracle`), the driver run (`node tools/oracle/src/ecg.mjs`) over R0 to
+R10 plus R3b and R11, thirteen records, reported
 only after AC1 passes on the same run, every waveform invocation in the
 viewer-browser gate arm unchanged (the AC14 list:
 `waveform.mjs`, `waveform-refusals.mjs`, `waveform-readouts.mjs`,
@@ -434,9 +456,9 @@ already-declared answer and none is degraded by this work.
 
 | Category | What it proves | Where |
 |----------|----------------|-------|
-| Existing browser tests, unchanged | The showcase half of every row on the same record builders, run over the full AC14 gate-arm list | `examples/folder-viewer/tests/browser/waveform.mjs`, `waveform-refusals.mjs`, `waveform-readouts.mjs`, `waveform-decimation.mjs`, `remote-waveform.mjs` at DPR 1 and 2, `waveform-boundary.mjs`, `waveform-geometry.mjs`, `waveform-painters.mjs`, `waveform-lifecycle.mjs`, all importing `tests/browser/waveform-records.mjs` |
+| Existing browser tests, unchanged | The showcase half of every row on the same record builders, run over the full AC14 gate-arm list | `examples/folder-viewer/tests/browser/waveform.mjs`, `waveform-refusals.mjs`, `waveform-readouts.mjs`, `waveform-decimation.mjs`, `remote-waveform.mjs` at DPR 1 and 2, `waveform-boundary.mjs`, `waveform-geometry.mjs`, `waveform-painters.mjs`, `waveform-lifecycle.mjs`, where `waveform.mjs` and `waveform-refusals.mjs` import `tests/browser/waveform-records.mjs` and the other seven keep their own builders and run unchanged as the regression guard for the move |
 | Existing Rust tests, unchanged | The reader half of the showcase's refusals, including `WAVEFORM_MAX_SAMPLES` = 4,194,304 (`crates/ocelli-dicom/src/waveform.rs` line 91, checked at line 576) | `crates/ocelli-dicom/tests/waveform.rs`, `examples/folder-viewer/tests/preview.rs` |
-| New harness run | The cornerstone half: ten records, one JSON observation each, every row of the table measured | `tools/oracle/src/ecg.mjs` driving `tools/oracle/page/ecg.mjs`, output `tools/oracle/out/ecg-comparison.json` |
+| New harness run | The cornerstone half: thirteen records, R0 to R10 plus R3b and R11, one JSON observation each, every row of the table measured | `tools/oracle/src/ecg.mjs` driving `tools/oracle/page/ecg.mjs`, output `tools/oracle/out/ecg-comparison.json` |
 | Manual More row read | The More row's sentences match the filled table. This is a manual read recorded in the story's review with the row text and the table it was compared against. `scripts/prose_check.py` checks prose style only, and no snapshot check compares the row with the table | `more.html` line 162 against this plan |
 
 No new fixture table is needed: there is no pixel or geometry arithmetic in
@@ -467,9 +489,10 @@ cited as they stand, not extended.
   pending state the extract records.
 - `docs/lld/oracle.md`: one paragraph naming the ECG harness page and driver
   and the record set. Per the lead ruling on the comparison JSON, the
-  paragraph names the cornerstone pin 5.8.2, the record set R1 to R10 plus
-  R3b and R11, and the command that regenerates the JSON, since the oracle
-  now carries a third page.
+  paragraph names the cornerstone pin 5.8.2, the record set R0 to R10 plus
+  R3b and R11, and the command that regenerates the JSON
+  (`node tools/oracle/src/ecg.mjs`), since `build-page.mjs` line 49 already
+  lists three pages and the ECG page is the fourth.
 
 ## User-facing documentation impact
 
@@ -538,3 +561,11 @@ actually runs. These rulings settle the choices it leaves open.
 - **Shared builders (F1).** The record builders and the refusal case list
   move into a new side-effect-free module that both browser tests and the
   oracle driver import, and that module is in the write set.
+
+## Lead rulings for design pass 2, 2026-11-24
+
+From `.claude/reviews/F-288-design-pass-2.md`, carried into the body and
+the acceptance inventory. The base record is R0, `waveform(0, 'Base', {})`,
+so the set is thirteen records. R11 is built by the composer that
+reproduces R0 byte for byte, with only the time skew option added, and the
+driver asserts the composer with no variation is byte-equal to R0.
