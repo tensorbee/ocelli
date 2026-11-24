@@ -227,10 +227,13 @@ at most 4 MiB at once. The resident bound is therefore `B + 4 S_max +
 P (2 S_max + 5 N_max) + 2 * P * 4 MiB + 16 MiB`. The operator kept F-216's
 total, 528,194,192 bytes at its named budget, on 2026-11-07, and answered
 F-277's open question on 2026-11-14 by keeping the total and widening the pool
-term, so the fixed constant for the binary, thread stacks and allocator slack
-is 16 MiB rather than F-227's 24 MiB, and the widened term fits inside the
-same total. At the named radiograph the widening and the dropped constant
-cancel, so the bound's figure stays 259,758,560 bytes.
+term. The answer is conditional: the smaller allowance must be proved to cover
+the binary, thread stacks and measured allocator slack, and that proof is
+AC10, whose evidence is still open and lands with the end-of-sprint batch.
+Under that condition the fixed constant for those needs is 16 MiB rather than
+F-227's 24 MiB, and the widened term fits inside the same total. At the named
+radiograph the widening and the dropped constant cancel, so the bound's figure
+stays 259,758,560 bytes.
 `viewer.resident_memory` opens the
 `pet_no_window` workload, so the run includes three series window rounds.
 

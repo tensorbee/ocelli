@@ -76,7 +76,7 @@ use ocelli_pixel::{
     ByteOrder, ColorTransform, DecodedLayout, DecodedPhotometric, DisplayScale, IccError,
     IccProfile, IccTransform, ImageDimensions, ModalityTransform, PhotometricInterpretation,
     PixelDataEncoding, PixelRepresentation, PlanarConfiguration, Rgb, SampleLayout, StoredBits,
-    StoredPixelDescription, VoiFunction, WindowPreset, auto_window,
+    StoredPixelDescription, VoiFunction, WindowPreset, auto_window_frame,
 };
 
 /// 64 MiB, the same bound the render session's bulk slot applies. A larger
@@ -1100,11 +1100,24 @@ impl StagedDecode {
         } else if kind == SampleKind::Monochrome {
             // PS3.3 C.11.2.1.3.2, the automatic window over this frame's
             // own samples, `window_fn` LINEAR_EXACT and `window_source` 1.
+            // F-277. The bounded frame provider reads the strided samples
+            // straight from the frame's bytes, one pool of at most 2^20
+            // values, so the window materialises nothing proportional to
+            // the frame beyond the pool, and its values are the whole
+            // slice's bit for bit on every frame size.
             let (slope, intercept) = presentation.rescale?;
             let transform = ModalityTransform::new(None, Some(slope), Some(intercept))
                 .map_err(|_| RemoteError::Attribute)?;
-            let auto = auto_window(&staged.stored_scratch, &transform, None)
-                .map_err(|_| RemoteError::Attribute)?;
+            let auto = auto_window_frame(
+                staged.frame_bytes.as_slice(),
+                &staged.description,
+                // Every registry and native decoder emits canonical LE
+                // containers, the order the unpack above reads.
+                ByteOrder::LittleEndian,
+                &transform,
+                None,
+            )
+            .map_err(|_| RemoteError::Attribute)?;
             (
                 auto.center,
                 auto.width,

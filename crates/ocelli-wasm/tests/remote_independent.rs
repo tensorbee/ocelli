@@ -905,3 +905,158 @@ fn common_aspect_fallback_is_source_owned_and_failed_stage_keeps_none() {
         Ok(DisplayAspectStatus::AssumedSquare)
     );
 }
+
+/// A no-window 2 by 2 16-bit MONOCHROME2 file, rescale 1 and 0, so the
+/// decode takes the automatic window over this frame's own samples. The
+/// frame's bytes are the four stored samples 100, 200, 300 and 400, which
+/// the identity rescale leaves as they are.
+fn no_window_auto_fixture() -> Vec<u8> {
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny fixture"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    let pixels: Vec<u8> = [100_u16, 200, 300, 400]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    file.extend(
+        [
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(8, 0x60, "CS", "CT"),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            us(0x10, 2),
+            us(0x11, 2),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            el(0x7fe0, 0x10, "OW", pixels),
+        ]
+        .concat(),
+    );
+    multipart(file)
+}
+
+/// F-277 fix round 1. The no-window monochrome decode records the frame
+/// provider's automatic window, PS3.3 C.11.2.1.3.2. The route reads the
+/// strided samples straight from the frame's bytes through
+/// `auto_window_frame`, so the recorded centre and width are that call's
+/// bit for bit. The percentiles themselves are the nearest-rank rule's,
+/// `ceil(n / 100)` and `ceil(99 n / 100)` over the counted values: four
+/// counted values of 100, 200, 300 and 400, none stored zero and no
+/// padding, give low 100 and high 400, a Percentile window.
+#[test]
+fn independent_no_window_auto_window_is_the_frame_providers() {
+    use ocelli_pixel::{
+        AutoWindowBasis, ByteOrder, ImageDimensions, ModalityTransform, PhotometricInterpretation,
+        PixelRepresentation, SampleLayout, StoredBits, StoredPixelDescription, auto_window_frame,
+    };
+
+    let body = no_window_auto_fixture();
+    let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+    let mut route = StagedDecode::new();
+    let address = route.alloc(len);
+    assert_ne!(address, 0, "admit a small synthetic body before any write");
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted slot"))
+        .copy_from_slice(&body);
+    let staged = route
+        .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
+        .map_err(|error| error.code());
+    assert!(
+        staged.is_ok(),
+        "no-window fixture staging failed: {staged:?}"
+    );
+    let pixels: Vec<u8> = [100_u16, 200, 300, 400]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let sample_len = route
+        .decode_staged(0, STUDY, SERIES, INSTANCE)
+        .map_err(|error| error.code());
+    assert_eq!(sample_len, Ok(16), "four identity-rescaled f32 samples");
+    // 100.0, 200.0, 300.0 and 400.0 as binary32, little endian, the
+    // identity rescale's own values.
+    assert_eq!(
+        route.samples(),
+        &[0, 0, 200, 66, 0, 0, 72, 67, 0, 0, 150, 67, 0, 0, 200, 67]
+    );
+
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    let read_u32 = |at: usize| {
+        u32::from_le_bytes(
+            facts
+                .get(at..at + 4)
+                .unwrap_or_else(|| unreachable!("76-byte record"))
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("four bytes")),
+        )
+    };
+    assert_eq!(read_u32(28), 1, "window_fn LINEAR_EXACT");
+    assert_eq!(read_u32(36), 1, "window_source, the automatic window");
+    assert_eq!(read_u32(40), 0xffff_ffff, "window_index AUTO_WINDOW_INDEX");
+
+    let dimensions = ImageDimensions::new(2, 2)
+        .unwrap_or_else(|error| unreachable!("the dimensions were refused: {error:?}"));
+    let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)
+        .unwrap_or_else(|error| unreachable!("the layout was refused: {error:?}"));
+    let bits = StoredBits::new(16, 16, 15, PixelRepresentation::Unsigned)
+        .unwrap_or_else(|error| unreachable!("the bits were refused: {error:?}"));
+    let description = StoredPixelDescription::new(dimensions, layout, bits);
+    let modality = ModalityTransform::new(None, Some(1.0), Some(0.0))
+        .unwrap_or_else(|error| unreachable!("the rescale was refused: {error:?}"));
+    let provider = auto_window_frame(
+        &pixels,
+        &description,
+        ByteOrder::LittleEndian,
+        &modality,
+        None,
+    )
+    .unwrap_or_else(|error| unreachable!("the described frame reads: {error:?}"));
+    assert_eq!(provider.basis, AutoWindowBasis::Percentile);
+    assert_eq!(provider.counted, 4);
+    // The identity rescale moves nothing, so the percentiles are the stored
+    // samples' own binary32 values, compared by bits.
+    assert_eq!(provider.low.to_bits(), 100.0_f32.to_bits());
+    assert_eq!(provider.high.to_bits(), 400.0_f32.to_bits());
+    assert!(
+        provider.center > 100.0 && provider.center < 400.0 && provider.width > 0.0,
+        "a Percentile window spans its percentiles"
+    );
+    assert_eq!(
+        read_u32(20),
+        provider.center.to_bits(),
+        "the recorded centre is the frame provider's"
+    );
+    assert_eq!(
+        read_u32(24),
+        provider.width.to_bits(),
+        "the recorded width is the frame provider's"
+    );
+    let _released = route.release_body();
+}

@@ -1724,3 +1724,13 @@ taken in the batch from a worktree at the S49 base commit `410a747f`, which
 holds no F-277 product code, with the instrument applied, using the case
 order of the approved measurement-sequence amendment. Nothing else in this
 plan changes: no criterion, threshold, budget or tolerance.
+
+## Coordinator correction, the remote route's automatic window, 2026-11-24
+
+The Scope item that says no automatic window exists in the wasm session was
+true at design time and is not since S48: `crates/ocelli-wasm/src/remote.rs`
+computes a per-image automatic window for the remote route. F-277's product
+pass 1 review found it, and fix round 1 routes it through the same bounded
+frame provider, with a test in `crates/ocelli-wasm/tests/remote_independent.rs`.
+The remote route therefore shares this story's bound. The decode module that
+links `remote.rs` is re-measured by `bin/ocelli.sh gate wasm`.

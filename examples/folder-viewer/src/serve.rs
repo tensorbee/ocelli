@@ -7856,10 +7856,15 @@ mod tests {
     }
 
     /// F-277 AC6, the page tokens through `preview_frame`. A short pixel
-    /// source refuses with `Decode`. An unreadable padding alone still
-    /// previews, the image's own window refused with `Window` and the page
-    /// able to draw. The combination refuses with `Decode`, because the
-    /// source length check precedes the padding branch.
+    /// source is refused upstream of `file_window_of`, by the decode's
+    /// frame index, which needs the described frame's bytes before the
+    /// window is asked for, so the two short cases here pin the page's
+    /// `Decode` token at that decode refusal and not at the F-277
+    /// `FrameRead` mapping, whose coverage the direct `file_window_of` test
+    /// in `preview.rs` carries, review pass 1 D2. An unreadable padding
+    /// alone does go through the F-277 branch and refuses with the window
+    /// token: the image's own window cannot be read, while the series
+    /// window the page sends can still draw the frame.
     #[test]
     fn no_window_refusals_keep_the_page_tokens() -> Result<(), String> {
         let file = grey_file_windowed(8, 8, |at| u16::try_from(at).unwrap_or(0), false)?;

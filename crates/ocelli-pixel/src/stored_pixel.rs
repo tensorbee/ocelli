@@ -362,9 +362,11 @@ impl StoredPixelDescription {
     /// index instead of aborting the iteration, so the caller decides what a
     /// mid-read failure means.
     ///
-    /// The caller passes a stride of at least one, the asserted invariant of
-    /// both call sites, `AutoWindowPool::add_frame`'s `len.div_ceil(budget)`
-    /// and `auto_window_frame`'s `count.div_ceil(AUTO_WINDOW_SAMPLE_CAP)`.
+    /// The caller passes a stride of at least one. The one product call
+    /// site, `auto_window_frame`, computes its stride as
+    /// `count.div_ceil(AUTO_WINDOW_SAMPLE_CAP)` after refusing a zero count,
+    /// so the stride is at least one there, and the reader's own
+    /// `debug_assert` guards the contract.
     pub(crate) fn unpack_strided<'a>(
         &self,
         source: &'a [u8],

@@ -1661,7 +1661,9 @@ fn file_window_of(
         // source that is not the one described frame, maps to `Decode` for
         // both halves, exactly where the unpack refusal stood, ahead of the
         // padding branch below, so an unreadable padding never masks a
-        // short source.
+        // short source. That order also means an unreadable padding still
+        // pays the frame read, which is the Decode-before-padding check
+        // itself, and discards the window value, review pass 1 N5.
         let frame = auto_window_frame(
             samples,
             description,

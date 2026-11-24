@@ -829,7 +829,9 @@ mod tests {
 
     /// F-277 AC4, the stride arithmetic at the largest admitted frame's
     /// count, `preview.rs`'s 8192 by 8192, worked without materialising the
-    /// frame: stride 64 and kept 1,048,576, exactly the cap.
+    /// frame: stride 64 and kept 1,048,576, exactly the cap. This test
+    /// restates the formula and calls no product code, so a stride mutation
+    /// in `auto_window_frame` leaves it green by design, review pass 1 N1.
     #[test]
     fn frame_route_stride_at_the_largest_admitted_frame_is_arithmetic_only() {
         let count = 8_192_usize * 8_192;
@@ -839,12 +841,17 @@ mod tests {
         assert_eq!(count.div_ceil(stride), AUTO_WINDOW_SAMPLE_CAP);
     }
 
-    /// F-277 AC4, the pool of one's reservation never grows, the existing
-    /// `assert_scratch_bounded` pattern at the cap boundary. A frame one
-    /// sample over the cap strides by two and pushes 524,289 values into
-    /// the reserve, so a reservation that grew on push would move.
+    /// F-277 AC4, the pool of one's reservation never grows through
+    /// `add_frame`, the existing `assert_scratch_bounded` pattern at the cap
+    /// boundary. A frame one sample over the cap strides by two and pushes
+    /// 524,289 values into the reserve, so a reservation that grew on push
+    /// would move. This drives `add_frame`, not `auto_window_frame`, so it
+    /// exercises the pool constructor the two routes share and not the
+    /// frame route's own read, review pass 1 N2. The frame route's kept
+    /// count is pinned by
+    /// `frame_route_keeps_at_most_the_cap_at_the_boundary_sizes`.
     #[test]
-    fn frame_route_pool_of_one_reservation_never_grows() {
+    fn add_frame_pool_of_one_reservation_never_grows() {
         assert_scratch_bounded(1, AUTO_WINDOW_SAMPLE_CAP + 1);
     }
 
