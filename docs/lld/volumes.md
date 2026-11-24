@@ -234,9 +234,14 @@ written in the same upload and applied after the LUT in the shared stack
 fragment shader. A named plane passes `Background::Refuse`, so an absent
 sample is still `PlaneIncomplete` and the previous texture stays. An
 oblique plane passes `Background::Mask`, so the absent texels are uploaded
-with the placeholder value 0.0 and mask byte 0, and the shader draws
-display byte 0 there under any window and under invert. A non-orthographic
-upload binds an all-present mask. `present_plane` still returns
+with the route's placeholder value and mask byte 0, and the shader draws
+display byte 0 there under any window and under invert. The placeholder is
+a value inside the route's accepted range, because the stack's content
+decision checks every sample the plane hands it, placeholder included: a
+declared `Tabled` route takes its own `first` container value and every
+other route takes 0.0. A non-orthographic upload binds an all-present mask,
+and rewrites it only when the slot's mask is not already all-present.
+`present_plane` still returns
 `TierCUnavailable` before a sample is read.
 
 Tier C MPR is `present_cpu_plane`. It copies each `PlaneSample::Present`
@@ -246,7 +251,12 @@ and draws that slice with `CpuRaster`. It does not resample. Under
 Under `Background::Mask` the absent texels enter the raster as the
 placeholder value, and the background is applied after `raster_into` from
 the raster's own source-to-device mapping, so each mapped absent texel
-draws display byte 0. There is no CPU volume ray.
+draws display byte 0. The pass builds the raster's Canvas-to-Index map once
+and skips the pass when no texel is absent. Measured in release on the fix
+round's host, a 512 by 512 plane into a 1024 by 1024 canvas,
+`RasterQuality::Interacting`, mean of five draws per row: before the map
+was hoisted, Refuse 48.0 ms and Mask 138.0 ms per draw. After, Refuse
+31.3 ms and Mask 62.9 ms per draw. There is no CPU volume ray.
 SIMD timing is not measured on a host whose `SimdSupport` is
 `NotApplicable`. The scalar copy is the sample lock.
 
@@ -439,8 +449,9 @@ slice is left out, because uploading it would invent zeros.
 `brick_is_ready` is true for its brick. A voxel outside the dimensions is
 false. The check does not build the ready list and does not read a coarser
 level. This crate still creates no texture. `RenderGraph::sync_volume` in
-`ocelli-render` uploads a ready brick. `RenderGraph::show_ortho` uploads one complete
-orthographic plane. `RenderGraph::show_slab` uploads one thick slab from
+`ocelli-render` uploads a ready brick. `RenderGraph::show_ortho` uploads one
+orthographic plane, complete under `Background::Refuse` and carrying absent
+texels under `Background::Mask`. `RenderGraph::show_slab` uploads one thick slab from
 `slab_samples`. `RenderGraph::show_fusion` samples both volumes through
 `sample_world` and does not publish a fused CPU image. Pixels stay in the
 store and do not cross the worker boundary.

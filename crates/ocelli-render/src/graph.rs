@@ -571,7 +571,7 @@ pub(crate) fn stored_float_channels(format: wgpu::TextureFormat) -> Option<u32> 
 /// The accepted union keeps every value inside `u16` or `i16`, so the
 /// conversion is exact. `std` has no `From<i32>` for `f32` and a direct
 /// `as` is a denied truncation cast.
-fn container_value(value: i64) -> Result<f32, UploadError> {
+pub(crate) fn container_value(value: i64) -> Result<f32, UploadError> {
     let value = i32::try_from(value).map_err(|_| UploadError::SampleOutsideTable)?;
     Ok(if value >= 0 {
         f32::from(u16::try_from(value).map_err(|_| UploadError::SampleOutsideTable)?)
@@ -821,6 +821,10 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
         if ((need_x && x0 + 1.0 >= f32(dims.x)) || (need_y && y0 + 1.0 >= f32(dims.y))) {
             return vec4<f32>(0.0, 0.0, 0.0, 1.0);
         }
+        // No masked plane reaches the linear branches: `show_ortho` refuses
+        // a linear stack mode before the plane is read, so the bilinear
+        // blend never mixes placeholder neighbours into a present edge
+        // pixel, and the presence mask is not consulted here.
         if (colour.mode == 2u) {
             let c00 = palette_at(vec2<i32>(i32(x0), i32(y0)));
             var c10 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -834,9 +838,6 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
             }
             if (need_x && need_y) {
                 c11 = palette_at(vec2<i32>(i32(x0 + 1.0), i32(y0 + 1.0)));
-            }
-            if (textureLoad(presence_tex, vec2<i32>(i32(x0), i32(y0)), 0).r < 0.5) {
-                return vec4<f32>(0.0, 0.0, 0.0, 1.0);
             }
             return (1.0 - tx) * (1.0 - ty) * c00 + tx * (1.0 - ty) * c10 + (1.0 - tx) * ty * c01 + tx * ty * c11;
         }
@@ -854,9 +855,6 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
             p11 = lut_chain(textureLoad(stored_tex, vec2<i32>(i32(x0 + 1.0), i32(y0 + 1.0)), 0).r);
         }
         let display = (1.0 - tx) * (1.0 - ty) * p00 + tx * (1.0 - ty) * p10 + (1.0 - tx) * ty * p01 + tx * ty * p11;
-        if (textureLoad(presence_tex, vec2<i32>(i32(x0), i32(y0)), 0).r < 0.5) {
-            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-        }
         return present_display(display);
     }
     let texel = vec2<i32>(i32(mapped.x), i32(mapped.y));
@@ -1227,10 +1225,14 @@ struct GpuSlot {
     /// object changes. Caller-owned views have no texture beside this one.
     source: wgpu::TextureView,
     /// The presence mask at group 1 binding 2, one `R8Unorm` byte per texel,
-    /// `255` present and `0` absent. A caller-owned view binds a stand-in at
-    /// the view's own extent, which is all-present.
+    /// `255` present and `0` absent, covering the stored texture's extent.
+    /// A caller-owned view has no stored texture, so its stand-in covers the
+    /// extent of the texture the view is of, and is all-present.
     mask: wgpu::Texture,
     mask_view: wgpu::TextureView,
+    /// Whether `mask` currently holds the all-present mask. A stack upload
+    /// with no mask of its own skips the rewrite while this is true.
+    mask_all_present: bool,
     uniform: wgpu::Buffer,
     /// The 16-byte route uniform at group 0 binding 1.
     route_uniform: wgpu::Buffer,
@@ -2313,17 +2315,19 @@ impl RenderGraph {
         });
         let colour_texture = colour_texture_for(device, ctx.queue(), colour.as_ref());
         let colour_view = colour_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        // The presence mask covers the stored extent. A caller-owned view has
-        // no stored texture, so its stand-in covers the view's own extent and
-        // is all-present.
+        // The presence mask covers the stored texture's extent. A
+        // caller-owned view has no stored texture, so its stand-in covers
+        // the extent of the texture the view is of, and is all-present.
         let (mask_width, mask_height) = match &stored {
             Some(stored) => (stored.width, stored.height),
             None => (source.texture().width(), source.texture().height()),
         };
         let mask = create_presence_mask(device, ctx.queue(), mask_width, mask_height)
             // The extent was just accepted by `create_texture`, so the only
-            // failure is the row-padding arithmetic, which an accepted extent
-            // cannot overflow. The callers erase the variant anyway.
+            // failure is the row-padding arithmetic, which an accepted
+            // extent cannot overflow. `RouteError` has no variant for a mask
+            // extent, so this one is a stand-in that every caller erases
+            // into its own route error.
             .map_err(|_| RouteError::RangeOutside)?;
         let mask_view = mask.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_uniform = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2358,6 +2362,8 @@ impl RenderGraph {
             source,
             mask,
             mask_view,
+            // `create_presence_mask` writes the all-present mask.
+            mask_all_present: true,
             uniform,
             route_uniform,
             modality_table,
@@ -3206,8 +3212,8 @@ impl RenderGraph {
     /// [`RenderGraph::upload_stored`] with the plane's own presence mask.
     ///
     /// `Some(mask)` is one `u8` per texel, `255` present and `0` absent, and
-    /// rides the same upload as the samples. `None` writes the all-present
-    /// mask.
+    /// rides the same upload as the samples. `None` rewrites the all-present
+    /// mask only when the slot's mask is not already all-present.
     // The shape is the upload path's own, with the mask the one addition, so
     // the width and the height stay the API rather than a bundle.
     #[allow(clippy::too_many_arguments)]
@@ -3482,6 +3488,8 @@ impl RenderGraph {
         slot.source = view;
         slot.mask = mask;
         slot.mask_view = mask_view;
+        // `create_presence_mask` wrote the all-present mask.
+        slot.mask_all_present = true;
         slot.bind_source = bind_source;
         slot.stored = Some(StoredTexture {
             texture,
@@ -3493,32 +3501,60 @@ impl RenderGraph {
     }
 
     fn write_slot(
-        &self,
+        &mut self,
         ctx: &GpuContext,
         id: ViewportId,
         upload: Upload,
         samples: &[f32],
         mask: Option<&[u8]>,
     ) -> Result<(), UploadError> {
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        {
+            let slot = self
+                .gpu
+                .get(index)
+                .and_then(Option::as_ref)
+                .ok_or(UploadError::NotRebound)?;
+            let stored = slot.stored.as_ref().ok_or(UploadError::NotStored)?;
+            if stored.width != upload.width() || stored.height != upload.height() {
+                return Err(UploadError::WrongLength);
+            }
+            write_stored_samples(ctx.queue(), &stored.texture, upload, stored.format, samples)?;
+        }
         let slot = self
             .gpu
-            .get(usize::try_from(id.0).unwrap_or(usize::MAX))
-            .and_then(Option::as_ref)
+            .get_mut(index)
+            .and_then(Option::as_mut)
             .ok_or(UploadError::NotRebound)?;
-        let stored = slot.stored.as_ref().ok_or(UploadError::NotStored)?;
-        if stored.width != upload.width() || stored.height != upload.height() {
-            return Err(UploadError::WrongLength);
-        }
-        write_stored_samples(ctx.queue(), &stored.texture, upload, stored.format, samples)?;
         // The presence mask rides the same upload, beside the stored texture
-        // at group 1 binding 2.
-        write_presence_mask(
-            ctx.queue(),
-            &slot.mask,
-            upload.width(),
-            upload.height(),
-            mask,
-        )
+        // at group 1 binding 2. A stack upload with no mask of its own
+        // rewrites the all-present mask only when the slot's mask is not
+        // already all-present, which a masked plane before it made false.
+        match mask {
+            Some(mask) => {
+                write_presence_mask(
+                    ctx.queue(),
+                    &slot.mask,
+                    upload.width(),
+                    upload.height(),
+                    Some(mask),
+                )?;
+                slot.mask_all_present = mask.iter().all(|byte| *byte == 255);
+            }
+            None => {
+                if !slot.mask_all_present {
+                    write_presence_mask(
+                        ctx.queue(),
+                        &slot.mask,
+                        upload.width(),
+                        upload.height(),
+                        None,
+                    )?;
+                    slot.mask_all_present = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Copy one brick into a 3D texture at its true extent.
@@ -4220,9 +4256,10 @@ impl RenderGraph {
     /// next stack upload. Under [`Background::Refuse`] an absent sample is
     /// [`OrthoError::PlaneIncomplete`] and `upload_stored` is not called, so
     /// `uploads` and the previous texture stay. Under [`Background::Mask`]
-    /// the absent texels are uploaded with the placeholder value 0.0 and a
-    /// presence mask beside the texture, in the same upload, and the plane
-    /// shader draws display byte 0 there after the LUT.
+    /// the absent texels are uploaded with the viewport route's placeholder
+    /// value, see `ortho::absent_placeholder`, and a presence mask beside
+    /// the texture, in the same upload, and the plane shader draws display
+    /// byte 0 there after the LUT.
     ///
     /// # Errors
     ///
@@ -4239,7 +4276,18 @@ impl RenderGraph {
             return Err(OrthoError::SecondInterpolant);
         }
         let tier = self.tier;
-        ortho::present_plane(tier, image, background, |samples, mask| {
+        // The placeholder must sit inside the declared route's accepted
+        // range, so the plane reads the route this viewport registered. A
+        // viewport this graph never issued keeps the constant placeholder
+        // and the upload below refuses with `UnknownViewport`.
+        let route = self
+            .registry
+            .states
+            .get(usize::try_from(id.0).unwrap_or(usize::MAX))
+            .and_then(Option::as_ref)
+            .map(|state| state.route)
+            .unwrap_or(StoredRoute::PreApplied);
+        ortho::present_plane(tier, image, background, route, |samples, mask| {
             self.upload_stored_present(
                 ctx,
                 adapter,

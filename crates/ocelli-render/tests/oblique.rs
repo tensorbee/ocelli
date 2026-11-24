@@ -6,7 +6,7 @@
 
 use glam::{DMat3, DVec3};
 use ocelli_core::{Pt, World};
-use ocelli_render::{Background, OrthoError, Tier, present_plane};
+use ocelli_render::{Background, OrthoError, StoredRoute, Tier, present_plane};
 use ocelli_volume::{
     Level, ObliquePlane, OrthoImage, PlaneSample, SlicePresence, Volume, VoxelKind, VoxelStore,
 };
@@ -22,10 +22,16 @@ fn oblique_display_reuses_present_plane() {
     assert!(matches!(at(&mixed, 1, 0), PlaneSample::Absent));
 
     let mut calls = 0_u32;
-    let refused = present_plane(Tier::Cpu, &mixed, Background::Refuse, |_, _| {
-        calls = calls.saturating_add(1);
-        Ok(())
-    });
+    let refused = present_plane(
+        Tier::Cpu,
+        &mixed,
+        Background::Refuse,
+        StoredRoute::PreApplied,
+        |_, _| {
+            calls = calls.saturating_add(1);
+            Ok(())
+        },
+    );
     assert!(matches!(refused, Err(OrthoError::TierCUnavailable)));
     assert_eq!(calls, 0);
 
@@ -36,28 +42,46 @@ fn oblique_display_reuses_present_plane() {
         row_mm: 1.0,
         samples: vec![PlaneSample::Present(95.0)],
     };
-    let refused = present_plane(Tier::Cpu, &one, Background::Refuse, |_, _| {
-        calls = calls.saturating_add(1);
-        Ok(())
-    });
+    let refused = present_plane(
+        Tier::Cpu,
+        &one,
+        Background::Refuse,
+        StoredRoute::PreApplied,
+        |_, _| {
+            calls = calls.saturating_add(1);
+            Ok(())
+        },
+    );
     assert!(matches!(refused, Err(OrthoError::TierCUnavailable)));
     assert_eq!(calls, 0);
 
     let mut seen = Vec::new();
-    let uploaded = present_plane(Tier::A, &one, Background::Refuse, |samples, _| {
-        seen = samples.to_vec();
-        Ok(())
-    });
+    let uploaded = present_plane(
+        Tier::A,
+        &one,
+        Background::Refuse,
+        StoredRoute::PreApplied,
+        |samples, _| {
+            seen = samples.to_vec();
+            Ok(())
+        },
+    );
     assert!(uploaded.is_ok());
     assert_eq!(
         seen.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
         [95.0_f32].map(f32::to_bits)
     );
 
-    let refused = present_plane(Tier::A, &mixed, Background::Refuse, |_, _| {
-        calls = calls.saturating_add(1);
-        Ok(())
-    });
+    let refused = present_plane(
+        Tier::A,
+        &mixed,
+        Background::Refuse,
+        StoredRoute::PreApplied,
+        |_, _| {
+            calls = calls.saturating_add(1);
+            Ok(())
+        },
+    );
     assert!(matches!(refused, Err(OrthoError::PlaneIncomplete)));
     assert_eq!(calls, 0);
 }

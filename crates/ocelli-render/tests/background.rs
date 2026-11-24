@@ -267,6 +267,9 @@ fn mask_draws_byte_zero_at_a_corner_under_the_normal_window() {
     let Ok(mut graph) = built else { return };
     let chain = chain(false);
     let (view, texture) = target(context.device(), 3, 3);
+    // The pass records the identity pair, as the worker's `stack_pass()`
+    // does, so the `set_voi` below is what puts the series pair on the
+    // viewport before the first `show_ortho` pre-applies with it.
     let registered = graph.register_stored(
         &context,
         &adapter,
@@ -274,13 +277,15 @@ fn mask_draws_byte_zero_at_a_corner_under_the_normal_window() {
         3,
         3,
         Pass::Stack(StackPass {
-            voi: params(&chain),
+            voi: params(&identity_chain()),
             blend: BlendMode::Composite,
         }),
         StoredRoute::PreApplied,
     );
     assert!(registered.is_ok());
     let Ok(viewport) = registered else { return };
+    // The series pair reaches the graph before the first show_ortho, so the
+    // upload pre-applies it and the shader never applies it twice.
     // The series pair reaches the graph before the first show_ortho, so the
     // upload pre-applies it and the shader never applies it twice.
     assert!(graph.set_voi(&context, viewport, &chain).is_ok());
@@ -552,6 +557,148 @@ fn a_masked_plane_at_a_new_extent_replaces_the_texture_and_the_mask() {
     );
 }
 
+/// The 3 by 3 plane for the tabled route: corners absent, every other texel
+/// at the whole-integer container value 120.0.
+fn tabled_plane() -> OrthoImage {
+    let mut samples = Vec::new();
+    for row in 0..3_u32 {
+        for column in 0..3_u32 {
+            let corner = (row == 0 || row == 2) && (column == 0 || column == 2);
+            samples.push(if corner {
+                PlaneSample::Absent
+            } else {
+                PlaneSample::Present(120.0)
+            });
+        }
+    }
+    OrthoImage {
+        width: 3,
+        height: 3,
+        column_mm: 1.0,
+        row_mm: 1.0,
+        samples,
+    }
+}
+
+#[test]
+#[ignore = "needs a real adapter, run by the gpu gate"]
+fn a_masked_plane_uploads_on_a_tabled_route_whose_container_excludes_zero() {
+    // The container is [100, 149] and the present stored value 120.0 is a
+    // whole integer inside it. PS3.3 C.11.2.1.2.1: the folded table serves
+    // modality(120) = 120 * 2 - 1024 = -784, above the window's high edge
+    // -822, so every present texel draws 255. The placeholder at an absent
+    // texel is the container's own `first`, 100.0, inside the range, so the
+    // upload is accepted where a 0.0 placeholder would refuse
+    // `SampleOutsideTable` whole, and the mask draws byte 0 at the corners.
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let built = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(built.is_ok());
+    let Ok(mut graph) = built else { return };
+    let chain = chain(false);
+    let (view, texture) = target(context.device(), 3, 3);
+    let registered = graph.register_stored(
+        &context,
+        &adapter,
+        view,
+        3,
+        3,
+        Pass::Stack(StackPass {
+            voi: params(&chain),
+            blend: BlendMode::Composite,
+        }),
+        StoredRoute::Tabled {
+            first: 100,
+            count: 50,
+        },
+    );
+    assert!(registered.is_ok());
+    let Ok(viewport) = registered else { return };
+    assert!(graph.set_voi(&context, viewport, &chain).is_ok());
+    let shown = graph.show_ortho(
+        &context,
+        &adapter,
+        viewport,
+        &tabled_plane(),
+        Background::Mask,
+    );
+    assert!(shown.is_ok());
+    assert_eq!(graph.uploads(), 1);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_eq!(read_bytes(&context, &texture, 3, 3), expected(255));
+}
+
+#[test]
+#[ignore = "needs a real adapter, run by the gpu gate"]
+fn a_stack_upload_after_a_masked_plane_restores_the_all_present_mask() {
+    // PS3.3 C.11.2.1.2.1: the staged modality value 100.5 * 2 - 1024 = -823
+    // draws 170. A masked plane first marks the corners absent, then a
+    // stack upload with no mask of its own restores the all-present mask,
+    // so every texel draws 170 and no corner keeps the background byte 0.
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let built = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(built.is_ok());
+    let Ok(mut graph) = built else { return };
+    let chain = chain(false);
+    let (view, texture) = target(context.device(), 3, 3);
+    let registered = graph.register_stored(
+        &context,
+        &adapter,
+        view,
+        3,
+        3,
+        Pass::Stack(StackPass {
+            voi: params(&chain),
+            blend: BlendMode::Composite,
+        }),
+        StoredRoute::PreApplied,
+    );
+    assert!(registered.is_ok());
+    let Ok(viewport) = registered else { return };
+    assert!(graph.set_voi(&context, viewport, &chain).is_ok());
+    assert!(
+        graph
+            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .is_ok()
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_eq!(
+        read_bytes(&context, &texture, 3, 3),
+        expected(PRESENT_BYTE_NORMAL)
+    );
+    let uploaded = graph.upload_stored(&context, &adapter, viewport, 3, 3, &[STORED_PRESENT; 9]);
+    assert!(uploaded.is_ok());
+    assert_eq!(graph.uploads(), 2);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_eq!(
+        read_bytes(&context, &texture, 3, 3),
+        vec![[170, 170, 170, 255]; 9]
+    );
+}
+
 #[test]
 fn tier_c_mask_draws_byte_zero_at_a_corner_and_the_same_present_bytes() {
     let mut raster = match CpuRaster::open(3.0, 3.0, 1.0) {
@@ -627,4 +774,91 @@ fn tier_c_mask_draws_byte_zero_at_a_corner_and_the_same_present_bytes() {
     );
     assert!(matches!(refused, Err(OrthoError::PlaneIncomplete)));
     assert_eq!(out, vec![7_u8; length]);
+}
+
+/// The frame the spaced view must draw. Source column 1 covers device
+/// columns 0 and 1 and source column 2 covers device column 2, rows
+/// unchanged, so the absent corners land on device column 2 of the first
+/// and last row only.
+fn spaced(present: u8) -> Vec<[u8; 4]> {
+    let rows: [[u8; 3]; 3] = [
+        [present, present, 0],
+        [present, present, present],
+        [present, present, 0],
+    ];
+    let mut frame = Vec::new();
+    for row in rows {
+        for byte in row {
+            frame.push([byte, byte, byte, 255]);
+        }
+    }
+    frame
+}
+
+#[test]
+fn tier_c_mask_follows_the_raster_mapping_under_a_view_with_spacing() {
+    // PS3.3 C.7.6.2.1.1 puts the index on the texel centre. With column
+    // spacing 2 mm the raster's own half-texel map sends device column 0
+    // and 1 to source column 1 and device column 2 to source column 2, and
+    // leaves the rows unchanged. Device (0, 0) therefore draws the present
+    // byte of source (0, 1), which a copy-time index such as
+    // row * width + column cannot produce: it would read the absent corner
+    // at index 0 and paint the background there.
+    let mut raster = match CpuRaster::open(3.0, 3.0, 1.0) {
+        Ok(raster) => raster,
+        Err(_) => unreachable!("the canvas size is finite and positive"),
+    };
+    let mut view = View::new();
+    view.set_spacing(2.0, 1.0);
+    let device = raster.device();
+    let length =
+        usize::try_from(device[0]).unwrap_or(0) * usize::try_from(device[1]).unwrap_or(0) * 4;
+    let quality = RasterQuality::Settled {
+        generation: raster.generation(),
+    };
+    let mut out = vec![9_u8; length];
+    let presented = present_cpu_plane(
+        &mut raster,
+        &view,
+        &presentation(false),
+        &plane(),
+        Background::Mask,
+        quality,
+        &mut out,
+    );
+    assert!(presented.is_ok());
+    let frame: Vec<[u8; 4]> = out
+        .chunks_exact(4)
+        .map(|pixel| <[u8; 4]>::try_from(pixel).unwrap_or([0, 0, 0, 0]))
+        .collect();
+    assert_eq!(frame, spaced(PRESENT_BYTE_NORMAL));
+
+    // The inverted window maps the placeholder's own display value to 255,
+    // so a substituted sample would read 255 at the mapped absent texels
+    // and only the mask reads 0.
+    let mut raster = match CpuRaster::open(3.0, 3.0, 1.0) {
+        Ok(raster) => raster,
+        Err(_) => unreachable!("the canvas size is finite and positive"),
+    };
+    let mut view = View::new();
+    view.set_spacing(2.0, 1.0);
+    let quality = RasterQuality::Settled {
+        generation: raster.generation(),
+    };
+    let mut out = vec![9_u8; length];
+    let presented = present_cpu_plane(
+        &mut raster,
+        &view,
+        &presentation(true),
+        &plane(),
+        Background::Mask,
+        quality,
+        &mut out,
+    );
+    assert!(presented.is_ok());
+    let frame: Vec<[u8; 4]> = out
+        .chunks_exact(4)
+        .map(|pixel| <[u8; 4]>::try_from(pixel).unwrap_or([0, 0, 0, 0]))
+        .collect();
+    assert_eq!(frame, spaced(PRESENT_BYTE_INVERTED));
 }

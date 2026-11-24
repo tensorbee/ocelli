@@ -6,9 +6,9 @@
 //! [`OrthoError::TierCUnavailable`] before it reads the image. Under
 //! [`Background::Refuse`] an absent sample publishes nothing, so the last
 //! complete frame stays. Under [`Background::Mask`] the absent texels are
-//! uploaded with the placeholder value and a presence mask, and the plane
-//! shader draws display byte 0 there after the LUT. A linear stack mode is
-//! refused before the plane is read and is not drawn as nearest.
+//! uploaded with the route's placeholder value and a presence mask, and the
+//! plane shader draws display byte 0 there after the LUT. A linear stack
+//! mode is refused before the plane is read and is not drawn as nearest.
 
 use ocelli_core::Stored;
 use ocelli_viewport::presentation::Presentation;
@@ -17,8 +17,9 @@ use ocelli_volume::{OrthoImage, PlaneSample};
 
 use crate::caps::Tier;
 use crate::cpu::{CpuRaster, RasterError, RasterGrid, RasterQuality, RasterResult};
-use crate::graph::UploadError;
+use crate::graph::{UploadError, container_value};
 use crate::interpolation::Interpolation;
+use crate::voi::StoredRoute;
 
 /// What an absent plane sample does at present time.
 ///
@@ -31,13 +32,41 @@ pub enum Background {
     /// An absent sample refuses [`OrthoError::PlaneIncomplete`] before the
     /// upload runs and the previous texture stays.
     Refuse,
-    /// An absent texel is uploaded with the placeholder value `0.0` and a
+    /// An absent texel is uploaded with the route's placeholder value and a
     /// presence-mask byte `0`, beside the plane texture and in the same
     /// upload. The plane shader draws display byte 0 at that texel after the
     /// LUT, under any window and under invert. A substituted stored value
     /// would not do this: its display byte changes on every window step, and
     /// an inverted window maps a low value to 255.
     Mask,
+}
+
+/// The placeholder stored value an absent texel carries on a route with no
+/// declared container, 0.0.
+pub(crate) const MASK_PLACEHOLDER: f32 = 0.0;
+
+/// The stored value an absent texel is uploaded with under
+/// [`Background::Mask`].
+///
+/// The stack's content decision checks every sample the plane hands it,
+/// placeholders included, so the value must sit inside the viewport route's
+/// accepted range. A declared [`StoredRoute::Tabled`] route accepts only
+/// whole integers inside its container, so the placeholder is the
+/// container's own `first` value, which the range check accepts by
+/// construction. Every other route accepts any finite `f32`, so the
+/// placeholder is [`MASK_PLACEHOLDER`], 0.0. The value is never drawn: the
+/// presence-mask byte 0 marks the texel absent, and the display draws
+/// background at it after the LUT.
+#[must_use]
+pub(crate) fn absent_placeholder(route: StoredRoute) -> f32 {
+    match route {
+        StoredRoute::Tabled { first, .. } => {
+            // Registration's `check_container` keeps `first` inside the
+            // 16-bit union, so the exact conversion cannot fail.
+            container_value(i64::from(first)).unwrap_or(MASK_PLACEHOLDER)
+        }
+        StoredRoute::PreApplied => MASK_PLACEHOLDER,
+    }
 }
 
 /// Why an orthographic plane was not uploaded.
@@ -66,9 +95,11 @@ pub enum OrthoError {
 /// Under [`Background::Refuse`] a [`PlaneSample::Absent`] returns
 /// [`OrthoError::PlaneIncomplete`] before `upload` is called. Under
 /// [`Background::Mask`] every sample is uploaded: present values as their
-/// `f32` bits, absent texels as the placeholder value `0.0`, with a presence
-/// mask of one `u8` per texel, `255` present and `0` absent, so the exact
-/// length check `upload.accepts(samples)` still runs.
+/// `f32` bits, absent texels as the route's placeholder value, with a
+/// presence mask of one `u8` per texel, `255` present and `0` absent, so the
+/// exact length check `upload.accepts(samples)` still runs. The placeholder
+/// is `absent_placeholder` of `route`, the viewport's declared
+/// [`StoredRoute`].
 ///
 /// # Errors
 ///
@@ -77,6 +108,7 @@ pub fn present_plane(
     tier: Tier,
     image: &OrthoImage,
     background: Background,
+    route: StoredRoute,
     upload: impl FnOnce(&[f32], &[u8]) -> Result<(), UploadError>,
 ) -> Result<(), OrthoError> {
     if tier == Tier::Cpu {
@@ -91,7 +123,7 @@ pub fn present_plane(
                 Background::Refuse => return Err(OrthoError::PlaneIncomplete),
                 Background::Mask => {
                     *slot = 0;
-                    stored.push(0.0);
+                    stored.push(absent_placeholder(route));
                 }
             },
         }
@@ -137,10 +169,10 @@ pub fn copy_plane_stored(image: &OrthoImage, stored: &mut [Stored]) -> Result<()
 ///
 /// Under [`Background::Refuse`] an absent sample returns
 /// [`OrthoError::PlaneIncomplete`] and nothing is drawn. Under
-/// [`Background::Mask`] the absent texels enter the raster as the placeholder
-/// value `0.0` and the background is applied after `raster_into`, through the
-/// raster's own source-to-device mapping, so each mapped absent texel draws
-/// display byte 0 under any window and under invert.
+/// [`Background::Mask`] the absent texels enter the raster as the
+/// placeholder value and the background is applied after `raster_into`,
+/// through the raster's own source-to-device mapping, so each mapped absent
+/// texel draws display byte 0 under any window and under invert.
 ///
 /// # Errors
 ///
@@ -161,7 +193,10 @@ pub fn present_cpu_plane(
         return Err(OrthoError::SecondInterpolant);
     }
     let source = [image.width, image.height];
-    let mut stored = vec![Stored(0.0); image.samples.len()];
+    // Tier C holds no device route, so the placeholder is the constant. It
+    // is never drawn: the post-pass below writes the background over every
+    // device pixel the raster maps to an absent texel.
+    let mut stored = vec![Stored(MASK_PLACEHOLDER); image.samples.len()];
     let mut present = vec![255_u8; image.samples.len()];
     match background {
         Background::Refuse => {
@@ -195,15 +230,24 @@ pub fn present_cpu_plane(
     if !drawn.wrote || background == Background::Refuse {
         return Ok(drawn);
     }
+    if !present.contains(&0) {
+        return Ok(drawn);
+    }
     // The background applies after `raster_into`, from the raster's own
     // source-to-device mapping, so the placeholder value's own display byte
-    // never reaches the target.
+    // never reaches the target. The map is the raster's own, built once for
+    // the whole pass, not rebuilt per device pixel. Measured in release on
+    // the fix round's host, a 512 by 512 plane into a 1024 by 1024 canvas,
+    // `RasterQuality::Interacting`, mean of five draws: before the map was
+    // hoisted, Refuse 48.0 ms and Mask 138.0 ms per draw. After, Refuse
+    // 31.3 ms and Mask 62.9 ms per draw.
+    let map = CpuRaster::source_texel_map(view, source)?;
     let stride = usize::try_from(target[0]).unwrap_or(0);
     let mut row = 0_u32;
     while row < target[1] {
         let mut column = 0_u32;
         while column < target[0] {
-            if let Some(texel) = raster.source_texel_at(view, source, target, [column, row])?
+            if let Some(texel) = raster.source_texel_on(&map, source, target, [column, row])?
                 && present.get(texel) == Some(&0)
             {
                 let start = usize::try_from(row)

@@ -281,7 +281,8 @@ returns `OrthoError::TierCUnavailable` before that walk and before a buffer
 is allocated. Under `Background::Refuse` an `Absent` sample returns
 `PlaneIncomplete`, and `upload_stored` is not called, so `uploads` and the
 previous texture stay. Under `Background::Mask` every texel is uploaded,
-the absent ones with the placeholder value 0.0, and a presence mask of one
+the absent ones with the route's placeholder value, a value inside the
+route's accepted range, and a presence mask of one
 byte per texel rides the same upload, at group 1 binding 2 beside the
 stored texture and the colour table. The shared stack fragment shader
 applies the mask after the LUT, so an absent texel draws display byte 0

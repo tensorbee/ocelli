@@ -1190,8 +1190,24 @@ impl CpuRaster {
         self.sample_at(source, map, css_x, css_y)
     }
 
-    /// The source texel one target pixel samples, through this raster's own
-    /// mapping.
+    /// The raster's own Canvas-to-Index map for one view and source extent.
+    ///
+    /// F-203's tier C background pass builds this once per draw and reads
+    /// each device pixel's source texel through [`Self::source_texel_on`],
+    /// instead of rebuilding the map for every device pixel.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::Singular`] when the view is singular.
+    pub(crate) fn source_texel_map(
+        view: &View,
+        source: [u32; 2],
+    ) -> Result<Transform<Canvas, Index>, RasterError> {
+        index_map(view, source)
+    }
+
+    /// The source texel one target pixel samples, against a map
+    /// [`Self::source_texel_map`] already built.
     ///
     /// F-203's tier C background pass reads this after [`Self::raster_into`],
     /// so the absent-texel byte lands where the raster itself put the sample
@@ -1201,17 +1217,15 @@ impl CpuRaster {
     ///
     /// # Errors
     ///
-    /// [`RasterError::Singular`] when the view is singular, and
     /// [`RasterError::Extent`] when `pixel` is outside `target`.
-    pub(crate) fn source_texel_at(
+    pub(crate) fn source_texel_on(
         &self,
-        view: &View,
+        map: &Transform<Canvas, Index>,
         source: [u32; 2],
         target: [u32; 2],
         pixel: [u32; 2],
     ) -> Result<Option<usize>, RasterError> {
-        let map = index_map(view, source)?;
-        self.texel(source, target, &map, pixel)
+        self.texel(source, target, map, pixel)
     }
 
     fn sample_at(
