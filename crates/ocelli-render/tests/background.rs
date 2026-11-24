@@ -5,7 +5,7 @@
 //! PS3.3 C.11.2.1.2.1 gives the LINEAR window, c' = c - 0.5 and w' = w - 1,
 //! so at centre -823 and width 4 the modality value -823 is
 //! y = ((-823 + 823.5) / 3 + 0.5) * 255 = 170. The fixture chain applies the
-//! ModalityTransform slope 2 and intercept -1024 exactly once, so the stored
+//! PS3.3 C.11.1 ModalityTransform slope 2 and intercept -1024 exactly once, so the stored
 //! value 100.5 is that modality value: a second application reads -2670,
 //! byte 0, and no application reads the stored 100.5, byte 255. The presence
 //! mask draws display byte 0 at an absent texel after the LUT, under any
@@ -1069,8 +1069,9 @@ fn tier_c_mask_draws_byte_zero_on_a_non_square_canvas() {
     // pitch cannot be seen, and here it moves the mask write of the last
     // row onto drawn texels. The inverted window maps the placeholder's own
     // display value to 255, so a substituted sample would read 255 at a
-    // mapped absent texel and only the mask reads 0. PS3.3 C.11.2.1.2.1:
-    // the staged modality value 100.5 * 2 - 1024 = -823 sits in the LINEAR
+    // mapped absent texel and only the mask reads 0. PS3.3 C.11.1 gives the
+    // modality value 100.5 * 2 - 1024 = -823, and PS3.3 C.11.2.1.2.1 puts it
+    // in the LINEAR
     // interval (-825, -822] at centre -823 and width 4, and
     // ((-823 + 823.5) / 3 + 0.5) * 255 = 170, which PS3.3 C.7.6.3.1.2's
     // MONOCHROME1 shape maps to 85.

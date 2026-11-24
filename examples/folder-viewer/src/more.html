@@ -385,7 +385,7 @@ present_plane(tier, &amp;axial, Background::Refuse, StoredRoute::PreApplied, |sa
 present_cpu_plane(&amp;mut raster, &amp;view, &amp;presentation, &amp;axial, Background::Refuse, quality, &amp;mut out)?; // tier C, a named plane
 present_cpu_plane(&amp;mut raster, &amp;view, &amp;presentation, &amp;oblique, Background::Mask, quality, &amp;mut out)?; // tier C, an oblique plane</code></pre>
 </details>
-    <p class="tiers">Tiers A and B present through <code>present_plane</code> and <code>RenderGraph::show_ortho</code>. Tier C presents through <code>present_cpu_plane</code> into <code>CpuRaster</code>. Under <code>Background::Refuse</code> an absent sample or a raster refusal writes nothing. Under <code>Background::Mask</code> an absent texel carries the route's placeholder value and a presence mask. On tiers A and B the plane shader draws display byte 0 at that texel after the LUT, under any window and under invert. On tier C the background pass after <code>raster_into</code> draws it, through the raster's own source-to-device mapping.</p>
+    <p class="tiers">Tiers A and B present through <code>present_plane</code> and <code>RenderGraph::show_ortho</code>. Tier C presents through <code>present_cpu_plane</code> into <code>CpuRaster</code>. Under <code>Background::Refuse</code> an absent sample or a raster refusal writes nothing. Under <code>Background::Mask</code> an absent texel carries a placeholder value and a presence mask. On tiers A and B the plane shader draws display byte 0 at that texel after the LUT, under any window and under invert. On tier C the background pass after <code>raster_into</code> draws it, through the raster's own source-to-device mapping.</p>
   </section>
 
   <section class="feature" id="slab">
