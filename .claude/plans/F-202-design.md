@@ -3320,3 +3320,16 @@ This is an open F-202 row in S49, blocking its completion: the licence
 closure includes every shipped wasm module's resolve, `alloc-stdlib` gains
 its pinned text, the notices file is regenerated, and a regression test
 removes the decode resolve and sees the gate go red.
+
+## Coordinator finding, Pixel Padding Value on the remote automatic window, 2026-11-24
+
+F-277's product review pass 2 found that the remote route computes its
+per-image automatic window in `crates/ocelli-wasm/src/remote.rs` with no
+padding (`None`), while the local route leaves the Pixel Padding Value range
+out, as PS3.3 C.7.5.1.1.2 requires. A padded file that stores no window
+therefore shows a different automatic window on the two routes for the same
+bytes. It dates from S48. This is an open F-202 row in S49, blocking its
+completion: the remote route passes the instance's padding to the automatic
+window exactly as the local route does, with a hand-computed fixture citing
+C.7.5.1.1.2 and a cross-route case asserting equal windows for one padded
+instance.
