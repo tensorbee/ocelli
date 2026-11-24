@@ -484,19 +484,35 @@ class DecodeSize(unittest.TestCase):
         budget.write_text(json.dumps(record) + "\n")
         render = ci / "wasm-size-budget.json"
         render.write_text('{"bytes": 2207285, "tolerance": 0.05}\n')
-        for name in ("ROOT", "DECODE_PKG", "DECODE_BUDGET"):
-            patch_ = mock.patch.object(pin_and_size_check, name,
-                                       {"ROOT": root, "DECODE_PKG": pkg,
-                                        "DECODE_BUDGET": budget}[name])
+        video = ci / "wasm-video-size.json"
+        video.write_text('{"bytes": 1000, "tolerance": 0.05}\n')
+        mpeg2 = ci / "wasm-mpeg2-size.json"
+        mpeg2.write_text('{"bytes": 1000, "tolerance": 0.05}\n')
+        # M3 of the pass 1 review. The render, video and mpeg2 records are
+        # patched into the fixture directory beside the decode one, so a
+        # mutation that writes any of them from a unit run goes red here
+        # instead of writing the repository's own record.
+        patched = {"ROOT": root, "DECODE_PKG": pkg, "DECODE_BUDGET": budget,
+                   "BUDGET": render, "VIDEO_BUDGET": video,
+                   "MPEG2_BUDGET": mpeg2}
+        for name, path in patched.items():
+            patch_ = mock.patch.object(pin_and_size_check, name, path)
             patch_.start()
             self.addCleanup(patch_.stop)
         return budget, render
 
     def gate(self, record: dict):
         budget, render = self.fixture(record)
+        before = budget.read_bytes()
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             problems = pin_and_size_check.check_decode_size()
+        # M1 of the pass 1 review. The gate judges the record and writes
+        # nothing. A gate that rewrote the record it just judged is the
+        # silent budget edit AC11 refuses, and only a byte comparison here
+        # catches it, because every assertion beside it reads the problems
+        # list the rewrite would still accompany.
+        self.assertEqual(budget.read_bytes(), before)
         return problems, budget, render, output.getvalue()
 
     def accept(self, cause: str):
@@ -548,6 +564,63 @@ class DecodeSize(unittest.TestCase):
         problems, _, _, _ = self.gate(
             self.base_record(gzip_bytes=self.gzip9() - 3))
         self.assertEqual(problems, [])
+
+    def test_gate_passes_a_module_exactly_at_the_raw_ceiling(self):
+        # M2 and M4 of the pass 1 review. The ceiling is the recorded
+        # bytes times 1 + TOLERANCE and nothing wider (AC11, D9), so the
+        # boundary itself is the test: a module of exactly the ceiling
+        # passes and one byte more is refused. A widened multiplier and a
+        # >= comparison both survive the over-ceiling tests, which use
+        # half the figure, and both die here.
+        baseline = 1_000_000
+        module = b"\0" * int(baseline * (1 + 0.05))
+        budget, render = self.fixture(self.base_record(
+            bytes=baseline, gzip_bytes=len(gzip.compress(module, 9))))
+        (pin_and_size_check.DECODE_PKG
+         / "ocelli_wasm_bg.wasm").write_bytes(module)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            problems = pin_and_size_check.check_decode_size()
+        self.assertEqual(problems, [], output.getvalue())
+
+    def test_gate_refuses_a_module_one_byte_over_the_raw_ceiling(self):
+        baseline = 1_000_000
+        module = b"\0" * (int(baseline * (1 + 0.05)) + 1)
+        budget, render = self.fixture(self.base_record(
+            bytes=baseline, gzip_bytes=len(gzip.compress(module, 9))))
+        (pin_and_size_check.DECODE_PKG
+         / "ocelli_wasm_bg.wasm").write_bytes(module)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            problems = pin_and_size_check.check_decode_size()
+        self.assertTrue(
+            any("decode wasm module is" in problem and "ceiling" in problem
+                for problem in problems),
+            problems)
+
+    def test_gate_passes_gzip_exactly_at_its_ceiling(self):
+        # M3 and M20 of the pass 1 review, on the gzip ceiling. The
+        # recorded figure is the hand computation of the boundary: the
+        # figure whose own ceiling is exactly the built module's gzip, so
+        # the built figure passes and one byte more is refused in the
+        # test beside this one. A widened multiplier and a >= comparison
+        # die here where the half-figure over-ceiling test cannot see
+        # them.
+        built = self.gzip9()
+        recorded = next(r for r in range(int(built / (1 + 0.05)), built + 1)
+                        if int(r * (1 + 0.05)) == built)
+        problems, _, _, _ = self.gate(self.base_record(gzip_bytes=recorded))
+        self.assertEqual(problems, [])
+
+    def test_gate_refuses_gzip_one_byte_over_its_ceiling(self):
+        built = self.gzip9()
+        recorded = next(r for r in range(int((built - 1) / (1 + 0.05)), built)
+                        if int(r * (1 + 0.05)) == built - 1)
+        problems, _, _, _ = self.gate(self.base_record(gzip_bytes=recorded))
+        self.assertTrue(
+            any("gzip" in problem and "ceiling" in problem
+                for problem in problems),
+            problems)
 
     def test_gate_refuses_a_record_without_a_gzip_figure(self):
         record = self.base_record()
@@ -613,11 +686,19 @@ class DecodeSize(unittest.TestCase):
                   / (len(self.MODULE) // 2), 4))
         self.assertEqual(entry["cause"], cause)
         self.assertEqual(entry["previous"], old)
-        # The accept writes the decode record and nothing else.
+        # The accept writes the decode record and nothing else. The
+        # render, video and mpeg2 records are read through the paths the
+        # fixture patched, so a mutation that wrote any of them goes red
+        # here rather than overwriting the repository's own record.
         self.assertEqual(render.read_bytes(),
                          b'{"bytes": 2207285, "tolerance": 0.05}\n')
+        self.assertEqual(pin_and_size_check.VIDEO_BUDGET.read_bytes(),
+                         b'{"bytes": 1000, "tolerance": 0.05}\n')
+        self.assertEqual(pin_and_size_check.MPEG2_BUDGET.read_bytes(),
+                         b'{"bytes": 1000, "tolerance": 0.05}\n')
         self.assertEqual(sorted(path.name for path in budget.parent.iterdir()),
-                         ["wasm-decode-size.json", "wasm-size-budget.json"])
+                         ["wasm-decode-size.json", "wasm-mpeg2-size.json",
+                          "wasm-size-budget.json", "wasm-video-size.json"])
 
     def test_accept_nests_the_prior_chain_entry_under_previous(self):
         old_entry = {"from": 10, "to": 20, "delta": 10,
@@ -633,12 +714,73 @@ class DecodeSize(unittest.TestCase):
         self.assertNotEqual(entry["previous"], old)
 
     def test_accept_refuses_a_no_op(self):
+        # The complete-and-unmoved half of the H1 ruling: a record that
+        # already carries its gzip figure measured at level 9, and whose
+        # raw bytes equal the built module's, is still refused as a
+        # no-op. The incomplete half of the ruling is the test beside
+        # this one, where the same equality of raw bytes completes the
+        # record instead.
         budget, _ = self.fixture(self.base_record())
         fixture = budget.read_bytes()
         problems, _, output = self.accept("a cause")
         self.assertEqual(len(problems), 1, output)
         self.assertIn("Nothing moved", problems[0])
         self.assertEqual(budget.read_bytes(), fixture)
+
+    def test_accept_completes_an_incomplete_record_that_has_not_moved(self):
+        # The coordinator ruling on H1. A record that carries no gzip
+        # figure measured at level 9 is incomplete, not unmoved, so the
+        # accept completes it instead of refusing a no-op: the raw bytes
+        # are kept when they equal the build, the measured figure and its
+        # level are recorded, and the history entry names the completion
+        # and its cause. Both ways a record can be incomplete are here:
+        # no figure at all, and a figure measured below level 9.
+        for broken in ("figure", "level"):
+            with self.subTest(broken=broken):
+                record = self.base_record()
+                if broken == "figure":
+                    del record["gzip_bytes"]
+                else:
+                    record["gzip_level"] = 6
+                budget, _ = self.fixture(record)
+                problems, budget, output = self.accept("a completion cause")
+                self.assertEqual(problems, [], output)
+                recorded = json.loads(budget.read_text())
+                self.assertEqual(recorded["bytes"], len(self.MODULE))
+                self.assertEqual(recorded["gzip_bytes"], self.gzip9())
+                self.assertEqual(recorded["gzip_level"], 9)
+                entry = recorded["rebaselined"]
+                self.assertEqual(entry["from"], len(self.MODULE))
+                self.assertEqual(entry["to"], len(self.MODULE))
+                self.assertEqual(entry["delta"], 0)
+                self.assertEqual(entry["cause"], "a completion cause")
+                self.assertIn("completion", entry)
+
+    def test_accept_names_the_completion_when_the_record_also_moved(self):
+        # An incomplete record whose raw bytes moved is both a
+        # re-baseline and a completion, so the entry carries the moved
+        # from and to and the completion beside them.
+        record = self.base_record(bytes=len(self.MODULE) // 2)
+        del record["gzip_bytes"]
+        self.fixture(record)
+        problems, budget, _ = self.accept("a move and a completion")
+        self.assertEqual(problems, [])
+        entry = json.loads(budget.read_text())["rebaselined"]
+        self.assertEqual(entry["from"], len(self.MODULE) // 2)
+        self.assertEqual(entry["to"], len(self.MODULE))
+        self.assertIn("completion", entry)
+
+    def test_accept_does_not_double_the_full_stop_in_the_note(self):
+        # L5 of the pass 1 review. The cause is recorded verbatim, so a
+        # cause that already ends in a full stop is not given a second
+        # one beside it.
+        budget, _ = self.fixture(self.base_record(
+            bytes=len(self.MODULE) // 2))
+        problems, budget, _ = self.accept("the rows moved.")
+        self.assertEqual(problems, [])
+        note = json.loads(budget.read_text())["note"]
+        self.assertIn("Cause: the rows moved. The gzip figure", note)
+        self.assertNotIn("moved..", note)
 
     def test_accept_refuses_a_missing_build(self):
         budget, _ = self.fixture(self.base_record())

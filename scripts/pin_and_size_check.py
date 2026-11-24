@@ -712,18 +712,27 @@ def accept_decode_size(cause: str) -> list[str]:
     The only writer of ci/wasm-decode-size.json. It measures the built
     pkg-decode module raw and gzip at compression level 9 (D9), records
     the cause the operator passes with --cause, and keeps the
-    rebaselined-history chain the render record keeps: the newest
-    re-baseline sits under `rebaselined` with from, to, delta,
-    delta_fraction and cause, and the outgoing certification nests under
-    its `previous`, the way ci/wasm-size-budget.json chains its own.
+    rebaselined-history chain: the newest re-baseline sits under
+    `rebaselined` with from, to, delta, delta_fraction and cause. On the
+    first accept over an existing record the whole outgoing record nests
+    under the entry's `previous`. On a later accept only the outgoing
+    record's own `rebaselined` entry nests, so the chain keeps entries
+    rather than whole records. That is close to the chain
+    ci/wasm-size-budget.json keeps but not the same shape: the render
+    entries also carry a `story` name, and this path has no flag a story
+    name could arrive on.
 
     The path refuses a missing build, refuses a module whose bindings do
     not declare the decode surface, because a decode module built with
     the render feature set exports the canvas name, and refuses the
-    no-op where the built raw bytes still equal the recorded ones,
-    because there is nothing moved to re-baseline. Staleness is what
-    makes an accept legitimate, so it is never refused here, and the
-    gate never refuses it either.
+    no-op where the built raw bytes still equal the recorded ones and
+    the record already carries its gzip figure measured at GZIP_LEVEL.
+    A record without that figure is incomplete rather than unmoved, so
+    an accept whose raw bytes equal the recorded ones completes it: the
+    raw bytes are kept, the measured figure and its level are written,
+    and the history entry names the completion beside the operator's
+    cause. Staleness is what makes an accept legitimate, so it is never
+    refused here, and the gate never refuses it either.
 
     Nothing else is written. The render, video and mpeg2 budgets are
     different records and are never touched.
@@ -737,15 +746,27 @@ def accept_decode_size(cause: str) -> list[str]:
         return export_problems
     size = module.stat().st_size
     previous = None
+    incomplete = False
     if DECODE_BUDGET.exists():
         previous = json.loads(DECODE_BUDGET.read_text())
-        if previous.get("bytes") == size:
+        # The coordinator ruling on H1. A record that carries no gzip
+        # figure measured at GZIP_LEVEL is incomplete, not unmoved: the
+        # gate refuses it for the missing figure, so the accept that
+        # should clear it completes it rather than refusing a no-op. The
+        # no-op refusal is for a record that is complete and unmoved.
+        incomplete = (previous.get("gzip_bytes") is None
+                      or previous.get("gzip_level") != GZIP_LEVEL)
+        if previous.get("bytes") == size and not incomplete:
             return [f"decode wasm module is {size:,} bytes, the recorded "
                     f"bytes. Nothing moved to re-baseline, so the accept "
                     f"refuses the no-op. Rebuild with `bin/ocelli.sh "
                     f"wasm-decode` and measure the module the record is "
                     f"for."]
     measured_gzip = gzip_size(module)
+    # The cause is recorded verbatim, so a cause that already ends in a
+    # full stop is not given a second one beside it.
+    cause_text = cause.rstrip()
+    cause_stop = "" if cause_text.endswith((".", "!", "?")) else "."
     record = {
         "bytes": size,
         "gzip_bytes": measured_gzip,
@@ -753,7 +774,8 @@ def accept_decode_size(cause: str) -> list[str]:
         "tolerance": TOLERANCE,
         "note": "Recorded measurement, not a guess. Re-baselined with "
                 "--accept-decode-size, which writes this file and nothing "
-                "else. Cause: " + cause + ". The gzip figure is measured "
+                "else. Cause: " + cause_text + cause_stop + " The gzip "
+                "figure is measured "
                 f"at compression level {GZIP_LEVEL} and both ceilings are "
                 "the recorded figure times 1 + tolerance. The record is "
                 "stale when a rebuilt pkg-decode module's raw bytes no "
@@ -772,6 +794,12 @@ def accept_decode_size(cause: str) -> list[str]:
             "delta_fraction": round(delta / old, 4) if old else 0.0,
             "cause": cause,
         }
+        if incomplete:
+            entry["completion"] = (
+                "the outgoing record carried no gzip figure measured at "
+                f"compression level {GZIP_LEVEL}, so this accept completed "
+                "it: the measured figure and its level are recorded beside "
+                "the raw bytes")
         if "rebaselined" in previous:
             entry["previous"] = previous["rebaselined"]
         else:

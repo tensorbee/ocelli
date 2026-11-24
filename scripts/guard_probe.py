@@ -286,6 +286,32 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
                   b"\x00" * 1000)
         box.write("ci/wasm-mpeg2-size.json",
                   '{"bytes": 1000, "tolerance": 0.05}\n')
+    elif key == ("python3 scripts/pin_and_size_check.py "
+                 "--accept-decode-size --cause a probe cause"):
+        # AC11. The accept path's control is a LEGITIMATE accept: the
+        # planted module's raw bytes no longer equal the recorded ones,
+        # so staleness is what makes this accept legitimate and it
+        # writes its record. The decode-noop probe rewrites the same
+        # record to certify the planted module in full, and the same
+        # command then refuses as a no-op. The path scan before the
+        # write needs the render and decode packs, so both are planted
+        # here and no more.
+        box.write("crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm", b"\x00" * 1000)
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            box.write(f"crates/ocelli-wasm/pkg/{name}",
+                      (box.path / name).read_bytes())
+        import pin_and_size_check as pins
+        bindings = "".join(
+            f"export function {name}(): void;\n" for name in pins.DECODE_EXPORTS)
+        box.write("crates/ocelli-wasm/pkg-decode/ocelli_wasm.d.ts", bindings)
+        box.write("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm",
+                  b"\x00" * 1000)
+        box.write("ci/wasm-decode-size.json", json.dumps({
+            "bytes": 2000,
+            "tolerance": 0.05,
+            "gzip_bytes": len(gzip.compress(b"\x00" * 1000, pins.GZIP_LEVEL)),
+            "gzip_level": pins.GZIP_LEVEL,
+        }) + "\n")
     elif key == "python3 scripts/corpus_check.py":
         # A healthy corpus is present and matches. The real one is not in git
         # and is absent in CI, so the control builds the smallest one that is.

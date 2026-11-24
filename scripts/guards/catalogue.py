@@ -44,6 +44,7 @@ that matters.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -1166,6 +1167,78 @@ def _widen_decode_tolerance(box: Sandbox) -> None:
     _healthy_decode_package(box)
     box.substitute("ci/wasm-decode-size.json",
                    '"tolerance": 0.05', '"tolerance": 0.5')
+
+
+def _oversize_decode_gzip(box: Sandbox) -> None:
+    """A complete record whose gzip ceiling the planted module is over.
+
+    AC11, D9. The raw bytes stay at the planted module's own size, so the
+    only refusal this state can produce is the gzip one. The recorded
+    figure is a quarter of the level 9 measurement of the planted module,
+    a figure no measurement of those bytes could produce, so the built
+    gzip sits over the ceiling the recorded figure licenses.
+    """
+    import pin_and_size_check as pins
+    _healthy_decode_package(box)
+    module = box.path / "crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm"
+    measured = len(gzip.compress(module.read_bytes(), pins.GZIP_LEVEL))
+    box.write("ci/wasm-decode-size.json", json.dumps({
+        "bytes": 1000,
+        "tolerance": 0.05,
+        "gzip_bytes": measured // 4,
+        "gzip_level": pins.GZIP_LEVEL,
+    }) + "\n")
+
+
+def _drop_decode_gzip_figure(box: Sandbox) -> None:
+    """A record that certifies raw bytes and carries no gzip figure.
+
+    AC11, plan D8. The gate applies a gzip ceiling beside the raw one, so
+    a record without the figure is refused rather than judged against a
+    ceiling that was never measured. The record here is otherwise sound:
+    its raw bytes are the planted module's own.
+    """
+    _healthy_decode_package(box)
+    box.write("ci/wasm-decode-size.json",
+              '{"bytes": 1000, "tolerance": 0.05}\n')
+
+
+def _mislevel_decode_gzip(box: Sandbox) -> None:
+    """A gzip figure measured below level 9.
+
+    AC11, D9. The level is part of the measurement, so the record names
+    it and the gate refuses one taken at a lower level. The figure here
+    is genuinely measured at level 6 of the planted module, which is the
+    state the refusal exists for.
+    """
+    import pin_and_size_check as pins
+    _healthy_decode_package(box)
+    module = box.path / "crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm"
+    box.write("ci/wasm-decode-size.json", json.dumps({
+        "bytes": 1000,
+        "tolerance": 0.05,
+        "gzip_bytes": len(gzip.compress(module.read_bytes(), 6)),
+        "gzip_level": 6,
+    }) + "\n")
+
+
+def _complete_decode_record(box: Sandbox) -> None:
+    """A record that already certifies the planted module in full.
+
+    AC11. The raw bytes equal the built module's and the gzip figure is
+    the module's own level 9 measurement, which is the state the accept
+    path refuses as a no-op: there is nothing moved to re-baseline and
+    nothing missing to complete.
+    """
+    import pin_and_size_check as pins
+    _healthy_decode_package(box)
+    module = box.path / "crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm"
+    box.write("ci/wasm-decode-size.json", json.dumps({
+        "bytes": 1000,
+        "tolerance": 0.05,
+        "gzip_bytes": len(gzip.compress(module.read_bytes(), pins.GZIP_LEVEL)),
+        "gzip_level": pins.GZIP_LEVEL,
+    }) + "\n")
 
 
 def _write_packaged_licences(box: Sandbox, *, omit: str = "") -> None:
@@ -10768,7 +10841,11 @@ GUARDS: tuple[Guard, ...] = (
                 "the exact patch provenance record, a patched source file "
                 "whose bytes differ from its reviewed record, "
                 "incorrect provenance, or Rayon in either target graph, "
-                "a decode module over its recorded ceiling, a decode size "
+                "a decode module over its recorded raw ceiling or whose "
+                "gzip figure is over its own, a decode size record that "
+                "carries no gzip figure or one measured below compression "
+                "level 9, a no-op decode accept and a decode accept with no "
+                "recorded cause, a decode size "
                 "record whose tolerance is not the shared 5 percent, and a "
                 "decode binding file that drops a panic export or names the "
                 "canvas, and, for F-241's third module, a video module over "
@@ -10995,9 +11072,12 @@ GUARDS: tuple[Guard, ...] = (
             Probe("pins.decode-size-ceiling", _oversize_decode_wasm,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),
-                  "decode wasm module is",
+                  "bytes, over the",
                   note="F-110. The render module stays under its own ceiling. "
-                       "Only the decode artefact is over the recorded one."),
+                       "Only the decode artefact is over the recorded one. "
+                       "The fragment names the raw ceiling: both decode "
+                       "refusals start with the same words, and the gzip "
+                       "ceiling has its own probe beside this one."),
             Probe("pins.video-size-ceiling", _oversize_video_wasm,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),
@@ -11115,6 +11195,58 @@ GUARDS: tuple[Guard, ...] = (
                   "did not emit bindings",
                   note="F-110. A decode wasm with no bindings file is not a "
                        "measured module."),
+            Probe("pins.decode-gzip-ceiling", _oversize_decode_gzip,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "bytes gzip at level",
+                  note="F-202 AC11, plan D8 and D9. The gzip ceiling is the "
+                       "recorded gzip times 1 + TOLERANCE, the same rule as "
+                       "the raw bytes. The fragment names the gzip refusal "
+                       "because the raw refusal starts with the same words "
+                       "and has its own probe beside this one."),
+            Probe("pins.decode-gzip-absent", _drop_decode_gzip_figure,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "carries no gzip figure",
+                  note="F-202 AC11, plan D8. An unmeasured figure is never "
+                       "invented, so a record without the gzip field is "
+                       "refused rather than judged against a ceiling nobody "
+                       "took. The raw bytes in the record are sound, so the "
+                       "missing figure is the only refusal."),
+            Probe("pins.decode-gzip-level", _mislevel_decode_gzip,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "gzip level is 6, not 9",
+                  note="F-202 AC11, plan D8 and D9. The level is part of the "
+                       "measurement: a figure taken below level 9 is larger "
+                       "and would license growth the level 9 figure never "
+                       "measured. The probe measures the planted module at "
+                       "level 6 rather than editing a level field alone."),
+            Probe("pins.decode-accept-noop", _complete_decode_record,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-decode-size", "--cause", "a probe cause"),
+                  "Nothing moved to re-baseline",
+                  note="F-202 AC11, plan D8. The accept is the record's only "
+                       "writer, and a record that already certifies the "
+                       "built module raw and gzip is refused rather than "
+                       "rewritten. The control is the same command over a "
+                       "stale record, which the accept takes, so the probe "
+                       "proves the no-op refusal and not a broken accept."),
+            Probe("pins.decode-accept-cause-absent", None,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-decode-size"),
+                  "requires --cause",
+                  control=script("python3", "scripts/pin_and_size_check.py",
+                                 "--accept-decode-size", "--cause",
+                                 "a probe cause"),
+                  note="F-202 AC11, plan D8. The accept records the cause of "
+                       "the re-baseline beside the measurement, so a "
+                       "cause-less accept is refused before anything is "
+                       "scanned or written. The probe plants nothing because "
+                       "the refusal precedes every scan. The control is the "
+                       "same accept with a cause over a stale record, which "
+                       "is a legitimate accept, so the probe proves the "
+                       "refusal discriminates on the flag alone."),
         ),
     ),
 
@@ -20465,6 +20597,12 @@ CONSTANTS: tuple[Constant, ...] = (
              why="Growth tolerated before the size gate fails. A story that "
                  "grows the module 5% should say why, and raising this is "
                  "one of the things it might say."),
+    Constant("pins", "scripts/pin_and_size_check.py", "GZIP_LEVEL",
+             r"^GZIP_LEVEL = (.*?)$", tunable=True,
+             why="The compression level every decode gzip figure is "
+                 "measured at. Lowering it changes what every recorded "
+                 "figure and every gzip ceiling means, so the change "
+                 "belongs in a diff beside its recorded value."),
     Constant("pins", "scripts/pin_and_size_check.py", "DECODE_EXPORTS",
              r"^DECODE_EXPORTS = (\(.*?^)\)",
              why="The decode module's panic surface. Dropping a name would "
