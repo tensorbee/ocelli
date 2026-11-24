@@ -242,10 +242,14 @@ export { contentTree, provenanceItems } from "./sr.js";
 export type { Concept, ContentItem, GraphicType, Relationship } from "./sr.js";
 
 export {
+  ANNOTATION_HISTORY_CAP,
   annotationsForFrame,
   createAnnotationState,
   putAnnotation,
+  putAnnotations,
   redoAnnotation,
+  refreshAnnotations,
+  removeAnnotation,
   undoAnnotation,
 } from "./annotation-state.js";
 

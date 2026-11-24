@@ -178,6 +178,11 @@ const PUBLISHED: readonly string[] = [
   "putAnnotation",
   "redoAnnotation",
   "undoAnnotation",
+  // ./annotation-state.js, F-284 slice A1
+  "ANNOTATION_HISTORY_CAP",
+  "putAnnotations",
+  "refreshAnnotations",
+  "removeAnnotation",
   // ./measurement-persist.js, F-096
   "loadMeasurements",
   "persistMeasurements",

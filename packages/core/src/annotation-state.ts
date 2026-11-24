@@ -1,10 +1,28 @@
 /**
- * Annotation records indexed by frame of reference, with one undo step.
+ * Annotation records indexed by frame of reference, with an undo history.
  *
  * Decision D13 says each record holds the F-094 content tree. The HLD does
  * not define an undo stack. The local rules are in
  * `.claude/plans/F-095-design.md`. This module does not measure and it does
  * not edit the drawing layer.
+ *
+ * F-284 slice A1 makes the store structural. One record per image holds one
+ * per-mark group per mark in its tree. Every stored record and every record
+ * list is frozen, so neither a put nor a direct write can change history.
+ * A put copies only the record it names and shares every other record and
+ * every earlier history entry by identity.
+ *
+ * AC6 bound, measured on this store with `node --expose-gc` over the
+ * `.claude/scratch/ac6-harness.mjs` workload, 10 image records seeded with
+ * 4000-point POLYLINE rings and then 50 snapshot puts cycling them, on node
+ * v24.13.0, 2026-11-24. Measured peak heap 58,131,048 bytes, the largest of
+ * four runs, between 44,529,616 and 45,023,792 bytes above the post-seed
+ * baseline, against 895,823,576 bytes for the pre-slice deep-copy store,
+ * with 60 distinct record objects reachable against 555. The chosen margin
+ * is twice the measured peak, rounded up, so the bound is 120,000,000 bytes
+ * of peak heap for this workload. `annotation-state.test.ts` pins the
+ * invariants the bound stands on: one record object per put, one shared
+ * list per history entry, no copy of any unchanged record.
  */
 
 import { contentTree, type ContentItem } from "./sr.js";
@@ -21,6 +39,69 @@ export type AnnotationState = {
   readonly redo: readonly (readonly AnnotationRecord[])[];
 };
 
+/**
+ * The most entries the undo history holds. A push past the cap drops the
+ * oldest entry, F-263 ruling N13, matching the reference's HistoryMemo.
+ */
+export const ANNOTATION_HISTORY_CAP = 50;
+
+const NO_RECORDS: readonly AnnotationRecord[] = Object.freeze([]);
+const NO_STEPS: readonly (readonly AnnotationRecord[])[] = Object.freeze([]);
+
+function freezeTree(item: ContentItem): void {
+  Object.freeze(item);
+  Object.freeze(item.concept);
+  Object.freeze(item.children);
+  for (const child of item.children) {
+    freezeTree(child);
+  }
+  if (item.valueType === "CODE") {
+    Object.freeze(item.code);
+  }
+  if (item.valueType === "SCOORD" || item.valueType === "SCOORD3D") {
+    Object.freeze(item.points);
+    for (const point of item.points) {
+      Object.freeze(point);
+    }
+  }
+}
+
+/** Freeze one record and its whole tree. The tree is this module's own copy. */
+function freezeRecord(record: AnnotationRecord): AnnotationRecord {
+  freezeTree(record.tree);
+  return Object.freeze(record);
+}
+
+function freezeList(records: readonly AnnotationRecord[]): readonly AnnotationRecord[] {
+  return Object.freeze(records.slice());
+}
+
+function freezeSteps(
+  steps: readonly (readonly AnnotationRecord[])[],
+): readonly (readonly AnnotationRecord[])[] {
+  return Object.freeze(steps.slice());
+}
+
+/** Drop the oldest entries past the cap, on every push. */
+function capSteps(
+  steps: readonly (readonly AnnotationRecord[])[],
+): readonly (readonly AnnotationRecord[])[] {
+  if (steps.length <= ANNOTATION_HISTORY_CAP) {
+    return steps;
+  }
+  return freezeSteps(steps.slice(steps.length - ANNOTATION_HISTORY_CAP));
+}
+
+/** The history after one commit: the prior list as one shared entry, capped. */
+function pushHistory(state: AnnotationState): readonly (readonly AnnotationRecord[])[] {
+  return capSteps(freezeSteps(state.undo.concat([state.records])));
+}
+
+/** An empty record list and two empty stacks. */
+export function createAnnotationState(): AnnotationState {
+  return { records: NO_RECORDS, undo: NO_STEPS, redo: NO_STEPS };
+}
+
 function copyRecord(record: AnnotationRecord): AnnotationRecord | null {
   const tree = contentTree(record.tree);
   if (tree === null) {
@@ -33,27 +114,11 @@ function copyRecord(record: AnnotationRecord): AnnotationRecord | null {
   };
 }
 
-function copyList(records: readonly AnnotationRecord[]): readonly AnnotationRecord[] | null {
-  const copied: AnnotationRecord[] = [];
-  for (const record of records) {
-    const next = copyRecord(record);
-    if (next === null) {
-      return null;
-    }
-    copied.push(next);
-  }
-  return copied;
-}
-
-/** An empty record list and two empty stacks. */
-export function createAnnotationState(): AnnotationState {
-  return { records: [], undo: [], redo: [] };
-}
-
 /**
  * Append one record, or replace the same id.
  * A blank id, a blank UID, or a tree `contentTree` refuses returns nothing
- * and does not write `state`.
+ * and does not write `state`. Unchanged records and earlier history entries
+ * are shared by identity, so one put copies one tree.
  */
 export function putAnnotation(
   state: AnnotationState,
@@ -65,32 +130,122 @@ export function putAnnotation(
     return null;
   }
   const copiedTree = contentTree(tree);
-  const records = copyList(state.records);
-  if (copiedTree === null || records === null) {
+  if (copiedTree === null) {
     return null;
   }
-  const next: AnnotationRecord = { id, frameOfReference, tree: copiedTree };
+  const next = freezeRecord({ id, frameOfReference, tree: copiedTree });
+  const records = state.records.slice();
   const index = records.findIndex((record) => record.id === id);
-  const stored = records.slice();
   if (index >= 0) {
-    stored[index] = next;
+    records[index] = next;
   } else {
-    stored.push(next);
+    records.push(next);
   }
-  const prior = copyList(state.records);
-  const history = [];
-  for (const step of state.undo) {
-    const copied = copyList(step);
-    if (copied === null) {
+  return { records: freezeList(records), undo: pushHistory(state), redo: NO_STEPS };
+}
+
+/**
+ * Commit several record puts and record removals as one history entry, for
+ * a Load marks that empties one image while it fills another. The removals
+ * are applied first, then the puts, so an id in both is re-put.
+ * Every put tree is validated and every removal id must name a record
+ * before anything is written. An empty batch, a blank id, a blank UID, a
+ * refused tree, or a removal with no record refuses the whole batch.
+ */
+export function putAnnotations(
+  state: AnnotationState,
+  puts: readonly AnnotationRecord[],
+  removedIds: readonly string[],
+): AnnotationState | null {
+  if (puts.length === 0 && removedIds.length === 0) {
+    return null;
+  }
+  const removals = new Set<string>();
+  for (const id of removedIds) {
+    if (id.length === 0 || !state.records.some((record) => record.id === id)) {
       return null;
     }
-    history.push(copied);
+    removals.add(id);
   }
-  if (prior === null) {
+  const stored = new Map<string, AnnotationRecord>();
+  for (const put of puts) {
+    if (put.id.length === 0 || put.frameOfReference.length === 0) {
+      return null;
+    }
+    const copiedTree = contentTree(put.tree);
+    if (copiedTree === null) {
+      return null;
+    }
+    stored.set(
+      put.id,
+      freezeRecord({ id: put.id, frameOfReference: put.frameOfReference, tree: copiedTree }),
+    );
+  }
+  const records = state.records.filter((record) => !removals.has(record.id));
+  for (const [id, record] of stored) {
+    const index = records.findIndex((item) => item.id === id);
+    if (index >= 0) {
+      records[index] = record;
+    } else {
+      records.push(record);
+    }
+  }
+  return { records: freezeList(records), undo: pushHistory(state), redo: NO_STEPS };
+}
+
+/**
+ * Drop the record named by `id`, one history entry, for an image whose last
+ * mark goes. A blank id or an id with no record refuses.
+ */
+export function removeAnnotation(state: AnnotationState, id: string): AnnotationState | null {
+  if (id.length === 0) {
     return null;
   }
-  history.push(prior);
-  return { records: stored, undo: history, redo: [] };
+  const index = state.records.findIndex((record) => record.id === id);
+  if (index < 0) {
+    return null;
+  }
+  const records = state.records.slice();
+  records.splice(index, 1);
+  return { records: freezeList(records), undo: pushHistory(state), redo: NO_STEPS };
+}
+
+/**
+ * Replace the named records by id through the same `contentTree` validation
+ * and leave `undo` and `redo` untouched, for Save marks' non-history
+ * refresh. An empty list, a blank id, a blank UID, a refused tree, or an id
+ * with no record refuses and writes nothing.
+ */
+export function refreshAnnotations(
+  state: AnnotationState,
+  puts: readonly AnnotationRecord[],
+): AnnotationState | null {
+  if (puts.length === 0) {
+    return null;
+  }
+  const stored = new Map<string, AnnotationRecord>();
+  for (const put of puts) {
+    if (put.id.length === 0 || put.frameOfReference.length === 0) {
+      return null;
+    }
+    const copiedTree = contentTree(put.tree);
+    if (copiedTree === null) {
+      return null;
+    }
+    stored.set(
+      put.id,
+      freezeRecord({ id: put.id, frameOfReference: put.frameOfReference, tree: copiedTree }),
+    );
+  }
+  const records = state.records.slice();
+  for (const [id, record] of stored) {
+    const index = records.findIndex((item) => item.id === id);
+    if (index < 0) {
+      return null;
+    }
+    records[index] = record;
+  }
+  return { records: freezeList(records), undo: state.undo, redo: state.redo };
 }
 
 /** Records whose UID is exactly `frameOfReference`, in insertion order. */
@@ -118,29 +273,11 @@ export function undoAnnotation(state: AnnotationState): AnnotationState | null {
   if (prior === undefined) {
     return null;
   }
-  const records = copyList(prior);
-  const current = copyList(state.records);
-  if (records === null || current === null) {
-    return null;
-  }
-  const undo = [];
-  for (const step of state.undo.slice(0, -1)) {
-    const copied = copyList(step);
-    if (copied === null) {
-      return null;
-    }
-    undo.push(copied);
-  }
-  const redo = [];
-  for (const step of state.redo) {
-    const copied = copyList(step);
-    if (copied === null) {
-      return null;
-    }
-    redo.push(copied);
-  }
-  redo.push(current);
-  return { records, undo, redo };
+  return {
+    records: prior,
+    undo: freezeSteps(state.undo.slice(0, -1)),
+    redo: capSteps(freezeSteps(state.redo.concat([state.records]))),
+  };
 }
 
 /** The record list that the latest undo left. */
@@ -149,27 +286,9 @@ export function redoAnnotation(state: AnnotationState): AnnotationState | null {
   if (next === undefined) {
     return null;
   }
-  const records = copyList(next);
-  const current = copyList(state.records);
-  if (records === null || current === null) {
-    return null;
-  }
-  const undo = [];
-  for (const step of state.undo) {
-    const copied = copyList(step);
-    if (copied === null) {
-      return null;
-    }
-    undo.push(copied);
-  }
-  undo.push(current);
-  const redo = [];
-  for (const step of state.redo.slice(0, -1)) {
-    const copied = copyList(step);
-    if (copied === null) {
-      return null;
-    }
-    redo.push(copied);
-  }
-  return { records, undo, redo };
+  return {
+    records: next,
+    undo: capSteps(freezeSteps(state.undo.concat([state.records]))),
+    redo: freezeSteps(state.redo.slice(0, -1)),
+  };
 }
