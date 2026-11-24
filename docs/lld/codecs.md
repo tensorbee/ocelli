@@ -2364,6 +2364,41 @@ are helper-only, never post-reconstruction decoder blocks.
 | DC only, F(0,0) = 2047 and -2048, raw transform-helper inputs within the reconstructed coefficient range, before mismatch control | 2047/8 = 255.875, rounds to 256, saturates to 255. -2048/8 = -256, stays -256 | Leaving the rounded 256 unsaturated, an output range of [-255, 255] |
 | Annex A requirement 4 | The 4096 blocks, DC = i - 2048 for i in 0..4096 and F[7][7] = 1 on even DC, peak error at most 1 against the saturated form | A peak-error limit quoted from IEEE 1180's statistics rather than this block set |
 
+### The IEEE 1180 statistics, Annex A requirement 2, S49 slice C
+
+Requirement 2 incorporates IEEE Std 1180-1990 by name, and the statistics
+below are that standard's own conformance test, measured by
+`tests/mpeg2_idct.rs`'s `the_ieee_1180_statistics_meet_their_limits` and
+recorded here beside their limits. The six conditions are the three
+pseudo-random input ranges of 10,000 blocks each that IEEE 1180 names, (L, H)
+of (-256, 255), (-5, 5) and (-300, 300), and each range's negated form, the
+six-pass shape the standard's public-domain test harness completes. The
+blocks come from IEEE 1180's deterministic generator, `x(n) = x(n-1) *
+1103515245 + 12345` over 32-bit wrapping arithmetic seeded at 1, the bits
+under the mask `0x7ffffffe` divided by `2^31 - 1`, scaled by the range width
+and truncated, one integer uniform over the range. Each generated pixel block
+passes through a separable orthogonal FDCT in double precision whose
+coefficients are rounded to integers and clipped to 7.4.3's
+reconstructed-coefficient range of -2048 through 2047, and those clipped
+coefficients feed both the implementation under test and a double-precision
+reference IDCT whose outputs are rounded and clipped to requirement 1's -256
+through 255. The all-zero input case runs once per condition.
+
+| Condition | Peak error, limit 1 | Peak mean square error, limit 0.06 | Overall mean square error, limit 0.02 | Peak mean error, limit 0.015 | Overall mean error, limit 0.0015 | All-zero input |
+|---|---|---|---|---|---|---|
+| -256 to 255, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
+| -5 to 5, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
+| -300 to 300, sign +1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
+| -256 to 255, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
+| -5 to 5, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
+| -300 to 300, sign -1 | 0 | 0.000000 | 0.000000 | 0.000000 | 0.000000 | all 64 outputs 0 |
+
+Every measured value is zero because the operator decision's `f64` IDCT
+rounds once, after both passes, and so agrees with the double-precision
+reference at every sample the six conditions generate. The test goes red
+under a rounding-per-pass mutation of the implementation, which measured a
+peak error of 2 against the same limit.
+
 ### Half-sample prediction, H.262 7.6.4
 
 Motion vectors are in half-sample units. `int_vec[t] = vector DIV 2`, toward

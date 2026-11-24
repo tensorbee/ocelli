@@ -458,12 +458,18 @@ the story incomplete. These remain.
   `examples/folder-viewer/tests/preview.rs`'s
   `colour_server_channels_and_held_window_survive_a_refusal`, which holds
   the preview server's one-channel reply to a MONOCHROME2 frame.
-- **AC5, IEEE 1180 statistics.** Annex A requirement 2 is recorded as
-  limits, not measured values.
+- **AC5, IEEE 1180 statistics, done in S49 slice C.** Annex A requirement 2 was recorded as
+  limits, not measured values. `tests/mpeg2_idct.rs` now runs the standard's
+  six conditions over IEEE 1180's own deterministic generator and records
+  every measured statistic, all zero for the `f64` IDCT, beside its limit in
+  `docs/lld/codecs.md`.
 - **AC14.** The reconciliation against the in-force H.262 edition is open.
-- **AC13.** `pkg-video` measures 3,087,206 bytes against a recorded
+- **AC13, attributed by symbol, done in S49 slice C.** `pkg-video` measures 3,087,206 bytes against a recorded
   2,943,774 and a 3,090,962 ceiling. The growth arrived with the F-241 and
-  F-242 shared demuxer work and is not attributed by symbol.
+  F-242 shared demuxer work and was not attributed by symbol. The tip build
+  is byte-identical to a build of the base 410a747f, so the growth predates
+  the sprint, and the largest growing symbols of the recorded gap are
+  attributed in `docs/lld/build-targets.md` from unstripped builds.
 - **AC16 to AC18, deferred by the operator with every performance and
   memory acquisition.** The `codec.mpeg2_decode` bench subject and the
   300-frame clips AC16 needs do not exist yet.
