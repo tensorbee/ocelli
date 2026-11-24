@@ -294,12 +294,13 @@ fn ac6_named_planes_are_patient_space_planes_of_fixture_n() -> Result<(), Fixtur
     let volume = fixture_n_volume()?;
     // Sagittal, PS3.3 C.7.6.2.1-1 with the display axes of
     // `MPR_CAMERA_VALUES`, cornerstone3D 5.8.2 mprCameraValues.js. The still
-    // axis is the volume axis nearest patient x, axis 0, at the centre
-    // index 2, the half-up rounding of 1.5. The display row is viewRight
+    // axis is the volume axis nearest patient x, axis 0, at the still index
+    // 2 passed below. Any centre default and its rounding belong to the
+    // slice B caller. The display row is viewRight
     // (0, 1, 0) on axis 1 and the display column is -viewUp (0, 0, -1) on
     // axis 2 reversed, so row 0 is the superior end. Pixel (1, 1) is voxel
     // (2, 1, 1) = 112 and pixel (1, 0) is voxel (2, 1, 2) = 212.
-    let sagittal = named_plane(&volume, PlaneName::Sagittal, 2.0)?;
+    let sagittal = named_plane(&volume, PlaneName::Sagittal, 2)?;
     assert_eq!(sagittal.image.width, 3);
     assert_eq!(sagittal.image.height, 3);
     assert!((sagittal.image.column_mm - 0.8).abs() < 1e-12);
@@ -316,11 +317,39 @@ fn ac6_named_planes_are_patient_space_planes_of_fixture_n() -> Result<(), Fixtur
             .iter()
             .all(|held| matches!(held, PlaneSample::Present(_)))
     );
+    // The signed column axis and the plane equation on the flipped column
+    // axis, the slice A review's S4, mutation P3. The display column is
+    // -viewUp (0, 0, -1) and the volume axis 2 direction (0, 0, 1) opposes
+    // it, so `column` is (0, 0, -1). PS3.3 C.7.6.2.1-1 with Table C.7-10:
+    // pixel (1, 1) sits at origin + 1 * 0.8 mm along row + 1 * 10.0 mm
+    // along column = voxel_world([2, 1, 1]) = (3.2, 0.8, 10.0), the voxel
+    // the pixel shows. Without the flip sign the same equation names
+    // (3.2, 0.8, 30.0), outside the volume.
+    for (held, want) in sagittal.column.to_array().iter().zip([0.0, 0.0, -1.0]) {
+        assert!((held - want).abs() < 1e-12);
+    }
+    let shown = volume.voxel_world([2.0, 1.0, 1.0]);
+    let claimed = glam::DVec3::new(sagittal.origin.x, sagittal.origin.y, sagittal.origin.z)
+        + sagittal.row * (1.0 * sagittal.image.column_mm)
+        + sagittal.column * (1.0 * sagittal.image.row_mm);
+    assert!(
+        (claimed.x - shown.x).abs() < 1e-9
+            && (claimed.y - shown.y).abs() < 1e-9
+            && (claimed.z - shown.z).abs() < 1e-9,
+        "the equation names ({:.4}, {:.4}, {:.4}) but pixel (1, 1) shows voxel \
+         (2, 1, 1) at ({:.4}, {:.4}, {:.4})",
+        claimed.x,
+        claimed.y,
+        claimed.z,
+        shown.x,
+        shown.y,
+        shown.z
+    );
     // Coronal. The still axis is axis 1 at the centre index 1. The display
     // row is viewRight (1, 0, 0) on axis 0 and the display column is
     // -viewUp (0, 0, -1) on axis 2 reversed, so pixel (3, 0) is voxel
     // (3, 1, 2) = 213 and not the feet-up 13.
-    let coronal = named_plane(&volume, PlaneName::Coronal, 1.0)?;
+    let coronal = named_plane(&volume, PlaneName::Coronal, 1)?;
     assert_eq!(coronal.image.width, 4);
     assert_eq!(coronal.image.height, 3);
     assert!((coronal.image.column_mm - 1.6).abs() < 1e-12);
@@ -334,10 +363,38 @@ fn ac6_named_planes_are_patient_space_planes_of_fixture_n() -> Result<(), Fixtur
             .iter()
             .all(|held| matches!(held, PlaneSample::Present(_)))
     );
+    // The same column assertion on this axial stack's coronal plane, the
+    // slice A review's S4. The display column is -viewUp (0, 0, -1) on
+    // volume axis 2, which opposes it, so `column` is (0, 0, -1).
+    // PS3.3 C.7.6.2.1-1 with Table C.7-10: pixel (2, 1) sits at origin +
+    // 2 * 1.6 mm along row + 1 * 10.0 mm along column =
+    // voxel_world([2, 1, 1]) = (3.2, 0.8, 10.0), the interior voxel the
+    // pixel shows. Without the flip sign the equation names
+    // (3.2, 0.8, 30.0), outside the volume.
+    for (held, want) in coronal.column.to_array().iter().zip([0.0, 0.0, -1.0]) {
+        assert!((held - want).abs() < 1e-12);
+    }
+    let coronal_shown = volume.voxel_world([2.0, 1.0, 1.0]);
+    let coronal_claimed = glam::DVec3::new(coronal.origin.x, coronal.origin.y, coronal.origin.z)
+        + coronal.row * (2.0 * coronal.image.column_mm)
+        + coronal.column * (1.0 * coronal.image.row_mm);
+    assert!(
+        (coronal_claimed.x - coronal_shown.x).abs() < 1e-9
+            && (coronal_claimed.y - coronal_shown.y).abs() < 1e-9
+            && (coronal_claimed.z - coronal_shown.z).abs() < 1e-9,
+        "the equation names ({:.4}, {:.4}, {:.4}) but pixel (2, 1) shows voxel \
+         (2, 1, 1) at ({:.4}, {:.4}, {:.4})",
+        coronal_claimed.x,
+        coronal_claimed.y,
+        coronal_claimed.z,
+        coronal_shown.x,
+        coronal_shown.y,
+        coronal_shown.z
+    );
     // Axial. The still axis is axis 2 at the centre index 1, the display row
     // is (1, 0, 0) on axis 0 and the display column is -viewUp (0, 1, 0) on
     // axis 1. Pixel (2, 1) is voxel (2, 1, 1) = 112.
-    let axial = named_plane(&volume, PlaneName::Axial, 1.0)?;
+    let axial = named_plane(&volume, PlaneName::Axial, 1)?;
     assert_eq!(axial.image.width, 4);
     assert_eq!(axial.image.height, 3);
     assert!((axial.image.column_mm - 1.6).abs() < 1e-12);
@@ -351,7 +408,7 @@ fn ac6_named_planes_are_patient_space_planes_of_fixture_n() -> Result<(), Fixtur
             .all(|held| matches!(held, PlaneSample::Present(_)))
     );
     // Acquired is the volume's own slice plane at the centre index.
-    let acquired = named_plane(&volume, PlaneName::Acquired, 1.0)?;
+    let acquired = named_plane(&volume, PlaneName::Acquired, 1)?;
     assert_eq!(pixel(&acquired.image, 2, 1), PlaneSample::Present(112.0));
     assert!(
         acquired
@@ -424,6 +481,24 @@ fn the_oblique_constructor_rotates_30_and_30_about_the_volume_centre() -> Result
     Ok(())
 }
 
+#[test]
+fn oblique_plane_refuses_a_non_finite_angle() -> Result<(), FixtureError> {
+    // The slice A review's N4, mutation P10. The `# Errors` contract refuses
+    // an angle that is not finite. Without the guard the NaN projections
+    // drop out of the `f64::max` extent loop, the grid collapses to one by
+    // one with a NaN origin and the constructor returns Ok.
+    let volume = fixture_n_volume()?;
+    assert_eq!(
+        oblique_plane(&volume, PlaneName::Axial, f64::NAN, 0.0),
+        Err(VolumeError::ObliquePlane)
+    );
+    assert_eq!(
+        oblique_plane(&volume, PlaneName::Axial, 0.0, f64::INFINITY),
+        Err(VolumeError::ObliquePlane)
+    );
+    Ok(())
+}
+
 /// One slice of Fixture R: Fixture N acquired 20 degrees about z. Slice k
 /// sits at `(0, 0, 10k)` and holds `100k + 10j + i` at voxel `(i, j, k)`.
 /// The row cosine is `(cos 20, sin 20, 0)` and the column cosine is
@@ -479,7 +554,7 @@ fn the_named_plane_equation_names_the_sampled_point_on_a_rotated_acquisition()
     // row axis (cos 20, sin 20, 0), not the camera's viewRight (1, 0, 0),
     // which would name (4.8, 0.0, 10.0) outside the volume.
     let volume = fixture_r_volume()?;
-    let axial = named_plane(&volume, PlaneName::Axial, 1.0)?;
+    let axial = named_plane(&volume, PlaneName::Axial, 1)?;
     assert_eq!(pixel(&axial.image, 3, 0), PlaneSample::Present(103.0));
     let shown = volume.voxel_world([3.0, 0.0, 1.0]);
     let claimed = glam::DVec3::new(axial.origin.x, axial.origin.y, axial.origin.z)
@@ -569,7 +644,7 @@ fn patient_axial_and_coronal_planes_flip_the_row_axis_of_a_sagittal_acquisition(
     // pixel (0, 0), a left-right mirror. The signed row axis is -col(2) =
     // (1, 0, 0) and the origin is voxel_world([0, 1, 2]) = (-20, 0, -0.8).
     let volume = fixture_s_volume()?;
-    let axial = named_plane(&volume, PlaneName::Axial, 1.0)?;
+    let axial = named_plane(&volume, PlaneName::Axial, 1)?;
     assert_eq!(axial.image.width, 3);
     assert_eq!(axial.image.height, 4);
     assert!((axial.image.column_mm - 10.0).abs() < 1e-12);
@@ -593,13 +668,13 @@ fn patient_axial_and_coronal_planes_flip_the_row_axis_of_a_sagittal_acquisition(
             .iter()
             .all(|held| matches!(held, PlaneSample::Present(_)))
     );
-    // Patient coronal: the still axis is axis 0 at the centre index 2, the
-    // half-up rounding of 1.5 on four columns. Pixel (c, r) is voxel
+    // Patient coronal: the still axis is axis 0 at the still index 2 passed
+    // below. Pixel (c, r) is voxel
     // (2, r, 2-c), value 100(2-c) + 10r + 2, so pixel (0, 0) is voxel
     // (2, 0, 2) = 202 and pixel (2, 0) is voxel (2, 0, 0) = 2. The signed
     // row axis is again (1, 0, 0) and the origin is
     // voxel_world([2, 0, 2]) = (-20, 3.2, 0).
-    let coronal = named_plane(&volume, PlaneName::Coronal, 2.0)?;
+    let coronal = named_plane(&volume, PlaneName::Coronal, 2)?;
     assert_eq!(coronal.image.width, 3);
     assert_eq!(coronal.image.height, 3);
     assert!((coronal.image.column_mm - 10.0).abs() < 1e-12);
@@ -628,34 +703,23 @@ fn named_plane_refuses_an_out_of_range_still_index() -> Result<(), FixtureError>
     // the still index along its resolved axis and refuses an index outside
     // the axis by name. Fixture N's axial still axis is 2 with three
     // slices, indices 0 to 2, and its sagittal still axis is 0 with four
-    // columns, indices 0 to 3.
+    // columns, indices 0 to 3. The slice A review's N5 makes the index an
+    // integral slice count, so a negative or non-finite index is not
+    // representable and the refusals below are the only ones left.
     let volume = fixture_n_volume()?;
     assert_eq!(
-        named_plane(&volume, PlaneName::Axial, 3.0),
+        named_plane(&volume, PlaneName::Axial, 3),
         Err(VolumeError::PlaneOutOfRange {
             axis: 2,
             index: 3.0
         })
     );
     assert_eq!(
-        named_plane(&volume, PlaneName::Sagittal, 4.0),
+        named_plane(&volume, PlaneName::Sagittal, 4),
         Err(VolumeError::PlaneOutOfRange {
             axis: 0,
             index: 4.0
         })
     );
-    // A negative index is outside the axis, and a non-finite index is
-    // refused by the same name.
-    assert_eq!(
-        named_plane(&volume, PlaneName::Axial, -1.0),
-        Err(VolumeError::PlaneOutOfRange {
-            axis: 2,
-            index: -1.0
-        })
-    );
-    assert!(matches!(
-        named_plane(&volume, PlaneName::Coronal, f64::NAN),
-        Err(VolumeError::PlaneOutOfRange { axis: 1, .. })
-    ));
     Ok(())
 }

@@ -154,11 +154,13 @@ fn the_acquisition_step_lies_on_the_normal() -> Result<(), FixtureError> {
 fn patient_names_serve_patient_planes_of_the_coronal_acquisition() -> Result<(), FixtureError> {
     let volume = fixture_p_volume()?;
     // Patient sagittal: the still axis is the volume axis nearest patient x,
-    // axis 0, at the centre index 2. The display row is viewRight (0, 1, 0),
+    // axis 0, at the still index 2 passed below. Any centre default and its
+    // rounding belong to the slice B caller. The display row is viewRight
+    // (0, 1, 0),
     // which is axis 2, and the display column is -viewUp (0, 0, -1), which
     // is axis 1. Width 3, height 3, column_mm 10, row_mm 0.8. Pixel (2, 1)
     // is voxel (2, 1, 2) = 212 at (3.2, 20, -0.8).
-    let sagittal = named_plane(&volume, PlaneName::Sagittal, 2.0)?;
+    let sagittal = named_plane(&volume, PlaneName::Sagittal, 2)?;
     assert_eq!(sagittal.image.width, 3);
     assert_eq!(sagittal.image.height, 3);
     assert!((sagittal.image.column_mm - 10.0).abs() < 1e-12);
@@ -173,10 +175,11 @@ fn patient_names_serve_patient_planes_of_the_coronal_acquisition() -> Result<(),
     let by_volume_axis = volume.reslice(OrthoPlane::Sagittal { column: 2.0 })?;
     assert_eq!(pixel(&by_volume_axis, 2, 1), PlaneSample::Present(122.0));
     // Patient axial: the still axis is the volume axis nearest patient z,
-    // axis 1, at the centre index 1. The display row is viewRight (1, 0, 0)
+    // axis 1, at the still index 1 passed below. The display row is
+    // viewRight (1, 0, 0)
     // on axis 0 and the display column is -viewUp (0, 1, 0) on axis 2.
     // Pixel (2, 0) is voxel (2, 1, 0) = 12.
-    let axial = named_plane(&volume, PlaneName::Axial, 1.0)?;
+    let axial = named_plane(&volume, PlaneName::Axial, 1)?;
     assert_eq!(axial.image.width, 4);
     assert_eq!(axial.image.height, 3);
     assert!((axial.image.column_mm - 1.6).abs() < 1e-12);
@@ -184,13 +187,13 @@ fn patient_names_serve_patient_planes_of_the_coronal_acquisition() -> Result<(),
     assert_eq!(pixel(&axial.image, 2, 0), PlaneSample::Present(12.0));
     // Acquired is the acquisition's own plane at the centre slice k = 1.
     // Pixel (2, 0) is voxel (2, 0, 1) = 102.
-    let acquired = named_plane(&volume, PlaneName::Acquired, 1.0)?;
+    let acquired = named_plane(&volume, PlaneName::Acquired, 1)?;
     assert!((acquired.image.column_mm - 1.6).abs() < 1e-12);
     assert!((acquired.image.row_mm - 0.8).abs() < 1e-12);
     assert_eq!(pixel(&acquired.image, 2, 0), PlaneSample::Present(102.0));
     // Patient coronal coincides with the acquisition plane here. Pixel
     // (2, 1) is voxel (2, 1, 1) = 112.
-    let coronal = named_plane(&volume, PlaneName::Coronal, 1.0)?;
+    let coronal = named_plane(&volume, PlaneName::Coronal, 1)?;
     assert_eq!(pixel(&coronal.image, 2, 1), PlaneSample::Present(112.0));
     // Every named plane of the fixture has zero Absent samples, because no
     // index is recomputed in floating point.

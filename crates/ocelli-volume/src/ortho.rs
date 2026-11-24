@@ -372,12 +372,14 @@ const CORONAL_VIEW_RIGHT: DVec3 = DVec3::new(1.0, 0.0, 0.0);
 /// # Errors
 ///
 /// [`VolumeError::PlaneOutOfRange`] when `index` is outside `[0, dim - 1]`
-/// on the resolved still axis, is not finite, or the volume has no slice
-/// there.
+/// on the resolved still axis, or the volume has no slice there. `index` is
+/// an integral slice count, so a fractional or non-finite index is not
+/// representable and the image and the origin cannot disagree about the
+/// value they step to.
 pub fn named_plane(
     volume: &Volume,
     name: PlaneName,
-    index: f64,
+    index: u32,
 ) -> Result<NamedPlane, VolumeError> {
     let (view_up, view_right) = match name {
         PlaneName::Acquired => (-volume.direction.col(1), volume.direction.col(0)),
@@ -400,9 +402,15 @@ pub fn named_plane(
         .find(|axis| *axis != still && *axis != row_axis)
         .unwrap_or(0);
     let plane = match still {
-        0 => OrthoPlane::Sagittal { column: index },
-        1 => OrthoPlane::Coronal { row: index },
-        _ => OrthoPlane::Axial { slice: index },
+        0 => OrthoPlane::Sagittal {
+            column: f64_from_u32(index),
+        },
+        1 => OrthoPlane::Coronal {
+            row: f64_from_u32(index),
+        },
+        _ => OrthoPlane::Axial {
+            slice: f64_from_u32(index),
+        },
     };
     let resliced = volume.reslice(plane)?;
     // The volume axis the reslice image steps along its x direction, per
@@ -469,7 +477,7 @@ pub fn named_plane(
     let mut origin_index = [0.0_f64; 3];
     for axis in 0_usize..3 {
         let value = if axis == still {
-            index
+            f64_from_u32(index)
         } else if axis == row_axis {
             f64::from(if flip_along_row { width - 1 } else { 0 })
         } else {
