@@ -227,7 +227,10 @@ fn expanded_pairs_style_zero_and_two_carry_their_own_entries() {
         sqcd: (2 << 5) | 2,
         step_sizes: vec![crate::jpeg_2000::quantization::pack_spqcd(8, 5)],
     };
-    assert_eq!(two.expanded_pairs(0).expect("style 2 expands"), vec![(8, 5)]);
+    assert_eq!(
+        two.expanded_pairs(0).expect("style 2 expands"),
+        vec![(8, 5)]
+    );
 }
 
 #[test]

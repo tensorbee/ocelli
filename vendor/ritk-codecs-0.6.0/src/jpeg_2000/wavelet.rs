@@ -345,13 +345,25 @@ fn idwt_1d_5_3_at(buf: &mut [i32], i0: usize) {
     for i in 0..sn {
         let (dl, dr) = if i0 == 0 {
             (
-                if i == 0 { buf[high(0)] } else { buf[high(i - 1)] },
-                if i >= dn { buf[high(dn - 1)] } else { buf[high(i)] },
+                if i == 0 {
+                    buf[high(0)]
+                } else {
+                    buf[high(i - 1)]
+                },
+                if i >= dn {
+                    buf[high(dn - 1)]
+                } else {
+                    buf[high(i)]
+                },
             )
         } else {
             (
                 buf[high(i)],
-                if i + 1 >= dn { buf[high(dn - 1)] } else { buf[high(i + 1)] },
+                if i + 1 >= dn {
+                    buf[high(dn - 1)]
+                } else {
+                    buf[high(i + 1)]
+                },
             )
         };
         buf[low(i)] -= (dl + dr + 2) >> 2;
@@ -365,12 +377,20 @@ fn idwt_1d_5_3_at(buf: &mut [i32], i0: usize) {
         let (sl, sr) = if i0 == 0 {
             (
                 buf[low(i)],
-                if i + 1 >= sn { buf[low(sn - 1)] } else { buf[low(i + 1)] },
+                if i + 1 >= sn {
+                    buf[low(sn - 1)]
+                } else {
+                    buf[low(i + 1)]
+                },
             )
         } else {
             (
                 buf[low(i.saturating_sub(1))],
-                if i >= sn { buf[low(sn - 1)] } else { buf[low(i)] },
+                if i >= sn {
+                    buf[low(sn - 1)]
+                } else {
+                    buf[low(i)]
+                },
             )
         };
         buf[high(i)] += (sl + sr) >> 1;
@@ -405,12 +425,20 @@ fn fdwt_1d_5_3_at(buf: &mut [i32], i0: usize) {
         let (sl, sr) = if i0 == 0 {
             (
                 buf[low(i)],
-                if i + 1 >= sn { buf[low(sn - 1)] } else { buf[low(i + 1)] },
+                if i + 1 >= sn {
+                    buf[low(sn - 1)]
+                } else {
+                    buf[low(i + 1)]
+                },
             )
         } else {
             (
                 buf[low(i.saturating_sub(1))],
-                if i >= sn { buf[low(sn - 1)] } else { buf[low(i)] },
+                if i >= sn {
+                    buf[low(sn - 1)]
+                } else {
+                    buf[low(i)]
+                },
             )
         };
         buf[high(i)] -= (sl + sr) >> 1;
@@ -420,13 +448,25 @@ fn fdwt_1d_5_3_at(buf: &mut [i32], i0: usize) {
     for i in 0..sn {
         let (dl, dr) = if i0 == 0 {
             (
-                if i == 0 { buf[high(0)] } else { buf[high(i - 1)] },
-                if i >= dn { buf[high(dn - 1)] } else { buf[high(i)] },
+                if i == 0 {
+                    buf[high(0)]
+                } else {
+                    buf[high(i - 1)]
+                },
+                if i >= dn {
+                    buf[high(dn - 1)]
+                } else {
+                    buf[high(i)]
+                },
             )
         } else {
             (
                 buf[high(i)],
-                if i + 1 >= dn { buf[high(dn - 1)] } else { buf[high(i + 1)] },
+                if i + 1 >= dn {
+                    buf[high(dn - 1)]
+                } else {
+                    buf[high(i + 1)]
+                },
             )
         };
         buf[low(i)] += (dl + dr + 2) >> 2;

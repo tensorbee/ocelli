@@ -3,11 +3,9 @@ use anyhow::{bail, Context, Result};
 use crate::dimensions::checked_pixel_count;
 use crate::jpeg_2000::ebcot::decode_code_block;
 use crate::jpeg_2000::quantization::{dequantize, step_size};
-use crate::jpeg_2000::subband::{
-    b14_span, resolution_band_range, subband_layout_at, Subband,
-};
-use crate::jpeg_2000::wavelet::ceil_div_pow2;
+use crate::jpeg_2000::subband::{b14_span, resolution_band_range, subband_layout_at, Subband};
 use crate::jpeg_2000::tag_tree::TagTree;
+use crate::jpeg_2000::wavelet::ceil_div_pow2;
 use crate::jpeg_2000::wavelet::inverse_dwt_5_3_at;
 use crate::jpeg_2000::wavelet_9_7::inverse_dwt_9_7_at;
 
@@ -288,7 +286,9 @@ pub fn decode_tile_part_at(
     origin_x: usize,
     origin_y: usize,
 ) -> Result<TileComponentSamples> {
-    let mut planes = decode_tile_planes_at(tile_data, width, height, coding, 1, false, origin_x, origin_y)?;
+    let mut planes = decode_tile_planes_at(
+        tile_data, width, height, coding, 1, false, origin_x, origin_y,
+    )?;
     let samples = planes
         .pop()
         .context("J2K: the single component's decode is missing")?;
@@ -320,7 +320,16 @@ pub(crate) fn decode_tile_planes(
     num_components: usize,
     multiple_component_transform: bool,
 ) -> Result<Vec<Vec<i32>>> {
-    decode_tile_planes_at(tile_data, width, height, coding, num_components, multiple_component_transform, 0, 0)
+    decode_tile_planes_at(
+        tile_data,
+        width,
+        height,
+        coding,
+        num_components,
+        multiple_component_transform,
+        0,
+        0,
+    )
 }
 
 /// Decode `num_components` components of the tile-part body of the
@@ -389,8 +398,14 @@ pub(crate) fn decode_tile_planes_at(
             // contribute no code-blocks is a different case: its empty
             // packet header is still required (B.6 with B.9), so band or
             // code-block emptiness must not decide packet presence.
-            if !resolution_has_packets(width, height, coding.num_decomp_levels, origin_x, origin_y, r)
-            {
+            if !resolution_has_packets(
+                width,
+                height,
+                coding.num_decomp_levels,
+                origin_x,
+                origin_y,
+                r,
+            ) {
                 continue;
             }
             for component in 0..num_components {
@@ -488,10 +503,7 @@ pub(crate) fn decode_tile_planes_at(
             let b = &bands[c.band];
             let st = &states[component][ci];
             let Some(&(exponent, _mantissa)) = coding.pairs.get(c.band) else {
-                bail!(
-                    "J2K: QCD carries no quantizer pair for band {}",
-                    c.band
-                );
+                bail!("J2K: QCD carries no quantizer pair for band {}", c.band);
             };
             // Mb = ε_b + G − 1 (ISO 15444-1 §E.1).
             let total_bp = total_bit_planes(coding.num_guard_bits, exponent);
@@ -500,15 +512,9 @@ pub(crate) fn decode_tile_planes_at(
             } else {
                 0
             };
-            let block = decode_code_block(
-                &st.data,
-                c.w,
-                c.h,
-                num_bit_planes,
-                st.num_passes,
-                b.orient,
-            )
-            .with_context(|| format!("J2K: decode code-block {ci}"))?;
+            let block =
+                decode_code_block(&st.data, c.w, c.h, num_bit_planes, st.num_passes, b.orient)
+                    .with_context(|| format!("J2K: decode code-block {ci}"))?;
             for y in 0..c.h {
                 let off = (b.y0 + c.y0 + y) * width + b.x0 + c.x0;
                 mallat[off..off + c.w].copy_from_slice(&block.samples[y * c.w..(y + 1) * c.w]);
@@ -527,7 +533,14 @@ pub(crate) fn decode_tile_planes_at(
                 for (coefficient, plane) in mallat.iter_mut().zip(bp_plane.iter()) {
                     *coefficient = dequantize(*coefficient, 1.0, *plane, false).round() as i32;
                 }
-                inverse_dwt_5_3_at(mallat, width, height, coding.num_decomp_levels, origin_x, origin_y)?;
+                inverse_dwt_5_3_at(
+                    mallat,
+                    width,
+                    height,
+                    coding.num_decomp_levels,
+                    origin_x,
+                    origin_y,
+                )?;
             }
             WaveletTransform::Irreversible => {
                 // Dequantize each subband (Δ_b from the QCD ε_b/μ_b relative to
@@ -563,7 +576,14 @@ pub(crate) fn decode_tile_planes_at(
                         }
                     }
                 }
-                inverse_dwt_9_7_at(&mut coeffs, width, height, coding.num_decomp_levels, origin_x, origin_y)?;
+                inverse_dwt_9_7_at(
+                    &mut coeffs,
+                    width,
+                    height,
+                    coding.num_decomp_levels,
+                    origin_x,
+                    origin_y,
+                )?;
                 // The inverse ICT needs these floats unrounded. The rounding
                 // waits until after `multiple_component_transform` below.
                 float_planes.push(coeffs);
@@ -679,9 +699,15 @@ mod resolution_presence_tests {
         assert_eq!(b14_span(origin_y, height, 1), 0, "r1 y is [33, 33)");
         assert_eq!(b14_span(origin_x, width, 0), 1, "r2 x is [65, 66)");
         assert_eq!(b14_span(origin_y, height, 0), 1, "r2 y is [65, 66)");
-        assert!(!resolution_has_packets(width, height, 2, origin_x, origin_y, 0));
-        assert!(!resolution_has_packets(width, height, 2, origin_x, origin_y, 1));
-        assert!(resolution_has_packets(width, height, 2, origin_x, origin_y, 2));
+        assert!(!resolution_has_packets(
+            width, height, 2, origin_x, origin_y, 0
+        ));
+        assert!(!resolution_has_packets(
+            width, height, 2, origin_x, origin_y, 1
+        ));
+        assert!(resolution_has_packets(
+            width, height, 2, origin_x, origin_y, 2
+        ));
         // An empty domain cannot span a precinct cell, so the multi
         // precinct refusal stays silent on it.
         assert!(!spans_multiple_cells(17, 0, 15));

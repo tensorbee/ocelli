@@ -730,7 +730,7 @@ pub fn auto_window(
 /// reserved once at at most 2^20 values. The stride is
 /// `count.div_ceil(AUTO_WINDOW_SAMPLE_CAP)` and the counted core reads the
 /// strided samples straight from `source` through
-/// [`StoredPixelDescription::unpack_strided`], so nothing proportional to
+/// `StoredPixelDescription::unpack_strided`, so nothing proportional to
 /// the frame is ever materialised. The window's values are [`auto_window`]'s
 /// bit for bit on every frame size: at or under the cap the stride is one
 /// and every sample is read, and above it both routes read the samples at

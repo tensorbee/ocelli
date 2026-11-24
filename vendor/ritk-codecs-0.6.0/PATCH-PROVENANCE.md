@@ -55,6 +55,13 @@ Their SHA-256 digests are:
 - `src/jpeg_2000/packet/reader.rs`: `2ed1bf22d0607915048fcb807f6ccaa599c05eb29057a2b19c95ef73e611efc1`
 - `src/lib.rs`: `accfac2f2cfe750a0b8df2f3409e00a46c98ed2eeeef338469a84ad997ed7def`
 
+Two of the digests above are historical. The F-270 patch below edited
+`image.rs` and `packet/reader.rs` again, and the 2026-11-24 formatting below
+reformatted them, so the F-270 section's digests for those two files
+supersede the ones above. The `mod.rs` and `lib.rs` digests above remain
+current, since neither F-270 nor the 2026-11-24 formatting touched those
+files.
+
 Every other published file is byte-identical to the archive, and the pins
 gate refuses any unrecorded byte. F-239's patch adds one test of its own to
 `reader.rs`, and the suite keeps the published refusal of a three-component
@@ -572,21 +579,29 @@ refused result with sentinel and retry for levels 30, 31, 32, 33, 64 and
 Files patched by F-270, at their final digests:
 
 - `src/jpeg_2000/codestream.rs`: SHA-256 `f514a13d20f9bc6c2d6d8cdb07e0f755fc7acccc7c518c0c5d9900150839be62`
-- `src/jpeg_2000/ebcot/decoder.rs`: SHA-256 `d5205837574b4efdc09298980042f2d8ebd60956549b86e230a00989dfce9d06`
-- `src/jpeg_2000/ebcot/tests.rs`: SHA-256 `0d9f78281b0d5690e9fec7fa1898ab9da1c4e5e8fc59f92180dc3bd839845680`
-- `src/jpeg_2000/image.rs`: SHA-256 `859774829a88945379afa7f5d92457b6d7cc99d8c9d2e6dfa66dc767f6396257`
+- `src/jpeg_2000/ebcot/decoder.rs`: SHA-256 `05ab735cecc8c47b7132c197ae88a087797925cf5cf2f08e87254e9857aceb41`
+- `src/jpeg_2000/ebcot/tests.rs`: SHA-256 `6ec77773fe7a2aae92caad202dd345ab62b1ec6a64f393bb9131f115c7f9a644`
+- `src/jpeg_2000/image.rs`: SHA-256 `56a1d7c05e2a26ea94e3aa80061e8bf722df1fe7733624c00f7cfc144c1577b6`
 - `src/jpeg_2000/mq_coder/decoder.rs`: SHA-256 `da7d6a2d3c97d2812e1d017b5fab498fef2be0adf3a143624b879cac4d941c8f`
 - `src/jpeg_2000/packet/mod.rs`: SHA-256 `3bc397cd35755295ee916f595e2a46cae848c9890bf36e04556d8638f0b71e21`
-- `src/jpeg_2000/packet/reader.rs`: SHA-256 `f0d79867d2b52ed0df4dd61f5a7b20eb029ecf55fcb2ac514e5f186664e77de4`
+- `src/jpeg_2000/packet/reader.rs`: SHA-256 `f95bea0f5d64ab501896d1a3f92ddd8d34be920560ac7dfea808b4f5c02e9d54`
 - `src/jpeg_2000/packet/tests.rs`: SHA-256 `73301a9add2bf7b56f3190cd8ba68af48cf014fabc1097adc2e8b89a17879a9c`
 - `src/jpeg_2000/quantization.rs`: SHA-256 `5055ba9957ec31cb0928f604d64e7dacefddae275311fa7f0865e5caf1d01e46`
-- `src/jpeg_2000/subband.rs`: SHA-256 `6cf760746568afca47002d7e2ac983bb89d110fe8436293e0c0920eca94e6ab0`
-- `src/jpeg_2000/tests_codestream.rs`: SHA-256 `9c535ba2615f3776325583efc08f4350f9d8d4f45beb551c518afbb7ad808835`
-- `src/jpeg_2000/wavelet.rs`: SHA-256 `e83c6a0152fa42bcb3d1669ab11db9efa9e8e93b4c23386e8a5f55a870fa06f0`
-- `src/jpeg_2000/wavelet_9_7.rs`: SHA-256 `189d2901c7738b762ef5c71045af01266e4da942b7016bded0d19a6033228687`
+- `src/jpeg_2000/subband.rs`: SHA-256 `bd73ae46c1739a404138c8d0e788442ad629642b2700a15eee356c16feffb527`
+- `src/jpeg_2000/tests_codestream.rs`: SHA-256 `a6031ae4dd03b507761e7e146cc0b4cf278411aae9057800d1cad1d1dd954d1d`
+- `src/jpeg_2000/wavelet.rs`: SHA-256 `7d16e6f4dae6c64cc01571fd681b25e393e3e3dbd6901513c1282d580161f226`
+- `src/jpeg_2000/wavelet_9_7.rs`: SHA-256 `55eef664b82c76bfb17345383bce39a84d9e789315ff0078997f2c75a5690978`
 
 `image.rs` and `packet/reader.rs` were already patched under F-239 and take
 new digests; the other eleven enter the patched-file map for the first
 time. `src/jpeg_2000/mod.rs` and `src/lib.rs` are unchanged by F-270 and
 keep their F-239 digests. Every other published file is byte-identical to
 the archive, and the pins gate refuses any unrecorded byte.
+
+On 2026-11-24 eight of the patched `jpeg_2000` files were rustfmt-formatted
+whole, not hunk by hunk, with
+`cargo fmt --manifest-path vendor/ritk-codecs-0.6.0/Cargo.toml`, which
+changed whitespace, line breaks and rustfmt's own trailing-comma placement,
+reordered two imports in `src/jpeg_2000/packet/reader.rs` lines 7-8, where
+`tag_tree::TagTree` now precedes `wavelet::ceil_div_pow2`, and changed
+nothing else, and the digests above are the formatted bytes.
