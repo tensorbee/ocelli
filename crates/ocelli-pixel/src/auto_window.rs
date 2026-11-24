@@ -15,7 +15,9 @@ use core::cmp::Ordering;
 
 use ocelli_core::{Modality, Stored};
 
-use crate::{ModalityTransform, PixelError, VoiFunction, VoiTransform};
+use crate::{
+    ByteOrder, ModalityTransform, PixelError, StoredPixelDescription, VoiFunction, VoiTransform,
+};
 
 /// Samples read over one pool. Split equally over the declared frames.
 pub const AUTO_WINDOW_SAMPLE_CAP: usize = 1 << 20;
@@ -182,6 +184,16 @@ pub enum AutoWindowError {
     /// The window check could not map the percentiles, the constant value,
     /// or the largest left-out value to its target within its search budget.
     UnverifiableWindow,
+    /// The frame route's read of the stored samples refused: the described
+    /// sample count failed, or the source is not the one described frame,
+    /// its byte length overflowing `usize`, mismatching the described frame,
+    /// or failing a container or stored-value read mid-frame. A failed frame
+    /// leaves the pool unchanged, the same contract as
+    /// [`AutoWindowError::NonFiniteModality`], so the caller can skip it and
+    /// continue. The viewer maps this refusal to `PreviewError::Decode` for
+    /// both reply halves and keeps its own sample-count check ahead of the
+    /// route, so a count the viewer refuses never reaches this variant.
+    FrameRead,
 }
 
 /// One pool over up to `frames` frames, each with its own modality stage.
@@ -262,16 +274,50 @@ impl AutoWindowPool {
             return Err(AutoWindowError::EmptyFrame);
         }
         let stride = stored.len().div_ceil(sample_budget(self.declared));
+        self.add_counted(
+            stored.iter().step_by(stride).map(|sample| Ok(*sample)),
+            modality,
+            padding,
+        )
+    }
+
+    /// The counted-sample core `add_frame` and [`auto_window_frame`] share.
+    ///
+    /// The items are `Result` because the frame route reads its containers
+    /// lazily, so a mid-read failure arrives as an `Err` item. The pool's
+    /// values are truncated to the length recorded before the frame, the
+    /// same leave-the-pool-unchanged contract as
+    /// [`AutoWindowError::NonFiniteModality`], and [`AutoWindowError::FrameRead`]
+    /// is returned. `add_frame` wraps its slice in infallible items and
+    /// never reaches that refusal. The padding is validated by both callers
+    /// ahead of the core, and both callers refuse an empty frame ahead of
+    /// it, so the core commits `added` only after the loop runs.
+    fn add_counted<I>(
+        &mut self,
+        samples: I,
+        modality: &ModalityTransform,
+        padding: Option<StoredRange>,
+    ) -> Result<(), AutoWindowError>
+    where
+        I: IntoIterator<Item = Result<Stored, PixelError>>,
+    {
         let mark = self.values.len();
         let mut left_out_max = self.left_out_max;
-        for sample in stored.iter().step_by(stride) {
-            let value = modality.apply(*sample).0;
+        for sample in samples {
+            let sample = match sample {
+                Ok(sample) => sample,
+                Err(_) => {
+                    self.values.truncate(mark);
+                    return Err(AutoWindowError::FrameRead);
+                }
+            };
+            let value = modality.apply(sample).0;
             if !value.is_finite() {
                 self.values.truncate(mark);
                 return Err(AutoWindowError::NonFiniteModality);
             }
             let is_stored_zero = sample.0.to_bits() & 0x7fff_ffff == 0;
-            if is_stored_zero || padding_contains(padding, *sample) {
+            if is_stored_zero || padding_contains(padding, sample) {
                 left_out_max = Some(match left_out_max {
                     Some(current) if current >= value => current,
                     _ => value,
@@ -678,6 +724,52 @@ pub fn auto_window(
     pool.finish()
 }
 
+/// The per-image window read straight from the frame's bytes, F-277.
+///
+/// The pool of one is the same [`AutoWindowPool`] [`auto_window`] builds,
+/// reserved once at at most 2^20 values. The stride is
+/// `count.div_ceil(AUTO_WINDOW_SAMPLE_CAP)` and the counted core reads the
+/// strided samples straight from `source` through
+/// [`StoredPixelDescription::unpack_strided`], so nothing proportional to
+/// the frame is ever materialised. The window's values are [`auto_window`]'s
+/// bit for bit on every frame size: at or under the cap the stride is one
+/// and every sample is read, and above it both routes read the samples at
+/// indices 0, stride, 2 x stride, PS3.3 C.7.6.3.
+///
+/// # Errors
+///
+/// [`AutoWindowError::FrameRead`] when the described sample count fails or
+/// `source` is not the one described frame, its byte length overflowing
+/// `usize` or mismatching the described frame before any container is read,
+/// or a container or stored-value read failing mid-frame.
+/// [`AutoWindowError::InvalidPadding`] for a non-finite padding bound,
+/// [`AutoWindowError::EmptyFrame`] when the described frame holds no
+/// samples, and [`AutoWindowPool::finish`]'s refusals otherwise.
+pub fn auto_window_frame(
+    source: &[u8],
+    description: &StoredPixelDescription,
+    byte_order: ByteOrder,
+    modality: &ModalityTransform,
+    padding: Option<StoredRange>,
+) -> Result<AutoWindow, AutoWindowError> {
+    if !padding_is_valid(padding) {
+        return Err(AutoWindowError::InvalidPadding);
+    }
+    let count = description
+        .sample_count()
+        .map_err(|_| AutoWindowError::FrameRead)?;
+    if count == 0 {
+        return Err(AutoWindowError::EmptyFrame);
+    }
+    let stride = count.div_ceil(AUTO_WINDOW_SAMPLE_CAP);
+    let samples = description
+        .unpack_strided(source, byte_order, stride)
+        .map_err(|_| AutoWindowError::FrameRead)?;
+    let mut pool = AutoWindowPool::new(1)?;
+    pool.add_counted(samples, modality, padding)?;
+    pool.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -685,6 +777,83 @@ mod tests {
     use super::{AUTO_WINDOW_SAMPLE_CAP, AutoWindowPool};
     use crate::ModalityTransform;
     use ocelli_core::Stored;
+
+    /// F-277 AC4, the frame route's cap invariant at the boundary sizes.
+    /// The stride is `count.div_ceil(2^20)` and the kept samples are
+    /// `count.div_ceil(stride)`, which is at most 2^20 for every count: one
+    /// under the cap and the cap itself read exactly, one over the cap
+    /// reads every second sample, 524,289 values. Each 16-bit little
+    /// endian source holds `Stored(100.0)`, so every strided sample counts
+    /// and the counted figure is the kept figure itself.
+    #[test]
+    fn frame_route_keeps_at_most_the_cap_at_the_boundary_sizes() {
+        use super::super::{ByteOrder, StoredBits, StoredPixelDescription, auto_window_frame};
+        use crate::{
+            ImageDimensions, PhotometricInterpretation, PixelRepresentation, SampleLayout,
+        };
+
+        let modality = ModalityTransform::new(None, Some(1.0), Some(0.0));
+        assert!(modality.is_ok());
+        let Ok(modality) = modality else { return };
+        for (count, kept) in [
+            (AUTO_WINDOW_SAMPLE_CAP - 1, AUTO_WINDOW_SAMPLE_CAP - 1),
+            (AUTO_WINDOW_SAMPLE_CAP, AUTO_WINDOW_SAMPLE_CAP),
+            (
+                AUTO_WINDOW_SAMPLE_CAP + 1,
+                (AUTO_WINDOW_SAMPLE_CAP + 1).div_ceil(2),
+            ),
+        ] {
+            let dimensions = ImageDimensions::new(u32::try_from(count).unwrap_or(1), 1);
+            let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None);
+            let bits = StoredBits::new(16, 16, 15, PixelRepresentation::Unsigned);
+            assert!(dimensions.is_ok() && layout.is_ok() && bits.is_ok());
+            let (Ok(dimensions), Ok(layout), Ok(bits)) = (dimensions, layout, bits) else {
+                return;
+            };
+            let description = StoredPixelDescription::new(dimensions, layout, bits);
+            let stored = u16::try_from(100).unwrap_or(0).to_le_bytes();
+            let source = stored.repeat(count);
+            let window = auto_window_frame(
+                &source,
+                &description,
+                ByteOrder::LittleEndian,
+                &modality,
+                None,
+            );
+            assert!(window.is_ok());
+            let Ok(window) = window else { return };
+            assert_eq!(window.counted, kept);
+            assert!(window.counted <= AUTO_WINDOW_SAMPLE_CAP);
+        }
+    }
+
+    /// F-277 AC4, the stride arithmetic at the largest admitted frame's
+    /// count, `preview.rs`'s 8192 by 8192, worked without materialising the
+    /// frame: stride 64 and kept 1,048,576, exactly the cap. This test
+    /// restates the formula and calls no product code, so a stride mutation
+    /// in `auto_window_frame` leaves it green by design, review pass 1 N1.
+    #[test]
+    fn frame_route_stride_at_the_largest_admitted_frame_is_arithmetic_only() {
+        let count = 8_192_usize * 8_192;
+        assert_eq!(count, 67_108_864);
+        let stride = count.div_ceil(AUTO_WINDOW_SAMPLE_CAP);
+        assert_eq!(stride, 64);
+        assert_eq!(count.div_ceil(stride), AUTO_WINDOW_SAMPLE_CAP);
+    }
+
+    /// F-277 AC4, the pool of one's reservation never grows through
+    /// `add_frame`, the existing `assert_scratch_bounded` pattern at the cap
+    /// boundary. A frame one sample over the cap strides by two and pushes
+    /// 524,289 values into the reserve, so a reservation that grew on push
+    /// would move. This drives `add_frame`, not `auto_window_frame`, so it
+    /// exercises the pool constructor the two routes share and not the
+    /// frame route's own read, review pass 1 N2. The frame route's kept
+    /// count is pinned by
+    /// `frame_route_keeps_at_most_the_cap_at_the_boundary_sizes`.
+    #[test]
+    fn add_frame_pool_of_one_reservation_never_grows() {
+        assert_scratch_bounded(1, AUTO_WINDOW_SAMPLE_CAP + 1);
+    }
 
     /// Plan item 7: the scratch is at most 4 MiB of `f32`, 2^20 values of 4
     /// bytes, and never grows. `finish` allocates nothing, since it selects

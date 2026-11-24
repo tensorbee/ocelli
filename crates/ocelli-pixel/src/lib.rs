@@ -26,7 +26,7 @@ pub mod stored_pixel;
 
 pub use auto_window::{
     AUTO_WINDOW_SAMPLE_CAP, AUTO_WINDOW_SERIES_FRAMES, AutoWindow, AutoWindowBasis,
-    AutoWindowError, AutoWindowPool, StoredRange, auto_window, series_sample,
+    AutoWindowError, AutoWindowPool, StoredRange, auto_window, auto_window_frame, series_sample,
 };
 
 pub use color::{
