@@ -1025,7 +1025,7 @@ refuses an MPEG-2 source by name with code 3 and a message that names the
 MPEG-2 module. The built pkg-video measures 3087206 bytes against the
 recorded 2943774, which leaves 3756 bytes under the record's 3090962
 ceiling. The largest attributed contributor to the growth is F-241's owned
-DICOMweb input path, and no record attributed it by symbol before S49 slice C,
+DICOMweb input path, and no record attributed the growth by symbol before S49 slice C,
 because a release build strips names.
 The mpeg2 record's
 measured size is 3177941 bytes, recorded with `--accept-mpeg2`, which writes
