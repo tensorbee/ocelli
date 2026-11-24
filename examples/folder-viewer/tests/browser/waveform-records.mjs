@@ -8,7 +8,13 @@
 // caliper records the plan names R1 and R2) and waveform-refusals.mjs (the
 // parameterised builder behind R0 and R3 to R10, and the refusal case list).
 import { Buffer } from 'node:buffer';
-import { longEl, shortEl } from '../../../../tools/bench/src/viewer_work.mjs';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+
+// Resolved the way the two test files resolve their other imports, through
+// F265_REPO, so the records module and its importers always reach the same
+// viewer_work.mjs.
+const root = process.env.F265_REPO || fileURLToPath(new URL('../../../../', import.meta.url));
+const { longEl, shortEl } = await import(pathToFileURL(root + '/tools/bench/src/viewer_work.mjs'));
 
 function text(value, nul = false) {
   return Buffer.from(value.length % 2 ? value + (nul ? '\0' : ' ') : value, 'ascii');

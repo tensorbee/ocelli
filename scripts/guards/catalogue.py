@@ -9650,6 +9650,38 @@ _RUN_VIDEO_HEALTHY = script(
     "throw new Error('labelled control parsed the video mode wrong');\n")
 
 
+# The healthy state behind the ECG record-set probe. The record-set module is
+# side-effect free and imports only node:buffer and the tracked record
+# builders, so the builder call the driver makes before the browser starts is
+# runnable in the sandbox with no npm install.
+_ECG_RECORDS_NEUTRAL = script(
+    "node", "--input-type=module", "-e",
+    "const { recordsByName } = await import("
+    "'./tools/oracle/src/ecg-records.mjs');\n"
+    "const records = recordsByName();\n"
+    "const ids = records.map((record) => record.id);\n"
+    "if (records.length !== 13 || new Set(ids).size !== ids.length) "
+    "throw new Error('labelled control built the wrong record set');\n")
+
+
+def _a_duplicated_ecg_record_id(box: Sandbox) -> None:
+    """Rewrite R2's record id to R1's in the sandbox copy of the module.
+
+    The probe input is the refusal's meaning, a duplicated record id, taken
+    from the F-288 plan's state table, which says a duplicate id across
+    records would alias two instances in the metadata store. Not from the
+    module's own code, which is why the mutation names the record entries the
+    plan names and nothing else.
+    """
+    text = box.read("tools/oracle/src/ecg-records.mjs")
+    duplicated = text.replace('id: "R2",', 'id: "R1",', 1)
+    if duplicated == text:
+        raise SandboxError(
+            "the record-set module carries no R2 id to duplicate, so this "
+            "probe would mutate nothing")
+    box.write("tools/oracle/src/ecg-records.mjs", duplicated)
+
+
 # ---------------------------------------------------------------------------
 # The catalogue
 # ---------------------------------------------------------------------------
@@ -17826,6 +17858,32 @@ GUARDS: tuple[Guard, ...] = (
                 "nothing reading as success.",
         claims=("*",),
         covered_by=("tools/oracle/tests/faults.mjs",),
+    ),
+    Guard(
+        id="oracle.ecg-records",
+        file="tools/oracle/src/ecg-records.mjs",
+        gate="-",
+        spec="`.claude/plans/F-288-design.md`, state transitions: a duplicate "
+             "id across records would alias two instances, so the driver "
+             "asserts id uniqueness before the run",
+        reason="No gate row runs the ECG comparison driver. The F-288 story "
+               "runs `node tools/oracle/src/ecg.mjs` itself, and that driver "
+               "imports this record-set module, so the refusal fires on "
+               "every run of the comparison.",
+        refuses="A record set whose record ids are not unique, which would "
+                "alias two instances in the metadata store.",
+        claims=("record ids are not unique",),
+        probes=(
+            Probe("ecg-records.duplicate-id",
+                  _a_duplicated_ecg_record_id,
+                  _ECG_RECORDS_NEUTRAL,
+                  "record ids are not unique",
+                  note="The invoke is the builder call the driver makes "
+                       "before the browser starts, run against the mutated "
+                       "sandbox copy of the module. The control is the same "
+                       "invoke unmutated, whose own assertion is the "
+                       "thirteen-record unique set."),
+        ),
     ),
 
     # -- the benchmark harness ----------------------------------------------

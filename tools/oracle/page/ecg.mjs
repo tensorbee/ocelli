@@ -10,8 +10,9 @@
 // `setEcg(imageId)` and, on the one requested record, the generic ECG_NEXT
 // viewport through `setDisplaySets`, and reads the drawn canvas back as row
 // summaries. No pixel leaves the page: the readback is classified into per
-// row counts of trace white, baseline brown and label yellow, and only those
-// counts cross back to the driver.
+// row counts of trace white, baseline brown and label yellow plus each row's
+// first and last white column, and only those numbers cross back to the
+// driver.
 //
 // The load path reaches `@cornerstonejs/metadata`'s `ecgFromInstanceProvider`
 // at priority 4000 (ecgFromInstance.js lines 181 to 189), registered by
@@ -91,7 +92,11 @@ function onceRendered(element, timeoutMs) {
  * blends of the baseline against both the black background and the white
  * trace that runs along it, which keep the r greater than g greater than b
  * ordering the brown family has, and rejects the grid reds (green 0), the
- * yellow labels and the grey antialiasing of white on black.
+ * yellow labels and the grey antialiasing of white on black. Each row also
+ * records the first and last white column, which is the x anchor the driver
+ * asserts the plateau's start column and the trace's end against: a
+ * horizontally shifted draw leaves every row band where it was and moves
+ * these.
  */
 function scanCanvas(canvas) {
   const context = canvas.getContext("2d");
@@ -104,6 +109,8 @@ function scanCanvas(canvas) {
     let white = 0;
     let brown = 0;
     let yellow = 0;
+    let firstWhite = null;
+    let lastWhite = null;
     for (let x = 0; x < width; x += 1) {
       const index = (y * width + x) * 4;
       const r = data[index];
@@ -118,13 +125,17 @@ function scanCanvas(canvas) {
         sentinel += 1;
       } else if (r >= 240 && g >= 240 && b >= 240) {
         white += 1;
+        if (firstWhite === null) {
+          firstWhite = x;
+        }
+        lastWhite = x;
       } else if (r > 40 && r > g && g > b) {
         brown += 1;
       } else if (r > 200 && g > 200 && b < 100) {
         yellow += 1;
       }
     }
-    rows.push({ white, brown, yellow });
+    rows.push({ white, brown, yellow, firstWhite, lastWhite });
   }
   return { width, height, rows, sentinel };
 }
@@ -165,6 +176,23 @@ function readImageData(volume) {
 
 async function ready(setup) {
   const { width, height, wasmBasePath } = setup;
+
+  // The per-render console capture. The page collects console inside its own
+  // renderRow rather than the driver collecting it between evaluate calls,
+  // because a message the browser delivers after one record's evaluate
+  // resolved belongs to no later record's window. The original methods still
+  // run, so the page's console output is unchanged.
+  window.__oracleEcgConsole = [];
+  for (const level of ["log", "info", "warn", "error", "debug"]) {
+    const original = window.console[level].bind(window.console);
+    window.console[level] = (...args) => {
+      window.__oracleEcgConsole.push({
+        type: level,
+        text: args.map((part) => String(part)).join(" "),
+      });
+      original(...args);
+    };
+  }
 
   coreInit();
   dicomImageLoader.init({
@@ -265,6 +293,9 @@ async function renderRow(request) {
   const { id, base64, runNext } = request;
   const bytes = base64ToBytes(base64);
   const observation = { id, imageId: `ecg-oracle:${id}` };
+  // This render call's own console window: cleared here, read in the finally
+  // below, so nothing printed between render calls is attributed to a record.
+  window.__oracleEcgConsole.length = 0;
 
   try {
     // The NATURALIZED add path (metaData.js lines 100 to 102 through
@@ -359,6 +390,11 @@ async function renderRow(request) {
   } catch (error) {
     observation.outcome = "refused";
     observation.error = String(error?.message ?? error);
+  } finally {
+    observation.console = window.__oracleEcgConsole.map((message) => ({
+      type: message.type,
+      text: message.text,
+    }));
   }
   return observation;
 }

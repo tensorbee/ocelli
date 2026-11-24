@@ -7,10 +7,11 @@
 // Records come from the shared module the browser tests import, so both sides
 // of every row consume the same bytes. R0 is recorded unchanged as the
 // comparison base. R3b (two groups whose group items differ) and R11 (a
-// nonzero Channel Time Skew) are cornerstone-side only and are composed here
-// from the module's exported element helpers, because the plan's rulings
-// require the composer with no variation to reproduce waveform(0, 'Base', {})
-// byte for byte and each record to carry only its own option.
+// nonzero Channel Time Skew) are cornerstone-side only and are composed by
+// the record-set module this driver imports
+// (tools/oracle/src/ecg-records.mjs), because the plan's rulings require the
+// composer with no variation to reproduce waveform(0, 'Base', {}) byte for
+// byte and each record to carry only its own option.
 //
 // R1 runs first and is the positive control (AC1): every other row is
 // reported only from a run in which AC1 passed on that same run. Every
@@ -28,99 +29,13 @@ import { utilities } from "@cornerstonejs/metadata";
 
 import { PAGE_DIST } from "../build-page.mjs";
 import { serveDirectory } from "./server.mjs";
+import { composeRecord, recordsByName } from "./ecg-records.mjs";
 
-import {
-  el,
-  longEl,
-  refusalCases,
-  sequence,
-  traceWaveform,
-  u16,
-  u32,
-  waveform,
-} from "../../../examples/folder-viewer/tests/browser/waveform-records.mjs";
+import { waveform } from "../../../examples/folder-viewer/tests/browser/waveform-records.mjs";
 
 const PIN = "5.8.2";
 const CANVAS_WIDTH = 600;
 const CANVAS_HEIGHT = 600;
-
-// ---------------------------------------------------------------------------
-// The composer for the cornerstone-side-only records
-// ---------------------------------------------------------------------------
-
-/**
- * Reproduces `waveform(0, 'Base', {})` from the shared module byte for byte
- * when called with no variation, with only the caller's own option added
- * otherwise. The group shape and the file preamble cite the `waveform` body
- * in waveform-records.mjs, which cites PS3.3 C.10.9.1.7: 501 samples, three
- * channels, one SS16 word each, stored 0 at sample 0, 1000 at sample 500 and
- * 500 elsewhere. `timeSkew` adds only (003A,0214) on every channel item.
- * `groups` replaces the one group with the given list of plateau values, one
- * group per value, which is how R3b makes "first group" observable.
- */
-function composeRecord({ timeSkew = null, groups = null } = {}) {
-  const sop = "1.2.840.10008.5.1.4.1.1.9.1.2";
-  const uid = "2.25.2656000";
-  const meta = Buffer.concat([
-    longEl(2, 1, "OB", Buffer.from([0, 1])),
-    el(2, 2, "UI", sop),
-    el(2, 3, "UI", uid),
-    el(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
-    el(2, 0x12, "UI", "2.25.265"),
-  ]);
-  const groupOf = (plateau) => {
-    const definitions = ["I", "II", "III"].map((label) =>
-      Buffer.concat([
-        el(0x3a, 0x203, "SH", label),
-        el(0x3a, 0x21a, "US", u16(16)),
-        el(0x3a, 0x210, "DS", "0.001"),
-        el(0x3a, 0x212, "DS", "1"),
-        el(0x3a, 0x213, "DS", "0"),
-        sequence(0x3a, 0x211, [
-          Buffer.concat([
-            el(8, 0x100, "SH", "mV"),
-            el(8, 0x102, "SH", "UCUM"),
-            el(8, 0x104, "LO", "millivolt"),
-          ]),
-        ]),
-        ...(timeSkew === null ? [] : [el(0x3a, 0x214, "DS", timeSkew)]),
-      ]),
-    );
-    const data = Buffer.alloc(3006);
-    for (let sample = 0; sample < 501; sample++) {
-      for (let lane = 0; lane < 3; lane++) {
-        const offset = 2 * (sample * 3 + lane);
-        data.writeInt16LE(
-          sample === 0 ? 0 : sample === 500 ? plateau : 500,
-          offset,
-        );
-      }
-    }
-    return Buffer.concat([
-      el(0x3a, 5, "US", u16(3)),
-      el(0x3a, 0x10, "UL", u32(501)),
-      el(0x3a, 0x1a, "DS", "500"),
-      sequence(0x3a, 0x200, definitions),
-      el(0x5400, 0x1004, "US", u16(16)),
-      el(0x5400, 0x1006, "CS", "SS"),
-      longEl(0x5400, 0x1010, "OW", data),
-    ]);
-  };
-  const groupItems = groups ? groups.map(groupOf) : [groupOf(1000)];
-  return Buffer.concat([
-    Buffer.alloc(128),
-    Buffer.from("DICM"),
-    el(2, 0, "UL", u32(meta.length)),
-    meta,
-    el(8, 0x16, "UI", sop),
-    el(8, 0x18, "UI", uid),
-    el(8, 0x60, "CS", "ECG"),
-    el(8, 0x103e, "LO", "Base"),
-    el(0x20, 0xd, "UI", "2.25.265600"),
-    el(0x20, 0xe, "UI", "2.25.2656100"),
-    sequence(0x5400, 0x100, groupItems),
-  ]);
-}
 
 // ---------------------------------------------------------------------------
 // Hand-computed lane geometry, from the pinned 5.8.2 source
@@ -174,6 +89,7 @@ function legacyLayout({ samples, frequency, ranges }) {
     baselines.push(yOffset * ratio + yOffsetCanvas);
   }
   return {
+    samples,
     ecgWidth,
     ecgHeight,
     channelScale,
@@ -195,6 +111,23 @@ function legacyLayout({ samples, frequency, ranges }) {
 // pixels above, which are 0.4 and 0.8 of the 180 pixel item height.
 function standardLayout() {
   return legacyLayout({ samples: 501, frequency: 500, ranges: [1000, 1000, 1000] });
+}
+
+/**
+ * Device x of one sample. drawECGTraces draws the world x
+ * `(index - resolvedStartIndex) * ecgWidth / sampleCount` (ECGUtilities.js,
+ * drawECGTraces), and the viewport calls it with neither startIndex nor
+ * endIndex (ECGViewport.js drawTraces), so the defaults are startIndex 0 and
+ * endIndex data.length. The getTransform mapping (ECGViewport.js lines 355 to
+ * 371) puts world x at canvas x = ratio * world + xOffsetCanvas, and the
+ * standard record's drawWidth is floor(ecgWidth * ratio) = the canvas width,
+ * so xOffsetCanvas is 0 and the device x is ratio * i * ecgWidth / samples.
+ * The stroke reaches half its device width either side of the path: the trace
+ * lineWidth is 1 world unit (drawECGTraces default), which is ratio device
+ * pixels wide.
+ */
+function sampleX(layout, index) {
+  return layout.ratio * ((index * layout.ecgWidth) / layout.samples);
 }
 
 // ---------------------------------------------------------------------------
@@ -347,121 +280,6 @@ function diffPaths(a, b, path = "", out = []) {
 }
 
 // ---------------------------------------------------------------------------
-// The record set
-// ---------------------------------------------------------------------------
-
-function recordsByName() {
-  const byTitle = Object.fromEntries(
-    refusalCases.map((entry) => [entry.title, entry]),
-  );
-  const refusal = (title, index) =>
-    waveform(index, byTitle[title].title, byTitle[title].options);
-  const records = [
-    {
-      id: "R1",
-      title: "Trace synthetic",
-      bytes: traceWaveform(false),
-      fileFields: { sensitivity: "0.001", baseline: "0", stored500: true },
-      showcase:
-        "waveform.mjs asserts three lanes, the .5mV plateau at laneTop + .6h, the label row and the empty fault",
-    },
-    {
-      id: "R0",
-      title: "Base",
-      bytes: waveform(0, "Base", {}),
-      fileFields: { sensitivity: "0.001", baseline: "0", stored500: true },
-      showcase:
-        "waveform-refusals.mjs draws this builder with no options as the valid recovery record",
-    },
-    {
-      id: "R2",
-      title: "Caliper synthetic",
-      bytes: traceWaveform(true),
-      fileFields: { sensitivity: "0.002", baseline: "-1.5", stored1000AtSample0: true },
-      showcase:
-        "waveform.mjs asserts the caliper reads 1 s, 2 mV from stored 1000 at sensitivity 0.002 over baseline -1.5",
-    },
-    {
-      id: "R3",
-      title: "Two groups",
-      bytes: refusal("Two groups", 4),
-      fileFields: { groups: 2, identical: true },
-      showcase: "waveform-refusals.mjs refuses this record as waveform-groups",
-    },
-    {
-      id: "R3b",
-      title: "Two differing groups",
-      bytes: composeRecord({ groups: [1000, 250] }),
-      fileFields: { groups: 2, identical: false },
-      showcase: null,
-    },
-    {
-      id: "R4",
-      title: "Truncated samples",
-      bytes: refusal("Truncated samples", 1),
-      fileFields: { extraBytes: -2 },
-      showcase:
-        "waveform-refusals.mjs refuses this record as waveform-truncated",
-    },
-    {
-      id: "R5",
-      title: "Extra samples",
-      bytes: refusal("Extra samples", 2),
-      fileFields: { extraBytes: 2 },
-      showcase: "waveform-refusals.mjs refuses this record as waveform-extra",
-    },
-    {
-      id: "R6",
-      title: "Zero groups",
-      bytes: refusal("Zero groups", 3),
-      fileFields: { groups: 0 },
-      showcase: "waveform-refusals.mjs refuses this record as waveform-groups",
-    },
-    {
-      id: "R7",
-      title: "Unsupported sample width",
-      bytes: refusal("Unsupported sample width", 8),
-      fileFields: { bits: 32 },
-      showcase:
-        "waveform-refusals.mjs refuses this record as waveform-interpretation",
-    },
-    {
-      id: "R8",
-      title: "Respiratory class",
-      bytes: refusal("Respiratory class", 6),
-      fileFields: { sop: "1.2.840.10008.5.1.4.1.1.9.6.1" },
-      showcase: "waveform-refusals.mjs refuses this record as waveform-class",
-    },
-    {
-      id: "R9",
-      title: "General thirty two bit class",
-      bytes: refusal("General thirty two bit class", 7),
-      fileFields: { sop: "1.2.840.10008.5.1.4.1.1.9.1.4" },
-      showcase: "waveform-refusals.mjs refuses this record as waveform-class",
-    },
-    {
-      id: "R10",
-      title: "Both skew forms",
-      bytes: refusal("Both skew forms", 5),
-      fileFields: { bothSkews: true, skew: "0" },
-      showcase: "waveform-refusals.mjs refuses this record as waveform-skew",
-    },
-    {
-      id: "R11",
-      title: "Nonzero time skew",
-      bytes: composeRecord({ timeSkew: "0.1" }),
-      fileFields: { skew: "0.1", samples: 50, frequency: 500 },
-      showcase: null,
-    },
-  ];
-  const ids = new Set(records.map((record) => record.id));
-  if (ids.size !== records.length) {
-    throw new Error("record ids are not unique");
-  }
-  return records;
-}
-
-// ---------------------------------------------------------------------------
 // The checks
 // ---------------------------------------------------------------------------
 
@@ -474,20 +292,49 @@ function checkStandardDraw(checks, record, entry, passName) {
   }
   const baselines = baselineBands(scan);
   const plateaus = traceBands(scan, baselines);
-  const ratio = entry.legacy?.geometry?.renderRatio ?? expected.ratio;
+  // The expected band firsts use the hand-derived ratio, not the recorded
+  // one: the expectation is derived from the cited formulas, and feeding the
+  // measured ratio back would let the check follow the implementation.
+  // The recorded geometry stays in the detail.
+  const ratio = expected.ratio;
   const baselineCheck = baselinesMatch(scan, baselines, expected.baselines, ratio);
   const plateauCheck = plateausMatch(plateaus, expected.plateau);
+  // The x anchor that makes a horizontal shift visible. Sample 0 sits on the
+  // baseline, so the plateau's stroke starts at sample 1, whose device x is
+  // sampleX(expected, 1) less half the stroke width, floor of that being the
+  // first column the stroke can reach. A draw that shifts the trace
+  // horizontally, the way a honoured nonzero skew would, moves this column
+  // while every row band stays where it was.
+  const plateauStartExpected = Math.max(
+    0,
+    Math.floor(sampleX(expected, 1) - expected.ratio / 2),
+  );
+  let plateauStartMeasured = null;
+  for (const band of plateaus) {
+    for (let y = band.first; y <= band.last; y++) {
+      const column = scan.rows[y]?.firstWhite ?? null;
+      if (column !== null && (plateauStartMeasured === null || column < plateauStartMeasured)) {
+        plateauStartMeasured = column;
+      }
+    }
+  }
   checks.push({
     ac: passName,
     record: record.id,
     pass:
       baselineCheck.pass &&
       plateauCheck.pass &&
+      plateauStartMeasured !== null &&
+      within(plateauStartMeasured, plateauStartExpected, 2) &&
       scan.sentinel === 0 &&
       entry.outcome === "drawn",
     detail: {
       baselines: baselineCheck.detail,
       plateaus: plateauCheck.detail,
+      plateauStart: {
+        expected: plateauStartExpected,
+        measured: plateauStartMeasured,
+      },
       sentinel: scan.sentinel,
       outcome: entry.outcome,
       geometry: entry.legacy?.geometry,
@@ -537,29 +384,65 @@ function buildChecks(record, entry) {
     // coordinates (ECGUtilities.js lines 204 to 205) with fontSize 14 device
     // pixels (line 203: 14 / worldToCanvasRatio, drawn through the ratio), so
     // itemHeight = baseline - labelY + 14, with the baseline measured as the
-    // band's stroke top plus the recorded ratio.
-    const ratio = entry.legacy?.geometry?.renderRatio ?? expected.ratio;
-    const baselineMeasured = baselineBands_[0].first + ratio;
-    const itemHeight = baselineMeasured - (entry.legacy?.labels?.[0]?.py ?? 0) + 14;
-    const fraction = (baselineMeasured - plateaus[0].center) / itemHeight;
+    // band's stroke top plus the hand-derived ratio. Guarded so a broken R1
+    // draw writes the JSON as a failed check instead of crashing on a missing
+    // band: with no baseline band, no plateau band and no captured label
+    // there is no fraction to compute.
+    const ratio = expected.ratio;
+    const labelPy = entry.legacy?.labels?.[0]?.py ?? null;
+    const measurable =
+      baselineBands_.length > 0 && plateaus.length > 0 && labelPy !== null;
+    const baselineMeasured = measurable ? baselineBands_[0].first + ratio : null;
+    const itemHeight = measurable ? baselineMeasured - labelPy + 14 : null;
+    const fraction = measurable
+      ? (baselineMeasured - plateaus[0].center) / itemHeight
+      : null;
     checks.push({
       ac: "AC1 plateau fraction",
       record: record.id,
-      pass: Math.abs(fraction - 0.4) <= 0.02,
+      pass: measurable && Math.abs(fraction - 0.4) <= 0.02,
       detail: {
-        measured: round2(fraction),
-        baseline: round2(baselineMeasured),
-        plateau: round2(plateaus[0].center),
-        labelPy: entry.legacy?.labels?.[0]?.py ?? null,
-        itemHeight: round2(itemHeight),
+        measured: fraction === null ? null : round2(fraction),
+        baseline: baselineMeasured === null ? null : round2(baselineMeasured),
+        plateau: plateaus.length > 0 ? round2(plateaus[0].center) : null,
+        labelPy,
+        itemHeight: itemHeight === null ? null : round2(itemHeight),
         showcaseHalf: "0.4 of the lane, the same fraction waveform.mjs reads at laneTop + .6h",
       },
     });
+    // The duration the acceptance row names is the x anchor, not the label
+    // count: sample 500 is the last stored sample and sits at device x
+    // sampleX(expected, 500), with the stroke reaching about two columns
+    // either side. Each plateau band's last white column is that lane's trace
+    // end, so a lane whose trace stops early fails even where another lane
+    // still covers the width.
+    const lastSampleX = sampleX(expected, expected.samples - 1);
+    const durationColumns = plateaus.map((band) => {
+      let last = null;
+      for (let y = band.first; y <= band.last; y++) {
+        const column = scan?.rows[y]?.lastWhite ?? null;
+        if (column !== null && (last === null || column > last)) {
+          last = column;
+        }
+      }
+      return last;
+    });
+    const durationOk =
+      plateaus.length === 3 &&
+      durationColumns.every(
+        (column) => column !== null && within(column, lastSampleX, 2),
+      );
     checks.push({
       ac: "AC1 full duration",
       record: record.id,
-      pass: labels.length === 3,
-      detail: { measuredLabelRows: labels.map(round2) },
+      pass: labels.length === 3 && durationOk,
+      detail: {
+        expectedLastSampleX: round2(lastSampleX),
+        measuredLastColumns: durationColumns.map((column) =>
+          column === null ? null : round2(column),
+        ),
+        measuredLabelCentres: labels.map((band) => round2(band.center)),
+      },
     });
   }
 
@@ -633,15 +516,29 @@ function buildChecks(record, entry) {
         .map((row, y) => ({ row, y }))
         .filter(({ row }) => row.white >= 1 && row.white <= 15)
         .map(({ y }) => y);
+      // Two-sided, not one-sided: the vertical stroke of each lane's spike
+      // tops out at the spike row, so the topmost sparse-white row of each
+      // lane, counted from the lane's floor to its baseline, must sit within
+      // 2 rows of the hand-derived spike top (baseline - 1000 * channelScale
+      // * ratio). A spike drawn too short fails its lane, and so does one
+      // drawn too tall, which a presence-only check would accept.
+      const laneFloor = (index) =>
+        index === 0 ? 0 : baselineBands_[index - 1].last + 1;
+      const spikeTops = expected.baselines.map((baseline, index) => {
+        const lane = spikeRows.filter(
+          (y) => y >= laneFloor(index) && y < baseline,
+        );
+        return lane.length > 0 ? Math.min(...lane) : null;
+      });
       const spikesOk = expected.baselines.every((baseline, index) =>
-        spikeRows.some((y) => within(y, spikes[index], 2)),
+        spikeTops[index] !== null && within(spikeTops[index], spikes[index], 2),
       );
       checks.push({
         ac: "AC3 spike position",
         record: record.id,
         pass: spikesOk && plateaus.length === 0 && baselineBands_.length === 3,
         detail: {
-          measuredSpikeRows: spikeRows,
+          measuredSpikeTops: spikeTops,
           expectedSpikes: spikes.map(round2),
           measuredPlateaus: plateaus.map((band) => band.center),
           measuredBaselines: baselineBands_.map((band) => band.first),
@@ -654,10 +551,10 @@ function buildChecks(record, entry) {
   if (record.id === "R3" || record.id === "R3b") {
     // AC4. Both two-group records load and draw one group of three lanes at
     // the standard plateau: R3 repeats one identical group buffer, R3b's
-    // groups differ (group two at plateau 250), so "first group" and not
-    // "some one group" is the measured claim (ecgFromInstance.js line 108
-    // reads groups[0]). R3b is cornerstone-side only, so the showcase half
-    // is R3's waveform-groups refusal.
+    // groups differ (group two keeps the 500 plateau and its final sample is
+    // 250), so "first group" and not "some one group" is the measured claim
+    // (ecgFromInstance.js line 108 reads groups[0]). R3b is cornerstone-side
+    // only, so the showcase half is R3's waveform-groups refusal.
     checkStandardDraw(checks, record, entry, "AC4");
   }
 
@@ -698,7 +595,7 @@ function buildChecks(record, entry) {
     if (scan) {
       const baselines = baselineBands(scan);
       const plateaus = traceBands(scan, baselines);
-      const ratio = entry.legacy?.geometry?.renderRatio ?? truncated.ratio;
+      const ratio = truncated.ratio;
       const baselineCheck = baselinesMatch(scan, baselines, truncated.baselines, ratio);
       const plateauCheck = plateausMatch(plateaus, truncated.plateau);
       checks.push({
@@ -777,9 +674,10 @@ function buildChecks(record, entry) {
     // loadECGWaveform substitutes an empty Int16Array(0) per channel
     // (ECGUtilities.js line 27) and the visible-channel filter drops every
     // channel whose data is empty (lines 82 to 84). No warning, no throw,
-    // every channel data length 0 and an empty lane scan. The console
-    // capture is scoped to this render call and expected empty; the ready()
-    // init console output is a header field.
+    // every channel data length 0 and an empty lane scan. The console capture
+    // is scoped to this render call (the page collects console inside its own
+    // renderRow) and expected empty; the ready() init console output is a
+    // header field.
     const waveformData = entry.legacy?.waveformData;
     const scan = entry.legacy?.scan;
     const emptyScan =
@@ -840,22 +738,30 @@ function buildChecks(record, entry) {
     // [501, 65536, 3] with scalarData an empty Int16Array(0)
     // (GenericViewport/ECG/ECGViewport.js lines 196 to 227). The legacy
     // getImageData (RenderingEngine/ECGViewport.js lines 391 to 425) has no
-    // scalarData field. The recorded viewport type is the constructed class's
-    // own type, so a remap to ECGViewportLegacyAdapter cannot pass silently.
+    // scalarData field. The recorded viewport type is asserted against the
+    // enum values themselves (enums/ViewportType.js lines 13 to 14: ECG is
+    // "ecg", ECG_NEXT is "ecgNext"), so a remap to ECGViewportLegacyAdapter
+    // cannot pass silently.
     const next = entry.ecgNext;
     const nextScan = next.scan;
     const nextBaselines = baselineBands(nextScan);
     const nextPlateaus = traceBands(nextScan, nextBaselines);
-    const nextRatio = next.geometry?.renderRatio ?? expected.ratio;
+    const nextRatio = expected.ratio;
     const baselineCheck = baselinesMatch(nextScan, nextBaselines, expected.baselines, nextRatio);
     const plateauCheck = plateausMatch(nextPlateaus, expected.plateau);
     checks.push({
       ac: "AC11 next draw",
       record: record.id,
-      pass: baselineCheck.pass && plateauCheck.pass && nextScan.sentinel === 0,
+      pass:
+        baselineCheck.pass &&
+        plateauCheck.pass &&
+        nextScan.sentinel === 0 &&
+        next.type === "ecgNext" &&
+        entry.legacy?.type === "ecg",
       detail: {
         type: next.type,
         constructorName: next.constructorName,
+        legacyType: entry.legacy?.type ?? null,
         baselines: baselineCheck.detail,
         plateaus: plateauCheck.detail,
       },
@@ -983,7 +889,12 @@ async function main() {
     await page.waitForFunction("window.__oracleEcgLoaded === true", null, {
       timeout: 60000,
     });
-    const readyMark = consoleMessages.length;
+    // The ready() window is measured around the call: the mark is taken
+    // before it starts and the slice after it resolves, so the output holds
+    // what ready() itself printed. coreInit() always writes one
+    // console.log (core dist/esm/init.js lines 72 to 78), which the plan's
+    // AC8 row records as this header field.
+    const beforeReady = consoleMessages.length;
     const ready = await page.evaluate(
       (setup) => globalThis.__oracleEcg.ready(setup),
       {
@@ -992,14 +903,23 @@ async function main() {
         wasmBasePath: `${server.origin}/wasm/`,
       },
     );
-    header.readyConsole = consoleMessages.slice(0, readyMark);
+    header.readyConsole = consoleMessages.slice(beforeReady);
+    const readyLine = header.readyConsole.find((message) =>
+      message.text.startsWith("CornerstoneRender:"),
+    );
+    if (!readyLine) {
+      fail(`the page's ready() console output holds no CornerstoneRender line: ${JSON.stringify(header.readyConsole)}`);
+    }
     header.versions = ready.versions;
     if (ready.versions.cornerstoneCore !== PIN || ready.versions.metadataPackage !== PIN) {
       fail(`page versions are not the pinned ${PIN}: ${JSON.stringify(ready.versions)}`);
     }
 
     for (const [index, record] of records.entries()) {
-      const mark = consoleMessages.length;
+      // The per-record console capture is the page's own, collected inside
+      // its renderRow for this render call only, so a message delivered after
+      // one record's evaluate resolved can never land in the next record's
+      // window.
       const entry = await page.evaluate(
         (request) => globalThis.__oracleEcg.render(request),
         {
@@ -1008,7 +928,7 @@ async function main() {
           runNext: record.id === "R1",
         },
       );
-      entry.console = consoleMessages.slice(mark);
+      entry.console = Array.isArray(entry.console) ? entry.console : [];
       entry.title = record.title;
       entry.showcase = record.showcase;
       entry.fileFields = record.fileFields;
@@ -1017,8 +937,12 @@ async function main() {
 
       if (record.id === "R1") {
         // The positive control gate: no later row is reported from a run in
-        // which AC1 failed.
-        const ac1 = checks.filter((check) => check.ac.startsWith("AC1"));
+        // which AC1 failed. Matched exactly, not by prefix: "AC11 next draw"
+        // and "AC11 fake volume" are AC11's rows, and an AC11 regression must
+        // be reported as AC11 rather than as the positive control.
+        const ac1 = checks.filter(
+          (check) => check.ac === "AC1" || check.ac.startsWith("AC1 "),
+        );
         if (ac1.some((check) => !check.pass)) {
           const output = { header, records: entries, checks };
           await writeComparison(output);

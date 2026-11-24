@@ -1480,9 +1480,11 @@ synthetic record builders from
 `examples/folder-viewer/tests/browser/waveform-records.mjs`, the same module
 the browser tests import, so both sides of every row consume the same bytes.
 It writes thirteen records into a temporary directory: R0 to R10 from the
-shared builders, plus two cornerstone-side-only records composed in the
-driver, R3b (two groups whose group items differ) and R11 (a nonzero Channel
-Time Skew). Before the run it asserts that its composer with no variation is
+shared builders, plus two cornerstone-side-only records composed by the
+driver's side-effect-free record-set module
+`tools/oracle/src/ecg-records.mjs`, R3b (two groups whose group items
+differ) and R11 (a nonzero Channel Time Skew). Before the run it asserts that
+its composer with no variation is
 byte-equal to `waveform(0, 'Base', {})` and that R11 naturalises to R0's
 dataset with only `ChannelTimeSkew` 0.1 differing on the three channel items.
 
