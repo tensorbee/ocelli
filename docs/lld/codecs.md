@@ -3190,7 +3190,7 @@ stream with the MPEG-2 module".
   BT.709 and BT.601 forward equations and 6.3.6's quantisation. Table 6-9
   prints its chroma rows to three decimals and the build's matrices are
   H.273's and PS3.3's, so the two differ by at most 0.1814 of 255 there,
-  measured under D14. AC7's native frame-code check over the six MPEG-2
+  measured under D14. AC7's native frame-code check over the five colour MPEG-2
   corpus clips landed in S49 slice B and is recorded below.
 
 ### AC7 and AC9 measured natively, S49 slice B
@@ -3218,7 +3218,7 @@ is pinned through the real page by
 `examples/folder-viewer/tests/browser/video.mjs`'s mono row
 (`monochrome2Case`, slice A), which checks that the page marks the row
 monochrome, adopts the local monochrome chain, and paints its reply, and
-natively by `examples/folder-viewer/tests/preview.rs`'s
+natively, on a still MONOCHROME2 frame, by `examples/folder-viewer/tests/preview.rs`'s
 `colour_server_channels_and_held_window_survive_a_refusal`, which holds
 the preview server's one-channel `X-Ocelli-Channels` reply to a
 MONOCHROME2 frame.

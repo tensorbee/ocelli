@@ -454,7 +454,7 @@ the story incomplete. These remain.
   clip's own stream under the MONOCHROME2 wrapper, proves nothing about
   the monochrome chain. The clause is pinned through the real page by
   `examples/folder-viewer/tests/browser/video.mjs`'s mono row
-  (`monochrome2Case`, slice A) and natively by
+  (`monochrome2Case`, slice A) and natively, on a still MONOCHROME2 frame, by
   `examples/folder-viewer/tests/preview.rs`'s
   `colour_server_channels_and_held_window_survive_a_refusal`, which holds
   the preview server's one-channel reply to a MONOCHROME2 frame.

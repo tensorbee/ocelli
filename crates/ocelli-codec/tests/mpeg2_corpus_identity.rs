@@ -11,7 +11,7 @@
 //! stream under the MONOCHROME2 wrapper, so its decode is already pinned by
 //! the colour table here, and its photometric route is pinned through the
 //! real page by `examples/folder-viewer/tests/browser/video.mjs`'s mono row
-//! and natively by `examples/folder-viewer/tests/preview.rs`'s
+//! and natively, on a still frame, by `examples/folder-viewer/tests/preview.rs`'s
 //! `colour_server_channels_and_held_window_survive_a_refusal`, which holds
 //! the preview server's one-channel reply to a MONOCHROME2 frame.
 //!
@@ -109,10 +109,9 @@ fn open_clip(stem: &str) -> Result<(Mpeg2Session, Value), String> {
 
 /// Reads the manifest row whose file name is the gold's `case.name` and
 /// refuses unless the Part 10 wrapper at that row matches the gold's
-/// recorded `part10_sha256`. This pins the link the published stream
-/// claims: the `.bin` is the encapsulated Pixel Data of the manifest row's
-/// `.dcm`, so a republished stream or a rewritten wrapper fails here
-/// before any decode is believed.
+/// recorded `part10_sha256`. This pins the wrapper the gold describes, so a
+/// rewritten wrapper fails here before any decode is believed. The stream's
+/// own identity is the earlier `clip_sha256` check.
 fn assert_part10_digest(stem: &str, gold: &Value) -> Result<(), String> {
     let name = gold
         .pointer("/case/name")
