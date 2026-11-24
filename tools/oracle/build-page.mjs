@@ -4,11 +4,12 @@
 // run, rather than served by a dev server, so the bytes the browser executes
 // are a file on disk that can be inspected after a divergence.
 //
-// Three kinds of thing have to end up in `page/dist`, beside the three HTML
+// Three kinds of thing have to end up in `page/dist`, beside the four HTML
 // documents that load them:
 //
 // 1. `app.js`, the bundled stack page entry, and `volume.js`, the bundled
-//    volume and MPR page entry (F-X007), plus `bench.js` (F-223). Three pages
+//    volume and MPR page entry (F-X007), plus `bench.js` (F-223) and
+//    `ecg.js`, the bundled ECG comparison page entry (F-288). Four pages
 //    and one bundler run: the
 //    volume pass loads its own page after the stack page has been closed, so
 //    the stack render is provably the same program it was.
@@ -41,12 +42,13 @@ export const PAGE_DIST = oraclePath("page", "dist");
 /**
  * The render and comparison pages, each loading its own bundle.
  *
- * `index.html` is the stack render and `volume.html` is the volume and MPR
- * render. They are separate documents in separate browser contexts rather than
- * two viewports in one, so a change to the volume pass cannot move a stack
- * frame. That is a property F-011 depends on while both stories are in flight.
+ * `index.html` is the stack render, `volume.html` is the volume and MPR
+ * render, and `ecg.html` is the ECG waveform comparison (F-288). They are
+ * separate documents in separate browser contexts rather than two viewports
+ * in one, so a change to the volume pass cannot move a stack frame. That is a
+ * property F-011 depends on while both stories are in flight.
  */
-export const PAGE_HTML = ["index.html", "volume.html", "bench.html"];
+export const PAGE_HTML = ["index.html", "volume.html", "bench.html", "ecg.html"];
 
 /**
  * Codec wasm binaries, keyed by the file name `locateFile` is asked for.
@@ -178,6 +180,7 @@ export async function buildPage({ dist = PAGE_DIST } = {}) {
       { in: join(PAGE_SOURCE, "app.mjs"), out: "app" },
       { in: join(PAGE_SOURCE, "volume.mjs"), out: "volume" },
       { in: join(PAGE_SOURCE, "bench.mjs"), out: "bench" },
+      { in: join(PAGE_SOURCE, "ecg.mjs"), out: "ecg" },
       { in: WORKER_ENTRY, out: "decodeImageFrameWorker" },
     ],
     outdir: dist,

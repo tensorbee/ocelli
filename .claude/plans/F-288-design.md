@@ -569,3 +569,30 @@ the acceptance inventory. The base record is R0, `waveform(0, 'Base', {})`,
 so the set is thirteen records. R11 is built by the composer that
 reproduces R0 byte for byte, with only the time skew option added, and the
 driver asserts the composer with no variation is byte-equal to R0.
+
+## Measured comparison, 2026-11-24
+
+Filled from the run that `node tools/oracle/src/ecg.mjs` printed into
+`tools/oracle/out/ecg-comparison.json` on 2026-11-24, against the pinned
+5.8.2 packages, on headless Chromium at device pixel ratio 1 with both
+viewports at 600 by 600 device pixels. The composer with no variation was
+byte-equal to `waveform(0, 'Base', {})` at 3854 bytes, and R11's
+naturalised dataset differed from R0's on exactly the three
+`ChannelDefinitionSequence[i].ChannelTimeSkew` paths, undefined to 0.1. The
+run passed the positive control first and then all twenty-five checks, one
+per row below. The showcase half of every row is the existing browser test
+suite, which passed unchanged the same day.
+
+| Row | Record | Viewport class | Measured | Named difference against the showcase |
+|----|--------|----------------|----------|----------------------------------------|
+| AC1 | R1 | ECG (legacy) | Three lanes at recorded ecgWidth 151, ecgHeight 151, channelScale 0.0362667, ratio 3.97351. Baseline stroke bands begin at rows 196, 396 and 596, the stored-500 plateau bands at 126 to 129, 326 to 329 and 526 to 529. The plateau fraction measured 0.40 against the item height 180.1 read from the drawn label. The drawn and visible channel names are Channel 1, Channel 2, Channel 3, and the ECG module's channel code meanings are all empty | The showcase names the lanes I, II and III from Channel Label and the calibrated plateau reads at the same 0.4 fraction from the file's own sensitivity |
+| AC2 | R1 and R2 | both | CALIBRATION physicalDeltaY 0.001, physicalDeltaX 0.002, regionLocationMaxX1 501, regionLocationMaxY1 65535, referencePixelY0 32768, identical for R1 (sensitivity 0.001, baseline 0) and R2 (sensitivity 0.002, baseline -1.5) | The module is fixed and ignores the file's own calibration, which the showcase reads |
+| AC3 | R2 | ECG (legacy) | The value array is raw: first 1000, mid 0, min 0, max 1000, length 501 per channel. Spike rows measure within two rows of the expected 55.89, 255.89 and 455.89, 0.8 of the item height above each baseline, and no plateau band exists | The showcase applies sensitivity 0.002 and baseline -1.5 and the caliper reads 1 s, 2 mV from the same record |
+| AC4 | R3 and R3b | ECG (legacy) | Both draw the standard three lanes at the R0 rows, with no refusal. R3b's groups differ (group two at plateau 250), so the drawn plateau is group one's | The showcase refuses both records as waveform-groups |
+| AC5 | R4 | ECG (legacy) | Channels I and II keep max 1000 and data[500] 1000, channel III has max 500 and data[500] 0, all lengths 501. The third item height halves (measured bands at 241, 441 and 551 for the baselines and 173, 373 and 483 for the plateaus) | The showcase refuses waveform-truncated. The missing word is the last word of channel III only |
+| AC6 | R5 | ECG (legacy) | Channel lengths 501 and the draw matches R0's rows, no refusal | The showcase refuses waveform-extra |
+| AC7 | R6 | ECG (legacy) | outcome refused with the message `[ECG] No ECG waveform data for ecg-oracle:R6`. The recorded module is non-null, carries no waveformData, and its keys are the lower-camel tag values modality, seriesDescription and sopClassUID | The showcase refuses waveform-groups by name. Both refuse, with different mechanisms |
+| AC8 | R7 | ECG (legacy) | outcome drawn, every channel data length 0, an empty lane scan, and a render-scoped console capture of zero messages | The showcase refuses waveform-interpretation by name. The reference draws nothing and says nothing |
+| AC9 | R8 and R9 | ECG (legacy) | Both draw the standard rows, and `isEcgInstance` is false for both | The showcase refuses waveform-class for both. The storage-class check sits off the measured `setEcg` path |
+| AC10 | R10 and R11 | ECG (legacy) | Both draw rows equal to R0's. R11 carries a nonzero Channel Time Skew of 0.1 s, 50 samples at 500 Hz, on every channel item | The showcase refuses waveform-skew when both skew forms are present. Neither skew tag reaches the reference draw |
+| AC11 | R1 | ECG_NEXT | The constructed viewport type is ecgNext through `setDisplaySets`. The same three lanes at the standard rows. `getImageData` reports dimensions [501, 65536, 3] with `scalarData` an empty Int16Array, and the legacy `getImageData` has no scalarData field at all | The fake volume getImageData carries no samples on either class and sits below the floor |
