@@ -877,18 +877,16 @@ it parses a header that declares them, constant bounded by the format's own
 limits. Extra channels refuse in the pre-check after that parse, so the
 refusal stops the `try_init` reparse, not the growth.
 
-### The forward wasm cost, which no shipped module pays today
+### The forward wasm cost, which the decode module pays
 
 A wasm32 `cdylib` that reads a JPEG XL image and renders frame 0 through
 `jxl-oxide` 0.12.6, built with the workspace release profile and no
 wasm-opt, measured 940,335 bytes on 2026-11-05, against 75 bytes for an empty
-`cdylib` at the same profile. That is what a decode worker pays when a later
-story links `ocelli-codec` into a wasm module. Neither `ocelli-wasm` nor
-`ocelli-native` reaches `ocelli-codec`, so both shipped size budgets are
-unchanged by this family. If that link happens, `alloc-stdlib` enters the
-closure and ships no licence file, so F-220's generator would need a pinned
-text in `ci/notices/sources.toml`. Every other crate that closure adds carries
-a licence file or an allow-listed declaration.
+`cdylib` at the same profile. F-202 linked `ocelli-codec` into the decode
+module through the `decode-worker` features, so that module carries
+`jxl-oxide`, `ritk-codecs` and `alloc-stdlib`, each named in
+`scripts/decode_graph_check.py`'s pinned package set. The render module and
+`ocelli-native` still do not reach `ocelli-codec`.
 
 ## Known does not mean available
 
