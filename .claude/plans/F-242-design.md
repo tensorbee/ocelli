@@ -434,8 +434,8 @@ the size, has changed the plain build.
 ## Carried to S49, 2026-11-23
 
 The operator closed S48 with the ready set and carried F-242. The decoder,
-both native and browser playback, the lazy MPEG-2 module and MONOCHROME2 are
-integrated and reviewed slice by slice. The S48 whole-sprint review found
+both native and browser playback, the lazy MPEG-2 module and MONOCHROME2 in
+the codec and wasm session are integrated and reviewed slice by slice. The S48 whole-sprint review found
 the story incomplete. These remain.
 
 - **AC9, not run.** The corpus audit's independent decode compares ffmpeg
@@ -459,3 +459,8 @@ the story incomplete. These remain.
 - The last fix rounds of the lazy module and its MONOCHROME2 slice were
   verified by mutation and by the browser suite, not by a further clean
   review pass, so S49 opens with that review.
+- **The folder viewer does not paint a MONOCHROME2 MPEG-2 file**, found by
+  `.claude/reviews/F-242-s49-lazy-mono-pass-1.md` D1. The page refuses a
+  video reply whose channel count is not 3 and then requires 1 for a
+  monochrome row, so no reply passes both, while the local route sends 1.
+  This is plan item 5 and the page clause of AC7.

@@ -1,0 +1,1021 @@
+# F-284, Annotation eraser, sculptor and visible undo and redo in the showcase
+
+**Status**: draft
+**Epic ref**: E38.72
+**Sprint**: S49
+**Estimate**: 3w
+
+Extracted from F-263 phase 3. The operator split F-263 on 2026-11-14, and the
+split's phase 3 scope and acceptance rows are retained in
+`.claude/plans/F-263-design.md` until this dedicated design replaces them. The
+source extract is `.claude/scratch/S49-design-extracts/F-284-from-F-263.md`
+(185 lines). Rows carried from that extract keep their wording and are
+renumbered, and each row names the F-263 row it came from. The extract's
+`page.html` line citations were written against the tree before F-263 phase 1
+landed, with F-283 still pending (`docs/sprints/BACKLOG.md:453`,
+`docs/sprints/CURRENT_SPRINT.md:17`), so every line number in this plan is
+re-measured against the current tree and the changed numbers are named where
+they differ.
+
+## Normative source, transcribed
+
+The HLD names none of the three controls. What it does say, quoted.
+
+Decision D13, `docs/hld/11-decision-log.md:34`:
+
+> | D13 | The annotation type is a DICOM SR content tree | An internal model with SR adapters | Every measurement is interoperable by construction |
+
+Parity surface, `docs/hld/B-parity-surface.md:25`:
+
+> | Tool classes | ~63 | 26 annotation, 12 segmentation, 25 manipulation and utility |
+
+The surface's own header, `docs/hld/B-parity-surface.md:20`:
+
+> Measured from cornerstone3D v5.8.9 source. The accompanying backlog maps each of these to the story that covers it.
+
+The surface does not name AnnotationEraserTool, SculptorTool or a history memo
+as individual rows. The installed reference is 5.8.2, measured at
+`tools/oracle/node_modules/@cornerstonejs/tools/package.json:3` and
+`tools/oracle/node_modules/@cornerstonejs/core/package.json:3`.
+
+Tier C, deviation D-07, `docs/hld/DEVIATIONS.md:24`:
+
+> A third tier, **C, CPU**. The resolved tier may be `Cpu`, and every tier-gated feature declares its CPU answer
+
+And `docs/hld/DEVIATIONS.md:94`:
+
+> **What tier C claims.** A stack viewport renders, windows, scrolls and measures on the CPU.
+
+The F-095 provider contract, `docs/lld/public-api.md:375`, quoted:
+
+> F-095 adds `createAnnotationState`, `putAnnotation`, `annotationsForFrame`, `undoAnnotation` and `redoAnnotation` in `packages/core`. A record holds an id, a frame-of-reference UID and a content tree that has already passed `contentTree`. A blank id, a blank UID, or a refused tree returns nothing and does not write the previous state. Records for one UID come back in insertion order. Undo moves one successful put back. The first state has no undo. Redo restores that put. A new put drops the redo states. The module does not measure.
+
+The F-093 sculpt module contract, `docs/lld/public-api.md:371`, quoted:
+
+> F-093 adds `sculptVertex`, `eraseNearest` and `mipIndex` in `packages/core`. A polygon needs at least three points. The selected vertex moves by the raw pixel delta and the other points are copied. The caller list is not written. The nearest mark inside a positive radius is named. An equal distance keeps the earlier mark. The function does not delete the mark. The MIP index is the earlier maximum of the finite samples. One non-finite sample refuses the call. The module does not edit an annotation and it does not read a pixel.
+
+The page-facing immutability sentence, `examples/folder-viewer/src/use.html:977`:
+
+> Annotation state is immutable. Each call returns a new state or <code>null</code> for a refusal, and undo and redo are stacks on that state.
+
+The tier answer F-263 phase 1 declared and this story repeats,
+`docs/lld/feature-availability.md:207`:
+
+> F-263 phase 1's measurement controls declare the same answer in every tier.
+
+Cornerstone 5.8.2, the parity reference, read and cited:
+
+- The eraser deletes every annotation of every tool whose
+  `isPointNearTool(element, annotation, currentPoints.canvas, 10,
+  interactionType)` accepts, then records a deleting memo per annotation
+  through `AnnotationTool.createAnnotationMemo(element, annotation, {
+  deleting: true })`, `tools/oracle/node_modules/@cornerstonejs/tools/dist/esm/tools/AnnotationEraserTool.js:38`
+  and `:46`, and each memo ends in an ungrouped `DefaultHistoryMemo.push`,
+  `tools/oracle/node_modules/@cornerstonejs/tools/dist/esm/tools/base/AnnotationTool.js:299`,
+  so one click that removes two annotations is two undo steps in 5.8.2.
+  Its tool name is `'Eraser'`, same eraser file `:55`.
+- The sculptor is configured `minSpacing: 1` and
+  `referencedToolNames: ['PlanarFreehandROI',
+  'PlanarFreehandContourSegmentationTool']`,
+  `tools/oracle/node_modules/@cornerstonejs/tools/dist/esm/tools/SculptorTool.js:20-24`,
+  so the reference sculpts no spline and no livewire. Its inserted points
+  are arc samples on the cursor circle at an angular step of 0.25 rad, same
+  file `:229-233` (`count = Math.ceil(Math.abs(a0 - ae) / 0.25)`), and its
+  `minSpacing` only feeds `getMaxSpacing`
+  (`tools/oracle/node_modules/@cornerstonejs/tools/dist/esm/tools/SculptorTool/CircleSculptCursor.js:39-40`,
+  called at `SculptorTool.js:107`) whose stored value is never read,
+  because `interpolatePointsWithinMaxSpacing` (`SculptorTool.js:310`) has
+  no caller. The cursor radius defaults to
+  `Math.min(element.clientWidth, element.clientHeight) / 24`
+  (`CircleSculptCursor.js:25-26`) and shrinks to the pointer-to-contour
+  distance near the contour (`:31-37`). Its tool name is `'SculptorTool'`,
+  `SculptorTool.js:486`.
+- The history memo is a ring of default size 50,
+  `tools/oracle/node_modules/@cornerstonejs/core/dist/esm/utilities/historyMemo/index.js:8`
+  (`constructor(label = 'Tools', size = 50)`). A push clears redo,
+  same file `:125` (`this.redoAvailable = 0`). `undo()` and `redo()` on
+  `BaseTool` delegate to it,
+  `tools/oracle/node_modules/@cornerstonejs/tools/dist/esm/tools/base/BaseTool.js:236-241`.
+
+The PS3.16 basis for the private coding scheme is carried from F-263's D6
+(`.claude/plans/F-263-design.md:104-109`, retained in the extract at lines
+44-51): TID 1410 and TID 1501 are Type Extensible, so additional CONTAINS
+items beyond the template rows are permitted, and a private coding scheme
+whose designator begins with 99 is permitted. D6 is quoted in Scope below.
+
+## What the specification does not cover
+
+The HLD is thin on viewer features and says nothing about any of the
+following. Each decision below is this plan's or F-263's, not the
+specification's.
+
+- No eraser exists in the HLD. The 10 client-pixel radius and the per-kind
+  near geometry (point, segment, rect edge, polygon path, analytic ellipse)
+  are F-263 phase 3 scope, extract lines 6-15, matching the reference's
+  literal `10` at `AnnotationEraserTool.js:38`. One erase gesture is one
+  undo step (lead ruling on the eraser grouping). This is a stated
+  departure from cornerstone 3D 5.8.2, which pushes one ungrouped memo per
+  removed annotation (`AnnotationTool.js:299`), so one click there that
+  removes two annotations is two undo steps. One step is taken because the
+  showcase's eraser is a single corrective gesture and the showcase's undo
+  reads as one action per gesture.
+- No sculptor exists in the HLD. The cursor-circle push and the
+  single-undo-step edit are F-263 phase 3 scope, extract lines 16-22. The
+  push keeps the reference's 0.25 rad arc-sample step as its insertion
+  rule (`SculptorTool.js:229-233`) and adds a `minSpacing = 1` drop
+  filter, which is this plan's own decision: 5.8.2 never reads a spacing
+  floor, and the floor is taken so a push has a stated density floor. The
+  cursor radius follows the reference's rule, the smaller of the element's
+  client width and height over 24 (`CircleSculptCursor.js:25-26`), shrinking near
+  the contour as the reference's `updateToolSize` does (`:31-37`).
+  Sculpting splines and livewires goes past the reference's
+  `referencedToolNames` (`SculptorTool.js:21-24`), per the lead ruling that
+  freehand marks and spline control points are both pushed.
+- No history stack, cap or key binding exists in the HLD. The 50-entry cap
+  is F-263 ruling N13 (`.claude/plans/F-263-design.md:200`, "The history cap
+  of 50 is ruled, not conditional on an answer."), matching the reference's
+  `size = 50` at `historyMemo/index.js:8`. The Ctrl and Cmd key bindings and
+  the guard order are F-263 ruling S4 (`.claude/plans/F-263-design.md:137-139`).
+- The near test and the push live in TypeScript in `packages/core`, beside
+  F-093's `sculptVertex` and `eraseNearest` (`docs/sprints/BACKLOG.md:284`,
+  the F-093 row, done), because no Rust provider exists for page mark
+  geometry (`grep -rnE "pub fn .*(sculpt|erase|distance_to)" crates/*/src`
+  is empty) and the workflow's geometry-fixture row
+  (`.claude/WORKFLOW.md:313`) names `crates/<crate>/tests/` for Rust. The
+  area and length of a pushed contour are still computed once in Rust
+  through the existing `remeasure` (`page.html:10170`).
+- That the undo record carries colour, text size, spline control points,
+  spline type and scale, livewire anchors and the ETDRS centre through
+  locally coded `99OCELLI` items is F-263 decision D6. The saved TID 1500
+  document stays exactly the phase 1 shapes, and page.html:996's sentence
+  "Colour and text size are not saved." stays true for the document.
+- What "visible" undo and redo means in the showcase (on-screen buttons or
+  keyboard only) is not stated anywhere in the tree. Raised under Open
+  questions.
+- The peak bound of P3-AC6 is deliberately not written here. Who measures it
+  and how is under Open questions, per the operator ruling that the bound is
+  fixed from a measurement with an explicit margin, never from arithmetic.
+  The lead ruling on the bound sets the fixpoint: before this story's review
+  loop closes.
+- The F-263 ownership note's instruction to store SCOORD points flat cannot
+  be applied to record trees without widening `contentTree`, because
+  `contentTree` refuses a SCOORD point array whose length is not the
+  graphic's width (`packages/core/src/sr.ts:108-127`, the check at `:118`).
+  Raised under Open questions, settled by lead ruling 3.
+
+## Problem and reproducer
+
+Concrete trigger. Open the folder viewer, draw a length and a freeform
+contour with at least three points. There is no way to erase a single mark by
+clicking near it, no way to push a drawn contour's middle with a drag, and no
+undo for any of it. The Delete key removes only the selected mark
+(`examples/folder-viewer/src/page.html:11399-11404`, `deleteSelected` at
+`:10796`), which needs a prior selection click and removes nothing else.
+
+Expected observation. An eraser control removes every mark whose drawn
+geometry comes within 10 client pixels of the click, in one undo step. A
+sculptor control pushes the nearest freehand or spline mark within
+the cursor radius. Ctrl+Z steps the marks back through every committed
+change, Ctrl+Shift+Z steps forward, and the history is capped at 50.
+
+Current behavior. `grep -n "undo\|history\|erase\|sculpt"` over
+`examples/folder-viewer/src/page.html` finds no control of any of the three
+kinds. The only hit is a comment at `:7615` about flipping a waveform. The
+page's marks live in the `notes` Map (`:1506`) with per-image keys from
+`noteKey` (`:5665-5668`), appended by `addNote` (`:10130`), removed whole by
+`deleteSelected` (`:10796`), and re-measured by `remeasure` (`:10170`). The
+F-095 store exists in `packages/core` and is exported
+(`packages/core/src/index.ts:244-250`) but the page imports nothing from it.
+
+Source identity. This is a story because the eraser, sculptor and visible
+undo are named deliverables of the one-viewer showcase
+(`docs/sprints/BACKLOG.md:454`: "Annotation eraser, sculptor and visible undo
+and redo in the showcase", 3w, depends on F-263 and F-095) and because
+`examples/folder-viewer/src/more.html:155` already promises them by name:
+"the eraser, the sculptor and visible undo still need controls".
+
+## Scope, API and compatibility
+
+### In scope
+
+Carried from the extract's phase 3 scope (lines 4-88), with the extract's
+stale line numbers re-measured.
+
+1. **Annotation eraser** (new button id `tool-eraser`, a `DRAW` kind).
+   Click: every mark whose drawn geometry comes within 10 client CSS
+   pixels of the click is removed in one undo step (lead ruling on the
+   eraser grouping, a departure from 5.8.2 named under "What the
+   specification does not cover"). Client CSS px is the radius unit
+   everywhere in this plan. The press is routed twice: in `onPointerDown`
+   (`page.html:8994`) before the generic `drag` it would otherwise start
+   (`:9019-9023`), and in `bindShape`'s pointerdown (`page.html:10577`),
+   which hands an eraser press to the erase path before the select-and-move
+   it would otherwise start (`:10621`). The `onPointerDown` route is what
+   makes a press between the mark's six screen pixel hit stroke
+   (`page.html:10583-10586`) and the 10 px radius erase: the mark's band is
+   6 px, so a press 8 client px from the edge is off the band and on neither
+   route but the eraser's. The near test is per kind geometry, measured in client space
+   through `imageToClient` (`page.html:9685-9696`), which rotates by
+   `vp.rotation` (`:9692-9694`): the page maps each mark's image-space
+   geometry through `imageToClient` before the near test, so under the
+   rotation drag the sibling F-283 adds (`F-283-design.md:68`, `:89`) the
+   rect's four corners, the ellipse's two axis endpoints and the polygon
+   path arrive as mapped client-space points and two client points under a
+   non-quadrant rotation are never treated as an axis-aligned rect. The
+   per-kind cases: a point distance for
+   probe and text marks, segment distances for length, arrow, height and
+   the two bidirectional axes, two segments for angle and Cobb, the four
+   edges for a rect, the drawn polygon path for contour, spline and
+   livewire (`shapeTag`, `page.html:10427-10434`, the polygon branch at
+   `:10428`), and the analytic
+   distance to the ellipse outline for circle and ellipse, which draw an
+   SVG ellipse and have no sampled ring (`:10433`). The ETDRS grid's near
+   geometry is its outer circle, the 3 mm ring of the constants at
+   `packages/core/src/marks.ts:41-43`. A mark on another image or frame,
+   not visible, is not erased. The near function lives in
+   `packages/core/src/sculpt.ts` beside `eraseNearest`
+   (`packages/core/src/sculpt.ts:62-96`), which keeps its contract
+   (`docs/lld/public-api.md:371`) and stays unused by this control.
+2. **Sculptor** (new button id `tool-sculpt`, a `DRAW` kind). Drag: the
+   nearest freehand or spline mark within the cursor radius is pushed. The
+   cursor radius follows the reference's rule, the smaller of the
+   element's client width and height over 24
+   (`CircleSculptCursor.js:25-26`), shrinking near the contour as the
+   reference's `updateToolSize` does (`:31-37`), in client CSS px. The
+   contour moves to the cursor circle's edge. The
+   push runs entirely in client CSS px: the page maps the ring's points
+   to client space through `imageToClient` (`page.html:9685-9696`),
+   calls `sculptPush` with the circle's client centre and client radius,
+   and maps the result back through `clientToImage` (`page.html:9667`),
+   so the non-square aspect in both mappings (`:9690-9691` and
+   `:9680-9681`) never turns the client circle into an image ellipse
+   inside the push. The
+   insertion rule: the arc samples of the cursor circle between the
+   contour's entry point and its exit point are inserted at an angular
+   step of 0.25 rad, the reference's sample density
+   (`SculptorTool.js:229-233`, `count = Math.ceil(Math.abs(a0 - ae) /
+   0.25)`), and then any point in the resulting ring closer than
+   `minSpacing = 1` client px to its neighbour is dropped. The
+   `minSpacing` floor is this plan's own addition: 5.8.2 never reads a
+   spacing floor. A spline
+   push moves the spline's control points, which are the note's own
+   `points` (`page.html:9367`), not the evaluated ring, mapped through
+   the same two conversions. The press is routed
+   twice, like the eraser's: in `onPointerDown` (`page.html:8994`) before
+   the generic `drag` it would otherwise start (`:9019-9023`), and in
+   `bindShape`'s pointerdown (`page.html:10577`) before the select-and-move
+   (`:10621`), so a press inside the cursor circle pushes instead of moving
+   the mark. This matters because the circle touches the contour from
+   outside the mark's six screen pixel hit stroke
+   (`page.html:10583-10586`), so most sculptor presses are off the band.
+   The mark is remeasured through the existing `remeasure`
+   (`page.html:10170`) and the edit is one undo step. A drag that starts
+   with no mark within the radius does nothing. The existing grip,
+   `sculptVertex` (`packages/core/src/sculpt.ts:17-56`), stays for single
+   vertex moves.
+3. **Undo and redo.** The page's marks move into the F-095 annotation-state
+   store, one `AnnotationState` for the page, with one record per image
+   (lead ruling on the store model). The record id is the page's `noteKey`
+   for that image, which is non-empty and stable (`noteKey` at
+   `page.html:5665-5668` builds `fileIdentity(image.file) + "\0" +
+   image.frame` from `fileIdentity` at `:5649-5652`), and the record's
+   stored `frameOfReference` is the image's (0020,0052) value when the
+   image has one and the same `noteKey` otherwise (the page already reads
+   `image.info.frameOfReferenceUid` at `:13373`), so `putAnnotation`'s
+   blank-key refusal at `packages/core/src/annotation-state.ts:64-65`
+   never fires for it. The record tree is a CONTAINER root holding one
+   per-mark group as a CONTAINS child per mark (`sr.ts:150` requires a
+   null relationship on the root, `sr.ts:153` a relationship on every
+   child). Grouping is the page's per-image key through `noteKey`, kept by
+   lead ruling 2: the per-image lookup is the record whose id is the
+   `noteKey`, read from the page's own index over `state.records`, not
+   through `annotationsForFrame` (`annotation-state.ts:97-113`), which
+   matches on `frameOfReference` exactly (`:103`) and would group images
+   that share a UID. Every committed change to an image is a
+   `putAnnotation` of that image's whole record, so create, handle move,
+   text edit, text size (`page.html:10917`), spline control point add and
+   delete, recolour, erase, Delete
+   (`page.html:11399-11404`), Remove (button `:1024`, listener `:4311`)
+   and sculpt each push exactly one history entry. No spline type control
+   is added: the page sets a spline's type once at creation
+   (`page.html:9367`) and no code changes a placed spline's type, so no
+   type-change put exists. Load marks
+   (`page.html:4313`) uses a new batch put that commits the records of
+   every image it touches, puts and removals together, as one history
+   entry, and a new
+   `removeAnnotation` drops the record of an image whose last mark goes,
+   also one entry, so no empty record is ever put. The batch needs the
+   removals because Load marks filters `!note.report ||
+   !replaced.has(note.report)` on every image's list (`page.html:11267`),
+   so a successor report whose marks sit on image B empties image A. The
+   store clears redo on any of them
+   (`annotation-state.ts:93`, `redo: []`). The history is capped at 50,
+   the oldest dropped (N13), matching the reference's HistoryMemo
+   (`historyMemo/index.js:8`). The `notes` Map (`page.html:1506`) stays as
+   the derived view the ink reads (`:10569`), rebuilt only on a put, an
+   undo or a redo, so the store is read only on those commits and no
+   per-redraw copy happens. A rebuild replaces only the notes whose record
+   or per-mark group changed by identity: the other marks keep their
+   runtime fields (`result`, `pending`, `revision` and `error`,
+   `page.html:10172-10175`) and are not re-measured, and the image a
+   rebuilt note needs, because `remeasure` requires the image object
+   (`page.html:10170-10171`), is found through a `noteKey` index over
+   `allImages()` like the page's own `byKey` map (`page.html:11259`). Undo
+   and redo restore the record list, rebuild
+   the notes from the trees through the extended `groupToMark`
+   (`examples/folder-viewer/src/mark-documents.mjs:587`), give each
+   rebuilt note its `revision` from a page-wide monotonic counter that
+   never resets (lead ruling for pass 2 on revisions), so a rebuilt note
+   can never match a reply addressed to an earlier shape, including when
+   no live note exists to carry a revision from, because an erase or a
+   Delete aborts only the video requests (`cancelVideoMeasurement`,
+   `page.html:10801`) and a still-image reply stays in flight
+   (`remeasure` bumps `note.revision` at
+   `page.html:10172`, a reply is kept only while its note's revision
+   equals the one it was asked under, the `current` gate at `:10188` and
+   the drop at `:10192`), and re-measure through
+   the existing `remeasure`. Undo and redo mark the study changed through
+   `markStudyChanged` (`page.html:11221`). Load marks' key images
+   (`page.html:11305`) and session document memory (`rememberReport`,
+   `:11307`, with `stableTracking` at `:11275` and `sessionReplaced` at
+   `:11262`) are outside the history: an undo after a Load marks restores
+   the marks but not the key-image list or the session memory, which is
+   chosen here, not incidental. Both modules a store commit depends on
+   load once at folder open: `@ocelli/core` through `loadLibrary`
+   (`page.html:8700`) and `mark-documents.mjs` through `loadMarksModule`
+   (`page.html:11048`), each a dynamic import that resolves to null when
+   its build is absent (`:8703-8704` and `:11050-11054`). Until both
+   resolve, a commit keeps today's behaviour: the mark draws and measures
+   through `addNote` (`page.html:10130-10152`), which needs neither
+   module, and the put is skipped, so the commit is not in history (lead
+   ruling for pass 2 on the absent build). When the build is absent,
+   marks still draw and undo, redo, the eraser and the sculptor report
+   unavailable with named sentences added to the page's sentences dict
+   (`page.html:1225`), beside the existing `LIBRARY_MISSING`
+   (`page.html:1288`) and the save and read sentences (`:1292-1293`).
+   Opening a folder resets the store: `readFolder` (`page.html:5169`)
+   replaces the store with a fresh `createAnnotationState()` at the same
+   point it clears `notes` (`page.html:5175`, under the comment at
+   `:5173`), so history never crosses a folder open, and `readFolder`'s
+   own `keyImages.clear()` (`page.html:5177`) matches the key images
+   being outside history. Save marks (`page.html:4312`) is a commit
+   without a history entry: after the document is written, each saved
+   mark's record gains the `REPORT` UIDREF item and the view's saved
+   notes take the saved `froundPoints` values, both through a
+   non-history refresh, because the save path mutates the notes outside
+   any put today (`page.html:11207-11208`) and a later load removes a
+   note only when its `report` is in the replaced set
+   (`page.html:11267`), so a rebuilt note without `report` would make
+   the saved mark appear twice.
+   A refused change pushes
+   nothing. The key branch for undo and redo follows the page's existing
+   platform rule for the modifier, Ctrl on Windows and Linux and Cmd on
+   macOS (`page.html:10588-10593`, the spline chord's own rule), and sits
+   after the modal and
+   `typingTarget` guards (`page.html:11384` and `:11385`) and before the
+   modifier guard (`:11386`) (F-263 S4, whose numbers 6851-6853 are
+   superseded by these). The branch and the on-screen undo and redo
+   buttons (new ids `undo-button` and `redo-button`, beside the marks
+   buttons `page.html:998-999`, lead ruling 4) do nothing while a modal,
+   a draft, a note input or an in-flight handle move or drag is open.
+4. **The undo record carries every page kind with nothing lost** (F-263 D6).
+   Each image's record tree is a CONTAINER root holding one group per mark
+   (lead ruling on the store model). The record builder writes every
+   kind's group itself, in drawn order and at full double precision, with
+   no NUM read from `mark.result` (lead ruling for pass 2 on the record
+   builder). It reuses only `markToGroup`'s concept codes and tracking
+   items (`mark-documents.mjs:360-363`). Building a record group through
+   `markToGroup` is rejected because `pair()` applies `fround`
+   (`mark-documents.mjs:149-151`) and every `markToGroup` graphic goes
+   through it (`:161-162`, `:171`, `:180`), a rect is written as its min
+   and max corners (`:164-171`) and an ellipse as its axis endpoints
+   (`:173-180`), so a rect drawn bottom right to top left does not come
+   back as drawn (`markOf` reads it back normalised at `:538-539`), the
+   contour, spline and livewire graphic is closed by appending the first
+   point (`:161-162`), and the length, Cobb and circle groups' NUMs read
+   `mark.result` (`lengthNumber` at `:221-222`, `cobbNumber` at
+   `:234-235`, `circleNumbers` at `:318-319`), so those groups change
+   shape with the reply. Only the save path calls `markToGroup`
+   (`mark-documents.mjs:357`). The kinds `markToGroup` refuses for the
+   document name the same gaps this builder closes: angle and ETDRS are
+   not in `SAVED_KINDS`
+   (`mark-documents.mjs:25-39`, the gate at `:358`), and a bidirectional
+   is refused before its `/measure` reply lands and on any uncalibrated
+   image (`:386-397`). The builder also omits
+   the IMAGE child when the image has no SOP Instance UID: `markImage`
+   (`page.html:11065-11070`) passes `sopInstance: info.sopInstanceUid ||
+   ""` to `imageItem` (`mark-documents.mjs:202`) and
+   `contentTree` refuses an IMAGE item whose `sopInstance` is empty
+   (`packages/core/src/sr.ts:202-206`), so without the omission AC5's
+   no-UID mark would be refused inside `putAnnotation`. The private coding
+   scheme is `99OCELLI`. TID 1410 and TID 1501 are both Type
+   Extensible, so additional CONTAINS items beyond the template rows are
+   permitted, and the locally coded items are:
+   - a CODE item (99OCELLI, `KIND`, the page kind name) on every group, so
+     angle, ETDRS, spline and livewire records name their kind and the
+     rebuild needs no inference from the graphic or the NUMs. The tracking
+     text wins when the two disagree: the rebuild reads the kind from the
+     tracking text (`mark-documents.mjs:597`), which the save path writes
+     at `:360`, so the KIND item is carried for readers of the tree alone
+     and the two never disagree by construction,
+   - a TEXT item (99OCELLI, `COLOUR`) carrying the mark's colour,
+   - a NUM item (99OCELLI, `TEXT SIZE`) carrying the text size in the unit
+     "1",
+   - for a spline, a SCOORD POLYLINE item (99OCELLI, `SPLINE CONTROL POINTS`)
+     holding the control points, a CODE item (99OCELLI, `SPLINE TYPE`)
+     holding the spline's stored type token (`page.html:9367`, built by
+     `splineTypeToken` at `page.html:9379`), and a NUM item (99OCELLI,
+     `SPLINE SCALE`). The rebuild parses both the type and the Cardinal's
+     scale from the stored token, whose Cardinal form carries the scale in
+     the token string (`page.html:9384`),
+   - for a livewire, a SCOORD POLYLINE item (99OCELLI, `LIVEWIRE ANCHORS`)
+     holding the anchors,
+   - for a mark the save path has written to a document, a UIDREF item
+     (99OCELLI, `REPORT`) carrying the saved document's SOP Instance UID
+     (`page.html:11208`), written by Save marks' non-history refresh, so
+     the rebuild restores `note.report` and Load marks' replacement filter
+     (`page.html:11267`) keeps working,
+   - for an angle, the three points (first arm end, vertex, second arm end)
+     as the group's own POLYLINE graphic until F-263's OQ1 (the plain
+     angle's measurement code, `.claude/plans/F-263-design.md:1756`) is
+     answered, so the record is complete without a NUM. The extract's
+     "four arm points" is corrected by re-measurement: the page's angle
+     note holds three points (`page.html:9645-9648`, the vertex label at
+     `:10536`),
+   - for an ETDRS grid, the centre as a POINT graphic, the radii being the
+     fixed constants `packages/core/src/marks.ts:41-43` holds (0.5, 1.5 and
+     3 mm, re-measured on the current tree). The rebuild recomputes the
+     note's `marks` and `laterality` through `core.etdrsMarks`
+     (`page.html:9467`) from the record's centre, the image's calibration
+     row spacing (`facts.calibrationRow`, `page.html:9451`) and the stored
+     laterality, since the record holds the centre only and the note
+     carries the computed `marks` (`page.html:9476-9477`). A refusal
+     there (`!built.ok`, `page.html:9468-9470`) leaves the record in the
+     store and reports the named sentence.
+   The record builder writes the drawn points at full double precision, in
+   drawn order, not through `pair()`'s `fround` (`mark-documents.mjs:149-151`),
+   so a restored mark is the drawn one exactly (lead ruling on precision).
+   The written document does not carry these items: the save path alone
+   calls `markToGroup` (`mark-documents.mjs:357`), which builds the bare
+   standard group, so Save marks writes exactly the shapes phase 1
+   delivered. The rebuild path reads the record's tree through the extended
+   `groupToMark`, which needs no image reference and no SOP Instance UID, so
+   a mark on an image without either still round-trips.
+5. **Phase 3 files.** `packages/core/src/sculpt.ts` and its test,
+   `packages/core/src/annotation-state.ts` and its test (the cap and the
+   sharing), the record builder beside the converters in
+   `examples/folder-viewer/src/mark-documents.mjs`, `page.html` for the two
+   controls, the undo wiring and the sentences, the new browser suite, and
+   `bin/ocelli.sh`.
+6. **Dependencies and verification.** Depends on the F-095 store's exports at
+   `packages/core/src/index.ts:244-250` (re-measured, the extract said 246 to
+   250), and on phase 1's kinds for the record builders. The merge points of
+   F-263's S7 apply to `onKey` and `renderInk`, re-measured at
+   `page.html:11331` and `:10326`, with `pointReadout` at `:9699`.
+
+### Explicit non-goals
+
+Carried from the extract's non-goals (lines 92-106).
+
+- No segmentation tool class control: F-251 and F-264.
+- No crosshair, reference cursor or MIP jump, no trackball, volume rotate,
+  orientation controller or volume cropping.
+- No ultrasound directional, pleura B-line or video redaction control.
+- No change to the remote route's own behaviour: while `vp.remoteDisplayed`
+  is true (`page.html:1986-1990`) every new control refuses with a named
+  sentence on `#remote-state`, beside F-202's existing refusal set. No new
+  wasm export, no pixel across the boundary, no second viewer page.
+- No tolerance change and no new deviation.
+- No spline type control: the page sets a spline's type once at creation
+  (`page.html:9367`) and no listener changes a placed spline's type, so
+  the extract's P3-AC5 trigger (extract line 133, "a spline whose type is
+  changed to BSpline") is reworded to two drawn splines (lead ruling for
+  pass 2 on the spline type).
+- The saved TID 1500 document format does not gain the locally coded items.
+
+### Proposed new public surface
+
+All names below are proposals for functions that do not exist yet, stated so
+the reviewer can check them as new. Everything else named in this plan is
+measured in the tree.
+
+- `packages/core/src/sculpt.ts` gains one exported near test, proposed name
+  `markNearGeometry(points, kind, x, y, radius)`, returning a boolean or
+  null on the same refusal style as `eraseNearest`
+  (`packages/core/src/sculpt.ts:62-96`): non-finite inputs and a
+  non-positive radius refuse. The `points` are the mark's client-space
+  points the page mapped through `imageToClient`, so the signature needs
+  no viewport, no rotation and no aspect input.
+- `packages/core/src/sculpt.ts` gains one exported push, proposed name
+  `sculptPush(points, x, y, radius, minSpacing)`, returning the new point
+  list or null, with `minSpacing = 1` the caller-supplied floor. Every
+  argument is client CSS px: `points` is the ring mapped to client space,
+  `x` and `y` the circle's client centre and `radius` its client radius,
+  so no conversion happens inside the function.
+- `packages/core/src/annotation-state.ts` gains the cap as a module constant,
+  proposed name `ANNOTATION_HISTORY_CAP = 50`, applied inside `putAnnotation`,
+  `undoAnnotation` and `redoAnnotation`, a proposed `removeAnnotation(state,
+  id)` for an image whose last mark goes, and a proposed batch put,
+  proposed name `putAnnotations(state, puts, removedIds)`, that commits
+  several images' record puts and record removals together as one history
+  entry (lead ruling on the store model), because a Load marks can empty
+  an image while it fills another (`page.html:11267`).
+- `examples/folder-viewer/src/mark-documents.mjs` gains the record builder and
+  the extended `groupToMark`, both exported, beside `markToGroup` (`:357`) and
+  `groupToMark` (`:587`).
+
+### Compatibility
+
+All existing local routes, suites and sentences are untouched. `DRAW` and
+`TOOLS` grow (`page.html:1130` and `:1180`), so every loop over `TOOLS`, for
+example `syncToolButtons` (`page.html:5097`), picks the new buttons up by id,
+and the page pins in `examples/folder-viewer/tests/preview.rs` that name tool
+sentences (`:339-348`) gain the new sentences by name in the same change,
+including the undo and redo buttons' entries. The
+keys of existing controls do not move. The saved document format does not
+change, and the bidirectional group is a shape the existing
+`readTid1500Groups` already decodes (imported at `mark-documents.mjs:19`).
+The page's sentence at `page.html:996` that colour and text size are not
+saved stays true, because the local items ride the record only.
+
+## Consumer and provider map
+
+| Consumer / entry point | Concrete provider | Caller context / policy | Observable output |
+|------------------------|-------------------|-------------------------|-------------------|
+| Eraser click in `page.html` | New near function in `packages/core/src/sculpt.ts` beside `eraseNearest` | Client-space coordinates from `imageToClient` (`page.html:9685`), radius 10 client CSS px, press routed in `onPointerDown` (`page.html:8994`) and in `bindShape` (`page.html:10577`) | Mark ids to remove, in one undo step |
+| Sculptor drag in `page.html` | New push in `packages/core/src/sculpt.ts`, `sculptVertex` (`sculpt.ts:17-56`) unchanged for single vertices | `minSpacing = 1`, this plan's floor, cursor radius per `CircleSculptCursor.js:25-26` and `:31-37`, a spline push moves control points, press routed in `onPointerDown` (`page.html:8994`) and in `bindShape` (`page.html:10577`) | New point list, then `remeasure` (`page.html:10170`) |
+| Page mark writes (create, move, text edit, text size, spline control point add and delete, erase, Delete, Remove, recolour, sculpt) | `putAnnotation` (`annotation-state.ts:58-94`) via the record builder in `mark-documents.mjs` | One record per image, one put per committed change, record id per Scope item 3, tree a CONTAINER root of per-mark groups the record builder writes itself, reusing only `markToGroup`'s concept codes and tracking items (`mark-documents.mjs:360-363`), plus the `99OCELLI` items | The store's new state, redo cleared (`annotation-state.ts:93`) |
+| Load marks over several images (`page.html:4313`) | `readTid1500Groups`, the extended `groupToMark`, then the batch put `putAnnotations(state, puts, removedIds)` covering the puts and the removals of every emptied image (`page.html:11267`) together | All touched records committed as one history entry, puts and removals alike | The store's new state, one undo step for the whole load |
+| Undo and redo keys in `onKey` (`page.html:11331`) and the `undo-button` / `redo-button` clicks | `undoAnnotation` and `redoAnnotation` (`annotation-state.ts:116-175`) | Branch between the guards at `page.html:11384-11385` and the modifier guard at `:11386`, platform rule per `:10588-10593`, refused while a move or drag is live | Rebuilt marks through the extended `groupToMark`, revision from the page-wide counter, re-measured, study marked changed (`page.html:11221`) |
+| Per-image mark lists for drawing | The `notes` Map (`page.html:1506`), the derived view rebuilt from the store on a put, undo or redo, only the changed image's notes rebuilt and re-measured | The ink reads the notes (`page.html:10569`), the store is read only on those commits | Marks for the displayed image, no per-redraw copy |
+| Save marks (`page.html:4312`) | `markToGroup` (`mark-documents.mjs:357`, the save path's own caller) and `writeTid1500Groups`, then a non-history record refresh | The document shapes are unchanged from phase 1, no local items written to the document. After the download starts, each saved mark's record gains a `99OCELLI` UIDREF item (`REPORT`) carrying `report.reference.sopInstance` (`page.html:11208`) and the view's saved notes take the saved `froundPoints` values (`page.html:11207`), with no history entry and the store's drawn points staying full doubles | The TID 1500 document, unchanged shapes, and records whose rebuild keeps `note.report`, so a later load does not duplicate a mark |
+| Existing browser suites | Unchanged providers | SH-AC3 | Pass with local expectations unchanged |
+
+Units, rounding, selection and conversion stay owned where they are today:
+the pixel arithmetic stays once in Rust and none of these controls reads a
+pixel, selection stays the page's `selected` id (`:10796` uses it), and the
+per-kind geometry conversion stays in `imageToClient`.
+
+## State transitions and invariants
+
+| Entry point / starting state | Input or event | Resulting state and output | Refusal and preserved state |
+|------------------------------|----------------|----------------------------|-----------------------------|
+| Eraser active, marks on the displayed image | Click within 10 client px of drawn geometry | Those marks removed, one history entry, ink redrawn | No mark near: no entry, nothing changes |
+| Sculptor active, a mark within the cursor radius | Drag | Points pushed to the cursor circle's edge, the stated insertion rule applied (0.25 rad arc samples, then the minSpacing drop), one history entry, remeasured | No mark within the radius: the drag does nothing, no entry |
+| Any tool, marks present | Ctrl+Z or Cmd+Z, per the platform rule `page.html:10588-10593` | Records restored to the previous list, marks rebuilt and re-measured, study marked changed | Empty undo stack: nothing happens, no error surface |
+| Undone at least once | Ctrl+Shift+Z or Cmd+Shift+Z, per the platform rule | The undone put is re-applied, study marked changed | Empty redo stack: nothing happens |
+| Handle move or drag in flight | Ctrl+Z or the undo button | Refused, no entry, the live gesture finishes on its own notes | Not applicable |
+| Undo or redo button, empty stack | Click | The button is disabled (lead ruling 4), nothing happens | Not applicable |
+| Modal, draft or note input open | Ctrl+Z, or the undo or redo button | The guards at `page.html:11384-11385` return first, the branch and the buttons never run | Not applicable |
+| Undo while a `/measure` reply is in flight | Ctrl+Z | The rebuilt note's revision comes from the page-wide counter that never resets, the late reply is dropped, the restored mark shows its own measurement | Not applicable |
+| Library build absent or not yet resolved | Draw a mark | The mark draws and measures through today's `addNote` path (`page.html:10130-10152`), the put is skipped and the commit is not in history, undo, redo, the eraser and the sculptor report their named unavailable sentence | Marks keep today's behaviour |
+| A folder opens (`readFolder`, `page.html:5169`) | Folder read completes | `notes` cleared (`page.html:5175`) and the store replaced with a fresh `createAnnotationState()`, so no history crosses the folder open | Not applicable |
+| Save marks completed (`page.html:4312`) | Download started | Each saved mark's record gains the `REPORT` UIDREF item and the view's saved notes take the saved fround points, with no history entry | Not applicable |
+| Any state | A new committed put, or a batch put | Redo discarded (`annotation-state.ts:93`), and only the changed image's notes are rebuilt and re-measured | Refused put (`annotation-state.ts:64-71`): state unchanged, no entry |
+| 50 history entries | One more committed put | The oldest entry is dropped, depth stays 50 | Not applicable |
+| Load marks placing marks on several images | `putAnnotations(state, puts, removedIds)` batch put | All touched records committed, puts and removals alike, one history entry | Not applicable |
+| `vp.remoteDisplayed` true (`page.html:1986-1990`) | Any new control, including the undo and redo buttons | Named refusal on `#remote-state` | Local image and marks unchanged |
+| Image without (0020,0052) | Mark committed | Record id and stored frame of reference both the page's `noteKey` | No refusal: the key is non-empty and stable |
+
+Invariant spanning consumers: the store is the only carrier of mark history.
+There is no second store and no sidecar (F-263 D6), and the record list the
+save path reads is the same list the undo path restores.
+
+## Ownership, commit and recovery
+
+| Resource or visible state | Acquired or staged by | Lifetime identity | Observable commit point | Failure and duplicate-operation behavior |
+|---------------------------|-----------------------|-------------------|-------------------------|------------------------------------------|
+| An image's mark record | The tool's completion path, the batch put for Load marks, the non-history Save refresh | The record id (the page's `noteKey`) and its frame of reference, never an address | The `putAnnotation` or `putAnnotations(state, puts, removedIds)` push, the record removal, the non-history Save refresh and the ink redraw | A refused shape, cap or outline writes nothing, a repeat draw re-puts the same record id |
+| A `/measure` reply | The request loop | The record id plus the `revision` ticket | The label text written to the mark and the ink | A stale reply is dropped by the revision rule, the label keeps its last value, and a rebuilt note's revision comes from the page-wide counter that never resets, so an old reply cannot match |
+| The `AnnotationState` history | The page, one global store | The store's identity, not an address | The history entry pushed before the committed change | A cap of 50 drops the oldest, a refused change pushes nothing, redo empties on a new change, and the store is replaced where `readFolder` clears `notes` (`page.html:5175`) |
+| The `@ocelli/core` and `mark-documents.mjs` modules | `loadLibrary` (`page.html:8700`) and `loadMarksModule` (`page.html:11048`), awaited once at folder open | The resolved module references, never an address | Both resolved, or the named unavailable sentence reported | Absent build: marks still draw, a commit before resolution is not in history, undo, redo, the eraser and the sculptor report unavailable |
+| The saved documents | `mark-documents.mjs` | The SOP Instance UID of each written document | The download started | A refused kind is counted and named, nothing partial is written |
+
+Carried from the extract's ownership notes (lines 156-174), with the same
+rows re-measured where they cite lines.
+
+Validation preceding a visible return. Every new control validates its inputs
+before it writes: the eraser's radius before the scan, the sculptor's radius
+and `minSpacing` before the push, the record builder's trees through
+`contentTree` inside `putAnnotation` (`annotation-state.ts:67`). A refused
+request never replaces the last usable mark, label or layer. An identical
+repeat request (a second click at the same point with nothing left near it)
+is a no-op that pushes no entry.
+
+The copy bound. `putAnnotation` today deep-copies the whole record list twice
+and every undo step once per put (`annotation-state.ts:68`, `:80` and
+`:82-88`), and there is no cap in the module. The changed store structurally
+shares unchanged immutable records and copies only the changed record, per
+the extract's ownership note (lines 176-184). Point pairs stay pair objects
+and `contentTree`'s contract is not widened (lead ruling 3, decision D13).
+Peak is measured, not
+estimated. The earlier arithmetic bound in F-263's S11
+(`.claude/plans/F-263-design.md:168-171`) is rejected by that note because it
+omitted the full record-list snapshots and pair-object overhead, so no number
+appears in this plan. Per the lead ruling on the bound, the implementer
+measures the peak on the actual changed store with the scratch
+`node --expose-gc` harness, records the workload, the measured figure and the
+chosen margin in the source beside the store and in a permanent test, and the
+bound is fixed before this story's review loop closes. The harness needs no
+idle host, so it is not part of the end-of-sprint measurement batch.
+
+## Numbered acceptance inventory
+
+Rows AC1 to AC5 carry F-263's P3-AC1 to P3-AC5 with their wording. Row AC6
+carries P3-AC6 with its wording, minus the number it never had, and minus
+its flat-points requirement by lead ruling 3, which keeps the point pairs
+and lets identity sharing carry the bound. Rows SH1 to
+SH5 carry the shared rows SH-AC1 to SH-AC5. AC7 is added for the on-screen
+undo and redo buttons (lead ruling 4). AC8 is added for the library build
+absent (lead ruling for pass 2 on the absent build). AC5's spline trigger
+is reworded from the extract's type change to two drawn splines, and AC3's
+put list drops the type change, both because the page has no type-change
+route (lead ruling for pass 2 on the spline type). Line citations inside
+the wording
+are re-measured on the current tree where the extract's numbers were stale,
+and each replacement is named.
+
+| ID | Trigger and expected behavior | Test / observation | Wrong implementation rejected | Evidence stage / owner |
+|----|-------------------------------|---------------------|-------------------------------|------------------------|
+| AC1 (from P3-AC1) | Eraser: draw a length and a rectangle, press on the rectangle's hit band within 10 client CSS px of its edge but farther than 10 px from the length, the rectangle is removed and the length stands, and one Ctrl+Z restores it with its measured label. A second case draws two marks within 10 px of one click: one click removes both and one Ctrl+Z restores both. A third case has a mark on another image within 10 px of the click's geometry: it is not erased. A fourth case presses 8 client px from the rectangle's edge, outside its six screen pixel hit stroke (`page.html:10583-10586`) and inside the 10 px radius: the rectangle is still erased, because the press routes through `onPointerDown` (`page.html:8994`), not only through `bindShape` | Browser case reading the notes count and the ink before, between and after, plus a unit test on the per-kind near function for the segment, rect-edge and analytic-ellipse cases | A removal keyed on a representative point only, a removal that also takes the farther mark, one undo entry per removed mark (5.8.2's behaviour), a press that moves the mark instead of erasing, routing only in `bindShape`, or an undo that does not restore | Implementation, then integrated browser |
+| AC2 (from P3-AC2) | Sculptor: draw a freeform of 5 points, press inside the cursor radius near its middle vertex: the contour moves to the cursor circle's edge, new points are inserted by the stated rule, the other marks stand, and the measured area is the new contour's. A second case presses so the cursor circle touches the contour from outside its six screen pixel hit stroke (`page.html:10583-10586`): the push still starts, because the press routes through `onPointerDown` (`page.html:8994`), not only through `bindShape`. A spline case pushes a spline's control points with the same gesture on a non-square aspect, and the other marks on the image keep their labels with no new `/measure` request | Browser case reading the points and the new label, including the aspect case and the other marks' labels, plus unit tests on the push at minSpacing 1 with client-space inputs only | Moving every vertex, using the single vertex grip `sculptVertex` (`sculpt.ts:17-56`), inserting points closer than minSpacing 1, a push that inserts no points, a press that starts the mark's move instead of the push, routing only in `bindShape`, a spline push that moves the evaluated ring instead of the control points, or a rebuild that re-measures every mark on the image | Implementation, then integrated browser |
+| AC3 (from P3-AC3) | Undo and redo: draw a length, draw a rectangle, move the length's handle, erase the rectangle. Ctrl+Z twice restores the rectangle and the unmoved handle, Ctrl+Shift+Z once re-applies the handle move. The key branch sits after the modal and `typingTarget` guards at `page.html:11384` and `:11385` and before the modifier guard at `:11386` (the extract's 6851, 6852 and 6853 are superseded by these re-measured lines), and does nothing while a modal, a draft, a note input or an in-flight handle move or drag is open. Delete (`:11399-11404`), Remove (`:4311`), recolour, text size (`:10917`), spline control point add and delete and sculpt each push one entry, Load marks over several images is one entry through the batch put, a load whose successor report empties one image while placing marks on another is also one entry, and a refused change pushes none. An undo while a `/measure` reply is in flight drops the late reply and the restored mark shows its own measurement. A further case draws a length, moves its handle, erases it, undoes and moves it again: the first move's late reply, still in flight because an erase aborts only the video requests (`page.html:10801`), is dropped and the mark shows its own measurement. Opening a second folder leaves Ctrl+Z doing nothing and the undo button disabled. Undoing a Load marks restores the marks while the key-image list (`page.html:11305`) stays | Browser case walking the steps with the records and labels read at each, plus the guard cases, the in-flight-reply case, the folder-open case and the key-image read after the undo | A second store, a redo that re-erases, an entry for a refused change, several entries for one Load marks, the modifier guard swallowing the key, an undo running while a draft is open, history that crosses a folder open, a revision restarted for a note not in the view, or an undo that also reverts the key-image list | Implementation, then integrated browser |
+| AC4 (from P3-AC4) | The history cap: 51 committed changes hold exactly 50 entries, the oldest dropped, and undo from the top walks the newest 50 | Browser case over 51 changes reading the undo depth, plus a unit test on the cap in `annotation-state.test.ts` where no cap exists today (measured, the module has no cap) | An unbounded history or a cap other than 50 | Implementation, then integrated browser |
+| AC5 (from P3-AC5) | The undo record round-trips every page kind with nothing lost: draw an angle, an ETDRS grid, a spline drawn as BSpline and a spline drawn as Cardinal with the spline scale input set to 0.7, each with its control points moved, a livewire with three anchors, a bidirectional read before its `/measure` reply lands, a length read before its reply, a rect drawn from its lower right corner, and a mark on an image with no SOP Instance UID and no (0020,0052), then undo to empty and redo to full. Every kind comes back with its geometry exactly as drawn (full double points, in drawn order, not the `fround` of `pair()` or a normalised rect, `mark-documents.mjs:149-151` and `:538-539`), its colour, its text size, the spline's control points and type and scale, the livewire's anchors and the ETDRS centre, from the records' trees alone. The record id is the `noteKey`, so `putAnnotation`'s blank-key refusal at `annotation-state.ts:64-65` is never reached. A further case saves the marks, undoes, redoes, then loads the saved document over the page: no duplicate mark appears | Browser case walking the kinds, reading the restored marks, plus a unit test on the record builder and the extended `groupToMark` (`mark-documents.mjs:587`) per kind, covering the builder's own path for every kind in drawn order and full doubles | A kind that comes back degraded, a colour or size lost, spline control points lost, geometry that differs from the drawn points at full precision, a normalised rect or an `fround` point, a pre-reply bidirectional or length or a no-UID mark refused so its history entry is skipped, a lost `report`, or a second store or sidecar doing the carrying | Implementation, then integrated browser |
+| AC6 (from P3-AC6) | Structural-sharing store has a measured peak bound on the changed `putAnnotation`, over 50 snapshots of 4000-point rings across several image records, with the margin fixed before this story's review loop closes (lead ruling 1). No bound is written in this plan. The current store deep-copies the whole list and every undo step per put (`annotation-state.ts:68`, `:80`, `:82-88`) and is the baseline | node --expose-gc scratch harness on the actual changed store, the workload, the measured figure and the margin recorded in the source beside the store and in a permanent test, all existing annotation-state tests (`packages/core/src/annotation-state.test.ts`, five cases at `:61`, `:72`, `:81`, `:93`, `:108`) remain green | Deep-copy every unchanged record, mutable alias, or an unmeasured estimate repeated from F-263's S11 | Open evidence, F-284 implementation |
+| AC7 (added, lead ruling 4) | The on-screen undo and redo buttons (`undo-button`, `redo-button`, beside the marks buttons `page.html:998-999`) are each disabled when its stack is empty, enabled after a put or an undo or a redo, undo and redo like the keys, and do nothing while a modal, a draft, a note input or an in-flight handle move or drag is open | Browser case over the empty and non-empty stacks reading each button's disabled state, plus a press during an open draft and a press during a live drag | A button that stays enabled on an empty stack, or a button that undoes into an open draft or a live drag | Implementation, then integrated browser |
+| AC8 (added, lead ruling for pass 2 on the absent build) | Without the library build, where `loadLibrary` (`page.html:8700`) and `loadMarksModule` (`page.html:11048`) each resolve to null (`:8703-8704` and `:11050-11054`): a drawn length still draws and measures through today's `addNote` path (`page.html:10130-10152`), and Ctrl+Z, the undo and redo buttons, an eraser click and a sculptor drag each report their named unavailable sentence and change nothing. A commit made before both modules resolve is not in history, which this plan states | Browser case with the build absent: the drawn mark, the key press, both buttons, the eraser and the sculptor, each read for the named sentence and the unchanged notes | A mark refused or failing to draw without the build, undo, redo, the eraser or the sculptor acting without a named sentence, or the absent build stated nowhere | Implementation, then integrated browser |
+| SH1 (from SH-AC1) | The remote frame refuses every new control by name on `#remote-state` while `vp.remoteDisplayed` is true (`page.html:1986-1990`), including the undo and redo buttons, and the local image and marks are unchanged | Browser case displaying the remote synthetic instance and triggering each new control, buttons included | A control that draws over the remote canvas, or a refusal that clears the local marks | Integrated browser, after F-202 lands |
+| SH2 (from SH-AC2) | No new control opens a device or changes the drawn pipeline: the drawn grey bytes of the synthetic image are identical before and after each new control's placement and removal, and `grep -c "requestAdapter" page.html` stays 0 | The existing readout and aspect browser cases re-run unchanged, plus the grep | A control that re-renders the image through a second path, or a device request from the page | Integrated browser |
+| SH3 (from SH-AC3) | Every existing viewer-browser suite passes with its local expectations unchanged, and this story's suite is registered in `bin/ocelli.sh` under `viewer-browser` beside the others (the gate's suite list is at `bin/ocelli.sh:70`) | `bin/ocelli.sh gate viewer-browser`, reading the exit code from the command | A changed local expectation counted as coverage, or an unregistered suite | Integrated browser |
+| SH4 (from SH-AC4) | The More matrix F-263 row (`more.html:155`) and the three documents, README, Use and More, name the delivered controls, the undo and redo buttons included, and the named unavailable ones with their reasons, and the sentence carries no story ID | The More snapshot check and a read of the three documents against the implemented behaviour | An overstated row, a row claiming the segmentation or volume classes, or a story ID in product copy | Integration and docs |
+| SH5 (from SH-AC5) | The existing S46 workflows still work on the final tree: measurements, region stats, calibration provenance, marks save and load, key images, conformance checks, links, window, presets and corners | The existing suites named under Tests on the final tree | A regression in an unchanged workflow | Integration |
+
+## Approach
+
+The smallest implementation in terms of the transcribed source.
+
+1. **The near function.** One new exported function in
+   `packages/core/src/sculpt.ts` beside `eraseNearest`, following that
+   function's refusal style (`sculpt.ts:62-96`): finite inputs, a positive
+   radius, and a boolean per mark. Point marks compare the point distance,
+   segment kinds compare each segment's distance, rect compares its four
+   edges, contour, spline and livewire compare the drawn polygon path
+   (`shapeTag`, `page.html:10427-10434`, the polygon branch at `:10428`),
+   and circle and ellipse compare
+   the analytic distance to the ellipse outline in client space, which the
+   fixture hand-computes. The page maps the four image-space corners and
+   the ellipse's image-space axes through `imageToClient`
+   (`page.html:9685-9696`), which rotates by `vp.rotation`
+   (`:9692-9694`), before the near test runs. No pixel is read and no
+   annotation is edited,
+   per the module's header (`sculpt.ts:1-7`).
+2. **The push.** One new exported function beside `sculptVertex`
+   (`sculpt.ts:17-56`) that moves the ring's near vertices onto the cursor
+   circle's edge, inserts the circle's arc samples between the entry and
+   exit points at the reference's 0.25 rad step
+   (`SculptorTool.js:229-233`) and drops any point closer than the
+   supplied `minSpacing` client px to its neighbour, this plan's own
+   floor. All arguments are client CSS px: the page maps the ring through
+   `imageToClient` (`page.html:9685-9696`), calls the push with the
+   circle's client centre and radius, maps the result back through
+   `clientToImage` (`page.html:9667`) and calls the existing `remeasure`
+   (`page.html:10170`). A spline push moves the control
+   points, which are the note's own `points` (`page.html:9367`). Rejected
+   alternative: reusing `sculptVertex` in a loop, which moves one vertex per
+   call and cannot insert points, and is rejected by AC2's wrong-implementation
+   column.
+3. **The store.** `putAnnotation` keeps its documented contract
+   (`docs/lld/public-api.md:375`, the blank-key and refused-tree refusals at
+   `annotation-state.ts:64-71`) and keeps the one `contentTree` validation
+   copy of the incoming tree (`:67`), which becomes the stored record. The
+   two whole-store `copyList` passes (`:68` and `:80`) and the per-undo-step
+   copies (`:82-88`) are replaced by structural sharing: records are
+   immutable by the documented contract (`use.html:977`), so unchanged
+   records are shared by identity and only the changed record is copied.
+   Stored records are frozen, with a unit case that writes to a returned
+   record and shows undo still restores the original (lead ruling on
+   immutability). `undoAnnotation` and `redoAnnotation` (`:116-175`) share
+   the same way, and the new `removeAnnotation` and batch put
+   `putAnnotations` share unchanged records too. The cap of 50 drops the
+   oldest entry on push (N13), matching the
+   reference's ring (`historyMemo/index.js:8`). Rejected alternative: a
+   mutable store with in-place records, which breaks the immutability
+   sentence the page publishes and the AC5 wrong-implementation column's
+   "second store".
+4. **The record builder.** Beside `markToGroup` and `groupToMark` in
+   `examples/folder-viewer/src/mark-documents.mjs`, its own group path for
+   every kind, writing the drawn points in drawn order at full double
+   precision and never reading `mark.result`, reusing only `markToGroup`'s
+   concept codes and tracking items (`mark-documents.mjs:360-363`) and
+   appending the `99OCELLI` items, omitting the
+   IMAGE child when the image has no SOP Instance UID. The rebuild extends
+   `groupToMark` (`:587`) to read them.
+   The save path
+   (`:737-760`) keeps calling the bare `markToGroup`, the only caller, so
+   the document is byte-shaped as phase 1 delivered. Rejected
+   alternative: building the record's standard part with `markToGroup`,
+   rejected by the pass 2 ruling on the record builder and by AC5's
+   exact-restoration wording, and a page-local
+   JSON sidecar of colour and size, rejected by AC5's wrong-implementation
+   column and D6.
+5. **The page.** One `AnnotationState` becomes the history carrier and the
+   `notes` Map (`page.html:1506`) stays as the derived view the ink reads,
+   rebuilt from the store only on a put, an undo or a redo, with the
+   per-image key resolution of Scope item 3. `addNote` (`:10130`),
+   `deleteSelected` (`:10796`) and the edit paths are rebuilt as puts.
+   Save marks (`page.html:4312`) writes the document through the bare
+   `markToGroup` and then applies its non-history refresh
+   (`page.html:11207-11208`), and `readFolder` (`page.html:5169`) awaits
+   both modules once (`page.html:8700` and `:11048`) and resets the store
+   where it clears `notes` (`page.html:5175`).
+   `nextNote` (`:1574`) and `newUid` (`:11041`) stay the id and tracking
+   sources. The two buttons
+   join the toolbar as `tool-eraser` and `tool-sculpt` beside the phase 1
+   buttons (`page.html:851-872`), their kinds join `DRAW` (`:1130`), the
+   undo and redo buttons join the marks row (`:998-999`) as `undo-button`
+   and `redo-button`, and the
+   key branch lands in `onKey` between `:11385` and `:11386`. The
+   eraser's and sculptor's presses are routed in `onPointerDown`
+   (`page.html:8994`) before the generic `drag` it starts (`:9019-9023`)
+   and in `bindShape`'s pointerdown (`:10577`) before the select-and-move. Refusals on a
+   remote frame go through the existing `remoteOwns` checks the other
+   controls use.
+6. **The suite and the gate.** A new browser suite beside the existing ones
+   in `examples/folder-viewer/tests/browser/`, registered in
+   `bin/ocelli.sh`'s `viewer-browser` list (`bin/ocelli.sh:70`).
+
+## Dependencies, write ownership and resources
+
+- Declared: F-263 (phase 1 delivered the ROI kinds and the sentences,
+  `more.html:155`, done at `docs/sprints/BACKLOG.md:451`) and F-095 (the
+  store, `packages/core/src/index.ts:244-250`, done at
+  `docs/sprints/BACKLOG.md:293`).
+- Source-level: the extended `groupToMark` and the record builder live with
+  `markToGroup` in `mark-documents.mjs`, which the save path (`:737-760`)
+  and the Load marks path (`:840`, `:871`, `:975`) also write. Those are
+  this story's files, so no other story may hold a concurrent writer there
+  during this one.
+- F-283 is a sibling S49 story that also writes `page.html` (rotation,
+  magnify, intersection, grid). The merge points of F-263's S7 apply:
+  `onKey` (`page.html:11331`), `renderInk` (`:10326`) and `pointReadout`
+  (`:9699`), all re-measured. F-202 is in progress and owns the remote
+  refusal set the new controls join (`page.html:1986-1990`).
+- F-264 depends on this story's undo delivery (`docs/sprints/BACKLOG.md:452`,
+  "F-264 depends on the phase 3 undo delivery", `AS_BUILT.md:6374`).
+- Safe order: sculpt.ts first, then annotation-state.ts, then
+  mark-documents.mjs, then page.html, then the suite and the gate entry.
+  No shader, wasm or device resource is touched, so there is no GPU or
+  browser exclusivity beyond the existing browser suites.
+
+## Verification and evidence reuse
+
+- `npm run test` for the store and sculptor cases (the extract's phase 3
+  verification, line 85): the cap, the sharing and the freeze, the batch
+  put and `removeAnnotation`, the near function's segment, rect-edge,
+  polygon and analytic-ellipse cases, and the push at `minSpacing = 1`
+  with client-space inputs only, the non-square aspect conversion running
+  in the browser suite (AC2).
+- The folder-viewer Rust checks that cover `mark-documents.mjs`'s
+  neighbours: `cargo test -p ocelli-folder-viewer` equivalents through
+  `bin/ocelli.sh test` for the affected test files, including
+  `examples/folder-viewer/tests/preview.rs`'s sentence pins after the new
+  sentences are added.
+- The new browser suite, registered under `viewer-browser` (`bin/ocelli.sh:70`),
+  run through `bin/ocelli.sh gate viewer-browser`, exit code read from the
+  command.
+- AC6 is open evidence. The scratch `node --expose-gc` harness runs on the
+  actual changed store, the workload, the measured figure and the margin
+  are recorded in the source beside the store and in a permanent test, and
+  the bound is fixed before this story's review loop closes (lead ruling
+  1). The harness needs no idle host, so it is not part of the
+  end-of-sprint measurement batch.
+- What invalidates evidence: any re-ordering of `onKey`'s guards
+  (`page.html:11384-11386`) invalidates AC3's placement observation, and
+  F-202's landing changes the remote refusal set SH1 joins. The stored
+  baseline for AC6 is today's store at `annotation-state.ts:58-94`, so any
+  upstream change to that file before measurement re-baselines the row.
+
+## Boundary and tier
+
+- wasm-bindgen: not touched
+- Pixels across the boundary: no
+- Render-loop allocation: none new. The store's copies happen on user
+  commits, not per frame, the `notes` view the ink reads is rebuilt only on
+  a put, undo or redo, and the ink redraw stays the existing `renderInk`
+  (`page.html:10326`). The changed store allocates one copy of the changed
+  record per commit, pre-sized by the ring geometry the page already holds.
+- unsafe: none
+- Tier A (WebGPU): full. The controls are page JavaScript in `page.html`
+  over the held frame and the SVG ink layer, they resolve no adapter and
+  touch no shader. The drawn image is unchanged by construction, observed
+  by SH2.
+- Tier B (WebGL2): full. The same controls on the same page path, no second
+  implementation, the drawn image likewise unchanged.
+- Tier C (CPU): full. The controls run as page JavaScript in the browser
+  over held frames and SVG ink and resolve no adapter, the same answer on
+  every tier, per F-263 phase 1's declared answer
+  (`docs/lld/feature-availability.md:207-210`)
+  which this story repeats. The store and the geometry functions are pure
+  TypeScript with no tier dependency, and the native process still computes
+  the measurements through `remeasure`.
+
+## Tests
+
+| Category | What it proves | Where |
+|----------|----------------|-------|
+| fixture | The per-kind near function's point, segment, four-segment rect, polygon-path and analytic-ellipse cases, with hand-computed distances inside and outside the 10 client CSS px radius, plus a rect at a non-quadrant rotation whose corners are mapped by hand, with hand-computed distances | `packages/core/src/sculpt.test.ts` (exists, `sculpt.test.ts:3` imports the module today) |
+| fixture | The push's ring at `minSpacing = 1`, hand-computed new points and insertions under the stated rule (0.25 rad arc samples, then the minSpacing drop), and the refusal cases, with client-space inputs only, since the client-to-image conversion is the page's `clientToImage` (`page.html:9667`), which `packages/core` cannot import | `packages/core/src/sculpt.test.ts` |
+| unit | The cap of 50, the redo discard on put, the refusal cases, the structural sharing (an unchanged record object is the same object after a put), the frozen record (a write to a returned record does not change what undo restores), the batch put with puts and removals together as one entry, and `removeAnnotation` | `packages/core/src/annotation-state.test.ts` (five cases today, `:61`, `:72`, `:81`, `:93`, `:108`) |
+| fixture | The record builder and the extended `groupToMark` round-trip every kind, per kind one row, including colour, size, spline control points, type and scale, livewire anchors and the ETDRS centre from the constants at `marks.ts:41-43`, the builder's own path for every kind, and the drawn-order and full-double assertions on a rect drawn bottom right to top left | `examples/folder-viewer/src/mark-documents.test.ts` (imports both converters today, `mark-documents.test.ts:11-12`) |
+| browser | AC1 to AC8 and SH1 to SH4 as rows | The new suite in `examples/folder-viewer/tests/browser/` |
+| regression | SH5's existing suites | The existing suites named under Tests |
+
+The near and push fixtures are client-space geometry with hand-computed
+values. No DICOM arithmetic is involved in them, so there is no DICOM section
+to cite, and the record builder's fixtures cite PS3.16 TID 1410 and TID 1501
+extensibility through F-263's D6 citations. This satisfies HLD 22's rule for
+hand-computed fixtures (`docs/hld/22-testing-and-tolerance.md:22`, "Hand-computed
+fixtures citing the DICOM section") where a DICOM section applies.
+
+## Parity surface covered
+
+`docs/hld/B-parity-surface.md:25` counts "26 annotation" tool classes in its
+Tool classes row. The surface's table names no AnnotationEraserTool,
+SculptorTool or history memo row individually, so the rows this story can
+establish are the tool-class counts only, through the three controls landing
+in the showcase. The observations this story establishes: the eraser's
+10 client px proximity against `AnnotationEraserTool.js:38`, with the history
+grouping a named departure from the per-annotation memo at `:46` and the
+ungrouped push at `AnnotationTool.js:299`, the sculptor's cursor radius against
+`CircleSculptCursor.js:25-26` and `:31-37` while the insertion floor
+deliberately differs from the reference's 0.25 rad arc samples
+(`SculptorTool.js:229-233`), and the 50-entry redo-clearing history against
+`historyMemo/index.js:8` and `:125`. What remains unavailable here: the
+surface header says it was measured from 5.8.9 (`B-parity-surface.md:20`)
+while the installed floor is 5.8.2 (measured at both package.json files), so
+any 5.8.9-only behaviour is out of scope by the floor ruling, and no oracle
+row covers page-level undo.
+
+## Deviations
+
+none. The lead rulings of 2026-11-23 settle the open questions in the plan's
+favour: the grouping keeps the page's per-image key (ruling 2), the point
+pairs stay and `contentTree`'s contract is not widened (ruling 3), the eraser
+groups one gesture into one undo step and the sculptor keeps its own
+insertion floor, both named departures from 5.8.2 under "What the
+specification does not cover". AC6's bound is fixed before the review loop
+closes (ruling 1). The pass 2 rulings of 2026-11-24 add no departure from a
+written ruling: the record builder writes every kind's geometry itself, the
+push runs in client pixels with the reference's 0.25 rad sample step and the
+plan's own `minSpacing` drop, the store resets at a folder open, the
+revision counter never resets, and the absent-build behaviour keeps
+today's drawing. No departure from a written F-263 ruling is taken, so no
+row is added to `docs/hld/DEVIATIONS.md`.
+
+## LLD impact
+
+- `docs/lld/public-api.md`: the F-095 paragraph (line 375) gains the cap,
+  the structural sharing, the freeze, `removeAnnotation` and the batch put,
+  the F-093 paragraph (line 371) gains the near and
+  push functions, and the F-263 paragraph (line 331) area gains the record
+  builder.
+- `docs/lld/feature-availability.md`: the paragraph at line 207 gains the
+  eraser, sculptor and undo availability sentence with the remote refusal.
+- `docs/lld/geometry.md` is not touched, the near and push geometry is
+  client-space page behaviour.
+
+## User-facing documentation impact
+
+- `examples/folder-viewer/src/more.html:155`, the F-263 row, names "the
+  eraser, the sculptor and visible undo still need controls" today. The row
+  moves the three to delivered, and the unavailable column keeps the
+  segmentation and volume refusals. Checked by SH4.
+- `examples/folder-viewer/src/use.html` documents the store contract at
+  `:977-987`, which grows the cap and the sharing sentence.
+- `README.md` lists the viewer's controls where the phase 1 tools are named.
+- The page's own sentences: the tool sentences dict (opens at
+  `page.html:1225`, its tool entries run `:1231-1246`) gains the eraser and
+  sculptor entries and the undo and redo buttons' entries. The marks panel
+  sentence at `:996` stays
+  truthful because the document does not gain the local items.
+
+## Open questions
+
+All four questions below are settled by the lead rulings at the end of this
+plan. They are kept so the reasoning stays readable, with the settled answer
+stated on each.
+
+1. **AC6's bound, owner and method.** Affected AC: AC6. Settled by lead
+   ruling 1: the F-284 implementer measures peak on the actual changed store
+   with a scratch `node --expose-gc` harness over 50 snapshots of
+   4000-point rings across several image records, records the workload, the
+   measured figure and the margin in the source beside the store and in a
+   permanent test, and fixes the bound before this story's review loop
+   closes, all existing annotation-state tests green. The harness needs no
+   idle host.
+2. **Marks of images that share a frame of reference.** Affected ACs: AC3
+   and AC5. Settled by lead ruling 2: the page's per-image key through
+   `noteKey` (`page.html:5665-5668`) is kept for grouping, the
+   (0020,0052) UID stays the stored frame of reference, and the per-image
+   lookup is the page's own index over `state.records` by record id, not
+   `annotationsForFrame` (`annotation-state.ts:97-113`), which matches on
+   `frameOfReference` exactly (`:103`) and would group images that share a
+   UID. Grouping marks across images that share a UID is not in this story.
+3. **Flat SCOORD points versus `contentTree`.** Affected AC: AC6. Settled
+   by lead ruling 3: decision D13 makes the annotation type an SR content
+   tree, so `contentTree`'s contract is not widened and point pairs stay.
+   The F-263 ownership note's flat-points instruction (extract lines
+   176-184) is not applied to record trees, because `contentTree` refuses a
+   SCOORD point array whose length is not the graphic's width
+   (`packages/core/src/sr.ts:108-127`, the check at `:118`). Identity
+   sharing carries the AC6 bound. If the measurement shows the pairs still
+   dominate after sharing, that is a finding for review, not a licence to
+   change the contract here.
+4. **What "visible" undo and redo means.** Affected ACs: AC3, AC7 and SH4.
+   Settled by lead ruling 4: on-screen undo and redo buttons beside the
+   marks buttons (`page.html:998-999`), ids `undo-button` and `redo-button`,
+   each disabled when its stack is empty, in addition to the key bindings.
+
+## Lead rulings on the open questions, 2026-11-23
+
+The S49 design round asked the operator only cross-sprint questions. These
+four are settled locally as routine design choices, recorded here so the
+implementation and the review read one answer.
+
+1. **AC6's bound.** The implementer measures the peak on the changed store
+   with the scratch `node --expose-gc` harness this plan names, records the
+   workload, the measured figure and the chosen margin in the source beside
+   the store and in a permanent test, and the bound is fixed before this
+   story's review loop closes rather than before approval. The harness needs
+   no idle host, so it is not part of the end-of-sprint measurement batch.
+   No number is written here.
+2. **Grouping.** The page's per-image key through `noteKey` is kept for
+   grouping. The Frame of Reference UID stays the stored frame of reference.
+   Grouping marks across images that share a UID is not in this story.
+3. **Point storage.** Decision D13 makes the annotation type an SR content
+   tree, so `contentTree`'s contract is not widened. Identity sharing of
+   unchanged records carries the AC6 bound and point pairs stay. If the
+   measurement shows the pairs still dominate after sharing, that is a
+   finding for review, not a licence to change the contract here.
+4. **Visible undo and redo.** On-screen undo and redo buttons beside the
+   marks buttons, each disabled when its stack is empty, in addition to the
+   key bindings.
+
+## Lead rulings for design pass 1, 2026-11-23
+
+`.claude/reviews/F-284-design-pass-1.md` found design gaps the fix round
+closes. These rulings settle the choices it needs, and each is carried into
+the body and the acceptance inventory.
+
+- **Store model (D3).** One record per image, whose tree is a container
+  holding one group per mark. Every mark change, delete, erase and sculpt is
+  a put of that image's record. A change that touches several images, such
+  as Load marks, uses a new batch put that commits all its records as one
+  history entry. A `removeAnnotation` is added for an image whose last mark
+  goes.
+- **Eraser grouping (D1).** One erase gesture is one undo step, as the
+  carried F-263 wording says. This is a stated departure from cornerstone
+  3D 5.8.2, which records one entry per erased annotation, with that
+  evidence in "What the specification does not cover".
+- **Sculptor (D2).** The cursor radius follows cornerstone 3D 5.8.2's rule,
+  the smaller of the element's client width and height over 24, shrinking
+  near the contour as its `CircleSculptCursor.js` does, cited by line. The
+  `minSpacing` floor is this plan's own decision. Sculpting applies to
+  freehand marks and spline control points, with the spline push moving the
+  control points, converted from client space to image space by the page's
+  existing mapping, with a non-square aspect fixture.
+- **Records for every kind (D4).** The record builder has its own path for
+  kinds `markToGroup` refuses, needs no measurement reply, and leaves out
+  the image reference when there is no SOP Instance UID.
+- **Precision (S5).** Records keep full-precision points, so AC5 asserts
+  exact restoration.
+- **Immutability (S6).** Stored records are frozen, with a unit case.
+- **Geometry location (S7).** The near test and the push live in
+  `packages/core`, as F-093's did, because no Rust provider exists for page
+  mark geometry, and areas and lengths are still computed in Rust through
+  `remeasure`.
+- **Keys (N4).** Undo and redo follow the page's existing platform rule for
+  the modifier.
+
+## Lead rulings for design pass 2, 2026-11-24
+
+`.claude/reviews/F-284-design-pass-2.md` settles on these choices, each
+carried into the body and the acceptance inventory.
+
+- **Spline type (P2-D5).** No spline type control is added. AC5 draws a
+  BSpline and a Cardinal spline, and AC3 drops the type-change put.
+- **Without the library build (P2-D6).** Marks still draw and keep today's
+  behaviour. Undo, redo, the eraser and the sculptor report unavailable with
+  a named sentence until both modules resolve. A commit made before they
+  resolve is not in history, and the plan says so.
+- **Revisions (P2-D10).** One page-wide revision counter that never resets,
+  so a rebuilt note can never match a reply addressed to an earlier shape.
+- **Record builder (P2-D4).** The record builder writes every kind's
+  geometry itself, in drawn order and full doubles, with no `mark.result`.
+  Only the save path calls `markToGroup`.
+- **Push space (P2-D3).** The sculptor push runs in client pixels through
+  `imageToClient` and maps back with `clientToImage`, and its insertion rule
+  is stated in the plan. The aspect case runs in the browser suite.
+- **Folder change (P2-D7).** The store resets where `readFolder` clears
+  `notes`.

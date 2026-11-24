@@ -1713,3 +1713,14 @@ reviewed clean in instrument pass 5 is kept on branch work/f-277-instrument
 for S49 to resume, and the plan carries the approved measurement-sequence
 amendment. Its baseline measurement was deferred by the operator with every
 performance and memory acquisition.
+
+## Operator ruling on measurement order, 2026-11-23
+
+In the S49 design round the operator ruled that every release measurement
+runs in one batch on an idle F-216-class host near the end of the sprint.
+F-277's product code restarts from this plan before that batch, and the
+instrument on `work/f-277-instrument` is integrated with it. The baseline is
+taken in the batch from a worktree at the S49 base commit `410a747f`, which
+holds no F-277 product code, with the instrument applied, using the case
+order of the approved measurement-sequence amendment. Nothing else in this
+plan changes: no criterion, threshold, budget or tolerance.

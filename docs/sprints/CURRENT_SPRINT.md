@@ -63,3 +63,8 @@ A slice or overlay drawn at the wrong place in the patient, or a video frame qui
 ## What "done" means
 
 A story is done when its last review has no defect or smell, its feature profile passed on the integrated tree, and every numbered acceptance row has its declared evidence. A measurement row that needs the F-216 host or an idle machine is not done by a run on a busy one, which is recorded as an observation, as F-245's AC8 was in S47. F-241 is done only with its viewer part, corpus rows and bench subject, not with the library alone.
+
+## Carried forward from S49
+
+- **F-273**: the operator's real-study hold continues, by operator ruling in the S49 design round on 2026-11-23. The equipped comparison stays unavailable and no S49 work is spent on it.
+- **F-278**: waits behind held F-273, carried with it by the same ruling of 2026-11-23.

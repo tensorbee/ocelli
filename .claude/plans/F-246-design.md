@@ -5,6 +5,19 @@
 **Sprint**: S48
 **Estimate**: 3w, provisional scheduling estimate, re-estimate if the bounded display path exceeds it.
 
+## Operator ruling on measurement order, 2026-11-23
+
+In the S49 design round the operator ruled that every release measurement
+runs in one batch on an idle F-216-class host near the end of the sprint.
+This supersedes the ordering in Approach step 1 and in the S48 carry, which
+had the six-measurement baseline taken first. The baseline is now taken in
+that batch from a worktree at the S49 base commit `410a747f`, which holds no
+F-246 code, with the same six subjects, the same harness and the same release
+build as the after measurement on the tip. Implementation may proceed before
+the batch. The baseline stays an open acceptance input until the batch runs,
+and nothing else in this plan changes: no subject, workload, tolerance or
+threshold.
+
 ## Lead amendment after the design re-review, 2026-11-20
 
 The independent re-review of both staged plans returned verdict F-246 D1 S2

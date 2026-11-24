@@ -217,6 +217,10 @@ const config = tseslint.config(
       // wasm-mpeg2`, for the same reason.
       "**/pkg-mpeg2/**",
       "**/node_modules/**",
+      // S49 operator ruling. `.claude/scratch` is gitignored local handoff
+      // state, and flat-config ESLint does not read `.gitignore`, so a large
+      // scratch tree failed the floor lint in S48.
+      ".claude/scratch/**",
       // `**/` rather than a bare prefix: wasm-pack writes the panic-probe
       // module into `crates/ocelli-wasm/target/panic-probe`, which
       // `target/**` does not match, and eslint would then lint generated
