@@ -551,6 +551,25 @@ const config = tseslint.config(
     },
   },
   {
+    // F-277's instrument runs under node and drives the viewer's HTTP server
+    // with the runtime's own fetch, so that one node global is named here and
+    // `no-undef` still catches a typo. Its Buffer is imported from
+    // node:buffer like every other bench file's.
+    files: ["tools/bench/src/runners/viewer_auto_window_peak.mjs"],
+    languageOptions: { globals: { fetch: "readonly" } },
+  },
+  {
+    // F-277's runner test builds a vm context whose child-process fakes
+    // deliver on the node microtask and macrotask queues, so those two node
+    // globals are named here and `no-undef` still catches a typo. Its Buffer
+    // is imported from node:buffer like every other bench test's.
+    files: ["tools/bench/tests/viewer_auto_window_peak_test.mjs"],
+    languageOptions: { globals: {
+      queueMicrotask: "readonly",
+      setImmediate: "readonly",
+    } },
+  },
+  {
     // F-223 is a Node controller with callbacks serialized into the two real
     // browser pages. These names describe those execution contexts only.
     // No rule or wasm-memory allowance is changed.

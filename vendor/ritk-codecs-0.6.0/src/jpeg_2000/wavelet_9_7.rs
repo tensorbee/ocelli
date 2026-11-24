@@ -173,7 +173,14 @@ fn low_count(n: usize, i0: usize) -> usize {
 /// true-coordinate start parities are `i0_x` and `i0_y`: rows first
 /// (interleave lows and highs to their true-coordinate parities → inverse
 /// 1-D), then columns.
-fn synth_2d_9_7_at(samples: &mut [f32], stride: usize, n_x: usize, n_y: usize, i0_x: usize, i0_y: usize) {
+fn synth_2d_9_7_at(
+    samples: &mut [f32],
+    stride: usize,
+    n_x: usize,
+    n_y: usize,
+    i0_x: usize,
+    i0_y: usize,
+) {
     let sn_x = low_count(n_x, i0_x);
     let sn_y = low_count(n_y, i0_y);
     let mut buf = vec![0f32; n_x.max(n_y)];
@@ -202,7 +209,14 @@ fn synth_2d_9_7_at(samples: &mut [f32], stride: usize, n_x: usize, n_y: usize, i
 
 /// One analysis level on the `[0..n_y, 0..n_x]` rectangle: columns first,
 /// then rows, de-interleaving the lifted output into [low | high] halves.
-fn analyse_2d_9_7_at(samples: &mut [f32], stride: usize, n_x: usize, n_y: usize, i0_x: usize, i0_y: usize) {
+fn analyse_2d_9_7_at(
+    samples: &mut [f32],
+    stride: usize,
+    n_x: usize,
+    n_y: usize,
+    i0_x: usize,
+    i0_y: usize,
+) {
     let sn_x = low_count(n_x, i0_x);
     let sn_y = low_count(n_y, i0_y);
     let mut buf = vec![0f32; n_x.max(n_y)];
@@ -380,10 +394,7 @@ mod tests {
         // Mallat-order inputs [lows | highs] of width n and height 1.
         let cases: [(&[f32], &[f32]); 3] = [
             (&[100.0, 10.0], &[95.0, 105.0]),
-            (
-                &[100.0, 200.0, 10.0],
-                &[83.491_3, 155.0, 206.508_7],
-            ),
+            (&[100.0, 200.0, 10.0], &[83.491_3, 155.0, 206.508_7]),
             (
                 &[100.0, 200.0, 10.0, -30.0],
                 &[82.142_2, 147.931_8, 211.428_9, 199.136_4],
@@ -419,9 +430,11 @@ mod tests {
     fn dwt_9_7_round_trip_odd_origins() {
         // The parity-taking 9/7 kernels invert at odd tile-component origins,
         // including the mixed per-level parity of an origin (3, 2).
-        for (w, h, tc_x0, tc_y0) in
-            [(64usize, 64usize, 1usize, 1usize), (65, 63, 1, 1), (64, 64, 3, 2)]
-        {
+        for (w, h, tc_x0, tc_y0) in [
+            (64usize, 64usize, 1usize, 1usize),
+            (65, 63, 1, 1),
+            (64, 64, 3, 2),
+        ] {
             let orig: Vec<f32> = (0..w * h)
                 .map(|i| ((i * 131 % 251) as f32) - 125.0)
                 .collect();

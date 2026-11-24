@@ -23,8 +23,15 @@ fn sample_state_packs_independent_flags_into_one_byte() {
 
 fn enc_dec_roundtrip(samples: &[i32], w: usize, h: usize, orient: SubbandOrientation) {
     let enc = encode_code_block(samples, w, h, orient);
-    let dec = decode_code_block(&enc.bytes, w, h, u32::from(enc.num_bit_planes), enc.num_passes, orient)
-        .expect("encoded code-block must decode");
+    let dec = decode_code_block(
+        &enc.bytes,
+        w,
+        h,
+        u32::from(enc.num_bit_planes),
+        enc.num_passes,
+        orient,
+    )
+    .expect("encoded code-block must decode");
     assert_eq!(dec.samples.len(), samples.len());
     for (i, (&orig, &decoded)) in samples.iter().zip(dec.samples.iter()).enumerate() {
         assert_eq!(
@@ -303,8 +310,16 @@ fn ebcot_cleanup_rlc_tail_tracks_its_own_plane() {
     assert_eq!(decoded.samples[2 * 64 + 40], 128, "run position");
     assert_eq!(decoded.samples[3 * 64 + 40], 128, "ZC tail");
     let top_plane = u32::from(encoded.num_bit_planes) - 1;
-    assert_eq!(decoded.lowest_bitplanes[2 * 64 + 40], top_plane, "run position plane");
-    assert_eq!(decoded.lowest_bitplanes[3 * 64 + 40], top_plane, "ZC tail plane");
+    assert_eq!(
+        decoded.lowest_bitplanes[2 * 64 + 40],
+        top_plane,
+        "run position plane"
+    );
+    assert_eq!(
+        decoded.lowest_bitplanes[3 * 64 + 40],
+        top_plane,
+        "ZC tail plane"
+    );
     // A zero sample that the same pass skipped carries no plane obligation.
     assert_eq!(decoded.lowest_bitplanes[0], 0);
 }
@@ -319,7 +334,11 @@ fn ebcot_31_plane_boundary_round_trips_extreme_magnitudes() {
     // boundary magnitudes themselves, positive and negative.
     let samples = [i32::MAX, -i32::MAX];
     let encoded = encode_code_block(&samples, 1, 2, SubbandOrientation::LlOrLh);
-    assert_eq!(u32::from(encoded.num_bit_planes), 31, "boundary plane count");
+    assert_eq!(
+        u32::from(encoded.num_bit_planes),
+        31,
+        "boundary plane count"
+    );
     let decoded = decode_code_block(
         &encoded.bytes,
         1,

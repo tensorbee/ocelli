@@ -3,6 +3,7 @@
 // a run. The file launches no child and needs no browser and no GPU.
 
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
@@ -460,9 +461,14 @@ async function lifecycleHarness(mode, sourceOverride) {
         const [route, failure] = mode.split(":");
         if (options.path === `/${route}`) {
           if (failure === "error") {
-            // Capture the old unhandled emission only to keep the test
-            // alive and expose the still-pending request promise.
-            try { response.emit("error", new Error("mock response failed")); } catch {}
+            try {
+              response.emit("error", new Error("mock response failed"));
+              // Swallowing the unhandled error emission is what keeps the
+              // test alive and exposes the still-pending request promise,
+              // which is the state under test here.
+            } catch {
+              // The emission has no listener by construction.
+            }
             return;
           }
           if (failure === "aborted" || failure === "close") {

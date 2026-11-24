@@ -180,12 +180,12 @@ pub fn decode_j2k_fragment(fragment: &[u8], layout: PixelLayout) -> Result<Vec<f
         // The tile-component origin on the reference grid, in exactly one
         // place: tile_bounds returns image-relative offsets, so the parity
         // B-15 needs is the reference-grid parity of XOsiz plus the offset.
-        let origin_x =
-            usize::try_from(siz.xo_siz).context("J2K: XOsiz does not fit the address size")?
-                + bounds.x0;
-        let origin_y =
-            usize::try_from(siz.yo_siz).context("J2K: YOsiz does not fit the address size")?
-                + bounds.y0;
+        let origin_x = usize::try_from(siz.xo_siz)
+            .context("J2K: XOsiz does not fit the address size")?
+            + bounds.x0;
+        let origin_y = usize::try_from(siz.yo_siz)
+            .context("J2K: YOsiz does not fit the address size")?
+            + bounds.y0;
         let tile_comp = decode_tile_part_at(
             &fragment[tile_part.data],
             tw,
@@ -239,10 +239,7 @@ pub fn decode_j2k_fragment(fragment: &[u8], layout: PixelLayout) -> Result<Vec<f
 fn restore_clamped_sample(dc_shifted: i32, precision: u32, signed: bool) -> i64 {
     debug_assert!((1..=i32::BITS).contains(&precision));
     if signed {
-        i64::from(dc_shifted).clamp(
-            -(1i64 << (precision - 1)),
-            (1i64 << (precision - 1)) - 1,
-        )
+        i64::from(dc_shifted).clamp(-(1i64 << (precision - 1)), (1i64 << (precision - 1)) - 1)
     } else {
         (i64::from(dc_shifted) + (1i64 << (precision - 1))).clamp(0, (1i64 << precision) - 1)
     }
@@ -389,12 +386,12 @@ pub fn decode_j2k_fragment_colour(fragment: &[u8], layout: PixelLayout) -> Resul
             .context("J2K: validate SOT tile index")?;
         let tw = bounds.width;
         let th = bounds.height;
-        let origin_x =
-            usize::try_from(siz.xo_siz).context("J2K: XOsiz does not fit the address size")?
-                + bounds.x0;
-        let origin_y =
-            usize::try_from(siz.yo_siz).context("J2K: YOsiz does not fit the address size")?
-                + bounds.y0;
+        let origin_x = usize::try_from(siz.xo_siz)
+            .context("J2K: XOsiz does not fit the address size")?
+            + bounds.x0;
+        let origin_y = usize::try_from(siz.yo_siz)
+            .context("J2K: YOsiz does not fit the address size")?
+            + bounds.y0;
         let mut decoded = decode_tile_planes_at(
             &fragment[tile_part.data],
             tw,

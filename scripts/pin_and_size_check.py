@@ -119,17 +119,19 @@ RITK_INVENTORY_SHA256 = "066d80ffd6b74bd9410df63f1d694c209431be8e3efde37b7c427f7
 # The reviewed patch record, rewritten when a patch changes. F-239 added the
 # three-component colour decode to the published decoder, F-243 the
 # JPEG-LS run-mode, end-of-scan and default-threshold patch, and F-269 a
-# comment-only audit whose corrections landed in four jpeg_ls files.
-RITK_PROVENANCE_SHA256 = "f423c39ce2645b0436e91e0a2c26fe0568592851aa4f2baa6e9610f055b4c50d"
+# comment-only audit whose corrections landed in four jpeg_ls files. On
+# 2026-11-24 the F-270 patch's hunks were rustfmt-formatted, which moved the
+# digests of eight jpeg_2000 files and of this record beside them.
+RITK_PROVENANCE_SHA256 = "90eb1642fe307d8b626892db2255d9a03ca106cbc314eaa31b8adb92a2ab88de"
 # Every published source file this repository has patched, with the exact
 # bytes of the reviewed patch. Anything else must stay byte-identical to the
 # archive.
 RITK_PATCHED_HASHES = {
     # F-239 and D-31. The colour decode: three-component LRCP packet walking,
     # the inverse component transform before the level shift, and the exports.
-    "src/jpeg_2000/image.rs": "859774829a88945379afa7f5d92457b6d7cc99d8c9d2e6dfa66dc767f6396257",
+    "src/jpeg_2000/image.rs": "56a1d7c05e2a26ea94e3aa80061e8bf722df1fe7733624c00f7cfc144c1577b6",
     "src/jpeg_2000/mod.rs": "a3e14bca44ec66090df7a1d3a69da08e74f01f2b8cbcd769c9073c300bf7d52a",
-    "src/jpeg_2000/packet/reader.rs": "f0d79867d2b52ed0df4dd61f5a7b20eb029ecf55fcb2ac514e5f186664e77de4",
+    "src/jpeg_2000/packet/reader.rs": "f95bea0f5d64ab501896d1a3f92ddd8d34be920560ac7dfea808b4f5c02e9d54",
     "src/lib.rs": "accfac2f2cfe750a0b8df2f3409e00a46c98ed2eeeef338469a84ad997ed7def",
     # F-270 and D-31. The dequantisation and geometry patch: per-coefficient
     # reconstruction bit-planes, the reversible E-8 midpoint, the E-5 pair
@@ -142,16 +144,16 @@ RITK_PATCHED_HASHES = {
     # restore_clamped_sample rename in image.rs's test are edits to published
     # tests under D-20, recorded in PATCH-PROVENANCE.md.
     "src/jpeg_2000/codestream.rs": "f514a13d20f9bc6c2d6d8cdb07e0f755fc7acccc7c518c0c5d9900150839be62",
-    "src/jpeg_2000/ebcot/decoder.rs": "d5205837574b4efdc09298980042f2d8ebd60956549b86e230a00989dfce9d06",
-    "src/jpeg_2000/ebcot/tests.rs": "0d9f78281b0d5690e9fec7fa1898ab9da1c4e5e8fc59f92180dc3bd839845680",
+    "src/jpeg_2000/ebcot/decoder.rs": "05ab735cecc8c47b7132c197ae88a087797925cf5cf2f08e87254e9857aceb41",
+    "src/jpeg_2000/ebcot/tests.rs": "6ec77773fe7a2aae92caad202dd345ab62b1ec6a64f393bb9131f115c7f9a644",
     "src/jpeg_2000/mq_coder/decoder.rs": "da7d6a2d3c97d2812e1d017b5fab498fef2be0adf3a143624b879cac4d941c8f",
     "src/jpeg_2000/packet/mod.rs": "3bc397cd35755295ee916f595e2a46cae848c9890bf36e04556d8638f0b71e21",
     "src/jpeg_2000/packet/tests.rs": "73301a9add2bf7b56f3190cd8ba68af48cf014fabc1097adc2e8b89a17879a9c",
     "src/jpeg_2000/quantization.rs": "5055ba9957ec31cb0928f604d64e7dacefddae275311fa7f0865e5caf1d01e46",
-    "src/jpeg_2000/subband.rs": "6cf760746568afca47002d7e2ac983bb89d110fe8436293e0c0920eca94e6ab0",
-    "src/jpeg_2000/tests_codestream.rs": "9c535ba2615f3776325583efc08f4350f9d8d4f45beb551c518afbb7ad808835",
-    "src/jpeg_2000/wavelet.rs": "e83c6a0152fa42bcb3d1669ab11db9efa9e8e93b4c23386e8a5f55a870fa06f0",
-    "src/jpeg_2000/wavelet_9_7.rs": "189d2901c7738b762ef5c71045af01266e4da942b7016bded0d19a6033228687",
+    "src/jpeg_2000/subband.rs": "bd73ae46c1739a404138c8d0e788442ad629642b2700a15eee356c16feffb527",
+    "src/jpeg_2000/tests_codestream.rs": "a6031ae4dd03b507761e7e146cc0b4cf278411aae9057800d1cad1d1dd954d1d",
+    "src/jpeg_2000/wavelet.rs": "7d16e6f4dae6c64cc01571fd681b25e393e3e3dbd6901513c1282d580161f226",
+    "src/jpeg_2000/wavelet_9_7.rs": "55eef664b82c76bfb17345383bce39a84d9e789315ff0078997f2c75a5690978",
     # F-243 and D-20. ITU-T T.87 A.7.1 run mode, the context RESET, the end of
     # scan held to CharLS 2.4.4 and C.2.4.1.1.1 default thresholds, with the
     # encoder's code segment A.16 mirror and one published test edited by the

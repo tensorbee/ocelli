@@ -44,6 +44,7 @@
 // tools/bench/tests/viewer_auto_window_peak_test.mjs can exercise them
 // without a child, without a browser and without a GPU.
 
+import { Buffer } from "node:buffer";
 import { spawn, execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
