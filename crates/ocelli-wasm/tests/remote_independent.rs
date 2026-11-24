@@ -959,8 +959,9 @@ fn no_window_auto_fixture() -> Vec<u8> {
     multipart(file)
 }
 
-/// F-277 fix round 2. The no-window monochrome decode records an
-/// automatic window equal to the hand-derived one, PS3.3 C.11.2.1.3.2.
+/// F-277 fix round 2. The no-window monochrome decode records the
+/// library's automatic window, PS3.3 C.11.2.1.3.2, and the library's
+/// window over these samples matches the hand derivation below.
 /// The percentiles are the nearest-rank rule's, `ceil(n / 100)` and
 /// `ceil(99 n / 100)` over the counted values: four counted values of
 /// 100, 200, 300 and 400, none stored zero and no padding, give low 100
@@ -969,7 +970,7 @@ fn no_window_auto_fixture() -> Vec<u8> {
 /// bits, and window_fn, window_source and window_index are LINEAR_EXACT,
 /// 1 and the automatic index.
 #[test]
-fn independent_no_window_records_the_hand_derived_window() {
+fn independent_no_window_records_the_library_window_hand_checked() {
     use ocelli_pixel::{
         AutoWindowBasis, ByteOrder, ImageDimensions, ModalityTransform, PhotometricInterpretation,
         PixelRepresentation, SampleLayout, StoredBits, StoredPixelDescription, auto_window_frame,

@@ -1734,6 +1734,6 @@ it has already unpacked into `stored_scratch`, with the same 2^20 pool. That
 scratch is the remote decode's own buffer, in the browser decode worker,
 outside the folder viewer's resident bound, so this story's bound neither
 applies to it nor changes it. Product pass 2 measured that routing it
-through the frame provider decoded the frame twice for bit-identical output,
+through the frame provider unpacked the frame's samples twice for bit-identical output,
 so the remote route keeps `auto_window` over its scratch, and the test in
 `crates/ocelli-wasm/tests/remote_independent.rs` pins its window.

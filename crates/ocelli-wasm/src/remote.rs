@@ -1101,7 +1101,8 @@ impl StagedDecode {
             // PS3.3 C.11.2.1.3.2, the automatic window over this frame's
             // own samples, `window_fn` LINEAR_EXACT and `window_source` 1.
             // The stored scratch is already unpacked for the samples, so
-            // the window reads it and materialises nothing for itself.
+            // the window reads it and materialises only its own pool of at
+            // most 2^20 values, nothing proportional to the frame.
             let (slope, intercept) = presentation.rescale?;
             let transform = ModalityTransform::new(None, Some(slope), Some(intercept))
                 .map_err(|_| RemoteError::Attribute)?;
