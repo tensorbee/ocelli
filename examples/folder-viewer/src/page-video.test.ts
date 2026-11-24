@@ -262,13 +262,14 @@ describe("page timing uses shared stream PTS arithmetic", () => {
 });
 
 describe("actual preview consumer guards", () => {
-  function preview(response: Response) {
+  function preview(response: Response, info: { colour: boolean; monochrome?: boolean } = { colour: true }) {
     const f = fixture(); const posts = new Map([[f.file, "a.b"]]);
+    const image = { ...f.image, info };
     const p = page([...common, "requestGrey", "readVideoBytes", "headerNumber"], { PLAIN_VIEW: {}, windowView: (_image: unknown, view: unknown) => view,
       effectiveIndex: () => 0, seriesHeader: () => "", superseded: (_view: unknown, _wanted: unknown, _token: unknown, signal?: AbortSignal) => Boolean(signal?.aborted),
       postPreview: async (_image: unknown, _headers: unknown, _signal: unknown, options: { transport: { file: string } }) => { options.transport.file = "a.b"; return response; },
       processBack: vi.fn(), fileSerial: () => 1, filePosts: posts });
-    return { ...f, ...p, posts };
+    return { ...f, image, ...p, posts };
   }
   function raster(body: BodyInit) { return new Response(body, { headers: { "X-Ocelli-Width": "2", "X-Ocelli-Height": "1", "X-Ocelli-Channels": "3" } }); }
   it("rejects a superseded window after body headers without adopting bytes", async () => {
@@ -290,6 +291,21 @@ describe("actual preview consumer guards", () => {
     const cancel = vi.fn(); const response = new Response(new ReadableStream({ cancel }), { headers: { "X-Ocelli-Width": "3", "X-Ocelli-Height": "1", "X-Ocelli-Channels": "3" } });
     const p = preview(response);
     await expect(p.call<Promise<unknown>>("requestGrey", p.image, { view: p.owner })).rejects.toMatchObject({ name: "VideoUnavailable" }); expect(cancel).toHaveBeenCalledOnce();
+  });
+  it("adopts a one-channel reply for a MONOCHROME2 row and refuses a three-channel one by name, review D1", async () => {
+    // prepareVideoRow marks a MONOCHROME2 video source's row colour false
+    // and monochrome true, and the local process answers its held frame
+    // with X-Ocelli-Channels 1: the two by one visible grid's stored Y
+    // samples come back one per pixel.
+    const mono = { colour: false, monochrome: true };
+    // The two stored Y samples the reply carries, and the same values the
+    // adoption must hand back unchanged.
+    const good = preview(new Response(new Uint8Array([78, 16]), { headers: { "X-Ocelli-Width": "2", "X-Ocelli-Height": "1", "X-Ocelli-Channels": "1" } }), mono);
+    const shown = await good.call<{ channels: number; bytes: Uint8Array }>("requestGrey", good.image, { view: good.owner });
+    expect(shown.channels).toBe(1);
+    expect(shown.bytes).toEqual(new Uint8Array([78, 16]));
+    const bad = preview(new Response(new Uint8Array(6), { headers: { "X-Ocelli-Width": "2", "X-Ocelli-Height": "1", "X-Ocelli-Channels": "3" } }), mono);
+    await expect(bad.call<Promise<unknown>>("requestGrey", bad.image, { view: bad.owner })).rejects.toMatchObject({ name: "VideoUnavailable" });
   });
   it("cancels a held video error body when the viewport aborts", async () => {
     const cancel = vi.fn(); const stream = new ReadableStream({ cancel }); const abort = new AbortController();

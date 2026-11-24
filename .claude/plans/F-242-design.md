@@ -459,8 +459,9 @@ the story incomplete. These remain.
 - The last fix rounds of the lazy module and its MONOCHROME2 slice were
   verified by mutation and by the browser suite, not by a further clean
   review pass, so S49 opens with that review.
-- **The folder viewer does not paint a MONOCHROME2 MPEG-2 file**, found by
-  `.claude/reviews/F-242-s49-lazy-mono-pass-1.md` D1. The page refuses a
-  video reply whose channel count is not 3 and then requires 1 for a
-  monochrome row, so no reply passes both, while the local route sends 1.
-  This is plan item 5 and the page clause of AC7.
+- **The folder viewer's MONOCHROME2 video refusal, found by
+  `.claude/reviews/F-242-s49-lazy-mono-pass-1.md` D1, is fixed by this
+  slice A:** the page now accepts exactly one channel for a monochrome
+  video row and exactly three for a colour row, pinned by the
+  `page-video.test.ts` regression, so plan item 5 and the page clause of
+  AC7 hold for the folder viewer.

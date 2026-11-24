@@ -4866,8 +4866,9 @@ mod tests {
     /// test could read. The test drives the two host-callable steps the
     /// glue's Rust branch runs, `decode_to` and the luma landing's
     /// commit, over the real fixture and a real commit, and asserts the
-    /// exact predicate the glue asks, with the session still owning the
-    /// shown frame's bits. It counts no decodes and its name claims none.
+    /// exact predicate the glue asks for the shown index and against a
+    /// sample whose frame was never committed. It counts no decodes and
+    /// its name claims none.
     #[test]
     #[cfg(feature = "mpeg2-worker")]
     fn a_monochrome2_shown_index_answers_the_held_frame_predicate() {
@@ -4887,7 +4888,6 @@ mod tests {
             decode_and_land(&mut source, &mut session, &mut buffers, 0, epoch),
             Ok(())
         );
-        let shown = committed_bits(&session);
         // The exact predicate the glue's show asks at its held-frame
         // shortcut: the shown index, the accepted epoch, and the
         // selection still on the shown sample.
@@ -4895,10 +4895,9 @@ mod tests {
             super::held_frame_committed(&session, Some(0), 0, epoch),
             "the shown mono index answers the held-frame predicate"
         );
-        assert_eq!(
-            committed_bits(&session),
-            shown,
-            "the held frame is still the committed one"
+        assert!(
+            !super::held_frame_committed(&session, Some(1), 1, epoch),
+            "a sample with no committed frame misses the held-frame predicate"
         );
     }
 

@@ -1820,10 +1820,12 @@ mod tests {
     /// the engine level, because the generic SampleShape refusal shares
     /// its wire code 21 and a code assertion cannot tell the two apart. A
     /// one-sample context refuses the point and the region with the
-    /// `Monochrome` variant, and a two-sample context with the generic
-    /// `SampleShape`, so deleting the one-sample check in
-    /// `validate_frame` cannot stay green. The exact sentence lives in
-    /// the module and variant docs, and this test is its executable form.
+    /// `Monochrome` variant, a two-sample context and a context shorter
+    /// than one sample per pixel with the generic `SampleShape`, so
+    /// deleting the one-sample check in `validate_frame` cannot stay
+    /// green, and neither can admitting a shorter buffer as monochrome.
+    /// The exact sentence lives in the module and variant docs, and this
+    /// test is its executable form.
     #[test]
     #[cfg(feature = "mpeg2-worker")]
     fn a_one_sample_context_refuses_by_the_monochrome_variant_and_a_two_sample_one_by_sample_shape()
@@ -1903,6 +1905,37 @@ mod tests {
             ),
             Err(RegionStop::SampleShape),
             "the two-sample context is refused by the generic region SampleShape variant"
+        );
+        // Three stored samples against four pixels: shorter than one
+        // sample per pixel, so not a MONOCHROME2 video's Y plane either,
+        // refused by the generic variant and not by the named one.
+        let mut short = visible_context();
+        short.width = 2;
+        short.height = 2;
+        short.samples = Box::leak(Box::new(
+            [1.0f32, 2.0, 3.0]
+                .into_iter()
+                .map(Stored)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ));
+        assert_eq!(
+            evaluate_point(&point, &short),
+            Err(PointRefusal::SampleShape),
+            "the below-one-sample context is refused by the generic SampleShape variant"
+        );
+        assert_eq!(
+            evaluate_region(
+                &region,
+                &short,
+                &mut points,
+                &mut edges,
+                &mut mask,
+                0,
+                None
+            ),
+            Err(RegionStop::SampleShape),
+            "the below-one-sample context is refused by the generic region SampleShape variant"
         );
         Ok(())
     }

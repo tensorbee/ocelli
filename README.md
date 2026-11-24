@@ -331,8 +331,9 @@ name. The decoder's own refusals are named too: a profile other than Main,
 a level identification above High, 4:2:2 or 4:4:4 chroma, a
 sequence_scalable_extension, a size above its level's bound, and a corrupt
 slice, which is refused with the last good frame kept. A MONOCHROME2
-MPEG-2 file does not yet display in the folder viewer, the page refuses
-its one-channel reply. `@ocelli/core` decodes
+MPEG-2 file displays in the folder viewer: the page adopts its
+one-channel reply and draws the Y plane through the monochrome chain.
+`@ocelli/core` decodes
 MPEG-2 through the separate MPEG-2 module, built by `bin/ocelli.sh
 wasm-mpeg2`: an MPEG-2 instance or DICOMweb input is opened with that
 MPEG-2 build as its `moduleUrl`, and an extracted MPEG-2 stream is opened
