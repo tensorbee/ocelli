@@ -723,3 +723,25 @@ fn named_plane_refuses_an_out_of_range_still_index() -> Result<(), FixtureError>
     );
     Ok(())
 }
+
+// F-203 slice A review pass 3, S5: the coronal branch steps with the still index,
+// hand-computed from PS3.3 C.7.6.2.1-1 over Fixture N.
+
+#[test]
+fn the_coronal_plane_steps_with_the_still_index() -> Result<(), FixtureError> {
+    // Fixture N coronal at index 0: pixel (c, r) is voxel (c, 0, 2 - r),
+    // pixel (2, 1) = voxel (2, 0, 1) = 102 at (3.2, 0.0, 10.0).
+    let volume = fixture_n_volume()?;
+    let coronal = named_plane(&volume, PlaneName::Coronal, 0)?;
+    assert_eq!(pixel(&coronal.image, 2, 1), PlaneSample::Present(102.0));
+    let p = glam::DVec3::new(coronal.origin.x, coronal.origin.y, coronal.origin.z)
+        + coronal.row * (2.0 * coronal.image.column_mm)
+        + coronal.column * (1.0 * coronal.image.row_mm);
+    assert!(
+        (p - glam::DVec3::new(3.2, 0.0, 10.0)).length() < 1e-9,
+        "{p:?}"
+    );
+    let coronal = named_plane(&volume, PlaneName::Coronal, 2)?;
+    assert_eq!(pixel(&coronal.image, 2, 1), PlaneSample::Present(122.0));
+    Ok(())
+}

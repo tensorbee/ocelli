@@ -304,8 +304,9 @@ axis is the exact index along that volume axis and no index is recomputed in
 floating point, so a complete volume has no `Absent` sample on any named
 plane. A volume-axis plane served under a patient name reads a transposed or
 flipped voxel and cannot pass the coronal-acquisition fixture. An `index`
-outside the resolved still axis, a non-finite `index`, or a zero dimension
-there is `VolumeError::PlaneOutOfRange`.
+outside the resolved still axis, or a zero dimension there, is
+`VolumeError::PlaneOutOfRange`. The index is a `u32`, so a negative, fractional
+or non-finite index cannot reach this function.
 
 ## The user oblique
 
