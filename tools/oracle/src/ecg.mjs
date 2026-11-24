@@ -696,12 +696,14 @@ function buildChecks(record, entry) {
         entry.outcome === "drawn" &&
         waveformData?.channels?.every((channel) => channel.length === 0) === true &&
         emptyScan &&
-        (entry.console ?? []).length === 0,
+        (entry.console ?? []).length === 0 &&
+        (entry.listenerConsole ?? []).length === 0,
       detail: {
         outcome: entry.outcome,
         channelLengths: waveformData?.channels?.map((channel) => channel.length),
         emptyScan,
         console: entry.console,
+        listenerConsole: entry.listenerConsole ?? [],
         namedDifference:
           "the showcase refuses waveform-interpretation by name, the reference draws nothing and says nothing",
       },
