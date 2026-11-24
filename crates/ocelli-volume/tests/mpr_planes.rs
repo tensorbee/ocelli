@@ -745,3 +745,35 @@ fn the_coronal_plane_steps_with_the_still_index() -> Result<(), FixtureError> {
     assert_eq!(pixel(&coronal.image, 2, 1), PlaneSample::Present(122.0));
     Ok(())
 }
+
+// F-203 slice A review pass 4, S6. Fixture N, PS3.3 C.7.6.2.1-1, voxel (i, j, k)
+// at (1.6 i, 0.8 j, 10 k) with value 100 k + 10 j + i.
+#[test]
+fn the_sagittal_and_axial_planes_step_with_the_still_index() -> Result<(), FixtureError> {
+    let volume = fixture_n_volume()?;
+    // Sagittal pixel (c, r) is voxel (index, c, 2 - r).
+    let s0 = named_plane(&volume, PlaneName::Sagittal, 0)?;
+    assert_eq!(pixel(&s0.image, 1, 1), PlaneSample::Present(110.0));
+    let p = glam::DVec3::new(s0.origin.x, s0.origin.y, s0.origin.z)
+        + s0.row * (1.0 * s0.image.column_mm)
+        + s0.column * (1.0 * s0.image.row_mm);
+    assert!(
+        (p - glam::DVec3::new(0.0, 0.8, 10.0)).length() < 1e-9,
+        "{p:?}"
+    );
+    let s3 = named_plane(&volume, PlaneName::Sagittal, 3)?;
+    assert_eq!(pixel(&s3.image, 1, 1), PlaneSample::Present(113.0));
+    // Axial pixel (c, r) is voxel (c, r, index).
+    let a0 = named_plane(&volume, PlaneName::Axial, 0)?;
+    assert_eq!(pixel(&a0.image, 2, 1), PlaneSample::Present(12.0));
+    let p = glam::DVec3::new(a0.origin.x, a0.origin.y, a0.origin.z)
+        + a0.row * (2.0 * a0.image.column_mm)
+        + a0.column * (1.0 * a0.image.row_mm);
+    assert!(
+        (p - glam::DVec3::new(3.2, 0.8, 0.0)).length() < 1e-9,
+        "{p:?}"
+    );
+    let a2 = named_plane(&volume, PlaneName::Axial, 2)?;
+    assert_eq!(pixel(&a2.image, 2, 1), PlaneSample::Present(212.0));
+    Ok(())
+}
