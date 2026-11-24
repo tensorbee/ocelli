@@ -454,7 +454,7 @@ their actual viewer workflow and matrix evidence before completion.
 | F-284 | E38.72 | S49 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w | F-263, F-095 | pending |
 | F-265 | E38.60 | S48 | Bounded ECG waveform reading and display in the single showcase viewer | All | 6w | F-245, F-202, F-017 | done |
 | F-285 | E38.73 | - | ECG first draw benchmark subject and runner for the showcase | All | 2w | F-265 | pending |
-| F-288 | E38.74 | S49 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w | F-265 | pending |
+| F-288 | E38.74 | S49 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w | F-265 | done |
 
 ### M14, Out-of-core volume streaming
 

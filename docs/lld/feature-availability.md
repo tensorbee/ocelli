@@ -1,7 +1,7 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265
-**Last updated:** 2026-11-23
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288
+**Last updated:** 2026-11-24
 
 The contract every tier-gated feature declares, and the distinction between a
 working primary path, a declared fallback and an unavailable feature. This is
@@ -228,7 +228,10 @@ worker. Neither path resolves an adapter, requests a GPU device or runs a
 compute shader, so ECG display is available on tier A, tier B and tier C
 alike, and the GPU-less CI browser job draws the same traces as an equipped
 host. A waveform that the reader refuses is a named `waveform-` refusal,
-not a tier answer.
+not a tier answer. F-288 measured cornerstone3D 5.8.2's ECG viewport on the
+same synthetic records. Its named differences are recorded in
+`docs/lld/oracle.md`, section "ECG waveform comparison, F-288", and in the
+More page's F-265 row, and the comparison adds no tier answer of its own.
 
 ## What this contract does not build
 

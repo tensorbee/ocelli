@@ -6501,3 +6501,31 @@ The shader's fused rescale on Apple GPUs is F-235's, and the comparative benchma
 **Deviations from the design plan.** The plan's lead amendment after implementation records what the reviews found the page gained beyond the plan: the trial fetches under its own AbortController that nothing aborts, so every trial runs to completion and the cancellation earlier callers relied on is gone, with the commit right kept by still(). AC7 and AC13 are RED on the old source and GREEN after that change, superseding the plan's GREEN-on-both claims in five named places. OQ4 is ruled from AC15's row as a paintedKey skip in paintTiles with its three clearing sites. The remote fold writes no local window field.
 
 **Notes for future sessions.** The plan's Lead amendment on the remote cell's window, dated 2026-11-23, declares the exception explicitly. The one-owner rule applies to local cells. On a remote cell each frame draws at that frame's own window on every frame step, so a window drag lasts only until the next frame step, and the remote cell's window belongs to F-202 until its remote route carries a window the reader set. AC19's remote batch control is a regression pin on the F-202 landing base with no worker receipt, and no acknowledgement may be added outside F-202's protocol.
+
+## F-288, Measured cornerstone comparison of ECG waveform viewing in the showcase, completed 2026-11-24
+
+**What was built.** The cornerstone3D 5.8.2 comparison F-265 AC26 carried to its own story. The oracle gains a fourth page, `tools/oracle/page/ecg.html` with `ecg.mjs`, and a driver, `node tools/oracle/src/ecg.mjs`, that loads the F-265 synthetic waveform records into cornerstone's legacy ECG viewport and one ECG_NEXT pass through the `@cornerstonejs/metadata` `ecgFromInstance.js` path, then checks each row's named observable against the plan's hand derivation and writes the gitignored `tools/oracle/out/ecg-comparison.json`. The record builders moved into a side-effect-free shared module, `examples/folder-viewer/tests/browser/waveform-records.mjs`, which both waveform suites and the driver import, and `tools/oracle/src/ecg-records.mjs` composes the two cornerstone-only records R3b and R11 with a composer asserted byte-equal to R0. AC1 runs first as the positive control. The More page's F-265 row now names the measured differences only.
+
+**HLD sections implemented.** None. The comparison is validation tooling under HLD section 11 and decision D7, and records measured divergence under decision D14.
+
+**Deviations.** None.
+
+**Crates / packages modified.** tools/oracle/build-page.mjs, tools/oracle/page/ecg.html, tools/oracle/page/ecg.mjs, tools/oracle/src/ecg.mjs, tools/oracle/src/ecg-records.mjs, examples/folder-viewer/tests/browser/waveform-records.mjs, waveform.mjs and waveform-refusals.mjs, scripts/guards/catalogue.py, ci/guard-probe-budget.json, docs/runbooks/guard-verification.md (regenerated), examples/folder-viewer/src/more.html, docs/lld/oracle.md, docs/lld/feature-availability.md.
+
+**Tests added.** The driver's 25 checks over 13 records, AC1 to AC14 of the plan, with AC1 as the gating positive control. The guard catalogue entry `ecg-records.duplicate-id` with its probe. The nine waveform browser suites run unchanged as the regression guard for the moved builders.
+
+**Fixture provenance.** No pixel arithmetic. Every expected value is the plan's hand derivation from DICOM PS3.3 C.10.9 and the cited cornerstone 5.8.2 source lines, recomputed by the design reviewers and, for the module values, run against the pinned `@cornerstonejs/metadata` in design pass 2.
+
+**Verification.** Feature profile on the final staged completion tree, recorded in the commit's verification trailer. Implementation review passes 1 to 6 end with zero defects and zero smells (.claude/reviews/F-288-impl-pass-6.md), and design passes 1 to 4 approved the plan.
+
+**Corpus.** Not applicable. The records are synthetic and carry no patient attributes.
+
+**Tier coverage.** Tier A (WebGPU): not applicable, the comparison draws no Ocelli pixels. Tier B (WebGL2): not applicable, same reason. Tier C (CPU): not applicable, same reason. The oracle page runs cornerstone under the oracle's headless Chromium.
+
+**LLD updated.** docs/lld/oracle.md, the "ECG waveform comparison, F-288" section naming the page, the driver, the record set and the regenerating command. docs/lld/feature-availability.md, the F-265 waveform paragraph points at the measured differences.
+
+**User-facing documentation.** examples/folder-viewer/src/more.html line 162, the F-265 row's pending sentence replaced by the measured named differences. README.md and use.html: no change, because they describe the showcase's own behaviour, which this story does not move.
+
+**Deviations from the design plan.** The console capture claims were narrowed in implementation passes 3 to 6: a message emitted before a record's settle wait is that record's, and one deferred past it is outside what AC8 observes.
+
+**Notes for future sessions.** `tools/oracle/node_modules` must be a real copy, never a symlink, in any worktree that runs `cargo test -p ocelli-oracle`, because the oracle guard test refuses a symlink under `tools/oracle`. The driver is not in any gate arm: re-run `node tools/oracle/src/ecg.mjs` after any cornerstone pin change.

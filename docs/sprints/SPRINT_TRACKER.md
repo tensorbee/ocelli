@@ -246,6 +246,7 @@ Otherwise record `not measured` rather than inventing a capacity input.
 | F-275 | Pooled series window after a file changes | S48 | 1w | not measured | 2026-11-23 |
 | F-279 | S46 review hygiene | S48 | 1w | not measured | 2026-11-23 |
 | F-280 | Viewer window has one owner | S48 | 1w | not measured | 2026-11-23 |
+| F-288 | Measured cornerstone comparison of ECG waveform viewing in the showcase | S49 | 1w | not measured | 2026-11-24 |
 
 ## S46 acceptance status correction, 2026-11-09
 
