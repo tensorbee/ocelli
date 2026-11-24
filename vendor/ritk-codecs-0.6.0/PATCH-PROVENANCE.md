@@ -598,7 +598,7 @@ time. `src/jpeg_2000/mod.rs` and `src/lib.rs` are unchanged by F-270 and
 keep their F-239 digests. Every other published file is byte-identical to
 the archive, and the pins gate refuses any unrecorded byte.
 
-On 2026-11-24 the eight patched `jpeg_2000` files were rustfmt-formatted
+On 2026-11-24 eight of the patched `jpeg_2000` files were rustfmt-formatted
 whole, not hunk by hunk, with
 `cargo fmt --manifest-path vendor/ritk-codecs-0.6.0/Cargo.toml`, which
 changed whitespace, line breaks and rustfmt's own trailing-comma placement,
