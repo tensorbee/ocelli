@@ -7134,7 +7134,8 @@ async function requestGrey(image, options) {
     const channels = Number(response.headers.get("X-Ocelli-Channels"));
     const expected = width * height * channels;
     if (videoImage(image) && (!image.video.source || width !== image.video.source.visibleSize.width ||
-        height !== image.video.source.visibleSize.height || channels !== 3)) {
+        height !== image.video.source.visibleSize.height ||
+        channels !== (image.info.colour ? 3 : 1))) {
       void response.body?.cancel().catch(() => {});
       throw videoUnavailable("The video preview grid did not match its source.");
     }
