@@ -6,8 +6,9 @@
  * `.claude/plans/F-095-design.md`. This module does not measure and it does
  * not edit the drawing layer.
  *
- * F-284 slice A1 makes the store structural. One record per image holds one
- * per-mark group per mark in its tree. Every stored record and every record
+ * F-284 slice A1 makes the store structural. The caller's contract, which
+ * the store does not check, is one record per image whose tree is a
+ * container of one group per mark. Every stored record and every record
  * list is frozen, so neither a put nor a direct write can change history.
  * A put copies only the record it names and shares every other record and
  * every earlier history entry by identity.
@@ -15,12 +16,13 @@
  * AC6 bound, measured on this store with `node --expose-gc` over the
  * `.claude/scratch/ac6-harness.mjs` workload, 10 image records seeded with
  * 4000-point POLYLINE rings and then 50 snapshot puts cycling them, on node
- * v24.13.0, 2026-11-24. Measured peak heap 58,131,048 bytes, the largest of
- * four runs, between 44,529,616 and 45,023,792 bytes above the post-seed
- * baseline, against 895,823,576 bytes for the pre-slice deep-copy store,
- * with 60 distinct record objects reachable against 555. The chosen margin
- * is twice the measured peak, rounded up, so the bound is 120,000,000 bytes
- * of peak heap for this workload. `annotation-state.test.ts` pins the
+ * v24.13.0, 2026-11-24. The harness samples `heapUsed` after `gc()` at each
+ * put, so the figure is the largest retained heap, 58,131,048 bytes, the
+ * largest of four runs, between 44,529,616 and 45,023,792 bytes above the
+ * post-seed baseline, against 895,823,576 bytes for the pre-slice deep-copy
+ * store, with 60 distinct record objects reachable against 555. The chosen
+ * margin is twice that figure, rounded up, so the bound is 120,000,000
+ * bytes of retained heap for this workload. `annotation-state.test.ts` pins the
  * invariants the bound stands on: one record object per put, one shared
  * list per history entry, no copy of any unchanged record.
  */
@@ -28,9 +30,9 @@
 import { contentTree, type ContentItem } from "./sr.js";
 
 export type AnnotationRecord = {
-  id: string;
-  frameOfReference: string;
-  tree: ContentItem;
+  readonly id: string;
+  readonly frameOfReference: string;
+  readonly tree: ContentItem;
 };
 
 export type AnnotationState = {
@@ -147,7 +149,9 @@ export function putAnnotation(
 /**
  * Commit several record puts and record removals as one history entry, for
  * a Load marks that empties one image while it fills another. The removals
- * are applied first, then the puts, so an id in both is re-put.
+ * are applied first, then the puts, so an id in both lists is removed and
+ * put again at the end of the insertion order, while a put of an id that
+ * is not removed replaces it in place.
  * Every put tree is validated and every removal id must name a record
  * before anything is written. An empty batch, a blank id, a blank UID, a
  * refused tree, or a removal with no record refuses the whole batch.
@@ -267,7 +271,7 @@ export function annotationsForFrame(
   return found;
 }
 
-/** The record list from before the latest successful put. */
+/** The record list from before the latest history entry. */
 export function undoAnnotation(state: AnnotationState): AnnotationState | null {
   const prior = state.undo[state.undo.length - 1];
   if (prior === undefined) {

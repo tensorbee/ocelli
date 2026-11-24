@@ -103,6 +103,27 @@ function ringPut(
   return next;
 }
 
+/**
+ * One CODE child under the record's CONTAINER root, a PS3.3 C.18.3.1 CODE
+ * content item. Its code reuses the Length concept.
+ */
+function coded(): ContentItem {
+  return {
+    relationship: null,
+    valueType: "CONTAINER",
+    concept: { scheme: "DCM", value: "125007", meaning: "Measurement Group" },
+    children: [
+      {
+        relationship: "CONTAINS",
+        valueType: "CODE",
+        concept: length,
+        code: length,
+        children: [],
+      },
+    ],
+  };
+}
+
 function reachableRecords(state: AnnotationState): Set<AnnotationRecord> {
   const seen = new Set<AnnotationRecord>();
   const walk = (list: readonly AnnotationRecord[]) => {
@@ -130,6 +151,10 @@ describe("annotation state", () => {
     expect(annotationsForFrame(state, "1.2.4")?.map((record) => record.id)).toEqual(["c"]);
     const listed = annotationsForFrame(state, "1.2.3");
     expect(listed?.[0]).not.toBe(state.records[0]);
+    // A listed record is a fresh copy, and the fresh copy is not frozen,
+    // unlike a record read off the state's records or history.
+    expect(Object.isFrozen(listed?.[0])).toBe(false);
+    expect(Object.isFrozen(state.records[0])).toBe(true);
   });
 
   it("replaces the same id and keeps the new number", () => {
@@ -188,20 +213,27 @@ describe("annotation state", () => {
     expect(state.records).toBe(records);
   });
 
-  it("removes one record as one history entry", () => {
+  it("removes one record as one history entry and clears a non-empty redo", () => {
     let state = createAnnotationState();
     state = put(state, "a", "1.2.3", 1);
     state = put(state, "b", "1.2.3", 2);
     const removed = removeAnnotation(state, "b");
     expect(removed?.records.map((record) => record.id)).toEqual(["a"]);
     expect(removed?.undo).toHaveLength(3);
-    expect(removed?.redo).toEqual([]);
     const undone = removed === null ? null : undoAnnotation(removed);
     expect(undone?.records.map((record) => record.id)).toEqual(["a", "b"]);
     expect(storedNumber(undone as AnnotationState, "b")).toBe(2);
     expect(removeAnnotation(state, "missing")).toBeNull();
     expect(removeAnnotation(state, "")).toBeNull();
     expect(state.records).toHaveLength(2);
+    // A removal after an undo clears the redo that the undo created, so a
+    // stale redo cannot re-apply the pre-removal list.
+    const undoneAgain = undoAnnotation(state);
+    expect(undoneAgain?.redo).toHaveLength(1);
+    const removedAfterUndo = undoneAgain === null ? null : removeAnnotation(undoneAgain, "a");
+    expect(removedAfterUndo?.records).toEqual([]);
+    expect(removedAfterUndo?.redo).toEqual([]);
+    expect(redoAnnotation(removedAfterUndo as AnnotationState)).toBeNull();
   });
 
   it("commits a batch of puts and removals as one history entry", () => {
@@ -222,6 +254,16 @@ describe("annotation state", () => {
     const undone = batch === null ? null : undoAnnotation(batch);
     expect(undone?.records.map((record) => record.id)).toEqual(["a", "b"]);
     expect(storedNumber(undone as AnnotationState, "a")).toBe(1);
+    // A batch put after an undo clears the redo that the undo created, so a
+    // stale redo cannot re-apply the pre-batch list.
+    const undoneBeforeBatch = undoAnnotation(state);
+    expect(undoneBeforeBatch?.redo).toHaveLength(1);
+    const batchAfterUndo = undoneBeforeBatch === null
+      ? null
+      : putAnnotations(undoneBeforeBatch, [{ id: "c", frameOfReference: "1.2.3", tree: report(3) }], []);
+    expect(batchAfterUndo?.records.map((record) => record.id)).toEqual(["a", "c"]);
+    expect(batchAfterUndo?.redo).toEqual([]);
+    expect(redoAnnotation(batchAfterUndo as AnnotationState)).toBeNull();
   });
 
   it("refuses a whole batch without writing the state", () => {
@@ -241,6 +283,23 @@ describe("annotation state", () => {
     expect(putAnnotations(state, [{ id: "b", frameOfReference: "1.2.3", tree: refused }], [])).toBeNull();
     expect(putAnnotations(state, [], ["missing"])).toBeNull();
     expect(putAnnotations(state, [], [""])).toBeNull();
+    // A valid put followed by a refused tree refuses the whole batch.
+    expect(
+      putAnnotations(
+        state,
+        [
+          { id: "b", frameOfReference: "1.2.3", tree: report(2) },
+          { id: "c", frameOfReference: "1.2.3", tree: refused },
+        ],
+        [],
+      ),
+    ).toBeNull();
+    // A valid removal followed by an unknown id refuses the whole batch.
+    expect(putAnnotations(state, [], ["a", "missing"])).toBeNull();
+    // A valid put and a bad removal in one batch refuse the whole batch.
+    expect(
+      putAnnotations(state, [{ id: "b", frameOfReference: "1.2.3", tree: report(2) }], ["a", "missing"]),
+    ).toBeNull();
     expect(state.records).toBe(records);
     expect(state.undo).toHaveLength(undoLength);
   });
@@ -248,14 +307,18 @@ describe("annotation state", () => {
   it("re-puts an id that a batch both removes and puts", () => {
     let state = createAnnotationState();
     state = put(state, "a", "1.2.3", 1);
+    state = put(state, "b", "1.2.4", 2);
     const rePut = putAnnotations(
       state,
       [{ id: "a", frameOfReference: "1.2.3", tree: report(6) }],
       ["a"],
     );
-    expect(rePut?.records.map((record) => record.id)).toEqual(["a"]);
+    // An id in both lists is removed and put again at the end of the
+    // insertion order, while a put of an id that is not removed replaces
+    // it in place.
+    expect(rePut?.records.map((record) => record.id)).toEqual(["b", "a"]);
     expect(storedNumber(rePut as AnnotationState, "a")).toBe(6);
-    expect(rePut?.undo).toHaveLength(2);
+    expect(rePut?.undo).toHaveLength(3);
   });
 
   it("refreshes records without touching undo or redo", () => {
@@ -294,21 +357,43 @@ describe("annotation state", () => {
   it("freezes stored records so a write is refused and undo still restores the original", () => {
     let state = createAnnotationState();
     state = ringPut(state, "a", "1.2.3", 4);
-    state = put(state, "b", "1.2.4", 2);
+    const codedPut = putAnnotation(state, "b", "1.2.4", coded());
+    expect(codedPut).not.toBeNull();
+    state = codedPut as AnnotationState;
     const record = state.records[0];
     if (record === undefined) {
       throw new Error("fixture");
     }
     expect(() => {
-      record.id = "moved";
+      (record as { id: string }).id = "moved";
     }).toThrow();
     expect(() => {
-      record.frameOfReference = "9.9.9";
+      (record as { frameOfReference: string }).frameOfReference = "9.9.9";
     }).toThrow();
+    // A content item's own field is frozen, here PS3.3 C.18.6.1.2's graphic.
     const group = record.tree.children[0];
     if (group === undefined || group.valueType !== "SCOORD") {
       throw new Error("fixture");
     }
+    expect(() => {
+      group.graphic = "POINT";
+    }).toThrow();
+    // The root's children array is frozen.
+    expect(() => {
+      (record.tree.children as ContentItem[]).push(coded());
+    }).toThrow();
+    // A CODE item's code is frozen.
+    const codeRecord = state.records[1];
+    if (codeRecord === undefined) {
+      throw new Error("fixture");
+    }
+    const codeItem = codeRecord.tree.children[0];
+    if (codeItem === undefined || codeItem.valueType !== "CODE") {
+      throw new Error("fixture");
+    }
+    expect(() => {
+      codeItem.code.meaning = "changed";
+    }).toThrow();
     const points = group.points as number[][];
     const first = points[0];
     if (first === undefined) {
@@ -408,8 +493,9 @@ describe("annotation state", () => {
 
   it("holds the AC6 structural sharing bound over 50 snapshots of 4000-point rings", () => {
     // AC6, F-284. The measured bound is recorded beside the store: the
-    // harness peak was 58,131,048 bytes and the bound with the chosen
-    // margin is 120,000,000 bytes of peak heap. This test pins the sharing
+    // largest retained heap the harness sampled was 58,131,048 bytes and
+    // the bound with the chosen margin is 120,000,000 bytes. This test pins
+    // the sharing
     // the bound stands on, one record object per put and one shared list
     // per history entry, which the pre-slice deep-copy store fails at 555
     // reachable records.
