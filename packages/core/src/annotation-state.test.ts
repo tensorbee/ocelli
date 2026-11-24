@@ -521,6 +521,9 @@ describe("annotation state", () => {
       state = put(state, `r${index}`, `1.2.${index}`, index);
     }
     expect(state.undo).toHaveLength(ANNOTATION_HISTORY_CAP);
+    // The 51st put is the trim branch of the cap, the steady state of any
+    // session past 50 edits, so the state it returns must still be frozen.
+    expectFrozenState(state);
     let walk = state;
     for (let index = 0; index < ANNOTATION_HISTORY_CAP; index += 1) {
       const next = undoAnnotation(walk);
@@ -541,6 +544,7 @@ describe("annotation state", () => {
       walked = undoAnnotation(walked) as AnnotationState;
     }
     expect(walked.redo).toHaveLength(ANNOTATION_HISTORY_CAP);
+    expectFrozenState(walked);
     let restored = walked;
     for (let index = 0; index < ANNOTATION_HISTORY_CAP; index += 1) {
       restored = redoAnnotation(restored) as AnnotationState;
@@ -548,13 +552,16 @@ describe("annotation state", () => {
     expect(restored.undo).toHaveLength(ANNOTATION_HISTORY_CAP);
     expect(restored.records).toHaveLength(ANNOTATION_HISTORY_CAP + 1);
     expect(redoAnnotation(restored)).toBeNull();
+    expectFrozenState(restored);
     const bloatedRedo: AnnotationState = {
-      records: [],
+      records: Object.freeze([]),
       undo: [Object.freeze([])],
       redo: Array.from({ length: ANNOTATION_HISTORY_CAP + 1 }, () => Object.freeze([])),
     };
     const undoneBloated = undoAnnotation(bloatedRedo);
     expect(undoneBloated?.redo).toHaveLength(ANNOTATION_HISTORY_CAP);
+    expect(undoneBloated).not.toBeNull();
+    expectFrozenState(undoneBloated as AnnotationState);
     const bloatedUndo: AnnotationState = {
       records: state.records,
       undo: Array.from({ length: ANNOTATION_HISTORY_CAP }, () => state.records),
@@ -562,6 +569,8 @@ describe("annotation state", () => {
     };
     const redoneBloated = redoAnnotation(bloatedUndo);
     expect(redoneBloated?.undo).toHaveLength(ANNOTATION_HISTORY_CAP);
+    expect(redoneBloated).not.toBeNull();
+    expectFrozenState(redoneBloated as AnnotationState);
   });
 
   it("holds the AC6 structural sharing bound over 50 snapshots of 4000-point rings", () => {
