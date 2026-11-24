@@ -28,6 +28,11 @@
 # omits that project's copyright line and sign-off, and carries one marker.
 # The sha256 is of this template.
 #
+# CC0-1.0. Creative Commons publishes
+# https://creativecommons.org/publicdomain/zero/1.0/legalcode.txt
+# This file is that text. It names no copyright holder to fill, so the
+# generator returns it unchanged, the way it returns Apache-2.0 unchanged.
+#
 # Rust standard library. The rust-docs component for the recorded toolchain
 # installs share/doc/rust/COPYRIGHT-library.html.
 #
@@ -68,11 +73,29 @@ url = "https://raw.githubusercontent.com/madler/zlib/v1.3.1/LICENSE"
 sha256 = "bedef11e360220d2185862255ec946883362da75bb093168a30524165483bb1e"
 
 [[file]]
+identifier = "CC0-1.0"
+path = "ci/notices/spdx/CC0-1.0.txt"
+url = "https://creativecommons.org/publicdomain/zero/1.0/legalcode.txt"
+sha256 = "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
+
+[[file]]
 identifier = "rust-std"
 path = "ci/notices/rust-std/COPYRIGHT-library.html"
 url = "rust-docs share/doc/rust/COPYRIGHT-library.html"
 toolchain = "1.97.1"
 sha256 = "0a65bb747c49c7bb816cbc7188319bd6e4e8d08091c1190b8a3c0971c47968ed"
+
+# dropbox/rust-alloc-no-stdlib. At the published commit of alloc-stdlib
+# 0.2.4 the published package carries no licence file and the repository
+# root carries LICENSE, the full BSD-3-Clause text naming Copyright (c)
+# 2016 Dropbox, Inc. This row pins that file from that commit.
+
+[[crate]]
+name = "alloc-stdlib"
+version = "0.2.4"
+path = "ci/notices/crates/alloc-stdlib-0.2.4/LICENSE"
+url = "https://raw.githubusercontent.com/dropbox/rust-alloc-no-stdlib/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE"
+sha256 = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
 
 [[crate]]
 name = "block2"
@@ -195,6 +218,72 @@ reason = "The published package carries no licence file. The repository at the p
 name = "dispatch2"
 version = "0.3.1"
 reason = "The published package carries no licence file. The repository at the published commit carries LICENSE.md and no licence text."
+
+# Enet4/dicom-rs. At the published commit of each 0.10.0 crate the published
+# package carries no licence file, and the commit the package's
+# .cargo_vcs_info.json records is unreachable in the upstream repository and
+# its archive, so no licence file can be pinned at the published commit. The
+# upstream v0.10.0 tag carries LICENSE-APACHE and LICENSE-MIT at the root,
+# but a pin URL commit that differs from the published commit is a refusal.
+
+[[fallback]]
+name = "dicom-core"
+version = "0.10.0"
+reason = "The published package carries no licence file. The commit the package's .cargo_vcs_info.json records is unreachable in the upstream repository and its archive, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "dicom-dictionary-std"
+version = "0.10.0"
+reason = "The published package carries no licence file. The commit the package's .cargo_vcs_info.json records is unreachable in the upstream repository and its archive, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "dicom-encoding"
+version = "0.10.0"
+reason = "The published package carries no licence file. The commit the package's .cargo_vcs_info.json records is unreachable in the upstream repository and its archive, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "dicom-parser"
+version = "0.10.0"
+reason = "The published package carries no licence file. The commit the package's .cargo_vcs_info.json records is unreachable in the upstream repository and its archive, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "dicom-transfer-syntax-registry"
+version = "0.10.0"
+reason = "The published package carries no licence file. The commit the package's .cargo_vcs_info.json records is unreachable in the upstream repository and its archive, so no licence file can be pinned at the published commit."
+
+# The encoding-index crates predate the .cargo_vcs_info.json convention. The
+# published packages carry no licence file and record no published commit,
+# so no licence file can be pinned at the published commit.
+
+[[fallback]]
+name = "encoding_index_tests"
+version = "0.1.4"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "encoding-index-japanese"
+version = "1.20141219.5"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "encoding-index-korean"
+version = "1.20141219.5"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "encoding-index-simpchinese"
+version = "1.20141219.5"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "encoding-index-singlebyte"
+version = "1.20141219.5"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
+
+[[fallback]]
+name = "encoding-index-tradchinese"
+version = "1.20141219.5"
+reason = "The published package carries no licence file and records no published commit, so no licence file can be pinned at the published commit."
 
 [[fallback]]
 name = "objc2"

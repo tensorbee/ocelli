@@ -1239,11 +1239,11 @@ NATIVE_TREE_COMMAND = (
 NATIVE_PACKAGE = re.compile(r"^(?P<name>[A-Za-z0-9_-]+) v(?P<version>\S+)")
 
 
-def _native_tree_pairs(target: str) -> set[tuple[str, str]]:
-    """One shipped target's (name, version) pairs."""
+def _tree_pairs(command: tuple[str, ...], label: str) -> set[tuple[str, str]]:
+    """One shipped graph's (name, version) pairs. `command` includes its
+    `--target`."""
     completed = subprocess.run(
-        [*NATIVE_TREE_COMMAND, "--target", target], cwd=ROOT,
-        capture_output=True, text=True, check=False)
+        command, cwd=ROOT, capture_output=True, text=True, check=False)
     if completed.returncode != 0:
         detail = ""
         for line in (completed.stderr or completed.stdout or "").splitlines():
@@ -1251,7 +1251,7 @@ def _native_tree_pairs(target: str) -> set[tuple[str, str]]:
                 detail = line.strip()
                 break
         raise ShippedClosureError(
-            f"cargo tree --locked --offline failed for {target}. "
+            f"cargo tree --locked --offline failed for {label}. "
             f"Run `cargo fetch --locked` and retry. {detail}")
     pairs: set[tuple[str, str]] = set()
     for raw in completed.stdout.splitlines():
@@ -1259,6 +1259,22 @@ def _native_tree_pairs(target: str) -> set[tuple[str, str]]:
         if match is not None:
             pairs.add((match.group("name"), match.group("version")))
     return pairs
+
+
+def _native_tree_pairs(target: str) -> set[tuple[str, str]]:
+    """One shipped target's (name, version) pairs."""
+    return _tree_pairs([*NATIVE_TREE_COMMAND, "--target", target], target)
+
+
+def _records_by_key(data: dict) -> tuple[dict[tuple[str, str], str], dict[str, dict]]:
+    """The metadata package list indexed by (name, version) and by id."""
+    by_name_version: dict[tuple[str, str], str] = {}
+    by_id: dict[str, dict] = {}
+    for item in data.get("packages", []):
+        key = (str(item.get("name")), str(item.get("version")))
+        by_name_version.setdefault(key, str(item.get("id")))
+        by_id[str(item.get("id"))] = item
+    return by_name_version, by_id
 
 
 def _native_shipped(data: dict) -> dict[str, dict]:
@@ -1269,12 +1285,7 @@ def _native_shipped(data: dict) -> dict[str, dict]:
     cannot resolve one member's feature set alone, which is why the reach
     half is a tree walk and only the records are metadata.
     """
-    by_name_version: dict[tuple[str, str], str] = {}
-    by_id: dict[str, dict] = {}
-    for item in data.get("packages", []):
-        key = (str(item.get("name")), str(item.get("version")))
-        by_name_version.setdefault(key, str(item.get("id")))
-        by_id[str(item.get("id"))] = item
+    by_name_version, by_id = _records_by_key(data)
     found: dict[str, dict] = {}
     for target in NATIVE_ARCHIVE_TARGETS:
         for name, version in _native_tree_pairs(target):
@@ -1289,15 +1300,58 @@ def _native_shipped(data: dict) -> dict[str, dict]:
     return found
 
 
-def _rust_shipped() -> tuple[dict[str, dict], set[str]]:
-    """Records reachable from the two entry points, and the workspace ids.
+# F-202 slice L. The decode module. `packages/wasm/scripts/stage.mjs` ships
+# exactly two wasm modules: the render module (the default build, covered by
+# the filtered metadata query in `_rust_shipped`) and this one. The video and
+# mpeg2 modules are built by `bin/ocelli.sh` but stage.mjs does not ship them
+# today, so their graphs stay out of the closure. The decode build command is
+# `bin/ocelli.sh wasm-decode`: --no-default-features --features
+# decode-worker. A default-feature resolve cannot serve here, because the
+# decode graph names crates only the `decode-worker` feature activates
+# (ocelli-codec's image codecs and ocelli-dicom's parser), and cargo metadata
+# cannot resolve one member's feature set alone (see `_native_shipped`), so
+# the reach half is a tree walk, on the same target the render half filters
+# to, and only the records are metadata.
+DECODE_WASM_TARGET = "wasm32-unknown-unknown"
 
-    The wasm entry point is filtered to wasm32-unknown-unknown. The native
-    entry point is the union of `NATIVE_ARCHIVE_TARGETS`' shipped graphs,
-    read from the feature set `bin/ocelli.sh native` steps 5 and 6 check and
-    link, so the result is the same on every host. Workspace members stay in
-    the record map. Callers that want the third-party set drop those ids.
-    Dev edges are not followed.
+DECODE_TREE_COMMAND = (
+    "cargo", "tree", "--locked", "--offline", "-p", "ocelli-wasm",
+    "--no-default-features", "--features", "decode-worker",
+    "-e", "normal,build", "--prefix", "none", "--format", "{p}",
+    "--target", DECODE_WASM_TARGET,
+)
+
+
+def _decode_shipped(data: dict) -> dict[str, dict]:
+    """The decode module's shipped graph, as id to record.
+
+    `data` is an unfiltered metadata document, the same record source
+    `_native_shipped` reads.
+    """
+    by_name_version, by_id = _records_by_key(data)
+    found: dict[str, dict] = {}
+    for name, version in _tree_pairs(DECODE_TREE_COMMAND, "ocelli-wasm decode"):
+        ident = by_name_version.get((name, version))
+        if ident is None:
+            raise ShippedClosureError(
+                f"{name} v{version} is in the decode module's shipped graph "
+                f"and not in cargo metadata's package list")
+        package = by_id.get(ident)
+        if package is not None:
+            found[ident] = package
+    return found
+
+
+def _rust_shipped() -> tuple[dict[str, dict], set[str]]:
+    """Records reachable from the shipped entry points, and the workspace ids.
+
+    The render wasm entry point is filtered to wasm32-unknown-unknown. The
+    decode module is stage.mjs's second shipped wasm module and is read at
+    its own feature set (`_decode_shipped`). The native entry point is the
+    union of `NATIVE_ARCHIVE_TARGETS`' shipped graphs, read from the feature
+    set `bin/ocelli.sh native` steps 5 and 6 check and link, so the result is
+    the same on every host. Workspace members stay in the record map. Callers
+    that want the third-party set drop those ids. Dev edges are not followed.
     """
     queries = (
         ("ocelli-wasm", ["--filter-platform", "wasm32-unknown-unknown"]),
@@ -1313,6 +1367,9 @@ def _rust_shipped() -> tuple[dict[str, dict], set[str]]:
     # lock, so it is both the record source and the workspace member list.
     data = _cargo_metadata([])
     found.update(_native_shipped(data))
+    # The decode module, stage.mjs's second shipped wasm module, at the
+    # feature set wasm-decode builds with.
+    found.update(_decode_shipped(data))
     for ident in data.get("workspace_members", []):
         members.add(str(ident))
     return found, members
@@ -2227,9 +2284,10 @@ def render_notices(
         "in rust-toolchain.toml.\n"
         f"{_CC_BY_ATTRIBUTION}\n"
         "Closure: third-party crates reachable on a normal or build edge from "
-        "the wasm entry point for wasm32-unknown-unknown, and the union of "
-        "the shipped native graphs of the archive targets recorded in "
-        "scripts/licence_check.py.\n"
+        "the wasm entry point for wasm32-unknown-unknown, the decode module "
+        "at the feature set bin/ocelli.sh wasm-decode builds with, and the "
+        "union of the shipped native graphs of the archive targets recorded "
+        "in scripts/licence_check.py.\n"
         "Workspace members are excluded.\n"
         "A build-dependency crate and a proc-macro crate stay in the list, "
         "because this is the closure the licence gate checks.\n"

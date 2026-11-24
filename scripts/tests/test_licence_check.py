@@ -794,7 +794,7 @@ class Binaries(unittest.TestCase):
         records, members = L._rust_shipped()
         third = [package for ident, package in records.items()
                  if ident not in members]
-        self.assertEqual(len(third), 105)
+        self.assertEqual(len(third), 160)
         blob = L.generate_third_party_licenses()
         text = blob.decode("utf-8")
         names = []
@@ -812,7 +812,7 @@ class Binaries(unittest.TestCase):
         self.assertNotIn("proptest", names)
         self.assertNotIn("Tensorbee", text)
         # cargo metadata lists every workspace member. The closure record map
-        # holds only the crates the two entry points reach.
+        # holds only the crates the shipped entry points reach.
         workspace = {
             str(records[ident]["name"])
             for ident in members if ident in records
@@ -825,6 +825,33 @@ class Binaries(unittest.TestCase):
         self.assertNotIn(b"/home/", blob)
         self.assertNotIn(b".cargo/registry", blob)
         self.assertNotIn(b"\r", blob)
+
+    def test_the_closure_includes_the_decode_module(self) -> None:
+        # packages/wasm/scripts/stage.mjs ships two wasm modules: the render
+        # module and the decode module. The decode module is built by
+        # bin/ocelli.sh wasm-decode with --no-default-features --features
+        # decode-worker, so the crates only that feature activates are in the
+        # shipped closure too. jxl-oxide and alloc-stdlib ride the decode
+        # graph and no shipped graph before F-202 slice L.
+        records, members = L._rust_shipped()
+        names = {str(package["name"]) for ident, package in records.items()
+                 if ident not in members}
+        self.assertIn("jxl-oxide", names)
+        self.assertIn("alloc-stdlib", names)
+
+    def test_the_decode_walk_uses_the_shipped_build_command(self) -> None:
+        # The decode walk resolves the feature set the shipped build uses,
+        # read from the two build scripts, not from this module.
+        stage = (REPO / "packages/wasm/scripts/stage.mjs").read_text(
+            encoding="utf-8")
+        self.assertIn('for (const command of ["wasm", "wasm-decode"])', stage)
+        shell = (REPO / "bin/ocelli.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "--no-default-features --features decode-worker", shell)
+        command = " ".join(L.DECODE_TREE_COMMAND)
+        self.assertIn("--no-default-features", command)
+        self.assertIn("--features decode-worker", command)
+        self.assertIn("wasm32-unknown-unknown", command)
 
     def test_tracked_file_matches_regeneration(self) -> None:
         self.assertEqual(L.binaries_problems(), [])
@@ -1220,7 +1247,8 @@ class Binaries(unittest.TestCase):
         data = tomllib.loads(rewritten)
         self.assertNotIn("identifier", data)
         idents = [row["identifier"] for row in data["file"]]
-        self.assertEqual(idents, ["MIT", "Apache-2.0", "Zlib", "rust-std"])
+        self.assertEqual(
+            idents, ["MIT", "Apache-2.0", "Zlib", "CC0-1.0", "rust-std"])
         self.assertEqual(data["file"][-1]["toolchain"], "1.93.0")
         self.assertEqual(data["file"][-1]["sha256"], "ab" * 32)
         before = tomllib.loads(original)
@@ -1267,12 +1295,12 @@ class Binaries(unittest.TestCase):
             self.assertNotIn("identifier", data)
             self.assertEqual(
                 [row["identifier"] for row in data["file"]],
-                ["MIT", "Apache-2.0", "Zlib", "rust-std"])
+                ["MIT", "Apache-2.0", "Zlib", "CC0-1.0", "rust-std"])
             self.assertEqual(data["file"][-1]["toolchain"], "1.93.0")
             self.assertEqual(
                 data["file"][-1]["sha256"],
                 hashlib.sha256(html.read_bytes()).hexdigest())
-            self.assertEqual(len(data["crate"]), 16)
+            self.assertEqual(len(data["crate"]), 17)
             checked = _run_licence(dest, ["binaries"], env)
             self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
 

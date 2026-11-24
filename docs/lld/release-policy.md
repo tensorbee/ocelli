@@ -30,7 +30,10 @@ standard library compiled into the wasm module and the native binaries. The
 closure is the third-party crates reachable on a normal or build edge from
 the wasm entry point for wasm32-unknown-unknown, and the union of the
 shipped native graphs of the archive targets recorded in
-`scripts/licence_check.py`. Workspace members are excluded.
+`scripts/licence_check.py`. The closure also includes the decode module,
+which `packages/wasm/scripts/stage.mjs` ships beside the render module,
+resolved with exactly the `--no-default-features --features decode-worker`
+set `bin/ocelli.sh wasm-decode` builds with. Workspace members are excluded.
 `python3 scripts/licence_check.py --write binaries` regenerates the file.
 `gate packages` refuses a tarball that carries a `.wasm` file and lacks
 `THIRD_PARTY_LICENSES` or `THIRD_PARTY_NOTICES`. The milestone that lifts
