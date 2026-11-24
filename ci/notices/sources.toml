@@ -3,7 +3,9 @@
 # Gate time reads these files. It does not fetch.
 # python3 scripts/licence_check.py verify-upstream re-fetches every crate pin
 # and every earlier pin from its recorded URL, at its recorded commit where
-# the URL names one and at its recorded tag where it names a tag. It does
+# the URL names one and at its recorded tag where a crate row names one. It
+# also asks the GitHub commits endpoint for the published commit of every
+# tag row, and the commit object must be absent. It does
 # not re-fetch the MIT, Apache-2.0, Zlib, CC0-1.0 or rust-std rows. It is not
 # a gate.
 #
@@ -42,11 +44,18 @@
 # The path is a file from that crate's repository at the package's
 # published commit. The url is that file at that commit. The sha256 is
 # of the pinned bytes. A url commit that differs from the package's
-# published commit is a refusal. The one exception is a row that names a
-# release tag and sets published_commit_unreachable, which records that
-# the published commit is unreachable upstream, so no file can be pinned
-# at it. Any tag row without that record, or without a published commit
-# to record, is a refusal. The published
+# published commit is a refusal. The one exception is a crate row that
+# names a release tag and sets published_commit_unreachable, which
+# records that the published commit is unreachable upstream, so no file
+# can be pinned at it. The exception is exact, and every part of it is
+# an equality. The url must be
+# https://raw.githubusercontent.com/{owner}/{repo}/{tag}/{path}, where
+# {owner}/{repo} is the repository field of the crate's registry
+# Cargo.toml, {tag} is v{version} or {version} exactly, and {path} has
+# no empty, . or .. segment. An earlier row never takes the exception,
+# because it records no published commit. Any tag row without that
+# record, without a published commit to record, or outside that shape,
+# is a refusal. The published
 # commit is the sha1 in .cargo_vcs_info.json in the registry cache. The
 # check reads that file and does not use the network.
 #

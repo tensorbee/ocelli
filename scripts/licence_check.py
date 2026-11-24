@@ -135,7 +135,7 @@ _COPYRIGHT_MARKER = "Copyright (c) <copyright-holder>"
 _APACHE_BOILERPLATE = "Copyright [yyyy] [name of copyright owner]"
 _RAW_COMMIT = re.compile(
     r"^https://raw\.githubusercontent\.com/[^/]+/[^/]+/"
-    r"([0-9a-fA-F]{7,40})(?:/|$)")
+    r"([0-9a-fA-F]{7,40})(?:/(?P<path>.+))?$")
 _RAW_PIN = re.compile(
     r"^https://raw\.githubusercontent\.com/"
     r"(?P<owner>[^/]+)/(?P<repo>[^/]+)/"
@@ -1879,9 +1879,17 @@ def earlier_files(name: str, version: str) -> list[tuple[str, bytes]]:
 
 
 def url_commit(url: str) -> str | None:
-    """The commit named by a raw.githubusercontent.com URL, or None."""
+    """The commit named by a raw.githubusercontent.com URL, or None.
+
+    The path must be plain. An empty, . or .. segment, or a percent
+    escape, resolves outside the commit the URL names, so such a URL
+    names no commit at all.
+    """
     match = _RAW_COMMIT.match(url.strip())
     if match is None:
+        return None
+    path = match.group("path")
+    if path is not None and _raw_path_problem(path) is not None:
         return None
     return match.group(1).lower()
 
@@ -1921,6 +1929,73 @@ def _same_commit(url_sha: str, published: str) -> bool:
     return len(url_sha) >= 7 and published.startswith(url_sha)
 
 
+def published_repository(name: str, version: str) -> str:
+    """The repository field of the crate's registry Cargo.toml, or ''.
+
+    Read offline from the registry cache, the way published_sha1 reads
+    the published commit. This is the upstream repository the tag rule
+    binds a pin URL to, so the unreachability record can only be asked
+    of the crate's own upstream and never of a fork.
+    """
+    folder = f"{name}-{version}"
+    for root in _registry_roots():
+        path = root / folder / "Cargo.toml"
+        if not path.is_file():
+            continue
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return ""
+        package = data.get("package")
+        if not isinstance(package, dict):
+            return ""
+        repository = package.get("repository")
+        if isinstance(repository, str):
+            return repository
+        return ""
+    return ""
+
+
+def _github_owner_repo(repository: str) -> str | None:
+    """`owner/repo` from a GitHub repository URL, or None when it is not one.
+
+    Accepts the https GitHub URL form the registry ships, with an
+    optional git+ prefix and an optional .git suffix. Anything else,
+    a bare owner and repo among them, binds nothing.
+    """
+    text = repository.strip()
+    if text.startswith("git+"):
+        text = text[len("git+"):]
+    prefix = "https://github.com/"
+    if not text.startswith(prefix):
+        return None
+    segments = [segment for segment in text[len(prefix):].split("/")
+                if segment != ""]
+    if len(segments) != 2:
+        return None
+    owner, repo = segments
+    if repo.endswith(".git"):
+        repo = repo[:-len(".git")]
+    if not repo or "%" in owner or "%" in repo:
+        return None
+    return f"{owner}/{repo}"
+
+
+def _raw_path_problem(path: str) -> str | None:
+    """Why a raw URL path is refused, or None when every segment is plain.
+
+    An empty, . or .. segment resolves outside the ref the URL names,
+    so the pinned bytes are not fixed by the URL. A percent escape can
+    hide such a segment from this check, so it is refused too.
+    """
+    if "%" in path:
+        return f"path {path} carries a percent escape"
+    for segment in path.split("/"):
+        if segment in ("", ".", ".."):
+            return f"path {path} has an empty, . or .. segment"
+    return None
+
+
 def _tag_pin(row: dict, url: str) -> tuple[str, bool]:
     """`(tag, URL names that tag)` when a pin row names a release tag.
 
@@ -1937,45 +2012,73 @@ def _tag_pin(row: dict, url: str) -> tuple[str, bool]:
     return tag, names
 
 
-def _tag_pin_problem(row: dict, url: str, label: str) -> str | None:
+def _tag_pin_problem(
+        row: dict, url: str, label: str, repository_of) -> str | None:
     """The refusal for a pin row that names a release tag, or None.
 
-    A pin URL may name a release tag instead of the published commit only
-    when the row records the published commit as unreachable and its URL
-    names that tag in the ref position. The tag must also name the
-    crate's version, so a tag recorded for another version, or a name
-    that is really a branch, is refused. The record is the narrow
-    exception to the published-commit rule. No other rule changes, and a
-    URL that names a commit never reaches this check.
+    The tag exception is narrow, and every part of it is an equality,
+    never a substring. A pin URL may name a release tag instead of the
+    published commit only when the row records the published commit as
+    unreachable and its URL is exactly
+    https://raw.githubusercontent.com/{owner}/{repo}/{tag}/{path},
+    where {owner}/{repo} is the repository field of the crate's
+    registry Cargo.toml, {tag} is v{version} or {version} exactly, and
+    {path} has no empty, . or .. segment. A tag recorded for another
+    version, a branch, another repository, or a path that climbs out
+    of the tag is refused. The exception is a crate row's alone. No
+    other rule changes, and a URL that names a commit never reaches
+    this check.
     """
-    tag, names = _tag_pin(row, url)
+    tag = str(row.get("tag") or "").strip()
     if not tag:
         return None
     unreachable = row.get("published_commit_unreachable") is True
     if not unreachable:
         return (f"{label} pin URL names tag {tag} but does not record "
                 f"the published commit as unreachable")
-    if not names:
+    match = _RAW_TAG.match(url.strip())
+    if match is None or match.group("ref") != tag:
         return f"{label} pin URL does not name the recorded tag {tag}"
     version = str(row.get("version") or "").strip()
-    if version and version not in tag:
+    if version == "":
+        return (f"{label} pin URL names tag {tag} but the row records "
+                f"no version")
+    if tag not in (f"v{version}", version):
         return (f"{label} pin URL names tag {tag} which does not name "
                 f"the crate version {version}")
+    repository = str(repository_of(str(row.get("name") or ""), version) or "")
+    owner_repo = _github_owner_repo(repository)
+    if owner_repo is None:
+        return (f"{label} pin URL names tag {tag} but the crate "
+                f"repository is not a GitHub owner and repo")
+    url_repo = f"{match.group('owner')}/{match.group('repo')}"
+    if url_repo != owner_repo:
+        return (f"{label} pin URL names tag {tag} in {url_repo} but the "
+                f"crate repository is {owner_repo}")
+    problem = _raw_path_problem(match.group("path"))
+    if problem is not None:
+        return f"{label} pin URL {problem}"
     return None
 
 
 def published_commit_problems(
         rows: list[dict] | None = None,
-        sha1_of=None) -> list[str]:
+        sha1_of=None,
+        repository_of=None) -> list[str]:
     """Refuse a crate pin whose URL names a commit other than the published one.
 
     The published commit is read from .cargo_vcs_info.json in the registry
     cache. sha1_of, when given, maps a name and version to that sha1 and
-    the cache is not read. The check does not use the network.
+    the cache is not read. repository_of, when given, maps a name and
+    version to the repository field of the crate's registry Cargo.toml,
+    which binds a tag URL to the crate's own upstream. The check does
+    not use the network.
     """
     problems: list[str] = []
     chosen = crate_pin_rows() if rows is None else rows
     lookup = published_sha1 if sha1_of is None else sha1_of
+    repo_lookup = (published_repository if repository_of is None
+                   else repository_of)
     for row in chosen:
         name = str(row.get("name") or "")
         version = str(row.get("version") or "")
@@ -1988,7 +2091,7 @@ def published_commit_problems(
         if found is None:
             tag, _names = _tag_pin(row, url)
             if tag:
-                problem = _tag_pin_problem(row, url, label)
+                problem = _tag_pin_problem(row, url, label, repo_lookup)
                 if problem is None:
                     published = lookup(name, version)
                     if not published:
@@ -2010,9 +2113,16 @@ def published_commit_problems(
 
 
 def raw_pin(url: str) -> tuple[str, str, str] | None:
-    """`(https://github.com/owner/repo, commit, path)` from a raw pin URL."""
+    """`(https://github.com/owner/repo, commit, path)` from a raw pin URL.
+
+    The path must be plain. An empty, . or .. segment, or a percent
+    escape, resolves outside the commit the URL names, so such a URL
+    names no commit at all and every caller refuses it.
+    """
     match = _RAW_PIN.match(url.strip())
     if match is None:
+        return None
+    if _raw_path_problem(match.group("path")) is not None:
         return None
     owner = match.group("owner")
     repo = match.group("repo")
@@ -2068,11 +2178,14 @@ def attribution_problems(blob: bytes) -> list[str]:
 
 
 def fetch_raw_pin(url: str) -> bytes | None:
-    """Bytes at a raw pin URL, or None when that path is absent at the commit.
+    """Bytes at a raw pin URL, or None when the URL reports absent.
 
-    A transport failure raises BinariesError. Failing to read the commit
-    is a refusal, not a skip. The result is cached for this process.
-    verify-upstream is the caller. The binaries gate does not call this.
+    A transport failure raises BinariesError. An HTTP 404 is an absent
+    path at the commit. An HTTP 422 is a sha that names no commit
+    object, the commits endpoint's second refusal for the unreachability
+    half, and is read as absent too. Any other HTTP error is a refusal,
+    not a skip. The result is cached for this process. verify-upstream
+    is the caller. The binaries gate does not call this.
     """
     cached = _RAW_PIN_CACHE.get(url)
     if cached is not None or url in _RAW_PIN_CACHE:
@@ -2083,7 +2196,7 @@ def fetch_raw_pin(url: str) -> bytes | None:
         with urllib.request.urlopen(request, timeout=60) as response:
             blob = response.read()
     except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+        if exc.code in (404, 422):
             _RAW_PIN_CACHE[url] = None
             return None
         raise BinariesError(
@@ -2100,7 +2213,8 @@ def fetch_raw_pin(url: str) -> bytes | None:
 
 def earlier_commit_problems(
         rows: list[dict] | None = None,
-        blob_at=None) -> list[str]:
+        blob_at=None,
+        repository_of=None) -> list[str]:
     """Refuse an earlier pin whose URL is not the commit the row claims.
 
     The pinned file must exist locally and its digest must be the row's
@@ -2111,12 +2225,19 @@ def earlier_commit_problems(
     bytes at that commit, or to None when the path is absent. A missing
     path is a refusal, not a match. verify-upstream passes the network
     read as blob_at.
+
+    The tag exception is a crate row's alone. upstream_pin_rows marks
+    the crate rows it copies, and only a marked row may name a tag. An
+    [[earlier]] row never takes the exception, because it records no
+    published commit for the record to speak about.
     """
     problems: list[str] = []
     if rows is None:
         chosen = _table_rows(_load_sources(), "earlier", required=False)
     else:
         chosen = rows
+    repo_lookup = (published_repository if repository_of is None
+                   else repository_of)
     seen: dict[str, bytes | None] = {}
     for row in chosen:
         name = str(row.get("name") or "")
@@ -2135,11 +2256,13 @@ def earlier_commit_problems(
         shown_url = found if found is not None else "none"
         shown_claimed = claimed if claimed else "absent"
         tag, _names = _tag_pin(row, url)
-        if tag and found is None:
+        if tag and found is None and row.get("_crate_pin") is True:
             # A URL that names a commit never reaches the tag exception,
             # not even when the row also records a tag. The claimed
-            # commit is what the shipped sentence names.
-            problem = _tag_pin_problem(row, url, label)
+            # commit is what the shipped sentence names. Only a row
+            # marked by upstream_pin_rows may take the exception, so an
+            # [[earlier]] row never does.
+            problem = _tag_pin_problem(row, url, label, repo_lookup)
             if problem is not None:
                 problems.append(problem)
                 continue
@@ -2186,6 +2309,11 @@ def upstream_pin_rows() -> list[dict]:
     rows: list[dict] = []
     for row in crate_pin_rows():
         copied = dict(row)
+        # The marker is set here, never read from the table. It is what
+        # lets a copied crate row take the tag exception inside
+        # earlier_commit_problems, an exception an [[earlier]] row never
+        # gets.
+        copied["_crate_pin"] = True
         if str(copied.get("commit") or "").strip() == "":
             parsed = raw_pin(str(copied.get("url") or ""))
             if parsed is not None:
@@ -2195,34 +2323,40 @@ def upstream_pin_rows() -> list[dict]:
     return rows
 
 
-def _published_commit_url(url: str, published: str) -> str | None:
-    """The raw URL for the pinned path at the published commit, or None.
+def _commit_object_url(repository: str, published: str) -> str | None:
+    """The GitHub commits endpoint URL for the published commit, or None.
 
-    `url` is a tag pin URL. The published commit replaces the tag in the
-    ref position, so the fetch asks the same question a commit pin asks.
+    The owner and repo come from the crate's registry repository field,
+    the same binding the tag rule uses, so the unreachability record is
+    asked of the crate's own upstream. The endpoint answers for the
+    commit object itself, not for a file path.
     """
-    match = _RAW_TAG.match(url.strip())
-    if match is None:
+    owner_repo = _github_owner_repo(repository)
+    if owner_repo is None:
         return None
-    return (f"https://raw.githubusercontent.com/"
-            f"{match.group('owner')}/{match.group('repo')}/"
-            f"{published}/{match.group('path')}")
+    return f"https://api.github.com/repos/{owner_repo}/commits/{published}"
 
 
 def _unreachable_commit_problems(
-        fetch, rows: list[dict] | None = None) -> list[str]:
+        fetch, rows: list[dict] | None = None,
+        repository_of=None) -> list[str]:
     """The network half of the unreachability record for crate tag rows.
 
     A tag row records the published commit as unreachable upstream. This
     reads the published commit from the package's .cargo_vcs_info.json
-    and fetches the pinned path at that commit. Bytes there mean the
-    commit is reachable, which contradicts the record, and a crate with
-    no published commit cannot record one as unreachable. The offline
-    gate cannot run this, because it does not fetch. verify-upstream is
-    the caller.
+    and asks the GitHub commits endpoint of the crate's repository for
+    that commit object. An answer means the commit is reachable, which
+    contradicts the record, and a crate with no published commit cannot
+    record one as unreachable. The endpoint answers 404 for an unknown
+    sha and 422 for a sha that names no commit object, and both are read
+    as absent. A file path is never probed, because a reachable commit
+    can lack the pinned path. The offline gate cannot run this, because
+    it does not fetch. verify-upstream is the caller.
     """
     problems: list[str] = []
     chosen = crate_pin_rows() if rows is None else rows
+    repo_lookup = (published_repository if repository_of is None
+                   else repository_of)
     for row in chosen:
         url = str(row.get("url") or "")
         tag, _names = _tag_pin(row, url)
@@ -2237,10 +2371,27 @@ def _unreachable_commit_problems(
                 f"{label} pin URL names tag {tag} but no published "
                 f"commit is recorded for it")
             continue
-        commit_url = _published_commit_url(url, published)
-        if commit_url is None:
+        repository = str(repo_lookup(name, version) or "")
+        owner_repo = _github_owner_repo(repository)
+        if owner_repo is None:
+            problems.append(
+                f"{label} pin URL names tag {tag} but the crate "
+                f"repository is not a GitHub owner and repo")
             continue
-        if fetch(commit_url) is not None:
+        match = _RAW_TAG.match(url.strip())
+        if match is None:
+            problems.append(
+                f"{label} pin URL names tag {tag} but its URL names no "
+                f"GitHub repository")
+            continue
+        url_repo = f"{match.group('owner')}/{match.group('repo')}"
+        if url_repo != owner_repo:
+            problems.append(
+                f"{label} pin URL names tag {tag} in {url_repo} but the "
+                f"crate repository is {owner_repo}")
+            continue
+        commit_url = _commit_object_url(repository, published)
+        if commit_url is not None and fetch(commit_url) is not None:
             problems.append(
                 f"{label} published commit {published} is reachable, so "
                 f"the pin must name the commit, not tag {tag}")
@@ -2251,10 +2402,11 @@ def verify_upstream_problems(blob_at=None) -> list[str]:
     """Re-fetch every crate pin and every earlier pin, and compare bytes.
 
     The comparison is against the pinned file's recorded sha256. Every
-    crate tag row is also fetched at its published commit, which must be
-    absent. blob_at, when given, stands in for the network and returns
-    None when the path is absent at that commit. A difference is a
-    refusal, and so is a missing file. The floor gate does not call this.
+    crate tag row also has its published commit asked of the GitHub
+    commits endpoint, and the commit object must be absent. blob_at,
+    when given, stands in for the network and returns None when the
+    commit or the path is absent. A difference is a refusal, and so is
+    a missing file. The floor gate does not call this.
     """
     fetch = fetch_raw_pin if blob_at is None else blob_at
     try:
