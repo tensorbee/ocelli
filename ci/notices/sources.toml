@@ -2,7 +2,8 @@
 # python3 scripts/licence_check.py binaries checks every sha256 in this file.
 # Gate time reads these files. It does not fetch.
 # python3 scripts/licence_check.py verify-upstream re-fetches every crate pin
-# and every earlier pin from its recorded URL at its recorded commit. It does
+# and every earlier pin from its recorded URL, at its recorded commit where
+# the URL names one and at its recorded tag where it names a tag. It does
 # not re-fetch the MIT, Apache-2.0, Zlib, CC0-1.0 or rust-std rows. It is not
 # a gate.
 #
@@ -44,7 +45,8 @@
 # published commit is a refusal. The one exception is a row that names a
 # release tag and sets published_commit_unreachable, which records that
 # the published commit is unreachable upstream, so no file can be pinned
-# at it. Any tag row without that record is a refusal. The published
+# at it. Any tag row without that record, or without a published commit
+# to record, is a refusal. The published
 # commit is the sha1 in .cargo_vcs_info.json in the registry cache. The
 # check reads that file and does not use the network.
 #
@@ -227,9 +229,11 @@ reason = "The published package carries no licence file. The repository at the p
 # package carries no licence file, and the commit the package's
 # .cargo_vcs_info.json records is unreachable in the upstream repository and
 # its archive, so no licence file can be pinned at the published commit.
-# The five 0.10.0 crates were published from the upstream v0.10.0 release
-# tag, whose root carries LICENSE-APACHE and LICENSE-MIT. Each row below
-# pins LICENSE-MIT from that tag and records both facts. The pinned text
+# The five 0.10.0 crates correspond to the upstream v0.10.0 release tag,
+# whose crate manifests are version 0.10.0 and whose root carries
+# LICENSE-APACHE and LICENSE-MIT. Each row below pins the upstream text of
+# LICENSE-MIT from that tag, because the packaged commit is not reachable,
+# and records both facts. The pinned text
 # names Copyright (c) 2016 Eduardo Pinho and is the same text the vendored
 # dicom-object 0.10.0 package ships, accepted for the same reason in
 # vendor/dicom-object-0.10.0/PATCH-PROVENANCE.md.

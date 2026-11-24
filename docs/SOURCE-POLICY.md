@@ -266,9 +266,10 @@ F-220 copies licence texts into `ci/notices/` and names each source in
    notices are the standard text of the CC0-1.0 licence each crate
    declares. The alloc-stdlib pin is the upstream BSD-3-Clause text, which
    permits redistribution with the notice kept, and that pinned file is
-   the notice. The dicom-rs pin is the upstream MIT text at the release
-   tag the five crates were published from, which permits redistribution
-   with the notice kept, and that pinned file is the notice.
+   the notice. The dicom-rs pin is the upstream MIT text at the v0.10.0
+   release tag the five crates correspond to, which permits
+   redistribution with the notice kept, and that pinned file is the
+   notice.
 
 ### S08 codec dependencies
 
