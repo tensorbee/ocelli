@@ -886,7 +886,10 @@ wasm-opt, measured 940,335 bytes on 2026-11-05, against 75 bytes for an empty
 module through the `decode-worker` features, so that module carries
 `jxl-oxide`, `ritk-codecs` and `alloc-stdlib`, each named in
 `scripts/decode_graph_check.py`'s pinned package set. The render module and
-`ocelli-native` still do not reach `ocelli-codec`.
+`ocelli-native` still do not reach `ocelli-codec`. `alloc-stdlib` ships no
+licence file and has no pinned text in `ci/notices/sources.toml`, and the
+licence closure does not yet include the decode module, which F-202 owns in
+S49.
 
 ## Known does not mean available
 
