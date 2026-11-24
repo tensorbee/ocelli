@@ -3191,7 +3191,67 @@ stream with the MPEG-2 module".
   prints its chroma rows to three decimals and the build's matrices are
   H.273's and PS3.3's, so the two differ by at most 0.1814 of 255 there,
   measured under D14. AC7's native frame-code check over the six MPEG-2
-  corpus clips is still open.
+  corpus clips landed in S49 slice B and is recorded below.
+
+### AC7 and AC9 measured natively, S49 slice B
+
+AC7's native frame-code check is
+`crates/ocelli-codec/tests/mpeg2_corpus_identity.rs`. It decodes the five
+colour clips' published corpus streams through `Mpeg2Session` in a
+fixed-seed shuffled order, the browser suite's shuffle algorithm with its
+fixed seed, and reads frame
+`n`'s embedded code from its pixels by the fixture generator's paragraph,
+the gold's code, all 60 of 60 for every clip. The interlaced clips' field
+bands are held at the source's two levels below the marker block, luma row
+64 and chroma row 32, 100 on even rows and 156 on odd rows within 12, so a
+decoder that swaps the fields or line-doubles one refuses. The MONOCHROME2
+clip's Y plane equals the progressive clip's Y plane byte for byte, frame
+by frame. The table skips with a named reason only when `corpus/data` is
+absent, never silently.
+
+AC9's divergence from ffmpeg is measured, never claimed absent, because
+Annex A does not define one IDCT. The harness is the `mpeg2_divergence`
+example in `ocelli-codec`:
+
+```
+CARGO_TARGET_DIR=<target> cargo run --release -p ocelli-codec --example mpeg2_divergence -- corpus
+```
+
+It decodes all six clips through `Mpeg2Session`, runs the host ffmpeg over
+the same streams to raw planes, prints one row per frame with the frame
+code read back from both decodes and each plane's largest and mean absolute
+difference, and prints a per-plane summary per clip. The recorded run was
+made on 2026-11-24 against the corpus gold's own decoder command, with
+ffmpeg's first version line `ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers` and, for every colour clip,
+
+```
+ffmpeg -hide_banner -loglevel error -threads 1 -i corpus/data/video_streams/<clip>.bin -map 0:v:0 -an -pix_fmt yuv420p -fps_mode passthrough -threads 1 -f rawvideo pipe:1
+```
+
+with `gray` in place of `yuv420p` for the MONOCHROME2 clip. Per clip and
+plane, largest and mean absolute difference over all 60 frames of every
+frame:
+
+| clip | y largest | y mean | cb largest | cb mean | cr largest | cr mean |
+|---|---|---|---|---|---|---|
+| video_mpeg2_es | 0 | 0.0000 | 0 | 0.0000 | 0 | 0.0000 |
+| video_mpeg2_ts | 0 | 0.0000 | 0 | 0.0000 | 0 | 0.0000 |
+| video_mpeg2_es_interlaced | 0 | 0.0000 | 0 | 0.0000 | 0 | 0.0000 |
+| video_mpeg2_es_fields | 0 | 0.0000 | 0 | 0.0000 | 0 | 0.0000 |
+| video_mpeg2_ps | 0 | 0.0000 | 0 | 0.0000 | 0 | 0.0000 |
+| video_mpeg2_es_mono2 | 20 | 2.0611 | | | | |
+
+Every frame's code read back from both decodes equals its index, 60 of 60,
+on every clip. These figures are measured divergence for these clips and
+this ffmpeg build, never equality, and they are no decoder tolerance: a
+different ffmpeg build can differ, because Annex A does not define one
+IDCT. The MONOCHROME2 row is ffmpeg's own yuv420p-to-gray conversion, not a
+decoder difference, measured directly: the mono clip's stream is the
+progressive clip's byte for byte by the gold digests, its Y plane equals
+the progressive clip's Y plane through the session (AC7 above), the
+progressive clip's planes measured largest 0 against ffmpeg's yuv420p
+output, and ffmpeg's own yuv420p luma against its own gray output for the
+same stream measures the same largest 20 and mean 2.0611.
 
 ### What the reviewer still owes AC14
 
