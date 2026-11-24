@@ -1,6 +1,6 @@
 # F-203, Orthographic and oblique MPR in the single showcase viewer
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.13
 **Sprint**: S49
 **Estimate**: 6w
@@ -50,6 +50,97 @@ pub struct Volume {
 - Measure with the benchmark harness before optimising anything. The
   intuitions that work in JavaScript do not transfer.
 ```
+
+`docs/hld/14-the-boundary-in-code.md:39-58`, section 17.2, the bulk channel
+the instance bytes ride, in the one order that is correct:
+
+```typescript
+#[wasm_bindgen]
+impl Session {
+    /// Reserve `len` bytes and return a pointer into linear memory.
+    pub fn alloc(&mut self, len: usize) -> *mut u8 { /* ... */ }
+    /// Hand ownership back; `ptr` must be the value returned by `alloc`.
+    pub fn commit_frame(&mut self, ptr: *mut u8, len: usize, meta: &FrameMeta) { /* ... */ }
+}
+// packages/core/src/bulk.ts -- the ONLY correct order
+const ptr = session.alloc(bytes.byteLength);
+// Build the view AFTER the allocation. Use it immediately. Let it go.
+new Uint8Array(wasm.memory.buffer, ptr, bytes.byteLength).set(bytes);
+session.commit_frame(ptr, bytes.byteLength, meta);
+```
+
+with the trap the same section states at line 58: "NEVER CACHE THE VIEW A
+module-level const HEAP = new Uint8Array(wasm.memory.buffer) is the classic
+failure. Any wasm memory growth relocates the ArrayBuffer and detaches every
+outstanding view".
+
+`docs/hld/14-the-boundary-in-code.md:60-81`, section 17.3, the event ring
+the worker's answers ride:
+
+```rust
+// ocelli-wasm/src/ring.rs -- single producer (Rust), single consumer (JS)
+#[repr(C)]
+pub struct RingHeader {
+    pub head: u32, // producer writes
+    pub tail: u32, // consumer writes
+    pub cap: u32, // power of two
+    pub dropped: u32, // overflow count; nonzero means JS is not draining
+}
+#[repr(C)]
+pub struct Event {
+    pub kind: u32,
+    pub viewport: u32,
+    pub seq: u64,
+    pub payload: [u8; 32],
+}
+// 48-byte stride. JS reads with a DataView at header_size + i * 48.
+```
+
+`docs/hld/21-worker-protocol.md:20-29`, section 24, the protocol the two
+existing workers already follow and the volume worker joins:
+
+```text
+main -> decode : { kind:'decode', seriesId, frameIndex, buffer } [transfer]
+decode -> render : { kind:'frame', frameId, buffer, meta } [transfer]
+main -> render : { kind:'commands', buffer } [transfer]
+render -> main : drained event ring [copy]
+// Always transfer, never copy:
+// worker.postMessage(msg, [msg.buffer]);
+```
+
+with the role rule the same section states:
+
+```text
+Three roles: the main thread, N decode workers each with its own
+WebAssembly instance, and one render worker owning the GPUDevice and every
+OffscreenCanvas. Decode workers never touch the GPU; the render worker
+never decodes.
+```
+
+`docs/hld/16-volume-representation.md:33-37`, section 19, the layout rule
+and the brick decomposition the volume carries:
+
+```text
+- **Layout.** One contiguous allocation, x fastest then y then z. Slice n
+  starts at n \* dims\[0\] \* dims\[1\] \* bytes_per_voxel. Do not introduce
+  a per-slice Vec; the whole point is a single upload region.
+
+- **Bricks and a level axis, from the start.** The volume carries a
+  multiscale level axis and 128³ brick decomposition even when a series fits
+  comfortably. Phase 1 uploads every brick; §30 makes residency selective.
+  Retrofitting a level axis into a volume model that never had one is the
+  rewrite cornerstone3D cannot afford.
+```
+
+Decision D11 (`docs/hld/11-decision-log.md:32`) is the residency rule the
+worker applies host-side under `VOLUME_RESIDENCY_BYTES`, quoted as one row
+of the decision log: "Chunked
+residency is the default path", the rejected alternative "Brick only above
+a size threshold", the consequence "Bounded GPU memory becomes a claim, not
+a fallback". Decision D5 (`docs/hld/11-decision-log.md:26`) is the
+concurrency rule the volume worker inherits: "Single-threaded, one instance
+per worker", so three cells' requests serialize inside one worker and no
+volume for one key is constructed twice.
 
 `docs/hld/B-parity-surface.md:24`, Appendix B, the row this story touches:
 
@@ -131,44 +222,66 @@ last good frame. No error concealment is applied".
 
 ## What the specification does not cover
 
-The HLD specifies the `Volume` struct (section 19) and the tier rule
-(section 7) but says nothing about MPR controls, plane production routes or
-viewer layout. Grep over `docs/hld/` for MPR, reslice, orthographic,
+The HLD specifies the boundary (section 17), the worker protocol (section
+24), the `Volume` struct with its layout and brick rule (section 19) and the
+tier rule (section 7), but says nothing about MPR controls, the volume
+worker's message contract, the per-cell mode vocabulary or the plane request
+and reply fields. Grep over `docs/hld/` for MPR, reslice, orthographic,
 sagittal and coronal returns only the tier paragraph, the migration order
 ("stack viewports first ... then MPR, then 3D",
 `docs/hld/09-migration.md:24`) and the Phase 1 scope line
 (`docs/hld/01-purpose-and-scope.md:24`). This plan therefore decides, and a
 reviewer should challenge, the following:
 
-1. The wire route and its request and reply fields. The reply reuses the
-   `Preview` field vocabulary (`examples/folder-viewer/src/preview.rs:141-191`)
-   plus plane geometry facts. Exact JSON keys are implementation detail.
+1. The volume worker's message contract and its request and reply fields.
+   The reply's fact vocabulary follows the plane facts the native design
+   already named (width, height, column and row spacing, edge letters, the
+   `Absent` count), carried as worker messages rather than route JSON.
+   Exact keys are implementation detail.
 2. Control placement in `page.html`. An orientation mode per viewport cell
-   (stack, acquired, axial, sagittal, coronal, oblique), a slice or index control per
-   cell and an oblique angle input join the existing viewport controls next to
-   the tile-mode vocabulary (`examples/folder-viewer/src/page.html:1266`).
-   Stack is the way back out of MPR: it returns the cell to the acquired
-   frame, where the per-frame tools work again. The named planes are
-   patient-space planes resolved in Rust (Lead ruling for
-   D2 below and the Scope section).
-3. Per Lead ruling 2, MPR is an orientation mode of each viewport cell, chosen
-   per cell, and the page's layout picker already offers 1 by 1 up to 3 by 3
-   cells (`page.html:898-908`, help text `page.html:1265`). An MPR preset sets
-   the 3 by 1 arrangement, one row of three cells, `data-columns` 3 and
-   `data-rows` 1 (`page.html:901`, where the picker's "1 by 3" button at
-   `page.html:905` is one column of three rows and is not the preset), whose
-   three cells show the patient-space axial, sagittal
-   and coronal planes of the outlined cell's series, sharing
-   one cached volume. The one-viewport story of the earlier draft is
-   superseded. A separate MPR-only layout is still not built. Tile mode stays
-   out of scope.
+   (stack, acquired, axial, sagittal, coronal, oblique), a slice or index
+   control per cell and an oblique angle input join the existing viewport
+   controls next to the tile-mode vocabulary
+   (`examples/folder-viewer/src/page.html:1266`). Stack is the way back out
+   of MPR: it returns the cell to the acquired frame, where the per-frame
+   tools work again. The named planes are patient-space planes resolved in
+   Rust inside the worker (the lead architecture's item 3, and the earlier
+   ruling for D2, which stands).
+3. Per the earlier ruling 2, which stands, MPR is an orientation mode of
+   each viewport cell, chosen per cell, and the page's layout picker already
+   offers 1 by 1 up to 3 by 3 cells (`page.html:898-908`, help text
+   `page.html:1265`). An MPR preset sets the 3 by 1 arrangement, one row of
+   three cells, `data-columns` 3 and `data-rows` 1 (`page.html:901`, where
+   the picker's "1 by 3" button at `page.html:905` is one column of three
+   rows and is not the preset), whose three cells show the patient-space
+   axial, sagittal and coronal planes of the outlined cell's series, sharing
+   one volume resident in the worker. A separate MPR-only layout is still
+   not built. Tile mode stays out of scope.
 4. A folder holding slices of more than one frame of reference or more than
    one orientation group refuses MPR by name instead of picking a candidate,
    because `group_volumes` returns one candidate per group
    (`crates/ocelli-volume/src/lib.rs:148-164`, `docs/lld/volumes.md:30-34`)
    and choosing one silently would draw a partial volume.
-5. The remote route is named unavailable in this story. See Scope and Open
-   question 1, which now carries a third option beside the two cuts.
+5. Where the page gets the instance bytes on each route. Measured, not
+   assumed. On the local route the page posts the `File` object itself to
+   `/file` (`countedFilePost`, `page.html:4677-4684`, `body: file`) and
+   reads no full body today. Its one full read is the marks document reader
+   (`bytes = new Uint8Array(await file.arrayBuffer())`, `page.html:11249`)
+   and its liveness probe reads one byte
+   (`file.slice(0, 1).arrayBuffer()`, `page.html:6855`), so the volume
+   route adds one named read, stated in Scope. On the remote route only
+   the selected instance's body exists in the page today:
+   `fetchSelectedInstance` starts a new intent and `#beginIntent` aborts
+   every live job and releases the staged one
+   (`dicomweb-viewer.ts:1030`, `dicomweb-viewer.ts:495-509`), so every
+   other slice of the series needs a fetch the one-instance provider
+   cannot run concurrently. That body is a `multipart/related` payload
+   with a boundary (`#collectInstance` returns `{ raw, boundary }`,
+   `dicomweb-viewer.ts:1068-1123`, `maxResponseBytes` 32 MiB at line 1090)
+   and `#postInstance` posts it to `/dicweb/instance`
+   (`dicomweb-viewer.ts:1125-1144`). The selected instance is not fetched
+   twice, and the series retrieval the other slices need is phase 2 of the
+   bytes route, designed in Scope.
 6. No tolerance, error bound or deviation is changed by this plan.
 
 ## Problem and reproducer
@@ -187,7 +300,12 @@ and pass their crate tests. The viewer's local route draws a stack by
 posting each file to `POST /file` (`examples/folder-viewer/src/page.html:4680`)
 and painting per-frame grey replies from `POST /preview` into a 2D canvas
 (`page.html:7302-7330`). Nothing server-side ever assembles a `Volume` for
-the viewer, and nothing page-side offers a plane.
+the viewer, and nothing page-side offers a plane. Nothing wasm-side offers
+one either: the crate sources under `crates/ocelli-wasm/src` are
+`canvas.rs`, `cpu_resize.rs`, `lib.rs`, `panic.rs`, `remote.rs`,
+`remote_waveform.rs`, `session.rs`, `tier_label.rs`, `video.rs` and a
+`video/` directory, and grep finds no reslice or volume export there. That
+boundary gap is what the lead architecture's new exports close.
 
 This is a story because the capability is split across the boundary between
 the library and the user-facing application, which is exactly what the
@@ -195,49 +313,307 @@ backlog row and the More audit record.
 
 ## Scope, API and compatibility
 
-In scope, local route end to end:
+In scope, both routes end to end in two phases, the browser worker route the operator's
+GPU route ruling fixes:
 
-- A new `POST /mpr` route in the server's route table
-  (`examples/folder-viewer/src/serve.rs:593-668`, where every data route is
-  declared). The request names the held files of one series by their file
-  ids (the page received them from `POST /file`, whose route calls
-  `insert_posted` at `serve.rs:2587`, defined `held.rs:1582`), the viewport
-  cell, the orientation mode (acquired, axial, sagittal, coronal or oblique),
-  the still index or, for oblique, the two angles, plus the window selection
-  and invert flag the preview route already carries. The window selection is
-  a preset or a numeric window only. A file window index on a plane is
-  refused by name, because the file's window pairs are per frame
-  (`preview.rs:178-184`) and a plane is not one frame.
-- A DICOM-to-frame conversion, designed here because the viewer's decode path
-  produces `HeldFrame` (`preview.rs:761-799`), which carries no
-  `ImagePlane`, no IPP and no frame of reference. One named function,
-  `frame_plane`, in the new viewer module
-  `examples/folder-viewer/src/mpr.rs` reads Image Position (Patient), Image
-  Orientation (Patient),
-  PixelSpacing, Rows, Columns and Frame of Reference UID from each accepted
-  file and builds `ImagePlane::new` through `PixelSpacing::new(row_mm,
-  column_mm)` (`crates/ocelli-pixel/src/image_plane.rs:82-87`, whose
-  parameter order is DICOM's row-then-column) and `DecodedFrame::new`
-  (`crates/ocelli-cache/src/image.rs:315-319`), in the style of
-  `crates/ocelli-volume/tests/construct.rs:48-66`. Its refusals are named:
+- The Cargo feature. A `volume-worker` feature in
+  `crates/ocelli-wasm/Cargo.toml`'s `[features]` block
+  (`Cargo.toml:88-163`), in the pattern of `video-worker`
+  (`Cargo.toml:121-145`), which implies `render-worker`, so the module is
+  the render surface beside the decoder. Its edges are the `decode-worker`
+  set plus the volume surface: `dep:ocelli-volume`, `dep:ocelli-dicom`,
+  `dep:ocelli-pixel`, `dep:ocelli-codec` with `ocelli-codec/image` (the
+  decode-worker's exact codec edge, `Cargo.toml:158-163`). No
+  `dep:ocelli-cache` edge exists, because `ocelli-cache` is a non-optional
+  dependency of the crate (`Cargo.toml:192-193`) and `dep:` names an
+  optional dependency, so naming it in a feature list is a cargo manifest
+  error. `ocelli-volume` is not a dependency of `ocelli-wasm` today, so the
+  write set adds the optional declaration
+  `ocelli-volume = { path = "../ocelli-volume", optional = true }` beside
+  the other optional edges, with a comment naming the volume-worker feature
+  as its only user. The named user is `bin/ocelli.sh wasm-volume`,
+  satisfying the no-flag-without-a-named-user rule the manifest records at
+  `Cargo.toml:169-173`. The default and the shipping render module are
+  unchanged (`Cargo.toml:115`): its dependency set and its size budget stay
+  what F-110 and F-241 recorded (`Cargo.toml:89-100`). The shared
+  `ocelli-codec` declaration stays `default-features = false` with `video`
+  and is not duplicated (`Cargo.toml:107-112`), so the volume module also
+  links the demuxer the `video` feature carries, its size budget records
+  that cost, and this is accepted rather than a second declaration.
+- The graph check. `scripts/decode_graph_check.py`'s manifest loop refuses
+  any feature other than `video-worker`, `decode-worker` or `mpeg2-worker`
+  that names `dep:ocelli-codec`, `ocelli-codec/...`, `dep:ocelli-dicom` or
+  `ocelli-dicom/...` (`scripts/decode_graph_check.py:237-258`), so the write
+  set adds `volume-worker` to that loop's accepted names with an exact-set
+  assertion in the decode-worker's pattern, and a `cargo tree` graph check
+  in the `graphs()` pattern (`scripts/decode_graph_check.py:427-440`) that
+  pins what the volume build links.
+- The build command. A new `wasm-volume` case in `bin/ocelli.sh` beside
+  `wasm-decode` (`bin/ocelli.sh:815-825`) and `wasm-video`
+  (`bin/ocelli.sh:827-855`): `wasm_remap_config`, then `wasm-pack build
+  crates/ocelli-wasm --target web --out-dir pkg-volume --
+  --no-default-features --features volume-worker --config "$WASM_REMAP"`.
+  Release, same profile.
+- The pack directory and the size record. The artefact lands in
+  `crates/ocelli-wasm/pkg-volume` as `pkg-volume/ocelli_wasm_bg.wasm` (the
+  decode record names its sibling at `ci/wasm-decode-size.json:4`). A new
+  `ci/wasm-volume-size.json` records the measured bytes, the tolerance and
+  the note, in the shape of `ci/wasm-decode-size.json:1-5`. A new
+  `check_volume_size()` beside `check_decode_size()`
+  (`scripts/pin_and_size_check.py:605`) carries `VOLUME_BUDGET` and
+  `VOLUME_PKG` beside `DECODE_BUDGET` and `DECODE_PKG`
+  (`scripts/pin_and_size_check.py:93-94`) and joins both return points of
+  `check_size` (`scripts/pin_and_size_check.py:778`), the composed return at
+  `:801` and the extend at `:815`. An `--accept-volume` flag beside
+  `--accept-video` (`scripts/pin_and_size_check.py:1186`) has an
+  `accept_volume_budget()` following `accept_video_budget()`
+  (`scripts/pin_and_size_check.py:906`), and joins the pre-write path scan
+  that gates every accept flag: the scan condition at
+  `scripts/pin_and_size_check.py:1223` gains `args.accept_volume` and the
+  guarded accept call at `scripts/pin_and_size_check.py:1227` gains its
+  `--accept-volume` arm in the `if ... and not path_problems` shape. An
+  export check beside `check_decode_exports`
+  (`scripts/pin_and_size_check.py:587`) pins the volume bindings' surface:
+  the volume exports plus the canvas and CPU canvas exports the
+  render-worker feature implies, and no pixel getter. It also asserts the
+  `cpu_resize` render-only export is absent, which requires
+  `not(feature = "volume-worker")` added to that cfg in
+  `crates/ocelli-wasm/src/lib.rs:45-52`, because `volume-worker` implies
+  `render-worker` and not `video-worker`, so the cfg as it stands would
+  silently acquire the F-265 export into the volume module. The unit suite
+  the `wasm` arm runs (`bin/ocelli.sh:461-462`) patches every package and
+  record constant by name in `setUp` and `main()`
+  (`scripts/tests/test_pin_and_size_check.py:538-563`), so the write set
+  patches `VOLUME_PKG`, `VOLUME_BUDGET` and `VOLUME_EXPORTS` there, plants
+  the volume record and package, and adds the volume accept tests in the
+  video tests' shape (`:842`, `:887`). An unpatched `VOLUME_PKG` would point
+  at the real tree, and the missing-build message's `relative_to(ROOT)`
+  (`scripts/pin_and_size_check.py:613`) would raise against the patched
+  `ROOT`. `pkg-volume` joins the shipped-pack presence rule at
+  `scripts/pin_and_size_check.py:732-733`, and a `volume-worker` exact-set
+  test joins `scripts/tests/test_decode_graph_check.py`.
+- Serving and the gate arms. `serve.rs`'s `library_reply` serves fixed
+  `/lib/` assets and 404s any other path under `/lib/`
+  (`examples/folder-viewer/src/serve.rs:935-943`), so the write set adds the
+  routes `/lib/ocelli-volume/ocelli_wasm.js` and
+  `/lib/ocelli-volume/ocelli_wasm_bg.wasm` beside the video module's fixed
+  paths (`serve.rs:975-980`), with the missing-build error carrying
+  `X-Ocelli-Error: wasm` so the lazy load can name what is absent
+  (`serve.rs:942-943`). The worker script itself is not a file on disk to
+  the server: the existing worker scripts are `include_str!` constants
+  (`serve.rs:60-61`) served by fixed routes (`serve.rs:823-828`) through
+  `worker_script_reply` (`serve.rs:841-853`), which sets
+  `reply.worker_policy`, whose policy carries `'wasm-unsafe-eval'` because
+  the worker's wasm compile obeys the worker response's policy and not the
+  page's (`csp.rs:58-68`). With only the `/lib/ocelli-volume/` routes,
+  `/volume-worker.js` returns 404 and the worker cannot compile the module,
+  so the write set adds a `VOLUME_WORKER` `include_str!` constant, a
+  `/volume-worker.js` route through `worker_script_reply`, the `csp.rs` doc
+  line naming three worker responses, and the route test beside
+  `serve.rs:6250-6270` listing the three routes. The gate's `wasm` arm builds `wasm`, `wasm-decode`,
+  `wasm-video` and `wasm-mpeg2` before the size check
+  (`bin/ocelli.sh:448-452`) and lints the video-worker feature
+  (`bin/ocelli.sh:453-457`), so the write set adds `wasm-volume` to that
+  build list with a clippy line beside the video one, adds `wasm-volume` to
+  the browser arm's build list (`bin/ocelli.sh:331-332`) and adds `mpr.mjs`
+  to the browser arm's case list. The `test` arm's feature-gated lines gain
+  `cargo test -p ocelli-wasm --no-default-features --features volume-worker`
+  beside the video-worker and mpeg2-worker lines (`bin/ocelli.sh:178-186`,
+  whose comment records the pass 2 S5 gap this pattern closes), and a host
+  clippy line for the feature joins them, because a feature-gated module
+  compiles in no gate run otherwise. `.gitignore` gains
+  `crates/ocelli-wasm/pkg-volume/` beside the pkg and pkg-decode entries
+  (`.gitignore:28-29`) and `eslint.config.js` gains the `**/pkg-volume/**`
+  ignore beside the pkg-video one (`eslint.config.js:212-215`).
+- One new lazily loaded wasm module and one worker script. The page loads
+  the volume module only when a cell enters an MPR mode, the rule the video
+  module states ("loaded only when a video is opened",
+  `Cargo.toml:96-98`). The worker script is a new
+  `examples/folder-viewer/src/volume-worker.js` beside `decode-worker.js`
+  and `render-worker.js`, served by `serve.rs`'s fixed `/volume-worker.js`
+  route like the other two worker scripts. Each MPR cell creates a dedicated canvas element
+  on its first entry to an MPR mode and transfers it to the volume worker
+  once (`element.transferControlToOffscreen()`,
+  `packages/core/offscreen-canvas.mjs:147`), bound through the existing
+  attach path `attachOffscreenCanvas(viewport, canvas, css_width,
+  css_height, dpr)` (`crates/ocelli-wasm/src/canvas.rs:75-92`), whose table
+  serves up to `CAPACITY` 8 viewports on one context and one `RenderGraph`
+  (`canvas.rs:25-42`), a module compiled only on wasm32 (`lib.rs:42-43`).
+  The worker's own per-cell table in the host-compiled part of volume.rs
+  holds the same `CAPACITY` 8 and refuses a ninth cell by name before any
+  bind, on every tier, so the host test can drive the guard, and the canvas
+  table's `row_index` refusal (`canvas.rs:152-156`) stays as the second
+  line of defence on tiers A and B. The element is kept hidden while the cell is in
+  stack mode and reused when the cell re-enters MPR, because a transferred
+  element cannot get a 2D context again and the stack route paints its
+  canvas with a main-thread 2D context (`paintGrey`,
+  `page.html:7302-7330`), so the stack canvas stays main-thread owned, or
+  render-worker owned where the cell already shows a transferred canvas
+  (`render-worker.js:56-57`'s once-per-spawn bind), and the MPR element is
+  always a separate element. On tier C the module keeps its own
+  per-viewport CPU canvas table in `crates/ocelli-wasm/src/volume.rs`, one
+  slot per MPR cell, storing each cell's `OffscreenCanvas` in its viewport
+  row, blitting the `present_cpu_plane` output into it and publishing the
+  presented kind 6 (`crates/ocelli-viewport/src/boundary.rs:216`). Each
+  slot also holds its last plane and its presence mask, so a `window`
+  message re-presents the held plane without a re-reslice.
+  `bindCpuCanvas` (`canvas.rs:817-835`) and `publishCpuCanvas`
+  (`canvas.rs:873-876`) are not used: `bindCpuCanvas` takes no viewport and
+  stores one thread-local canvas whose slot a second bind replaces
+  (`canvas.rs:761-768`, `canvas.rs:970-976`), and `publishCpuCanvas`
+  publishes the session's committed frame (`canvas.rs:873-876`, through
+  `stage_committed` at `canvas.rs:1069-1074`), which is not the plane the
+  worker drew.
+- The new wasm exports, in a new `crates/ocelli-wasm/src/volume.rs` declared
+  by `crates/ocelli-wasm/src/lib.rs` under
+  `#[cfg(all(feature = "volume-worker", any(test, target_arch = "wasm32")))]`,
+  the video module's pattern (`lib.rs:60-65`), with the canvas-accessor,
+  `OffscreenCanvas` and `recover` calls in a wasm32-only submodule and the
+  parse, assemble, residency, probe, facts, tier C raster-into-bytes and
+  recovery decision in the host-compiled part, so the module's host tests
+  compile in the `test` arm. `wasm-bindgen` stays in `ocelli-wasm`
+  only. Every identity and ticket parameter is `u32`, and the plane index
+  and angles are `f64`: wasm-bindgen maps a `u64` to a JS
+  `BigInt` and throws on a `Number` argument, the pattern `bulk.ts` shows in
+  `StackFrameKey.series: bigint` (`bulk.ts:136-140`), and the message
+  contract's `series` is a page number, so no export needs a
+  `u64`. The existing ticketed bulk exports are the pattern
+  (`session.rs:1680-1688`, `session.rs:1749-1756`), and the new surface is:
+  `volume_alloc(len: u32) -> u32`, in the shape of `alloc`
+  (`session.rs:1680-1683`). `volume_bulk_ticket() -> u32` and
+  `volume_release_bulk(ticket: u32) -> u32`, in the shape of `bulk_ticket`
+  and `release_bulk` (`session.rs:1685-1688`, `session.rs:1749-1756`,
+  where a foreign ticket returns 0 and leaves the slot).
+  `volume_stage(ticket: u32, len: u32, series: u32, instance: u32, kind:
+  u32, boundary: &str) -> u32`, the bulk hand-off of HLD 17.2 committed by
+  ticket in the shape of `configure_stack` and `writeStack`
+  (`bulk.ts:150-173`), not by address, which a session adapter refuses
+  (`bulk.ts:70-74`). `kind` is 0 for raw local file bytes and 1 for a
+  multipart WADO-RS instance body, and `boundary` is the multipart
+  boundary, in the shape of the existing ticketed `stage_body` taking
+  `boundary` (`crates/ocelli-wasm/src/remote.rs:630-639`) and the decode
+  stage's `boundary` field (`decode-worker.js:219`), parsed in Rust. No
+  `study` parameter exists, because the staged set is keyed by the page's
+  series key and no message carries a study.
+  `volume_construct(series: u32, viewport: u32) -> u32`, which parses, decodes, converts,
+  groups and constructs, adds the calling viewport's hold there, and returns
+  the residency handle, a second construct from the same viewport not
+  counting twice. `volume_window(handle: u32, viewport: u32, centre: f64,
+  width: f64, invert: u32, function: u32) -> u32`, which on tiers A and B
+  updates the window uniform through `set_voi` (`graph.rs:2734`) with the
+  chain the function names and redraws on the next tick without a
+  re-reslice, the call never changing the rescale pair, so it never marks
+  the content stale (`graph.rs:2825-2834`), and on tier C rebuilds the slot's `Presentation` and re-runs
+  `present_cpu_plane` (`ortho.rs:108-136`) over the slot's held plane and
+  presence mask, also without a re-reslice. `volume_plane(
+  handle: u32, viewport: u32, mode: u32, index: f64, horizontal: f64,
+  vertical: f64) -> u32`, where `mode` is 0 acquired, 1 axial, 2 sagittal,
+  3 coronal, 4 oblique and the two angles are the oblique degrees.
+  `volume_probe(handle: u32, viewport: u32, column: u32, row: u32) ->
+  Vec<u8>`, a small fixed record copied out, in the `copy_state` pattern
+  (`session.rs:1758-1760`). `volume_release(series: u32, viewport: u32) ->
+  u32`, a per-viewport release of that cell's hold on the series'
+  reference-counted residency, and `volume_drain_events() -> Vec<u8>`, in
+  the shape of `drain_events` (`session.rs:1886-1894`). The JS caller's
+  argument shape for the bytes is one new `writeVolumeInstance(wasm, sink,
+  bytes, identity, kind, boundary)` in `packages/core/src/bulk.ts`, in the
+  shape of `writeStack` (`bulk.ts:150-173`), over a `SessionVolumeExports`
+  interface in `SessionStackExports`'s shape (`bulk.ts:142-147`):
+  `volume_alloc(bytes.byteLength)`,
+  `volume_bulk_ticket()`, the view built after the allocation and used immediately
+  (`bulk.ts:227`), the ticketed `volume_stage`, and `volume_release_bulk(ticket)` on
+  error, with the response kind carried as the `DicomwebResponseKind`
+  subset `bulk.ts` already defines (`bulk.ts:176-182`) and the multipart
+  caller passing the boundary.
+- Bytes in, never pixels out, in two phases. The page posts each instance's
+  encoded bytes into the worker's linear memory through the bulk channel,
+  in the one order section 17.2 states. Phase 1 is the local route: the
+  page reads each file with `file.arrayBuffer()` (the pattern at
+  `page.html:11249`, a read the page does not do today, so the route adds
+  it, named) and hands the bytes to the worker as kind 0, while `/file`
+  keeps receiving the `File` object itself for the stack route
+  (`page.html:4680`). Phase 2 is the remote route: a series retrieval that
+  fetches every instance of the series under one intent with bounded
+  concurrency through the existing DICOMweb provider, because
+  `fetchSelectedInstance` starts a new intent and `#beginIntent` aborts
+  every live job and releases the staged instance
+  (`dicomweb-viewer.ts:1030`, `dicomweb-viewer.ts:495-509`), so only the
+  selected instance's body exists today and no other slice can be staged
+  from it. Each fetched body is a `multipart/related` payload with a
+  boundary (`#collectInstance` returns `{ raw, boundary }`,
+  `dicomweb-viewer.ts:1068-1123`, `maxResponseBytes` 32 MiB at
+  `dicomweb-viewer.ts:1090`), so the retrieval stages each body as kind 1
+  with its boundary, the framing `volume_stage` carries. The selected
+  instance is not fetched twice. The retrieval stops with the named
+  `ResidencyExceeded` refusal when the series' header-computed size passes
+  the budget. A view over wasm linear memory is built in exactly two files
+  today, `bulk.ts` and `panic.ts`
+  (`examples/folder-viewer/src/decode-worker.js:14-15`), and the volume
+  route adds no third file.
+- The worker parses, decodes and constructs the `Volume` with
+  `ocelli-volume`, so slice spacing comes from projected IPPs and Pixel
+  Spacing is applied as PS3.3 C.7.6.2.1.1 states, in Rust only. The
+  conversion is a new `frame_plane` in a new
+  `crates/ocelli-volume/src/frames.rs` declared by
+  `crates/ocelli-volume/src/lib.rs`. `frame_plane` parses no DICOM: its
+  signature takes the already-extracted values, the three Image Position
+  (Patient) numbers, the six Image Orientation (Patient) numbers, the two
+  PixelSpacing numbers, Rows, Columns, the Frame of Reference UID string and
+  the `StoredPixelDescription`, and it returns
+  `Result<ImagePlane, VolumeError>`, building `ImagePlane::new`
+  through `PixelSpacing::new(row_mm, column_mm)`
+  (`crates/ocelli-pixel/src/image_plane.rs:82-87`, whose parameter order is
+  DICOM's row-then-column), in the style of
+  `crates/ocelli-volume/tests/construct.rs:48-66`. No `DecodedFrame` is
+  built on the worker path, because before grouping no slice has decoded and
+  there are no samples, and `Volume::place` takes the decoded bytes
+  (`lib.rs:638`). The attribute read from
+  each accepted instance happens in `crates/ocelli-wasm/src/volume.rs`
+  through ocelli-dicom, because ocelli-volume links no ocelli-dicom edge and
+  the graph check refuses a render-graph module that links it
+  (`scripts/decode_graph_check.py:422-423`). Its refusals are named:
   missing or non-finite IPP, IOP or PixelSpacing, a zero spacing on a
   non-singleton dimension, and a missing Frame of Reference UID. The
   conversion is the only place in F-203 where the two values of `0.8\1.6`
-  can be swapped, and it is pinned by a route test over real DICOM bytes.
-  `ocelli-volume` joins `examples/folder-viewer/Cargo.toml`, which does not
-  depend on it today (`Cargo.toml:13-28`).
-- Server-side plane production: check the candidate's slices agree on the
-  modality transform, group with `group_volumes`
-  (`crates/ocelli-volume/src/lib.rs:148-164`), check the assembled byte size
-  against the volume budget, assemble with `Volume::construct`
-  (`lib.rs:605`), cache with `VolumeCache`
-  (`lib.rs:1113-1146`, keyed by `VolumeKey { series }`, `lib.rs:1104-1107`),
-  reslice with `Volume::reslice` (`crates/ocelli-volume/src/ortho.rs:120`)
-  for named and acquired planes and `Volume::reslice_oblique` (`ortho.rs:165`)
-  for the user oblique. A series whose
-  slices disagree on Rescale Slope, Rescale Intercept or the modality LUT
-  type refuses by name before construction, because `construct` applies no
-  modality or VOI LUT (`docs/lld/volumes.md:99`) and interpolating stored
+  can be swapped, and it is pinned by a test over real DICOM bytes in the
+  worker's Rust path.
+- Assembly and refusals in the worker: the worker extracts each accepted
+  instance's `ImagePlane` and `StoredPixelDescription` from the parsed
+  headers alone, so the geometry, the modality transform attributes and the
+  duplicate-index check run on headers alone. Grouping and the size check
+  run there too, through a new `group_planes` in
+  `crates/ocelli-volume/src/lib.rs` beside `group_volumes`, with the stated
+  signature `group_planes(inputs: Vec<PlaneRecord>, budget_bytes: u64) ->
+  Result<PlaneCandidate, VolumeError>`, where `PlaneRecord` carries the
+  `FrameOfReferenceUid`, the `ImagePlane`, the `StoredPixelDescription` and
+  the instance's Rescale Slope, Rescale Intercept and modality LUT type, the
+  attributes the modality-agreement check reads, because `group_volumes`
+  itself takes `Vec<(FrameOfReferenceUid, DecodedFrame)>`
+  (`lib.rs:148`) and `DecodedFrame::new` refuses any buffer that is not the
+  description's exact byte length (`crates/ocelli-cache/src/image.rs:300-319`),
+  so a header-only candidate cannot exist through the decoded path.
+  `group_planes` checks the group's records agree on the modality transform,
+  computes the assembled byte
+  size `Rows * Columns * slice count * VoxelKind::bytes_per_voxel()`
+  (`lib.rs:63`) from the plane-only records and refuses
+  `VolumeError::ResidencyExceeded { bytes, budget }`, a new variant, there,
+  before any decode runs. It returns a plane-only candidate that assembles
+  through a new public `Volume::assemble_planes(candidate: PlaneCandidate) ->
+  Result<Volume, VolumeError>` over a `prepare` (`lib.rs:896`) generalised to
+  read the plane and the pixel description it reads today
+  (`lib.rs:900-935`), so the named refusals `Volume::assemble`
+  (`lib.rs:569`) runs run unchanged and `VolumeCandidate` and
+  `Volume::assemble` stay unchanged, then slices decode one at a time and
+  are placed through `Volume::place`
+  (`lib.rs:638`) in the public `order` (`lib.rs:475`), the assemble-then-place
+  shape `Volume::construct` uses over already-decoded frames
+  (`lib.rs:605-612`), so the decoded series is never held whole
+  and the peak linear memory is the staged bytes plus the volume, pinned by
+  the budget test. `Volume::construct` over already-decoded frames stays the
+  fixture tests' surface. A series
+  whose slices disagree on Rescale Slope, Rescale Intercept or the modality
+  LUT type refuses by name before construction, because `construct` applies
+  no modality or VOI LUT (`docs/lld/volumes.md:99`) and interpolating stored
   units through one slice's slope would be a quietly wrong value. A series
   whose slices carry a Modality LUT Sequence refuses by name before
   construction too, because `ModalityTransform::apply` then reads the
@@ -245,38 +621,36 @@ In scope, local route end to end:
   `LutDescriptor::lookup`'s index is the last table input at or below the
   sample (`lut.rs:185-188`), which floors a fractional sample onto a table
   step, and interpolating stored values before a non-linear table is not
-  the table of the interpolated anatomy. The byte
-  size is `dims[0] * dims[1] * slice count * VoxelKind::bytes_per_voxel()`
-  (`lib.rs:63`), computed from the prepared candidate before `construct`
-  allocates the store, and a volume over the budget refuses
-  `VolumeOverBudget` by name and keeps the last drawn plane. The budget is
-  a field of the viewer config whose default is a named constant beside the
-  route, as `ViewerConfig.cache_bytes` defaults to `held.rs:31`'s constant
-  (`held.rs:56-58,74`), so a route test can set a small budget and one test
-  pins the constant's default. `VolumeOverBudget` is a viewer error beside
-  the route, not a `VolumeError` variant (`lib.rs:169-290`'s enum has no
-  such variant), so `docs/lld/volumes.md` stays unchanged.
-- Construction is single-flight per cache key in the shared viewer state.
-  Each connection runs on its own thread (`serve.rs:363`), so the preset's
-  three cells can each send a first `/mpr` for one uncached series, and
-  without single-flight up to three `Volume::construct` calls would run and
-  allocate at once, two of them displaced at `VolumeCache::insert`, while
-  the byte-size check admits each one alone. A constructing marker makes
-  later requests for the same key wait inside the round permit or refuse
-  busy by name, the construction runs inside one `acquire_round` permit
-  (`held.rs:1531`, taken at `serve.rs:2893`), and after `construct` returns
-  the route re-checks that every id is still held and owned before
-  `VolumeCache::insert`, dropping the volume otherwise, so a `/forget`
-  during construction cannot leave an entry for ids that no longer exist.
-  The route's decodes are not stored, as `/series-window`'s doc states
-  (`serve.rs:2873`), because the held LRU accounts posted bytes and decoded
-  frames in one budget (`held.rs:3-8`) and the route's own decodes could
-  otherwise evict later files of the series it is assembling. A series
-  whose files cannot all be held together under that budget is refused by
-  name, not answered with a 410 loop.
-- Named planes are patient-space planes, resolved in Rust by `named_plane`
-  in the new viewer module `examples/folder-viewer/src/mpr.rs` against the
-  volume's direction cosines. "Acquired" is the volume's own slice index,
+  the table of the interpolated anatomy. A multiframe source refuses by
+  name. A repeated instance index in one construct request refuses by name
+  before any parse. Two staged instances of one file's bytes hold two
+  slices at one position and `Volume::assemble` refuses `DuplicatePosition`
+  (`lib.rs:951-952`). A sheared stack refuses `ShearedVolume`
+  (`lib.rs:960-966`), a tilted stack is refused by name because
+  `TiltedVolume` has no reslice, and a series with fewer than two slices
+  refuses `TooFewSlices` (`lib.rs:897-899`).
+- The residency budget. The worker's own budget replaces the native
+  `VolumeCache` config budget: a named constant `VOLUME_RESIDENCY_BYTES` in
+  `crates/ocelli-wasm/src/volume.rs`, its value chosen by the implementer
+  from the largest corpus series it must hold and pinned by a test (the
+  disposition ruling 4 gave the native budget, which stands). A volume that
+  does not fit refuses `ResidencyExceeded` by name from the header-computed
+  size before any decode and keeps the last drawn plane. A residency is
+  reference-counted by the set of viewports holding it and drops only when
+  the last holding viewport releases. Resident volumes evict
+  least-recently-used, and eviction and release land on the ring. Three
+  cells asking for one series key serialize in the
+  single-threaded worker (decision D5, `docs/hld/11-decision-log.md:26`),
+  so one construction runs and the later requests for a resident or
+  in-flight key adopt its handle and add their viewports to the count, the
+  hold added by `volume_construct(series, viewport)` and a second construct
+  from the same viewport not counting twice.
+- Named planes are patient-space planes, resolved in Rust by `named_plane`,
+  a new function in `crates/ocelli-volume/src/ortho.rs` beside `reslice`,
+  with the stated signature `named_plane(volume: &Volume, name: PlaneName)
+  -> Result<NamedPlane, VolumeError>`, where `PlaneName` is `Acquired`,
+  `Axial`, `Sagittal` or `Coronal`. The geometry is the earlier ruling's,
+  which stands. "Acquired" is the volume's own slice index,
   served by `Volume::reslice` with `OrthoPlane::Axial` (`ortho.rs:43-46`),
   which is the acquired plane whatever the acquisition. Axial, sagittal and
   coronal name the patient axis: the still axis is the volume axis whose
@@ -310,12 +684,11 @@ In scope, local route end to end:
   recomputed in floating point. `Volume::reslice` does not have this
   failure, because `voxel_of` (`ortho.rs:356-364`) passes integer indices
   straight to `sample_at`.
-- A user oblique is built by
-  `oblique_plane`, a Rust function in the new viewer module
-  `examples/folder-viewer/src/mpr.rs` (see Dependencies and write ownership),
-  with the stated signature
-  `oblique_plane(volume, base_plane, horizontal_degrees, vertical_degrees)
-  -> Result<ObliquePlane, VolumeError>`, from two angles in degrees: a first
+- A user oblique is built by `oblique_plane`, a new function beside
+  `named_plane` in `crates/ocelli-volume/src/ortho.rs`, with the stated
+  signature `oblique_plane(volume: &Volume, base: PlaneName, index: f64,
+  horizontal_degrees: f64, vertical_degrees: f64) -> Result<ObliquePlane,
+  VolumeError>`, from two angles in degrees: a first
   rotation of the base plane's `viewUp` about the base plane's horizontal
   axis, then a second rotation of the display row direction about that
   rotated `viewUp`, both right-handed. The vertical axis is `viewUp`, screen
@@ -326,83 +699,270 @@ In scope, local route end to end:
   three spacings and the extent is the projection of the volume's bounding
   box: the sample count along each display axis is that extent in
   millimetres divided by the output spacing, plus one, rounded up to an odd
-  count.
-- Windowing: plane samples are windowed per sample through the one
-  `LutChain` the preview builds (`preview.rs:1749-1750`) with
-  `LutChain::apply` on the sample's `f32` value, never through
-  `stored_sample_table` (`crates/ocelli-pixel/src/lut.rs:662-679`), which
-  has one entry per integer bit pattern and would need an unstated rounding
-  of a fractional sample. The windowed display value becomes a byte through
+  count. The grid keeps the projected bounding box, so samples outside the
+  volume are `PlaneSample::Absent` (at zero degrees the z count is
+  `20 / 0.8 + 1` = 26, rounded to 27, a half extent of 10.4 mm against a
+  10 mm volume, and on the 30 and 30 fixture every grid corner is outside).
+  An `Absent` sample draws as the named background, display byte 0, on
+  every tier, and the mechanism is per tier. On tiers A and B the plane
+  carries a per-texel presence mask beside its texture, applied by the plane
+  shader after the LUT, so an absent sample draws display byte 0 under any
+  window and under invert. The surface is named: `show_ortho`
+  (`graph.rs:4140-4146`), which today takes no mask and no background mode,
+  gains a `background: Background` parameter, `Background::Refuse` for
+  named planes and `Background::Mask` for obliques, and `present_plane`
+  (`ortho.rs:49-64`) in mask mode passes `width * height` samples with the
+  placeholder value 0.0 written at each absent texel, stated so the exact
+  length check `upload.accepts(samples)` runs (`graph.rs:3164`), plus the
+  `&[u8]` presence mask, written to the new group 1 binding beside the
+  stored texture and colour LUT (`graph.rs:700-701`) in the same upload.
+  Substituting a stored value for an `Absent`
+  sample would not give display byte 0: `present_plane` hands stored `f32`
+  samples to the upload closure (`crates/ocelli-render/src/ortho.rs:49-64`),
+  the texture holds stored values and the shader windows them afterwards, so
+  a substituted value's display byte would change on every window step, and
+  an inverted window maps a low value to 255. This is a change to
+  `crates/ocelli-render/src/ortho.rs` and to `GRAPH_WGSL`'s `fs_main` and
+  its group 1 layout in `crates/ocelli-render/src/graph.rs` (`fs_main` at
+  `graph.rs:788`, the one stack fragment `tier_b_fragment_module` composes
+  for both tiers at `graph.rs:895-896` and every stack viewport draws), both
+  in the write set, the shader change checked against the pinned wgpu
+  version's documentation, a non-orthographic stack upload binding an
+  all-present mask, and the existing `gate gpu` suites the regression for
+  it. On tier C
+  the background is applied after `raster_into`, from the raster's own
+  source-to-device mapping (`ortho.rs:108-136`), not by substituting a
+  sample at copy time. A named plane passes `Background::Refuse` and still
+  refuses `OrthoError::PlaneIncomplete` on an absent sample (`ortho.rs:61`),
+  which is
+  the named-plane guard, because `named_plane` never produces one.
+- Upload and draw. On tiers A and B the GPU never holds the volume. The
+  worker reslices in Rust on the host and the plane is drawn with
+  `RenderGraph::show_ortho` (`crates/ocelli-render/src/graph.rs:4140-4158`),
+  which refuses a linear interpolant as `OrthoError::SecondInterpolant`
+  before the image is read (`graph.rs:4147-4149`) and uploads the one
+  host-resliced 2D plane through `upload_stored`, recording the texture as
+  an orthographic plane (`graph.rs:4130-4131`). `show_ortho`'s own doc
+  states the shape: "`image` is the host reslice. This method does not
+  sample the volume" (`graph.rs:4124-4125`). The upload's only extent limit
+  is the adapter's `max_texture_dimension_2d` through `Upload::from_extent`
+  (`graph.rs:3159-3163`), an oversize plane refuses `OrthoError::Upload` by
+  name (`UploadError::ExtentUnavailable` at `graph.rs:511-512`, documented at `:457-458`, wrapped as
+  `OrthoError::Upload` at `ortho.rs:64`) and the last plane stays. Decision
+  D11's residency on this path is host-side under `VOLUME_RESIDENCY_BYTES`,
+  so D11's bounded-GPU-memory claim is met by the one-plane texture. The
+  call order on tiers A and B is fixed: the worker calls `set_voi`
+  (`graph.rs:2734`) with the series' `LutChain` before the first
+  `show_ortho` of a viewport and again before the first `show_ortho` after
+  a series replace, so `pre_apply` reads the series' slope and intercept
+  (`graph.rs:3265-3268`) and not the identity pair `stack_pass()` records
+  (slope 1.0 and intercept 0.0, `canvas.rs:346-347`), which the canvas
+  table registers with every viewport on `StoredRoute::PreApplied`
+  (`canvas.rs:277-283`). A later `set_voi` changes only the window and
+  function, never the pair, so it never marks the content stale
+  (`graph.rs:2825-2834`). Then the per-frame draw sequence is:
+  `show_ortho` when a new plane is uploaded, `set_voi` on a window change,
+  which updates the uniform without a re-reslice, then one
+  `RenderGraph::tick` (`graph.rs:4663`) per animation frame, with the
+  presented event pushed after a successful tick. The graph, context and adapter live in
+  `canvas.rs`'s private table (`canvas.rs:32-42`) with no crate-visible
+  accessor today, so the write set adds a named `pub(crate)` accessor on
+  `crates/ocelli-wasm/src/canvas.rs` through which volume.rs reaches them.
+  Nothing in `ocelli-wasm` calls `show_ortho`, `set_voi` or `tick` today.
+  Each call is checked against the pinned wgpu version's documentation, not
+  from memory. On
+  tier C the plane is drawn with F-X004's `present_cpu_plane(raster, view,
+  presentation, image, quality, out)`
+  (`crates/ocelli-render/src/ortho.rs:108-136`) into the per-viewport CPU
+  canvas table's slot for that cell,
+  whose linear-raster refusal `OrthoError::SecondInterpolant` fires before
+  the image is read (`ortho.rs:116-118`).
+- The tier B draw. The tier resolves once at startup
+  (`docs/hld/05-rendering.md:20`). Tier B draws the same host-resliced
+  plane through `show_ortho` on the downlevel adapter, with the same
+  `max_texture_dimension_2d` extent limit through `Upload::from_extent`
+  (`graph.rs:3159-3163`) and the same named oversize refusal that keeps the
+  last plane. A plane that cannot fit one texture extent is refused by
+  name, never quietly downsampled. There is no bricking and no volume
+  residency on the GPU on this path, so no `upload_brick` brick upload and
+  no `sampled_texture_limit` binding count applies.
+- Windowing and modality: the window selection and invert flag ride the
+  `window` message, not the plane request. The message carries a numeric
+  centre, a width, the invert flag and the VOI LUT Function, one of LINEAR,
+  LINEAR_EXACT or SIGMOID, the values `function_label` spells
+  (`preview.rs:2576-2580`), the page resolving a named preset to its centre,
+  width and function before it sends, the three functions the page already
+  offers (`page.html:3500`). A `window` message that names a file
+  window index instead is refused by name, because the file's window
+  pairs are per frame (`preview.rs:178-184`) and a plane is not one frame.
+  The plane's initial window is the series' sorted slice 0's file window
+  (the volume origin slice, `lib.rs:1039-1042`) when present, carrying that
+  file's VOI LUT Function (0028,1056) exactly as the stack route keeps it
+  (`preview.rs:1687-1690`), LINEAR when that element is absent
+  (`crates/ocelli-dicom/src/frame_presentation.rs:305-316`, PS3.3
+  C.11.2.1.3), otherwise the automatic window the
+  stack route already uses, which is checked under LINEAR_EXACT
+  (`preview.rs:2110-2112`, `page.html:13599-13601`), and a numeric window the
+  page names with no function defaults to LINEAR (`preview.rs:2088`).
+  The volume holds stored values, because `construct` applies no modality LUT
+  (`docs/lld/volumes.md:99`). The `LutChain` the worker builds owns the
+  series' agreed `ModalityTransform` on every tier, and the host never
+  applies the transform itself: on tiers A and B the chain reaches the graph
+  through `set_voi` (`graph.rs:2734`), and the `StoredRoute::PreApplied`
+  upload applies the chain's slope and intercept to the stored samples once,
+  through `route_upload_decision` returning `UploadContent::PreApplied` and
+  `pre_apply` running `ocelli_pixel::modality` per sample
+  (`graph.rs:3263-3268`, `graph.rs:588-593`), so a second application in the
+  worker would draw byte 0 where byte 170 is required and is refused. On
+  tier C the same chain rides the slot's `Presentation`
+  (`presentation.rs:46-51`, whose `chain` field is a `LutChain`). The probe
+  applies the series' `ModalityTransform` once in the worker's Rust to the
+  sample it reads. Plane samples stay `f32`
+  through the render path. No sample is rounded to a stored integer to choose a
+  table entry, so the flooring defect of `LutDescriptor::lookup`
+  (`lut.rs:185-188`) cannot enter, and the integer table
+  `stored_sample_table` (`lut.rs:662-679`) is not used on a plane. Where a
+  byte is produced in Rust, the tier C raster's output, the byte rule is
   `display_index` (`crates/ocelli-render/src/colour.rs:554`), the nearest
-  byte with an exact tie sent up, which is the named byte rule. The plane's
-  initial window is the series' sorted slice 0's file window (the volume
-  origin slice, `lib.rs:1039-1042`) when present, otherwise the automatic
-  window the stack route already uses. The same PS3.3 C.11 rules as the
-  stack route. An `Absent` sample (`ortho.rs:59-66`), which a user
-  oblique's corners can produce on an in-extent plane and which a named
-  plane must never produce (AC14), paints as the empty background and the
-  reply names its count.
-- The `/mpr` reply gets its own Rust post-pass, not `finish_preview`
-  (`preview.rs:1790`), because `finish_preview` fills width, height, facts
-  and calibration from the acquired `HeldFrame` and applies that frame's
-  overlay and shutter mask. The plane post-pass supplies width and height
-  and the spacing facts from the `OrthoImage` itself
-  (`ortho.rs:70-80`), so a sagittal plane of the AC1 fixture reports
-  `column_mm` 0.8 and `row_mm` 10.0 and not the acquired slice's 0.8 and
-  1.6, and the page's existing aspect path
-  (`page.html:5521-5525`, applied at `page.html:6463-6466`) paints the plane
-  at its own aspect. Edge letters come from the plane's own display row and
-  column cosines through the existing `direction_letter`
-  (`preview.rs:3218-3232`) and `opposite` (`preview.rs:3234`) in the
-  `orientation_letters` pattern (`preview.rs:3187-3210`, which orders the
-  four letters left, right, top, bottom). On the AC1 fixture the sagittal
-  reply reads left A, right P, top H, bottom F and the coronal reply reads
-  left R, right L, top H, bottom F, and the sagittal reply's aspect through
-  `greyAspect` (`page.html:5521-5525`) is `aspectX` 1 and `aspectY` 12.5.
-  The post-pass and the pointer provider live in the new `mpr.rs` module
-  and reuse `direction_letter` and `opposite`, which are private to
-  `preview.rs` today (`preview.rs:3218,3234`), so `preview.rs` joins the
-  write set. Overlays and
+  byte with an exact tie sent up. The same PS3.3 C.11 rules as the stack
+  route.
+- The plane's facts reply gets its own Rust post-pass in the worker, not
+  the acquired frame's facts. The post-pass supplies width and height and
+  the spacing facts from the `OrthoImage` itself (`ortho.rs:70-80`), so a
+  sagittal plane of the AC1 fixture reports `column_mm` 0.8 and `row_mm`
+  10.0 and not the acquired slice's 0.8 and 1.6, and the page's existing
+  aspect path (`page.html:5521-5525`, applied at `page.html:6463-6466`)
+  sizes the plane at its own aspect from those facts. Edge letters come
+  from the plane's own display row and column cosines, re-derived in the
+  worker's Rust with the same direction-to-letter rule and left, right,
+  top, bottom order the native preview implements (`orientation_letters`,
+  `preview.rs:3187-3210`, `direction_letter`, `preview.rs:3218-3232`),
+  which is native-only and therefore not reused across the boundary. On the
+  AC1 fixture the sagittal facts read left A, right P, top H, bottom F and
+  the coronal facts read left R, right L, top H, bottom F, and the
+  sagittal reply's aspect through `greyAspect` (`page.html:5521-5525`) is
+  `aspectX` 1 and `aspectY` 12.5. Overlays and
   display shutters are named not applied on a resliced plane: PS3.3 C.9.2
   and C.7.6.11 describe the acquired image. Pixel arithmetic exists once,
   in Rust. No formula is re-created in JavaScript and no pixel crosses a
-  boundary as a formula.
-- Series identity and revalidation, following the `/series-window`
-  precedent (`serve.rs:2867-2877`: every id checked before any is decoded,
-  a 410 naming every gone id inside one decode permit, and that route's own
-  statement "This process keeps no series state"): `/mpr` is the first
-  series state in this process, and says so beside the route. The cache key
-  is derived from the request's sorted file id set and the
-  page token. A repeated id in the request body refuses by name before any
-  decode, so the key's id set is duplicate-free by construction, and
-  `DuplicatePosition` stays for two distinct ids holding one file's bytes.
-  The id set and the owning page token are stored beside the
-  cached volume. Both `/forget` forms invalidate (`serve.rs:2831-2865`, the
-  id list form and the `page <token>` form). A gone id is refused with 410
-  naming every gone id before any decode (`serve.rs:2919` names them all at
-  once, so one round of posts covers them), the page reposts once and
-  retries as it already does for `/preview` (`page.html:4709-4712`), and
-  because the repost returns fresh ids the id-set key misses and the volume
-  is rebuilt. The request's page token must
-  own every named id.
+  boundary.
+- Readout. In an MPR cell the value and the patient position under the
+  pointer come from `volume_probe`, computed in Rust from the plane
+  geometry: the patient point of plane pixel `(c, r)` from the
+  `ObliquePlane` equation (`ortho.rs:15-20`), one request per batched move
+  like the drag probe (`page.html:1246`), with the pointer fixture row in
+  Tests as its hand-computed values. The reply is a copied fixed record,
+  never a JS object graph, per section 17.4's rule
+  (`docs/hld/14-the-boundary-in-code.md:83-99`).
+- Refusals keep the last plane. Every refusal above is answered by name in
+  a status reply and lands on the ring as a refused event, and the cell
+  keeps its last drawn plane, matching the sprint rule that a refusal keeps
+  the last good frame (`docs/sprints/CURRENT_SPRINT.md:61`).
+- Per-frame tools refuse by name in an MPR cell: measure, region,
+  histogram, marks, display shutters, overlays and F-209 links, each
+  keeping the cell's plane, with a test each. F-209's link refuses when
+  either cell is in MPR mode and is not extended
+  (`docs/sprints/BACKLOG.md:358`, `crates/ocelli-viewport/src/link.rs:51,113`),
+  because its reference lines read per-frame plane tokens and an MPR cell
+  shows no acquired frame. The synced window is reused unchanged.
 - Page controls per cell: the orientation mode (stack, acquired, axial,
   sagittal, coronal or oblique), the still index or angles,
   and the MPR preset that sets the 3 by 1 layout (`data-columns` 3,
   `data-rows` 1) with the three orthogonal
-  planes of the outlined cell's series, three cells sharing one cached
-  volume. Stack returns the cell to the acquired-frame stack view, where
-  the per-frame tools work again, and a pending `/mpr` reply at the moment
-  of the switch is discarded by generation. Plane requests ride the same
-  one batched request per animation
-  frame discipline the preview uses (`page.html:1133-1136`) and paint
-  through the existing `paintGrey` path (`page.html:7302`). In an MPR cell
-  the value and the patient position under the pointer come from a Rust
-  plane provider served beside the route, computing the patient point of
-  plane pixel `(c, r)` from the `ObliquePlane` equation
-  (`ortho.rs:15-20`), with the pointer fixture row in Tests as its
-  hand-computed values. Measure, region, histogram, marks, display shutters,
-  overlays and F-209 links refuse by name in an MPR cell, each keeping the
-  cell's plane, with a test each.
+  planes of the outlined cell's series, three cells sharing one volume
+  resident in the worker. Stack returns the cell to the acquired-frame
+  stack view, where the per-frame tools work again, the cell's dedicated
+  MPR canvas element is kept hidden, and a pending plane
+  reply at the moment of the switch is discarded by generation. Plane
+  requests ride the same one batched request per animation
+  frame discipline the preview uses (`page.html:1133-1136`), and
+  the worker draws into the cell's dedicated canvas while the page learns
+  of the draw
+  through the facts reply and the ring's presented event, never through a
+  pixel readback.
+- Series identity in the worker. `series` in the message contract is the
+  page's own key for one staged set, an arbitrary correlation in the way
+  decode's `id` is (`decode-worker.js:32-35`), not a DICOM UID and not a
+  native `SeriesId`, whose doc assigns ownership to a study owner
+  (`crates/ocelli-cache/src/image.rs:49-55`). The construct request
+  operates on the staged set of that key. A repeated instance index
+  refuses before any parse, so the set is duplicate-free by construction.
+  A series replace on a cell stages the new set, constructs and releases
+  that cell's hold on the old residency, and the cell's generation bumps,
+  so no stale reply can paint over the new source. The old residency is
+  reference-counted by the viewports holding it and drops only when the
+  last holding viewport releases, so replacing the series in one preset
+  cell never pulls the volume out from under the other two.
+
+The worker's message contract, page to worker on the Worker postMessage
+channel. Every message is an options object whose own keys must be exactly
+the kind's list, refused the F-230 way otherwise, the allowlist pattern of
+`decode-worker.js:217-226` and `render-worker.js:366-375`:
+
+- page -> worker: `stage` { kind, id, canvas, viewport, width, height, dpr,
+  generation }, the one canvas bind per cell. `bytes` { kind, id,
+  generation, series, viewport, index, responseKind, boundary?, buffer }
+  [transfer], one per instance, the buffer transferred, `responseKind` 0
+  raw file bytes and 1 multipart WADO-RS with the body's `boundary`.
+  `construct` { kind, id, generation, series, viewport }. `plane` { kind,
+  id, generation, series, viewport, mode, index?, horizontal?, vertical? }.
+  `window` { kind, id, generation, series, viewport, centre, width, invert,
+  function }, the numeric window, the invert flag and the VOI LUT Function
+  (LINEAR, LINEAR_EXACT or SIGMOID), updating the uniform through `set_voi`
+  and redrawing on the next tick on tiers A and B, the call never changing
+  the rescale pair (`graph.rs:2825-2834`), and rebuilding the tier C
+  slot's `Presentation` and re-presenting its held plane, both without a
+  re-reslice, with an optional `fileWindowIndex` key
+  that is refused by name whenever it is present. `resize` { kind, id,
+  generation, viewport, width, height, dpr }, routed to
+  `resizeOffscreenCanvas` (`canvas.rs:98-114`) on tiers A and B and to the
+  CPU canvas table's resize for that cell on tier C.
+  `probe` { kind, id, generation, series, viewport, column, row }.
+  `release` { kind, id, generation, series, viewport }, that cell's release
+  of its hold on the series' residency. `status` { kind, id }.
+- worker -> page: `status` { kind, id, ok, code?, generation, residencyId? },
+  the refusal and lifecycle reply. `facts` { kind, id, viewport, generation,
+  residencyId, width, height, columnMm, rowMm, absent, letters }, the plane
+  post-pass facts the page's aspect path consumes. `probe` { kind, id,
+  generation, residencyId, value, patientX, patientY, patientZ }. `trap` {
+  kind, code }, the trap reply both existing workers send
+  (`decode-worker.js:77`, `render-worker.js:221`). Ring events ride the
+  drained ring copy, not the postMessage channel.
+- Every `status`, `facts` and `probe` reply and every ring event carries
+  the residency id of the volume it describes (rewrite ruling 5). The ring
+  payload is the volume worker's own 32-byte layout, defined per kind and
+  not the cache key layout (`crates/ocelli-cache/src/image.rs:576-581`):
+  the residency id is a `u64` at bytes 0..8 on every kind, and the refused
+  kind 3 adds the refusal code as a `u32` at bytes 8..12, with the refusal
+  name carried in the `status` reply.
+
+`id` is the page's correlation id, echoed on every correlatable reply, and
+`generation` is the page's captured cell generation, validated before any
+native call, the ownership rule both existing workers state
+(`decode-worker.js:35-39`, `render-worker.js:34-41`). Every per-series
+message (`bytes`, `construct`, `release`) also carries the sending cell's
+`viewport`, and its `generation` is that sending cell's generation,
+validated for that cell before the call and never for the series' other
+cells. A stale generation is
+refused and the newer source keeps its state, so a cell switch or a series
+replace discards stale replies, and a reply whose residency id no longer
+matches the cell's resident volume is discarded the same way.
+
+The event codes on the ring are the existing seven, and the volume worker
+adds no new kind. The kinds are evicted 1, displaced 2, refused 3, pressure
+4 and budget_changed 5 (`crates/ocelli-cache/src/image.rs:506-517`),
+presented 6 (`crates/ocelli-viewport/src/boundary.rs:216`) and released 7
+(`crates/ocelli-cache/src/image.rs:520`), catalogued as
+`RING_EVENT_KINDS` (`crates/ocelli-viewport/src/boundary.rs:219-227`). The
+worker pushes presented with the residency id in the payload on a drawn
+plane, refused with the residency id at 0..8 and the refusal code at
+8..12 in the 32-byte payload, the name in the `status` reply, released on
+a residency release and evicted on a
+residency eviction. The ring's shape is section 17.3's: capacity 256
+(`crates/ocelli-viewport/src/ring.rs:12`), the four-field header
+(`boundary.rs:205-213`) and the 48-byte stride (`boundary.rs:240-241`),
+drained once per animation frame and read with `readEvent` and `drainRing`
+(`packages/core/src/ring.ts:56-78`).
 
 Explicit non-goals:
 
@@ -410,114 +970,117 @@ Explicit non-goals:
   to F-252 cursor, F-253 slabs, F-254 fusion, F-255 and F-256 volume
   rendering, and F-257 prior-study reading, per the allocation note
   (`docs/sprints/allocation.json:2693`) and the backlog rows
-  (`docs/sprints/BACKLOG.md:440-445`). F-209's link refuses by name when
-  either cell is in MPR mode and is not extended
-  (`docs/sprints/BACKLOG.md:358`, `crates/ocelli-viewport/src/link.rs:51,113`),
-  because its reference lines read per-frame plane tokens and an MPR cell
-  shows no acquired frame. The synced window is reused unchanged.
-- The remote route. The F-202 render worker owns the DICOMweb display and
-  draws through the wasm CPU raster on every tier, never requesting an
-  adapter (`examples/folder-viewer/src/render-worker.js:7-11`). The wasm
-  boundary exposes no volume or reslice surface today (the crate sources are
-  `canvas.rs`, `cpu_resize.rs`, `lib.rs`, `panic.rs`, `remote.rs`,
-  `remote_waveform.rs`, `session.rs`, `tier_label.rs`, `video.rs` and a
-  `video/` directory under `crates/ocelli-wasm/src/`, and grep finds no
-  reslice or volume export). Producing an MPR plane on the remote route
-  needs new wasm exports for volume assembly and reslice. F-203 names
-  remote MPR unavailable rather than drawing a second, weaker copy of the
-  feature. Open question 1 holds this cut, its wasm-surface option and the
-  native-assisted option for the operator.
+  (`docs/sprints/BACKLOG.md:440-445`). The slab, fusion and segmentation
+  passes are their own stories' exports on the same module (the lead
+  architecture's item 7).
 - Tilted stacks as MPR sources. `TiltedVolume` has no reslice. Grep shows
   `reslice`, `reslice_oblique` and `reslice_nearest` exist only on `Volume`
   (`ortho.rs:83 impl Volume`). A sheared stack is refused by name. Drawing
   its samples straightened would be the defect this sprint exists to catch.
+- A page-side plane computation. No plane arithmetic, no windowing and no
+  pixel formula moves into JavaScript. The page receives facts and paints
+  what the worker drew.
+- A volume surface inside the shipping render module. The render module's
+  dependency set and budget stay what F-110 and F-241 recorded
+  (`Cargo.toml:89-100`), so the volume passes live in their own lazy
+  module, the video-worker precedent.
 
 Compatibility: existing S46 to S48 viewer workflows remain reachable and
 unchanged. The stack route, window presets, links, marks and conformance
 controls are not modified. A series that refuses MPR keeps its stack view.
 The per-frame tools keep their stack behaviour everywhere. In an MPR cell
-they refuse by name and the cell keeps its plane.
+they refuse by name and the cell keeps its plane. The render module's
+artefact, its dependency set and its size record are unchanged: the volume
+module is a separate build and a separate load.
 
 ## Consumer and provider map
 
 | Consumer / entry point | Concrete provider | Caller context / policy | Observable output |
 |------------------------|-------------------|-------------------------|-------------------|
-| Page orientation controls per cell, `page.html` | New `POST /mpr` route, `serve.rs` route table at `serve.rs:593-668` | One batched request per animation frame, generation checked on reply, mode chosen per cell | Plane grey painted via `paintGrey` (`page.html:7302`), plane facts and refusals named |
-| DICOM-to-frame conversion | `frame_plane` in the new `mpr.rs` module, through `PixelSpacing::new(row_mm, column_mm)` (`image_plane.rs:82-87`) and `DecodedFrame::new` (`image.rs:315-319`) | Runs per accepted file before grouping. Refusals named in Scope | `DecodedFrame` per file, or a named refusal |
-| `POST /mpr` route | Modality agreement check, Modality LUT Sequence refusal, byte-size check, `group_volumes` (`lib.rs:148-164`), `Volume::construct` (`lib.rs:605`) single-flight per cache key inside one `acquire_round` permit, `VolumeCache` (`lib.rs:1113`) | Refuses a folder that is not one volume, a modality disagreement, a Modality LUT Sequence, a repeated id, an over-budget volume, a gone id and a multiframe source, by name, before reslicing. Re-checks every id after `construct`, before insert | Grey reply or named error, last usable view kept |
-| Named-plane resolution | `named_plane` in the new `mpr.rs` module, Rust resolution against the volume's direction cosines and `MPR_CAMERA_VALUES` (`mprCameraValues.js:3-17`) | "Acquired" is `Volume::reslice` with `OrthoPlane::Axial` (`ortho.rs:43-46`, `ortho.rs:120`). Named planes are `Volume::reslice` on the nearest still axis plus an exact integer index mapping against `viewRight` and `-viewUp`, superior at the top, never `reslice_oblique` | `OrthoImage` with the plane's own `column_mm` and `row_mm` (`ortho.rs:70-80`) and zero `Absent` samples (AC14) |
-| Plane post-pass | Own Rust post-pass beside the route, never `finish_preview` (`preview.rs:1790`) | Width, height and spacing facts from the `OrthoImage`, edge letters from the plane's cosines through `direction_letter` (`preview.rs:3218`) | Reply facts the page's aspect path consumes (`page.html:5521-5525`) |
-| Windowing | One `LutChain` (`preview.rs:1749-1750`), `apply` per sample on the `f32` value, bytes through `display_index` (`colour.rs:554`) | Sorted slice 0's file window when present, otherwise the automatic window. Preset or numeric only. Same PS3.3 C.11 rules as the stack route. A Modality LUT Sequence refuses before construction | Grey bytes windowed per sample, no rounding of the sample, the byte from `display_index` |
-| Pointer value and patient position in an MPR cell | Rust plane provider beside the route, from the `ObliquePlane` equation (`ortho.rs:15-20`) | Served for the plane's cell, one request per batched move like the drag probe (`page.html:1246`) | Modality value and patient point of plane pixel `(c, r)` |
-| Measure, region, histogram, marks, shutters, overlays, F-209 link in an MPR cell | Refused by name beside the route and in the page | Stack cells unaffected, the MPR cell keeps its plane | Named refusal per tool, each with a test |
-| Tier A and tier B library path | `present_plane` (`crates/ocelli-render/src/ortho.rs:49-65`) through `RenderGraph::show_ortho` (`docs/lld/viewport.md:277-287`) | Tier C refused as `TierCUnavailable` before the image is read (`ortho.rs:54-56`) | Crate tests. Note: the showcase route does not use this path on any tier |
-| Tier C library path | `present_cpu_plane` (`ortho.rs:108-136`), F-X004 (`docs/lld/feature-availability.md:36`) | Linear raster refused as `SecondInterpolant` before the image is read (`ortho.rs:116-118`) | Crate tests. Note: the showcase route does not use this path either |
-| Showcase local route, every tier | Server-side Rust reslice, per-sample `LutChain`, plane post-pass, page `paintGrey` | Identical answer on tiers A, B and C, because no GPU and no wasm surface is involved | The same plane on every tier |
-| Showcase remote route | None. Refused by name on tiers A, B and C | Open question 1 holds the cut and its third option | Named refusal, stack frame kept |
-| More matrix and user docs | `more.html:166,232,354-356`, `use.html:957` | Status moves from not-yet to the actual reachable workflow | Single-viewer inventory names local available, remote unavailable, and names each per-frame tool as not yet available on MPR planes |
+| Page orientation controls per cell, `page.html` | `volume-worker.js` messages `stage`, `bytes`, `construct`, `plane`, `window`, `resize`, `probe`, `release` | One batched request per animation frame, generation checked on reply, mode chosen per cell | The worker draws into the cell's dedicated OffscreenCanvas, the `facts` reply names spacing and refusals, every reply and ring event carries the residency id |
+| Instance bytes, local route | `file.arrayBuffer()` in the page (the pattern at `page.html:11249`) through `writeVolumeInstance` in `packages/core/src/bulk.ts` (`bulk.ts:150-173` shape) into `volume_alloc`, `volume_bulk_ticket` and the ticketed `volume_stage` | The bulk channel order of HLD 17.2, the view built after the allocation and never cached, the commit by ticket | Bytes in the worker's linear memory, one staged instance per index |
+| Instance bytes, remote route | The phase 2 series retrieval through the existing DICOMweb provider, one intent per series, each `multipart/related` body (`dicomweb-viewer.ts:1068-1123`) through the same ticketed `writeVolumeInstance` with kind 1 and its boundary | The selected instance is not fetched twice, the fetch count is the instance count (AC15), the retrieval stops at the named `ResidencyExceeded` | The same staged instance surface as the local route |
+| DICOM-to-frame conversion | `frame_plane` in `crates/ocelli-volume/src/frames.rs`, returning `Result<ImagePlane, VolumeError>` through `PixelSpacing::new(row_mm, column_mm)` (`image_plane.rs:82-87`) | Runs per accepted instance on the parsed headers alone, before grouping. Refusals named in Scope | `ImagePlane` per instance, or a named refusal |
+| Assembly in the worker | The modality agreement check, the Modality LUT Sequence refusal, the header-computed residency budget check and the grouping in the new plane-only `group_planes` beside `group_volumes` (`lib.rs:148`), then `Volume::assemble_planes` with one `Volume::place` per decoded slice (`lib.rs:569`'s refusals unchanged, `:638`) in the public `order` (`lib.rs:475`) | Refuses a folder that is not one volume, a modality disagreement, a Modality LUT Sequence, a repeated instance index, an over-residency volume refused as `VolumeError::ResidencyExceeded` from the plane-only records before any decode, a multiframe source, a sheared stack and a tilted stack, by name, before reslicing | Grey plane drawn or a named refusal, last usable plane kept |
+| Named-plane resolution | `named_plane` in `crates/ocelli-volume/src/ortho.rs`, Rust resolution against the volume's direction cosines and `MPR_CAMERA_VALUES` (`mprCameraValues.js:3-17`) | "Acquired" is `Volume::reslice` with `OrthoPlane::Axial` (`ortho.rs:43-46`, `ortho.rs:120`). Named planes are `Volume::reslice` on the nearest still axis plus an exact integer index mapping against `viewRight` and `-viewUp`, superior at the top, never `reslice_oblique` | `OrthoImage` with the plane's own `column_mm` and `row_mm` (`ortho.rs:70-80`) and zero `Absent` samples (AC6) |
+| Oblique plane | `oblique_plane` beside `named_plane`, drawn through `reslice_oblique` (`ortho.rs:165`) | Two angles in degrees, base plane the cell's current named plane, centre the volume centre, output spacing the smallest of the three, the background rule on: `Background::Mask` on `show_ortho` (`graph.rs:4140-4146`) and the tiers A and B presence mask beside the plane texture, applied after the LUT in `GRAPH_WGSL`'s
+`fs_main`, and the tier C background applied after `raster_into` from the raster's own mapping | `ObliquePlane` drawn with out-of-volume samples at the named background byte 0 on every tier, or the named `ObliquePlane` refusal (`ortho.rs:180`) |
+| Upload and draw, tiers A and B | `RenderGraph::show_ortho` (`graph.rs:4140-4158`) of one host-resliced plane, the extent limit `max_texture_dimension_2d` through `Upload::from_extent` (`graph.rs:3159-3163`), reached through the new `pub(crate)` canvas-table accessor on `canvas.rs` | The call order: `set_voi` (`graph.rs:2734`) with the series' `LutChain` before the first `show_ortho` of a viewport and again before the first after a series replace, so `pre_apply` reads the series pair (`graph.rs:3265-3268`) and not the identity pair `stack_pass()` records (`canvas.rs:346-347`), then `show_ortho` on a new plane, `set_voi` on a window change without a re-reslice and without a pair change, one `RenderGraph::tick` (`graph.rs:4663`) per animation frame, the presented event pushed after a successful tick. The chain `set_voi` carries applies the series' `ModalityTransform` once in the `StoredRoute::PreApplied` upload (`graph.rs:3263-3268`), the host applying it never. The GPU holds only the plane texture with its presence mask, residency is host-side under `VOLUME_RESIDENCY_BYTES`, an oversize plane refuses `OrthoError::Upload` by name and keeps the last plane, never quietly downsampled | A presented event on the ring and a `facts` reply |
+| Draw, tier C | `present_cpu_plane` (`ortho.rs:108-136`) into the per-viewport CPU canvas table's slot for that cell in `crates/ocelli-wasm/src/volume.rs`, each slot holding its last plane and presence mask, a `window` message rebuilding the slot's `Presentation` and re-running `present_cpu_plane` over the held plane, the background applied after `raster_into` from the raster's own source-to-device mapping, published as presented kind 6 (`boundary.rs:216`), `bindCpuCanvas` and `publishCpuCanvas` unused | Linear raster refused as `SecondInterpolant` before the image is read (`ortho.rs:116-118`) | The cell's own CPU canvas shows the plane |
+| Plane facts | The worker's own post-pass, never the acquired frame's facts | Width, height and spacing facts from the `OrthoImage` (`ortho.rs:70-80`), edge letters from the plane's cosines | `facts` reply the page's aspect path consumes (`page.html:5521-5525`, `page.html:6463-6466`) |
+| Pointer value and patient position in an MPR cell | `volume_probe`, the Rust plane provider in the worker, from the `ObliquePlane` equation (`ortho.rs:15-20`) | Served for the plane's cell, one request per batched move like the drag probe (`page.html:1246`) | Modality value and patient point of plane pixel `(c, r)`, copied as a fixed record |
+| Measure, region, histogram, marks, shutters, overlays, F-209 link in an MPR cell | Refused by name in the page and named in the worker's status reply | Stack cells unaffected, the MPR cell keeps its plane | Named refusal per tool, each with a test |
+| More matrix and user docs | `more.html:166,232,354-356`, `use.html:957` | Status moves from not-yet to the actual reachable workflow | Single-viewer inventory names local-route availability in phase 1 with the remote route named as phase 2, tilted stacks refused, and names each per-frame tool as not yet available on MPR planes |
 
 The owner of units is the provider. Millimetres are f64 end to end in
-`ocelli-volume` and `ocelli-pixel`. The page receives final grey bytes and
-never rescales a spacing or reprojects a point.
+`ocelli-volume` and `ocelli-pixel`. The page receives facts and a drawn
+canvas, and never rescales a spacing, reprojects a point or reads a pixel
+back.
 
 ## State transitions and invariants
 
 | Entry point / starting state | Input or event | Resulting state and output | Refusal and preserved state |
 |------------------------------|----------------|----------------------------|-----------------------------|
-| Stack view of a local series in one cell | User selects an orientation mode in that cell | That cell enters MPR mode, one plane drawn, plane facts shown. Other cells unchanged | Series with fewer than two slices refuses `TooFewSlices` (`lib.rs:897-899`), stack view stays |
-| MPR cell, plane requested | Mode or still-index change | Next plane drawn from the cached volume, one request per frame batch | Out-of-range index refuses `PlaneOutOfRange` (`crates/ocelli-volume/src/ortho.rs:225-231`), current plane stays |
-| MPR cell, oblique requested | Two angles in degrees | Plane built by the Rust oblique constructor, base plane the cell's current named plane, axial by default, centred at the volume centre, drawn through `reslice_oblique` | Non-finite or unsampleable plane refuses `ObliquePlane` (`ortho.rs:180`), last plane stays |
+| Stack view of a series in one cell | User selects an orientation mode in that cell | The volume module loads lazily on the page's first MPR mode, the cell's dedicated canvas element is created and transferred to the worker, the series' bytes are staged, one plane drawn, plane facts shown. Other cells unchanged | Series with fewer than two slices refuses `TooFewSlices` (`lib.rs:897-899`), stack view stays |
+| MPR cell, plane requested | Mode or still-index change | Next plane drawn from the resident volume, one request per frame batch | Out-of-range index refuses `PlaneOutOfRange` (`crates/ocelli-volume/src/ortho.rs:225-231`), current plane stays |
+| MPR cell, oblique requested | Two angles in degrees | Plane built by `oblique_plane`, base plane the cell's current named plane, axial by default, centred at the volume centre, drawn through `reslice_oblique` with the background rule on, out-of-volume samples at the named background byte 0 on every tier (the tiers A and B presence mask, the tier C post-`raster_into` background) | Non-finite or unsampleable plane refuses `ObliquePlane` (`ortho.rs:180`), last plane stays |
 | MPR cell, per-frame tool used (measure, region, histogram, marks, link, shutter or overlay toggle) | Tool activation in the MPR cell | Named refusal, the cell's plane and the stack cells stay as they were | No tool reads the acquired slice at the plane's pixel position |
-| MPR preset chosen | Preset activation | The 3 by 1 layout (`data-columns` 3, `data-rows` 1), three cells show the patient axial, sagittal and coronal planes of the outlined cell's series from one cached volume | Any cell's refusal keeps that cell's last view |
+| MPR preset chosen | Preset activation | The 3 by 1 layout (`data-columns` 3, `data-rows` 1), three cells show the patient axial, sagittal and coronal planes of the outlined cell's series from one resident volume | Any cell's refusal keeps that cell's last view |
+| Layout or window resize changes an MPR cell's box | A layout picker change or a window resize while the cell is in MPR | The page sends `resize` { kind, id, generation, viewport, width, height, dpr }, the worker calls `resizeOffscreenCanvas` (`canvas.rs:98-114`) on tiers A and B and the CPU canvas table's resize on tier C, and the plane redraws at the new device extent | No resize leaves the bitmap at its first extent, which CSS would stretch to the wrong plane aspect after the `facts` reply gave the right `aspectX` and `aspectY` |
 | Folder is not one volume | MPR requested | Refusal names the reason (frame of reference or orientation split, shear) | Stack view stays, no partial volume is drawn |
 | Candidate slices disagree on rescale slope, intercept or type, or carry a Modality LUT Sequence | MPR requested | Refused by name before construction | Stack view stays, no volume assembled |
-| Assembled byte size over the configured volume budget | MPR requested | Refuses `VolumeOverBudget` by name after the size check, before `construct` allocates | Last drawn plane stays |
+| Assembled byte size over `VOLUME_RESIDENCY_BYTES` | MPR requested | Refuses `ResidencyExceeded` by name from the size computed on the parsed headers, before any decode runs | Last drawn plane stays |
 | Source is a multiframe object | MPR requested | Refused by name | Stack view stays |
-| `/mpr` request body names one id twice | MPR requested | Refused by name before any decode, so the key's id set is duplicate-free by construction | Stack view stays, no decode runs |
-| Two posts of one file, two distinct ids | MPR requested | `group_volumes` holds two slices at one position, `Volume::assemble` refuses `DuplicatePosition` (`lib.rs:951-952`) | Stack view stays. The page posts each file once (`page.html:4677-4684`) |
-| `/forget` arrives, either form | Id list or `page <token>` (`serve.rs:2831-2865`) | The series' cached volume and its id set are invalidated | Next request reassembles or refuses |
-| `/forget` arrives while construction runs | Id list or `page <token>` during a single-flight construction | The finished construction re-checks the ids, finds them gone and drops the volume | No cache entry for ids that no longer exist, the next request reassembles or refuses |
-| Three cells' first `/mpr` requests race on one uncached series | Preset activation on a cold cache | One construction counted, the other two requests wait on the constructing marker inside one round permit | Not three constructions with two displaced at `VolumeCache::insert` |
-| `/mpr` names a gone id | MPR requested | 410 naming every gone id, before any decode, per the `/series-window` precedent (`serve.rs:2867-2877`) | Last usable view stays |
-| A held file of the series is evicted, then a plane step | Plane requested after eviction | 410 names every gone id, the page reposts once and retries (`page.html:4709-4712`, the `/preview` path), the fresh ids miss the id-set key and the volume rebuilds once, then the plane draws | One repost round, one rebuild, no 410 loop |
-| The series' files cannot all be held together under the held budget | MPR requested | Refused by name before assembly, as a viewer refusal beside `VolumeOverBudget` | Not a 410 loop, stack view stays |
-| Source or series changes while `/mpr` pending | Reply arrives late | Reply's generation no longer matches, discarded before paint. A `/forget` from another cell's page token invalidates before reuse | No stale plane paints over the new source |
-| MPR cell returns to stack mode | Stack mode chosen in that cell while its `/mpr` request is pending | The cell returns to the acquired-frame stack view, where the per-frame tools work again, and the late reply is discarded by generation | No stale plane paints after the switch |
-| Server process restart | Volume cache empty | Volume reassembles on the next request | No cross-restart cache identity is claimed |
+| A construct request names one instance index twice | MPR requested | Refused by name before any parse, so the staged set is duplicate-free by construction | Stack view stays, no parse runs |
+| Two staged instances of one file's bytes | MPR requested | The staged set holds two slices at one position, `Volume::assemble` refuses `DuplicatePosition` (`lib.rs:951-952`) | Stack view stays. The page stages each instance once |
+| Sheared or tilted stack | MPR requested | `Volume::assemble` refuses `ShearedVolume` (`lib.rs:960-966`), a tilted stack refuses by name because `TiltedVolume` has no reslice | Stack view stays, no straightened drawing |
+| Series replace on an MPR cell | A new series chosen in the cell | The new set is staged, the new volume constructed, the cell's hold on the old residency released, the cell's generation bumps. The old residency drops only when the last holding viewport releases, so preset cells 2 and 3 keep stepping on it | No stale plane paints over the new source, no release pulls the volume from the other cells |
+| Cell switched back to stack mode | Stack mode chosen in that cell while its plane request is pending | The cell returns to the acquired-frame stack view, where the per-frame tools work again, the late reply is discarded by generation, and the cell's dedicated MPR canvas element is kept hidden | No stale plane paints after the switch |
+| MPR cell leaves and re-enters MPR mode | Stack chosen, then an MPR mode chosen again in the same cell | The cell reuses its dedicated canvas element, kept hidden in stack mode, because a transferred element cannot take a 2D context again (`offscreen-canvas.mjs:147`) and the stack view paints the cell's stack canvas (`page.html:7302-7330`) | Not a second `transferControlToOffscreen` on the same element |
+| A layout change destroys a cell's dedicated canvas element | Layout picker change while the cell is in MPR | The element is gone with the cell, the page releases the cell's hold on the residency through `release`, and the next MPR entry in a cell of the new layout creates and transfers a fresh element | A stale canvas bind refuses and the worker keeps the old viewport rows untouched |
+| MPR preset chosen, then cell 1's series replaced | Series replace in cell 1 while cells 2 and 3 hold the same residency | Cell 1 stages, constructs and switches to the new volume, cells 2 and 3 keep stepping on the old residency, whose reference count drops from three to two | Not a release that evicts the volume cells 2 and 3 are drawing |
+| GPU device lost while a cell is in MPR | Device loss event in the volume worker | The worker refuses plane draws by name and keeps each cell's last plane. The recovery decision is a pure `recovery_action(state: &DeviceState) -> RecoveryAction` in `crates/ocelli-wasm/src/volume.rs`, returning `Live`, `Rebuild` or `Unavailable` through `caps::recovers_from` (`caps.rs:152-157`, `Unknown` recovers and `Destroyed` does not), beside a host-testable re-show list of the cells and their held planes, each with a bumped generation, computed from the residency table alone. A wasm32-only driver then calls `GpuContext::recover` (`gpu.rs:437`), re-attaches the cell surfaces through the canvas-table accessor and re-shows the list's planes from the still-resident host volume | A deliberate destroy falls to `RecoveryAction::Unavailable`. The decision and the re-show list are host-tested with a fabricated `DeviceLoss` (`gpu.rs:124-129`, public fields), one fabricated `Unknown` loss expecting `Rebuild` and one fabricated `Destroyed` loss expecting `Unavailable`, because `inject_loss` is `#[cfg(test)] pub(crate)` in ocelli-render (`gpu.rs:567-570`) and unreachable from ocelli-wasm's tests, and the canvas module holding the real graph compiles only on wasm32 (`lib.rs:42-43`), so no host test reaches the table or the adapter-bound `recover`. The wasm32 driver's path is open evidence on a real device |
+| A ninth MPR cell | MPR mode chosen in the ninth cell of a 3 by 3 layout (`page.html:898-908`) | The ninth cell refuses by name before any bind, on every tier: the worker's own per-cell table in the host-compiled part of `crates/ocelli-wasm/src/volume.rs` holds `CAPACITY` 8 and refuses the ninth, and on tiers A and B the canvas table's refusal (`canvas.rs:25-42`, `row_index` refuses 8 and above at `canvas.rs:152-156`, wasm32-only per `lib.rs:42-43`) is the second line of defence | The ninth cell keeps its stack view, no canvas transferred |
+| Three cells' first construct requests race on one series key | Preset activation on a cold worker | One construction, the other two serialize behind it in the single-threaded worker and adopt the resident handle (decision D5, `docs/hld/11-decision-log.md:26`) | Not three constructions with two displaced at insert |
+| Remote source cell enters MPR mode in phase 1 | Mode selection on a DICOMweb cell while phase 2 is open | The page refuses MPR by name before the volume module loads, the cell keeps its stack view, and no `bytes` message is sent (AC25) | No remote cell stages nothing and hangs, and none posts the one selected instance and refuses `TooFewSlices` |
+| Remote source cell enters MPR mode | Mode selection on a DICOMweb cell | Phase 2, the same worker and messages, the series retrieval fetches every instance under one intent and stages each multipart body as kind 1 with its boundary through the same bulk channel | The route difference is invisible to the worker's Rust path, the fetch count is the instance count |
+| Residency evicted under pressure | A later series constructs over the budget | Least-recently-used volume evicted, an evicted event on the ring, the evicted cell's next plane request re-stages and re-constructs. On the remote route the re-stage refetches the series under a new intent, which is what eviction costs on that route | The evicted cell keeps its last drawn plane until then |
+| Worker trap | A native panic in the volume module, permanent in both existing workers (`decode-worker.js:77`, `render-worker.js:221`) | The `trap` reply reaches the page, then the page terminates and respawns the volume worker, replaces every MPR cell's dedicated canvas element, re-stages the bytes and re-constructs, and bumps every MPR cell's generation | The page names the failure. Retry re-requests on the new worker, because a transferred canvas cannot be transferred again (`offscreen-canvas.mjs:147`) |
 
 Invariants spanning consumers: a plane's samples are patient-space samples of
-the one assembled volume, and a named plane's display axes follow
+the one resident volume, and a named plane's display axes follow
 `MPR_CAMERA_VALUES` (`mprCameraValues.js:3-17`), so superior is at the top of
 sagittal and coronal. In an MPR cell the only position and value consumer is
-the plane provider beside the route. F-209's reference lines refuse in an MPR
+the worker's probe. F-209's reference lines refuse in an MPR
 cell rather than reading the acquired frame's geometry, and F-252's later
-cursor is to read positions from the same volume geometry, never from a
-page-side copy.
+cursor is to read positions from the worker's volume geometry, never from a
+page-side copy. Pixels never leave the worker: bytes go in through the bulk
+channel, planes go out onto canvases, and no export returns pixels.
 
 ## Ownership, commit and recovery
 
 | Resource or visible state | Acquired or staged by | Lifetime identity | Observable commit point | Failure and duplicate-operation behavior |
 |---------------------------|-----------------------|-------------------|-------------------------|------------------------------------------|
-| Posted file bytes | `insert_posted` (`held.rs:1582-1610`, called from the `/file` route at `serve.rs:2587`) into the held LRU | File id returned to the page | Bytes visible in the LRU after inspection | Repeat post of the same file gets a fresh id and a second hold of the same bytes until eviction or `/forget`. Nothing de-duplicates by content (`held.rs:1582-1610`). If `/mpr` receives two ids of one file, `Volume::assemble` refuses `DuplicatePosition` (`lib.rs:951-952`) |
-| Series identity of a cached volume | Route-assigned `SeriesId` keyed by the request's sorted id set (a repeated id refuses before any decode) and page token | The id set and owning page token stored beside the cached volume | Key assigned when every named id is owned, present and decoded | Both `/forget` forms invalidate (`serve.rs:2831-2865`), a gone id refuses 410 before decode (`serve.rs:2867-2877` precedent) |
-| Assembled volume | `VolumeCache` (`lib.rs:1113-1146`) under the viewer config's volume budget field, whose default is the named constant beside the route (as `cache_bytes` defaults to `held.rs:31`'s constant, `held.rs:56-58,74`) | `VolumeKey { series }` (`lib.rs:1104-1107`) | Byte-size check passed, then `Volume::construct` returned complete (`lib.rs:605`) inside one `acquire_round` permit, single-flight per key | Over budget refuses `VolumeOverBudget` before `construct` allocates. Every id is re-checked after `construct` and before `insert`, so a `/forget` during construction leaves no entry. Cache eviction reassembles on demand through the page's one repost round (`page.html:4709-4712`), wrong-length place refuses `SliceSizeMismatch` (`lib.rs:638-653`) |
-| One plane reply | `/mpr` route, own post-pass, staged grey plus plane facts | Request generation held by the page | Page paints the reply, `paintGrey` (`page.html:7302`) | Stale generation discards before paint, retry re-requests |
-| Viewport cell mode | Page state, per cell of the layout picker (`page.html:898-908`) | Cell, series and mode pair | First successful plane paint in that cell | Refusal preserves that cell's stack mode and its last frame |
+| Staged instance bytes | The page through `volume_alloc`, `volume_bulk_ticket` and the ticketed `volume_stage`, the bulk channel order of HLD 17.2, the caller `writeVolumeInstance` in `bulk.ts` (`bulk.ts:150-173`) | The staged instance slot keyed by the page's series key and index | The ticketed `volume_stage` returned nonzero, the bytes owned by the worker | A stale or foreign ticket returns 0 and leaves the slot (`session.rs:1749-1756`'s rule). A later stage of the same index replaces the slot, the legitimate-replacement rule of decode's stage (`decode-worker.js:56-60`). Nothing de-duplicates by content, so two instances of one file's bytes are two slices and `Volume::assemble` refuses `DuplicatePosition` (`lib.rs:951-952`). The staged slots drop after a successful construct of their series |
+| Residency of a constructed volume | `volume_construct` under `VOLUME_RESIDENCY_BYTES`, the named constant in `crates/ocelli-wasm/src/volume.rs` pinned by a test | The residency handle keyed by the page's series key, reference-counted by the viewports holding it | The header-computed residency budget check passed before any decode, then the last slice placed through `Volume::place` (`lib.rs:638`) | Over budget refuses `ResidencyExceeded` from the parsed headers before any decode. A per-viewport `release` drops one hold, the residency drops when the last hold releases. Eviction is least-recently-used and lands an evicted event on the ring, the evicted cell re-stages and re-constructs on its next plane request. Wrong-length placement refuses `SliceSizeMismatch` (`lib.rs:638-653`) |
+| One cell's dedicated canvas element | Created on the cell's first MPR entry and transferred once (`offscreen-canvas.mjs:147`), bound by `attachOffscreenCanvas` (`canvas.rs:75-92`) on tiers A and B or held in the per-viewport CPU canvas table on tier C | The element per cell, replaced wholesale by the trap respawn and recreated on the next MPR entry after a layout change destroys it | The bind returned, the first successful plane draw shows in the cell | A transferred element is never transferred again, and a stack-mode cell paints its stack canvas, not this element (`page.html:7302-7330`). A ninth cell refuses the bind by name before it happens (AC23). A resize arrives as the `resize` message and goes through `resizeOffscreenCanvas` (`canvas.rs:98-114`) on tiers A and B, and through the CPU canvas table's resize on tier C |
+| One plane reply | The worker's facts post-pass, staged facts plus the ring's presented event | Request generation held by the page, the residency id echoed on every reply and event | The page consumes the `facts` reply and the presented event arrives | Stale generation or a residency id that no longer matches the cell's resident volume discards before use, retry re-requests |
+| Viewport cell mode | Page state, per cell of the layout picker (`page.html:898-908`) | Cell, series key and mode pair | First successful plane draw in that cell | Refusal preserves that cell's stack mode and its last frame |
 
-Inputs that determine a cached volume's validity: the exact set of file ids
-in the series, their decoded geometry and the assemble refusals. Any change
-to the set, through either `/forget` form (`serve.rs:2831-2865`), invalidates
-the entry. Validation happens before reuse, because `VolumeCache::get`
-(`lib.rs:1135`) keys on the series id alone, so the route revalidates the id
-set, the page token's ownership of every id and each id's presence against
-the request before reusing an entry. Construction is single-flight per key,
-so the three cells' first requests share one `Volume::construct` inside one
-`acquire_round` permit (`held.rs:1531`), and the id set is re-checked after
-`construct` returns and before `insert`, so a volume for ids a `/forget`
-removed is dropped, not cached. The route keeps no decodes of its own
-(`serve.rs:2873`'s `/series-window` statement is the route's rule too), and
-a gone id is answered by the page's one repost round and retry
-(`page.html:4709-4712`). A refused MPR request never replaces
+Inputs that determine a resident volume's validity: the exact set of staged
+instances under the page's series key, their decoded geometry and the
+assemble refusals. Any change to the set, through a repeated stage of one
+index or the last per-viewport `release`, invalidates the residency for the
+next construct.
+Construction serializes in the single-threaded worker (decision D5,
+`docs/hld/11-decision-log.md:26`), so three cells' first requests share one
+construction and one residency insert, each cell adding its
+viewport to the residency's reference count through its `volume_construct`
+call, a second construct from the same viewport not counting twice. The worker keeps no decoded
+frame cache of its own beyond the resident volume: slices decode one at a
+time into the volume's allocation and the staged bytes are released after
+a successful construct, so the residency budget, not the staged bytes, is
+the standing cost. A refused MPR request never replaces
 the last usable plane or the stack view, matching the sprint rule that a
 refusal keeps the last good frame (`docs/sprints/CURRENT_SPRINT.md:61`).
 
@@ -526,75 +1089,129 @@ refusal keeps the last good frame (`docs/sprints/CURRENT_SPRINT.md:61`).
 | ID | Trigger and expected behavior | Test / observation | Wrong implementation rejected | Evidence stage / owner |
 |----|-------------------------------|---------------------|-------------------------------|------------------------|
 | AC1 | Non-square pixel stack, axial reslice. Fixture N below. `voxel_world([2,1,1])` is exactly `(3.2, 0.8, 10.0)` and the axial image reports `column_mm` 1.6 and `row_mm` 0.8 | New crate test in `crates/ocelli-volume/tests/`, built through `group_volumes` and `Volume::construct` from frames made with `PixelSpacing::new(0.8, 1.6)` in the style of `crates/ocelli-volume/tests/construct.rs:48-66`, so `prepare`'s spacing write (`lib.rs:1034-1037`) is under test, citing PS3.3 C.7.6.2.1-1 | PixelSpacing[0] and PixelSpacing[1] swapped, which reports `(1.6, 1.6, 10.0)`, `column_mm` 0.8 and stretches the plane along the column direction, invisible on a square-pixel fixture | implementation, ocelli-volume |
-| AC2 | Patient-space oblique sampling over the AC1 volume. Fixture O below. Output pixel (2,1) carries voxel (2,0,1) value 102, and the fractional row's origin `(0.8, 0, 10)` expects 100.5 at pixel (0,0) | Same crate test, hand-computed table in the file header | Treats output pixel `(c, r)` as voxel `(c, r, 0)` and reads voxel (2,1,0) = 12 at pixel (2,1). The 100.5 second plane rejects a sampler that snaps to the nearest ortho plane, which pixel (2,1) alone cannot, since it coincides with coronal row `j = 0`. The shifted copy named in `CURRENT_SPRINT.md:61` | implementation, ocelli-volume |
-| AC3 | Slice spacing from consecutive projected IPPs. Fixture S below. `spacing[2]` is 10.0 with a SpacingBetweenSlices tag of 5.0 in the bytes | New route test in `examples/folder-viewer/tests/mpr.rs`: the fixture files are written as DICOM bytes with PixelSpacing text `0.8\1.6`, IPP gaps of 10.0 and a SpacingBetweenSlices element of 5.0, posted through `/file`, and the `/mpr` replies assert axial `column_mm` 1.6 and `row_mm` 0.8 and coronal `row_mm` 10.0. The AC1 crate row stays as a regression row pinning the crate's spacing order, and the crate spacing row is a regression row pinning `spacing[2]` 10.0 from IPP gaps alone | Reading (0018,0088), which the crate must never do (`docs/lld/volumes.md:5-8`, `lib.rs:6-7`), producing 5.0 and sampling every off-plane row from the wrong slice. The crate test alone cannot catch this, because `ImagePlane` holds only position, orientation, spacing and dimensions (`image_plane.rs:131-141`) and has nowhere to put the 5.0, so the conversion in the viewer is where the wrong value would enter | implementation and route, ocelli-volume and folder-viewer |
-| AC4 | Reversed stack. Fixture N's files arrive in order slice 2, 1, 0. The assembled volume has origin `(0.0, 0.0, 0.0)` and axial 0 shows slice 0's values | Same crate test over a candidate built in reversed arrival order. Route twin in `tests/mpr.rs`: slices 0 and 2 carry different window pairs and the `/mpr` reply's initial window is sorted slice 0's file window, which rejects reading the first slice in arrival order | Appending in arrival order, which puts the origin at `(0.0, 0.0, 20.0)` and draws the stack flipped. The sort is `lib.rs:937-941`, the origin the lowest projected slice `lib.rs:1039-1042`, placement through `order` `lib.rs:1043` and `lib.rs:609-623` | implementation, ocelli-volume |
+| AC2 | Patient-space oblique sampling over the AC1 volume, and the oblique constructor's control rules. Fixture O below. Output pixel (2,1) carries voxel (2,0,1) value 102, the fractional row's origin `(0.8, 0, 10)` expects 100.5 at pixel (0,0), and the grid's out-of-volume corners draw the named background byte 0 through the background rule on every tier (the tiers A and B presence mask, the tier C post-`raster_into` background). The 30 and 30 degree constructor fixture in Tests pins rotation sign, order, the volume centre and the output spacing, with the base k = 0 row pinning the centre | Same crate test for the sampling table, the worker-path test in the `crates/ocelli-wasm/src/volume.rs` test module over `oblique_plane` for the 30 degree table, hand-computed tables in the file headers, the corner background bytes asserted in the crate test and in the volume.rs host test on tier C, and on tiers A and B in the ocelli-render `gate gpu` fixture row of Tests | Treats output pixel `(c, r)` as voxel `(c, r, 0)` and reads voxel (2,1,0) = 12 at pixel (2,1). The 100.5 second plane rejects a sampler that snaps to the nearest ortho plane, which pixel (2,1) alone cannot, since it coincides with coronal row `j = 0`. The shifted copy named in `CURRENT_SPRINT.md:61`. Degrees passed as radians, a reversed rotation sign, the vertical axis read downward, a centre following the base plane, or a plane refused whole because a corner sample is outside the volume | implementation, ocelli-volume and ocelli-wasm |
+| AC3 | Slice spacing from consecutive projected IPPs. Fixture S below. `spacing[2]` is 10.0 with a SpacingBetweenSlices tag of 5.0 in the bytes | Worker-path test in the `crates/ocelli-wasm/src/volume.rs` test module (the session test precedent, `session.rs:3449-3526`, the same Rust the wasm module compiles): the fixture files are written as DICOM bytes with PixelSpacing text `0.8\1.6`, IPP gaps of 10.0 and a SpacingBetweenSlices element of 5.0, staged through `volume_alloc` and `volume_stage`, and the construct and plane results assert axial `column_mm` 1.6 and `row_mm` 0.8 and coronal `row_mm` 10.0. The AC1 crate row stays as a regression row pinning the crate's spacing order, and the crate spacing row is a regression row pinning `spacing[2]` 10.0 from IPP gaps alone | Reading (0018,0088), which the crate must never do (`docs/lld/volumes.md:5-8`, `lib.rs:6-7`), producing 5.0 and sampling every off-plane row from the wrong slice. The crate test alone cannot catch this, because `ImagePlane` holds only position, orientation, spacing and dimensions (`image_plane.rs:131-141`) and has nowhere to put the 5.0, so the conversion in the worker's Rust path is where the wrong value would enter | implementation, ocelli-volume and ocelli-wasm |
+| AC4 | Reversed stack. Fixture N's files arrive in order slice 2, 1, 0. The assembled volume has origin `(0.0, 0.0, 0.0)` and axial 0 shows slice 0's values | Same crate test over a candidate built in reversed arrival order. Worker-path twin in the volume.rs test module: slices 0 and 2 carry different window pairs and the plane request's default window is sorted slice 0's file window, which rejects reading the first slice in arrival order | Appending in arrival order, which puts the origin at `(0.0, 0.0, 20.0)` and draws the stack flipped. The sort is `lib.rs:937-941`, the origin the lowest projected slice `lib.rs:1039-1042`, placement through `order` `lib.rs:1043` and `lib.rs:609-623` | implementation, ocelli-volume |
 | AC5 | Gantry-tilted stack. Fixture T below. `Volume::assemble` refuses `ShearedVolume` with cosine approximately 0.99955, and `TiltedVolume::assemble` keeps it with lateral `(0.3, 0.0, 0.0)` | Crate test in `crates/ocelli-volume/tests/tilted.rs` style | Ignoring the lateral step and drawing a straightened or sheared plane, or consulting the gantry tilt tag, which is not read anywhere in the crate (`docs/lld/volumes.md:6-8`). The bound is `LATERAL_BOUND_MM` 1e-6 (`lib.rs:878`, refusal `lib.rs:960-966`), and `lateral_length()` returns the kept step (`lib.rs:510-512`) | implementation, ocelli-volume |
-| AC6 | Named planes are patient-space planes. On the AC1 axial fixture the sagittal and coronal replies show superior at the top (row 0 is the largest patient z of the two ends), with the display axes of `MPR_CAMERA_VALUES` (`mprCameraValues.js:8-17`), the sagittal edge letters left A, right P, top H, bottom F and the coronal letters left R, right L, top H, bottom F (`preview.rs:3187-3232`'s `direction_letter` and `orientation_letters` order), and the sagittal reply's aspect is `aspectX` 1 and `aspectY` 12.5 through `greyAspect` (`page.html:5521-5525`). On a coronally acquired fixture (IOP `1\0\0\0\0\-1`, Fixture P below) the "acquired" mode shows that acquisition's plane, reading voxel (2,0,1) = 102 at pixel (2,0) of slice k = 1, and the patient-space sagittal plane reads pixel (2,1) = voxel (2,1,2) = 212 per the Fixture P table | New route test in `examples/folder-viewer/tests/mpr.rs` over posted DICOM bytes, plus one browser row in `mpr.mjs` asserting the page's `aspectX` 1 and `aspectY` 12.5 for the sagittal reply (`page.html:5521-5525`) | A volume-axis plane served under a patient name, which reads 122 where the patient plane reads 212, or a sagittal or coronal plane drawn feet up because row 0 was inferior | implementation and route |
-| AC7 | Viewer workflow: open a local folder of the fixture slices, choose the MPR preset (`data-columns` 3, `data-rows` 1, `page.html:898-908`, asserted in `mpr.mjs`), see the three orthogonal planes of the outlined cell's series from one cached volume, change one cell's orientation mode per cell, and read the value and patient position under the pointer from the plane provider, matching the pointer fixture row in Tests for one named pixel of each plane | New permanent browser case `examples/folder-viewer/tests/browser/mpr.mjs`, fixture files built with `shortEl` and `longEl` (`tools/bench/src/viewer_work.mjs:185,198`) as `tests/browser/window.mjs:78,229-232` builds its fixtures, opened through the folder input (`page.html:1064`) | A text panel, a library-only demo, a preset that sets `data-columns` 1 and `data-rows` 3 (one column of three rows, `page.html:905`), a preset that sets three volumes instead of three cells over one, or a readout disconnected from the provider counted as MPR. The planes must come from the `/mpr` route and paint through `paintGrey` | integrated browser |
-| AC8 | Refusals in the viewer: a single-image folder refuses by name, a sheared folder refuses `ShearedVolume` by name, a modality-disagreeing series refuses by name, a series carrying a Modality LUT Sequence refuses by name, an over-budget volume refuses `VolumeOverBudget` by name keeping the last plane, with the route test setting a small budget in the viewer config and one test pinning the budget constant's default, a multiframe source refuses by name, a gone id refuses 410 naming every gone id, a request body naming one id twice refuses by name before any decode, two posts of one file refuse `DuplicatePosition`, an out-of-range index refuses, and each keeps the last usable view | Same browser case negative section plus the route test in `tests/mpr.rs`, refusal text asserted, the budget pin test in the viewer's config tests | A partial commit, a silent substitution with another plane, a sheared stack drawn straightened, a repeated id accepted into the id set, or an over-budget volume allocated before the refusal (`Admission::refused` returns the entry only after `Lru::insert` is offered it, `crates/ocelli-cache/src/lru.rs:177-184`) | integrated browser and route test |
-| AC9 | Lifecycle: change plane while a request is pending, switch series mid-flight, change another cell's series while this cell's plane is pending, `/forget` through either form while a plane is pending, a `/forget` landing during construction leaving no entry afterwards, three cells' first requests racing on one uncached series producing one construction counted through the route's construction counter, a held file evicted then a plane step producing one 410, one repost round, one rebuild and a drawn plane, a series too large for the held budget refused by name, a cell switched back to stack mode mid-request discarding the late reply, retry after refusal. Late replies never paint | Same browser case, lifecycle section with injected reply delay, and route test rows for the concurrent-first-request counter, the `/forget`-during-construction case and the held-budget refusal | A settled reply bypassing generation validation, a duplicate request double-painting, three constructions for three first requests, an entry cached for forgotten ids, a 410 loop instead of a named refusal, or a cross-cell invalidation missed | integrated browser |
-| AC10 | Oblique control: the Rust constructor turns two angles in degrees into an `ObliquePlane` (a first rotation of the base plane's `viewUp` about its horizontal axis, then a second rotation of the display row about the rotated `viewUp`, both right-handed, base plane the cell's current named plane, axial by default, centred at the volume centre, output spacing the smallest of the three spacings). The hand table is the AC10 fixture row in Tests: 30 and 30 degrees over the AC1 volume with named pixels and trilinear values, plus the base k = 0 row that pins the centre | Route test asserting the fixture table's pixels, plus the browser oblique section | Degrees passed as radians, rotation sign reversed, the vertical axis read downward, the centre following the base plane, row and column cosines swapped, or a page-side bilinear reproject of an axial image | implementation and route test |
-| AC11 | Per-frame tools refuse by name in an MPR cell: `/value` and the patient-position readout are served by the plane provider, while `/measure`, `/region`, `/histogram`, marks, the display shutter toggle, the overlay toggle and F-209 link each refuse, each keeping the cell's plane and the stack cells untouched | Route test per refusal in `tests/mpr.rs`, one route or browser row each for the display shutter toggle and the overlay toggle, and browser rows in `mpr.mjs` | A tool that reads the acquired slice at the plane's pixel position, a shutter or overlay mask applied from the acquired frame, or a link that compares an MPR cell as if it showed an acquired frame (`link.rs:51,113`'s inputs are per-frame planes) | implementation, folder-viewer |
-| AC12 | Existing workflows still work: window presets, links, marks, conformance, colour, video and the S46 to S48 suites pass unchanged | Existing permanent suites, `tests/browser/window.mjs`, `marks-tools.mjs`, `link.mjs`, `conformance.mjs` and the Rust `tests/*.rs` | A new control or route breaking another source kind or viewport mode | integration |
-| AC13 | More matrix and docs name the actual state: local MPR available with its limits, remote MPR unavailable by name, tilted stacks refused, and each per-frame tool named as not yet available on MPR planes | `more.html:166`, `more.html:232`, `more.html:354-356`, `use.html:957` updated, plus a browser observation in `mpr.mjs` that choosing MPR on a DICOMweb source names the refusal and keeps the stack frame | Library-only status passed off as viewer availability, remote availability claimed without a provider, or a documentation-only check with no viewer observation | integration |
-| AC14 | Named planes have no floating-point edge: every named plane of the AC1 fixture and of Fixture P has zero `Absent` samples, and the AC1 coronal plane at j = 1 pixel (3,0) holds voxel (3,1,2) = 213 | Route test in `examples/folder-viewer/tests/mpr.rs` over the named planes of both fixtures, asserting the reply's `Absent` count is zero and the far-corner value | Producing the named planes through `reslice_oblique`, where the AC1 coronal plane's column 3 recomputes `3 * 1.6 / 1.6` to `3.0000000000000004`, corner i = 4 leaves `dims[0]` = 4 (`ortho.rs:287-289`) and every pixel of the last column paints as background | implementation and route, folder-viewer |
+| AC6 | Named planes are patient-space planes with no floating-point edge. On the AC1 axial fixture the sagittal and coronal planes show superior at the top (row 0 is the largest patient z of the two ends), with the display axes of `MPR_CAMERA_VALUES` (`mprCameraValues.js:8-17`), the sagittal edge letters left A, right P, top H, bottom F and the coronal letters left R, right L, top H, bottom F (the direction-to-letter rule of `preview.rs:3187-3232`, re-derived in the worker's Rust), and the sagittal reply's aspect is `aspectX` 1 and `aspectY` 12.5 through `greyAspect` (`page.html:5521-5525`). On a coronally acquired fixture (IOP `1\0\0\0\0\-1`, Fixture P below) the "acquired" mode shows that acquisition's plane, reading voxel (2,0,1) = 102 at pixel (2,0) of slice k = 1, and the patient-space sagittal plane reads pixel (2,1) = voxel (2,1,2) = 212 per the Fixture P table. Every named plane of both fixtures has zero `Absent` samples, and the AC1 coronal plane at j = 1 pixel (3,0) holds voxel (3,1,2) = 213 | Worker-path test in the volume.rs test module over staged DICOM bytes of both fixtures, asserting each named plane's `Absent` count is zero, the far-corner value and the letters, plus one browser row in `mpr.mjs` asserting the page's `aspectX` 1 and `aspectY` 12.5 for the sagittal reply | A volume-axis plane served under a patient name, which reads 122 where the patient plane reads 212, a sagittal or coronal plane drawn feet up because row 0 was inferior, or producing the named planes through `reslice_oblique`, where the AC1 coronal plane's column 3 recomputes `3 * 1.6 / 1.6` to `3.0000000000000004`, corner i = 4 leaves `dims[0]` = 4 (`ortho.rs:287-289`) and every pixel of the last column paints as background | implementation, ocelli-volume and ocelli-wasm |
+| AC7 | Window and Modality LUT rules on a plane: the `LutChain` the worker builds applies the fixture's `ModalityTransform`, slope 2 and intercept -1024, exactly once on every tier, the volume holding stored values, so the AC2 fractional sample 100.5 stored arrives as the modality value `100.5 * 2 - 1024` = -823, on tiers A and B through the chain `volume_window` passes to `set_voi` and the `StoredRoute::PreApplied` upload (`graph.rs:3263-3268`, `pre_apply` at `graph.rs:588-593`), that `set_voi` call preceding the first `show_ortho` of the viewport and the first after a series replace, so `pre_apply` reads the series pair and not the identity pair `stack_pass()` records (`canvas.rs:346-347`), a `show_ortho` first leaving the first plane blank until the next upload (`graph.rs:2825-2834`) and on tier C through the `Presentation`'s chain, the host applying the transform never. The numeric window centre -823, width 4, LINEAR, PS3.3 C.11.2.1.2.1's `c' = c - 0.5` = -823.5 and `w' = w - 1` = 3, `y = ((x + 823.5)/3 + 0.5) * 255`, puts x = -823 at `y` 170.0 and the byte through `display_index` is 170, a floor to the stored integer 100 gives -824, `y` 85.0 and byte 85, a round to 101 gives -822, `y` 255.0 and byte 255, the same window under LINEAR_EXACT, PS3.3 C.11.2.1.3.2's `y = ((x - c) / w + 0.5) * 255`, puts x = -823 at `y` 127.5 and byte 128, the fixture plane's out-of-volume samples (its column 3 sits at x = 5.6 and its row 2 at z = 30, both outside the volume) draw the named background byte 0 under the normal window and under an inverted window on every tier, where the present sample reads 170 normal and 85 inverted (the tiers A and B presence mask applied after the LUT, the tier C background applied after `raster_into`), a series carrying a Modality LUT Sequence refuses by name before construction, a series whose slices disagree on slope, intercept or type refuses by name, a `window` message naming a file window index refuses by name, and the plane's initial window is sorted slice 0's file window with its VOI LUT Function when present, LINEAR when that element is absent, otherwise the automatic window under LINEAR_EXACT | Tier C only in the volume.rs host test: the tier C raster bytes under the normal, inverted and LINEAR_EXACT windows, the background corner bytes and the background choice the worker makes, `Background::Refuse` for every named plane and `Background::Mask` for an oblique, plus the refusals. Tiers A and B in the ocelli-render `gate gpu` fixture row of Tests, `#[ignore]`d adapter tests asserting byte 170 under the normal window and byte 85 under the inverted one through `set_voi`, `show_ortho` and `tick` in that order, and one row calling `show_ortho` before a pair-changing `set_voi` and asserting the viewport draws nothing until the next `show_ortho` (`graph.rs:2825-2834`), where a second transform application reads byte 0. On a window message with no reslice call the tier C byte changes. Browser rows in `mpr.mjs` for the visible window behaviour | A sample rounded to a stored integer before the transform or the table (`LutDescriptor::lookup`'s floor, `lut.rs:185-188`), a Modality LUT Sequence accepted and floored (`lut.rs:251-254`), a host application on top of the graph's `PreApplied` upload, which reads byte 0, a window function hard-coded to LINEAR, which draws the LINEAR_EXACT row at 170 instead of 128, a stored sample substituted for an absent one, a file window index silently applied to a plane, a tier C window change that does nothing or re-reslices, or out-of-volume samples painted as stored zero or refused whole | implementation, ocelli-render and ocelli-wasm |
+| AC8 | Readout position: the worker's probe returns the modality value, the stored sample through the same applied `ModalityTransform` (in the fixture slope 2 and intercept -1024, so stored 112 reads -800), and the patient point of plane pixel `(c, r)` from the `ObliquePlane` equation (`ortho.rs:15-20`), matching the pointer fixture row in Tests for one named pixel of each plane | Worker-path test over `volume_probe`, plus browser rows in `mpr.mjs` | The PixelSpacing swap, which reads `(1.6, 1.6, 10.0)` on the axial plane, a feet-up sagittal, a probe that reads the acquired slice instead of the volume, or a probe that replies the stored number, missing the transform or applying it twice | implementation, ocelli-wasm |
+| AC9 | The module loads lazily and the render module's size record is byte-identical: no volume-module byte is fetched until a cell enters an MPR mode, and the render module's recorded bytes in `ci/wasm-size-budget.json` (`scripts/pin_and_size_check.py:91`) are unchanged by this story, which holds only while the mask shader's growth to the render module stays inside its recorded tolerance (`TOLERANCE` 0.05, `scripts/pin_and_size_check.py:270`), reported by the size check | Browser observation in `mpr.mjs` that the volume module's fetch begins on the first MPR mode and not before, plus the gate's render size check over `pkg` (`check_size`, `scripts/pin_and_size_check.py:778`) | A module loaded at page open, or a render-module growth absorbed into the volume module's budget. The render budget is never touched (`scripts/pin_and_size_check.py:1189,1194` name that rule for the other budgets) | integrated browser and the size gate |
+| AC10 | The new size record's accept path: `ci/wasm-volume-size.json` is written only by the accept path from a measured `pkg-volume` build, carrying bytes, tolerance and note in the shape of `ci/wasm-decode-size.json:1-5`, and the check refuses a drift beyond the tolerance | `check_volume_size()` beside `check_decode_size()` (`scripts/pin_and_size_check.py:605`) and `accept_volume_budget()` beside `accept_video_budget()` (`scripts/pin_and_size_check.py:906`), exercised as the decode and video paths are, with `VOLUME_PKG`, `VOLUME_BUDGET` and `VOLUME_EXPORTS` patched in the unit suite's `setUp` and `main()` and the volume record and package planted (`test_pin_and_size_check.py:538-563`'s pattern) | An invented byte count, a tolerance change, an accept that writes anything but the record, or an unpatched `VOLUME_PKG` left pointing at the real tree | the size gate |
+| AC11 | Tier A draw on a real adapter: a volume constructed and a plane drawn through `show_ortho` (`graph.rs:4140-4158`) on a tier A adapter, with the presented event on the ring and the plane visible in the cell | Browser row in `mpr.mjs` recording the resolved tier and the presented event, on a real adapter where the host provides one. When the resolved tier on the run is not A, the software adapter's run typically resolves B or C (`offscreen-canvas.mjs:28-35`), so the row is recorded as open evidence and never as passed, matching the host-dependent evidence rule (`docs/sprints/CURRENT_SPRINT.md:65`) | A plane that never publishes, a tier A cell silently served by the CPU raster without the tier recorded, an adapter requested per frame, or a software-adapter run recorded as tier A evidence | integrated browser |
+| AC12 | Oversize-plane refusal on any adapter: a plane whose width or height exceeds the adapter's `max_texture_dimension_2d` through `Upload::from_extent` (`graph.rs:3159-3163`) refuses `OrthoError::Upload` by name (`UploadError::ExtentUnavailable`, `graph.rs:511-512`, wrapped at `ortho.rs:64`) and keeps the last plane, never quietly downsampled | The oversize assertion rides the ocelli-render `gate gpu` fixture as an `#[ignore]`d adapter test: an `OrthoImage` one texel wider than the device's `max_texture_dimension_2d` returns `OrthoError::Upload` and leaves the previous texture and the upload count unchanged (the `show_ortho` doc at `graph.rs:4124-4135`), open evidence where the run has no adapter, like AC11 and AC2 and AC7's rows. No host test asserts `show_ortho` itself, because the graph lives in the wasm32-only canvas module (`lib.rs:42-43`) and the limit needs a device. The volume.rs host test covers the worker's own part only: given that refusal value, the status reply names it, a refused ring event is pushed, and the cell's held plane is unchanged. Plus a browser row on the software adapter | A silent downsample, a texture larger than the device limit accepted, a host test asked to drive `show_ortho` it cannot reach, or a refusal that discards the last plane | implementation, ocelli-render and integrated browser |
+| AC13 | Tier C through `present_cpu_plane`: a plane drawn into the per-viewport CPU canvas table's slot for the cell in `crates/ocelli-wasm/src/volume.rs` and published as presented kind 6 (`boundary.rs:216`), with a linear raster refused as `SecondInterpolant` before the image is read (`ortho.rs:116-118`), and the preset's three cells each draw on a CPU adapter from the one worker | Worker-path test asserting the table's per-viewport blit of `present_cpu_plane`'s output bytes and the refusal, plus a browser row on a CPU cell showing the preset's three cells | A tier C plane drawn through a GPU path, a linear raster silently accepted, or three CPU cells sharing one thread-local canvas slot (`canvas.rs:761-768`) so only the last bound cell shows | implementation and integrated browser |
+| AC14 | Pixels never leave the worker: the volume module's bindings expose no pixel readback, the page receives facts and ring events only, and views over linear memory stay in `bulk.ts` and `panic.ts` (`decode-worker.js:14-15`) plus the new `writeVolumeInstance` in `bulk.ts` | The export check beside `check_decode_exports` (`scripts/pin_and_size_check.py:587`) asserting the volume bindings export the volume surface, name no pixel getter and do not carry the `cpu_resize` render-only export, whose cfg gains `not(feature = "volume-worker")` (`lib.rs:45-52`), plus grep over the emitted `.d.ts` | A `getImageData`-like export, a pixel-returning export, or a page-side canvas readback of the worker's canvas | the size gate |
+| AC15 | The remote route through the same worker, phase 2: a series retrieval fetches every instance of the series under one intent with bounded concurrency through the existing DICOMweb provider, stages each `multipart/related` body as kind 1 with its boundary (`dicomweb-viewer.ts:1068-1123`), and the same plane draws from the same module | Browser row in `mpr.mjs` over the DICOMweb panel (`page.html:826`, `page.html:835-836`) asserting one module load serves both routes, the fetch count equals the instance count, and the selected instance is not fetched twice. The remote browser section stays out of the gate arm until phase 2 lands. If phase 2 carries to S50 as the operator anticipated, its rows stay open evidence then | A second worker script, a fetch count above the instance count, a body staged without its boundary so the parse fails, or a native route for remote bytes | integrated browser |
+| AC16 | Refusal and retry keeping the last plane: every named refusal (too few slices, shear, tilt, modality disagreement, Modality LUT Sequence, multiframe, repeated instance index, duplicate position, `ResidencyExceeded`, out-of-range index, oblique refusal, `PlaneIncomplete` on a named plane that somehow carries an `Absent` sample, `OrthoError::Upload` on an oversize plane) answers by name, lands a refused event on the ring and keeps the last drawn plane, and a retry after a transient refusal draws | Worker-path test per refusal in the volume.rs test module, the oversize `OrthoError::Upload` row there asserting the worker's answer to the refusal value only, its adapter half riding AC12's `gate gpu` row, plus the browser negative section in `mpr.mjs` | A partial commit, a silent substitution with another plane, a sheared stack drawn straightened, or a refusal that clears the canvas | implementation and integrated browser |
+| AC17 | Cell switch and series replace discarding stale replies, shared residency, trap and residency id: switching a cell back to stack mode mid-request, replacing the series mid-request, and a pending probe at the moment of the switch all discard the stale reply by generation (`decode-worker.js:35-39`, `render-worker.js:34-41`'s ownership rule), a reply whose residency id no longer matches the cell's resident volume is discarded, in the preset replacing cell 1's series leaves cells 2 and 3 stepping, and an injected trap respawns the worker, replaces the cell canvases, re-stages and bumps every generation | Worker-path test over the generation rule, the residency-id discard and the per-viewport release reference count, plus browser lifecycle rows in `mpr.mjs` with an injected reply delay, an injected trap and the preset series replace | A settled reply bypassing generation validation, a stale plane painting over the new source, a series replace in one cell that evicts the volume the other preset cells draw, or a reply accepted after a residency replace | implementation and integrated browser |
+| AC18 | Viewer workflow: open a local folder of the fixture slices, choose the MPR preset (`data-columns` 3, `data-rows` 1, `page.html:901`, asserted in `mpr.mjs`), see the three orthogonal planes of the outlined cell's series from one resident volume, change one cell's orientation mode per cell, and read the value and patient position under the pointer from the probe, matching the pointer fixture row for one named pixel of each plane | New permanent browser case `examples/folder-viewer/tests/browser/mpr.mjs`, fixture files built with `shortEl` and `longEl` (`tools/bench/src/viewer_work.mjs:185,198`) as `tests/browser/window.mjs:78,229-232` builds its fixtures, opened through the folder input (`page.html:1064`) | A text panel, a library-only demo, a preset that sets `data-columns` 1 and `data-rows` 3 (one column of three rows, `page.html:905`), a preset that sets three volumes instead of three cells over one, or a readout disconnected from the probe counted as MPR. The planes must come from the volume worker and draw into the cell's canvas | integrated browser |
+| AC19 | Per-frame tools refuse by name in an MPR cell: the value and patient-position readout are served by the probe, while measure, region, histogram, marks, the display shutter toggle, the overlay toggle and F-209 link each refuse, each keeping the cell's plane and the stack cells untouched | One worker-path or browser row each in `mpr.mjs`, including one each for the display shutter toggle and the overlay toggle | A tool that reads the acquired slice at the plane's pixel position, a shutter or overlay mask applied from the acquired frame, or a link that compares an MPR cell as if it showed an acquired frame (`link.rs:51,113`'s inputs are per-frame planes) | implementation, folder-viewer |
+| AC20 | Existing workflows still work and the bench rows are registered: window presets, links, marks, conformance, colour, video and the S46 to S48 suites pass unchanged, and the two subjects `viewer.mpr_first_plane` and `viewer.mpr_plane_step` exist in `tools/bench/subjects.json` with their definition fields before any runner exists | Existing permanent suites, `tests/browser/window.mjs`, `marks-tools.mjs`, `link.mjs`, `conformance.mjs` and the Rust `tests/*.rs`, plus the registry row | A new control breaking another source kind or viewport mode, or a timing claim with no registered subject | integration |
+| AC21 | More matrix and docs name the actual state: phase 1's claim is MPR available on the local route with its limits and the remote route named as phase 2 and refused per AC25 until then, tilted stacks refused, each per-frame tool named as not yet available on MPR planes, and the More row and the LLD stating that an MPR series is held twice on the local route (rewrite ruling 4). When phase 2 lands, AC26 moves the remote wording to available | `more.html:166`, `more.html:232`, `more.html:354-356`, `use.html:957` updated, plus a browser observation in `mpr.mjs` | Library-only status passed off as viewer availability, a both-routes claim while phase 2 is open, a documentation-only check with no viewer observation, or an MPR series' double hold left unstated | integration |
+| AC22 | GPU device loss while a cell is in MPR: the worker refuses plane draws by name and keeps each cell's last plane, the pure `recovery_action` over `DeviceState` in volume.rs returns `Rebuild` for a recoverable loss and `Unavailable` for a deliberate destroy through `caps::recovers_from` (`caps.rs:152-157`), and the re-show list it computes from the residency table alone names each cell's held plane with a bumped generation. The wasm32-only driver calls `GpuContext::recover` (`gpu.rs:437`), re-attaches the surfaces and re-shows the list's planes | Host test over the pure parts only: one fabricated `DeviceLoss` with reason `Unknown` (`gpu.rs:124-129`) asserting `recovery_action` returns `Rebuild` and the re-show list names the cells and their planes, and one fabricated `Destroyed` loss asserting `Unavailable`. `inject_loss` is not the seam, because it is `#[cfg(test)] pub(crate)` in ocelli-render (`gpu.rs:567-570`) and unreachable from ocelli-wasm's tests, so no host assertion covers the adapter-bound `recover` call or a re-shown pixel. The real-device path is open evidence in `mpr.mjs` | A device loss surfacing as an unnamed upload or surface error, a loss that clears the cells, a host test asked to assert the adapter-bound recovery itself, a recovery that redraws from a re-staged series instead of the resident volume, or a test seam added to ocelli-render against that file's stated rule | implementation, ocelli-wasm |
+| AC23 | Cell capacity: the ninth MPR cell of a 3 by 3 layout (`page.html:898-908`) refuses by name and keeps its stack view, because the worker keeps its own per-cell table with `CAPACITY` 8 in the host-compiled part of volume.rs, refusing the ninth cell before any bind on every tier, and on tiers A and B the canvas table's `row_index` refusal (`canvas.rs:25-42`, refusing 8 and above at `canvas.rs:152-156`, wasm32-only per `lib.rs:42-43`) stands as the second line of defence | Host test over the worker's own capacity guard in the volume.rs test module, plus a browser row placing nine cells in MPR | A ninth bind that silently replaces an earlier cell's viewport row, a ninth cell left with no answer, or a capacity guard living only in the wasm32-only canvas table, unreachable from the host test | implementation and integrated browser |
+| AC24 | Resize: a layout change or a window resize while a cell is in MPR sends the `resize` message (`render-worker.js:373`'s precedent), the worker calls `resizeOffscreenCanvas` (`canvas.rs:98-114`) on tiers A and B and the CPU canvas table's resize on tier C, and the plane redraws at the new device extent with its facts aspect preserved | Worker-path test over the `resize` message resizing the tier C table's cell, plus a browser row in `mpr.mjs` that changes the layout and asserts the plane's drawn aspect against the `facts` reply's `aspectX` and `aspectY` | A bitmap left at its first extent and stretched by CSS, drawing the plane at the wrong aspect after the `facts` reply gave the right `aspectX` and `aspectY` | implementation and integrated browser |
+| AC25 | Phase 1 remote refusal: on a DICOMweb-sourced cell an MPR mode refuses by name in the page before the volume module loads, the cell keeps its stack view, and no `bytes` message is sent | Browser row in `mpr.mjs` inside the gate arm, over the DICOMweb panel (`page.html:826`, `page.html:835-836`), asserting the named refusal, the unchanged stack view and no volume-module fetch. The row is removed from the gate arm when phase 2 lands | A remote cell that stages nothing and hangs, a remote cell that posts the one selected instance and refuses `TooFewSlices`, or a remote cell entering MPR with no specified answer | integrated browser |
+| AC26 | Phase 2 docs move: when the phase 2 series retrieval lands, `more.html` and `use.html` move the remote route from named as phase 2 to named as available, and the phase 2 browser section of `mpr.mjs` joins the gate arm | `more.html:166`, `more.html:232`, `more.html:354-356` and `use.html:957` re-checked when AC15 records its evidence, and the AC25 gate row removed | A both-routes claim left standing while the retrieval is still missing, or docs updated with no recorded remote evidence | integration |
 
 ## Approach
 
-The smallest implementation in terms of the transcribed source:
+The smallest implementation in terms of the transcribed source, in order:
 
 1. Write the AC1 to AC5 fixture tests first against the existing
    `ocelli-volume` API. If any hand-computed row fails, the defect is in the
-   plan or the crate, and the plan stops for review before any viewer code.
+   plan or the crate, and the plan stops for review before any worker code.
    No tolerance changes and no new numeric rule is introduced.
-2. Design and implement the viewer's DICOM-to-frame conversion `frame_plane`,
-   the named-plane resolver `named_plane` and the oblique constructor
-   `oblique_plane` in the new module `examples/folder-viewer/src/mpr.rs`,
-   adding `ocelli-volume` to `examples/folder-viewer/Cargo.toml`, each with
-   its fixture.
-3. Add the `/mpr` route to `serve.rs` with its own post-pass, the series
-   identity and revalidation, the modality-agreement, Modality LUT Sequence
-   and byte-size checks, the single-flight construction inside one
-   `acquire_round` permit with the id re-check before insert, the plane
-   provider and the named per-frame tool refusals. The route holds
-   no decode logic of its own beyond the conversion.
-4. Add the per-cell page controls, the MPR preset and the paint path in
-   `page.html`.
-5. Add the browser case `mpr.mjs` with its negative, lifecycle, per-cell and
-   remote-refusal sections.
-6. Define the two bench subjects in `tools/bench/subjects.json` with their
+2. Implement `frame_plane` in the new `crates/ocelli-volume/src/frames.rs`,
+   and `named_plane` and `oblique_plane` in
+   `crates/ocelli-volume/src/ortho.rs`, each with its fixture, and
+   `group_planes`, `Volume::assemble_planes`, the
+   `VolumeError::ResidencyExceeded` variant and the generalised `prepare` in
+   `crates/ocelli-volume/src/lib.rs`, with the plane-only fixture row of
+   Tests.
+3. Add the `volume-worker` feature and the optional `ocelli-volume`
+   declaration to `crates/ocelli-wasm/Cargo.toml`, the exact-set and graph
+   checks to `scripts/decode_graph_check.py` with the volume-worker
+   exact-set test in `scripts/tests/test_decode_graph_check.py`, the
+   `wasm-volume` case to
+   `bin/ocelli.sh` and its `wasm` and browser gate arms, the `test` arm's
+   volume-worker line and the feature's host clippy line, the `pkg-volume`
+   pack directory with its `.gitignore` and eslint ignore entries, the
+   `serve.rs` `/lib/ocelli-volume/` routes and the `VOLUME_WORKER` constant
+   with its `/volume-worker.js` route and route test, the `csp.rs` worker
+   policy doc line, `ci/wasm-volume-size.json` and
+   its check and accept path in `scripts/pin_and_size_check.py` with the
+   volume patches and accept tests in `scripts/tests/test_pin_and_size_check.py`.
+4. Implement `crates/ocelli-wasm/src/volume.rs` under the module cfg stated
+   in Scope: the volume session
+   and its
+   ticketed exports, `VOLUME_RESIDENCY_BYTES` with its pin test, the
+   header-computed size check over the plane-only records and slice-at-a-time placement, the
+   reference-counted per-viewport residency, the ring events with the
+   residency id payload, the per-viewport CPU canvas table, the
+   device-loss refusal and the pure `recovery_action` over
+   `DeviceState` with its fabricated-`DeviceLoss` host test, the `LutChain`
+   built for `set_voi` and for the tier C `Presentation`, the facts post-pass
+   and the probe, with the fixture assertions of AC3, AC4, AC6, AC7, AC8,
+   AC12's worker-side answer to the oversize refusal value, AC13, AC16,
+   AC22, AC23 and AC24 in the module's test code, the oversize
+   `show_ortho` assertion itself riding the ocelli-render `gate gpu`
+   fixture of AC12, which no host test can reach (`lib.rs:42-43`).
+5. Write `examples/folder-viewer/src/volume-worker.js` with the message
+   contract and the per-kind allowlists, and add `writeVolumeInstance` to
+   `packages/core/src/bulk.ts` in `writeStack`'s ticketed shape
+   (`bulk.ts:150-173`).
+6. Add the per-cell page controls, the MPR preset with each cell's
+   dedicated canvas element, the lazy module load, the `window` and
+   `resize` senders and
+   the generation discipline in `page.html`.
+7. Add the browser case `mpr.mjs` with its lazy-load, tier, negative,
+   lifecycle and per-cell sections, and the remote section under phase 2,
+   which stays out of the gate arm until phase 2 lands.
+8. Define the two bench subjects in `tools/bench/subjects.json` with their
    runners, before any timing claim: `viewer.mpr_first_plane` and
    `viewer.mpr_plane_step`. Each definition names the workload (the corpus
-   series the other viewer subjects use), the start event (the `/mpr`
-   request issue), the end event (the plane reply's `paintGrey` commit,
-   `page.html:7302`), the clock (`performance.now()` in the page, named in
-   each definition, the pattern `subjects.json:26` uses for the page-timed
-   wasm subject), the release build requirement and no
+   series the other viewer subjects use), the start event (the page posts
+   the `construct` or `plane` message to the volume worker, so the lazy
+   module load is inside the measured span), the end event (the page
+   consumes the matching `facts` reply), the clock (`performance.now()` in
+   the page, named in each definition, the pattern `subjects.json:26` uses
+   for the page-timed wasm subject), the release build requirement and no
    threshold, measured in the end-of-sprint batch, per
    `.claude/commands/design.md:293-295`'s timing requirements. Each row
-   carries the registry's `$fields` (`tools/bench/subjects.json`, the
-   `$fields` block): `unit` in milliseconds, `dimensions` `["host",
-   "profile", "series"]`, `tiers` `["C"]` as the other viewer subjects do,
-   because the route is CPU on every tier and the answer is identical,
-   `subject_story` `F-203` and `feeds` `["F-203"]`, with the sample validity
-   the timing requirement asks for stated in each definition.
-7. Update `more.html`, `use.html`, `docs/lld/cache.md` and
-   `docs/lld/benchmarks.md`.
+   carries the registry's `$fields` (`tools/bench/subjects.json:9-20`):
+   `unit` in milliseconds, `dimensions` `["host", "profile", "series"]`,
+   `tiers` `["A", "B", "C"]`, because the plane answer now differs per tier
+   (GPU on A and B, the CPU raster on C), `subject_story` `F-203` and
+   `feeds` `["F-203"]`, with the sample validity the timing requirement asks
+   for stated in each definition.
+9. Phase 2: implement the series retrieval in
+   `packages/core/src/dicomweb-viewer.ts` and its page wiring, marked
+   phase 2, fetching every instance of the series under one intent with
+   bounded concurrency and staging each multipart body as kind 1 with its
+   boundary (AC15), then move the docs from naming the remote route as
+   phase 2 to naming it available and join the phase 2 browser section to
+   the gate arm (AC26).
+10. Update `more.html`, `use.html` and the LLD files listed below.
 
 Rejected alternatives:
 
-- Building the volume in the browser through new wasm exports. This touches
-  the wasm boundary, grows the module against the size budget, and duplicates
-  the route the server already owns for local data. It stays rejected unless
-  Open question 1 changes the remote-route cut.
-- Drawing MPR through the F-202 render worker's CPU raster with a page-side
-  plane computation. This would re-implement plane arithmetic in JavaScript,
-  which the pixel arithmetic rule forbids.
+- The native `/mpr` route of the previous draft. Superseded by the
+  operator's GPU route ruling of 2026-11-24. The route, the native
+  `VolumeCache` and its config budget, the round permit, `/forget`
+  invalidation and the 410 repost all fall with it.
+- A page-side plane computation with the F-202 render worker's CPU raster.
+  This would re-implement plane arithmetic in JavaScript, which the pixel
+  arithmetic rule forbids.
 - Reusing `finish_preview` for the plane reply. Rejected because it stamps
   the acquired frame's width, height, facts, calibration, overlay and
   shutter onto a plane whose geometry differs, the sprint's defect class
   (`preview.rs:1790-1794` reads them from `HeldFrame`).
+- A volume surface inside the shipping render module. It would grow the
+  render module against its own budget and load the volume cost for every
+  stack viewer. The separate lazy module is the video-worker precedent
+  (`Cargo.toml:94-100`).
 - A separate demo page. Refused by the operator's one-viewer ruling.
 
 ## Dependencies, write ownership and resources
@@ -604,43 +1221,114 @@ F-197, F-052, F-053, F-X004. Status at planning: F-202 and F-245 are
 in-progress in S49 (`BACKLOG.md:429,433`), F-052 done (`BACKLOG.md:205`),
 F-053 done (`BACKLOG.md:206`), F-X004 done (`BACKLOG.md:216`), F-197 done
 (`BACKLOG.md:339`). Same-sprint dependencies must be done before the
-consumer starts, as `/start-feature` requires.
+consumer starts, as `/start-feature` requires. The volume worker builds on
+F-202's worker pattern (the message contract, the generation discipline and
+the canvas bind) and F-X004's `present_cpu_plane` is the tier C draw.
 
-Source-level dependencies: the route reuses the preview decode machinery in
-`examples/folder-viewer/src/preview.rs`, the volume assembly in
-`crates/ocelli-volume`, and the LUT chain in `crates/ocelli-pixel` through
-`preview.rs:1749`. `ocelli-volume` is added to
-`examples/folder-viewer/Cargo.toml` for the conversion and grouping.
+Source-level dependencies: the worker's Rust path uses the volume assembly
+and reslice in `crates/ocelli-volume`, the frames and LUT chain in
+`crates/ocelli-cache` and `crates/ocelli-pixel`, the parse and codec image
+edges in `crates/ocelli-dicom` and `crates/ocelli-codec` (the
+`decode-worker` set, `Cargo.toml:158-163`), and the graph, ortho and colour
+surfaces in `crates/ocelli-render` through the implied `render-worker`
+edge (`Cargo.toml:116-120`).
 
-Files that cannot have concurrent writers: `serve.rs` (route table, route
-body, plane provider, tool refusals), the new
-`examples/folder-viewer/src/mpr.rs` (`frame_plane`, `named_plane`,
-`oblique_plane`, the plane post-pass and the pointer provider),
-`examples/folder-viewer/src/preview.rs` (`direction_letter` and `opposite`
-are private to it today, `preview.rs:3218,3234`, and the post-pass reuses
-them), `examples/folder-viewer/src/held.rs` (the shared `VolumeCache`, the
-constructing marker and the volume budget field live in the viewer state
-`held.rs` owns, as the held LRU does), `examples/folder-viewer/src/lib.rs`
-(the new module is declared there, as `series_window` is at `lib.rs:25`),
-`page.html` (per-cell controls, preset,
-paint), `more.html`, `use.html`, `examples/folder-viewer/Cargo.toml`,
+Licence posture: `packages/wasm/scripts/stage.mjs` ships only `pkg` and
+`pkg-decode` (`stage.mjs:32-33`), so the volume module is not an npm
+artefact and `stage.mjs` does not ship `pkg-volume`. The module is still
+served to users by the showcase, but the shipped licence closure
+`scripts/licence_check.py`'s `_rust_shipped` walks
+(`licence_check.py:1302-1304`) covers shipped modules under F-202's extended
+rule, and a
+showcase-only module is outside it until a shipping decision makes it an
+npm artefact, which would add the volume resolve to those queries.
+
+Files that cannot have concurrent writers: `crates/ocelli-wasm/Cargo.toml`
+(the feature and the optional `ocelli-volume` declaration),
+`crates/ocelli-wasm/src/lib.rs` (the module declaration and the
+`not(feature = "volume-worker")` arm on the `cpu_resize` cfg, `lib.rs:45-52`),
+the new `crates/ocelli-wasm/src/volume.rs` (the volume session, exports,
+residency budget, the pure `recovery_action` and tests),
+`crates/ocelli-wasm/src/canvas.rs` (a named `pub(crate)` accessor for the
+table's graph, context and adapter, `canvas.rs:32-42`),
+`bin/ocelli.sh` (the `wasm-volume` case, the `wasm` and browser gate arms,
+the `test` arm's volume-worker line and the feature's host clippy line),
+`scripts/decode_graph_check.py` (the
+`volume-worker` exact-set and graph checks),
+`scripts/tests/test_decode_graph_check.py` (the volume-worker exact-set
+test),
+`examples/folder-viewer/src/serve.rs` (the `/lib/ocelli-volume/` routes, the
+`VOLUME_WORKER` `include_str!` constant, the `/volume-worker.js` route and
+its route test), `examples/folder-viewer/src/csp.rs` (the worker-policy doc
+line naming three worker responses),
+`.gitignore` and `eslint.config.js` (the `pkg-volume` entries),
+`scripts/pin_and_size_check.py` (the volume size check, export check,
+accept path and the `pkg-volume` presence rule),
+`scripts/tests/test_pin_and_size_check.py` (the patched `VOLUME_PKG`,
+`VOLUME_BUDGET` and `VOLUME_EXPORTS`, the planted volume record and package
+and the volume accept tests), `ci/wasm-volume-size.json` (the record),
+`packages/core/src/bulk.ts` (`writeVolumeInstance` and
+`SessionVolumeExports`), the new
+`examples/folder-viewer/src/volume-worker.js`, `page.html` (per-cell
+controls, preset, dedicated canvas elements, lazy load, generation, the
+`window` and `resize` senders),
+`crates/ocelli-volume/src/lib.rs`
+(the frames module declaration, the plane-only `group_planes` and
+`Volume::assemble_planes`, the `VolumeError::ResidencyExceeded` variant and
+the generalised `prepare`), the new
+`crates/ocelli-volume/src/frames.rs`, `crates/ocelli-volume/src/ortho.rs`
+(`named_plane`, `oblique_plane`), `crates/ocelli-render/src/ortho.rs` (the
+`background` mode on `present_plane`, mask mode passing the
+placeholder-padded samples and the `&[u8]` presence mask, and the
+post-`raster_into` background on `present_cpu_plane`),
+`crates/ocelli-render/src/graph.rs` (the `background: Background`
+parameter on `show_ortho` (`graph.rs:4140-4146`), the mask written to the
+new group 1 binding in the same upload, the presence mask in `GRAPH_WGSL`'s
+`fs_main` and its group 1 layout, a non-orthographic stack upload binding an
+all-present mask, checked against the pinned wgpu version's documentation),
+`more.html`, `use.html`,
 `tools/bench/subjects.json` (two new subject rows with runners),
-`docs/lld/cache.md` (the viewer's `VolumeCache` budget joins the budgets that
-section records, `docs/lld/cache.md:182-187`), `docs/lld/benchmarks.md`
-(the two new viewer subjects join the folder viewer list,
-`docs/lld/benchmarks.md:691-698`), the new crate test file, the new route
-test file and the new browser case. F-202 and F-245 both touch
-`page.html` and `serve.rs` in this sprint, so the implementation order and
-the shared-page rule of the sprint plan apply. No ledger, shader or GPU
-resource is written by this story. No browser or GPU exclusive slot is
-needed, because the showcase path is CPU on every tier.
+`docs/lld/viewport.md`, `docs/lld/feature-availability.md`, `docs/lld/cache.md`
+(the worker's residency budget joins the budgets that section records and
+states that an MPR series is held twice on the local route,
+`docs/lld/cache.md:182-187`), `docs/lld/benchmarks.md` (the two new viewer
+subjects join the folder viewer list, `docs/lld/benchmarks.md:691-698`),
+`docs/lld/volumes.md` (the five new functions beside the reslice
+section), the new crate test files, the new ocelli-render fixture and the
+new browser case. Phase 2 adds
+`packages/core/src/dicomweb-viewer.ts` and
+`packages/core/src/dicomweb-viewer.test.ts` (the series retrieval), marked
+phase 2. F-202 and
+F-245 both touch `page.html` in this sprint, so the implementation order
+and the shared-page rule of the sprint plan apply. The remote half shares
+the worker: both routes stage bytes into the same worker script and the
+same module, so the remote half adds page wiring and no second worker. The
+one GPU-resource write beyond the graph calls the story already owns is the
+presence mask in `GRAPH_WGSL`'s `fs_main` and its group 1 layout, and no new
+`unsafe` is introduced.
+
+
+### Pass 7 and pass 8 write-set additions
+
+- `crates/ocelli-render/tests/ortho.rs`, `crates/ocelli-render/tests/oblique.rs` and `crates/ocelli-render/tests/cpu_plane.rs`: the existing `show_ortho`, `present_plane` and `present_cpu_plane` calls gain the `Background::Refuse` argument, with no assertion changed, so `oblique.rs`'s and `cpu_plane.rs`'s refusals of an absent oblique sample still hold under `Refuse`.
+- `examples/folder-viewer/src/more.html` around lines 384 to 387: the snippet's `present_plane` and `present_cpu_plane` calls gain the mode, and its sentence "An absent sample or a raster refusal writes nothing" becomes true only under `Background::Refuse`, with the `Background::Mask` behaviour stated beside it.
 
 ## Verification and evidence reuse
 
 Focused checks while implementing: `bin/ocelli.sh check` and
-`bin/ocelli.sh test` for `ocelli-volume`, `ocelli-render` and
-`ocelli-folder-viewer`, whose new `tests/mpr.rs` covers the route, and
-`node examples/folder-viewer/tests/browser/mpr.mjs` for the viewer.
+`bin/ocelli.sh test` for `ocelli-volume`, `ocelli-wasm` and
+`ocelli-render`, `cargo test -p ocelli-wasm --no-default-features
+--features volume-worker` for the worker path, which a default-featured
+`bin/ocelli.sh test` for `ocelli-wasm` does not compile (`bin/ocelli.sh:178-186`
+runs default features first and the feature-gated lines beside it), and
+`node examples/folder-viewer/tests/browser/mpr.mjs`
+for the viewer, and `bin/ocelli.sh gate gpu` (`bin/ocelli.sh:651`) for the
+ocelli-render fixture's `#[ignore]`d adapter tests, which carry the tiers A
+and B bytes of AC2 and AC7 and AC12's oversize refusal row. The size gate runs over both packs: the render record
+(`bin/ocelli.sh wasm`) and the volume record (`bin/ocelli.sh wasm-volume`),
+with `check_volume_size()` in both return points of `check_size`
+(`scripts/pin_and_size_check.py:801,815`). Every exit code is read from
+the command itself, never from the end of a pipe.
 
 Final required profile: the sprint gate set on the final staged integration
 tree, per `.claude/WORKFLOW.md`. Record exact source, selected tests, direct
@@ -648,15 +1336,22 @@ exit codes and observations.
 
 Evidence reuse: the AC1 to AC5 fixture tables are the permanent hand-computed
 record, following the header style of `tests/browser/window.mjs:1-20`, which
-states its fixtures and grey values in the file. The library tier refusals
-reuse `docs/lld/feature-availability.md:36`'s F-X004 contract, recorded as a
+states its fixtures and grey values in the file. The tier evidence splits by
+harness: tier A on a real adapter where the host provides one, tiers B and C
+on the software adapter the harness launches with swiftshader arguments
+(`packages/core/offscreen-canvas.mjs:28-35`), the resolved tier recorded in
+each observation. The tiers A and B byte assertions of AC2 and AC7 and
+AC12's oversize refusal row ride the ocelli-render `gate gpu` fixture and
+are open evidence where the run has no
+adapter, like AC11. The library tier refusals reuse
+`docs/lld/feature-availability.md:36`'s F-X004 contract, recorded as a
 library note under Boundary and tier, not as a showcase tier row.
 
-Performance: F-203 claims one new performance axis, the `/mpr` plane path,
-measured by two new subjects per ruling 5. `viewer.mpr_first_plane` times
-one series' first `/mpr` request to its plane's `paintGrey` commit, and
+Performance: F-203 claims one new performance axis, the worker plane path,
+measured by two new subjects per ruling 5, which stands. `viewer.mpr_first_plane` times
+one series' first construct through its plane's consumed facts reply, and
 `viewer.mpr_plane_step` times one still-index step of an MPR cell to the
-same commit. Both runners are defined in Approach step 6, registered in
+same end event. Both runners are defined in Approach step 8, registered in
 `tools/bench/subjects.json` with the definition fixed before the runner
 exists, per the registry's own rule that the row exists when the measurement
 is defined (`subjects.json` `$about`, third paragraph). Both are measured in
@@ -669,40 +1364,67 @@ shared decode path changes. A measurement needing an idle host is recorded
 as open evidence and is never passed on a busy machine, matching
 `docs/sprints/CURRENT_SPRINT.md:65`.
 
-What invalidates evidence: any later change to the route's reply fields, the
-fixture values, the page control vocabulary or the volume assembly inputs.
+What invalidates evidence: any later change to the message contract, the
+fixture values, the page control vocabulary, the residency budget's inputs
+or the module's export surface.
 
 ## Boundary and tier
 
-- wasm-bindgen: not touched. The local route needs no new export, and the
-  remote route is out of scope.
-- Pixels across the boundary: no. The server returns final grey bytes, the
-  page paints them.
-- Render-loop allocation: none. Plane requests are one per animation frame
-  batch, and the reply is one allocation server-side outside any render
-  loop. `Volume::reslice` starts from `Vec::new()` (`ortho.rs:135`) and
-  `fill_oblique` pre-sizes with `Vec::with_capacity` (`ortho.rs:182`). The
-  route is not a render-loop call.
+- wasm-bindgen: in `ocelli-wasm` only, where it already lives. The new
+  exports are in `crates/ocelli-wasm/src/volume.rs` and no other crate
+  gains a binding.
+- Pixels across the boundary: never out. Encoded bytes go in through the
+  bulk channel, planes are drawn onto canvases the worker owns, and there
+  is no readback export. Section 17.4's state readback is a copied struct,
+  not a pixel surface (`docs/hld/14-the-boundary-in-code.md:83-99`). AC14
+  holds this with an export check.
+- Views over linear memory: `bulk.ts` and `panic.ts` only
+  (`decode-worker.js:14-15`), plus the new `writeVolumeInstance` in
+  `bulk.ts`, so the two-file rule keeps its home.
+- Render-loop allocation: none. The plane draw is one batched request and
+  one draw per animation frame, one `queue.submit()` per frame
+  (`docs/hld/23-performance-rules.md:20-28`), and the ring is drained once
+  per frame. Volume construction is not a render-loop call.
+  `Volume::reslice` starts from `Vec::new()` (`ortho.rs:135`) and
+  `fill_oblique` pre-sizes with `Vec::with_capacity` (`ortho.rs:182`), so a
+  plane step allocates its output once, outside the loop.
 - unsafe: none. No file in this story is one of the two permitted.
 - Showcase tier rows, for the route this story ships:
-  - Tier A (WebGPU): local MPR available, the same answer as the other
-    tiers, because the plane is produced server-side in Rust with no GPU
-    and no wasm surface involved. Remote MPR refused by name, observed by
-    AC13.
-  - Tier B (WebGL2): local MPR available, the same answer, for the same
-    reason. Remote MPR refused by name.
-  - Tier C (CPU): local MPR available, the same answer, for the same
-    reason. Remote MPR refused by name.
-  - The remote unavailability does not come from the tier. It is a provider
-    cut, held as Open question 1.
-- Library note, not a showcase row: `present_plane` refuses tier C before
-  reading the image (`crates/ocelli-render/src/ortho.rs:54-56`) and treats
-  every tier above Cpu alike, and `present_cpu_plane`
-  (`ortho.rs:108-136`, F-X004, `docs/lld/feature-availability.md:36`)
-  refuses a linear raster before reading the image
-  (`ortho.rs:116-118`). The showcase route calls neither on any tier, and
-  the F-202 render worker binds no GPU device and never requests an adapter
-  (`render-worker.js:7-11`), which is F-202's landed posture. No CPU ray and
+  - Tier A (WebGPU): phase 1, MPR available on the local route, the remote
+    route refused by name until phase 2 (AC25). The GPU holds the
+    one plane texture with its presence mask. The plane draws through `show_ortho`
+    (`graph.rs:4140-4158`) on the adapter the worker resolved, `set_voi`
+    with the series' `LutChain` preceding the first `show_ortho` of a
+    viewport and the first after a series replace, so `pre_apply` reads the
+    series pair (`graph.rs:3265-3268`) and not the identity pair
+    `stack_pass()` records (`canvas.rs:346-347`), with the
+    extent limit `max_texture_dimension_2d` through `Upload::from_extent`
+    (`graph.rs:3159-3163`) and residency host-side under
+    `VOLUME_RESIDENCY_BYTES` per decision D11. Evidence on a real adapter
+    (AC11), open evidence when the run resolves another tier.
+  - Tier B (WebGL2): phase 1, MPR available on the local route, the remote
+    route refused by name until phase 2 (AC25). The plane draws through
+    `show_ortho` like tier A, with the same `max_texture_dimension_2d`
+    extent limit (`graph.rs:3159-3163`) and the same presence mask. A plane wider or taller than the
+    limit refuses `OrthoError::Upload` by name and keeps the last plane,
+    never quietly downsampled (AC12). There is no bricking and no volume
+    residency on the GPU on this path.
+  - Tier C (CPU): phase 1, MPR available on the local route, the remote
+    route refused by name until phase 2 (AC25), through `present_cpu_plane`
+    (`ortho.rs:108-136`) into the per-viewport CPU canvas table's slot for
+    the cell (AC13).
+  - The tier resolves once at startup (`docs/hld/05-rendering.md:20`), and
+    the worker keeps one tier label per table the way the canvas table
+    does (`canvas.rs:38-40`).
+- Library note, not a showcase row: `show_ortho` refuses a linear
+  interpolant before the image is read (`graph.rs:4147-4149`),
+  `present_cpu_plane` refuses a linear raster before reading the image
+  (`ortho.rs:116-118`), F-X004 (`docs/lld/feature-availability.md:36`), and
+  `present_plane` refuses tier C before the image is read
+  (`crates/ocelli-render/src/ortho.rs:54-56`). The F-202 render worker
+  binds no GPU device and never requests an adapter
+  (`render-worker.js:7-11`), which is F-202's landed posture for the stack
+  route and is unchanged by this story. No CPU ray and
   no slab on tier C (`docs/lld/viewport.md:306`).
 
 ## Tests
@@ -711,16 +1433,19 @@ fixture values, the page control vocabulary or the volume assembly inputs.
 |----------|----------------|-------|
 | fixture | AC1 non-square pixels. Four columns, three rows, three slices, IOP `1\0\0\0\1\0`, IPP of slice k `(0, 0, 10k)`, PixelSpacing `0.8\1.6` (adjacent row spacing 0.8, adjacent column spacing 1.6, PS3.3 Table C.7-10). Stored value of voxel (i,j,k) is `100k + 10j + i`. Frames built with `PixelSpacing::new(0.8, 1.6)`, through `group_volumes` and `Volume::construct`, as `crates/ocelli-volume/tests/construct.rs:48-66` builds frames. Expected volume `dims [4,3,3]`, `spacing [1.6, 0.8, 10.0]` (`lib.rs:1034-1037` orders it column, row, median gap). `voxel_world([2,1,1])` = `(1.6*2, 0.8*1, 10*1)` = `(3.2, 0.8, 10.0)`. `reslice(Axial { slice: 1.0 })` returns width 4, height 3, `column_mm` 1.6, `row_mm` 0.8 (`crates/ocelli-volume/src/ortho.rs:121-134`) and its pixel (column 2, row 1) holds 112. Cites PS3.3 C.7.6.2.1-1 | `crates/ocelli-volume/tests/`, new file |
 | fixture | AC2 patient-space oblique sampling over the AC1 volume. `ObliquePlane { origin (0,0,0), row (1,0,0), column (0,0,1), columns 4, rows 3, column_mm 1.6, row_mm 10.0 }`. Output pixel (c,r) sits at `origin + c*1.6*row + r*10.0*column` = `(1.6c, 0, 10r)` (`crates/ocelli-volume/src/ortho.rs:15-20`). `reslice_oblique` inverts that point against the volume's own axes in `fill_oblique` (`ortho.rs:178-192`), giving index `(c, 0, r)`, so pixel (2,1) holds voxel (2,0,1) = 102. The transposed read, voxel (2,1,0), holds 12. Second plane: `origin (0.8, 0, 10)` puts pixel (0,0) at index `(0.5, 0, 1)`, whose trilinear value is `(100 + 101) / 2` = 100.5. Cites PS3.3 C.7.6.2.1-1 and the oblique equation in `ortho.rs:15-20` | same file |
-| fixture | AC3 spacing from projected IPPs. The AC1 metadata carries SpacingBetweenSlices (0018,0088) = 5.0 while consecutive IPP projections are 10.0 apart. Expected `spacing[2]` = 10.0, the median gap (`lib.rs:988-996`, `lib.rs:1034-1037`), and `reslice(Coronal { row: 1.0 })` reports `row_mm` 10.0 (`ortho.rs:130-133`). Cites PS3.3 C.7.6.2 Table C.7-10 and `docs/lld/volumes.md:5-8`. The 5.0 is exercised where it can enter, through the route test over real DICOM bytes (AC3), and the crate row is a regression row | same file, route twin in `examples/folder-viewer/tests/mpr.rs` |
+| fixture | AC3 spacing from projected IPPs. The AC1 metadata carries SpacingBetweenSlices (0018,0088) = 5.0 while consecutive IPP projections are 10.0 apart. Expected `spacing[2]` = 10.0, the median gap (`lib.rs:988-996`, `lib.rs:1034-1037`), and `reslice(Coronal { row: 1.0 })` reports `row_mm` 10.0 (`ortho.rs:130-133`). Cites PS3.3 C.7.6.2 Table C.7-10 and `docs/lld/volumes.md:5-8`. The 5.0 is exercised where it can enter, through the worker-path test over real DICOM bytes (AC3), and the crate row is a regression row | same file, worker-path twin in the `crates/ocelli-wasm/src/volume.rs` test module |
 | fixture | AC4 reversed arrival. The AC1 slices arrive in order k=2,1,0. Expected origin `(0.0, 0.0, 0.0)` (`lib.rs:1039-1042`), axial 0 pixel (column, row) holding `10*row + column` | same file |
 | fixture | AC5 tilt. IPPs `(0,0,0)`, `(0.3,0,10)`, `(0.6,0,20)`, same IOP and PixelSpacing as AC1. `Volume::assemble` refuses `ShearedVolume` with cosine `10 / sqrt(10^2 + 0.3^2)` = approximately 0.99955 (`lib.rs:960-966`). `TiltedVolume::assemble` returns Ok with `lateral` `(0.3, 0.0, 0.0)` and `lateral_length()` 0.3 (`lib.rs:510-512, 526-528`). Cites `docs/lld/volumes.md:73-90` | `crates/ocelli-volume/tests/tilted.rs` or the new file |
-| fixture | AC6 named planes. Fixture P: coronal acquisition, IOP `1\0\0\0\0\-1`, three slices with IPP `(0, 10k, 0)`, same PixelSpacing. The slice normal is row cross column, `(1,0,0) x (0,0,-1)` = `(0,1,0)`, so the IPP step lies along the normal and the positions are distinct. With IPP `(0, 0, 10k)` every slice would project to 0 on that normal and `Volume::assemble` would refuse `DuplicatePosition` (`lib.rs:951-952`). Voxel `(i,j,k)` sits at `(1.6i, 10k, -0.8j)` and holds `100k + 10j + i`, `spacing [1.6, 0.8, 10.0]`. Patient sagittal at i = 2: still axis 0, display row along the normal (`viewRight` `(0,1,0)`), display column along the column cosine (`-viewUp` `(0,0,-1)`), width 3, height 3, `column_mm` 10, `row_mm` 0.8, pixel (2,1) = voxel (2,1,2) = 212 at `(3.2, 20, -0.8)`. A volume-axis `OrthoPlane::Sagittal { column: 2 }` instead reads voxel (2,2,1) = 122, which rejects a volume-axis plane served under a patient name. Patient axial at j = 1: still axis 1, display row `(1,0,0)` on axis 0, display column `(0,1,0)` on axis 2, width 4, height 3, `column_mm` 1.6, `row_mm` 10, pixel (2,0) = voxel (2,1,0) = 12. "Acquired" at k = 1 reads voxel (2,0,1) = 102 at the same pixel. Cites PS3.3 C.7.6.2.1-1 | route test in `examples/folder-viewer/tests/mpr.rs` over posted DICOM bytes. The AC1 fixture's sagittal and coronal replies put superior (larger patient z) at the top |
-| fixture | AC10 oblique at 30 and 30 degrees. `oblique_plane` on the AC1 volume with base axial at k = 1: the first rotation turns axial `viewUp` `(0,-1,0)` about `viewRight` `(1,0,0)` by 30 degrees to `(0, -0.866025, -0.5)`, so the display column direction, the negated rotated `viewUp`, is `(0, 0.866025, 0.5)`, and the second rotation turns the display row `(1,0,0)` about that rotated `viewUp` by 30 degrees to `(0.866025, -0.25, 0.433013)`. Output spacing 0.8, half extents 6.6086 mm along the row and 5.6928 mm along the column, so 19 columns and 17 rows. Centre pixel (9,8) at the volume centre `(2.4, 0.8, 10.0)` value 111.5, pixel (10,8) at `(3.092820, 0.6, 10.346410)`, index `(1.933013, 0.75, 1.034641)`, value 112.8971, pixel (9,9) at `(2.4, 1.492820, 10.4)` value 124.1603. The stored value is linear in the index, `100k + 10j + i`, so the trilinear sample equals that expression exactly inside the volume. Second row, base axial at k = 0: the identical plane and centre, pinning the centre at the volume centre against one that follows the base plane's centre `(2.4, 0.8, 0.0)`. Cites `ortho.rs:15-20` and `mprCameraValues.js:3-7`. Wrong implementations rejected: the vertical axis read downward gives 110.9689 at pixel (10,8), degrees passed as radians give column `(0, 0.154251, -0.988032)`, a reversed first rotation gives column `(0, 0.866025, -0.5)`, and the base k = 0 row rejects a centre that follows the base plane. The implementer verifies the table against a run, as exact geometry, not a tolerance | route test in `examples/folder-viewer/tests/mpr.rs` |
-| regression | Existing `ocelli-render` library regression, not F-203's code: tier refusals keep prior output: `present_plane` on tier C, `PlaneIncomplete` on an absent sample, `present_cpu_plane` on a linear raster | `crates/ocelli-render` tests, existing suite |
-| fixture | AC7 and AC11 pointer readout. The plane provider computes the patient point of plane pixel `(c, r)` as `origin + c * column_mm * row + r * row_mm * column` (`ortho.rs:15-20`) and reads the volume there. On the AC1 volume the three planes meet at voxel (2,1,1), the cross-check: the axial plane at k = 1 has pixel (2,1) at `(3.2, 0.8, 10.0)` value 112, the sagittal plane at i = 2 has origin `voxel_world([2,0,2])` = `(3.2, 0, 20)`, display row `(0,1,0)`, display column `(0,0,-1)`, `column_mm` 0.8, `row_mm` 10.0, so pixel (1,1) is `(3.2, 0.8, 10.0)` value 112 and pixel (1,0) is `(3.2, 0.8, 20.0)` value 212, and the coronal plane at j = 1 has origin `voxel_world([0,1,2])` = `(0, 0.8, 20)`, display row `(1,0,0)`, display column `(0,0,-1)`, `column_mm` 1.6, `row_mm` 10.0, so pixel (2,1) is `(3.2, 0.8, 10.0)` value 112. Wrong implementations rejected: the PixelSpacing swap reads `(1.6, 1.6, 10.0)` on the axial plane, a feet-up sagittal reads `(3.2, 0.8, 0.0)` and value 12 at pixel (1,0), and a provider that reads the acquired slice instead of the volume reads the axial value at the plane's pixel | route test in `examples/folder-viewer/tests/mpr.rs` and browser rows in `mpr.mjs` |
-| route | `/mpr` reply shape, the plane post-pass's own spacing facts (sagittal 0.8 and 10.0, coronal 1.6 and 10.0), edge letters from the plane's cosines with the expected values left A, right P, top H, bottom F on the sagittal reply and left R, right L, top H, bottom F on the coronal reply, the sagittal reply's `aspectX` 1 and `aspectY` 12.5, per-sample windowing through `LutChain::apply` on the f32 value with the windowing fixture: slope 1, intercept 0, numeric window centre 101, width 5, LINEAR, PS3.3 C.11.2.1.2.1's `c' = c - 0.5` = 100.5 and `w' = w - 1` = 4, `y = ((x - 100.5)/4 + 0.5) * 255`, so at the AC2 fractional sample 100.5, `y` = 127.5 and the byte through `display_index` is 128, a floor to 100 gives 95.625, byte 96, and a round to 101 gives 159.375, byte 159, the plane's initial window taken from sorted slice 0's file window when present and from the automatic window when not, with slices 0 and 2 carrying different window pairs per AC4's route twin, the modality-disagreement refusal with one fixture whose two slices carry different slopes, the Modality LUT Sequence refusal by name, refusal names including `VolumeOverBudget`, the repeated-id refusal and `DuplicatePosition`, the multiframe refusal and the 410 for gone ids, one construction counted for three concurrent first requests through the route's construction counter, no entry after a `/forget` during construction, the held-budget refusal by name, generation discard, per-frame tool refusals in an MPR cell including the display shutter toggle and the overlay toggle, the plane provider's value and patient position per the pointer fixture row, cache reuse and invalidation after both `/forget` forms | `examples/folder-viewer/tests/mpr.rs`, new |
-| browser | AC7 to AC9 and AC13, the canonical viewer workflow over the same fixture values, including the per-cell preset and the remote refusal observation | `examples/folder-viewer/tests/browser/mpr.mjs`, new |
-| regression | AC12 suites | existing permanent suites |
+| fixture | AC16's plane-only assembly path: the AC1 header records grouped through `group_planes` and assembled through `Volume::assemble_planes` give the same `dims` `[4,3,3]`, `spacing` `[1.6, 0.8, 10.0]`, origin `(0.0, 0.0, 0.0)` and `order` as `Volume::construct` over the same frames, a two-orientation input (the AC1 axial records plus one Fixture P coronal record) refuses `NotOneVolume` (`lib.rs:211`), a record set whose header-computed size is one byte over `budget_bytes` refuses `VolumeError::ResidencyExceeded { bytes, budget }`, and two records whose slopes disagree refuse the modality disagreement by name | `crates/ocelli-volume/tests/`, new file | A plane-only path that re-derives `prepare`'s ordering instead of reusing the generalised one, a budget check that only runs after decode, or a modality disagreement accepted because the records carry no slope | implementation, ocelli-volume |
+| fixture | AC6 named planes. Fixture P: coronal acquisition, IOP `1\0\0\0\0\-1`, three slices with IPP `(0, 10k, 0)`, same PixelSpacing. The slice normal is row cross column, `(1,0,0) x (0,0,-1)` = `(0,1,0)`, so the IPP step lies along the normal and the positions are distinct. With IPP `(0, 0, 10k)` every slice would project to 0 on that normal and `Volume::assemble` would refuse `DuplicatePosition` (`lib.rs:951-952`). Voxel `(i,j,k)` sits at `(1.6i, 10k, -0.8j)` and holds `100k + 10j + i`, `spacing [1.6, 0.8, 10.0]`. Patient sagittal at i = 2: still axis 0, display row along the normal (`viewRight` `(0,1,0)`), display column along the column cosine (`-viewUp` `(0,0,-1)`), width 3, height 3, `column_mm` 10, `row_mm` 0.8, pixel (2,1) = voxel (2,1,2) = 212 at `(3.2, 20, -0.8)`. A volume-axis `OrthoPlane::Sagittal { column: 2 }` instead reads voxel (2,2,1) = 122, which rejects a volume-axis plane served under a patient name. Patient axial at j = 1: still axis 1, display row `(1,0,0)` on axis 0, display column `(0,1,0)` on axis 2, width 4, height 3, `column_mm` 1.6, `row_mm` 10, pixel (2,0) = voxel (2,1,0) = 12. "Acquired" at k = 1 reads voxel (2,0,1) = 102 at the same pixel. Cites PS3.3 C.7.6.2.1-1 | worker-path test in the `crates/ocelli-wasm/src/volume.rs` test module over staged DICOM bytes. The AC1 fixture's sagittal and coronal planes put superior (larger patient z) at the top |
+| fixture | AC2's oblique constructor at 30 and 30 degrees. `oblique_plane` on the AC1 volume with base axial at k = 1: the first rotation turns axial `viewUp` `(0,-1,0)` about `viewRight` `(1,0,0)` by 30 degrees to `(0, -0.866025, -0.5)`, so the display column direction, the negated rotated `viewUp`, is `(0, 0.866025, 0.5)`, and the second rotation turns the display row `(1,0,0)` about that rotated `viewUp` by 30 degrees to `(0.866025, -0.25, 0.433013)`. Output spacing 0.8, half extents 6.6086 mm along the row and 5.6928 mm along the column, so 19 columns and 17 rows. Centre pixel (9,8) at the volume centre `(2.4, 0.8, 10.0)` value 111.5, pixel (10,8) at `(3.092820, 0.6, 10.346410)`, index `(1.933013, 0.75, 1.034641)`, value 112.8971, pixel (9,9) at `(2.4, 1.492820, 10.4)` value 124.1603. The stored value is linear in the index, `100k + 10j + i`, so the trilinear sample equals that expression exactly inside the volume. Second row, base axial at k = 0: the identical plane and centre, pinning the centre at the volume centre against one that follows the base plane's centre `(2.4, 0.8, 0.0)`. Cites `ortho.rs:15-20` and `mprCameraValues.js:3-7`. Wrong implementations rejected: the vertical axis read downward gives 110.9689 at pixel (10,8), degrees passed as radians give column `(0, 0.154251, -0.988032)`, a reversed first rotation gives column `(0, 0.866025, -0.5)`, and the base k = 0 row rejects a centre that follows the base plane. The implementer verifies the table against a run, as exact geometry, not a tolerance | worker-path test in the `crates/ocelli-wasm/src/volume.rs` test module over `oblique_plane` |
+| fixture | The background rule's ocelli-render fixture: a plane with out-of-volume corners draws display byte 0 at a corner through the tiers A and B presence mask, applied after the LUT, under a normal window and under an inverted window, and the present sample reads byte 170 under the normal window and byte 85 under the inverted one with the fixture's chain at slope 2 and intercept -1024, so a second transform application reads byte 0, driven through `set_voi` (`graph.rs:2734`), `show_ortho` (`graph.rs:4140-4158`) and `tick` (`graph.rs:4663`) in that order, so `pre_apply` reads the series pair (`graph.rs:3265-3268`) and not the identity pair `stack_pass()` records (`canvas.rs:346-347`), as `#[ignore]`d adapter tests run by `bin/ocelli.sh gate gpu` (`bin/ocelli.sh:651`), the pattern of `graph_voi.rs`'s rows (`graph_voi.rs:9-10`). One further row calls `show_ortho` before a pair-changing `set_voi` and asserts the viewport draws nothing until the next `show_ortho` (`graph.rs:2825-2834` marks the content stale, `graph.rs:4873-4879` and `viewport_is_stale` at `graph.rs:5101-5120` keep a stale viewport blank), so the stale rule is pinned rather than discovered. The mask change lands in `GRAPH_WGSL`'s `fs_main` and its group 1 layout (`graph.rs:681-863`, `fs_main` at `graph.rs:788`), the one stack fragment `tier_b_fragment_module` composes for both tiers (`graph.rs:895-896`) and every stack viewport draws, so a non-orthographic stack upload binds an all-present mask and the existing `gate gpu` suites are the regression for it. Tier C applies the background after `raster_into` from the raster's own source-to-device mapping with the same fixture values, and the default mode without the background still refuses `OrthoError::PlaneIncomplete` on an absent sample | `crates/ocelli-render` tests, new file | A stored sample substituted for an `Absent` sample, whose display byte changes on every window step and maps a low value to 255 under invert, a mask applied before the LUT, a copy-time substitution on tier C that ignores the raster's own mapping, or a mask binding that changes the bind group layout of the non-orthographic stack pipelines without the all-present bind. AC12's oversize case rides the same `gate gpu` fixture: an `OrthoImage` one texel wider than `max_texture_dimension_2d` returns `OrthoError::Upload(UploadError::ExtentUnavailable)`, with the previous texture and the upload count unchanged | implementation, ocelli-render |
+| regression | Existing `ocelli-render` library regression, not F-203's code: tier refusals keep prior output: `present_plane` on tier C, `PlaneIncomplete` on an absent sample, `present_cpu_plane` on a linear raster | `crates/ocelli-render/tests/ortho.rs`, `tests/oblique.rs` and `tests/cpu_plane.rs`, updated mechanically: every existing `show_ortho`, `present_plane` and `present_cpu_plane` call passes `Background::Refuse` and every assertion stays unchanged, so `oblique.rs`'s refusal of an absent oblique sample still holds under `Refuse` |
+| fixture | AC8 pointer readout. The probe computes the patient point of plane pixel `(c, r)` as `origin + c * column_mm * row + r * row_mm * column` (`ortho.rs:15-20`) and reads the volume there. On the AC1 volume the three planes meet at voxel (2,1,1), the cross-check: the axial plane at k = 1 has pixel (2,1) at `(3.2, 0.8, 10.0)` value 112, the sagittal plane at i = 2 has origin `voxel_world([2,0,2])` = `(3.2, 0, 20)`, display row `(0,1,0)`, display column `(0,0,-1)`, `column_mm` 0.8, `row_mm` 10.0, so pixel (1,1) is `(3.2, 0.8, 10.0)` value 112 and pixel (1,0) is `(3.2, 0.8, 20.0)` value 212, and the coronal plane at j = 1 has origin `voxel_world([0,1,2])` = `(0, 0.8, 20)`, display row `(1,0,0)`, display column `(0,0,-1)`, `column_mm` 1.6, `row_mm` 10.0, so pixel (2,1) is `(3.2, 0.8, 10.0)` value 112. The probe replies in modality values: with the fixture's `ModalityTransform` slope 2 and intercept -1024 the stored 112 replies `112 * 2 - 1024` = -800 and the stored 212 replies `212 * 2 - 1024` = -600. Wrong implementations rejected: the PixelSpacing swap reads `(1.6, 1.6, 10.0)` on the axial plane, a feet-up sagittal reads `(3.2, 0.8, 0.0)` and value 12 at pixel (1,0), a provider that reads the acquired slice instead of the volume reads the axial value at the plane's pixel, and a probe replying the stored number misses the transform or applies it twice | worker-path test in the `crates/ocelli-wasm/src/volume.rs` test module over `volume_probe` and browser rows in `mpr.mjs` |
+| worker path | The facts reply's shape, the plane post-pass's own spacing facts (sagittal 0.8 and 10.0, coronal 1.6 and 10.0), edge letters from the plane's cosines with the expected values left A, right P, top H, bottom F on the sagittal facts and left R, right L, top H, bottom F on the coronal facts, the windowing fixture on the tier C raster bytes only: the `LutChain` applying the fixture's `ModalityTransform` slope 2 and intercept -1024 once through the `Presentation` on tier C, the host applying it never, the numeric window centre -823, width 4, LINEAR, PS3.3 C.11.2.1.2.1's `c' = c - 0.5` = -823.5 and `w' = w - 1` = 3, `y = ((x + 823.5)/3 + 0.5) * 255`, so at the AC2 fractional sample's modality value -823, `y` = 170.0 and the byte through `display_index` is 170, a floor to the stored 100 gives -824, `y` 85.0, byte 85, and a round to 101 gives -822, `y` 255.0, byte 255, the same window under LINEAR_EXACT, PS3.3 C.11.2.1.3.2's `y = ((x - c) / w + 0.5) * 255`, `y` = 127.5 and byte 128, the fixture plane's out-of-volume corners at background byte 0 under a normal and an inverted window on tier C, the present tier C sample at 170 normal and 85 inverted, the tiers A and B bytes asserted only by the ocelli-render `gate gpu` fixture row, the background choice the worker makes, `Background::Refuse` for every named plane and `Background::Mask` for an oblique, the plane's initial window taken from sorted slice 0's file window and its function when present, LINEAR when the element is absent, and from the automatic window under LINEAR_EXACT when not, with slices 0 and 2 carrying different window pairs per AC4's worker-path twin, the `window` message's tier C slot re-presenting its held plane with the byte changed and no reslice call, the tiers A and B uniform update without a re-reslice, and the file-window-index refusal, the `resize` message's table resize, the modality-disagreement refusal with one fixture whose two slices carry different slopes, the Modality LUT Sequence refusal by name, the refusal names including `ResidencyExceeded` refused from the plane-only records before any decode, the repeated-instance-index refusal and `DuplicatePosition`, the multiframe refusal, the worker's answer to an `OrthoError::Upload` refusal value, the status reply naming it, a refused ring event pushed and the cell's held plane unchanged, its adapter half riding AC12's `gate gpu` row, the residency budget pin test over the peak, the stale-ticket refusal returning 0 and leaving the slot, generation discard for a cell switch and a series replace, the residency-id discard for a replaced volume, the per-viewport release reference count, the device-loss refusal and the pure `recovery_action` over `DeviceState` driven by a fabricated `DeviceLoss` (`gpu.rs:124-129`), one fabricated `Unknown` loss expecting `Rebuild` and one fabricated `Destroyed` loss expecting `Unavailable` through `caps::recovers_from` (`caps.rs:152-157`), plus the re-show list computed from the residency table alone, the host test asserting nothing the adapter-bound `recover` call does (`inject_loss` is `#[cfg(test)] pub(crate)` in ocelli-render, `gpu.rs:567-570`, unreachable from this module's tests), the ninth-cell capacity refusal, the probe's modality value and patient position per the pointer fixture row, residency reuse for a second construct of the same series key and per-viewport release on replace | `crates/ocelli-wasm/src/volume.rs` test module, new |
+| browser | AC9, AC11, AC12, AC13, AC15, AC16, AC17, AC18, AC19, AC21, AC23, AC24 and the phase 1 refusal row AC25 inside the gate arm, the canonical viewer workflow over the same fixture values, including the per-cell preset, the tier rows, the resize aspect row and, under phase 2 and out of the gate arm until it lands, the remote observation and AC26 | `examples/folder-viewer/tests/browser/mpr.mjs`, new |
+| size | The render record unchanged and the volume record written by its accept path, per AC9 and AC10 | the gate's size checks over `pkg` and `pkg-volume` |
+| regression | AC20 suites | existing permanent suites |
 
 ## Parity surface covered
 
@@ -731,7 +1456,9 @@ ORTHOGRAPHIC entry. The reference pin is cornerstone3D 5.8.2, whose
 and whose current-slice extraction for volume viewports is
 `tools/oracle/node_modules/@cornerstonejs/core/dist/esm/utilities/getCurrentVolumeViewportSlice.d.ts:2`.
 This story establishes that an orthographic plane of a constructed volume
-renders in the showcase viewer with correct patient-space sampling, with the
+renders in the showcase viewer through the browser volume worker with
+correct patient-space sampling, on the local route in phase 1 with the
+remote route phase 2's claim, with the
 named planes' display axes taken from `MPR_CAMERA_VALUES`
 (`mprCameraValues.js:3-17`). A named plane's still axis is the volume axis
 nearest the patient axis, so on a volume acquired off axis the named planes
@@ -746,74 +1473,101 @@ It does not establish the PERSPECTIVE or VOLUME_3D entries, which are F-255.
 ## Deviations
 
 none. D-07's tier C answer for MPR already exists as F-X004 and is declared
-in the tier rows above. The remote-route cut is a scope decision recorded
-under Open questions, not a deviation row.
+in the tier rows above. The GPU-route rewrite is the operator's scope
+decision, recorded in the ruling section at the end of this plan, not a
+deviation row.
 
 ## LLD impact
 
 `docs/lld/viewport.md` gains the showcase consumer paragraph under its
 orthographic planes section. `docs/lld/feature-availability.md` gains the
-F-203 feature declaration row with its three tier states. `docs/lld/cache.md`
-gains the viewer's `VolumeCache` budget beside the other budgets its
-external-consumer section records (`docs/lld/cache.md:182-187`).
+F-203 feature declaration row with its three tier states on the local
+route in phase 1 and the remote wording owned by phase 2.
+`docs/lld/cache.md` gains the worker's residency budget beside the other
+budgets its external-consumer section records (`docs/lld/cache.md:182-187`),
+and its budget paragraph states that an MPR series is held twice on the
+local route, in the worker's linear memory and in the native held LRU
+(rewrite ruling 4).
 `docs/lld/benchmarks.md` gains the two new viewer subjects beside the folder
-viewer list (`docs/lld/benchmarks.md:691-698`). `docs/lld/volumes.md` is
-unchanged, because the volume contract does not move.
+viewer list (`docs/lld/benchmarks.md:691-698`). `docs/lld/volumes.md` gains
+the five new functions (`frame_plane`, `group_planes`,
+`Volume::assemble_planes`, `named_plane`, `oblique_plane`) and the
+`VolumeError::ResidencyExceeded` variant
+beside its reslice section, with `prepare` generalised to read the plane and
+the pixel description, while the `Volume` struct, `VolumeCandidate` and
+`Volume::assemble` stay unchanged.
+
+The rewrites of the LLD sentences F-203 makes false are part of this
+impact: `docs/lld/volumes.md` around lines 226 to 228 ("adds no shader and
+no second upload") and `docs/lld/viewport.md` around lines 281 to 283
+(`PlaneIncomplete` stated unconditionally), 285 ("adds no pass variant")
+and 291 to 292 ("does not add a second GPU upload"). The new text states
+that the presence mask is applied after the LUT, is written in the same
+upload, that a non-orthographic upload binds an all-present mask, and that
+`PlaneIncomplete` holds only under `Background::Refuse` while
+`Background::Mask` uploads the placeholder and draws byte 0 at absent texels. The tier C sentence at `docs/lld/volumes.md` around lines 232 to 233 ("An absent sample or a raster refusal writes nothing") is rewritten the same way, because mask mode applies the background after `raster_into`. The same sentence in `docs/lld/feature-availability.md` at line 36, the F-X004 row for `present_cpu_plane`, is rewritten with the same `Background::Refuse` and `Background::Mask` rule, and the F-X004 contract this plan reuses holds under `Background::Refuse`.
 
 ## User-facing documentation impact
 
-`examples/folder-viewer/src/more.html`: the F-203 row at line 166, the nav
+`examples/folder-viewer/src/more.html`: the library snippet around lines 384 to 387 (the `present_plane` and `present_cpu_plane` calls and the absent-sample sentence, as the write set states), the F-203 row at line 166, the nav
 mark at line 232 and the MPR section at lines 354-356 move from not-yet to
-the actual state, naming local availability, the refusal rules, remote
-unavailability, and each per-frame tool as not yet available on MPR planes
-(ruling for D5). `examples/folder-viewer/src/use.html`: the tier C paragraph
+the actual state, naming local-route availability in phase 1 and the
+remote route as phase 2, the refusal rules,
+each per-frame tool as not yet available on MPR planes
+(ruling for D5), and that an MPR series is held twice on the local route
+(rewrite ruling 4). `examples/folder-viewer/src/use.html`: the tier C paragraph
 at line 957 gains the MPR sentence the feature now justifies. `README.md`
 only if its feature list names MPR, which is checked at implementation.
 
 ## Open questions
 
-1. Remote route cut. F-203 delivers MPR on the local route and names remote
-   MPR unavailable, because `ocelli-wasm` exposes no volume or reslice
-   surface today (the crate sources are `canvas.rs`, `cpu_resize.rs`,
-   `lib.rs`, `panic.rs`, `remote.rs`, `remote_waveform.rs`, `session.rs`,
-   `tier_label.rs`, `video.rs` and a `video/` directory under
-   `crates/ocelli-wasm/src/`, and grep finds no reslice or volume export)
-   and adding one is a boundary change F-202's landed adapter-free worker
-   design does not anticipate. Affects AC13 and the More row. Options:
-   - Confirm the cut. Remote MPR stays unavailable by name.
-   - Schedule the wasm volume surface inside F-203: new wasm exports for
-     volume assembly and reslice, drawn through the F-202 worker's CPU
-     raster. Trade-off: a boundary change against the wasm size budget and
-     a second, weaker copy of the route the server already owns.
-   - Native-assisted remote MPR, two variants:
-     - The page posts the remote instance bodies it already fetches: the
-       page already sends fetched remote instance bodies to
-       `/dicweb/instance` (`serve.rs:781-792`, which dispatches the instance
-       route to `dicomweb::instance_reply`), so remote MPR could be served
-       through the same `/mpr` route over bytes the native process already
-       holds, with no native network role. Trade-off: it moves remote decode
-       and assembly into the native process, departing from F-202's posture
-       that remote frames are decoded and drawn in the browser workers.
-     - The native process fetches the remote series' bytes itself over the
-       network and serves remote MPR through the same `/mpr` route as local
-       data. Trade-off: the F-202 posture departure above, plus a
-       byte-fetch role over the network for the native process that no
-       route has today.
-   Decision owner: operator, at design review, consolidated with the other
-   volume stories' drafts. Consequence of deferral: F-203 stays draft on
-   this point alone.
-2. Settled by ruling 2 and the pass 2 preset ruling: MPR is an orientation
+1. Settled, the remote route. The operator's GPU route ruling of
+   2026-11-24 answers it: the showcase presents GPU render-graph features
+   through browser WebGPU via `ocelli-wasm`'s existing canvas `RenderGraph`,
+   and remote volumes follow the same path. The lead's pass 3 ruling puts
+   the remote route in phase 2 of this plan, through a series retrieval into
+   the same volume worker. A native route serving remote MPR from the
+   bodies the page posts to `POST /dicweb/instance` was considered and is
+   not taken, because it would reintroduce the native `/mpr` route the
+   operator's ruling superseded.
+2. Tier B's exact refusal boundary. Settled by the pass 3 tier ruling: the
+   GPU holds only the one plane texture, the limit is the adapter's
+   `max_texture_dimension_2d` through `Upload::from_extent`
+   (`graph.rs:3159-3163`), an oversize plane refuses `OrthoError::Upload`
+   by name (`UploadError::ExtentUnavailable`, `graph.rs:511-512`) and keeps
+   the last plane, and residency per decision D11 is
+   host-side under `VOLUME_RESIDENCY_BYTES`. Carried into Scope, the
+   consumer map, AC12 and Boundary and tier.
+3. The residency budget constant's value. Named in this plan
+   (`VOLUME_RESIDENCY_BYTES`), chosen by the implementer from the largest
+   corpus series it must hold, pinned by a test, reviewed with the code.
+   The same disposition ruling 4 gave the native budget, which stands.
+4. The bytes an MPR cell holds twice on the local route. While a cell is in
+   MPR mode the series' bytes live in the worker's linear memory and, if
+   the stack route still holds them, in the native held LRU as well. This
+   plan keeps the native hold, because stack cells of the same series and
+   the per-frame tools still need it, and accepts the duplication while any
+   cell of the series is in MPR mode. If review wants the native hold
+   released for a series whose every cell is in MPR mode, that is a
+   follow-up story, not a change to this one.
+5. Settled by rewrite ruling 5: the volume module carries an observable
+   residency identity. Every `status`, `facts` and `probe` reply and every
+   ring event carries the residency id of the volume it describes, in the
+   worker's own 32-byte payload layout, and AC17 asserts a stale residency
+   id is discarded. Carried into the message contract, the ring paragraph,
+   the plane-reply ownership row and AC17.
+6. Settled by ruling 2 and the pass 2 preset ruling: MPR is an orientation
    mode of each viewport cell, with the preset layout of one row by three
    columns, `data-columns` 3 and `data-rows` 1, asserted. Carried into the
    body.
-3. Settled by ruling 3: oblique angles about the volume's own axes, one Rust
-   constructor, two angles in degrees. Carried into Scope and AC10.
-4. Settled by ruling 4 and the pass 2 budget ruling: the `VolumeCache`
-   budget is a field of the viewer config whose default is a named constant
-   beside the route, over-budget refuses `VolumeOverBudget` by name and
-   keeps the last drawn plane, with one test pinning the constant's default.
-   Carried into Scope, the state table, Ownership and AC8.
-5. Settled by ruling 5: two bench subjects with runners are registered in
+7. Settled by ruling 3: oblique angles about the volume's own axes, one Rust
+   constructor, two angles in degrees. Carried into Scope and the oblique
+   fixture row.
+8. Settled by ruling 4 and the pass 2 budget ruling, now applied to the
+   worker: the residency budget is a named constant pinned by a test,
+   over-budget refuses by name and keeps the last drawn plane. Carried into
+   Scope, the state table, Ownership and AC16.
+9. Settled by ruling 5: two bench subjects with runners are registered in
    `tools/bench/subjects.json` and measured in the end-of-sprint batch.
    Carried into Approach and Verification.
 
@@ -968,3 +1722,126 @@ The lead architecture the rewrite follows:
 7. **Scope.** F-203 delivers the volume worker module and orthographic and
    oblique MPR on both routes. The slab, fusion and segmentation passes are
    their own stories' exports on the same module.
+
+## Lead rulings on the rewrite's open questions, 2026-11-24
+
+2. **Tier B boundary.** Bricks first, per decision D11. A volume refuses by
+   name on tier B only where the brick path cannot serve it, at the limit
+   `graph.rs` states, cited by line.
+3. **Residency constant.** Chosen by the implementer from the largest corpus
+   series the worker must hold, recorded with its reason beside the constant
+   and pinned by a test.
+4. **Double-held bytes on the local route.** Accepted. The page reads a
+   series' files into the worker only when a cell enters an MPR mode, the
+   native held cache is unchanged, and the More row and the LLD state that
+   an MPR series is held twice on the local route.
+5. **Residency id.** Yes. Every worker event carries the residency id of the
+   volume it describes, so a reply for a replaced or switched cell is
+   discarded, and AC17 asserts it.
+
+## Lead rulings for design pass 3, 2026-11-24
+
+`.claude/reviews/F-203-design-pass-3.md` reviewed the rewritten worker
+architecture. Its geometry fixtures all recompute. These rulings settle the
+plumbing choices, each carried into the body and the acceptance inventory.
+
+- **Phases (D8).** Phase 1 is the local route: the page reads a series'
+  files and posts them to the volume worker. Phase 2 is the remote route: a
+  series retrieval that fetches every instance of the series, bounded by the
+  residency budget, through the existing DICOMweb provider, with the
+  multipart boundary or response kind passed to the staging export. Both
+  phases are in this plan with their own acceptance rows. Phase 2 may carry
+  to S50, as the operator anticipated, and its rows stay open evidence then.
+- **Absent samples (D1).** An oblique plane's grid stays the projected
+  bounding box. An `Absent` sample draws as a named background, display
+  byte 0, on every tier, through an explicit background mode the present
+  functions gain, with a fixture. `PlaneIncomplete` stays the refusal for a
+  named plane, which never has an `Absent` sample. AC16 gains it.
+- **Tier A and B upload (D2).** The worker reslices in Rust on the host and
+  uploads one 2D plane through `show_ortho`. The limit is the adapter's
+  `max_texture_dimension_2d` through `Upload::from_extent`, an oversize
+  plane refuses by name, and residency per decision D11 is host-side.
+- **Tier C (D3).** A per-viewport CPU canvas table in the worker's module,
+  publishing `present_cpu_plane`'s output, not the session's committed frame.
+- **Canvas (D4).** Each cell gets a dedicated MPR canvas element, created on
+  first entry to an MPR mode and kept across leaving and re-entering it.
+- **Trap and device loss (D5, D6).** A trap respawns the worker, replaces the
+  cell canvases, re-stages and bumps every generation. A device loss shows a
+  named refusal that keeps the last plane, then recovers per the existing
+  recovery policy and re-shows from the host volume. Each has a test.
+- **Residency (D7, D13, D15).** Residency is reference-counted per viewport
+  and released per viewport. Every reply and event carries the residency id
+  in a defined volume payload layout. The size check runs from the parsed
+  headers before any decode, and slices decode one at a time.
+- **Bulk (D9, S1).** Staging takes a bulk ticket in `configure_stack`'s shape,
+  with a release export for the error path. Export parameters are `u32`.
+- **Cells (S2).** A ninth MPR cell refuses by name.
+- **Licence (S3).** `stage.mjs` does not ship the volume module, so the
+  shipped licence closure does not walk it. The plan states this, and a new
+  shipping decision would add it.
+- **Tier A evidence (S4).** AC11 is open evidence when the resolved tier on
+  the run is not A.
+
+## Lead rulings for design pass 4, 2026-11-24
+
+From `.claude/reviews/F-203-design-pass-4.md`, carried into the body, the
+write set and the acceptance inventory.
+
+- **Absent samples (D1).** Tiers A and B carry a presence mask beside the
+  plane texture, applied after the LUT, so an absent sample draws display
+  byte 0 under any window and under invert. This is a change to
+  `crates/ocelli-render` (`ortho.rs` and the plane shader in `graph.rs`),
+  in the write set, with an ocelli-render fixture under a normal and an
+  inverted window. Tier C applies the same rule after `raster_into`, with
+  the same fixture values.
+- **Modality (N-D1).** The worker applies the series' `ModalityTransform`
+  once on the host before `show_ortho` and in the probe. The AC7 and AC8
+  fixtures use a non-identity transform, slope 2 and intercept -1024.
+- **Device loss (D6).** A host test drives a pure recovery-policy function.
+  The real-device path is open evidence.
+- **Header-only grouping (D15).** A new named `ocelli-volume` function
+  groups and size-checks from each instance's plane and pixel description
+  before any decode, with `lib.rs` in the write set. Slices then decode one
+  at a time.
+- **Phases (N-D6).** Every claim that says "both routes" is split by phase.
+  The phase 2 browser section stays out of the gate arm until phase 2
+  lands, and `dicomweb-viewer.ts` is in phase 2's write set.
+- **The rest.** D2, D12, N-D2 to N-D5, N-D7, N-S1 to N-S4 and the nitpicks
+  take the fixes the review states.
+
+## Lead rulings for design pass 5, 2026-11-24
+
+From `.claude/reviews/F-203-design-pass-5.md`, carried into the body and the
+acceptance inventory. This supersedes the pass 4 modality ruling.
+
+- **Modality, one owner (N-D1).** The `LutChain` the worker builds owns the
+  series' `ModalityTransform` on every tier. On tiers A and B it reaches the
+  graph through `set_voi`, and the `StoredRoute::PreApplied` upload applies
+  it once (`graph.rs`, `upload_stored`). On tier C the `Presentation` carries
+  the same chain. The host never applies the transform itself. Tiers A and B
+  assert byte 170 at slope 2 and intercept -1024 in a `gate gpu` test, and
+  tier C asserts the same byte in a host test.
+- **VOI LUT Function (P5-D1).** The `window` message and `volume_window`
+  carry the function. The initial function follows the stack route exactly:
+  the file's (0028,1056) function, LINEAR when the tag is absent, and
+  LINEAR_EXACT for the automatic window, citing `preview.rs`. A LINEAR_EXACT
+  row is added at centre -823 and width 4, where x = -823 gives byte 128
+  against 170 under LINEAR.
+- **GPU assertions (P5-D2, P5-S1).** The tier A and B mask and window bytes
+  are `gate gpu` tests in `ocelli-render`, and the host test covers tier C
+  only. The mask change lands in the shared stack fragment shader, non-ortho
+  uploads carry an all-present mask, and the existing `gate gpu` suites are
+  the regression.
+- **The rest.** R-D6, R-D15, N-D6, P5-S2 and P5-S3 take the fixes the review
+  states.
+
+## Lead rulings for design pass 6, 2026-11-24
+
+From `.claude/reviews/F-203-design-pass-6.md`, carried into the body and the
+acceptance inventory: `set_voi` with the series chain precedes the first
+`show_ortho` and the first one after a series replace, with a row pinning the
+stale rule. The oversize-plane refusal is a `gate gpu` adapter test in
+`ocelli-render`. `show_ortho` gains a named background parameter, refuse for
+a named plane and mask for an oblique, with the placeholder value at absent
+texels and the mask upload named. The worker keeps its own capacity guard of
+eight cells on every tier.
