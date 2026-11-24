@@ -179,8 +179,9 @@ async function ready(setup) {
 
   // The per-render console capture. The page collects console inside its own
   // renderRow rather than the driver collecting it between evaluate calls,
-  // because a message the browser delivers after one record's evaluate
-  // resolved belongs to no later record's window. The original methods still
+  // so a message emitted before the render's settle completes is attributed
+  // to that render. One deferred past the settle can land in a later
+  // render's capture. The original methods still
   // run, so the page's console output is unchanged.
   window.__oracleEcgConsole = [];
   for (const level of ["log", "info", "warn", "error", "debug"]) {

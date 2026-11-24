@@ -927,15 +927,17 @@ async function main() {
     // the page emits, including ones the page's wrapper never sees (a
     // pageerror outside a render call, for example). Each record's
     // attribution window opens when its evaluate starts and closes after a
-    // settle round trip, so a message deferred past the draw still lands in
-    // the window of the record that caused it. After the loop, every message
+    // settle round trip, so a message deferred past the draw but emitted
+    // before that settle completes lands in the window of the record that
+    // caused it. A message deferred longer can land in a later record's
+    // window, which this check does not observe. After the loop, every message
     // after the ready window must sit in exactly one record's window.
     let attributed = consoleMessages.length;
     for (const [index, record] of records.entries()) {
       // The per-record console capture is the page's own, collected inside
-      // its renderRow for this render call only, so a message delivered after
-      // one record's evaluate resolved can never land in the next record's
-      // window. renderRow settles its capture shut before returning, so a
+      // its renderRow for this render call only. A message emitted before
+      // renderRow's settle completes is this record's, and one deferred past
+      // that settle can land in a later record's capture. renderRow settles its capture shut before returning, so a
       // message deferred during the render is in this record's own capture
       // and in this record's listener window below.
       const entry = await page.evaluate(
