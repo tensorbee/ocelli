@@ -41,6 +41,33 @@ def load():
 L = load()
 
 
+def _case_arm(shell: str, name: str) -> str:
+    """The body of one case arm in bin/ocelli.sh, label line to `;;`."""
+    lines = shell.splitlines()
+    begin = next(index for index, line in enumerate(lines)
+                 if line.strip() == f"{name})")
+    end = next(index for index, line in enumerate(lines[begin:], begin)
+               if index > begin and line.strip() == ";;")
+    return "\n".join(lines[begin:end])
+
+
+def _cargo_tail(arm: str) -> str:
+    """The cargo arguments of a wasm-pack build line, after the separator.
+
+    The separator is the standalone `--` token, so a `--config` flag past
+    it is not mistaken for one.
+    """
+    items = arm.split()
+    separator = len(items) - 1 - items[::-1].index("--")
+    return " ".join(items[separator + 1:])
+
+
+def _flag_value(tokens, flag: str) -> str | None:
+    """The value after `flag` in a shell line or a command tuple, or None."""
+    items = tokens.split() if isinstance(tokens, str) else list(tokens)
+    return items[items.index(flag) + 1] if flag in items else None
+
+
 class Spdx(unittest.TestCase):
     def test_and_binds_before_or(self) -> None:
         node = L.parse_expression("MIT OR Apache-2.0 AND GPL-3.0-only")
@@ -841,17 +868,32 @@ class Binaries(unittest.TestCase):
 
     def test_the_decode_walk_uses_the_shipped_build_command(self) -> None:
         # The decode walk resolves the feature set the shipped build uses,
-        # read from the two build scripts, not from this module.
+        # read from the two build scripts, not from this module. The
+        # wasm-decode arm of bin/ocelli.sh is parsed for its cargo flags and
+        # compared with the walk's, so a feature or a target the shipped
+        # build gains that the walk does not resolve goes red here. A
+        # substring match cannot do that.
         stage = (REPO / "packages/wasm/scripts/stage.mjs").read_text(
             encoding="utf-8")
         self.assertIn('for (const command of ["wasm", "wasm-decode"])', stage)
         shell = (REPO / "bin/ocelli.sh").read_text(encoding="utf-8")
-        self.assertIn(
-            "--no-default-features --features decode-worker", shell)
-        command = " ".join(L.DECODE_TREE_COMMAND)
+        arm = _case_arm(shell, "wasm-decode")
+        tail = _cargo_tail(arm)
+        command = L.DECODE_TREE_COMMAND
+        # wasm-pack builds for wasm32-unknown-unknown unless the cargo tail
+        # names another triple. The arm names none, so its target is that
+        # default, and the walk's --target must equal it.
+        arm_target = _flag_value(tail, "--target") or "wasm32-unknown-unknown"
+        self.assertEqual(arm_target, _flag_value(command, "--target"))
+        self.assertEqual(_flag_value(tail, "--features"),
+                         _flag_value(command, "--features"))
+        self.assertIn("--no-default-features", tail.split())
         self.assertIn("--no-default-features", command)
-        self.assertIn("--features decode-worker", command)
-        self.assertIn("wasm32-unknown-unknown", command)
+        # The walk keeps build edges, the same kinds the native walk keeps,
+        # so a decode-only build dependency cannot leave the closure while
+        # the gates stay green.
+        self.assertEqual(_flag_value(command, "-e"),
+                         _flag_value(L.NATIVE_TREE_COMMAND, "-e"))
 
     def test_tracked_file_matches_regeneration(self) -> None:
         self.assertEqual(L.binaries_problems(), [])
@@ -1121,6 +1163,82 @@ class Binaries(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("differs from the published commit absent", problems[0])
 
+    def test_a_tag_pin_is_accepted_when_unreachable_is_recorded(self) -> None:
+        # The narrow tag rule. A pin URL may name a release tag instead of
+        # the published commit only when the row records the published
+        # commit as unreachable and its URL names that tag. The real case
+        # is the five dicom-* 0.10.0 crates, whose published commits are
+        # unreachable upstream and which were published from the v0.10.0
+        # tag. The rule never reads the published commit.
+        rows = [{
+            "name": "widget",
+            "version": "1.0.0",
+            "url": "https://raw.githubusercontent.com/acme/widget/v1.0.0/LICENSE",
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+        }]
+
+        def no_lookup(_name, _version):
+            raise AssertionError("read a published commit for a tag pin")
+
+        self.assertEqual(L.published_commit_problems(rows, sha1_of=no_lookup),
+                         [])
+
+    def test_a_tag_pin_without_the_unreachable_record_is_refused(self) -> None:
+        # The refused case. A tag named while the published commit is
+        # reachable, which is every tag row that does not record the
+        # published commit as unreachable.
+        rows = [{
+            "name": "widget",
+            "version": "1.0.0",
+            "url": "https://raw.githubusercontent.com/acme/widget/v1.0.0/LICENSE",
+            "tag": "v1.0.0",
+        }]
+        problems = L.published_commit_problems(
+            rows, sha1_of=lambda _name, _version: "a" * 40)
+        self.assertEqual(problems, [
+            "widget 1.0.0 pin URL names tag v1.0.0 but does not record "
+            "the published commit as unreachable"])
+
+    def test_a_tag_pin_whose_url_names_another_tag_is_refused(self) -> None:
+        rows = [{
+            "name": "widget",
+            "version": "1.0.0",
+            "url": "https://raw.githubusercontent.com/acme/widget/v0.9.0/LICENSE",
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+        }]
+        self.assertEqual(L.published_commit_problems(rows), [
+            "widget 1.0.0 pin URL does not name the recorded tag v1.0.0"])
+
+    def test_verify_upstream_checks_a_tag_pin_at_its_tag(self) -> None:
+        # verify-upstream re-fetches a tag pin from its recorded URL and
+        # compares bytes, the same check a commit pin gets, without a
+        # claimed commit.
+        pinned = (REPO / "ci/notices/crates/objc2-earlier/LICENSE.txt"
+                  ).read_bytes()
+        digest = hashlib.sha256(pinned).hexdigest()
+        row = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": "https://raw.githubusercontent.com/acme/widget/v1.0.0/LICENSE.txt",
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+            "sha256": digest,
+        }
+        problems = L.earlier_commit_problems(
+            [row], blob_at=lambda _url: pinned)
+        self.assertEqual(problems, [])
+        unreachable_missing = dict(row)
+        del unreachable_missing["published_commit_unreachable"]
+        problems = L.earlier_commit_problems(
+            [unreachable_missing], blob_at=lambda _url: pinned)
+        self.assertEqual(len(problems), 1)
+        self.assertIn(
+            "does not record the published commit as unreachable",
+            problems[0])
+
     def test_binaries_gate_reads_the_published_commit(self) -> None:
         message = (
             "widget 1.0.0 pin URL commit " + ("b" * 40)
@@ -1300,7 +1418,13 @@ class Binaries(unittest.TestCase):
             self.assertEqual(
                 data["file"][-1]["sha256"],
                 hashlib.sha256(html.read_bytes()).hexdigest())
-            self.assertEqual(len(data["crate"]), 17)
+            self.assertEqual(len(data["crate"]), 22)
+            # The five dicom tag rows ride the round trip with their
+            # tag and unreachability records intact.
+            dicom = next(row for row in data["crate"]
+                         if row["name"] == "dicom-core")
+            self.assertEqual(dicom["tag"], "v0.10.0")
+            self.assertTrue(dicom["published_commit_unreachable"])
             checked = _run_licence(dest, ["binaries"], env)
             self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
 

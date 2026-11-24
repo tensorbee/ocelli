@@ -3,7 +3,8 @@
 # Gate time reads these files. It does not fetch.
 # python3 scripts/licence_check.py verify-upstream re-fetches every crate pin
 # and every earlier pin from its recorded URL at its recorded commit. It does
-# not re-fetch the MIT, Apache-2.0, Zlib or rust-std rows. It is not a gate.
+# not re-fetch the MIT, Apache-2.0, Zlib, CC0-1.0 or rust-std rows. It is not
+# a gate.
 #
 # SPDX license-list-data was assessed on 2026-11-05 at tag v3.29.0 and not
 # used. The tag root has no LICENSE, LICENCE, COPYING or NOTICE file. GitHub
@@ -40,9 +41,12 @@
 # The path is a file from that crate's repository at the package's
 # published commit. The url is that file at that commit. The sha256 is
 # of the pinned bytes. A url commit that differs from the package's
-# published commit is a refusal. The published commit is the sha1 in
-# .cargo_vcs_info.json in the registry cache. The check reads that file
-# and does not use the network.
+# published commit is a refusal. The one exception is a row that names a
+# release tag and sets published_commit_unreachable, which records that
+# the published commit is unreachable upstream, so no file can be pinned
+# at it. Any tag row without that record is a refusal. The published
+# commit is the sha1 in .cargo_vcs_info.json in the registry cache. The
+# check reads that file and does not use the network.
 #
 # madsmtm/objc2. At the published commit of each locked crate the
 # repository holds LICENSE.md and no licence text. LICENSE.md states the
@@ -222,34 +226,58 @@ reason = "The published package carries no licence file. The repository at the p
 # Enet4/dicom-rs. At the published commit of each 0.10.0 crate the published
 # package carries no licence file, and the commit the package's
 # .cargo_vcs_info.json records is unreachable in the upstream repository and
-# its archive, so no licence file can be pinned at the published commit. The
-# upstream v0.10.0 tag carries LICENSE-APACHE and LICENSE-MIT at the root,
-# but a pin URL commit that differs from the published commit is a refusal.
+# its archive, so no licence file can be pinned at the published commit.
+# The five 0.10.0 crates were published from the upstream v0.10.0 release
+# tag, whose root carries LICENSE-APACHE and LICENSE-MIT. Each row below
+# pins LICENSE-MIT from that tag and records both facts. The pinned text
+# names Copyright (c) 2016 Eduardo Pinho and is the same text the vendored
+# dicom-object 0.10.0 package ships, accepted for the same reason in
+# vendor/dicom-object-0.10.0/PATCH-PROVENANCE.md.
 
-[[fallback]]
+[[crate]]
 name = "dicom-core"
 version = "0.10.0"
-reason = "The published package carries no licence file. The commit the package's .cargo_vcs_info.json records is unreachable in the upstream repository and its archive, so no licence file can be pinned at the published commit."
+path = "ci/notices/crates/dicom-rs-v0.10.0/LICENSE-MIT"
+url = "https://raw.githubusercontent.com/Enet4/dicom-rs/v0.10.0/LICENSE-MIT"
+tag = "v0.10.0"
+published_commit_unreachable = true
+sha256 = "77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f"
 
-[[fallback]]
+[[crate]]
 name = "dicom-dictionary-std"
 version = "0.10.0"
-reason = "The published package carries no licence file. The commit the package's .cargo_vcs_info.json records is unreachable in the upstream repository and its archive, so no licence file can be pinned at the published commit."
+path = "ci/notices/crates/dicom-rs-v0.10.0/LICENSE-MIT"
+url = "https://raw.githubusercontent.com/Enet4/dicom-rs/v0.10.0/LICENSE-MIT"
+tag = "v0.10.0"
+published_commit_unreachable = true
+sha256 = "77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f"
 
-[[fallback]]
+[[crate]]
 name = "dicom-encoding"
 version = "0.10.0"
-reason = "The published package carries no licence file. The commit the package's .cargo_vcs_info.json records is unreachable in the upstream repository and its archive, so no licence file can be pinned at the published commit."
+path = "ci/notices/crates/dicom-rs-v0.10.0/LICENSE-MIT"
+url = "https://raw.githubusercontent.com/Enet4/dicom-rs/v0.10.0/LICENSE-MIT"
+tag = "v0.10.0"
+published_commit_unreachable = true
+sha256 = "77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f"
 
-[[fallback]]
+[[crate]]
 name = "dicom-parser"
 version = "0.10.0"
-reason = "The published package carries no licence file. The commit the package's .cargo_vcs_info.json records is unreachable in the upstream repository and its archive, so no licence file can be pinned at the published commit."
+path = "ci/notices/crates/dicom-rs-v0.10.0/LICENSE-MIT"
+url = "https://raw.githubusercontent.com/Enet4/dicom-rs/v0.10.0/LICENSE-MIT"
+tag = "v0.10.0"
+published_commit_unreachable = true
+sha256 = "77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f"
 
-[[fallback]]
+[[crate]]
 name = "dicom-transfer-syntax-registry"
 version = "0.10.0"
-reason = "The published package carries no licence file. The commit the package's .cargo_vcs_info.json records is unreachable in the upstream repository and its archive, so no licence file can be pinned at the published commit."
+path = "ci/notices/crates/dicom-rs-v0.10.0/LICENSE-MIT"
+url = "https://raw.githubusercontent.com/Enet4/dicom-rs/v0.10.0/LICENSE-MIT"
+tag = "v0.10.0"
+published_commit_unreachable = true
+sha256 = "77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f"
 
 # The encoding-index crates predate the .cargo_vcs_info.json convention. The
 # published packages carry no licence file and record no published commit,

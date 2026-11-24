@@ -819,8 +819,10 @@ case "$command" in
       echo "wasm-pack is not installed. See docs/DEVELOPER_SETUP.md" >&2
       exit 1
     }
-    # F-110. Not the shipping module. No default features, so render-worker
-    # stays off and this artefact does not link wgpu. Release, same profile.
+    # F-110, the decode split. stage.mjs ships this artefact beside the
+    # render module as @ocelli/wasm/decode. No default features, so
+    # render-worker stays off and this artefact does not link wgpu.
+    # Release, same profile.
     wasm_remap_config || exit 1
     wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-decode -- \
       --no-default-features --features decode-worker --config "$WASM_REMAP"

@@ -1914,6 +1914,34 @@ def _same_commit(url_sha: str, published: str) -> bool:
     return len(url_sha) >= 7 and published.startswith(url_sha)
 
 
+def _tag_pin(row: dict, url: str) -> tuple[str, bool]:
+    """`(tag, URL names that tag)` when a pin row names a release tag."""
+    tag = str(row.get("tag") or "").strip()
+    names = bool(tag) and f"/{tag}/" in url.strip()
+    return tag, names
+
+
+def _tag_pin_problem(row: dict, url: str, label: str) -> str | None:
+    """The refusal for a pin row that names a release tag, or None.
+
+    A pin URL may name a release tag instead of the published commit only
+    when the row records the published commit as unreachable and its URL
+    names that tag. The record is the narrow exception to the
+    published-commit rule. No other rule changes, and a URL that names a
+    commit never reaches this check.
+    """
+    tag, names = _tag_pin(row, url)
+    if not tag:
+        return None
+    unreachable = row.get("published_commit_unreachable") is True
+    if not unreachable:
+        return (f"{label} pin URL names tag {tag} but does not record "
+                f"the published commit as unreachable")
+    if not names:
+        return f"{label} pin URL does not name the recorded tag {tag}"
+    return None
+
+
 def published_commit_problems(
         rows: list[dict] | None = None,
         sha1_of=None) -> list[str]:
@@ -1935,8 +1963,18 @@ def published_commit_problems(
         published = lookup(name, version) if found is not None else None
         shown_url = found if found is not None else "none"
         shown_published = published if published else "absent"
-        if (found is None or not published
-                or not _same_commit(found, published)):
+        if found is None:
+            tag, _names = _tag_pin(row, url)
+            if tag:
+                problem = _tag_pin_problem(row, url, label)
+                if problem is not None:
+                    problems.append(problem)
+                continue
+            problems.append(
+                f"{label} pin URL commit {shown_url} differs from the "
+                f"published commit {shown_published}")
+            continue
+        if not published or not _same_commit(found, published):
             problems.append(
                 f"{label} pin URL commit {shown_url} differs from the "
                 f"published commit {shown_published}")
@@ -2066,7 +2104,13 @@ def earlier_commit_problems(
         claimed = str(row.get("commit") or "").strip().lower()
         shown_url = found if found is not None else "none"
         shown_claimed = claimed if claimed else "absent"
-        if (found is None or claimed == ""
+        tag, _names = _tag_pin(row, url)
+        if tag:
+            problem = _tag_pin_problem(row, url, label)
+            if problem is not None:
+                problems.append(problem)
+                continue
+        elif (found is None or claimed == ""
                 or not _same_commit(found, claimed)):
             problems.append(
                 f"{label} earlier pin URL commit {shown_url} differs from "

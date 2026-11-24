@@ -3244,44 +3244,49 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 -----END LICENCE TEXT-----
 
-sha256: f19681f670594a94d2854c7673d0c78b7d81aca502e2fc40f36c3c5c9ffebd92
-carrier: dicom-core 0.10.0 MIT
+sha256: 77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f
+carrier: dicom-core 0.10.0 LICENSE-MIT
 authors: Eduardo Pinho <enet4mikeenet@gmail.com>
-The published crate carries no licence file. The text below is the standard text of the licence it declares.
-carrier: dicom-dictionary-std 0.10.0 MIT
+The published crate carries no licence file. The text below is the licence file from its repository.
+carrier: dicom-dictionary-std 0.10.0 LICENSE-MIT
 authors: Eduardo Pinho <enet4mikeenet@gmail.com>
-The published crate carries no licence file. The text below is the standard text of the licence it declares.
-carrier: dicom-encoding 0.10.0 MIT
+The published crate carries no licence file. The text below is the licence file from its repository.
+carrier: dicom-encoding 0.10.0 LICENSE-MIT
 authors: Eduardo Pinho <enet4mikeenet@gmail.com>
-The published crate carries no licence file. The text below is the standard text of the licence it declares.
-carrier: dicom-parser 0.10.0 MIT
+The published crate carries no licence file. The text below is the licence file from its repository.
+carrier: dicom-object 0.10.0 LICENSE-MIT
+carrier: dicom-parser 0.10.0 LICENSE-MIT
 authors: Eduardo Pinho <enet4mikeenet@gmail.com>
-The published crate carries no licence file. The text below is the standard text of the licence it declares.
-carrier: dicom-transfer-syntax-registry 0.10.0 MIT
+The published crate carries no licence file. The text below is the licence file from its repository.
+carrier: dicom-transfer-syntax-registry 0.10.0 LICENSE-MIT
 authors: Eduardo Pinho <enet4mikeenet@gmail.com>
-The published crate carries no licence file. The text below is the standard text of the licence it declares.
+The published crate carries no licence file. The text below is the licence file from its repository.
 
-MIT License
+Copyright (c) 2016 Eduardo Pinho
 
-Copyright (c) Eduardo Pinho <enet4mikeenet@gmail.com>
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 -----END LICENCE TEXT-----
 
 sha256: ae8a8e2f408f02b92bbaa5a4b482209288ec1d9dac85b5722b001040f1f13a9d
@@ -3488,36 +3493,6 @@ carrier: dicom-object 0.10.0 LICENSE-APACHE
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
------END LICENCE TEXT-----
-
-sha256: 77fbf925c55b05c210868fa639de038b4f01d9a19b9309f7db46f32ce0d5661f
-carrier: dicom-object 0.10.0 LICENSE-MIT
-
-Copyright (c) 2016 Eduardo Pinho
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 -----END LICENCE TEXT-----
 
 sha256: 10e5daea68c3ab7da6468ea51860e9d4ac87ea6a9a2d34127beff17b7193b618

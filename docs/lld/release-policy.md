@@ -26,7 +26,7 @@ all three npm packages. `python3 scripts/pin_and_size_check.py
 open. The notice being present does not by itself close that row.
 
 `THIRD_PARTY_LICENSES` carries the full texts of the Rust crates and the Rust
-standard library compiled into the wasm module and the native binaries. The
+standard library compiled into the wasm modules and the native binaries. The
 closure is the third-party crates reachable on a normal or build edge from
 the wasm entry point for wasm32-unknown-unknown, and the union of the
 shipped native graphs of the archive targets recorded in
