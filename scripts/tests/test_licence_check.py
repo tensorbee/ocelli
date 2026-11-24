@@ -1400,7 +1400,7 @@ class Binaries(unittest.TestCase):
                 patch.object(L, "published_repository",
                              return_value="https://github.com/acme/widget"), \
                 patch.object(L, "crate_pin_rows", return_value=[row]), \
-                patch.object(L, "upstream_pin_rows", return_value=[]):
+                patch.object(L, "upstream_pin_rows", return_value=([], [])):
             problems = L.verify_upstream_problems(blob_at=fetch)
         self.assertEqual(asked, [commit_url])
         self.assertEqual(problems, [
@@ -1546,6 +1546,126 @@ class Binaries(unittest.TestCase):
             "differs from the commit the row claims absent", problems[0])
         with self.assertRaises(L.BinariesError):
             L.pin_repository_and_commit(dict(base, commit=""))
+
+    def test_an_earlier_row_cannot_write_the_crate_marker(self) -> None:
+        # D1, probe A1, through the gate path. TOML admits _crate_pin
+        # as a bare key, so an [[earlier]] row could once grant itself
+        # the tag exception by writing the marker the code was meant
+        # to set alone. The gate reads the table through _table_rows,
+        # which refuses any row key that starts with _, and crate
+        # origin travels out of band, so the forged marker is refused.
+        forged = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": "https://raw.githubusercontent.com/acme/widget/"
+                   "v1.0.0/LICENSE.txt",
+            "sha256": "ab" * 32,
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+            "_crate_pin": True,
+        }
+        with patch.object(L, "_load_sources",
+                          return_value={"earlier": [forged]}):
+            with self.assertRaises(L.BinariesError) as caught:
+                L.earlier_commit_problems()
+        self.assertIn("starts with _", str(caught.exception))
+
+    def test_an_earlier_row_with_a_claim_cannot_write_it_either(self) -> None:
+        # D1, probe A1b, through the gate path. The same forgery with
+        # a claimed commit beside the marker is refused the same way.
+        forged = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": "https://raw.githubusercontent.com/acme/widget/"
+                   "v1.0.0/LICENSE.txt",
+            "sha256": "ab" * 32,
+            "commit": "a" * 40,
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+            "_crate_pin": True,
+        }
+        with patch.object(L, "_load_sources",
+                          return_value={"earlier": [forged]}):
+            with self.assertRaises(L.BinariesError) as caught:
+                L.earlier_commit_problems()
+        self.assertIn("starts with _", str(caught.exception))
+
+    def test_the_binaries_gate_names_an_unreadable_table(self) -> None:
+        # D1, mutation ME5 at the gate. A table the checker cannot
+        # read, the `_` key refusal among them, is a refusal the gate
+        # reports, not a crash. The refusal reaches the problem list
+        # the same way a render refusal does.
+        with patch.object(L, "_load_sources", return_value={}):
+            problems = L.binaries_problems()
+        self.assertEqual(problems, [
+            "shipped binary notices: ci/notices/sources.toml has no "
+            "file rows"])
+
+    def test_a_crate_marker_inside_a_row_grants_nothing(self) -> None:
+        # D1. Crate origin travels with the call, never in the row. A
+        # row dict that carries _crate_pin is an [[earlier]] row as
+        # far as this check is concerned, and its tag URL is refused
+        # for the claimed commit it does not have, marker or not.
+        forged = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": "https://raw.githubusercontent.com/acme/widget/"
+                   "v1.0.0/LICENSE.txt",
+            "sha256": "ab" * 32,
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+            "_crate_pin": True,
+        }
+        self.assertEqual(L.earlier_commit_problems([dict(forged)]), [
+            "widget 1.0.0 earlier pin URL commit none differs from the "
+            "commit the row claims absent"])
+        self.assertEqual(
+            L.earlier_commit_problems([dict(forged, commit="a" * 40)]), [
+                "widget 1.0.0 earlier pin URL commit none differs from "
+                "the commit the row claims " + "a" * 40])
+
+    def test_a_tag_pin_url_is_taken_exactly(self) -> None:
+        # N1, probes A2 and A2b. The ruling says the URL equals the
+        # template exactly, so the check must not strip surrounding
+        # whitespace before matching. A padded URL is not that string
+        # and is refused, leading spaces, a trailing newline and a
+        # trailing space alike.
+        repository = "https://github.com/acme/widget"
+        base = ("https://raw.githubusercontent.com/acme/widget/"
+                "v1.0.0/LICENSE")
+        for url in (base + "\n", "  " + base, base + " "):
+            rows = [self._tag_row(url, "v1.0.0")]
+            problems = L.published_commit_problems(
+                rows, sha1_of=lambda _name, _version: "a" * 40,
+                repository_of=lambda _name, _version: repository)
+            self.assertEqual(problems, [
+                "widget 1.0.0 pin URL carries surrounding whitespace, "
+                "so it is not the template"], repr(url))
+
+    def test_a_tag_pin_path_holds_only_plain_characters(self) -> None:
+        # N1, probes A3, A4 and A4b. Each path segment may hold only
+        # A-Za-z0-9._- characters. A backslash can carry a climbing
+        # segment past the dot check, and a query or a fragment can
+        # change what the raw host serves, so each is refused.
+        repository = "https://github.com/acme/widget"
+        for path in ("v1.0.0/..\\master/LICENSE",
+                     "v1.0.0/LICENSE?ref=master",
+                     "v1.0.0/LICENSE#x"):
+            rows = [self._tag_row(
+                f"https://raw.githubusercontent.com/acme/widget/{path}",
+                "v1.0.0")]
+            problems = L.published_commit_problems(
+                rows, sha1_of=lambda _name, _version: "a" * 40,
+                repository_of=lambda _name, _version: repository)
+            self.assertEqual(len(problems), 1, (path, problems))
+            self.assertIn("character outside A-Za-z0-9._-", problems[0])
+        # The segment rule is anchored at the true end of the string,
+        # so a trailing newline inside a segment is not plain either.
+        self.assertIn("character outside A-Za-z0-9._-",
+                      L._raw_path_problem("LICENSE\n") or "")
 
     def test_the_pass_three_probes_are_refused(self) -> None:
         # Every probe from the pass 3 review, as a unit test. Each
@@ -1695,9 +1815,11 @@ class Binaries(unittest.TestCase):
     def test_verify_upstream_checks_a_crate_tag_pin_at_its_tag(self) -> None:
         # verify-upstream re-fetches a crate tag pin from its recorded
         # URL and compares bytes, the same check a commit pin gets,
-        # without a claimed commit. The same shape on an [[earlier]]
-        # row, without the crate marker, is refused instead, because
-        # the tag exception is only for [[crate]] rows.
+        # without a claimed commit. Crate origin reaches the check out
+        # of band, as the split upstream_pin_rows returns. The same
+        # shape on an [[earlier]] row, outside that split, is refused
+        # instead, because the tag exception is only for [[crate]]
+        # rows.
         pinned = (REPO / "ci/notices/crates/objc2-earlier/LICENSE.txt"
                   ).read_bytes()
         digest = hashlib.sha256(pinned).hexdigest()
@@ -1713,16 +1835,16 @@ class Binaries(unittest.TestCase):
         with patch.object(L, "crate_pin_rows", return_value=[row]), \
                 patch.object(L, "published_repository",
                              return_value="https://github.com/acme/widget"):
-            rows = L.upstream_pin_rows()
+            crate_copies, earlier_rows = L.upstream_pin_rows()
 
         def local(url: str) -> bytes | None:
-            for candidate in rows:
+            for candidate in crate_copies + earlier_rows:
                 if str(candidate.get("url") or "") == url:
                     return (REPO / str(candidate["path"])).read_bytes()
             raise AssertionError(f"no pin for {url}")
 
         self.assertEqual(L.earlier_commit_problems(
-            rows, blob_at=local,
+            crate_copies, blob_at=local, crate_origin=True,
             repository_of=lambda _name, _version:
                 "https://github.com/acme/widget"), [])
         problems = L.earlier_commit_problems(

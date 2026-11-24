@@ -48,12 +48,15 @@
 # names a release tag and sets published_commit_unreachable, which
 # records that the published commit is unreachable upstream, so no file
 # can be pinned at it. The exception is exact, and every part of it is
-# an equality. The url must be
-# https://raw.githubusercontent.com/{owner}/{repo}/{tag}/{path}, where
-# {owner}/{repo} is the repository field of the crate's registry
-# Cargo.toml, {tag} is v{version} or {version} exactly, and {path} has
-# no empty, . or .. segment. An earlier row never takes the exception,
-# because it records no published commit. Any tag row without that
+# an equality. The url must equal
+# https://raw.githubusercontent.com/{owner}/{repo}/{tag}/{path} exactly,
+# with no surrounding whitespace, where {owner}/{repo} is the
+# repository field of the crate's registry Cargo.toml, {tag} is
+# v{version} or {version} exactly, and {path} has no empty, . or ..
+# segment and only A-Za-z0-9._- characters in each segment. No row key
+# may start with _. Crate origin is carried outside the row, so an
+# earlier row never takes the exception, because it records no
+# published commit. Any tag row without that
 # record, without a published commit to record, or outside that shape,
 # is a refusal. The published
 # commit is the sha1 in .cargo_vcs_info.json in the registry cache. The

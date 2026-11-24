@@ -142,11 +142,20 @@ _RAW_PIN = re.compile(
     r"(?P<commit>[0-9a-fA-F]{7,40})/(?P<path>.+)$")
 # The same shape without the commit constraint, for tag pins. The ref
 # segment is the tag, so a tag in a path segment, a branch, or another
-# host does not match in the ref position.
+# host does not match in the ref position. The anchors are \A and \Z,
+# not ^ and $, because $ also matches just before a trailing newline
+# and the URL must equal the template exactly, padding and all.
 _RAW_TAG = re.compile(
-    r"^https://raw\.githubusercontent\.com/"
+    r"\Ahttps://raw\.githubusercontent\.com/"
     r"(?P<owner>[^/]+)/(?P<repo>[^/]+)/"
-    r"(?P<ref>[^/]+)/(?P<path>.+)$")
+    r"(?P<ref>[^/]+)/(?P<path>.+)\Z")
+# A URL path segment that carries nothing but plain characters. The
+# raw host reads the path verbatim, so anything else, a query, a
+# fragment, a backslash, a space or an escape among them, can change
+# what the URL serves or hide a climbing segment. The anchors are \A
+# and \Z, because $ also matches just before a trailing newline and a
+# newline is not a plain character.
+_PLAIN_SEGMENT = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 _COPYRIGHT_LINE = re.compile(r"(?i)^\s*(?:copyright\b|\(c\)\b|©)")
 _EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.\w+")
 # Placeholders this generator must not leave in its own output. The Apache
@@ -1682,6 +1691,12 @@ def _table_rows(data: dict, key: str, required: bool) -> list[dict]:
         return []
     if not isinstance(rows, list):
         raise BinariesError(f"ci/notices/sources.toml {key} rows are not a list")
+    for row in rows:
+        if isinstance(row, dict) and any(
+                str(name).startswith("_") for name in row):
+            raise BinariesError(
+                f"ci/notices/sources.toml {key} rows carry a key that "
+                f"starts with _")
     return [row for row in rows if isinstance(row, dict)]
 
 
@@ -1985,14 +2000,20 @@ def _raw_path_problem(path: str) -> str | None:
     """Why a raw URL path is refused, or None when every segment is plain.
 
     An empty, . or .. segment resolves outside the ref the URL names,
-    so the pinned bytes are not fixed by the URL. A percent escape can
-    hide such a segment from this check, so it is refused too.
+    so the pinned bytes are not fixed by the URL. Every other segment
+    may hold only A-Za-z0-9._- characters, which refuses a percent
+    escape, a query, a fragment, a backslash and whitespace, because
+    any of them can change what the raw host serves or hide a
+    climbing segment.
     """
     if "%" in path:
         return f"path {path} carries a percent escape"
     for segment in path.split("/"):
         if segment in ("", ".", ".."):
             return f"path {path} has an empty, . or .. segment"
+        if _PLAIN_SEGMENT.match(segment) is None:
+            return (f"path {path} has a segment with a character "
+                    f"outside A-Za-z0-9._-")
     return None
 
 
@@ -2000,14 +2021,16 @@ def _tag_pin(row: dict, url: str) -> tuple[str, bool]:
     """`(tag, URL names that tag)` when a pin row names a release tag.
 
     Naming the tag means the URL is a raw.githubusercontent.com URL whose
-    ref segment equals the recorded tag exactly. A branch in the ref
-    position, another host, or the tag in a path segment does not name
-    it, because then the pinned bytes are not fixed by the URL.
+    ref segment equals the recorded tag exactly. The URL is matched as
+    the row records it, without stripping, so a URL with surrounding
+    whitespace does not name the tag. A branch in the ref position,
+    another host, or the tag in a path segment does not name it either,
+    because then the pinned bytes are not fixed by the URL.
     """
     tag = str(row.get("tag") or "").strip()
     if not tag:
         return "", False
-    match = _RAW_TAG.match(url.strip())
+    match = _RAW_TAG.match(url)
     names = match is not None and match.group("ref") == tag
     return tag, names
 
@@ -2021,13 +2044,15 @@ def _tag_pin_problem(
     published commit only when the row records the published commit as
     unreachable and its URL is exactly
     https://raw.githubusercontent.com/{owner}/{repo}/{tag}/{path},
+    matched as the row records it, with no surrounding whitespace,
     where {owner}/{repo} is the repository field of the crate's
     registry Cargo.toml, {tag} is v{version} or {version} exactly, and
-    {path} has no empty, . or .. segment. A tag recorded for another
-    version, a branch, another repository, or a path that climbs out
-    of the tag is refused. The exception is a crate row's alone. No
-    other rule changes, and a URL that names a commit never reaches
-    this check.
+    {path} has no empty, . or .. segment and only A-Za-z0-9._-
+    characters in each segment. A tag recorded for another version, a
+    branch, another repository, a path that climbs out of the tag, or
+    a URL that is not that string, is refused. The exception is a
+    crate row's alone. No other rule changes, and a URL that names a
+    commit never reaches this check.
     """
     tag = str(row.get("tag") or "").strip()
     if not tag:
@@ -2036,7 +2061,10 @@ def _tag_pin_problem(
     if not unreachable:
         return (f"{label} pin URL names tag {tag} but does not record "
                 f"the published commit as unreachable")
-    match = _RAW_TAG.match(url.strip())
+    if url.strip() != url:
+        return (f"{label} pin URL carries surrounding whitespace, so it "
+                f"is not the template")
+    match = _RAW_TAG.match(url)
     if match is None or match.group("ref") != tag:
         return f"{label} pin URL does not name the recorded tag {tag}"
     version = str(row.get("version") or "").strip()
@@ -2214,7 +2242,8 @@ def fetch_raw_pin(url: str) -> bytes | None:
 def earlier_commit_problems(
         rows: list[dict] | None = None,
         blob_at=None,
-        repository_of=None) -> list[str]:
+        repository_of=None,
+        crate_origin: bool = False) -> list[str]:
     """Refuse an earlier pin whose URL is not the commit the row claims.
 
     The pinned file must exist locally and its digest must be the row's
@@ -2226,10 +2255,11 @@ def earlier_commit_problems(
     path is a refusal, not a match. verify-upstream passes the network
     read as blob_at.
 
-    The tag exception is a crate row's alone. upstream_pin_rows marks
-    the crate rows it copies, and only a marked row may name a tag. An
-    [[earlier]] row never takes the exception, because it records no
-    published commit for the record to speak about.
+    The tag exception is a crate row's alone. crate_origin marks the
+    rows as [[crate]] rows and is passed by the caller, out of band,
+    never read from a row, so no table row can grant itself the
+    exception. An [[earlier]] row never takes it, because it records
+    no published commit for the record to speak about.
     """
     problems: list[str] = []
     if rows is None:
@@ -2256,12 +2286,12 @@ def earlier_commit_problems(
         shown_url = found if found is not None else "none"
         shown_claimed = claimed if claimed else "absent"
         tag, _names = _tag_pin(row, url)
-        if tag and found is None and row.get("_crate_pin") is True:
+        if tag and found is None and crate_origin:
             # A URL that names a commit never reaches the tag exception,
             # not even when the row also records a tag. The claimed
-            # commit is what the shipped sentence names. Only a row
-            # marked by upstream_pin_rows may take the exception, so an
-            # [[earlier]] row never does.
+            # commit is what the shipped sentence names. Only rows the
+            # caller marks as [[crate]] rows may take the exception, so
+            # an [[earlier]] row never does.
             problem = _tag_pin_problem(row, url, label, repo_lookup)
             if problem is not None:
                 problems.append(problem)
@@ -2299,28 +2329,25 @@ def earlier_commit_problems(
     return problems
 
 
-def upstream_pin_rows() -> list[dict]:
-    """Crate pins and earlier pins, each carrying the commit its URL names.
+def upstream_pin_rows() -> tuple[list[dict], list[dict]]:
+    """(crate pins, earlier pins), each carrying the commit its URL names.
 
-    A crate row records that commit in the URL. An earlier row records it
-    in the commit field. The copy is shallow, so the loaded table stays as
-    it was read.
+    A crate row records that commit in the URL. An earlier row records
+    it in the commit field. The copy is shallow, so the loaded table
+    stays as it was read. The split itself carries crate origin out of
+    band: the first list came from [[crate]] and alone may take the
+    tag exception, and no row key can grant it.
     """
-    rows: list[dict] = []
+    crate_copies: list[dict] = []
     for row in crate_pin_rows():
         copied = dict(row)
-        # The marker is set here, never read from the table. It is what
-        # lets a copied crate row take the tag exception inside
-        # earlier_commit_problems, an exception an [[earlier]] row never
-        # gets.
-        copied["_crate_pin"] = True
         if str(copied.get("commit") or "").strip() == "":
             parsed = raw_pin(str(copied.get("url") or ""))
             if parsed is not None:
                 copied["commit"] = parsed[1]
-        rows.append(copied)
-    rows.extend(_table_rows(_load_sources(), "earlier", required=False))
-    return rows
+        crate_copies.append(copied)
+    return crate_copies, _table_rows(
+        _load_sources(), "earlier", required=False)
 
 
 def _commit_object_url(repository: str, published: str) -> str | None:
@@ -2378,7 +2405,7 @@ def _unreachable_commit_problems(
                 f"{label} pin URL names tag {tag} but the crate "
                 f"repository is not a GitHub owner and repo")
             continue
-        match = _RAW_TAG.match(url.strip())
+        match = _RAW_TAG.match(url)
         if match is None:
             problems.append(
                 f"{label} pin URL names tag {tag} but its URL names no "
@@ -2410,7 +2437,10 @@ def verify_upstream_problems(blob_at=None) -> list[str]:
     """
     fetch = fetch_raw_pin if blob_at is None else blob_at
     try:
-        problems = earlier_commit_problems(upstream_pin_rows(), blob_at=fetch)
+        crate_copies, earlier_rows = upstream_pin_rows()
+        problems = earlier_commit_problems(earlier_rows, blob_at=fetch)
+        problems.extend(earlier_commit_problems(
+            crate_copies, blob_at=fetch, crate_origin=True))
         problems.extend(_unreachable_commit_problems(fetch))
     except BinariesError as exc:
         return [str(exc)]
@@ -2745,8 +2775,13 @@ def generate_third_party_licenses() -> bytes:
 
 
 def binaries_problems() -> list[str]:
-    problems = pinned_digest_problems()
-    problems.extend(toolchain_problems())
+    try:
+        problems = pinned_digest_problems()
+        problems.extend(toolchain_problems())
+    except BinariesError as exc:
+        # A table that cannot be read, a `_` key among them, is a
+        # refusal, not a crash. The same shape render_closure reports.
+        return [f"shipped binary notices: {exc}"]
     if problems:
         return problems
     try:
