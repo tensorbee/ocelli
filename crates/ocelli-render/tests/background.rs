@@ -1039,3 +1039,65 @@ fn tier_c_mask_draws_byte_zero_when_the_source_is_smaller_than_the_canvas() {
         .collect();
     assert_eq!(frame, smaller_source(PRESENT_BYTE_INVERTED));
 }
+
+/// The frame the 6 by 3 canvas must draw. The device height equals the
+/// source height, so the rows map one to one, and the device width is twice
+/// the source width, so device columns 0, 1 and 2 map to source columns 0,
+/// 1 and 2 while columns 3 to 5 fall past the source grid and stay opaque
+/// black, the mapping the smaller-source row documents for the same plane.
+/// The mapped absent corners sit at device (0, 0), (2, 0), (0, 2) and
+/// (2, 2), and only the mask gives them 0.
+fn non_square(present: u8) -> Vec<[u8; 4]> {
+    let rows: [[u8; 6]; 3] = [
+        [0, present, 0, 0, 0, 0],
+        [present, present, present, 0, 0, 0],
+        [0, present, 0, 0, 0, 0],
+    ];
+    let mut frame = Vec::new();
+    for row in rows {
+        for byte in row {
+            frame.push([byte, byte, byte, 255]);
+        }
+    }
+    frame
+}
+
+#[test]
+fn tier_c_mask_draws_byte_zero_on_a_non_square_canvas() {
+    // The canvas is 6 by 3, so the post-pass row pitch is the width 6. On
+    // the square canvases of the rows above a height for width swap in that
+    // pitch cannot be seen, and here it moves the mask write of the last
+    // row onto drawn texels. The inverted window maps the placeholder's own
+    // display value to 255, so a substituted sample would read 255 at a
+    // mapped absent texel and only the mask reads 0. PS3.3 C.11.2.1.2.1:
+    // the staged modality value 100.5 * 2 - 1024 = -823 sits in the LINEAR
+    // interval (-825, -822] at centre -823 and width 4, and
+    // ((-823 + 823.5) / 3 + 0.5) * 255 = 170, which PS3.3 C.7.6.3.1.2's
+    // MONOCHROME1 shape maps to 85.
+    let mut raster = match CpuRaster::open(6.0, 3.0, 1.0) {
+        Ok(raster) => raster,
+        Err(_) => unreachable!("the canvas size is finite and positive"),
+    };
+    let device = raster.device();
+    let length =
+        usize::try_from(device[0]).unwrap_or(0) * usize::try_from(device[1]).unwrap_or(0) * 4;
+    let quality = RasterQuality::Settled {
+        generation: raster.generation(),
+    };
+    let mut out = vec![9_u8; length];
+    let presented = present_cpu_plane(
+        &mut raster,
+        &View::new(),
+        &presentation(true),
+        &plane(),
+        Background::Mask,
+        quality,
+        &mut out,
+    );
+    assert!(presented.is_ok());
+    let frame: Vec<[u8; 4]> = out
+        .chunks_exact(4)
+        .map(|pixel| <[u8; 4]>::try_from(pixel).unwrap_or([0, 0, 0, 0]))
+        .collect();
+    assert_eq!(frame, non_square(PRESENT_BYTE_INVERTED));
+}
