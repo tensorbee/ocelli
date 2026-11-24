@@ -279,19 +279,23 @@ the decoded series is never held whole.
 
 ## Named planes
 
-`named_plane(volume, name)` resolves a `PlaneName` and returns a
-`NamedPlane`, the `OrthoImage` plus the origin, display row cosine and
-display column cosine of the plane equation, so pixel `(c, r)` sits at
+`named_plane(volume, name, index)` resolves a `PlaneName` and returns a
+`NamedPlane`, the `OrthoImage` plus the origin and the two cosines of the
+plane equation, so pixel `(c, r)` sits at
 `origin + c * image.column_mm * row + r * image.row_mm * column`, the same
-equation `ObliquePlane` states.
+equation `ObliquePlane` states. `row` and `column` are the volume axes the
+pixels were sampled along, signed by the display flips, and not the camera
+vectors themselves, so the equation names the sampled patient point on an
+obliquely acquired volume too. On an axis-aligned volume the two agree
+exactly.
 
 `Acquired` is the volume's own slice plane, served by `Volume::reslice` with
-`OrthoPlane::Axial` at the centre slice index. Axial, sagittal and coronal
-name patient axes, with the view up and view right of cornerstone3D 5.8.2's
+`OrthoPlane::Axial`. Axial, sagittal and coronal name patient axes, with the
+view up and view right of cornerstone3D 5.8.2's
 `MPR_CAMERA_VALUES` (`mprCameraValues.js`), so superior is at the top of a
 sagittal or coronal plane and a coronally acquired series shows its axial
 plane correctly under `Axial`. The still axis is the volume axis whose unit
-direction is nearest the name's patient axis, at the centre index along that
+direction is nearest the name's patient axis, held at `index` along that
 axis, so an obliquely acquired volume shows its nearest volume plane. The
 display row runs along the volume axis nearest view right and the display
 column along the volume axis nearest the negated view up, reversed where the
@@ -299,12 +303,13 @@ volume axis opposes the display direction. The output index of each display
 axis is the exact index along that volume axis and no index is recomputed in
 floating point, so a complete volume has no `Absent` sample on any named
 plane. A volume-axis plane served under a patient name reads a transposed or
-flipped voxel and cannot pass the coronal-acquisition fixture. A zero
-dimension on the resolved still axis is `VolumeError::PlaneOutOfRange`.
+flipped voxel and cannot pass the coronal-acquisition fixture. An `index`
+outside the resolved still axis, a non-finite `index`, or a zero dimension
+there is `VolumeError::PlaneOutOfRange`.
 
 ## The user oblique
 
-`oblique_plane(volume, base, index, horizontal_degrees, vertical_degrees)`
+`oblique_plane(volume, base, horizontal_degrees, vertical_degrees)`
 builds one `ObliquePlane` from two angles in degrees. The base plane names
 the rotation frame, the cell's current named plane, axial by default. The
 first rotation turns the base plane's view up about the base plane's
@@ -312,15 +317,15 @@ horizontal axis, the view right, by `horizontal_degrees`, right-handed. The
 second turns the display row, the view right, about that rotated view up by
 `vertical_degrees`. The display column direction is the negated rotated view
 up, because the vertical axis is view up, screen up. The centre is the
-volume centre whatever the base plane and whatever `index` is, so `index`
-only names the base plane the rotation starts from. The output spacing is
-the smallest of the volume's three spacings. The extent is the projection of
-the volume's bounding box corners on the two display directions, and the
-sample count along each display axis is that extent over the output spacing
-plus one, rounded up to an odd count, so the grid keeps the projected
-bounding box and its centre pixel is the volume centre. Samples outside the
-volume are `PlaneSample::Absent`. A non-finite angle or index, a zero
-dimension, or a spacing that is not strictly positive is
+volume centre whatever the base plane, and the rotation stays centred
+there: stepping an oblique plane is not part of this story. The output
+spacing is the smallest of the volume's three spacings. The extent is the
+projection of the volume's bounding box corners on the two display
+directions, and the sample count along each display axis is that extent
+over the output spacing plus one, rounded up to an odd count, so the grid
+keeps the projected bounding box and its centre pixel is the volume centre.
+Samples outside the volume are `PlaneSample::Absent`. A non-finite angle, a
+zero dimension, or a spacing that is not strictly positive is
 `VolumeError::ObliquePlane`.
 
 ## Thick slab

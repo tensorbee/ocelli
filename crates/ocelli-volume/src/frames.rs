@@ -25,9 +25,9 @@ use crate::VolumeError;
 ///
 /// # Errors
 ///
-/// [`VolumeError::FrameAttributes`] for a missing or non-finite position,
-/// orientation or spacing and for a zero spacing on a non-singleton
-/// dimension, [`VolumeError::MissingFrameOfReference`] for an empty
+/// [`VolumeError::FrameAttributes`] for a non-finite position, orientation
+/// or spacing and for a zero spacing on a non-singleton dimension,
+/// [`VolumeError::MissingFrameOfReference`] for an empty
 /// Frame of Reference UID, and [`VolumeError::DescriptionMismatch`] when
 /// Rows and Columns disagree with the description.
 // The eight parameters are the pinned signature: the extracted IPP, IOP,

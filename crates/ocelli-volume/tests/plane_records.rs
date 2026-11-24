@@ -243,7 +243,14 @@ fn frame_plane_refuses_broken_header_values() {
 
 #[test]
 fn plane_only_assembly_matches_the_decoded_path() -> Result<(), FixtureError> {
-    let candidate = group_planes(axial_records()?, 1_000_000)?;
+    // The records arrive reversed, k = 2, 1, 0, the slice A review's N2,
+    // so this row discriminates the projection sort on its own: with the
+    // sort skipped the order is the arrival order and this row's order
+    // assertion cannot pass. The decoded path arrives reversed too, so
+    // both paths must sort to the same order.
+    let mut records = axial_records()?;
+    records.reverse();
+    let candidate = group_planes(records, 1_000_000)?;
     let assembled = Volume::assemble_planes(candidate)?;
     assert_eq!(assembled.dims, [4, 3, 3]);
     assert!(
@@ -257,10 +264,10 @@ fn plane_only_assembly_matches_the_decoded_path() -> Result<(), FixtureError> {
         (assembled.origin.x, assembled.origin.y, assembled.origin.z),
         (0.0, 0.0, 0.0)
     );
-    assert_eq!(assembled.order, [0, 1, 2]);
+    assert_eq!(assembled.order, [2, 1, 0]);
     // The decoded path over the same frames must agree on dims, spacing,
     // origin and order, because both run one prepare.
-    let frames = vec![fixture_frame(0)?, fixture_frame(1)?, fixture_frame(2)?];
+    let frames = vec![fixture_frame(2)?, fixture_frame(1)?, fixture_frame(0)?];
     let decoded = Volume::construct(VolumeCandidate::new(
         FrameOfReferenceUid("1.2.3".to_owned()),
         ImageOrientationPatient::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
@@ -282,7 +289,8 @@ fn plane_only_assembly_matches_the_decoded_path() -> Result<(), FixtureError> {
     assert_eq!(decoded.order, assembled.order);
     // Place the decoded slices at their sorted positions through the public
     // order, the assemble-then-place shape the worker uses, and read them
-    // back. Slice k holds 100k + 10j + i at voxel (i, j, k).
+    // back. Slice k holds 100k + 10j + i at voxel (i, j, k). The frames
+    // arrive k = 2, 1, 0, so arrival i carries frame (2 - i).
     let slice_bytes: Vec<Vec<u8>> = (0_u32..3)
         .map(|k| {
             (0_u32..3)
@@ -296,11 +304,10 @@ fn plane_only_assembly_matches_the_decoded_path() -> Result<(), FixtureError> {
     let order = filled.order.clone();
     for (sorted, arrival) in order.iter().copied().enumerate() {
         let index = u32::try_from(sorted).unwrap_or(u32::MAX);
-        let bytes = slice_bytes
-            .get(arrival)
-            .ok_or(VolumeError::SliceNotPresent {
-                index: u32::try_from(arrival).unwrap_or(u32::MAX),
-            })?;
+        let frame = 2 - arrival;
+        let bytes = slice_bytes.get(frame).ok_or(VolumeError::SliceNotPresent {
+            index: u32::try_from(arrival).unwrap_or(u32::MAX),
+        })?;
         filled.place(index, bytes)?;
     }
     assert_eq!(filled.present_count(), 3);
@@ -351,6 +358,23 @@ fn group_planes_refuses_a_modality_disagreement() -> Result<(), VolumeError> {
     let mut records = axial_records()?;
     if let Some(second) = records.get_mut(1) {
         second.rescale_slope = 2.0;
+    }
+    assert!(matches!(
+        group_planes(records, 1_000_000),
+        Err(VolumeError::ModalityDisagreement)
+    ));
+    Ok(())
+}
+
+#[test]
+fn group_planes_refuses_an_intercept_disagreement() -> Result<(), VolumeError> {
+    // The slice A review's S2, mutation M23. Only the Rescale Intercept
+    // disagrees, -1024 against 0, plan AC7: a series whose slices disagree
+    // on the intercept has no one modality transform either, and a check
+    // on the slope alone cannot catch it.
+    let mut records = axial_records()?;
+    if let Some(second) = records.get_mut(1) {
+        second.rescale_intercept = -1024.0;
     }
     assert!(matches!(
         group_planes(records, 1_000_000),

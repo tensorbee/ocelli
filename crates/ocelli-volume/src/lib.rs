@@ -426,9 +426,8 @@ pub enum VolumeError {
         /// The description's own dimensions.
         description: ocelli_pixel::ImageDimensions,
     },
-    /// The records disagree on Rescale Slope, Rescale Intercept or the
-    /// modality LUT form, so no one modality transform exists for the
-    /// series.
+    /// The records disagree on Rescale Slope or Rescale Intercept, so no
+    /// one modality transform exists for the series.
     #[error("the slices disagree on the modality transform")]
     ModalityDisagreement,
     /// A record carries a Modality LUT Sequence table. Interpolating stored
