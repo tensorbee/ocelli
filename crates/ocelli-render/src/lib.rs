@@ -105,7 +105,7 @@ pub use colour::{
 pub use contour::{ContourDrawError, ContourView};
 pub use cpu::{
     CpuRaster, RasterColor, RasterError, RasterGrid, RasterQuality, RasterResult,
-    colour_bytes_into, converted_rgb_bytes_into,
+    byte_from_channel, colour_bytes_into, converted_rgb_bytes_into, texel_of,
 };
 pub use extent::{ExtentError, css_from_device, device_extent};
 pub use fusion::{
@@ -124,7 +124,7 @@ pub use graph::{
 };
 pub use interpolation::{
     Interpolation, InterpolationError, TierSample, available, available_when, blend_display,
-    blend_on_tier, write_sample,
+    blend_on_tier, blend_points, write_sample,
 };
 pub use opacity::{OpacityError, OpacityPreset, OpacityTable};
 pub use ortho::{Background, OrthoError, copy_plane_stored, present_cpu_plane, present_plane};

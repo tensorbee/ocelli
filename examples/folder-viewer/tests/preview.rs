@@ -10288,3 +10288,402 @@ fn the_local_headers_sheet_resolves_no_tier_and_paints_text_by_kind() -> Result<
     }
     Ok(())
 }
+
+// F-246 slice A. The display request on the `/preview` route, and the
+// display replies' target extent beside their source extent. Every expected
+// grey byte below is computed from PS3.3 C.11.2.1.3.2 or C.11.2.1.2 in the
+// fixture's comment, never from a previous run.
+
+/// A MONOCHROME2 2x2 CT frame, 16-bit unsigned, rescale 1 and 0, no window
+/// of its own, storing `values` row major.
+fn two_by_two(values: [u16; 4]) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    data.extend(short_le(
+        (0x0008, 0x0016),
+        *b"UI",
+        &ui(b"1.2.840.10008.5.1.4.1.1.2"),
+    )?);
+    data.extend(short_le((0x0028, 0x0002), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le(
+        (0x0028, 0x0004),
+        *b"CS",
+        &text_pad("MONOCHROME2"),
+    )?);
+    data.extend(short_le((0x0028, 0x0010), *b"US", &2_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0011), *b"US", &2_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0100), *b"US", &16_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0101), *b"US", &16_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0102), *b"US", &15_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0103), *b"US", &0_u16.to_le_bytes())?);
+    data.extend(rescale_one()?);
+    let mut pixels = Vec::new();
+    for value in values {
+        pixels.extend_from_slice(&value.to_le_bytes());
+    }
+    data.extend(long_le((0x7FE0, 0x0010), *b"OW", &pixels)?);
+    part10(data)
+}
+
+/// The AC1 window as `/preview` headers: PS3.3 C.11.2.1.3.2, centre 127.5
+/// width 255 over rescale 1/0 is the identity on stored values.
+fn ac1_window_headers() -> &'static str {
+    "X-Ocelli-Window-Center: 127.5\r\nX-Ocelli-Window-Width: 255\r\nX-Ocelli-Window-Function: LINEAR_EXACT\r\n"
+}
+
+/// A direct and a scheduled viewer, so both `/preview` draw paths see the
+/// same display requests.
+fn display_viewers() -> Result<[(&'static str, SocketAddr); 2], String> {
+    let start = |viewer: Viewer| -> Result<SocketAddr, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+        let addr = listener.local_addr().map_err(|error| error.to_string())?;
+        let viewer = Arc::new(viewer);
+        std::thread::spawn(move || {
+            let _ = serve_on(listener, viewer);
+        });
+        Ok(addr)
+    };
+    let config = || ViewerConfig {
+        cache_bytes: 8 * 1024 * 1024,
+    };
+    Ok([
+        ("direct", start(Viewer::new(config()))?),
+        ("server", start(Viewer::server(config()))?),
+    ])
+}
+
+fn display_headers(mode: &str, width: &str, height: &str) -> String {
+    format!(
+        "X-Ocelli-Interpolation: {mode}\r\nX-Ocelli-Display-Width: {width}\r\nX-Ocelli-Display-Height: {height}\r\n"
+    )
+}
+
+#[test]
+fn a_display_request_draws_the_target_extent_and_names_the_source() -> Result<(), String> {
+    // PS3.3 C.11.2.1.3.2. Stored [[0,100],[200,255]], rescale 1/0, the
+    // identity window, so the four display floats are the stored values.
+    // A 1x1 target's corner-origin coordinate is (1.0, 1.0). Linear reads
+    // the centre-origin point (0.5, 0.5) and blends
+    // 0.25 * (0 + 100 + 200 + 255) = 138.75, which quantizes once to 139.
+    // Nearest reads texel (1, 1), stored 255.
+    for (name, addr) in display_viewers()? {
+        let file = two_by_two([0, 100, 200, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the file id was missing".to_owned())?;
+        let extra = format!("{}{}", ac1_window_headers(), display_headers("1", "1", "1"));
+        let reply = exchange(addr, &preview_id(id, &extra))?;
+        let (head, body) = split_http(&reply)?;
+        if !head.starts_with("HTTP/1.1 200 ") {
+            return Err(format!(
+                "{name}: the display reply was {}",
+                head.lines().next().unwrap_or("")
+            ));
+        }
+        for (want, got) in [
+            ("X-Ocelli-Width: 1", "width"),
+            ("X-Ocelli-Height: 1", "height"),
+            ("X-Ocelli-Source-Width: 2", "source width"),
+            ("X-Ocelli-Source-Height: 2", "source height"),
+            ("X-Ocelli-Channels: 1", "channels"),
+        ] {
+            if !head.contains(want) {
+                return Err(format!("{name}: the reply missed its {got}: {head}"));
+            }
+        }
+        if body != [139] {
+            return Err(format!("{name}: the linear display drew {body:?}, not 139"));
+        }
+        let nearest = exchange(
+            addr,
+            &preview_id(
+                id,
+                &format!("{}{}", ac1_window_headers(), display_headers("0", "1", "1")),
+            ),
+        )?;
+        let (_, near_body) = split_http(&nearest)?;
+        if near_body != [255] {
+            return Err(format!(
+                "{name}: the nearest display drew {near_body:?}, not 255"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_display_reply_keeps_the_source_facts_and_the_source_size_reply_stays_plain()
+-> Result<(), String> {
+    // The display reply's facts stay the source frame's, and a request with
+    // no display headers keeps the source-size reply: source extent, source
+    // grey, and no source-width header at all.
+    let addr = viewer_on(8 * 1024 * 1024)?;
+    let file = two_by_two([0, 100, 200, 255])?;
+    let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+    let (header, _) = split_http(&posted)?;
+    let id =
+        header_line(header, "X-Ocelli-File").ok_or_else(|| "the file id was missing".to_owned())?;
+    // PS3.3 C.11.2.1.3.2's identity window maps each stored value to
+    // itself, so the source-size grey is 0, 100, 200, 255.
+    let plain = exchange(addr, &preview_id(id, ac1_window_headers()))?;
+    let (plain_header, plain_body) = split_http(&plain)?;
+    if !plain_header.contains("X-Ocelli-Width: 2") || plain_body != [0, 100, 200, 255] {
+        return Err(format!("the source-size reply changed: {plain_header}"));
+    }
+    if plain_header.contains("X-Ocelli-Source-Width") {
+        return Err("a source-size reply carried a source-width header".to_owned());
+    }
+    let extra = format!("{}{}", ac1_window_headers(), display_headers("1", "2", "2"));
+    let display = exchange(addr, &preview_id(id, &extra))?;
+    let (display_header, display_body) = split_http(&display)?;
+    if !display_header.contains("X-Ocelli-Width: 2")
+        || !display_header.contains("X-Ocelli-Source-Width: 2")
+        || display_body.len() != 4
+    {
+        return Err(format!("the display reply was wrong: {display_header}"));
+    }
+    // The 2x2 target's corner-origin coordinates are (0.5, 0.5), (1.5,
+    // 0.5), (0.5, 1.5) and (1.5, 1.5). PS3.3 C.11.2.1.3.2's identity maps
+    // each read texel to itself, so Nearest draws the four stored values.
+    let nearest = exchange(
+        addr,
+        &preview_id(
+            id,
+            &format!("{}{}", ac1_window_headers(), display_headers("0", "2", "2")),
+        ),
+    )?;
+    let (_, nearest_body) = split_http(&nearest)?;
+    if nearest_body != [0, 100, 200, 255] {
+        return Err(format!("the 2x2 nearest display drew {nearest_body:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_display_request_follows_the_weights_not_the_axes() -> Result<(), String> {
+    // PS3.3 C.11.2.1.3.2 with F-194's weights. Target 4x4, pixel (1, 2):
+    // the centre-origin point is (0.25, 0.75), weights 0.1875, 0.0625,
+    // 0.5625, 0.1875, and the identity window gives
+    // 0.1875 * 0 + 0.0625 * 100 + 0.5625 * 200 + 0.1875 * 255 = 166.5625,
+    // quantized once to 167. The transposed source gives 116.5625, 117.
+    for (name, addr) in display_viewers()? {
+        let file = two_by_two([0, 100, 200, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the file id was missing".to_owned())?;
+        let extra = format!("{}{}", ac1_window_headers(), display_headers("1", "4", "4"));
+        let reply = exchange(addr, &preview_id(id, &extra))?;
+        let (_, body) = split_http(&reply)?;
+        if body.len() != 16 {
+            return Err(format!("{name}: the 4x4 reply was {} bytes", body.len()));
+        }
+        if body.get(2 * 4 + 1).copied() != Some(167) {
+            return Err(format!(
+                "{name}: pixel (1, 2) drew {:?}, not 167",
+                body.get(2 * 4 + 1)
+            ));
+        }
+        let transposed = two_by_two([0, 200, 100, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &transposed))?;
+        let (header, _) = split_http(&posted)?;
+        let other = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the transposed id was missing".to_owned())?;
+        let reply = exchange(addr, &preview_id(other, &extra))?;
+        let (_, body) = split_http(&reply)?;
+        if body.get(2 * 4 + 1).copied() != Some(117) {
+            return Err(format!(
+                "{name}: the transposed pixel drew {:?}, not 117",
+                body.get(2 * 4 + 1)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_route_pins_the_window_before_the_blend() -> Result<(), String> {
+    // PS3.3 C.11.2.1.2. Stored [[0,3],[2,4]], rescale 1/0, LINEAR centre
+    // 2.75 width 4. c' = 2.25, w' = 3, so the corner display floats are 0,
+    // 191.25, 106.25 and 255. At target 4x4 pixel (1, 2) the weights give
+    // 0.0625 * 191.25 + 0.5625 * 106.25 + 0.1875 * 255 = 119.53125, byte
+    // 120. Blending rounded corners first would draw 119, and blending the
+    // stored values first would draw 112. Nearest selects stored 2, byte
+    // 106.
+    let addr = viewer_on(8 * 1024 * 1024)?;
+    let file = two_by_two([0, 3, 2, 4])?;
+    let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+    let (header, _) = split_http(&posted)?;
+    let id =
+        header_line(header, "X-Ocelli-File").ok_or_else(|| "the file id was missing".to_owned())?;
+    let window = "X-Ocelli-Window-Center: 2.75\r\nX-Ocelli-Window-Width: 4\r\nX-Ocelli-Window-Function: LINEAR\r\n";
+    let extra = format!("{window}{}", display_headers("1", "4", "4"));
+    let reply = exchange(addr, &preview_id(id, &extra))?;
+    let (_, body) = split_http(&reply)?;
+    if body.get(2 * 4 + 1).copied() != Some(120) {
+        return Err(format!(
+            "the correct-order pixel drew {:?}, not 120",
+            body.get(2 * 4 + 1)
+        ));
+    }
+    let nearest = exchange(
+        addr,
+        &preview_id(id, &format!("{window}{}", display_headers("0", "4", "4"))),
+    )?;
+    let (_, body) = split_http(&nearest)?;
+    if body.get(2 * 4 + 1).copied() != Some(106) {
+        return Err(format!(
+            "the nearest pixel drew {:?}, not 106",
+            body.get(2 * 4 + 1)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_display_request_refuses_before_it_draws_and_retries_valid() -> Result<(), String> {
+    // AC3. Unknown mode, partial sets, duplicates, non-integers and an
+    // overlarge target refuse 400 before any output. A valid request after
+    // every refusal still draws, so no refusal remembers a bad mode.
+    for (name, addr) in display_viewers()? {
+        let file = two_by_two([0, 100, 200, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the file id was missing".to_owned())?;
+        let refusals: [(&str, &str); 6] = [
+            (
+                // An unknown mode.
+                &display_headers("2", "4", "4"),
+                "interpolation",
+            ),
+            (
+                // A partial set: mode without its extent.
+                "X-Ocelli-Interpolation: 1\r\n",
+                "interpolation",
+            ),
+            (
+                // A duplicate mode header.
+                &format!(
+                    "{}{}",
+                    display_headers("1", "4", "4"),
+                    "X-Ocelli-Interpolation: 0\r\n"
+                ),
+                "interpolation",
+            ),
+            (
+                // A non-integer extent.
+                &display_headers("1", "2.5", "4"),
+                "interpolation",
+            ),
+            (
+                // One target above MAX_PIXELS, 8192 x 8193.
+                &display_headers("1", "8192", "8193"),
+                "too-large",
+            ),
+            (
+                // A product no u32 reply can carry.
+                &display_headers("1", "4294967295", "2"),
+                "interpolation",
+            ),
+        ];
+        for (extra, code) in &refusals {
+            let extra = format!("{extra}{}", ac1_window_headers());
+            let reply = exchange(addr, &preview_id(id, &extra))?;
+            let (head, _) = split_http(&reply)?;
+            if !head.starts_with("HTTP/1.1 400 ")
+                || !head.contains(&format!("X-Ocelli-Error: {code}"))
+            {
+                return Err(format!(
+                    "{name}: the refusal was not {code}: {}",
+                    head.lines().next().unwrap_or("")
+                ));
+            }
+        }
+        // The valid retry after every refusal still draws, PS3.3
+        // C.11.2.1.3.2's identity blend 138.75, byte 139.
+        let extra = format!("{}{}", ac1_window_headers(), display_headers("1", "1", "1"));
+        let reply = exchange(addr, &preview_id(id, &extra))?;
+        let (head, body) = split_http(&reply)?;
+        if !head.starts_with("HTTP/1.1 200 ") || body != [139] {
+            return Err(format!("{name}: the valid retry did not draw 139"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_body_form_display_request_draws_and_refuses_the_same_way() -> Result<(), String> {
+    // The posted body decodes and draws at the target extent in one path,
+    // with no source-size preview allocated first. A partial display set on
+    // a body refuses the same interpolation error.
+    let file = two_by_two([0, 100, 200, 255])?;
+    let request = format!(
+        "POST /preview HTTP/1.1\r\nHost: 127.0.0.1\r\n{}{}Content-Length: {}\r\n\r\n",
+        ac1_window_headers(),
+        display_headers("1", "1", "1"),
+        file.len()
+    );
+    let mut posted = request.into_bytes();
+    posted.extend_from_slice(&file);
+    let reply = one_exchange(&posted)?;
+    let (head, body) = split_http(&reply)?;
+    if !head.starts_with("HTTP/1.1 200 ")
+        || !head.contains("X-Ocelli-Source-Width: 2")
+        || body != [139]
+    {
+        return Err(format!("the body display reply was wrong: {head}"));
+    }
+    let partial = format!(
+        "POST /preview HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Ocelli-Interpolation: 1\r\n{}Content-Length: {}\r\n\r\n",
+        ac1_window_headers(),
+        file.len()
+    );
+    let mut partial_post = partial.into_bytes();
+    partial_post.extend_from_slice(&file);
+    let reply = one_exchange(&partial_post)?;
+    let (head, _) = split_http(&reply)?;
+    if !head.starts_with("HTTP/1.1 400 ") || !head.contains("X-Ocelli-Error: interpolation") {
+        return Err(format!("the partial body set was not refused: {head}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_colour_display_reply_carries_three_channels_and_its_source_extent() -> Result<(), String> {
+    // PS3.3 C.7.6.3.1.3 with D-29's window, the same hand-computed mapping
+    // the display fixture pins: the 2x1 RGB source's LINEAR centre 128
+    // width 100 blend at the 1x1 target's centre-origin point draws 28, 0,
+    // 128, and the reply names the 2x1 source beside the 1x1 target.
+    let file = colour_server_frame(1, 2, "RGB", 0, &[100, 30, 200, 10, 20, 30])?;
+    let addr = viewer_on(8 * 1024 * 1024)?;
+    let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+    let (header, _) = split_http(&posted)?;
+    let id =
+        header_line(header, "X-Ocelli-File").ok_or_else(|| "the file id was missing".to_owned())?;
+    let extra = format!(
+        "X-Ocelli-Window-Center: 128\r\nX-Ocelli-Window-Width: 100\r\n{}",
+        display_headers("1", "1", "1")
+    );
+    let reply = exchange(addr, &preview_id(id, &extra))?;
+    let (head, body) = split_http(&reply)?;
+    if !head.starts_with("HTTP/1.1 200 ") {
+        return Err(format!("the colour display was refused: {head}"));
+    }
+    for want in [
+        "X-Ocelli-Width: 1",
+        "X-Ocelli-Height: 1",
+        "X-Ocelli-Source-Width: 2",
+        "X-Ocelli-Source-Height: 1",
+        "X-Ocelli-Channels: 3",
+        "X-Ocelli-ICC: 0",
+    ] {
+        if !head.contains(want) {
+            return Err(format!("the colour display reply missed {want}: {head}"));
+        }
+    }
+    if body != [28, 0, 128] {
+        return Err(format!("the colour display drew {body:?}, not 28, 0, 128"));
+    }
+    Ok(())
+}

@@ -462,14 +462,24 @@ fn converted_band(held: &HeldFrame, first: u32, rows: u32) -> Result<&[Rgb], Pre
         .ok_or(PreviewError::Decode)
 }
 
-pub(crate) fn draw(
-    held: &HeldFrame,
-    recipe: &ColourRecipe,
+/// The colour window one draw uses, resolved once, with the reported pair.
+///
+/// F-246 slice A. The source-size draw and the display provider resolve the
+/// same [`ColourWindow`] from the same request, so a display reply and its
+/// preview cannot disagree about which window drew. A preset, a file window
+/// index, a series window or a non-LINEAR function is a scalar window
+/// operation that does not apply to colour. The returned pair is the centre
+/// and width the reply reports, the request's own with the same defaults
+/// the draw applies.
+///
+/// # Errors
+///
+/// [`PreviewError::ColourNotApplicable`] for the window forms colour
+/// refuses, and [`PreviewError::Window`] when [`ColourWindow::new`] refuses
+/// the pair.
+pub(crate) fn colour_window(
     request: FrameRequest,
-    scratch: &mut ColourScratch,
-    out: &mut Vec<u8>,
-) -> Result<(f32, f32), PreviewError> {
-    held.validate_owner()?;
+) -> Result<(ColourWindow, f32, f32), PreviewError> {
     if request.window_preset.is_some()
         || request.window_index.is_some()
         || request.series_window.is_some()
@@ -483,6 +493,18 @@ pub(crate) fn draw(
     let width = request.window_width.unwrap_or(256.0);
     let window =
         ColourWindow::new(center, width, request.invert).map_err(|_| PreviewError::Window)?;
+    Ok((window, center, width))
+}
+
+pub(crate) fn draw(
+    held: &HeldFrame,
+    recipe: &ColourRecipe,
+    request: FrameRequest,
+    scratch: &mut ColourScratch,
+    out: &mut Vec<u8>,
+) -> Result<(f32, f32), PreviewError> {
+    held.validate_owner()?;
+    let (window, center, width) = colour_window(request)?;
     let len = usize::try_from(held.width)
         .ok()
         .and_then(|n| n.checked_mul(usize::try_from(held.height).ok()?))

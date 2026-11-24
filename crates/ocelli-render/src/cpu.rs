@@ -1523,7 +1523,16 @@ fn css_of(pixel: u32, target: u32, device: u32, dpr: f64) -> Result<f64, RasterE
     css_from_device(device_center, dpr).map_err(|_| RasterError::Canvas)
 }
 
-pub(crate) fn texel_of(image: f64, limit: u32) -> Option<u32> {
+/// The texel one corner-origin image coordinate reads, F-194.
+///
+/// `image` is a corner-origin coordinate: `0` is the left (or top) edge of
+/// texel `0`, not its centre. The answer is the texel whose extent contains
+/// the coordinate, so a coordinate at or past `limit` reads nothing. A
+/// negative or non-finite coordinate reads nothing too. The stack sampler
+/// and the Nearest display provider both select their texel through this
+/// one rule, so the corner-origin floor exists once.
+#[must_use]
+pub fn texel_of(image: f64, limit: u32) -> Option<u32> {
     if !image.is_finite() || image < 0.0 {
         return None;
     }
@@ -1591,7 +1600,11 @@ fn write_pixel(out: &mut [u8], index: usize, rgba: [u8; 4]) -> Result<(), Raster
 /// is exactly representable and lies in 0 through 255. The shared exact-integer
 /// reader and checked conversion therefore preserve that integer unchanged.
 /// This final store does not change the separate monochrome table address.
-fn byte_from_channel(value: f32) -> u8 {
+///
+/// F-246 slice A exposes it as the one colour display quantizer, so the
+/// display provider quantizes a blended channel through the same rule the
+/// band sink uses and never re-derives a rounding rule.
+pub fn byte_from_channel(value: f32) -> u8 {
     if !value.is_finite() || value <= 0.0 {
         return 0;
     }

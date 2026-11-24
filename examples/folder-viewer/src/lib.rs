@@ -13,6 +13,8 @@ mod colour;
 mod compare;
 mod corners;
 mod dicomweb;
+#[cfg(not(target_arch = "wasm32"))]
+mod display;
 mod link;
 mod measure;
 mod preview;
@@ -57,6 +59,8 @@ pub use preview::{
 pub use synthetic::{SLICES, slice};
 pub use value::{ImagePoint, value_frame};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use display::{DisplayPreview, DisplayRequest, DisplayRequestError, preview_display_frame};
 #[cfg(not(target_arch = "wasm32"))]
 pub use held::{Viewer, ViewerConfig};
 #[cfg(not(target_arch = "wasm32"))]
