@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::path::Path;
 
 use ocelli_codec::{
     Capability, CodecError, DecodePhotometricInterpretation, DecodeSampleLayout, Decoder,
@@ -729,6 +730,14 @@ fn assert_atomic_error(
     assert!(out.iter().all(|byte| *byte == 0xa5));
 }
 
+fn first_le_word(buffer: &[u8]) -> Result<u16, Box<dyn Error>> {
+    let chunk = buffer
+        .chunks_exact(2)
+        .next()
+        .ok_or("the decode output is empty")?;
+    Ok(u16::from_le_bytes(<[u8; 2]>::try_from(chunk)?))
+}
+
 fn marker_offset(source: &[u8], marker: [u8; 2]) -> Result<usize, Box<dyn Error>> {
     source
         .windows(2)
@@ -771,4 +780,675 @@ fn mono16_measurement(actual: &[u8], expected: &[u8]) -> Result<Mono16Measuremen
     assert!((measurement.samples - measurement.over_one) * 1_000 >= measurement.samples * 999);
     assert_eq!(measurement.over_two, 0);
     Ok(measurement)
+}
+
+// ── F-270: the measurement matrix ─────────────────────────────────────────────
+//
+// The tracked codestreams and their OpenJPEG 2.5.4 reference decodes come
+// from `fixtures/generate_jpeg2000_matrix.py`, which records every source
+// definition, encoder invocation and digest. The zero-differing rows assert
+// byte-for-byte equality with the reference; the residual rows pin their
+// exact (differing, max, signed sum) measurement and output digest, never a
+// tolerance. Post-fix figures are proposed pins pending the coordinator
+// ruling recorded in the F-270 handoff.
+
+/// One tracked matrix case and the descriptor its adapter decode needs.
+struct MatrixCase {
+    tag: &'static str,
+    rows: u16,
+    columns: u16,
+    bits_allocated: u16,
+    bits_stored: u16,
+    signed: bool,
+    colour: bool,
+    photometric: &'static str,
+}
+
+impl MatrixCase {
+    fn desc(&self) -> Result<FrameDesc, Box<dyn Error>> {
+        Ok(FrameDesc::new(FrameDescInput {
+            rows: self.rows,
+            columns: self.columns,
+            samples_per_pixel: if self.colour { 3 } else { 1 },
+            bits_allocated: self.bits_allocated,
+            bits_stored: self.bits_stored,
+            high_bit: self.bits_stored - 1,
+            pixel_representation: if self.signed {
+                PixelRepresentation::Signed
+            } else {
+                PixelRepresentation::Unsigned
+            },
+            photometric_interpretation: self.photometric.to_owned(),
+            pixel_data_vr: PixelDataVr::Ob,
+        })?)
+    }
+
+    fn codestream(&self) -> Result<Vec<u8>, Box<dyn Error>> {
+        fixture_bytes(self.tag, "j2k")
+    }
+
+    fn reference(&self) -> Result<Vec<u8>, Box<dyn Error>> {
+        fixture_bytes(self.tag, "raw")
+    }
+}
+
+fn fixture_bytes(tag: &str, extension: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let name = if extension == "raw" {
+        format!("{tag}_openjpeg.raw")
+    } else {
+        format!("{tag}.j2k")
+    };
+    Ok(std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(name),
+    )?)
+}
+
+/// Decode a matrix case through the general `.91` adapter into a fresh
+/// buffer pre-filled with 0xA5.
+fn decode_matrix_case(case: &MatrixCase) -> Result<Vec<u8>, Box<dyn Error>> {
+    let desc = case.desc()?;
+    let mut out = vec![0xa5; desc.output_len()];
+    Jpeg2000Decoder::general().decode(&case.codestream()?, &desc, &mut out)?;
+    Ok(out)
+}
+
+/// The exact (samples, differing, max abs diff, signed sum) of an actual
+/// decode against its tracked reference, plus the hex SHA-256 of the actual
+/// bytes, in the style of the recorded `.203` and `.91` pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MatrixPin {
+    samples: u64,
+    differing: u64,
+    max_abs_diff: u64,
+    signed_sum: i64,
+    digest: String,
+}
+
+fn measure_pinned(case: &MatrixCase, actual: &[u8]) -> Result<MatrixPin, Box<dyn Error>> {
+    let expected = case.reference()?;
+    if actual.len() != expected.len() {
+        return Err("actual and reference lengths differ".into());
+    }
+    let mut pin = MatrixPin {
+        samples: 0,
+        differing: 0,
+        max_abs_diff: 0,
+        signed_sum: 0,
+        digest: String::new(),
+    };
+    if case.bits_allocated == 8 {
+        pin.samples = u64::try_from(actual.len())?;
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            let difference = u64::from(a.abs_diff(*e));
+            pin.differing += u64::from(difference != 0);
+            pin.max_abs_diff = pin.max_abs_diff.max(difference);
+            let (a, e) = if case.signed {
+                (i64::from(*a as i8), i64::from(*e as i8))
+            } else {
+                (i64::from(*a), i64::from(*e))
+            };
+            pin.signed_sum += a - e;
+        }
+    } else {
+        pin.samples = u64::try_from(actual.len() / 2)?;
+        for (a, e) in actual.chunks_exact(2).zip(expected.chunks_exact(2)) {
+            let (a, e) = if case.signed {
+                (
+                    i64::from(i16::from_le_bytes(<[u8; 2]>::try_from(a)?)),
+                    i64::from(i16::from_le_bytes(<[u8; 2]>::try_from(e)?)),
+                )
+            } else {
+                (
+                    i64::from(u16::from_le_bytes(<[u8; 2]>::try_from(a)?)),
+                    i64::from(u16::from_le_bytes(<[u8; 2]>::try_from(e)?)),
+                )
+            };
+            let difference = a.abs_diff(e);
+            pin.differing += u64::from(difference != 0);
+            pin.max_abs_diff = pin.max_abs_diff.max(difference);
+            pin.signed_sum += a - e;
+        }
+    }
+    pin.digest = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(actual)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    Ok(pin)
+}
+
+fn assert_pins_to(case: &MatrixCase, expected: MatrixPin) -> Result<(), Box<dyn Error>> {
+    let pin = measure_pinned(case, &decode_matrix_case(case)?)?;
+    assert_eq!(pin, expected, "case {}", case.tag);
+    Ok(())
+}
+
+fn assert_decodes_to_reference(case: &MatrixCase) -> Result<(), Box<dyn Error>> {
+    let out = decode_matrix_case(case)?;
+    assert_eq!(
+        out.as_slice(),
+        case.reference()?.as_slice(),
+        "case {}",
+        case.tag
+    );
+    Ok(())
+}
+
+const fn mono_case(tag: &'static str, bits_stored: u16, signed: bool) -> MatrixCase {
+    MatrixCase {
+        tag,
+        rows: 64,
+        columns: 64,
+        bits_allocated: 16,
+        bits_stored,
+        signed,
+        colour: false,
+        photometric: "MONOCHROME2",
+    }
+}
+
+const fn colour_case(
+    tag: &'static str,
+    bits_stored: u16,
+    signed: bool,
+    photometric: &'static str,
+) -> MatrixCase {
+    MatrixCase {
+        tag,
+        rows: 64,
+        columns: 64,
+        bits_allocated: 16,
+        bits_stored,
+        signed,
+        colour: true,
+        photometric,
+    }
+}
+
+fn eight_bit_case(tag: &'static str, colour: bool, photometric: &'static str) -> MatrixCase {
+    MatrixCase {
+        tag,
+        rows: 64,
+        columns: 64,
+        bits_allocated: 8,
+        bits_stored: 8,
+        signed: false,
+        colour,
+        photometric,
+    }
+}
+
+/// AC3: every truncated matrix codestream decodes through the adapter with
+/// zero differing samples against its tracked OpenJPEG 2.5.4 reference,
+/// byte for byte (T.800 E-6 per coefficient).
+#[test]
+fn f270_truncated_matrix_decodes_to_the_tracked_reference() -> TestResult {
+    for case in [
+        eight_bit_case("m8_n1_r8", false, "MONOCHROME2"),
+        eight_bit_case("m8_n1_r4", false, "MONOCHROME2"),
+        mono_case("m12_n1_r8", 12, false),
+        mono_case("m12_n1_r4", 12, false),
+        mono_case("m16_n1_r8", 16, false),
+        mono_case("m16_n1_r4", 16, false),
+        eight_bit_case("c8_n1_r8", true, "YBR_ICT"),
+        eight_bit_case("c8_n1_r4", true, "YBR_ICT"),
+        colour_case("c12_n1_r8", 12, false, "YBR_ICT"),
+        colour_case("c12_n1_r4", 12, false, "YBR_ICT"),
+        colour_case("c16_n1_r8", 16, false, "YBR_ICT"),
+        colour_case("c16_n1_r4", 16, false, "YBR_ICT"),
+        colour_case("c16_n1_mct0_r8", 16, false, "RGB"),
+        mono_case("rev16_n1_r8", 16, false),
+    ] {
+        assert_decodes_to_reference(&case)?;
+    }
+    Ok(())
+}
+
+/// AC5: the truncated reversible codestream matches OpenJPEG exactly and the
+/// untruncated one is byte-exact before and after the E-8 fix
+/// (T.800 E.1.2.2, E-7, E-8).
+#[test]
+fn f270_reversible_truncation_matches_openjpeg_exactly() -> TestResult {
+    assert_decodes_to_reference(&mono_case("rev16_n1_r8", 16, false))?;
+    assert_decodes_to_reference(&mono_case("rev16_n1_full", 16, false))?;
+    Ok(())
+}
+
+/// AC6: the unsigned stored-range clamp. Both frames decode where the
+/// unpatched decoder refused with UnsupportedPixelFormat, and the clamped
+/// bytes equal OpenJPEG's byte for byte.
+#[test]
+fn f270_unsigned_clamp_decodes_to_the_openjpeg_bytes() -> TestResult {
+    // m8_n1_r8 matches OpenJPEG byte for byte, clamped at the stored range.
+    assert_decodes_to_reference(&eight_bit_case("m8_n1_r8", false, "MONOCHROME2"))?;
+    // m16_n2_r8 clamps the same way and carries the one-code float residual
+    // its untruncated sibling m16_n2_full measures at 6 samples, so its
+    // post-fix comparison is pinned, not assumed byte-exact. Proposed pin,
+    // pending the coordinator ruling.
+    assert_pins_to(
+        &mono_case("m16_n2_r8", 16, false),
+        MatrixPin {
+            samples: 4096,
+            differing: 12,
+            max_abs_diff: 1,
+            signed_sum: 4,
+            digest: "08dcd4eb557385efdbc9d53bb441ca60b214521bcd311b7ccde16c92b34b615a".to_owned(),
+        },
+    )?;
+    Ok(())
+}
+
+/// AC15: the signed stored-range clamp on the monochrome and colour paths.
+/// `ct12_n1_r8` and `sc16_n1_r8` equal OpenJPEG byte for byte; the two
+/// four-level cases pin their exact triples.
+#[test]
+fn f270_signed_clamp_decodes_to_the_openjpeg_bytes() -> TestResult {
+    assert_decodes_to_reference(&mono_case("ct12_n1_r8", 12, true))?;
+    assert_decodes_to_reference(&colour_case("sc16_n1_r8", 16, true, "YBR_ICT"))?;
+    assert_pins_to(
+        &mono_case("ct12_n4_r30", 12, true),
+        MatrixPin {
+            samples: 4096,
+            differing: 47,
+            max_abs_diff: 1,
+            signed_sum: 19,
+            digest: "465792b2b7dedc1c2b57288eec0b5eff4252cb16aa54290730c7de0e5a600038".to_owned(),
+        },
+    )?;
+    assert_pins_to(
+        &mono_case("ct16_n4_r30", 16, true),
+        MatrixPin {
+            samples: 4096,
+            differing: 905,
+            max_abs_diff: 2,
+            signed_sum: 34,
+            digest: "4e8e45a3021081532247e0bcdd00edea451bc3227c0897d65fa0b76b16b3351e".to_owned(),
+        },
+    )?;
+    Ok(())
+}
+
+/// AC4: the two scalar-derived rewrites decode through the E-5 expansion
+/// where the unpatched decoder refused the five-level one with the
+/// pass-count error, and pin their exact triples (T.800 E-5, Table F.1).
+#[test]
+fn f270_scalar_derived_rewrites_decode_within_their_pinned_bound() -> TestResult {
+    assert_pins_to(
+        &mono_case("style1_n2_r8", 16, false),
+        MatrixPin {
+            samples: 4096,
+            differing: 16,
+            max_abs_diff: 1,
+            signed_sum: 6,
+            digest: "3774fd5dac3678ae61df48c69eaae6ae9f86e65fbfab03b88b18dfb79fc0ddda".to_owned(),
+        },
+    )?;
+    assert_pins_to(
+        &mono_case("style1_n6_full", 16, false),
+        MatrixPin {
+            samples: 4096,
+            differing: 714,
+            max_abs_diff: 1,
+            signed_sum: 394,
+            digest: "29637bee4b986b1d23cb8c70038b5fc87d83e2985be8a3def7d66653223df346".to_owned(),
+        },
+    )?;
+    Ok(())
+}
+
+/// AC16: the eight odd-origin codestreams decode through the adapter, where
+/// the unpatched decoder refused all eight. The five reversible rows match
+/// OpenJPEG exactly in integers; the three irreversible rows pin their
+/// exact triples.
+#[test]
+fn f270_odd_origins_decode_through_the_adapter() -> TestResult {
+    for case in [
+        MatrixCase {
+            rows: 64,
+            columns: 64,
+            bits_stored: 16,
+            ..mono_case("odd_rev_n3", 16, false)
+        },
+        MatrixCase {
+            rows: 64,
+            columns: 64,
+            bits_stored: 16,
+            ..mono_case("tileodd_rev_n3", 16, false)
+        },
+        MatrixCase {
+            rows: 63,
+            columns: 65,
+            ..mono_case("odd65_rev_n3", 16, false)
+        },
+        MatrixCase {
+            rows: 64,
+            columns: 64,
+            bits_stored: 16,
+            ..mono_case("odd_rev_n3_d32", 16, false)
+        },
+        MatrixCase {
+            rows: 64,
+            columns: 64,
+            bits_stored: 16,
+            ..mono_case("mtile_rev_n3", 16, false)
+        },
+    ] {
+        assert_decodes_to_reference(&case)?;
+    }
+    assert_pins_to(
+        &mono_case("odd_irv_n3", 16, false),
+        MatrixPin {
+            samples: 4096,
+            differing: 18,
+            max_abs_diff: 1,
+            signed_sum: 4,
+            digest: "276319d2010c320c3594301a9361babcd89afc99e4abf2332b1db3c4477fd5d8".to_owned(),
+        },
+    )?;
+    assert_pins_to(
+        &mono_case("odd_irv_n3_d32", 16, false),
+        MatrixPin {
+            samples: 4096,
+            differing: 10,
+            max_abs_diff: 1,
+            signed_sum: 2,
+            digest: "415e71cfbf0a79bba3a3c195e24e19a61b7bea34578cd379cf0663d34055b2b3".to_owned(),
+        },
+    )?;
+    // The structural one-level case reconstructs exactly, matching OpenJPEG
+    // byte for byte, stronger than its planned pinned-triple row.
+    assert_decodes_to_reference(&mono_case("odd_irv_n1_r8", 16, false))?;
+    Ok(())
+}
+
+/// AC17 under option (a): the three synthesized-marker reproducer
+/// codestreams decode through the adapter where the unpatched decoder
+/// refused them all on code-block 9, and pin their exact triples
+/// (T.800 D.4.1, C.3.4).
+#[test]
+fn f270_marker_reproducer_codestreams_decode() -> TestResult {
+    assert_pins_to(
+        &mono_case("ct16c32_n4_r30", 16, true),
+        MatrixPin {
+            samples: 4096,
+            differing: 929,
+            max_abs_diff: 3,
+            signed_sum: 32,
+            digest: "c1327b620926756e34dfa102b721c6ed2150308ec3c11fd5dac4ba3f95a58f21".to_owned(),
+        },
+    )?;
+    assert_pins_to(
+        &mono_case("ct16c32_n4_r20", 16, true),
+        MatrixPin {
+            samples: 4096,
+            differing: 953,
+            max_abs_diff: 3,
+            signed_sum: 26,
+            digest: "4917fdba9b6f578da2985361126496fffd183eba99bf4191cbb1430598e72b5a".to_owned(),
+        },
+    )?;
+    assert_pins_to(
+        &mono_case("ct16c32u_n4_r30", 16, false),
+        MatrixPin {
+            samples: 4096,
+            differing: 929,
+            max_abs_diff: 3,
+            signed_sum: 32,
+            digest: "b02d8d348a8e18a786533549fcf9beff47d1dcf7da211c8ebf27fa90df88348a".to_owned(),
+        },
+    )?;
+    Ok(())
+}
+
+/// The exact-integer class discriminator: a full-colour no-DWT MCT 1
+/// codestream's zero-level bands hold fractional ICT outputs (T.800 G.3), so
+/// they take r = 1/2 and match OpenJPEG, where the wrong class produced
+/// 6,563 differing samples at max 2. Proposed pin, pending the coordinator
+/// ruling.
+#[test]
+fn f270_colour_ict_zero_level_is_not_the_exact_integer_class() -> TestResult {
+    assert_pins_to(
+        &colour_case("c16_n1_full", 16, false, "YBR_ICT"),
+        MatrixPin {
+            samples: 12288,
+            differing: 1,
+            max_abs_diff: 1,
+            signed_sum: -1,
+            digest: "ce0753cd1ce9144658abc03d8c73e13424d28c1acf483ac46aa61bb0ed20854a".to_owned(),
+        },
+    )?;
+    Ok(())
+}
+
+/// The decomposition-field boundary through the public adapter, D1 of
+/// the pass-2 checkpoint: T.800 (06/2019) Table A.15 bounds the SPcod
+/// decomposition-level field at 32, so 33, 64 and 255 refuse with a
+/// named field error before any geometry, while the legal maximum of 32
+/// returns a defined result rather than trapping. On wasm32 the former
+/// unchecked `1usize << k` trapped already at 32, so these controls
+/// pair with the Node replay of the same construction. The edited
+/// streams are robustness inputs built from the tracked reversible
+/// fixture by rewriting only the COD field and a matching style-0 QCD;
+/// no successful decode of their retained packet bodies is claimed.
+/// Every refusal leaves the sentinel caller buffer untouched and a
+/// valid decode into that same buffer succeeds exactly.
+#[test]
+fn f270_decomposition_field_levels_refuse_without_trapping() -> TestResult {
+    let desc = frame(64, 64, 16, 16, PixelRepresentation::Unsigned, "MONOCHROME2")?;
+    let valid = fixture_bytes("rev16_n1_full", "j2k")?;
+    let expected = fixture_bytes("rev16_n1_full", "raw")?;
+    for levels in [32_u8, 33, 64, 255] {
+        let edited = decomposition_field_control(&valid, levels)?;
+        let mut out = vec![0xa5; desc.output_len()];
+        let result = Jpeg2000Decoder::lossless_only().decode(&edited, &desc, &mut out);
+        assert!(
+            result.is_err(),
+            "level {levels} must not decode the retained bodies"
+        );
+        assert!(
+            out.iter().all(|byte| *byte == 0xa5),
+            "level {levels} wrote output"
+        );
+        Jpeg2000Decoder::lossless_only().decode(&valid, &desc, &mut out)?;
+        assert_eq!(out, expected, "the valid retry after level {levels}");
+    }
+    Ok(())
+}
+
+/// Build one robustness input: the tracked reversible fixture with only
+/// its COD decomposition-level field set to `levels` and its QCD
+/// replaced by the matching `3 * levels + 1` style-0 entries at
+/// exponent 16 with guard 2, so the field value alone reaches the
+/// geometry and the level bound is what the decode sees.
+fn decomposition_field_control(valid: &[u8], levels: u8) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut edited = valid.to_vec();
+    let cod = edited
+        .windows(2)
+        .position(|window| window == [0xFF, 0x52])
+        .ok_or("the fixture has no COD marker")?;
+    *edited
+        .get_mut(cod + 9)
+        .ok_or("the fixture's COD marker is truncated")? = levels;
+    let qcd = edited
+        .windows(2)
+        .position(|window| window == [0xFF, 0x5C])
+        .ok_or("the fixture has no QCD marker")?;
+    let old_length = usize::from(u16::from_be_bytes(<[u8; 2]>::try_from(
+        edited
+            .get(qcd + 2..qcd + 4)
+            .ok_or("the fixture's QCD marker is truncated")?,
+    )?));
+    let entries = 3 * usize::from(levels) + 1;
+    let length = u16::try_from(3 + entries).map_err(|_| "crafted QCD length overflow")?;
+    let mut replacement = vec![0xFF, 0x5C];
+    replacement.extend_from_slice(&length.to_be_bytes());
+    replacement.push(2 << 5);
+    replacement.extend(vec![16 << 3; entries]);
+    let end = qcd
+        .checked_add(2)
+        .and_then(|start| start.checked_add(old_length))
+        .filter(|&end| end <= edited.len())
+        .ok_or("the fixture's QCD marker exceeds the codestream")?;
+    edited.splice(qcd..end, replacement);
+    Ok(edited)
+}
+
+/// AC10: the named default-precinct refusal is atomic, and a matrix
+/// codestream cut short refuses with the caller buffer untouched.
+#[test]
+fn f270_refusals_stay_atomic_on_the_matrix_rows() -> TestResult {
+    let prec = mono_case("prec_rev_n3", 16, false);
+    let desc = prec.desc()?;
+    let mut out = vec![0xa5; desc.output_len()];
+    assert_eq!(
+        Jpeg2000Decoder::general().decode(&prec.codestream()?, &desc, &mut out),
+        Err(CodecError::DecoderFailure)
+    );
+    assert!(out.iter().all(|byte| *byte == 0xa5));
+
+    let truncated = mono_case("m16_n1_r8", 16, false);
+    let desc = truncated.desc()?;
+    let codestream = truncated.codestream()?;
+    let cut = codestream
+        .get(..codestream.len() / 2)
+        .ok_or("the truncation control's codestream is shorter than its half")?;
+    let mut out = vec![0xa5; desc.output_len()];
+    assert!(
+        Jpeg2000Decoder::general()
+            .decode(cut, &desc, &mut out)
+            .is_err()
+    );
+    assert!(out.iter().all(|byte| *byte == 0xa5));
+    Ok(())
+}
+
+// ── F-270 supplemental zero-domain and coefficient-domain controls ───────────
+//
+// These sit outside the fixed 42-case matrix and change none of its counts
+// or pins. The codestream fixtures are generated and digested by
+// `generate_jpeg2000_zero_domain.py` beside them.
+
+/// The qualified one-pixel odd-origin constants decode exactly through
+/// the adapter. Each sole tile spans [65, 66) on both axes with two
+/// decompositions, so B-14's reduced domains at resolutions 0 and 1 are
+/// the empty intervals [17, 17) and [33, 33): per B-16's piecewise zero
+/// case those resolutions carry no precincts and no packets, and the
+/// reader must skip them before touching any packet byte. T.800 B-14,
+/// B-16, B.6.
+#[test]
+fn f270_one_pixel_odd_origin_tiles_decode_to_the_known_constants() -> TestResult {
+    let desc = frame(1, 1, 16, 16, PixelRepresentation::Unsigned, "MONOCHROME2")?;
+    for (tag, expected) in [
+        ("one_pixel_odd_32769", 32769_u16),
+        ("one_pixel_odd_40000", 40000),
+        ("one_pixel_odd_48064", 48064),
+    ] {
+        let source = fixture_bytes(tag, "j2k")?;
+        let reference = fixture_bytes(tag, "raw")?;
+        let mut out = vec![0xa5; desc.output_len()];
+        Jpeg2000Decoder::lossless_only().decode(&source, &desc, &mut out)?;
+        assert_eq!(out, reference, "{tag} differs from its OpenJPEG reference");
+        assert_eq!(
+            first_le_word(&out)?,
+            expected,
+            "{tag} known stored constant"
+        );
+    }
+    Ok(())
+}
+
+/// The x-only and y-only zero-reduced-axis controls: a true one-pixel
+/// tile whose B-14 reduced domain is empty on one axis and nonempty on
+/// the other at resolutions 0 and 1. Per B-16's piecewise zero case the
+/// resolution has no precincts when either axis is empty, so an
+/// implementation that skips a resolution only when both axes are empty
+/// consumes headers that do not exist and misparses the sole real
+/// packet. T.800 B-14, B-16.
+#[test]
+fn f270_single_zero_axis_tiles_decode_to_the_known_constant() -> TestResult {
+    let desc = frame(1, 1, 16, 16, PixelRepresentation::Unsigned, "MONOCHROME2")?;
+    for tag in ["axis_x_only_32769", "axis_y_only_32769"] {
+        let source = fixture_bytes(tag, "j2k")?;
+        let reference = fixture_bytes(tag, "raw")?;
+        let mut out = vec![0xa5; desc.output_len()];
+        Jpeg2000Decoder::lossless_only().decode(&source, &desc, &mut out)?;
+        assert_eq!(out, reference, "{tag} differs from its OpenJPEG reference");
+        assert_eq!(first_le_word(&out)?, 32769, "{tag} known stored constant");
+    }
+    Ok(())
+}
+
+/// The even-origin one-pixel positive control: the tile [64, 65) on
+/// both axes has a nonempty reduced domain at every resolution, so
+/// every resolution's packet header is required even where its B-15
+/// high bands are empty (B.6 with B.9), and the B-16 skip must consume
+/// nothing here. This control does not discriminate the forbidden
+/// shortcut that skips resolutions whose bands are all empty: the tile
+/// carries no high-band data, so that shortcut's decode stays exact on
+/// it. The varied one-by-two fixture in the next test is the
+/// discriminator for that shortcut. T.800 B-14, B-15, B.6, B.9.
+#[test]
+fn f270_even_origin_one_pixel_tile_consumes_every_resolution_header() -> TestResult {
+    let desc = frame(1, 1, 16, 16, PixelRepresentation::Unsigned, "MONOCHROME2")?;
+    let source = fixture_bytes("even_origin_one_pixel_32769", "j2k")?;
+    let reference = fixture_bytes("even_origin_one_pixel_32769", "raw")?;
+    let mut out = vec![0xa5; desc.output_len()];
+    Jpeg2000Decoder::lossless_only().decode(&source, &desc, &mut out)?;
+    assert_eq!(out, reference);
+    assert_eq!(first_le_word(&out)?, 32769);
+    Ok(())
+}
+
+/// The skip-empty-bands discriminator with surviving detail content:
+/// the even-origin one-by-two tile [64, 65) x [64, 66) has a nonempty
+/// reduced domain at every resolution, resolution 1's B-15 bands are
+/// all zero-size (HL_2 [16, 16) x [16, 17), LH_2 [16, 17) x [16, 16),
+/// HH_2 [16, 16) x [16, 16)), and resolution 2 carries the nonempty
+/// LH_1 [32, 33) x [32, 33) with a nonzero coefficient. A shortcut
+/// that skips a resolution whose bands are all empty drops resolution
+/// 1's required header and reads resolution 2's packet in its place,
+/// losing LH_1 and decoding wrong. The varied source is the checkpoint
+/// formula so the lost coefficient is observable. T.800 B-14, B-15,
+/// B.6, B.9.
+#[test]
+fn f270_even_origin_one_by_two_tile_keeps_empty_precinct_headers() -> TestResult {
+    let desc = frame(2, 1, 16, 16, PixelRepresentation::Unsigned, "MONOCHROME2")?;
+    let source = fixture_bytes("even_origin_1x2_varied", "j2k")?;
+    let reference = fixture_bytes("even_origin_1x2_varied", "raw")?;
+    let mut out = vec![0xa5; desc.output_len()];
+    Jpeg2000Decoder::lossless_only().decode(&source, &desc, &mut out)?;
+    assert_eq!(out, reference);
+    Ok(())
+}
+
+/// AC10 extension, the coefficient-domain amendment: a positive-pass QCD
+/// whose guard bits and exponents declare more than 31 magnitude
+/// bit-planes is a supported-field representation the decoder refuses,
+/// not a valid decode. The adapter returns `DecoderFailure`, the
+/// sentinel caller buffer stays untouched, and a subsequent valid
+/// decode into the same buffer succeeds exactly. A caught panic is a
+/// failing outcome of this test, not a refusal. T.800 E-1's
+/// `M_b = G + eps_b - 1` against the `u32` magnitude and `i32`
+/// reconstruction representation.
+#[test]
+fn f270_oversized_positive_pass_qcd_refuses_atomically_and_retries() -> TestResult {
+    let desc = frame(71, 71, 16, 16, PixelRepresentation::Unsigned, "MONOCHROME2")?;
+    let edited = fixture_bytes("coefficient_domain_71_oversized_qcd", "j2k")?;
+    let valid = fixture_bytes("coefficient_domain_71", "j2k")?;
+    let expected = fixture_bytes("coefficient_domain_71", "raw")?;
+    let mut out = vec![0xa5; desc.output_len()];
+    assert_eq!(
+        Jpeg2000Decoder::lossless_only().decode(&edited, &desc, &mut out),
+        Err(CodecError::DecoderFailure),
+        "an oversized positive-pass budget must refuse, not panic or decode"
+    );
+    assert!(out.iter().all(|byte| *byte == 0xa5));
+    Jpeg2000Decoder::lossless_only().decode(&valid, &desc, &mut out)?;
+    assert_eq!(out, expected, "the valid retry must decode exactly");
+    Ok(())
 }

@@ -56,7 +56,8 @@ fn reflect(i: isize, n: usize) -> usize {
 
 /// Apply `num_levels` of the inverse 9/7 DWT to a row-major Mallat-layout buffer
 /// in-place.  After the call, `samples[y * width + x]` holds the reconstructed
-/// (still DC-shifted, pre-rounding) coefficient for pixel `(x, y)`.
+/// (still DC-shifted, pre-rounding) coefficient for pixel `(x, y)`. The
+/// tile-component origin is zero.
 ///
 /// # Errors
 /// Returns an error when `samples.len() != width × height`.
@@ -65,6 +66,22 @@ pub fn inverse_dwt_9_7(
     width: usize,
     height: usize,
     num_levels: u8,
+) -> Result<()> {
+    inverse_dwt_9_7_at(samples, width, height, num_levels, 0, 0)
+}
+
+/// Apply `num_levels` of the inverse 9/7 DWT over the tile-component spanning
+/// `[tc_x0, tc_x0 + width) × [tc_y0, tc_y0 + height)` on the reference grid.
+///
+/// # Errors
+/// Returns an error when `samples.len() != width × height`.
+pub fn inverse_dwt_9_7_at(
+    samples: &mut [f32],
+    width: usize,
+    height: usize,
+    num_levels: u8,
+    tc_x0: usize,
+    tc_y0: usize,
 ) -> Result<()> {
     if samples.len() != width * height {
         bail!(
@@ -75,15 +92,18 @@ pub fn inverse_dwt_9_7(
         );
     }
     for lvl in (1..=u32::from(num_levels)).rev() {
-        let cur_w = ceil_div_pow2(width, lvl - 1);
-        let cur_h = ceil_div_pow2(height, lvl - 1);
-        synth_2d_9_7(samples, width, cur_w, cur_h);
+        let n_x = b14_span(tc_x0, width, lvl - 1);
+        let n_y = b14_span(tc_y0, height, lvl - 1);
+        let i0_x = ceil_div_pow2(tc_x0, lvl - 1) % 2;
+        let i0_y = ceil_div_pow2(tc_y0, lvl - 1) % 2;
+        synth_2d_9_7_at(samples, width, n_x, n_y, i0_x, i0_y);
     }
     Ok(())
 }
 
 /// Apply `num_levels` of the forward 9/7 DWT to a row-major buffer in-place,
 /// producing the Mallat coefficient layout consumed by [`inverse_dwt_9_7`].
+/// The tile-component origin is zero.
 ///
 /// # Errors
 /// Returns an error when `samples.len() != width × height`.
@@ -92,6 +112,22 @@ pub fn forward_dwt_9_7(
     width: usize,
     height: usize,
     num_levels: u8,
+) -> Result<()> {
+    forward_dwt_9_7_at(samples, width, height, num_levels, 0, 0)
+}
+
+/// Apply `num_levels` of the forward 9/7 DWT over the tile-component spanning
+/// `[tc_x0, tc_x0 + width) × [tc_y0, tc_y0 + height)` on the reference grid.
+///
+/// # Errors
+/// Returns an error when `samples.len() != width × height`.
+pub fn forward_dwt_9_7_at(
+    samples: &mut [f32],
+    width: usize,
+    height: usize,
+    num_levels: u8,
+    tc_x0: usize,
+    tc_y0: usize,
 ) -> Result<()> {
     if samples.len() != width * height {
         bail!(
@@ -102,156 +138,198 @@ pub fn forward_dwt_9_7(
         );
     }
     for lvl in 1..=u32::from(num_levels) {
-        let cur_w = ceil_div_pow2(width, lvl - 1);
-        let cur_h = ceil_div_pow2(height, lvl - 1);
-        analyse_2d_9_7(samples, width, cur_w, cur_h);
+        let n_x = b14_span(tc_x0, width, lvl - 1);
+        let n_y = b14_span(tc_y0, height, lvl - 1);
+        let i0_x = ceil_div_pow2(tc_x0, lvl - 1) % 2;
+        let i0_y = ceil_div_pow2(tc_y0, lvl - 1) % 2;
+        analyse_2d_9_7_at(samples, width, n_x, n_y, i0_x, i0_y);
     }
     Ok(())
 }
 
+/// B-14's reduced-resolution domain width of a tile-component spanning
+/// `[tc0, tc0 + size)` at exponent `k`:
+/// `ceil((tc0 + size)/2^k) - ceil(tc0/2^k)`.
+#[inline]
+fn b14_span(tc0: usize, size: usize, k: u32) -> usize {
+    let x1 = tc0.saturating_add(size);
+    ceil_div_pow2(x1, k) - ceil_div_pow2(tc0, k)
+}
+
+/// The number of true-even coordinates in a signal of length `n` starting at
+/// true-coordinate parity `i0`: the lows of the level rectangle.
+#[inline]
+fn low_count(n: usize, i0: usize) -> usize {
+    if i0 == 0 {
+        n.div_ceil(2)
+    } else {
+        n / 2
+    }
+}
+
 // ── 2-D per-level passes ──────────────────────────────────────────────────────
 
-/// One synthesis level on the `[0..cur_h, 0..cur_w]` rectangle: rows first
-/// (interleave [low|high] halves → inverse 1-D), then columns — the exact
-/// inverse of [`analyse_2d_9_7`].
-fn synth_2d_9_7(samples: &mut [f32], stride: usize, cur_w: usize, cur_h: usize) {
-    let sn_x = cur_w.div_ceil(2);
-    let sn_y = cur_h.div_ceil(2);
-    let mut buf = vec![0f32; cur_w.max(cur_h)];
+/// One synthesis level on the `[0..n_y, 0..n_x]` rectangle, whose
+/// true-coordinate start parities are `i0_x` and `i0_y`: rows first
+/// (interleave lows and highs to their true-coordinate parities → inverse
+/// 1-D), then columns.
+fn synth_2d_9_7_at(samples: &mut [f32], stride: usize, n_x: usize, n_y: usize, i0_x: usize, i0_y: usize) {
+    let sn_x = low_count(n_x, i0_x);
+    let sn_y = low_count(n_y, i0_y);
+    let mut buf = vec![0f32; n_x.max(n_y)];
 
     // Horizontal pass.
-    for y in 0..cur_h {
-        let row = &samples[y * stride..y * stride + cur_w];
-        interleave(row, sn_x, &mut buf[..cur_w]);
-        idwt_1d_9_7(&mut buf[..cur_w]);
-        samples[y * stride..y * stride + cur_w].copy_from_slice(&buf[..cur_w]);
+    for y in 0..n_y {
+        let row = &samples[y * stride..y * stride + n_x];
+        interleave_at(row, sn_x, i0_x, &mut buf[..n_x]);
+        idwt_1d_9_7_at(&mut buf[..n_x], i0_x);
+        samples[y * stride..y * stride + n_x].copy_from_slice(&buf[..n_x]);
     }
 
     // Vertical pass.
-    let mut col = vec![0f32; cur_h];
-    for x in 0..cur_w {
-        for y in 0..cur_h {
+    let mut col = vec![0f32; n_y];
+    for x in 0..n_x {
+        for y in 0..n_y {
             col[y] = samples[y * stride + x];
         }
-        interleave(&col, sn_y, &mut buf[..cur_h]);
-        idwt_1d_9_7(&mut buf[..cur_h]);
-        for y in 0..cur_h {
+        interleave_at(&col, sn_y, i0_y, &mut buf[..n_y]);
+        idwt_1d_9_7_at(&mut buf[..n_y], i0_y);
+        for y in 0..n_y {
             samples[y * stride + x] = buf[y];
         }
     }
 }
 
-/// One analysis level on the `[0..cur_h, 0..cur_w]` rectangle: columns first,
-/// then rows, de-interleaving the lifted output into [low|high] halves.
-fn analyse_2d_9_7(samples: &mut [f32], stride: usize, cur_w: usize, cur_h: usize) {
-    let sn_x = cur_w.div_ceil(2);
-    let sn_y = cur_h.div_ceil(2);
-    let mut buf = vec![0f32; cur_w.max(cur_h)];
+/// One analysis level on the `[0..n_y, 0..n_x]` rectangle: columns first,
+/// then rows, de-interleaving the lifted output into [low | high] halves.
+fn analyse_2d_9_7_at(samples: &mut [f32], stride: usize, n_x: usize, n_y: usize, i0_x: usize, i0_y: usize) {
+    let sn_x = low_count(n_x, i0_x);
+    let sn_y = low_count(n_y, i0_y);
+    let mut buf = vec![0f32; n_x.max(n_y)];
 
     // Vertical pass.
-    let mut col = vec![0f32; cur_h];
-    for x in 0..cur_w {
-        for y in 0..cur_h {
+    let mut col = vec![0f32; n_y];
+    for x in 0..n_x {
+        for y in 0..n_y {
             col[y] = samples[y * stride + x];
         }
-        fdwt_1d_9_7(&mut col);
-        deinterleave(&col, sn_y, &mut buf[..cur_h]);
-        for y in 0..cur_h {
+        fdwt_1d_9_7_at(&mut col, i0_y);
+        deinterleave_at(&col, sn_y, i0_y, &mut buf[..n_y]);
+        for y in 0..n_y {
             samples[y * stride + x] = buf[y];
         }
     }
 
     // Horizontal pass.
-    let mut row = vec![0f32; cur_w];
-    for y in 0..cur_h {
-        row.copy_from_slice(&samples[y * stride..y * stride + cur_w]);
-        fdwt_1d_9_7(&mut row);
-        deinterleave(&row, sn_x, &mut buf[..cur_w]);
-        samples[y * stride..y * stride + cur_w].copy_from_slice(&buf[..cur_w]);
+    let mut row = vec![0f32; n_x];
+    for y in 0..n_y {
+        row.copy_from_slice(&samples[y * stride..y * stride + n_x]);
+        fdwt_1d_9_7_at(&mut row, i0_x);
+        deinterleave_at(&row, sn_x, i0_x, &mut buf[..n_x]);
+        samples[y * stride..y * stride + n_x].copy_from_slice(&buf[..n_x]);
     }
 }
 
-/// `[low half | high half] → interleaved (even = low, odd = high)`.
+/// `[low half | high half] → interleaved with the lows at the offsets whose
+/// true coordinate is even, i.e. the offsets congruent to `i0` modulo 2`.
 #[inline]
-fn interleave(halves: &[f32], sn: usize, out: &mut [f32]) {
+fn interleave_at(halves: &[f32], sn: usize, i0: usize, out: &mut [f32]) {
     for (i, &v) in halves[..sn].iter().enumerate() {
-        out[2 * i] = v;
+        out[i0 + 2 * i] = v;
     }
     for (i, &v) in halves[sn..].iter().enumerate() {
-        out[2 * i + 1] = v;
+        out[1 - i0 + 2 * i] = v;
     }
 }
 
-/// `interleaved (even = low, odd = high) → [low half | high half]`.
+/// `interleaved (lows at offsets ≡ i0 mod 2) → [low half | high half]`.
 #[inline]
-fn deinterleave(inter: &[f32], sn: usize, out: &mut [f32]) {
+fn deinterleave_at(inter: &[f32], sn: usize, i0: usize, out: &mut [f32]) {
     for i in 0..sn {
-        out[i] = inter[2 * i];
+        out[i] = inter[i0 + 2 * i];
     }
     for i in 0..inter.len() - sn {
-        out[sn + i] = inter[2 * i + 1];
+        out[sn + i] = inter[1 - i0 + 2 * i];
     }
 }
 
 // ── 1-D lifting kernels ───────────────────────────────────────────────────────
 
-/// 1-D forward 9/7 lifting on an interleaved buffer (even = low, odd = high).
-fn fdwt_1d_9_7(buf: &mut [f32]) {
+/// 1-D forward 9/7 lifting on an interleaved buffer whose signal starts at
+/// true-coordinate parity `i0`: the lows sit at the offsets congruent to `i0`
+/// modulo 2 and the even-coordinate lifting steps apply there (F.3.3).
+fn fdwt_1d_9_7_at(buf: &mut [f32], i0: usize) {
     let n = buf.len();
-    if n <= 1 {
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        // Corrected F.3.6: X(i0) = Y(i0) at an even true coordinate and
+        // X(i0) = Y(i0)/2 at an odd one; the forward doubles at odd i0.
+        if i0 == 1 {
+            buf[0] *= 2.0;
+        }
         return;
     }
     let nb = |buf: &[f32], k: usize| -> f32 {
         buf[reflect(k as isize - 1, n)] + buf[reflect(k as isize + 1, n)]
     };
     // 1. predict α (odd), 2. update β (even), 3. predict γ (odd), 4. update δ (even).
-    for k in (1..n).step_by(2) {
+    for k in (1 - i0..n).step_by(2) {
         buf[k] += ALPHA * nb(buf, k);
     }
-    for k in (0..n).step_by(2) {
+    for k in (i0..n).step_by(2) {
         buf[k] += BETA * nb(buf, k);
     }
-    for k in (1..n).step_by(2) {
+    for k in (1 - i0..n).step_by(2) {
         buf[k] += GAMMA * nb(buf, k);
     }
-    for k in (0..n).step_by(2) {
+    for k in (i0..n).step_by(2) {
         buf[k] += DELTA * nb(buf, k);
     }
     // 5. scale: low ← s/K, high ← d·K.
-    for k in (0..n).step_by(2) {
+    for k in (i0..n).step_by(2) {
         buf[k] /= K;
     }
-    for k in (1..n).step_by(2) {
+    for k in (1 - i0..n).step_by(2) {
         buf[k] *= K;
     }
 }
 
-/// 1-D inverse 9/7 lifting — exact algebraic inverse of [`fdwt_1d_9_7`].
-fn idwt_1d_9_7(buf: &mut [f32]) {
+/// 1-D inverse 9/7 lifting — exact algebraic inverse of [`fdwt_1d_9_7_at`].
+fn idwt_1d_9_7_at(buf: &mut [f32], i0: usize) {
     let n = buf.len();
-    if n <= 1 {
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        // Corrected F.3.6 at a length-one signal: identity at even i0, Y/2 at
+        // odd i0.
+        if i0 == 1 {
+            buf[0] /= 2.0;
+        }
         return;
     }
     let nb = |buf: &[f32], k: usize| -> f32 {
         buf[reflect(k as isize - 1, n)] + buf[reflect(k as isize + 1, n)]
     };
     // Undo scale, then undo δ, γ, β, α in reverse order.
-    for k in (0..n).step_by(2) {
+    for k in (i0..n).step_by(2) {
         buf[k] *= K;
     }
-    for k in (1..n).step_by(2) {
+    for k in (1 - i0..n).step_by(2) {
         buf[k] /= K;
     }
-    for k in (0..n).step_by(2) {
+    for k in (i0..n).step_by(2) {
         buf[k] -= DELTA * nb(buf, k);
     }
-    for k in (1..n).step_by(2) {
+    for k in (1 - i0..n).step_by(2) {
         buf[k] -= GAMMA * nb(buf, k);
     }
-    for k in (0..n).step_by(2) {
+    for k in (i0..n).step_by(2) {
         buf[k] -= BETA * nb(buf, k);
     }
-    for k in (1..n).step_by(2) {
+    for k in (1 - i0..n).step_by(2) {
         buf[k] -= ALPHA * nb(buf, k);
     }
 }
@@ -285,13 +363,78 @@ mod tests {
         for n in [2usize, 3, 4, 5, 8, 9, 16, 17, 31, 64] {
             let signal: Vec<f32> = (0..n).map(|i| ((i * 7 % 13) as f32) - 6.0).collect();
             let mut buf = signal.clone();
-            fdwt_1d_9_7(&mut buf);
-            idwt_1d_9_7(&mut buf);
+            fdwt_1d_9_7_at(&mut buf, 0);
+            idwt_1d_9_7_at(&mut buf, 0);
             assert!(
                 max_abs_err(&buf, &signal) < 1e-3,
                 "9/7 1-D round-trip n={n} err={}",
                 max_abs_err(&buf, &signal)
             );
+        }
+    }
+
+    #[test]
+    fn inverse_dwt_9_7_f7_hand_values_at_mallat_lengths() {
+        // T.800 F-7 with Table F.4's constants, hand-computed in exact
+        // rational arithmetic and re-derived independently at design round 2.
+        // Mallat-order inputs [lows | highs] of width n and height 1.
+        let cases: [(&[f32], &[f32]); 3] = [
+            (&[100.0, 10.0], &[95.0, 105.0]),
+            (
+                &[100.0, 200.0, 10.0],
+                &[83.491_3, 155.0, 206.508_7],
+            ),
+            (
+                &[100.0, 200.0, 10.0, -30.0],
+                &[82.142_2, 147.931_8, 211.428_9, 199.136_4],
+            ),
+        ];
+        for (input, expected) in cases {
+            // One synthesis level over the Mallat-order input, origin zero.
+            let mut buffer = input.to_vec();
+            inverse_dwt_9_7_at(&mut buffer, input.len(), 1, 1, 0, 0)
+                .expect("one level of 9/7 synthesis on a valid geometry");
+            assert!(
+                max_abs_err(&buffer, expected) < 1e-3,
+                "9/7 synthesis of {input:?}: got {buffer:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn idwt_1d_9_7_length_one_per_f36() {
+        // Corrected F.3.6: X = Y at an even true coordinate, Y/2 at an odd one.
+        let mut even = [42.0_f32];
+        idwt_1d_9_7_at(&mut even, 0);
+        assert_eq!(even[0], 42.0);
+        let mut odd = [42.0_f32];
+        idwt_1d_9_7_at(&mut odd, 1);
+        assert_eq!(odd[0], 21.0);
+        let mut forward = [21.0_f32];
+        fdwt_1d_9_7_at(&mut forward, 1);
+        assert_eq!(forward[0], 42.0);
+    }
+
+    #[test]
+    fn dwt_9_7_round_trip_odd_origins() {
+        // The parity-taking 9/7 kernels invert at odd tile-component origins,
+        // including the mixed per-level parity of an origin (3, 2).
+        for (w, h, tc_x0, tc_y0) in
+            [(64usize, 64usize, 1usize, 1usize), (65, 63, 1, 1), (64, 64, 3, 2)]
+        {
+            let orig: Vec<f32> = (0..w * h)
+                .map(|i| ((i * 131 % 251) as f32) - 125.0)
+                .collect();
+            for levels in [1u8, 2] {
+                let mut buf = orig.clone();
+                forward_dwt_9_7_at(&mut buf, w, h, levels, tc_x0, tc_y0).unwrap();
+                inverse_dwt_9_7_at(&mut buf, w, h, levels, tc_x0, tc_y0).unwrap();
+                let err = max_abs_err(&buf, &orig);
+                assert!(
+                    err < 5e-2,
+                    "9/7 round-trip {w}×{h} origin {tc_x0},{tc_y0} L{levels} err={err}"
+                );
+            }
         }
     }
 

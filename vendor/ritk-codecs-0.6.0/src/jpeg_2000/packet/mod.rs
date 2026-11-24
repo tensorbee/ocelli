@@ -57,30 +57,57 @@ pub(crate) struct CblkRef {
     pub(crate) h: usize,
 }
 
-/// Per-band code-block grid dimensions (`ceil(dim / CBLK_SIZE)`).
-pub(crate) fn cblk_grid(band_w: usize, band_h: usize) -> (usize, usize) {
-    (band_w.div_ceil(CBLK_SIZE), band_h.div_ceil(CBLK_SIZE))
+/// The number of B.7 partition cells of `CBLK_SIZE`, anchored at band-domain
+/// zero, that a band domain `[domain_start, domain_start + width)` intersects.
+#[inline]
+fn cells_spanned(domain_start: usize, width: usize) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    (domain_start + width).div_ceil(CBLK_SIZE) - domain_start / CBLK_SIZE
+}
+
+/// Per-band code-block grid dimensions: the B.7 partition cells that
+/// intersect the band's domain.
+pub(crate) fn cblk_grid(band: &Subband) -> (usize, usize) {
+    (
+        cells_spanned(band.domain_x0, band.w),
+        cells_spanned(band.domain_y0, band.h),
+    )
 }
 
 /// Enumerate the code-blocks of one subband in raster order.
+///
+/// B.7 anchors the code-block partition at band-domain zero, so each
+/// code-block is the intersection of the band's B-15 domain with a partition
+/// cell `[m·64, (m+1)·64)` in band coordinates; a domain starting mid-cell
+/// yields a short first block.
 pub(crate) fn band_cblks(band_idx: usize, band: &Subband) -> Vec<CblkRef> {
     if band.w == 0 || band.h == 0 {
         return Vec::new();
     }
-    let (gw, gh) = cblk_grid(band.w, band.h);
+    let (gw, gh) = cblk_grid(band);
+    let first_cell_x = band.domain_x0 / CBLK_SIZE;
+    let first_cell_y = band.domain_y0 / CBLK_SIZE;
     let mut out = Vec::with_capacity(gw * gh);
     for gy in 0..gh {
         for gx in 0..gw {
-            let x0 = gx * CBLK_SIZE;
-            let y0 = gy * CBLK_SIZE;
+            let cell_x0 = (first_cell_x + gx) * CBLK_SIZE;
+            let cell_y0 = (first_cell_y + gy) * CBLK_SIZE;
+            let x0 = cell_x0.saturating_sub(band.domain_x0);
+            let y0 = cell_y0.saturating_sub(band.domain_y0);
+            let x_end = band.domain_x0 + band.w;
+            let y_end = band.domain_y0 + band.h;
+            let x1 = x_end.min(cell_x0 + CBLK_SIZE) - band.domain_x0;
+            let y1 = y_end.min(cell_y0 + CBLK_SIZE) - band.domain_y0;
             out.push(CblkRef {
                 band: band_idx,
                 gx,
                 gy,
                 x0,
                 y0,
-                w: (band.w - x0).min(CBLK_SIZE),
-                h: (band.h - y0).min(CBLK_SIZE),
+                w: x1 - x0,
+                h: y1 - y0,
             });
         }
     }
@@ -99,7 +126,7 @@ pub(crate) fn band_trees(bands: &[Subband]) -> Vec<Option<BandTrees>> {
             if b.w == 0 || b.h == 0 {
                 None
             } else {
-                let (gw, gh) = cblk_grid(b.w, b.h);
+                let (gw, gh) = cblk_grid(b);
                 Some(BandTrees {
                     incl: TagTree::new(gw, gh),
                     msbs: TagTree::new(gw, gh),
