@@ -4245,7 +4245,7 @@ impl RenderGraph {
             .map(|state| state.interpolation)
     }
 
-    /// Upload one complete orthographic plane through the stack texture.
+    /// Upload one orthographic plane through the stack texture.
     ///
     /// `image` is the host reslice. This method does not sample the volume.
     /// Tier C is refused by [`ortho::present_plane`] before a sample is read.

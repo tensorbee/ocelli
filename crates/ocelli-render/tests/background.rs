@@ -187,7 +187,13 @@ fn read_bytes(
 ) -> Vec<[u8; 4]> {
     let rows = usize::try_from(height).unwrap_or(0);
     let cols = usize::try_from(width).unwrap_or(0);
-    let size = 256_u64.saturating_mul(u64::try_from(rows).unwrap_or(0));
+    // The copy alignment is 256 bytes, so the row pitch is the width's four
+    // bytes per pixel rounded up to it, and the readback walks that pitch.
+    let pitch = width
+        .checked_mul(4)
+        .map(|bytes| bytes.next_multiple_of(256))
+        .unwrap_or(0);
+    let size = u64::from(pitch).saturating_mul(u64::try_from(rows).unwrap_or(0));
     let device = context.device();
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("background readback"),
@@ -209,7 +215,7 @@ fn read_bytes(
             buffer: &buffer,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(256),
+                bytes_per_row: Some(pitch),
                 rows_per_image: Some(height),
             },
         },
@@ -238,7 +244,7 @@ fn read_bytes(
     for row in 0..rows {
         for col in 0..cols {
             let start = row
-                .saturating_mul(256)
+                .saturating_mul(usize::try_from(pitch).unwrap_or(0))
                 .saturating_add(col.saturating_mul(4));
             let Some(end) = start.checked_add(4) else {
                 return frame;
@@ -284,8 +290,6 @@ fn mask_draws_byte_zero_at_a_corner_under_the_normal_window() {
     );
     assert!(registered.is_ok());
     let Ok(viewport) = registered else { return };
-    // The series pair reaches the graph before the first show_ortho, so the
-    // upload pre-applies it and the shader never applies it twice.
     // The series pair reaches the graph before the first show_ortho, so the
     // upload pre-applies it and the shader never applies it twice.
     assert!(graph.set_voi(&context, viewport, &chain).is_ok());
@@ -351,6 +355,95 @@ fn mask_draws_byte_zero_at_a_corner_under_the_inverted_window() {
     assert_eq!(
         read_bytes(&context, &texture, 3, 3),
         expected(PRESENT_BYTE_INVERTED)
+    );
+}
+
+/// The plane whose mask rows are unpadded. 256 mask bytes is the copy
+/// alignment, so a 256 wide plane makes `write_presence_mask` take the
+/// branch that uploads the mask buffer directly, and the fixture reaches it.
+fn wide_plane() -> OrthoImage {
+    let mut samples = Vec::new();
+    for texel in 0..512_usize {
+        let absent = texel == 0 || texel == 300;
+        samples.push(if absent {
+            PlaneSample::Absent
+        } else {
+            PlaneSample::Present(STORED_PRESENT)
+        });
+    }
+    OrthoImage {
+        width: 256,
+        height: 2,
+        column_mm: 1.0,
+        row_mm: 1.0,
+        samples,
+    }
+}
+
+/// The 256 by 2 frame the wide fixture must draw, PS3.3 C.7.6.2.1.1 row
+/// major. Texel 0 is row 0 column 0 and texel 300 is row 1 column 44.
+fn wide_expected(absent: &[usize], present: u8) -> Vec<[u8; 4]> {
+    (0..512_usize)
+        .map(|texel| {
+            let byte = if absent.contains(&texel) { 0 } else { present };
+            [byte, byte, byte, 255]
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs a real adapter, run by the gpu gate"]
+fn a_masked_plane_with_unpadded_mask_rows_draws_byte_zero_at_an_absent_texel() {
+    // PS3.3 C.11.2.1.2.1 gives the present byte 170 and PS3.3 C.7.6.3.1.2's
+    // MONOCHROME1 default maps it to 85, while the placeholder's own byte
+    // under invert would be 255. The mask must still read 0 at the absent
+    // texels, here on the unpadded mask rows a 256 wide plane reaches.
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let built = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(built.is_ok());
+    let Ok(mut graph) = built else { return };
+    let chain = chain(true);
+    let (view, texture) = target(context.device(), 256, 2);
+    let registered = graph.register_stored(
+        &context,
+        &adapter,
+        view,
+        256,
+        2,
+        Pass::Stack(StackPass {
+            voi: params(&chain),
+            blend: BlendMode::Composite,
+        }),
+        StoredRoute::PreApplied,
+    );
+    assert!(registered.is_ok());
+    let Ok(viewport) = registered else { return };
+    assert!(graph.set_voi(&context, viewport, &chain).is_ok());
+    assert!(
+        graph
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &wide_plane(),
+                Background::Mask
+            )
+            .is_ok()
+    );
+    assert_eq!(graph.uploads(), 1);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_eq!(
+        read_bytes(&context, &texture, 256, 2),
+        wide_expected(&[0, 300], PRESENT_BYTE_INVERTED)
     );
 }
 
@@ -861,4 +954,88 @@ fn tier_c_mask_follows_the_raster_mapping_under_a_view_with_spacing() {
         .map(|pixel| <[u8; 4]>::try_from(pixel).unwrap_or([0, 0, 0, 0]))
         .collect();
     assert_eq!(frame, spaced(PRESENT_BYTE_INVERTED));
+}
+
+/// The frame the smaller-source fixture must draw. PS3.3 C.7.6.2.1.1 puts
+/// the index on the texel centre, so under the identity view a 3 by 3 plane
+/// on a 6 by 6 canvas sends device column and row to the source texel of the
+/// same number while both are under three and to nothing past it. The
+/// raster draws the margin past the source grid as its opaque black.
+fn smaller_source(present: u8) -> Vec<[u8; 4]> {
+    let rows: [[u8; 6]; 3] = [
+        [0, present, 0, 0, 0, 0],
+        [present, present, present, 0, 0, 0],
+        [0, present, 0, 0, 0, 0],
+    ];
+    let mut frame = Vec::new();
+    for row in rows {
+        for byte in row {
+            frame.push([byte, byte, byte, 255]);
+        }
+    }
+    for _ in 0..18 {
+        frame.push([0, 0, 0, 255]);
+    }
+    frame
+}
+
+#[test]
+fn tier_c_mask_draws_byte_zero_when_the_source_is_smaller_than_the_canvas() {
+    // The source extent and the device extent differ, so the background
+    // pass must carry the plane extent as the source and the canvas extent
+    // as the target of its texel lookup. The inverted window maps the
+    // placeholder's own display value to 255, so a substituted sample would
+    // read 255 at a mapped absent texel and only the mask reads 0.
+    let mut raster = match CpuRaster::open(6.0, 6.0, 1.0) {
+        Ok(raster) => raster,
+        Err(_) => unreachable!("the canvas size is finite and positive"),
+    };
+    let device = raster.device();
+    let length =
+        usize::try_from(device[0]).unwrap_or(0) * usize::try_from(device[1]).unwrap_or(0) * 4;
+    let quality = RasterQuality::Settled {
+        generation: raster.generation(),
+    };
+    let mut out = vec![9_u8; length];
+    let presented = present_cpu_plane(
+        &mut raster,
+        &View::new(),
+        &presentation(false),
+        &plane(),
+        Background::Mask,
+        quality,
+        &mut out,
+    );
+    assert!(presented.is_ok());
+    let frame: Vec<[u8; 4]> = out
+        .chunks_exact(4)
+        .map(|pixel| <[u8; 4]>::try_from(pixel).unwrap_or([0, 0, 0, 0]))
+        .collect();
+    assert_eq!(frame, smaller_source(PRESENT_BYTE_NORMAL));
+
+    // The inverted window again, for the same reason the equal-extent rows
+    // carry it.
+    let mut raster = match CpuRaster::open(6.0, 6.0, 1.0) {
+        Ok(raster) => raster,
+        Err(_) => unreachable!("the canvas size is finite and positive"),
+    };
+    let quality = RasterQuality::Settled {
+        generation: raster.generation(),
+    };
+    let mut out = vec![9_u8; length];
+    let presented = present_cpu_plane(
+        &mut raster,
+        &View::new(),
+        &presentation(true),
+        &plane(),
+        Background::Mask,
+        quality,
+        &mut out,
+    );
+    assert!(presented.is_ok());
+    let frame: Vec<[u8; 4]> = out
+        .chunks_exact(4)
+        .map(|pixel| <[u8; 4]>::try_from(pixel).unwrap_or([0, 0, 0, 0]))
+        .collect();
+    assert_eq!(frame, smaller_source(PRESENT_BYTE_INVERTED));
 }

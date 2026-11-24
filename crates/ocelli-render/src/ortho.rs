@@ -238,9 +238,8 @@ pub fn present_cpu_plane(
     // never reaches the target. The map is the raster's own, built once for
     // the whole pass, not rebuilt per device pixel. Measured in release on
     // the fix round's host, a 512 by 512 plane into a 1024 by 1024 canvas,
-    // `RasterQuality::Interacting`, mean of five draws: before the map was
-    // hoisted, Refuse 48.0 ms and Mask 138.0 ms per draw. After, Refuse
-    // 31.3 ms and Mask 62.9 ms per draw.
+    // `RasterQuality::Interacting`, mean of five draws: Refuse 31.3 ms and
+    // Mask 62.9 ms per draw.
     let map = CpuRaster::source_texel_map(view, source)?;
     let stride = usize::try_from(target[0]).unwrap_or(0);
     let mut row = 0_u32;

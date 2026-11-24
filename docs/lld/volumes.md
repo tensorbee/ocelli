@@ -254,9 +254,8 @@ the raster's own source-to-device mapping, so each mapped absent texel
 draws display byte 0. The pass builds the raster's Canvas-to-Index map once
 and skips the pass when no texel is absent. Measured in release on the fix
 round's host, a 512 by 512 plane into a 1024 by 1024 canvas,
-`RasterQuality::Interacting`, mean of five draws per row: before the map
-was hoisted, Refuse 48.0 ms and Mask 138.0 ms per draw. After, Refuse
-31.3 ms and Mask 62.9 ms per draw. There is no CPU volume ray.
+`RasterQuality::Interacting`, mean of five draws per row: Refuse 31.3 ms
+and Mask 62.9 ms per draw. There is no CPU volume ray.
 SIMD timing is not measured on a host whose `SimdSupport` is
 `NotApplicable`. The scalar copy is the sample lock.
 
