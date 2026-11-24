@@ -258,7 +258,10 @@ that choice, F-227, from the operator's answers of 2026-11-05.
   `auto_window`'s bit for bit on every frame size. A source that is not the
   one described frame refuses with `AutoWindowError::FrameRead`.
 
-The folder viewer is the one caller today. It sends the series' images in
+The folder viewer is the one caller of `auto_window_frame` today. The remote
+decode route computes its per-image automatic window with `auto_window` over
+the stored scratch the decode worker holds for the frame's unpacked samples.
+The folder viewer sends the series' images in
 the page's order to `POST /series-window`, pools the sampled ones that store no
 window and no VOI LUT Sequence, skips the rest without replacing them, and
 returns the centre and width as `f32` `Display` text that the page sends back
