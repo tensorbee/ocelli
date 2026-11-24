@@ -1845,3 +1845,13 @@ stale rule. The oversize-plane refusal is a `gate gpu` adapter test in
 a named plane and mask for an oblique, with the placeholder value at absent
 texels and the mask upload named. The worker keeps its own capacity guard of
 eight cells on every tier.
+
+## Lead ruling on the named plane's still index, 2026-11-24
+
+Slice A's review (S3) found that `named_plane(volume, name)` has no still
+index, while the state table, AC16's out-of-range refusal and the
+`viewer.mpr_plane_step` subject all step through a named plane's slices.
+`named_plane` takes the still index along its resolved axis,
+`named_plane(volume, name, index)`, and refuses an index outside the axis by
+name. `oblique_plane` takes no index: stepping an oblique plane is not in
+this story, and its rotation stays centred at the volume centre.
