@@ -1917,11 +1917,41 @@ def _registry_roots() -> list[Path]:
     return sorted(path for path in src.iterdir() if path.is_dir())
 
 
+def _registry_package(root: Path, name: str, version: str) -> dict | None:
+    """The `[package]` table of the registry folder `f"{name}-{version}"`.
+
+    The folder name joins the crate name and version with no
+    separator, so the join is ambiguous: a row naming `dicom` at
+    version `core-0.10.0` lands in `dicom-core-0.10.0`, dicom-core's
+    folder. The folder binds only when the Cargo.toml inside records
+    that exact package name and version, so a pin row can never bind
+    a neighbouring crate through its folder name.
+    """
+    path = root / f"{name}-{version}" / "Cargo.toml"
+    if not path.is_file():
+        return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    package = data.get("package")
+    if not isinstance(package, dict):
+        return None
+    if package.get("name") != name or package.get("version") != version:
+        return None
+    return package
+
+
 def published_sha1(name: str, version: str) -> str | None:
-    """The git sha1 in the package's .cargo_vcs_info.json, read offline."""
-    folder = f"{name}-{version}"
+    """The git sha1 in the package's .cargo_vcs_info.json, read offline.
+
+    The registry folder binds only an exact crate name and version,
+    see _registry_package.
+    """
     for root in _registry_roots():
-        path = root / folder / ".cargo_vcs_info.json"
+        if _registry_package(root, name, version) is None:
+            continue
+        path = root / f"{name}-{version}" / ".cargo_vcs_info.json"
         if not path.is_file():
             continue
         try:
@@ -1948,22 +1978,16 @@ def published_repository(name: str, version: str) -> str:
     """The repository field of the crate's registry Cargo.toml, or ''.
 
     Read offline from the registry cache, the way published_sha1 reads
-    the published commit. This is the upstream repository the tag rule
-    binds a pin URL to, so the unreachability record can only be asked
-    of the crate's own upstream and never of a fork.
+    the published commit. The registry folder binds only an exact
+    crate name and version, see _registry_package. This is the
+    upstream repository the tag rule binds a pin URL to, so the
+    unreachability record can only be asked of the crate's own
+    upstream and never of a fork.
     """
-    folder = f"{name}-{version}"
     for root in _registry_roots():
-        path = root / folder / "Cargo.toml"
-        if not path.is_file():
+        package = _registry_package(root, name, version)
+        if package is None:
             continue
-        try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
-            return ""
-        package = data.get("package")
-        if not isinstance(package, dict):
-            return ""
         repository = package.get("repository")
         if isinstance(repository, str):
             return repository

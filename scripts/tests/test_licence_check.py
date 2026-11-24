@@ -1855,6 +1855,111 @@ class Binaries(unittest.TestCase):
             "widget 1.0.0 earlier pin URL commit none differs from the "
             "commit the row claims absent"])
 
+    def test_verify_upstream_refuses_an_earlier_tag_row(self) -> None:
+        # S1, review pass 5. Crate origin reaches
+        # earlier_commit_problems out of band, through the split
+        # upstream_pin_rows returns. No test drove
+        # verify_upstream_problems with an [[earlier]] tag row in the
+        # split's second half, so an edit that passes crate_origin for
+        # the earlier rows too, or folds the two calls back into one,
+        # would accept the row with no red test. published_repository
+        # is stubbed so the row satisfies every tag-exception check
+        # under that edit, which is what turns this test red there.
+        pinned = (REPO / "ci/notices/crates/objc2-earlier/LICENSE.txt"
+                  ).read_bytes()
+        digest = hashlib.sha256(pinned).hexdigest()
+        row = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": ("https://raw.githubusercontent.com/acme/widget/"
+                    "v1.0.0/LICENSE.txt"),
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+            "sha256": digest,
+        }
+
+        def fetch(url: str) -> bytes | None:
+            return pinned if url == row["url"] else None
+
+        with patch.object(L, "upstream_pin_rows",
+                          return_value=([], [dict(row)])), \
+                patch.object(L, "crate_pin_rows", return_value=[]), \
+                patch.object(L, "published_repository",
+                             return_value="https://github.com/acme/widget"):
+            problems = L.verify_upstream_problems(blob_at=fetch)
+        self.assertEqual(problems, [
+            "widget 1.0.0 earlier pin URL commit none differs from the "
+            "commit the row claims absent"])
+
+    def test_the_registry_folder_binds_only_an_exact_name_and_version(
+            self) -> None:
+        # N1, review pass 5. The registry folder name joins the crate
+        # name and version with no separator, so a row naming `dicom`
+        # at version `core-0.10.0` lands in `dicom-core-0.10.0`, and
+        # through that folder the row inherited dicom-core's published
+        # commit and repository. The folder binds only when the
+        # Cargo.toml inside records that exact package name and
+        # version.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "index"
+            folder = root / "dicom-core-0.10.0"
+            folder.mkdir(parents=True)
+            (folder / "Cargo.toml").write_text(
+                "[package]\n"
+                "name = \"dicom-core\"\n"
+                "version = \"0.10.0\"\n"
+                "repository = \"https://github.com/Enet4/dicom-rs\"\n",
+                encoding="utf-8")
+            published = "e" * 40
+            (folder / ".cargo_vcs_info.json").write_text(
+                json.dumps({"git": {"sha1": published}}), encoding="utf-8")
+            with patch.object(L, "_registry_roots", return_value=[root]):
+                self.assertEqual(
+                    L.published_sha1("dicom-core", "0.10.0"), published)
+                self.assertEqual(
+                    L.published_repository("dicom-core", "0.10.0"),
+                    "https://github.com/Enet4/dicom-rs")
+                self.assertIsNone(L.published_sha1("dicom", "core-0.10.0"))
+                self.assertEqual(
+                    L.published_repository("dicom", "core-0.10.0"), "")
+
+    def test_verify_upstream_refuses_a_row_bound_through_another_crate(
+            self) -> None:
+        # N1, review pass 5, probe B3. A [[crate]] tag row whose name
+        # and version resolve only through another crate's registry
+        # folder ships nothing and binds no shipped crate. The exact
+        # name and version bind the published commit and the
+        # repository, so verify-upstream refuses the row at both, the
+        # repository in the tag exception and the published commit in
+        # the unreachability record.
+        pinned = (REPO / "ci/notices/crates/objc2-earlier/LICENSE.txt"
+                  ).read_bytes()
+        row = {
+            "name": "dicom",
+            "version": "core-0.10.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": ("https://raw.githubusercontent.com/Enet4/dicom-rs/"
+                    "core-0.10.0/LICENSE-MIT"),
+            "tag": "core-0.10.0",
+            "published_commit_unreachable": True,
+            "sha256": hashlib.sha256(pinned).hexdigest(),
+        }
+
+        def fetch(url: str) -> bytes | None:
+            return pinned if url == row["url"] else None
+
+        with patch.object(L, "upstream_pin_rows",
+                          return_value=([dict(row)], [])), \
+                patch.object(L, "crate_pin_rows", return_value=[dict(row)]):
+            problems = L.verify_upstream_problems(blob_at=fetch)
+        self.assertEqual(problems, [
+            "dicom core-0.10.0 pin URL names tag core-0.10.0 but the "
+            "crate repository is not a GitHub owner and repo",
+            "dicom core-0.10.0 pin URL names tag core-0.10.0 but no "
+            "published commit is recorded for it",
+        ])
+
     def test_binaries_gate_reads_the_published_commit(self) -> None:
         message = (
             "widget 1.0.0 pin URL commit " + ("b" * 40)
