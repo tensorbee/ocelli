@@ -693,6 +693,11 @@ prints.
 F-216 measures the local series viewer. The five subjects are `viewer.open`,
 `viewer.first_image`, `viewer.scroll_rate`, `viewer.window_step` and
 `viewer.resident_memory`. Their definitions are in `tools/bench/subjects.json`.
+F-277 adds one subject beside them, `viewer.auto_window_peak`, whose runner
+measures the kernel peak resident set size difference between a no-window
+decode and its windowed control at the largest admitted frame, one fresh
+release process per case, and records no figure until an authorized
+acquisition run takes one.
 The shared browser work lives in `tools/bench/src/viewer_work.mjs`, outside
 the runner directory, so the registry does not treat it as a subject. Each
 runner file only calls one measurement.
@@ -733,11 +738,11 @@ threshold, because the operator accepted the cost of the extra decodes, and
 neither moves the recorded value, which stays the CT median. F-216's CT and DX
 workloads store Window Center 40, so they never ask for a series window.
 `viewer.resident_memory` opens the `pet_no_window` folder three times, so the
-run includes three series window rounds, and its bound carries F-227's named
-term `P * 4 MiB` for the rounds' pools, `serverRssBound`'s
-`SERIES_POOL_BYTES`, with the fixed constant at 24 MiB so the total stays
-F-216's 528,194,192 bytes. The implementer's runs during the story are
-informational only, taken on a loaded host.
+run includes three series window rounds, and its bound carries F-277's named
+term `2 * P * 4 MiB` for the series rounds' and per-image decodes' pools,
+`serverRssBound`'s `SERIES_POOL_BYTES`, with the fixed constant at 16 MiB so
+the total stays F-216's 528,194,192 bytes. The implementer's runs during the
+story are informational only, taken on a loaded host.
 
 The figures of record for F-227 are one run of `bin/ocelli.sh bench
 viewer.open viewer.first_image` on 2026-11-11, release build, nine samples

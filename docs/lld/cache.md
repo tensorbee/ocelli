@@ -213,17 +213,25 @@ buffer handed out is owned by that decode. Its old bytes are overwritten
 before they are read. `GET /held` reports `free`, the bytes of sample buffers
 on the free list, beside `used`.
 
-F-227's series window pools are a named term of the same bound, `P * 4 MiB`.
-Each `/series-window` round reserves one `AutoWindowPool` of at most 2^20
+F-227's series window pools are a named term of the same bound. Each
+`/series-window` round reserves one `AutoWindowPool` of at most 2^20
 `f32` values, 4 MiB, when it starts and holds it until it ends, outside
 `OCELLI_CACHE_MIB` and not reported by `GET /held`. At most `P` rounds run at
 once through `Viewer::acquire_round`, and a round beyond them waits for one to
 end. Four rounds asked for at once held 8,388,608 bytes of pool, measured.
-The resident bound is therefore `B + 4 S_max + P (2 S_max + 5 N_max) +
-P * 4 MiB + 24 MiB`. The operator kept F-216's total, 528,194,192 bytes at its
-named budget, on 2026-11-07, so the fixed constant for the binary, thread
-stacks and allocator slack is 24 MiB rather than F-216's 32 MiB, and the pool
-term fits inside the same total. `viewer.resident_memory` opens the
+F-277 adds the per-image decodes to the term. A monochrome file that stores no
+Window Center and Width computes its own automatic window in one pool of at
+most 4 MiB too, one per decode, and a decode runs on one of the `P` workers,
+so series rounds and per-image decodes together hold at most `2 * P` pools of
+at most 4 MiB at once. The resident bound is therefore `B + 4 S_max +
+P (2 S_max + 5 N_max) + 2 * P * 4 MiB + 16 MiB`. The operator kept F-216's
+total, 528,194,192 bytes at its named budget, on 2026-11-07, and answered
+F-277's open question on 2026-11-14 by keeping the total and widening the pool
+term, so the fixed constant for the binary, thread stacks and allocator slack
+is 16 MiB rather than F-227's 24 MiB, and the widened term fits inside the
+same total. At the named radiograph the widening and the dropped constant
+cancel, so the bound's figure stays 259,758,560 bytes.
+`viewer.resident_memory` opens the
 `pet_no_window` workload, so the run includes three series window rounds.
 
 One more pool sits outside the budget. A multiframe in which any frame's

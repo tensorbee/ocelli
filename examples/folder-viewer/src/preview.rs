@@ -37,11 +37,11 @@ use ocelli_dicom::{
     presentation_mask, read_overlays, resolved_slots,
 };
 use ocelli_pixel::{
-    AutoWindow, ByteOrder, DecodedLayout, DecodedPhotometric, ImageDimensions, ImagePlane,
-    LutChain, MaskDisplay, MaskHit, ModalityTransform, PhotometricInterpretation,
+    AutoWindow, AutoWindowError, ByteOrder, DecodedLayout, DecodedPhotometric, ImageDimensions,
+    ImagePlane, LutChain, MaskDisplay, MaskHit, ModalityTransform, PhotometricInterpretation,
     PixelDataEncoding, PlanarConfiguration, PresentationLutEvidence, PresentationLutShape,
     PresentationMask, SampleLayout, StoredBits, StoredPixelDescription, StoredRange,
-    StoredSampleTable, VoiFunction, VoiTransform, auto_window,
+    StoredSampleTable, VoiFunction, VoiTransform, auto_window_frame,
 };
 use ocelli_render::{display_index, mask_display_bytes};
 use ocelli_viewport::presentation::WindowPreset;
@@ -1649,24 +1649,34 @@ fn file_window_of(
     };
     // Every slot empty carries no number, the same as an absent attribute.
     if centers.iter().all(Option::is_none) && widths.iter().all(Option::is_none) {
-        let count = match description.sample_count() {
-            Ok(count) => count,
-            Err(_) => return (Err(PreviewError::Attribute), Err(PreviewError::Attribute)),
-        };
-        let mut stored = vec![Stored(0.0); count];
-        if description
-            .unpack(samples, ByteOrder::LittleEndian, &mut stored)
-            .is_err()
-        {
+        // S1. The viewer keeps its own sample-count check ahead of the
+        // route, so a count the viewer refuses never reaches the library's
+        // `FrameRead`.
+        if description.sample_count().is_err() {
+            return (Err(PreviewError::Attribute), Err(PreviewError::Attribute));
+        }
+        // F-277. The frame route reads the stored samples strided straight
+        // from the source, one pool of at most 2^20 values, so nothing
+        // proportional to the frame is materialised. Its own refusal, a
+        // source that is not the one described frame, maps to `Decode` for
+        // both halves, exactly where the unpack refusal stood, ahead of the
+        // padding branch below, so an unreadable padding never masks a
+        // short source.
+        let frame = auto_window_frame(
+            samples,
+            description,
+            ByteOrder::LittleEndian,
+            modality,
+            padding.as_ref().ok().copied().flatten(),
+        );
+        if matches!(frame, Err(AutoWindowError::FrameRead)) {
             return (Err(PreviewError::Decode), Err(PreviewError::Decode));
         }
         // F-227. The per-image window is a pool of one, the same library
         // function the series window folds. A padding range that cannot be
         // read is not guessed around, so this image's own window refuses,
         // while a series window the page sends can still draw it.
-        let auto = padding.and_then(|range| {
-            auto_window(&stored, modality, range).map_err(|_| PreviewError::Window)
-        });
+        let auto = padding.and_then(|_| frame.map_err(|_| PreviewError::Window));
         return (Ok(FileWindow::Auto { padding }), auto);
     }
     if centers.is_empty() || centers.len() != widths.len() {
@@ -4869,6 +4879,165 @@ pub(crate) mod tests {
             return Err(json);
         }
         Ok(())
+    }
+
+    /// One 2 by 2 monochrome 16-bit Part 10 file with Rescale Slope 1 and
+    /// Intercept 0 and no Window Center or Window Width, the shape
+    /// `file_window_of`'s auto branch reads, PS3.3 C.7.6.3's Attributes and
+    /// C.11.1's rescale. The byte construction is `serve.rs`'s
+    /// `grey_file_windowed` with the window elements left out.
+    fn no_window_slice() -> Vec<u8> {
+        let short = |group: u16, element: u16, vr: [u8; 2], value: &[u8]| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&group.to_le_bytes());
+            bytes.extend_from_slice(&element.to_le_bytes());
+            bytes.extend_from_slice(&vr);
+            bytes.extend_from_slice(&u16::try_from(value.len()).unwrap_or(0).to_le_bytes());
+            bytes.extend_from_slice(value);
+            bytes
+        };
+        let long = |group: u16, element: u16, vr: [u8; 2], value: &[u8]| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&group.to_le_bytes());
+            bytes.extend_from_slice(&element.to_le_bytes());
+            bytes.extend_from_slice(&vr);
+            bytes.extend_from_slice(&[0, 0]);
+            bytes.extend_from_slice(&u32::try_from(value.len()).unwrap_or(0).to_le_bytes());
+            bytes.extend_from_slice(value);
+            bytes
+        };
+        let ui = |text: &[u8]| {
+            let mut text = text.to_vec();
+            if !text.len().is_multiple_of(2) {
+                text.push(0);
+            }
+            text
+        };
+        let mut data = Vec::new();
+        data.extend(short(
+            0x0008,
+            0x0016,
+            *b"UI",
+            &ui(b"1.2.840.10008.5.1.4.1.1.2"),
+        ));
+        data.extend(short(0x0008, 0x0018, *b"UI", &ui(b"2.25.216")));
+        data.extend(short(0x0008, 0x0060, *b"CS", b"CT"));
+        data.extend(short(0x0028, 0x0002, *b"US", &1_u16.to_le_bytes()));
+        data.extend(short(0x0028, 0x0004, *b"CS", b"MONOCHROME2 "));
+        data.extend(short(0x0028, 0x0010, *b"US", &2_u16.to_le_bytes()));
+        data.extend(short(0x0028, 0x0011, *b"US", &2_u16.to_le_bytes()));
+        data.extend(short(0x0028, 0x0100, *b"US", &16_u16.to_le_bytes()));
+        data.extend(short(0x0028, 0x0101, *b"US", &16_u16.to_le_bytes()));
+        data.extend(short(0x0028, 0x0102, *b"US", &15_u16.to_le_bytes()));
+        data.extend(short(0x0028, 0x0103, *b"US", &0_u16.to_le_bytes()));
+        data.extend(short(0x0028, 0x1052, *b"DS", b"0 "));
+        data.extend(short(0x0028, 0x1053, *b"DS", b"1 "));
+        data.extend(short(0x0028, 0x1056, *b"CS", b"LINEAR"));
+        let mut pixels = Vec::new();
+        for value in [100_u16, 200, 300, 400] {
+            pixels.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend(long(0x7FE0, 0x0010, *b"OW", &pixels));
+        let mut meta = Vec::new();
+        meta.extend(long(0x0002, 0x0001, *b"OB", &[0, 1]));
+        meta.extend(short(
+            0x0002,
+            0x0002,
+            *b"UI",
+            &ui(b"1.2.840.10008.5.1.4.1.1.2"),
+        ));
+        meta.extend(short(0x0002, 0x0003, *b"UI", &ui(b"2.25.216")));
+        meta.extend(short(0x0002, 0x0010, *b"UI", &ui(b"1.2.840.10008.1.2.1")));
+        meta.extend(short(0x0002, 0x0012, *b"UI", &ui(b"2.25.217")));
+        let mut bytes = vec![0_u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        bytes.extend(short(
+            0x0002,
+            0x0000,
+            *b"UL",
+            &u32::try_from(meta.len()).unwrap_or(0).to_le_bytes(),
+        ));
+        bytes.extend_from_slice(&meta);
+        bytes.extend_from_slice(&data);
+        bytes
+    }
+
+    /// The arguments of one `file_window_of` call over `no_window_slice`:
+    /// the parsed metadata, the identity rescale and the 2 by 2 16-bit
+    /// description.
+    fn no_window_call() -> (
+        ocelli_dicom::MultiframeMetadata<'static>,
+        ocelli_pixel::ModalityTransform,
+        ocelli_pixel::StoredPixelDescription,
+    ) {
+        use super::{parse_part10, project_metadata};
+        use ocelli_dicom::MultiframeMetadata;
+        use ocelli_pixel::{
+            ImageDimensions, ModalityTransform, PhotometricInterpretation, PixelRepresentation,
+            SampleLayout, StoredBits, StoredPixelDescription,
+        };
+        let file = no_window_slice();
+        let parsed = parse_part10(&file)
+            .unwrap_or_else(|error| unreachable!("the synthetic file did not parse: {error:?}"));
+        let metadata = project_metadata(parsed.object())
+            .unwrap_or_else(|error| unreachable!("the metadata did not project: {error:?}"));
+        let leaked: &'static ocelli_dicom::MetadataSet = Box::leak(Box::new(metadata));
+        let multi = MultiframeMetadata::new(leaked)
+            .unwrap_or_else(|error| unreachable!("the metadata was refused: {error:?}"));
+        let dimensions = ImageDimensions::new(2, 2)
+            .unwrap_or_else(|error| unreachable!("the dimensions were refused: {error:?}"));
+        let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)
+            .unwrap_or_else(|error| unreachable!("the layout was refused: {error:?}"));
+        let bits = StoredBits::new(16, 16, 15, PixelRepresentation::Unsigned)
+            .unwrap_or_else(|error| unreachable!("the bits were refused: {error:?}"));
+        let description = StoredPixelDescription::new(dimensions, layout, bits);
+        let modality = ModalityTransform::new(None, Some(1.0), Some(0.0))
+            .unwrap_or_else(|error| unreachable!("the rescale was refused: {error:?}"));
+        (multi, modality, description)
+    }
+
+    /// F-277 AC6. A short source refuses with `Decode` for both halves, the
+    /// token the page saw before the frame route, and an unreadable padding
+    /// keeps its own `Window` refusal when the source reads. The
+    /// combination refuses with `Decode`, because the length check precedes
+    /// the padding branch.
+    #[test]
+    fn file_window_of_refusals_keep_the_page_tokens() {
+        use super::{FileWindow, PreviewError, file_window_of};
+        use ocelli_pixel::StoredRange;
+
+        let (multi, modality, description) = no_window_call();
+        // Four 16-bit samples need eight bytes. Six are short.
+        let padding: Result<Option<StoredRange>, PreviewError> = Ok(None);
+        let (file_window, auto) =
+            file_window_of(&multi, &modality, &description, &[0; 6], 0, padding);
+        assert!(matches!(file_window, Err(PreviewError::Decode)));
+        assert_eq!(auto, Err(PreviewError::Decode));
+
+        // A source that reads with an unreadable padding: the window half
+        // keeps the padding's own refusal, `Window`, and the file window is
+        // still the auto kind carrying that refusal for the series pool.
+        let padding: Result<Option<StoredRange>, PreviewError> = Err(PreviewError::Window);
+        let (file_window, auto) =
+            file_window_of(&multi, &modality, &description, &[0; 8], 0, padding);
+        assert!(matches!(file_window, Ok(FileWindow::Auto { .. })));
+        assert_eq!(auto, Err(PreviewError::Window));
+
+        // The combination. The length check precedes the padding branch, so
+        // a short source refuses with `Decode` even when the padding is
+        // also unreadable, as the unpack did before the frame route.
+        let padding: Result<Option<StoredRange>, PreviewError> = Err(PreviewError::Window);
+        let (file_window, auto) =
+            file_window_of(&multi, &modality, &description, &[0; 6], 0, padding);
+        assert!(matches!(file_window, Err(PreviewError::Decode)));
+        assert_eq!(auto, Err(PreviewError::Decode));
+
+        // A source that reads with a readable padding computes the window.
+        let padding: Result<Option<StoredRange>, PreviewError> = Ok(None);
+        let (file_window, auto) =
+            file_window_of(&multi, &modality, &description, &[0; 8], 0, padding);
+        assert!(matches!(file_window, Ok(FileWindow::Auto { .. })));
+        assert!(auto.is_ok());
     }
 
     #[test]

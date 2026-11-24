@@ -351,6 +351,47 @@ impl StoredPixelDescription {
         }
         Ok(())
     }
+
+    /// The stored samples at indices 0, stride, 2 x stride over one described
+    /// frame, PS3.3 C.7.6.3, as an iterator that never allocates.
+    ///
+    /// The source length is checked against the described frame before the
+    /// first container is read, and the returned [`Result`] carries that
+    /// check, so an `Ok` iterator reads only containers that exist. A
+    /// container or stored-value failure surfaces as an `Err` item at its own
+    /// index instead of aborting the iteration, so the caller decides what a
+    /// mid-read failure means.
+    ///
+    /// The caller passes a stride of at least one, the asserted invariant of
+    /// both call sites, `AutoWindowPool::add_frame`'s `len.div_ceil(budget)`
+    /// and `auto_window_frame`'s `count.div_ceil(AUTO_WINDOW_SAMPLE_CAP)`.
+    pub(crate) fn unpack_strided<'a>(
+        &self,
+        source: &'a [u8],
+        byte_order: ByteOrder,
+        stride: usize,
+    ) -> Result<impl Iterator<Item = Result<Stored, PixelError>> + 'a, PixelError> {
+        debug_assert!(stride >= 1, "a stride of zero reads nothing");
+        let sample_count = self.sample_count()?;
+        let bytes_per_sample = usize::from(self.bits.bits_allocated() / 8);
+        let source_length = sample_count
+            .checked_mul(bytes_per_sample)
+            .ok_or(PixelError::LengthOverflow)?;
+        if source.len() != source_length {
+            return Err(PixelError::SourceLength);
+        }
+        // The description is `Copy`, so the iterator owns its bits and the
+        // returned type carries only the source's lifetime.
+        let description = *self;
+        Ok((0..sample_count).step_by(stride).map(move |index| {
+            let at = index * bytes_per_sample;
+            let container = source
+                .get(at..at + bytes_per_sample)
+                .ok_or(PixelError::SourceLength)?;
+            let raw = read_container(container, byte_order)?;
+            Ok(Stored(description.bits.stored_sample(raw)?))
+        }))
+    }
 }
 
 pub(crate) fn read_container(container: &[u8], byte_order: ByteOrder) -> Result<u32, PixelError> {
@@ -390,6 +431,14 @@ mod tests {
     };
     use crate::{ImageDimensions, PixelError};
     use ocelli_core::Stored;
+
+    /// A strided read's value as bits, the house `require_ok` pattern: the
+    /// read of a described container is asserted, never unwrapped.
+    fn sample_bits(sample: Result<Stored, PixelError>) -> u32 {
+        assert!(sample.is_ok());
+        let Ok(Stored(value)) = sample else { return 0 };
+        value.to_bits()
+    }
 
     #[test]
     fn malformed_bit_fields_and_layout_are_refused() {
@@ -498,5 +547,226 @@ mod tests {
             assert_eq!(description.unpack(bytes, byte_order, &mut output), Ok(()));
             assert_eq!(output[0].0.to_bits(), 255.0_f32.to_bits());
         }
+    }
+
+    /// F-277 AC5, the strided reader's hand-computed fixture.
+    ///
+    /// PS3.3 C.7.6.3: a sample of Bits Allocated b bits occupies b/8 bytes,
+    /// most significant bit first within the word, so a little-endian word
+    /// stores its low byte at the lower memory address, and a big-endian
+    /// word its high byte there. The reader reads the samples at indices
+    /// 0, stride, 2 x stride over one described frame, so sample `k` of the
+    /// read sits at byte offset `k * stride * bytes_per_sample`.
+    ///
+    /// Worked instance, 16-bit little endian, Bits Stored 16, ten samples,
+    /// stride 3. The reads are indices 0, 3, 6 and 9, byte offsets 0, 6, 12
+    /// and 18. The bytes are `02 01` at 0 to 1, `04 03` at 6 to 7, `06 05`
+    /// at 12 to 13 and `08 07` at 18 to 19, every unread container filled
+    /// with `EE` to prove it is skipped. Little endian low byte first gives
+    /// 0x0102 = 258, 0x0304 = 772, 0x0506 = 1286 and 0x0708 = 1800.
+    #[test]
+    fn strided_reader_reads_the_hand_computed_samples() {
+        let dimensions = ImageDimensions::new(10, 1);
+        let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None);
+        let bits = StoredBits::new(16, 16, 15, PixelRepresentation::Unsigned);
+        assert!(dimensions.is_ok());
+        assert!(layout.is_ok());
+        assert!(bits.is_ok());
+        let Ok(dimensions) = dimensions else { return };
+        let Ok(layout) = layout else { return };
+        let Ok(bits) = bits else { return };
+        let description = StoredPixelDescription::new(dimensions, layout, bits);
+        let unread = [0xEE_u8, 0xEE];
+        let mut source = Vec::new();
+        for index in 0..10 {
+            match index {
+                0 => source.extend_from_slice(&[0x02, 0x01]),
+                3 => source.extend_from_slice(&[0x04, 0x03]),
+                6 => source.extend_from_slice(&[0x06, 0x05]),
+                9 => source.extend_from_slice(&[0x08, 0x07]),
+                _ => source.extend_from_slice(&unread),
+            }
+        }
+        let read = description
+            .unpack_strided(&source, ByteOrder::LittleEndian, 3)
+            .map(|samples| samples.collect::<Vec<_>>());
+        assert!(read.is_ok());
+        let Ok(read) = read else { return };
+        let bits: Vec<u32> = read.into_iter().map(sample_bits).collect();
+        assert_eq!(
+            bits,
+            vec![
+                258.0_f32.to_bits(),
+                772.0_f32.to_bits(),
+                1286.0_f32.to_bits(),
+                1800.0_f32.to_bits(),
+            ]
+        );
+
+        // The same frame read whole by `unpack` reads every container, so
+        // the two routes agree on the samples the stride keeps.
+        let mut whole = vec![Stored(0.0); 10];
+        assert_eq!(
+            description.unpack(&source, ByteOrder::LittleEndian, &mut whole),
+            Ok(())
+        );
+        for (bit, sample) in bits.iter().zip(whole.iter().step_by(3)) {
+            assert_eq!(bit, &sample.0.to_bits());
+        }
+    }
+
+    /// F-277 AC5, the 8-bit and 32-bit containers and the big-endian order
+    /// at the stride, with the same index arithmetic worked by hand.
+    ///
+    /// 8-bit little endian, ten samples, stride 3: one byte per sample, so
+    /// indices 0, 3, 6 and 9 are byte offsets 0, 3, 6 and 9, the bytes 10,
+    /// 13, 16 and 19.
+    ///
+    /// 32-bit big endian, six samples, stride 2: four bytes per sample, so
+    /// indices 0, 2 and 4 are byte offsets 0, 8 and 16. PS3.3 C.7.6.3 sends
+    /// the high byte first, so `00 00 01 00` is 0x00000100 = 256, and the
+    /// three reads are 256, 512 and 768.
+    #[test]
+    fn strided_reader_covers_every_container_width_and_byte_order() {
+        let dimensions = ImageDimensions::new(10, 1);
+        let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None);
+        assert!(dimensions.is_ok());
+        assert!(layout.is_ok());
+        let Ok(dimensions) = dimensions else { return };
+        let Ok(layout) = layout else { return };
+
+        let narrow = StoredBits::new(8, 8, 7, PixelRepresentation::Unsigned);
+        assert!(narrow.is_ok());
+        let Ok(narrow) = narrow else { return };
+        let description = StoredPixelDescription::new(dimensions, layout, narrow);
+        let source: Vec<u8> = (10_u8..20).collect();
+        let read = description
+            .unpack_strided(&source, ByteOrder::LittleEndian, 3)
+            .map(|samples| samples.collect::<Vec<_>>());
+        assert!(read.is_ok());
+        let Ok(read) = read else { return };
+        let bits: Vec<u32> = read.into_iter().map(sample_bits).collect();
+        assert_eq!(
+            bits,
+            vec![
+                10.0_f32.to_bits(),
+                13.0_f32.to_bits(),
+                16.0_f32.to_bits(),
+                19.0_f32.to_bits(),
+            ]
+        );
+
+        let wide = StoredBits::new(32, 32, 31, PixelRepresentation::Unsigned);
+        assert!(wide.is_ok());
+        let Ok(wide) = wide else { return };
+        let wide_dimensions = ImageDimensions::new(6, 1);
+        assert!(wide_dimensions.is_ok());
+        let Ok(wide_dimensions) = wide_dimensions else {
+            return;
+        };
+        let description = StoredPixelDescription::new(wide_dimensions, layout, wide);
+        let unread = [0xEE_u8, 0xEE, 0xEE, 0xEE];
+        let mut source = Vec::new();
+        for index in 0..6 {
+            match index {
+                0 => source.extend_from_slice(&[0x00, 0x00, 0x01, 0x00]),
+                2 => source.extend_from_slice(&[0x00, 0x00, 0x02, 0x00]),
+                4 => source.extend_from_slice(&[0x00, 0x00, 0x03, 0x00]),
+                _ => source.extend_from_slice(&unread),
+            }
+        }
+        let read = description
+            .unpack_strided(&source, ByteOrder::BigEndian, 2)
+            .map(|samples| samples.collect::<Vec<_>>());
+        assert!(read.is_ok());
+        let Ok(read) = read else { return };
+        let bits: Vec<u32> = read.into_iter().map(sample_bits).collect();
+        assert_eq!(
+            bits,
+            vec![
+                256.0_f32.to_bits(),
+                512.0_f32.to_bits(),
+                768.0_f32.to_bits(),
+            ]
+        );
+    }
+
+    /// F-277 AC5, masking and sign extension at the stride.
+    ///
+    /// PS3.3 C.7.6.3: container bits above Bits Stored do not carry the
+    /// sample, and a signed sample is extended from its most significant
+    /// stored bit, High Bit. A 12-bit signed sample of all ones, raw
+    /// `FF 0F` little endian = 0x0FFF, has its High Bit 11 set, so the
+    /// extension subtracts 2^12 and the value is -1. A 12-bit unsigned
+    /// sample in a container of `34 F1` little endian = 0xF134 keeps only
+    /// the low 12 bits, 0x134 = 308.
+    #[test]
+    fn strided_reader_masks_and_extends_the_sign_from_the_high_bit() {
+        let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None);
+        assert!(layout.is_ok());
+        let Ok(layout) = layout else { return };
+
+        let signed = StoredBits::new(16, 12, 11, PixelRepresentation::Signed);
+        assert!(signed.is_ok());
+        let Ok(signed) = signed else { return };
+        let signed_dimensions = ImageDimensions::new(2, 1);
+        assert!(signed_dimensions.is_ok());
+        let Ok(signed_dimensions) = signed_dimensions else {
+            return;
+        };
+        let description = StoredPixelDescription::new(signed_dimensions, layout, signed);
+        let read = description
+            .unpack_strided(&[0xFF, 0x0F, 0x00, 0x00], ByteOrder::LittleEndian, 1)
+            .map(|samples| samples.collect::<Vec<_>>());
+        assert!(read.is_ok());
+        let Ok(read) = read else { return };
+        let bits: Vec<u32> = read.into_iter().map(sample_bits).collect();
+        assert_eq!(bits, vec![(-1.0_f32).to_bits(), 0.0_f32.to_bits()]);
+
+        let unsigned = StoredBits::new(16, 12, 11, PixelRepresentation::Unsigned);
+        assert!(unsigned.is_ok());
+        let Ok(unsigned) = unsigned else { return };
+        let unsigned_dimensions = ImageDimensions::new(1, 1);
+        assert!(unsigned_dimensions.is_ok());
+        let Ok(unsigned_dimensions) = unsigned_dimensions else {
+            return;
+        };
+        let description = StoredPixelDescription::new(unsigned_dimensions, layout, unsigned);
+        let read = description
+            .unpack_strided(&[0x34, 0xF1], ByteOrder::LittleEndian, 1)
+            .map(|samples| samples.collect::<Vec<_>>());
+        assert!(read.is_ok());
+        let Ok(read) = read else { return };
+        let bits: Vec<u32> = read.into_iter().map(sample_bits).collect();
+        assert_eq!(bits, vec![308.0_f32.to_bits()]);
+    }
+
+    /// F-277 AC6, the reader-level refusal. A source that is not the one
+    /// described frame, short or long, refuses before any container is read,
+    /// the `wrong_lengths_are_refused_before_output_mutation` pattern: the
+    /// `Result` carries the length check, so an `Err` means no read ran and
+    /// no iterator exists.
+    #[test]
+    fn strided_reader_refuses_a_wrong_length_before_any_read() {
+        let dimensions = ImageDimensions::new(2, 1);
+        let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None);
+        let bits = StoredBits::new(16, 16, 15, PixelRepresentation::Unsigned);
+        assert!(dimensions.is_ok());
+        assert!(layout.is_ok());
+        assert!(bits.is_ok());
+        let Ok(dimensions) = dimensions else { return };
+        let Ok(layout) = layout else { return };
+        let Ok(bits) = bits else { return };
+        let description = StoredPixelDescription::new(dimensions, layout, bits);
+        // Two 16-bit samples need four bytes. One byte and five bytes are
+        // both refused, and neither yields an iterator.
+        assert!(matches!(
+            description.unpack_strided(&[0x00], ByteOrder::LittleEndian, 1),
+            Err(PixelError::SourceLength)
+        ));
+        assert!(matches!(
+            description.unpack_strided(&[0x00; 5], ByteOrder::LittleEndian, 1),
+            Err(PixelError::SourceLength)
+        ));
     }
 }
