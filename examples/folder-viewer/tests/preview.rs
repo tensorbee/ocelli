@@ -2288,10 +2288,15 @@ fn inspect_reports_the_image_laterality() -> Result<(), String> {
     // absent inspect text reads.
     let image_left = short_le((0x0020, 0x0062), *b"CS", &text_pad("L"))?;
     let series_right = short_le((0x0020, 0x0060), *b"CS", &text_pad("R"))?;
+    let image_blank = short_le((0x0020, 0x0062), *b"CS", &text_pad("  "))?;
     for (extra, want) in [
         (vec![image_left.clone()], "\"laterality\":\"L\""),
         (vec![series_right.clone()], "\"laterality\":\"R\""),
-        (vec![image_left, series_right], "\"laterality\":\"L\""),
+        (
+            vec![image_left, series_right.clone()],
+            "\"laterality\":\"L\"",
+        ),
+        (vec![image_blank, series_right], "\"laterality\":\"R\""),
         (Vec::new(), "\"laterality\":\"\""),
     ] {
         let file = tagged_frame_with(1, &50_u16.to_le_bytes(), &extra)?;

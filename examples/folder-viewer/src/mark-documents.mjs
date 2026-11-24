@@ -451,7 +451,8 @@ export function markToGroup(mark, image) {
   }
   const angle = cobbNumber(mark);
   if (mark.type === "cobb" && angle !== null) {
-    // dcmjs's Cobb writer, 22070 to 22088: the angle in degrees with the
+    // dcmjs 0.52.2's Cobb writer, `CobbAngle$1` at 22147 to 22188 of
+    // `build/dcmjs.es.js`, the version at 22180: the angle in degrees with the
     // UCUM deg unit and the CodingSchemeVersion 1.4 the reference writes
     // on the Measurement Units Code Sequence item. The version rides the
     // NUM item's optional `unitVersion`, so no other mark's output changes.

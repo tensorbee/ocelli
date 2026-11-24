@@ -1469,7 +1469,8 @@ describe("the phase 1 saved kinds", () => {
   });
 
   it("cobb_saves_the_unit_scheme_version_and_a_length_saves_none", () => {
-    // P1-AC8. dcmjs's Cobb writer, 22070 to 22088, writes CodingSchemeVersion
+    // P1-AC8. dcmjs 0.52.2's Cobb writer, `CobbAngle$1` at 22147 to 22188 of
+    // `build/dcmjs.es.js`, writes CodingSchemeVersion
     // 1.4 on the Measurement Units Code Sequence item of the degree unit,
     // Coding Scheme Version (0008,0103) being PS3.3 8.2's optional attribute
     // of a code sequence item. The version is optional per item, so a length

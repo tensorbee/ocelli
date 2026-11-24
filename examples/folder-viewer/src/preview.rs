@@ -4065,8 +4065,11 @@ impl InspectParts {
 
 /// The image's lateral side: Image Laterality (0020,0062) first, then
 /// Laterality (0020,0060) when (0020,0062) is absent, PS3.3 C.7.6.1 and
-/// C.7.3.1. Empty when neither is present. An element that cannot be read
-/// is absent, as the neighbouring fields read.
+/// C.7.3.1. An empty or all-space (0020,0062) reads as absent. Empty when
+/// neither is present. An element that cannot be read is absent, as the
+/// neighbouring fields read. Frame Laterality (0020,9072), which C.7.3.1
+/// names beside Image Laterality, is not read, so a multi-frame object that
+/// carries only it names no side.
 fn laterality_of(object: &DefaultDicomObject) -> String {
     let image = text_or_empty(object, IMAGE_LATERALITY).unwrap_or_default();
     if !image.is_empty() {
