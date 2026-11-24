@@ -249,7 +249,7 @@ Frame of Reference UID string and the `StoredPixelDescription`, and it
 parses no DICOM, because `ocelli-volume` links no `ocelli-dicom` edge. Rows
 and Columns must agree with the description's own dimensions, because both
 are extracted from the same header and a disagreement means the extraction
-is broken. A missing or non-finite position, orientation or spacing, or a
+is broken. A non-finite position, orientation or spacing, or a
 zero spacing on a non-singleton dimension, is
 `VolumeError::FrameAttributes` carrying the named pixel refusal. An empty
 Frame of Reference UID is `VolumeError::MissingFrameOfReference`. Disagreeing

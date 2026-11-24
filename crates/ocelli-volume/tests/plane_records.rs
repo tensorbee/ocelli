@@ -446,3 +446,59 @@ fn assemble_planes_refuses_what_the_decoded_path_refuses() -> Result<(), VolumeE
     ));
     Ok(())
 }
+
+// F-203 slice A review pass 5, S7 and S8: the frame of reference split and the bytes per voxel in the residency size.
+#[test]
+fn group_planes_refuses_a_split_frame_of_reference() -> Result<(), VolumeError> {
+    let mut records = axial_records()?;
+    if let Some(second) = records.get_mut(1) {
+        second.frame_of_reference = FrameOfReferenceUid("1.2.4".to_owned());
+    }
+    assert!(matches!(
+        group_planes(records, 1_000_000),
+        Err(VolumeError::NotOneVolume)
+    ));
+    Ok(())
+}
+
+#[test]
+fn group_planes_counts_two_bytes_per_sixteen_bit_voxel() -> Result<(), VolumeError> {
+    let layout = SampleLayout::new(1, PhotometricInterpretation::Monochrome2, None)
+        .unwrap_or_else(|_| unreachable!("layout"));
+    let bits = StoredBits::new(16, 12, 11, PixelRepresentation::Unsigned)
+        .unwrap_or_else(|_| unreachable!("bits"));
+    let dimensions = ImageDimensions::new(3, 4).unwrap_or_else(|_| unreachable!("dims"));
+    let description = StoredPixelDescription::new(dimensions, layout, bits);
+    let mut records = axial_records()?;
+    for (k, record) in records.iter_mut().enumerate() {
+        record.description = description;
+        record.plane = frame_plane(
+            [0.0, 0.0, 10.0 * f64::from(u32::try_from(k).unwrap_or(0))],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.8, 1.6],
+            3,
+            4,
+            "1.2.3",
+            &description,
+        )?;
+    }
+    // 4 columns * 3 rows * 3 slices * 2 bytes = 72 bytes.
+    assert_eq!(
+        group_planes(records.clone(), 71),
+        Err(VolumeError::ResidencyExceeded {
+            bytes: 72,
+            budget: 71
+        })
+    );
+    assert!(group_planes(records, 72).is_ok());
+    Ok(())
+}
+
+#[test]
+fn group_planes_refuses_no_records_as_too_few_slices() {
+    assert_eq!(
+        group_planes(Vec::new(), 1_000_000),
+        Err(VolumeError::TooFewSlices)
+    );
+}

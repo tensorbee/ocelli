@@ -406,7 +406,7 @@ pub enum VolumeError {
         index: f64,
     },
     /// A header attribute a frame plane cannot be built from. The inner
-    /// refusal names the attribute: a missing or non-finite Image Position
+    /// refusal names the attribute: a non-finite Image Position
     /// (Patient), Image Orientation (Patient) or PixelSpacing, or a zero
     /// spacing on a non-singleton dimension.
     #[error("a frame plane attribute was refused: {0:?}")]
