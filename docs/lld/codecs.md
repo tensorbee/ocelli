@@ -16,8 +16,9 @@ implementation.
 focused `cargo check -p ocelli-codec --all-targets --target
 wasm32-unknown-unknown` isolates the codec half of that proof. This is compile
 evidence. Adapter fixtures execute natively. `bin/ocelli.sh wasm` builds
-`ocelli-wasm`, which does not depend on `ocelli-codec`, and no browser runner
-executes the JPEG adapter in F-024.
+`ocelli-wasm`'s default render module, which does not depend on
+`ocelli-codec`. The worker features enable it as an optional dependency, and
+no browser runner executes the JPEG adapter in F-024.
 
 ## Ownership and extension point
 
