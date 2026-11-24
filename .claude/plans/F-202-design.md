@@ -3302,3 +3302,21 @@ decode module's size record has no accept path, gzip ceiling or history
 chain, which AC11 asks for. The remote display applies no display shutter or
 overlay plane, and every remote frame says so on screen until F-247's remote
 half lands.
+
+## Coordinator finding, decode module licence notices, 2026-11-24
+
+F-270's S49 integration review pass 2 (finding E1) found that
+`scripts/licence_check.py`'s `_rust_shipped` builds the shipped licence
+closure from the default render module and `ocelli-native` only, so
+`THIRD_PARTY_LICENSES` omits the third-party packages F-202's
+`decode-worker` features link into the decode module that
+`packages/wasm/scripts/stage.mjs` ships as `@ocelli/wasm/decode`. The review
+counted 55, among them `alloc-stdlib`, which ships no licence file and has
+no pinned text in `ci/notices/sources.toml`, the `jxl-*` crates,
+`jpeg-decoder`, `brotli-decompressor` and every `dicom-*` crate. The
+`licence_check.py rust notices` gate passes regardless.
+
+This is an open F-202 row in S49, blocking its completion: the licence
+closure includes every shipped wasm module's resolve, `alloc-stdlib` gains
+its pinned text, the notices file is regenerated, and a regression test
+removes the decode resolve and sees the gate go red.
