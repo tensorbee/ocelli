@@ -1024,7 +1024,7 @@ and the same `web_sys_unstable_apis` cfg applies. The plain video build
 refuses an MPEG-2 source by name with code 3 and a message that names the
 MPEG-2 module. The built pkg-video measures 3087206 bytes against the
 recorded 2943774, which leaves 3756 bytes under the record's 3090962
-ceiling. The growth arrived with F-241 and F-242's shared demuxer work, and
+ceiling. The growth arrived with F-241's owned DICOMweb input path, and
 no record attributed it by symbol, because a release build strips names.
 The mpeg2 record's
 measured size is 3177941 bytes, recorded with `--accept-mpeg2`, which writes
@@ -1036,31 +1036,37 @@ sha256 `37348f49c2a91cc47f1a8c7d9fb2a148aadaad4eefeb54e7c2cff77120b1451b`.
 A build of the sprint-opening base 410a747f in a separate target directory
 is byte-identical, the same size and the same sha256, so nothing grew by
 symbol since the sprint opened, and the 143432-byte gap to the recorded
-2943774 arrived before 410a747f, with the S48 work the bullet above names.
-Between 410a747f and the tip the only video-module inputs that changed are
-inside `mod tests` and three comment lines in `remote.rs`, neither of which
-compiles to code, which the identity confirms. The attribution of the
+2943774 arrived before 410a747f. Between 410a747f and the tip the non-test
+video-module inputs that changed are `ocelli-pixel`'s auto-window frame
+route (`auto_window.rs`, `stored_pixel.rs` and `lib.rs`, a dependency the
+`video-worker` feature pulls in) and three comment lines in `remote.rs`.
+The byte identity shows those changes compile to no difference in
+pkg-video, not that nothing changed. The attribution of the
 recorded growth comes from unstripped raw cdylib builds, `cargo build
---release --target wasm32-unknown-unknown` with
-`CARGO_PROFILE_RELEASE_STRIP=none` so the name section survives, of the
+--release --target wasm32-unknown-unknown -p ocelli-wasm
+--no-default-features --features video-worker` with
+`RUSTFLAGS='--cfg web_sys_unstable_apis'` and
+`CARGO_PROFILE_RELEASE_STRIP=none` so the name section survives, built
+without the wasm-opt remap the shipped build applies, of the
 recorded pre-growth source checkpoint a5b92d40 (8729551 raw bytes) and the
 tip (8974636 raw bytes), both built on the same toolchain on 2026-11-24 and
 diffed with `twiggy diff`, the crate-hash disambiguators normalized so the
 same symbol's minus and plus rows net out. The raw delta is 245085 bytes,
-larger than the shipped 143432 because the raw build keeps the name and
-debug sections that wasm-opt strips, among them 67823 bytes of function-name
-entries. The largest net-growing symbols, in raw bytes:
+larger than the shipped 143432 because the raw build keeps the 67823 bytes
+of function-name entries that wasm-opt strips and the
+`__wasm_bindgen_unstable` section that wasm-bindgen removes, along with
+code wasm-opt shrinks. The largest net-growing symbols, in raw bytes:
 
 | Symbol | Delta |
 |---|---|
-| `uriparse` static scheme table and clones, reachable in the tip build with the video DICOMweb path | +34802 |
+| `uriparse`, its scheme map initializer, `Scheme::clone` and `parse_authority` among its rows, reachable in the tip build with the video DICOMweb path | +42858 |
 | `.rodata` data segment | +33736 |
+| `video_glue::on_output` closure 4 and `video_glue::show` closure 0 | +6727 |
 | `video_glue::video_query` thread-local closure | +6177 |
 | `ocelli_codec::video::mpeg2::headers::split` | +5889 |
-| `video_glue::on_output` closure 4 and `video_glue::show` closure 0 | +6727 |
-| `ocelli_codec::video::demux` | +2836 |
 | video DTO serde deserializers | +4063 |
 | `ocelli_dicom::dicomweb::parse_multipart` and `compose_video_instance` | +3680 |
+| `ocelli_codec::video::demux` | +2836 |
 
 The largest net shrink is `ocelli_codec::video::mpeg2::access_units` at
 -3560. No budget changed, and the module stays 3756 bytes under its

@@ -2382,7 +2382,8 @@ coefficients are rounded to integers and clipped to 7.4.3's
 reconstructed-coefficient range of -2048 through 2047, and those clipped
 coefficients feed both the implementation under test and a double-precision
 reference IDCT whose outputs are rounded and clipped to requirement 1's -256
-through 255. The all-zero input case runs once per condition.
+through 255. The all-zero input case runs once, one input that every
+condition shares.
 
 | Condition | Peak error, limit 1 | Peak mean square error, limit 0.06 | Overall mean square error, limit 0.02 | Peak mean error, limit 0.015 | Overall mean error, limit 0.0015 | All-zero input |
 |---|---|---|---|---|---|---|

@@ -480,8 +480,9 @@ fn run_ieee_1180_condition(
 /// Annex A requirement 2, the IEEE Std 1180-1990 conformance test. The six
 /// conditions are the three pseudo-random ranges of 10,000 blocks each and
 /// their negated forms. Every measured value is printed beside its limit and
-/// asserted against it, and the all-zero input case runs once per condition,
-/// as the standard's harness runs it.
+/// asserted against it, each limit bounding an absolute value as the
+/// standard bounds them, and the all-zero input case runs once, one input
+/// for every condition.
 #[test]
 fn the_ieee_1180_statistics_meet_their_limits() {
     let kernel = reference_kernel();
@@ -507,11 +508,14 @@ fn the_ieee_1180_statistics_meet_their_limits() {
         assert!(pmse <= 0.06, "peak mean square error {pmse} over 0.06");
         assert!(omse <= 0.02, "overall mean square error {omse} over 0.02");
         assert!(pme <= 0.015, "peak mean error {pme} over 0.015");
-        assert!(ome <= 0.0015, "overall mean error {ome} over 0.0015");
-        let out = idct(&[0i32; 64]);
-        assert!(
-            out.iter().all(|value| *value == 0),
-            "the all-zero input case: {out:?}"
-        );
+        assert!(ome.abs() <= 0.0015, "overall mean error {ome} over 0.0015");
     }
+    // The all-zero input case, run once: the input is the same in every
+    // condition, so repeating it per condition would prove nothing the
+    // first run did not.
+    let out = idct(&[0i32; 64]);
+    assert!(
+        out.iter().all(|value| *value == 0),
+        "the all-zero input case: {out:?}"
+    );
 }
