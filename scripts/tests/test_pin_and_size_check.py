@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import contextlib
 import io
@@ -428,6 +429,269 @@ class DecodeExports(unittest.TestCase):
             problems)
 
 
+class DecodeSize(unittest.TestCase):
+    """AC11: the decode record's two ceilings and the explicit accept path.
+
+    D9: the gzip figure is measured at compression level 9 and its ceiling
+    is the recorded gzip times 1 + TOLERANCE, the same rule as the raw
+    bytes. The gate applies the two ceilings and nothing else, so a stale
+    record, the recorded raw bytes no longer equal to the built module's
+    size, is never a gate refusal. The accept path refuses a missing
+    build, a module that does not declare the decode surface and the
+    no-op where the built raw bytes still equal the recorded ones.
+    """
+
+    # A planted module body large enough that the level 9 and level 6
+    # gzip figures differ, so a test can tell the recorded level from the
+    # figure alone and the ceiling arithmetic has room under the 5
+    # percent tolerance. The lines vary in length, which is what keeps
+    # the two levels from converging on the same output size.
+    _WORDS = (b"ocelli", b"decode", b"module", b"body", b"segment",
+              b"padding", b"rows", b"walker",
+              b"the lazy load measures raw and gzip")
+    _FRAGMENT = b" ".join(_WORDS + _WORDS + _WORDS)
+    BODY = (_FRAGMENT + b"\n") * 700
+    MODULE = b"\0asm\x01\0\0\0" + BODY
+
+    def gzip9(self) -> int:
+        # The hand computation of D9's measurement: the stdlib gzip of
+        # the planted bytes at compression level 9.
+        return len(gzip.compress(self.MODULE, 9))
+
+    def base_record(self, **overrides) -> dict:
+        record = {
+            "bytes": len(self.MODULE),
+            "tolerance": 0.05,
+            "gzip_bytes": self.gzip9(),
+            "gzip_level": 9,
+        }
+        record.update(overrides)
+        return record
+
+    def fixture(self, record: dict) -> tuple[Path, Path]:
+        temp = tempfile.TemporaryDirectory(prefix="f202-ac11-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        pkg = root / "crates" / "ocelli-wasm" / "pkg-decode"
+        pkg.mkdir(parents=True)
+        (pkg / "ocelli_wasm_bg.wasm").write_bytes(self.MODULE)
+        (pkg / "ocelli_wasm.d.ts").write_text(
+            "\n".join(f"export function {name}(): void;"
+                      for name in pin_and_size_check.DECODE_EXPORTS) + "\n")
+        ci = root / "ci"
+        ci.mkdir()
+        budget = ci / "wasm-decode-size.json"
+        budget.write_text(json.dumps(record) + "\n")
+        render = ci / "wasm-size-budget.json"
+        render.write_text('{"bytes": 2207285, "tolerance": 0.05}\n')
+        for name in ("ROOT", "DECODE_PKG", "DECODE_BUDGET"):
+            patch_ = mock.patch.object(pin_and_size_check, name,
+                                       {"ROOT": root, "DECODE_PKG": pkg,
+                                        "DECODE_BUDGET": budget}[name])
+            patch_.start()
+            self.addCleanup(patch_.stop)
+        return budget, render
+
+    def gate(self, record: dict):
+        budget, render = self.fixture(record)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            problems = pin_and_size_check.check_decode_size()
+        return problems, budget, render, output.getvalue()
+
+    def accept(self, cause: str):
+        # Runs against the fixture already in place: the caller calls
+        # fixture() first, and the patched DECODE_BUDGET is the record
+        # this accept reads and writes.
+        budget = pin_and_size_check.DECODE_BUDGET
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            problems = pin_and_size_check.accept_decode_size(cause)
+        return problems, budget, output.getvalue()
+
+    def test_gate_keeps_the_two_ceiling_rule_for_a_stale_record(self):
+        # The gate applies the two ceilings and nothing else. A stale
+        # record, the recorded raw bytes no longer equal to the built
+        # module's size, is refused only at accept time, never here: the
+        # recorded baseline sits 500 bytes above the built module and
+        # both figures are inside their ceilings, so the gate is green.
+        problems, _, _, _ = self.gate(self.base_record(
+            bytes=len(self.MODULE) + 500))
+        self.assertEqual(problems, [])
+
+    def test_gate_refuses_a_decode_module_over_the_raw_ceiling(self):
+        problems, _, _, _ = self.gate(
+            self.base_record(bytes=len(self.MODULE) // 2))
+        self.assertTrue(
+            any("decode wasm module is" in problem and "ceiling" in problem
+                for problem in problems),
+            problems)
+
+    def test_gate_refuses_gzip_over_its_ceiling(self):
+        # D9: the gzip ceiling is the recorded gzip times 1 + TOLERANCE,
+        # the same rule as the raw bytes, so a rebuild whose gzip exceeds
+        # that ceiling fails.
+        problems, _, _, _ = self.gate(
+            self.base_record(gzip_bytes=self.gzip9() // 2))
+        self.assertTrue(
+            any("gzip" in problem and "ceiling" in problem
+                for problem in problems),
+            problems)
+
+    def test_gate_accepts_gzip_within_tolerance_above_the_recorded_figure(self):
+        # The anti-hard-ceiling half of D9: a built module whose gzip
+        # sits between the recorded figure and the recorded figure times
+        # 1 + TOLERANCE passes. A hard no-tolerance gzip ceiling would
+        # refuse this module, because its gzip is above the recorded
+        # figure.
+        self.assertGreaterEqual(self.gzip9(), 64)
+        problems, _, _, _ = self.gate(
+            self.base_record(gzip_bytes=self.gzip9() - 3))
+        self.assertEqual(problems, [])
+
+    def test_gate_refuses_a_record_without_a_gzip_figure(self):
+        record = self.base_record()
+        del record["gzip_bytes"]
+        problems, _, _, _ = self.gate(record)
+        self.assertTrue(
+            any("gzip figure" in problem for problem in problems),
+            problems)
+
+    def test_gate_refuses_a_gzip_figure_measured_below_level_nine(self):
+        for level in (6, None):
+            with self.subTest(level=level):
+                record = self.base_record()
+                if level is None:
+                    del record["gzip_level"]
+                else:
+                    record["gzip_level"] = level
+                problems, _, _, _ = self.gate(record)
+                self.assertTrue(
+                    any("gzip level" in problem and "not 9" in problem
+                        for problem in problems),
+                    problems)
+
+    def test_gate_refuses_a_widened_tolerance(self):
+        problems, _, _, _ = self.gate(self.base_record(tolerance=0.5))
+        self.assertEqual(
+            problems, ["decode size tolerance is 0.5, not 0.05."])
+
+    def test_accept_writes_the_decode_record_raw_and_gzip_and_only_it(self):
+        old = self.base_record(bytes=len(self.MODULE) // 2,
+                               gzip_bytes=self.gzip9() // 2)
+        cause = "F-202 AC11: the lazy decode load walks the metadata rows."
+        budget, render = self.fixture(old)
+        problems, budget, output = self.accept(cause)
+        self.assertEqual(problems, [], output)
+        recorded = json.loads(budget.read_text())
+        self.assertEqual(recorded["bytes"], len(self.MODULE))
+        # The figure is the level 9 measurement. The payload is shaped so
+        # the level 6 figure differs, which is what makes the recorded
+        # level visible in the figure alone.
+        self.assertNotEqual(self.gzip9(),
+                            len(gzip.compress(self.MODULE, 6)))
+        self.assertEqual(recorded["gzip_bytes"], self.gzip9())
+        self.assertEqual(recorded["gzip_level"], 9)
+        self.assertEqual(recorded["tolerance"], 0.05)
+        self.assertEqual(recorded["artifact_sha256"],
+                         hashlib.sha256(self.MODULE).hexdigest())
+        self.assertIn("--accept-decode-size", recorded["note"])
+        self.assertIn("compression level 9", recorded["note"])
+        self.assertIn("stale", recorded["note"])
+        self.assertIn(cause, recorded["note"])
+        # The chain entry is the shape the render record keeps: from, to,
+        # delta, delta_fraction and cause, with the outgoing record
+        # nested whole as the first previous.
+        entry = recorded["rebaselined"]
+        self.assertEqual(entry["from"], len(self.MODULE) // 2)
+        self.assertEqual(entry["to"], len(self.MODULE))
+        self.assertEqual(entry["delta"],
+                         len(self.MODULE) - len(self.MODULE) // 2)
+        self.assertEqual(
+            entry["delta_fraction"],
+            round((len(self.MODULE) - len(self.MODULE) // 2)
+                  / (len(self.MODULE) // 2), 4))
+        self.assertEqual(entry["cause"], cause)
+        self.assertEqual(entry["previous"], old)
+        # The accept writes the decode record and nothing else.
+        self.assertEqual(render.read_bytes(),
+                         b'{"bytes": 2207285, "tolerance": 0.05}\n')
+        self.assertEqual(sorted(path.name for path in budget.parent.iterdir()),
+                         ["wasm-decode-size.json", "wasm-size-budget.json"])
+
+    def test_accept_nests_the_prior_chain_entry_under_previous(self):
+        old_entry = {"from": 10, "to": 20, "delta": 10,
+                     "delta_fraction": 1.0, "cause": "an earlier story",
+                     "previous": {"bytes": 10, "tolerance": 0.05}}
+        old = self.base_record(bytes=len(self.MODULE) // 2,
+                               rebaselined=old_entry)
+        self.fixture(old)
+        problems, budget, _ = self.accept("a cause")
+        self.assertEqual(problems, [])
+        entry = json.loads(budget.read_text())["rebaselined"]
+        self.assertEqual(entry["previous"], old_entry)
+        self.assertNotEqual(entry["previous"], old)
+
+    def test_accept_refuses_a_no_op(self):
+        budget, _ = self.fixture(self.base_record())
+        fixture = budget.read_bytes()
+        problems, _, output = self.accept("a cause")
+        self.assertEqual(len(problems), 1, output)
+        self.assertIn("Nothing moved", problems[0])
+        self.assertEqual(budget.read_bytes(), fixture)
+
+    def test_accept_refuses_a_missing_build(self):
+        budget, _ = self.fixture(self.base_record())
+        (pin_and_size_check.DECODE_PKG / "ocelli_wasm_bg.wasm").unlink()
+        fixture = budget.read_bytes()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            problems = pin_and_size_check.accept_decode_size("a cause")
+        self.assertEqual(len(problems), 1, output.getvalue())
+        self.assertIn("no .wasm found under", problems[0])
+        self.assertIn("wasm-decode", problems[0])
+        self.assertEqual(budget.read_bytes(), fixture)
+
+    def test_accept_refuses_a_module_with_the_render_feature_set(self):
+        # A decode module built with the render feature set exports the
+        # canvas name. The accept refuses it rather than re-baselining
+        # the decode record for the wrong module.
+        budget, _ = self.fixture(self.base_record())
+        dts = pin_and_size_check.DECODE_PKG / "ocelli_wasm.d.ts"
+        dts.write_text(
+            dts.read_text() + "export function attachOffscreenCanvas(): void;\n")
+        fixture = budget.read_bytes()
+        problems, _, _ = self.accept("a cause")
+        self.assertTrue(
+            any("attachOffscreenCanvas" in problem for problem in problems),
+            problems)
+        self.assertEqual(budget.read_bytes(), fixture)
+
+    def test_accept_refuses_bindings_missing_a_declared_export(self):
+        budget, _ = self.fixture(self.base_record())
+        dts = pin_and_size_check.DECODE_PKG / "ocelli_wasm.d.ts"
+        names = [name for name in pin_and_size_check.DECODE_EXPORTS
+                 if name != "ocelli_version"]
+        dts.write_text(
+            "\n".join(f"export function {name}(): void;" for name in names))
+        fixture = budget.read_bytes()
+        problems, _, _ = self.accept("a cause")
+        self.assertTrue(
+            any("ocelli_version" in problem for problem in problems),
+            problems)
+        self.assertEqual(budget.read_bytes(), fixture)
+
+    def test_accept_writes_a_first_baseline_without_a_chain(self):
+        budget, _ = self.fixture(self.base_record())
+        budget.unlink()
+        problems, _, _ = self.accept("the first one")
+        self.assertEqual(problems, [])
+        recorded = json.loads(budget.read_text())
+        self.assertEqual(recorded["bytes"], len(self.MODULE))
+        self.assertEqual(recorded["gzip_bytes"], self.gzip9())
+        self.assertNotIn("rebaselined", recorded)
+
+
 class VideoExports(unittest.TestCase):
     """The bridge surface of the video and mpeg2 packs.
 
@@ -492,6 +756,13 @@ class WasmPaths(unittest.TestCase):
             out = self.wasm / name
             out.mkdir(parents=True)
             (out / "ocelli_wasm_bg.wasm").write_bytes(b"\0asm /cargo/registry /rustc/hash /checkout/crates/x.rs")
+        # AC11. The decode module carries the same discriminating payload
+        # DecodeSize plants, because a 4-byte module compresses
+        # identically at levels 6 and 9 and the accept test's gzip
+        # assertion could then not tell a level 6 measurement from the
+        # level 9 figure D9 names.
+        (self.wasm / "pkg-decode" / "ocelli_wasm_bg.wasm").write_bytes(
+            DecodeSize.MODULE)
         self.budget = self.root / "ci" / "wasm-size-budget.json"
         self.budget.parent.mkdir()
         self.budget.write_text('{"bytes": 10000, "tolerance": 0.05}\n')
@@ -510,9 +781,23 @@ class WasmPaths(unittest.TestCase):
         self.decode_budget = self.budget.parent / "wasm-decode-size.json"
         self.video_budget = self.budget.parent / "wasm-video-size.json"
         self.mpeg2_budget = self.budget.parent / "wasm-mpeg2-size.json"
-        for record in (self.decode_budget, self.video_budget,
-                       self.mpeg2_budget):
+        for record in (self.video_budget, self.mpeg2_budget):
             record.write_text('{"bytes": 10000, "tolerance": 0.05}\n')
+        # AC11. The decode gate applies a gzip ceiling beside the raw
+        # one, so the fixture decode record carries the level 9 gzip
+        # figure of the planted module, computed by the stdlib rather
+        # than invented, and the raw baseline is the planted module's
+        # own measured size, so the decode gate is green here unless a
+        # test plants a reason for it not to be.
+        self.decode_budget.write_text(json.dumps({
+            "bytes": len(DecodeSize.MODULE),
+            "tolerance": 0.05,
+            "gzip_bytes": len(gzip.compress(
+                (self.wasm / "pkg-decode"
+                 / "ocelli_wasm_bg.wasm").read_bytes(),
+                pin_and_size_check.GZIP_LEVEL)),
+            "gzip_level": pin_and_size_check.GZIP_LEVEL,
+        }) + "\n")
         self.plant(b"\0asm", "pkg-decode", "ocelli_wasm.d.ts")
         self.plant(b"\0asm", "pkg-video", "ocelli_wasm.d.ts")
         self.plant(b"\0asm", "pkg-mpeg2", "ocelli_wasm.d.ts")
@@ -1001,6 +1286,85 @@ class WasmPaths(unittest.TestCase):
             self.plant(b"xyz/Users/someone/src/lib.rs")
             self.assertEqual(pin_and_size_check.main(["--scan-wasm-paths"]), 1)
         self.assertEqual(self.budget.read_bytes(), before)
+
+    def test_decode_accept_writes_only_its_own_record_when_clean(self):
+        # AC11's clean positive, through main(): --accept-decode-size
+        # with --cause measures the planted pkg-decode module raw and
+        # gzip at level 9, records the cause and the render-style chain,
+        # and writes nothing else. The planted module is the setUp one
+        # minus its last 64 bytes, so the accept is a genuine move and
+        # not the no-op it must refuse, and its gzip figure still tells
+        # a level 6 measurement from the level 9 figure D9 names. The
+        # render, video and mpeg2 records beside it are byte-identical.
+        self.plant(DecodeSize.MODULE[:-64], "pkg-decode")
+        render_before = self.budget.read_bytes()
+        video_before = self.video_budget.read_bytes()
+        mpeg2_before = self.mpeg2_budget.read_bytes()
+        cause = "F-202 AC11: the lazy decode load."
+        status, output = self.main(["--accept-decode-size", "--cause", cause])
+        self.assertEqual(status, 0, output)
+        self.assertIn("re-baselined", output)
+        recorded = json.loads(self.decode_budget.read_text())
+        module = (self.wasm / "pkg-decode"
+                  / "ocelli_wasm_bg.wasm").read_bytes()
+        self.assertEqual(recorded["bytes"], len(module))
+        self.assertEqual(recorded["gzip_bytes"], len(gzip.compress(module, 9)))
+        self.assertEqual(recorded["gzip_level"], 9)
+        self.assertEqual(recorded["tolerance"], 0.05)
+        self.assertIn(cause, recorded["note"])
+        self.assertIn("--accept-decode-size", recorded["note"])
+        self.assertEqual(recorded["rebaselined"]["from"],
+                         len(DecodeSize.MODULE))
+        self.assertEqual(recorded["rebaselined"]["to"], len(module))
+        self.assertEqual(recorded["rebaselined"]["cause"], cause)
+        self.assertEqual(recorded["rebaselined"]["previous"]["bytes"],
+                         len(DecodeSize.MODULE))
+        self.assertEqual(self.budget.read_bytes(), render_before)
+        self.assertEqual(self.video_budget.read_bytes(), video_before)
+        self.assertEqual(self.mpeg2_budget.read_bytes(), mpeg2_before)
+
+    def test_decode_accept_without_a_cause_is_refused(self):
+        # AC11 records the cause beside the measurement, so the accept
+        # flag without --cause is refused before anything is written.
+        fixture = self.decode_budget.read_bytes()
+        status, output = self.main(["--accept-decode-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("--cause", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.decode_budget.read_bytes(), fixture)
+
+    def test_decode_accept_refuses_a_leaking_package_without_writing_its_record(self):
+        # The F-281 pre-write refusal guards the decode accept too: one
+        # scan runs before the write, and a leaking pkg-decode module
+        # leaves its record byte for byte unchanged.
+        self.plant(b"\0asm/Users/someone/src/lib.rs", "pkg-decode")
+        render_before = self.budget.read_bytes()
+        fixture = self.decode_budget.read_bytes()
+        status, output = self.main(["--accept-decode-size", "--cause", "c"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm path", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.decode_budget.read_bytes(), fixture)
+        self.assertEqual(self.budget.read_bytes(), render_before)
+
+    def test_decode_accept_refuses_a_no_op_when_nothing_moved(self):
+        # The built module's raw bytes still equal the recorded bytes, so
+        # there is nothing moved to re-baseline and the accept refuses
+        # instead of silently re-certifying the same figure.
+        module = (self.wasm / "pkg-decode"
+                  / "ocelli_wasm_bg.wasm").read_bytes()
+        self.decode_budget.write_text(json.dumps({
+            "bytes": len(module),
+            "tolerance": 0.05,
+            "gzip_bytes": len(gzip.compress(module, 9)),
+            "gzip_level": 9,
+        }) + "\n")
+        fixture = self.decode_budget.read_bytes()
+        status, output = self.main(["--accept-decode-size", "--cause", "c"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("Nothing moved", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.decode_budget.read_bytes(), fixture)
 
 
 

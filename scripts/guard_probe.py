@@ -50,6 +50,7 @@ something about the deep set.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import subprocess
@@ -254,6 +255,16 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
         box.write("crates/ocelli-wasm/pkg-decode/ocelli_wasm.d.ts", bindings)
         box.write("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm",
                   b"\x00" * 1000)
+        # AC11. The decode gate applies a gzip ceiling beside the raw one,
+        # so a healthy control's record carries a measured gzip figure at
+        # the recorded level, the way the mpeg2 record below is measured
+        # for the planted module rather than copied from the tree.
+        box.write("ci/wasm-decode-size.json", json.dumps({
+            "bytes": 1000,
+            "tolerance": 0.05,
+            "gzip_bytes": len(gzip.compress(b"\x00" * 1000, pins.GZIP_LEVEL)),
+            "gzip_level": pins.GZIP_LEVEL,
+        }) + "\n")
         # F-241. The video module is checked by the same run, so a healthy
         # control carries it too, under its own recorded ceiling with the
         # bridge exports.
