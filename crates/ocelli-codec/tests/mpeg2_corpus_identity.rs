@@ -1,13 +1,21 @@
-//! AC7's native frame-code check over the six MPEG-2 corpus clips, F-242
+//! AC7's native frame-code check over the MPEG-2 corpus clips, F-242
 //! slice B: frame `n` requested in a shuffled order carries the embedded
 //! code `n`, all `N` of `N`, for the progressive, interlaced field-picture
-//! and interlaced frame-picture clips, and the MONOCHROME2 clip's Y plane
-//! equals the progressive colour clip's Y plane byte for byte.
+//! and interlaced frame-picture clips, and each clip's Part 10 wrapper
+//! matches the gold's recorded `part10_sha256`.
 //!
 //! The clips are the `corpus/manifest.tsv` rows `synthetic/video_mpeg2_es.dcm`,
 //! `video_mpeg2_ts.dcm`, `video_mpeg2_es_interlaced.dcm`,
-//! `video_mpeg2_es_fields.dcm`, `video_mpeg2_ps.dcm` and
-//! `video_mpeg2_es_mono2.dcm`. PS3.5 8.2.5 embeds one MPEG-2 video stream in
+//! `video_mpeg2_es_fields.dcm` and `video_mpeg2_ps.dcm`. The sixth MPEG-2
+//! row, `video_mpeg2_es_mono2.dcm`, embeds the progressive clip's own
+//! stream under the MONOCHROME2 wrapper, so its decode is already pinned by
+//! the colour table here, and its photometric route is pinned through the
+//! real page by `examples/folder-viewer/tests/browser/video.mjs`'s mono row
+//! and natively by `examples/folder-viewer/tests/preview.rs`'s
+//! `colour_server_channels_and_held_window_survive_a_refusal`, which holds
+//! the preview server's one-channel reply to a MONOCHROME2 frame.
+//!
+//! PS3.5 8.2.5 embeds one MPEG-2 video stream in
 //! each row, and each stream is published beside its gold as
 //! `corpus/data/video_streams/<clip>.bin` with `<clip>.gold.json`, whose
 //! `decoded_frames` names every frame's embedded code. The wrapper is
@@ -40,8 +48,8 @@ use ocelli_codec::video::{VideoCodec, demux};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// The five colour clips and the MONOCHROME2 clip, by their corpus stream
-/// stem under `corpus/data/video_streams`.
+/// The five colour clips, by their corpus stream stem under
+/// `corpus/data/video_streams`.
 const COLOUR_CLIPS: [&str; 5] = [
     "video_mpeg2_es",
     "video_mpeg2_ts",
@@ -49,12 +57,6 @@ const COLOUR_CLIPS: [&str; 5] = [
     "video_mpeg2_es_fields",
     "video_mpeg2_ps",
 ];
-const MONO_CLIP: &str = "video_mpeg2_es_mono2";
-/// The progressive colour clip whose Y plane the MONOCHROME2 clip must
-/// reproduce byte for byte: the same encoded stream published twice, once
-/// under PS3.5 8.2.5's YBR_PARTIAL_420 three-sample wrapper and once under
-/// the one-sample MONOCHROME2 wrapper.
-const PROGRESSIVE_CLIP: &str = "video_mpeg2_es";
 
 /// `scripts/video_synth.py`'s interlaced source levels and the margin its
 /// publication check allows a conforming quantiser.
@@ -62,26 +64,16 @@ const INTERLACE_EVEN_LEVEL: u32 = 100;
 const INTERLACE_ODD_LEVEL: u32 = 156;
 const INTERLACE_BAND_TOLERANCE: u32 = 12;
 
-/// The corpus root of this worktree, `corpus` beside the crate.
+/// The corpus root of this worktree, `corpus` under the workspace root.
 fn corpus_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus")
 }
 
-/// The named skip both tests share, so a missing corpus never passes
-/// silently.
-fn corpus_absent() -> bool {
-    let present = corpus_root().join("data").is_dir();
-    if !present {
-        eprintln!(
-            "skipped: the MPEG-2 corpus is absent, AC7 needs corpus/data populated beside the corpus manifest"
-        );
-    }
-    !present
-}
-
 /// One corpus stream with its gold, read and digest-checked. The gold
 /// names the clip's own SHA-256, so a stream that no longer matches its
-/// gold is refused before any decode is believed.
+/// gold is refused before any decode is believed, and the manifest row's
+/// Part 10 wrapper is refused unless it matches the gold's recorded
+/// `part10_sha256`.
 fn open_clip(stem: &str) -> Result<(Mpeg2Session, Value), String> {
     let dir = corpus_root().join("data/video_streams");
     let bytes = std::fs::read(dir.join(format!("{stem}.bin")))
@@ -100,6 +92,7 @@ fn open_clip(stem: &str) -> Result<(Mpeg2Session, Value), String> {
             "{stem}: the corpus stream does not match its gold digest"
         ));
     }
+    assert_part10_digest(stem, &gold)?;
     let table = demux(&bytes, VideoCodec::Mpeg2)
         .map_err(|error| format!("{stem}: the corpus stream does not demux: {error:?}"))?;
     let session = Mpeg2Session::open(&table, &bytes)
@@ -112,6 +105,40 @@ fn open_clip(stem: &str) -> Result<(Mpeg2Session, Value), String> {
         ));
     }
     Ok((session, gold))
+}
+
+/// Reads the manifest row whose file name is the gold's `case.name` and
+/// refuses unless the Part 10 wrapper at that row matches the gold's
+/// recorded `part10_sha256`. This pins the link the published stream
+/// claims: the `.bin` is the encapsulated Pixel Data of the manifest row's
+/// `.dcm`, so a republished stream or a rewritten wrapper fails here
+/// before any decode is believed.
+fn assert_part10_digest(stem: &str, gold: &Value) -> Result<(), String> {
+    let name = gold
+        .pointer("/case/name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{stem}: the corpus gold names no Part 10 file"))?;
+    let manifest = std::fs::read_to_string(corpus_root().join("manifest.tsv"))
+        .map_err(|error| format!("{stem}: the corpus manifest is unreadable: {error}"))?;
+    let row = manifest
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.split('\t').next().unwrap_or_default())
+        .filter(|path| *path != "path")
+        .find(|path| Path::new(path).file_name().is_some_and(|base| base == name))
+        .ok_or_else(|| format!("{stem}: the corpus manifest holds no row for {name}"))?;
+    let recorded = gold
+        .get("part10_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{stem}: the corpus gold names no Part 10 digest"))?;
+    let bytes = std::fs::read(corpus_root().join("data").join(row))
+        .map_err(|error| format!("{stem}: the Part 10 file {row} is unreadable: {error}"))?;
+    if format!("{:x}", Sha256::digest(&bytes)) != recorded {
+        return Err(format!(
+            "{stem}: the Part 10 file {row} does not match its gold digest"
+        ));
+    }
+    Ok(())
 }
 
 /// The gold's per-frame records, one per presentation position.
@@ -255,11 +282,9 @@ fn assert_sample(stem: &str, gold: &Value, sample: usize, frame: &Frame) -> Resu
 /// every clip is decoded in one fixed-seed shuffled order, and each shown
 /// frame carries the gold's code for it, all 60 of 60.
 #[test]
+#[ignore = "requires the verified local corpus through bin/ocelli.sh gate corpus"]
 fn every_colour_clip_in_a_shuffled_order_shows_frame_n_with_its_embedded_code_n()
 -> Result<(), String> {
-    if corpus_absent() {
-        return Ok(());
-    }
     for stem in COLOUR_CLIPS {
         let (mut session, gold) = open_clip(stem)?;
         for sample in shuffled(session.sample_count()) {
@@ -275,8 +300,8 @@ fn every_colour_clip_in_a_shuffled_order_shows_frame_n_with_its_embedded_code_n(
 /// uses and no session state can rely on.
 fn shuffled(count: usize) -> Vec<usize> {
     let mut values: Vec<usize> = (0..count).collect();
-    // The browser's state is a u32; the mask keeps this usize arithmetic to
-    // the same 32-bit wrap, so the two walks visit the same order.
+    // The browser's state is a u32 and the mask keeps this usize arithmetic
+    // to the same 32-bit wrap, so the two walks visit the same order.
     const MASK: usize = 0xFFFF_FFFF;
     let mut state: usize = 0x0241_c0de;
     for at in (1..count).rev() {
@@ -285,64 +310,4 @@ fn shuffled(count: usize) -> Vec<usize> {
         values.swap(at, other);
     }
     values
-}
-
-/// AC7's MONOCHROME2 clause: the mono clip's Y plane equals the progressive
-/// colour clip's Y plane byte for byte, frame by frame, through the same
-/// session decode. The two rows embed the same encoded stream, so any
-/// difference would be the monochrome chain's own doing.
-#[test]
-fn the_monochrome2_clip_y_plane_equals_the_progressive_colour_clip_y_plane() -> Result<(), String> {
-    if corpus_absent() {
-        return Ok(());
-    }
-    let (mut colour, colour_gold) = open_clip(PROGRESSIVE_CLIP)?;
-    let count = colour.sample_count();
-    let mut colour_y: Vec<u8> = Vec::new();
-    for sample in 0..count {
-        let frame = decode(&mut colour, sample, PROGRESSIVE_CLIP)?;
-        assert_sample(PROGRESSIVE_CLIP, &colour_gold, sample, &frame)?;
-        if sample == 0 {
-            let capacity = count
-                .checked_mul(frame.y.len())
-                .ok_or_else(|| String::from("the colour clip's Y planes do not fit"))?;
-            colour_y.reserve(capacity);
-        }
-        colour_y.extend_from_slice(&frame.y);
-    }
-    let luma_size = colour_y
-        .len()
-        .checked_div(count)
-        .filter(|&size| size > 0)
-        .ok_or_else(|| String::from("the colour clip decoded no frames"))?;
-    let (mut mono, mono_gold) = open_clip(MONO_CLIP)?;
-    if mono.sample_count() != count {
-        return Err(format!(
-            "{MONO_CLIP}: the mono clip counts {} frames where the colour clip counts {count}",
-            mono.sample_count()
-        ));
-    }
-    for sample in 0..count {
-        let frame = decode(&mut mono, sample, MONO_CLIP)?;
-        assert_sample(MONO_CLIP, &mono_gold, sample, &frame)?;
-        if frame.y.len() != luma_size {
-            return Err(format!(
-                "{MONO_CLIP}: frame {sample}'s Y plane holds {} samples where the colour clip holds {luma_size}",
-                frame.y.len()
-            ));
-        }
-        let offset = sample
-            .checked_mul(luma_size)
-            .ok_or_else(|| format!("{MONO_CLIP}: frame {sample}'s Y offset overflows"))?;
-        if frame
-            .y
-            .iter()
-            .ne(colour_y.iter().skip(offset).take(luma_size))
-        {
-            return Err(format!(
-                "{MONO_CLIP}: frame {sample}'s Y plane differs from {PROGRESSIVE_CLIP}'s"
-            ));
-        }
-    }
-    Ok(())
 }

@@ -593,7 +593,8 @@ run_gate() {
                  python3 scripts/corpus_check.py &&
                  python3 scripts/corpus_check.py --decode-digests &&
                  python3 scripts/corpus_tests.py --metadata-check &&
-                 cargo test -p ocelli-dicom --test corpus -- --ignored ;;
+                 cargo test -p ocelli-dicom --test corpus -- --ignored &&
+                 cargo test -p ocelli-codec --test mpeg2_corpus_identity -- --ignored ;;
     # F-011. The reference half renders and the comparator judges, and the gate
     # means both. Chained on `&&` for the reason the corpus arm gives above: a
     # case arm returns the status of its LAST command, so an unchained

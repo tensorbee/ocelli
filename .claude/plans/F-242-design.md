@@ -446,8 +446,18 @@ the story incomplete. These remain.
   and the ffmpeg version and command in `docs/lld/codecs.md` under D14.
 - **AC7, native frame codes, done in S49 slice B.** `crates/ocelli-codec/tests/mpeg2_corpus_identity.rs` reads frame `n`'s embedded
   code from all five colour clips in a fixed-seed shuffled order, all 60 of
-  60, with the interlaced field bands checked, and pins the MONOCHROME2
-  clip's Y plane to the progressive clip's byte for byte.
+  60, with the interlaced field bands checked and each clip's Part 10
+  wrapper held to the gold's recorded `part10_sha256`. The tests are
+  `#[ignore]`d with the corpus reason and run by `bin/ocelli.sh gate
+  corpus`. AC7's MONOCHROME2 clause is not pinned by that suite, because a
+  second native decode of the mono clip's stream, which is the progressive
+  clip's own stream under the MONOCHROME2 wrapper, proves nothing about
+  the monochrome chain. The clause is pinned through the real page by
+  `examples/folder-viewer/tests/browser/video.mjs`'s mono row
+  (`monochrome2Case`, slice A) and natively by
+  `examples/folder-viewer/tests/preview.rs`'s
+  `colour_server_channels_and_held_window_survive_a_refusal`, which holds
+  the preview server's one-channel reply to a MONOCHROME2 frame.
 - **AC5, IEEE 1180 statistics.** Annex A requirement 2 is recorded as
   limits, not measured values.
 - **AC14.** The reconciliation against the in-force H.262 edition is open.

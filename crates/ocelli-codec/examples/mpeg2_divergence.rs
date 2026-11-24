@@ -8,8 +8,7 @@
 //! stride or plane-order defect shows as a large difference where an IDCT
 //! difference is small.
 //!
-//! Ignored by default because it needs the local corpus and ffmpeg. Run it
-//! with:
+//! It needs the local corpus and ffmpeg. Run it with:
 //!
 //! ```text
 //! CARGO_TARGET_DIR=<target> cargo run -p ocelli-codec \
@@ -17,10 +16,14 @@
 //! ```
 //!
 //! The corpus root is the directory holding `data/video_streams`, tracked
-//! `corpus` beside the workspace root by default. The ffmpeg command run
-//! for a colour clip is the corpus gold's own recorded decoder command
-//! (`scripts/video_synth.py`'s `decoder_command`), with `gray` in place of
-//! `yuv420p` for the MONOCHROME2 clip's single plane.
+//! `corpus` under the workspace root by default. The ffmpeg command run
+//! for every clip is the corpus gold's own recorded decoder command
+//! (`scripts/video_synth.py`'s `decoder_command`), `yuv420p` for all six,
+//! so the MONOCHROME2 clip's row is measured against that output like
+//! every other clip's. Each stream is refused unless its SHA-256 matches
+//! its gold's `clip_sha256` before any decode is believed, and the run
+//! fails if any frame's code does not read back as its index from both
+//! decodes.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -29,6 +32,7 @@ use std::process::{Command, Stdio};
 use ocelli_codec::video::mpeg2::picture::Frame;
 use ocelli_codec::video::mpeg2::session::Mpeg2Session;
 use ocelli_codec::video::{VideoCodec, demux};
+use sha2::Digest;
 
 /// The six corpus clips by their stream stem, colour first, the
 /// MONOCHROME2 clip last.
@@ -41,9 +45,8 @@ const CLIPS: [&str; 6] = [
     "video_mpeg2_es_mono2",
 ];
 
-/// The corpus gold's decoder command for one clip. `gray` replaces
-/// `yuv420p` for the MONOCHROME2 clip, whose visible frame is the single Y
-/// plane.
+/// The ffmpeg command for one clip, the corpus gold's own recorded decoder
+/// command with the clip's path in place of its bare file name.
 fn ffmpeg_command(clip: &Path, pix_fmt: &str) -> Command {
     let mut command = Command::new("ffmpeg");
     command
@@ -170,15 +173,17 @@ struct PlaneRecords {
 }
 
 impl PlaneRecords {
+    /// Keeps the first frame on ties, so an all-equal plane names its
+    /// first frame rather than its last.
     fn record(&mut self, frame: usize, largest: u32, mean: f64) {
         self.largest = self.largest.max(largest);
         self.mean_sum += mean;
         match self.worst_frame_largest {
-            Some((worst, _)) if worst > largest => {}
+            Some((worst, _)) if worst >= largest => {}
             _ => self.worst_frame_largest = Some((largest, frame)),
         }
         match self.worst_frame_mean {
-            Some((worst, _)) if worst > mean => {}
+            Some((worst, _)) if worst >= mean => {}
             _ => self.worst_frame_mean = Some((mean, frame)),
         }
     }
@@ -189,8 +194,16 @@ impl PlaneRecords {
         let mean = self.mean_sum / samples;
         let (worst_largest, at_largest) = self.worst_frame_largest.unwrap_or((0, 0));
         let (worst_mean, at_mean) = self.worst_frame_mean.unwrap_or((0.0, 0));
+        let largest_at = match self.worst_frame_largest {
+            Some(_) => format!("frame {at_largest}"),
+            None => String::from("no frame"),
+        };
+        let mean_at = match self.worst_frame_mean {
+            Some(_) => format!("frame {at_mean}"),
+            None => String::from("no frame"),
+        };
         println!(
-            "    {name}: largest {} mean {mean:.4} | worst frame {at_largest}: largest {worst_largest} | worst frame {at_mean}: mean {worst_mean:.4}",
+            "    {name}: largest {} mean {mean:.4} | worst {largest_at}: largest {worst_largest} | worst {mean_at}: mean {worst_mean:.4}",
             self.largest
         );
     }
@@ -213,8 +226,9 @@ fn open_session(stream: &[u8], stem: &str) -> Result<Mpeg2Session, String> {
         .map_err(|error| format!("{stem}: the corpus stream does not open: {error:?}"))
 }
 
-/// One decoded frame's raw byte count from the sequence's coded sizes.
-fn expected_frame_bytes(session: &Mpeg2Session, mono: bool) -> Result<usize, String> {
+/// One decoded frame's raw byte count from the sequence's coded sizes,
+/// PS3.3 C.7.6.3.1.3's three planes, 4:2:0.
+fn expected_frame_bytes(session: &Mpeg2Session) -> Result<usize, String> {
     let sequence = session.sequence();
     let samples = usize::try_from(
         sequence
@@ -223,23 +237,42 @@ fn expected_frame_bytes(session: &Mpeg2Session, mono: bool) -> Result<usize, Str
             .ok_or_else(|| String::from("the sequence's size overflows"))?,
     )
     .map_err(|_| String::from("the sequence's size does not fit the address size"))?;
-    if mono {
-        Ok(samples)
-    } else {
-        Ok(samples + 2 * (samples / 4))
+    Ok(samples + 2 * (samples / 4))
+}
+
+/// One clip's gold, read and digest-checked against the published stream
+/// before any decode is believed.
+fn checked_gold(stem: &str, streams: &Path, bytes: &[u8]) -> Result<serde_json::Value, String> {
+    let gold_text = std::fs::read_to_string(streams.join(format!("{stem}.gold.json")))
+        .map_err(|error| format!("{stem}: the corpus gold is unreadable: {error}"))?;
+    let gold: serde_json::Value = serde_json::from_str(&gold_text)
+        .map_err(|error| format!("{stem}: the corpus gold does not parse: {error}"))?;
+    let recorded = gold
+        .get("clip_sha256")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("{stem}: the corpus gold names no clip digest"))?;
+    if format!("{:x}", sha2::Sha256::digest(bytes)) != recorded {
+        return Err(format!(
+            "{stem}: the corpus stream does not match its gold digest"
+        ));
     }
+    Ok(gold)
 }
 
 /// Measures one clip: the session's decode against ffmpeg's raw planes.
 fn measure_clip(stem: &str, streams: &Path) -> Result<(), String> {
-    let mono = stem == "video_mpeg2_es_mono2";
-    let pix_fmt = if mono { "gray" } else { "yuv420p" };
     let clip = streams.join(format!("{stem}.bin"));
     let bytes = std::fs::read(&clip)
         .map_err(|error| format!("{stem}: the stream is unreadable: {error}"))?;
+    checked_gold(stem, streams, &bytes)?;
+    // The gold's own decoder_argv asks for yuv420p on every clip, the
+    // MONOCHROME2 one included, so every row compares the same three planes
+    // and the mono row's figure is a decoder measurement, not a conversion
+    // baseline.
+    let pix_fmt = "yuv420p";
     let mut session = open_session(&bytes, stem)?;
     let frames = session.sample_count();
-    let frame_bytes = expected_frame_bytes(&session, mono)?;
+    let frame_bytes = expected_frame_bytes(&session)?;
     let mut command = ffmpeg_command(&clip, pix_fmt);
     println!("clip {stem}.bin ({frames} frames, pix_fmt {pix_fmt})");
     println!("  command: {}", command_line(&command));
@@ -274,7 +307,6 @@ fn measure_clip(stem: &str, streams: &Path) -> Result<(), String> {
         ));
     }
     let mut records = Records::default();
-    let mut codes_match = true;
     for frame in 0..frames {
         let mut out = Frame {
             width: 0,
@@ -295,50 +327,43 @@ fn measure_clip(stem: &str, streams: &Path) -> Result<(), String> {
         let their_luma = theirs.get(..luma).ok_or_else(|| {
             format!("{stem}: ffmpeg's frame {frame} holds no luma plane of {luma} samples")
         })?;
-        let (their_cb, their_cr) = if mono {
-            let empty: &[u8] = &[];
-            (empty, empty)
-        } else {
-            (
-                theirs
-                    .get(luma..luma + chroma)
-                    .ok_or_else(|| format!("{stem}: ffmpeg's frame {frame} holds no Cb plane"))?,
-                theirs
-                    .get(luma + chroma..)
-                    .ok_or_else(|| format!("{stem}: ffmpeg's frame {frame} holds no Cr plane"))?,
-            )
-        };
+        let their_cb = theirs
+            .get(luma..luma + chroma)
+            .ok_or_else(|| format!("{stem}: ffmpeg's frame {frame} holds no Cb plane"))?;
+        let their_cr = theirs
+            .get(luma + chroma..)
+            .ok_or_else(|| format!("{stem}: ffmpeg's frame {frame} holds no Cr plane"))?;
         let our_code = identity_from_luma(&out.y, out.width)?;
         let their_code = identity_from_luma(their_luma, out.width)?;
-        if usize::from(our_code) != frame || usize::from(their_code) != frame {
-            codes_match = false;
+        // AC9 reads the frame code back exactly from every frame of both
+        // decodes, so a disagreement is a refusal naming the first frame
+        // and side, never a silent omission from the record.
+        if usize::from(our_code) != frame {
+            return Err(format!(
+                "{stem}: frame {frame}'s code reads {our_code} from this decoder where the frame index names {frame}"
+            ));
+        }
+        if usize::from(their_code) != frame {
+            return Err(format!(
+                "{stem}: frame {frame}'s code reads {their_code} from ffmpeg where the frame index names {frame}"
+            ));
         }
         let (y_largest, y_mean) = divergence(&out.y, their_luma)?;
         records.y.record(frame, y_largest, y_mean);
-        if mono {
-            println!(
-                "  frame {frame} code ours {our_code} ffmpeg {their_code}: y largest {y_largest} mean {y_mean:.4}"
-            );
-        } else {
-            let (cb_largest, cb_mean) = divergence(&out.cb, their_cb)?;
-            records.cb.record(frame, cb_largest, cb_mean);
-            let (cr_largest, cr_mean) = divergence(&out.cr, their_cr)?;
-            records.cr.record(frame, cr_largest, cr_mean);
-            println!(
-                "  frame {frame} code ours {our_code} ffmpeg {their_code}: y largest {y_largest} mean {y_mean:.4} | cb largest {cb_largest} mean {cb_mean:.4} | cr largest {cr_largest} mean {cr_mean:.4}"
-            );
-        }
-    }
-    records.y.print("y", frames);
-    if !mono {
-        records.cb.print("cb", frames);
-        records.cr.print("cr", frames);
-    }
-    if codes_match {
+        let (cb_largest, cb_mean) = divergence(&out.cb, their_cb)?;
+        records.cb.record(frame, cb_largest, cb_mean);
+        let (cr_largest, cr_mean) = divergence(&out.cr, their_cr)?;
+        records.cr.record(frame, cr_largest, cr_mean);
         println!(
-            "  codes: every frame's code read back from both decodes equals its index, {frames} of {frames}"
+            "  frame {frame} code ours {our_code} ffmpeg {their_code}: y largest {y_largest} mean {y_mean:.4} | cb largest {cb_largest} mean {cb_mean:.4} | cr largest {cr_largest} mean {cr_mean:.4}"
         );
     }
+    records.y.print("y", frames);
+    records.cb.print("cb", frames);
+    records.cr.print("cr", frames);
+    println!(
+        "  codes: every frame's code read back from both decodes equals its index, {frames} of {frames}"
+    );
     Ok(())
 }
 
