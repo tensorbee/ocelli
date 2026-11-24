@@ -14,8 +14,8 @@ use ocelli_pixel::{
     VoiTransform,
 };
 use ocelli_render::{
-    BlendMode, FrameOutcome, GraphError, Interpolation, OrthoError, Pass, RenderGraph, StackPass,
-    StoredRoute, Tier, VoiParams, present_plane,
+    Background, BlendMode, FrameOutcome, GraphError, Interpolation, OrthoError, Pass, RenderGraph,
+    StackPass, StoredRoute, Tier, VoiParams, present_plane,
 };
 use ocelli_volume::{
     Level, OrthoImage, OrthoPlane, PlaneSample, SlicePresence, Volume, VoxelKind, VoxelStore,
@@ -28,14 +28,14 @@ const TWO_ULP_AT_255: f32 = 1e-4;
 fn ortho_viewport_is_unavailable_on_tier_c() {
     let image = row(&[PlaneSample::Present(1.0), PlaneSample::Present(2.0)]);
     let mut calls = 0_u32;
-    let refused = present_plane(Tier::Cpu, &image, |_| {
+    let refused = present_plane(Tier::Cpu, &image, Background::Refuse, |_, _| {
         calls = calls.saturating_add(1);
         Ok(())
     });
     assert!(matches!(refused, Err(OrthoError::TierCUnavailable)));
     assert_eq!(calls, 0);
     let missing = row(&[PlaneSample::Absent]);
-    let refused = present_plane(Tier::Cpu, &missing, |_| {
+    let refused = present_plane(Tier::Cpu, &missing, Background::Refuse, |_, _| {
         calls = calls.saturating_add(1);
         Ok(())
     });
@@ -51,7 +51,7 @@ fn an_absent_sample_is_not_uploaded() {
         PlaneSample::Present(11.0),
     ]);
     let mut calls = 0_u32;
-    let refused = present_plane(Tier::A, &image, |_| {
+    let refused = present_plane(Tier::A, &image, Background::Refuse, |_, _| {
         calls = calls.saturating_add(1);
         Ok(())
     });
@@ -68,7 +68,7 @@ fn a_complete_plane_hands_stored_values_to_the_upload() {
         PlaneSample::Present(11.0),
     ]);
     let mut seen = Vec::new();
-    let uploaded = present_plane(Tier::A, &image, |samples| {
+    let uploaded = present_plane(Tier::A, &image, Background::Refuse, |samples, _| {
         seen = samples.to_vec();
         Ok(())
     });
@@ -313,7 +313,7 @@ fn axial_upload_matches_the_lut_chain() {
     assert_eq!(graph.uploads(), 0);
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &axial)
+            .show_ortho(&context, &adapter, viewport, &axial, Background::Refuse)
             .is_ok()
     );
     assert_eq!(graph.uploads(), 1);
@@ -331,7 +331,7 @@ fn axial_upload_matches_the_lut_chain() {
     let Ok(sagittal) = sagittal else { return };
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &sagittal)
+            .show_ortho(&context, &adapter, viewport, &sagittal, Background::Refuse)
             .is_ok()
     );
     assert_eq!(graph.uploads(), 2);
@@ -380,7 +380,7 @@ fn an_absent_plane_does_not_replace_the_texture() {
     let Ok(axial) = axial else { return };
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &axial)
+            .show_ortho(&context, &adapter, viewport, &axial, Background::Refuse)
             .is_ok()
     );
     assert_eq!(graph.uploads(), 1);
@@ -396,7 +396,7 @@ fn an_absent_plane_does_not_replace_the_texture() {
     let missing = volume.reslice(OrthoPlane::Axial { slice: 1.0 });
     let Ok(missing) = missing else { return };
     assert!(matches!(
-        graph.show_ortho(&context, &adapter, viewport, &missing),
+        graph.show_ortho(&context, &adapter, viewport, &missing, Background::Refuse),
         Err(OrthoError::PlaneIncomplete)
     ));
     assert_eq!(graph.uploads(), 1);
@@ -440,7 +440,7 @@ fn a_linear_stack_refuses_the_orthographic_plane() {
     let selected = graph.set_stack_interpolation(&context, viewport, Interpolation::Linear);
     assert!(selected.is_ok());
     assert_eq!(graph.uploads(), 0);
-    let refused = graph.show_ortho(&context, &adapter, viewport, &axial);
+    let refused = graph.show_ortho(&context, &adapter, viewport, &axial, Background::Refuse);
     assert!(matches!(refused, Err(OrthoError::SecondInterpolant)));
     assert_eq!(graph.uploads(), 0);
 }
@@ -479,7 +479,7 @@ fn a_linear_selection_after_an_orthographic_upload_is_refused() {
     let Ok(axial) = axial else { return };
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &axial)
+            .show_ortho(&context, &adapter, viewport, &axial, Background::Refuse)
             .is_ok()
     );
     assert_eq!(graph.uploads(), 1);
@@ -489,7 +489,7 @@ fn a_linear_selection_after_an_orthographic_upload_is_refused() {
     // A linear mode would refuse this second plane before another upload.
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &axial)
+            .show_ortho(&context, &adapter, viewport, &axial, Background::Refuse)
             .is_ok()
     );
     assert_eq!(graph.uploads(), 2);

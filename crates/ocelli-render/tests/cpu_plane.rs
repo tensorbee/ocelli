@@ -14,7 +14,7 @@ use ocelli_pixel::{
     VoiTransform,
 };
 use ocelli_render::{
-    CpuRaster, Interpolation, OrthoError, RasterError, RasterGrid, RasterQuality,
+    Background, CpuRaster, Interpolation, OrthoError, RasterError, RasterGrid, RasterQuality,
     copy_plane_stored, present_cpu_plane,
 };
 use ocelli_viewport::presentation::{Colormap, Presentation};
@@ -81,6 +81,7 @@ fn a_refusal_publishes_nothing() {
         &View::new(),
         &passthrough(),
         &mixed,
+        Background::Refuse,
         quality,
         &mut out,
     );
@@ -108,6 +109,7 @@ fn a_refusal_publishes_nothing() {
         &View::new(),
         &passthrough(),
         &one,
+        Background::Refuse,
         quality,
         &mut bytes,
     );
@@ -131,6 +133,7 @@ fn a_linear_raster_refuses_the_plane_and_keeps_the_mode() {
         &View::new(),
         &passthrough(),
         &axial,
+        Background::Refuse,
         quality,
         &mut out,
     );
@@ -174,6 +177,7 @@ fn present_frame(image: &OrthoImage, css_width: f64, css_height: f64) -> Vec<u8>
         &View::new(),
         &passthrough(),
         image,
+        Background::Refuse,
         quality,
         &mut out,
     );

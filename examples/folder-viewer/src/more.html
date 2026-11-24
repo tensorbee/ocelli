@@ -379,12 +379,12 @@ for sample in &amp;axial.samples {
 }</code></pre>
 </details>
 <details class="api-details"><summary>Library API details</summary>
-<pre><code>use ocelli_render::{present_cpu_plane, present_plane};
+<pre><code>use ocelli_render::{Background, present_cpu_plane, present_plane};
 
-present_plane(tier, &amp;axial, |samples| upload(samples))?;                      // tiers A and B
-present_cpu_plane(&amp;mut raster, &amp;view, &amp;presentation, &amp;axial, quality, &amp;mut out)?; // tier C</code></pre>
+present_plane(tier, &amp;axial, Background::Refuse, |samples, mask| upload(samples, mask))?;   // tiers A and B
+present_cpu_plane(&amp;mut raster, &amp;view, &amp;presentation, &amp;axial, Background::Mask, quality, &amp;mut out)?; // tier C</code></pre>
 </details>
-    <p class="tiers">Tiers A and B present through <code>present_plane</code> and <code>RenderGraph::show_ortho</code>. Tier C presents through <code>present_cpu_plane</code> into <code>CpuRaster</code>. An absent sample or a raster refusal writes nothing.</p>
+    <p class="tiers">Tiers A and B present through <code>present_plane</code> and <code>RenderGraph::show_ortho</code>. Tier C presents through <code>present_cpu_plane</code> into <code>CpuRaster</code>. Under <code>Background::Refuse</code> an absent sample or a raster refusal writes nothing. Under <code>Background::Mask</code> an absent texel carries the placeholder value and a presence mask, and the shader draws display byte 0 there after the LUT, under any window and under invert.</p>
   </section>
 
   <section class="feature" id="slab">

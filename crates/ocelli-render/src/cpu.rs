@@ -1190,6 +1190,30 @@ impl CpuRaster {
         self.sample_at(source, map, css_x, css_y)
     }
 
+    /// The source texel one target pixel samples, through this raster's own
+    /// mapping.
+    ///
+    /// F-203's tier C background pass reads this after [`Self::raster_into`],
+    /// so the absent-texel byte lands where the raster itself put the sample
+    /// and no second mapping is written. `None` when the pixel samples
+    /// outside the source grid. Nearest only: the caller refuses a linear
+    /// raster before any draw.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::Singular`] when the view is singular, and
+    /// [`RasterError::Extent`] when `pixel` is outside `target`.
+    pub(crate) fn source_texel_at(
+        &self,
+        view: &View,
+        source: [u32; 2],
+        target: [u32; 2],
+        pixel: [u32; 2],
+    ) -> Result<Option<usize>, RasterError> {
+        let map = index_map(view, source)?;
+        self.texel(source, target, &map, pixel)
+    }
+
     fn sample_at(
         &self,
         source: [u32; 2],

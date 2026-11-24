@@ -3,9 +3,12 @@
 //! Tier A and tier B upload that plane through the stack pass.
 //! Tier C presents the same samples through [`present_cpu_plane`] and
 //! [`crate::cpu::CpuRaster`]. [`present_plane`] still returns
-//! [`OrthoError::TierCUnavailable`] before it reads the image. An absent
-//! sample publishes nothing, so the last complete frame stays. A linear
-//! stack mode is refused before the plane is read and is not drawn as nearest.
+//! [`OrthoError::TierCUnavailable`] before it reads the image. Under
+//! [`Background::Refuse`] an absent sample publishes nothing, so the last
+//! complete frame stays. Under [`Background::Mask`] the absent texels are
+//! uploaded with the placeholder value and a presence mask, and the plane
+//! shader draws display byte 0 there after the LUT. A linear stack mode is
+//! refused before the plane is read and is not drawn as nearest.
 
 use ocelli_core::Stored;
 use ocelli_viewport::presentation::Presentation;
@@ -16,6 +19,26 @@ use crate::caps::Tier;
 use crate::cpu::{CpuRaster, RasterError, RasterGrid, RasterQuality, RasterResult};
 use crate::graph::UploadError;
 use crate::interpolation::Interpolation;
+
+/// What an absent plane sample does at present time.
+///
+/// A named plane never carries an absent sample, so it passes
+/// [`Background::Refuse`], the mode that keeps the F-X004 refusal. An oblique
+/// plane leaves out-of-volume samples absent, and passes
+/// [`Background::Mask`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Background {
+    /// An absent sample refuses [`OrthoError::PlaneIncomplete`] before the
+    /// upload runs and the previous texture stays.
+    Refuse,
+    /// An absent texel is uploaded with the placeholder value `0.0` and a
+    /// presence-mask byte `0`, beside the plane texture and in the same
+    /// upload. The plane shader draws display byte 0 at that texel after the
+    /// LUT, under any window and under invert. A substituted stored value
+    /// would not do this: its display byte changes on every window step, and
+    /// an inverted window maps a low value to 255.
+    Mask,
+}
 
 /// Why an orthographic plane was not uploaded.
 #[derive(Debug, thiserror::Error)]
@@ -37,11 +60,15 @@ pub enum OrthoError {
     SecondInterpolant,
 }
 
-/// Upload a fully present plane, or refuse before the upload runs.
+/// Upload one plane, refusing or masking absent samples as `background` names.
 ///
 /// Tier C returns [`OrthoError::TierCUnavailable`] before the image is read.
-/// A [`PlaneSample::Absent`] returns [`OrthoError::PlaneIncomplete`] before
-/// `upload` is called.
+/// Under [`Background::Refuse`] a [`PlaneSample::Absent`] returns
+/// [`OrthoError::PlaneIncomplete`] before `upload` is called. Under
+/// [`Background::Mask`] every sample is uploaded: present values as their
+/// `f32` bits, absent texels as the placeholder value `0.0`, with a presence
+/// mask of one `u8` per texel, `255` present and `0` absent, so the exact
+/// length check `upload.accepts(samples)` still runs.
 ///
 /// # Errors
 ///
@@ -49,19 +76,27 @@ pub enum OrthoError {
 pub fn present_plane(
     tier: Tier,
     image: &OrthoImage,
-    upload: impl FnOnce(&[f32]) -> Result<(), UploadError>,
+    background: Background,
+    upload: impl FnOnce(&[f32], &[u8]) -> Result<(), UploadError>,
 ) -> Result<(), OrthoError> {
     if tier == Tier::Cpu {
         return Err(OrthoError::TierCUnavailable);
     }
-    let mut stored = Vec::new();
-    for sample in &image.samples {
+    let mut stored = Vec::with_capacity(image.samples.len());
+    let mut present = vec![255_u8; image.samples.len()];
+    for (slot, sample) in present.iter_mut().zip(image.samples.iter()) {
         match *sample {
             PlaneSample::Present(value) => stored.push(value),
-            PlaneSample::Absent => return Err(OrthoError::PlaneIncomplete),
+            PlaneSample::Absent => match background {
+                Background::Refuse => return Err(OrthoError::PlaneIncomplete),
+                Background::Mask => {
+                    *slot = 0;
+                    stored.push(0.0);
+                }
+            },
         }
     }
-    upload(&stored).map_err(OrthoError::Upload)
+    upload(&stored, &present).map_err(OrthoError::Upload)
 }
 
 /// Copy one host plane into stored samples.
@@ -100,37 +135,92 @@ pub fn copy_plane_stored(image: &OrthoImage, stored: &mut [Stored]) -> Result<()
 /// raster returns [`OrthoError::SecondInterpolant`] before the image is read
 /// and does not change the selected mode.
 ///
+/// Under [`Background::Refuse`] an absent sample returns
+/// [`OrthoError::PlaneIncomplete`] and nothing is drawn. Under
+/// [`Background::Mask`] the absent texels enter the raster as the placeholder
+/// value `0.0` and the background is applied after `raster_into`, through the
+/// raster's own source-to-device mapping, so each mapped absent texel draws
+/// display byte 0 under any window and under invert.
+///
 /// # Errors
 ///
 /// [`OrthoError::SecondInterpolant`] when the raster mode is linear.
-/// [`OrthoError::PlaneIncomplete`] when any sample is absent.
+/// [`OrthoError::PlaneIncomplete`] when any sample is absent under
+/// [`Background::Refuse`].
 /// [`OrthoError::Raster`] when the raster refuses the frame.
 pub fn present_cpu_plane(
     raster: &mut CpuRaster,
     view: &View,
     presentation: &Presentation,
     image: &OrthoImage,
+    background: Background,
     quality: RasterQuality,
     out: &mut [u8],
 ) -> Result<RasterResult, OrthoError> {
     if raster.interpolation() == Interpolation::Linear {
         return Err(OrthoError::SecondInterpolant);
     }
-    let mut stored = vec![Stored(0.0); image.samples.len()];
-    copy_plane_stored(image, &mut stored)?;
     let source = [image.width, image.height];
+    let mut stored = vec![Stored(0.0); image.samples.len()];
+    let mut present = vec![255_u8; image.samples.len()];
+    match background {
+        Background::Refuse => {
+            copy_plane_stored(image, &mut stored)?;
+        }
+        Background::Mask => {
+            for ((texel, present), sample) in stored
+                .iter_mut()
+                .zip(present.iter_mut())
+                .zip(image.samples.iter())
+            {
+                match *sample {
+                    PlaneSample::Present(value) => *texel = Stored(value),
+                    PlaneSample::Absent => *present = 0,
+                }
+            }
+        }
+    }
     CpuRaster::accept_mono_source(&stored, source)?;
-    raster
+    let target = raster.device();
+    let drawn = raster
         .raster_into(
             view,
             presentation,
             &stored,
-            RasterGrid {
-                source,
-                target: raster.device(),
-            },
+            RasterGrid { source, target },
             quality,
             out,
         )
-        .map_err(OrthoError::Raster)
+        .map_err(OrthoError::Raster)?;
+    if !drawn.wrote || background == Background::Refuse {
+        return Ok(drawn);
+    }
+    // The background applies after `raster_into`, from the raster's own
+    // source-to-device mapping, so the placeholder value's own display byte
+    // never reaches the target.
+    let stride = usize::try_from(target[0]).unwrap_or(0);
+    let mut row = 0_u32;
+    while row < target[1] {
+        let mut column = 0_u32;
+        while column < target[0] {
+            if let Some(texel) = raster.source_texel_at(view, source, target, [column, row])?
+                && present.get(texel) == Some(&0)
+            {
+                let start = usize::try_from(row)
+                    .unwrap_or(0)
+                    .saturating_mul(stride)
+                    .saturating_add(usize::try_from(column).unwrap_or(0))
+                    .saturating_mul(4);
+                if let Some(slot) = start
+                    .checked_add(4)
+                    .and_then(|stop| out.get_mut(start..stop))
+                {
+                    slot.copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+            column = column.saturating_add(1);
+        }
+        row = row.saturating_add(1);
+    }
+    Ok(drawn)
 }

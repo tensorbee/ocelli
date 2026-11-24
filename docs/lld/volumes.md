@@ -228,14 +228,25 @@ that is not strictly positive is `VolumeError::ObliquePlane`. Nothing is
 allocated. `PlaneOutOfRange` stays the fixed-index error for `OrthoPlane`.
 Axial, sagittal and coronal stay `OrthoPlane`. `reslice` is unchanged.
 
-Display on tier A and tier B reuses `show_ortho`. That path adds no shader
-and no second upload. `present_plane` still returns `TierCUnavailable`
-before a sample is read.
+Display on tier A and tier B reuses `show_ortho`. That path adds no second
+upload, but the plane now carries a presence mask beside its texture,
+written in the same upload and applied after the LUT in the shared stack
+fragment shader. A named plane passes `Background::Refuse`, so an absent
+sample is still `PlaneIncomplete` and the previous texture stays. An
+oblique plane passes `Background::Mask`, so the absent texels are uploaded
+with the placeholder value 0.0 and mask byte 0, and the shader draws
+display byte 0 there under any window and under invert. A non-orthographic
+upload binds an all-present mask. `present_plane` still returns
+`TierCUnavailable` before a sample is read.
 
 Tier C MPR is `present_cpu_plane`. It copies each `PlaneSample::Present`
 value from `Volume::reslice` or `Volume::reslice_oblique` into `Stored`
-and draws that slice with `CpuRaster`. It does not resample. An absent
-sample or a raster refusal writes nothing. There is no CPU volume ray.
+and draws that slice with `CpuRaster`. It does not resample. Under
+`Background::Refuse` an absent sample or a raster refusal writes nothing.
+Under `Background::Mask` the absent texels enter the raster as the
+placeholder value, and the background is applied after `raster_into` from
+the raster's own source-to-device mapping, so each mapped absent texel
+draws display byte 0. There is no CPU volume ray.
 SIMD timing is not measured on a host whose `SimdSupport` is
 `NotApplicable`. The scalar copy is the sample lock.
 

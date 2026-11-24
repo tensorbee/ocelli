@@ -278,17 +278,27 @@ open a device and does not upload a texture.
 or `Volume::reslice_oblique`. It does not sample the volume. `present_plane`
 walks the samples. Tier C
 returns `OrthoError::TierCUnavailable` before that walk and before a buffer
-is allocated. An `Absent` sample returns `PlaneIncomplete`, and
-`upload_stored` is not called, so `uploads` and the previous texture stay.
-A complete plane uploads the `Present` `f32` values through the existing
-stack pass. Windowing stays `VoiParams` and the existing VOI shader.
-`show_ortho` adds no pass variant and no sampler in WGSL.
+is allocated. Under `Background::Refuse` an `Absent` sample returns
+`PlaneIncomplete`, and `upload_stored` is not called, so `uploads` and the
+previous texture stay. Under `Background::Mask` every texel is uploaded,
+the absent ones with the placeholder value 0.0, and a presence mask of one
+byte per texel rides the same upload, at group 1 binding 2 beside the
+stored texture and the colour table. The shared stack fragment shader
+applies the mask after the LUT, so an absent texel draws display byte 0
+under any window and under invert. A non-orthographic upload binds an
+all-present mask. A complete plane uploads its `Present` `f32` values
+through the existing stack pass. Windowing stays `VoiParams` and the
+existing VOI shader. `show_ortho` adds no pass variant and no sampler in
+WGSL, and the mask is read with `textureLoad`.
 
 Tier A and tier B share that upload. The stored format stays the existing
 choice. `show_ortho` does not draw a plane on tier C. `present_cpu_plane`
 copies the same `reslice` and `reslice_oblique` samples into `CpuRaster`.
-It does not upload and it does not resample. This file does not add a
-second GPU upload.
+It does not upload and it does not resample. Under `Background::Refuse` an
+absent sample or a raster refusal writes nothing. Under `Background::Mask`
+the absent texels enter the raster as the placeholder value, and the
+background is applied after `raster_into` from the raster's own
+source-to-device mapping. The mask is not a second GPU upload.
 
 ## Thick slab
 

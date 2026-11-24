@@ -127,7 +127,7 @@ pub use interpolation::{
     blend_on_tier, write_sample,
 };
 pub use opacity::{OpacityError, OpacityPreset, OpacityTable};
-pub use ortho::{OrthoError, copy_plane_stored, present_cpu_plane, present_plane};
+pub use ortho::{Background, OrthoError, copy_plane_stored, present_cpu_plane, present_plane};
 #[cfg(not(target_arch = "wasm32"))]
 pub use probe::resolve_native_gl;
 pub use probe::{

@@ -1,0 +1,630 @@
+//! F-203 slice B. The background rule for an absent plane sample.
+//!
+//! PS3.3 C.7.6.2.1-1 places the plane's voxels in the patient frame, and the
+//! fixture plane reaches past the volume, so its corner samples are absent.
+//! PS3.3 C.11.2.1.2.1 gives the LINEAR window, c' = c - 0.5 and w' = w - 1,
+//! so at centre -823 and width 4 the modality value -823 is
+//! y = ((-823 + 823.5) / 3 + 0.5) * 255 = 170. The fixture chain applies the
+//! ModalityTransform slope 2 and intercept -1024 exactly once, so the stored
+//! value 100.5 is that modality value: a second application reads -2670,
+//! byte 0, and no application reads the stored 100.5, byte 255. The presence
+//! mask draws display byte 0 at an absent texel after the LUT, under any
+//! window and under invert. The inverted rows use PS3.3 C.7.6.3.1.2's
+//! MONOCHROME1 default, the INVERSE presentation shape, which maps display
+//! 170 to 85 and would map the placeholder's own byte to 255, which is why
+//! the inverted corner row separates a mask applied after the LUT from a
+//! substituted sample. The GPU rows are `#[ignore]`d for the gpu gate.
+
+use ocelli_pixel::{
+    LutChain, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence, VoiFunction,
+    VoiTransform,
+};
+use ocelli_render::{
+    Background, BlendMode, CpuRaster, FrameOutcome, OrthoError, Pass, RasterQuality, RenderGraph,
+    StackPass, StoredRoute, UploadError, VoiParams, present_cpu_plane,
+};
+use ocelli_viewport::presentation::{Colormap, Presentation};
+use ocelli_viewport::view::View;
+use ocelli_volume::{OrthoImage, PlaneSample};
+
+/// The stored value whose modality value is -823 at slope 2, intercept -1024.
+const STORED_PRESENT: f32 = 100.5;
+
+/// The byte PS3.3 C.11.2.1.2.1 gives at the modality value -823.
+const PRESENT_BYTE_NORMAL: u8 = 170;
+
+/// The same byte under the INVERSE presentation shape, 255 - 170.
+const PRESENT_BYTE_INVERTED: u8 = 85;
+
+fn plane() -> OrthoImage {
+    let mut samples = Vec::new();
+    for row in 0..3_u32 {
+        for column in 0..3_u32 {
+            let corner = (row == 0 || row == 2) && (column == 0 || column == 2);
+            samples.push(if corner {
+                PlaneSample::Absent
+            } else {
+                PlaneSample::Present(STORED_PRESENT)
+            });
+        }
+    }
+    OrthoImage {
+        width: 3,
+        height: 3,
+        column_mm: 1.0,
+        row_mm: 1.0,
+        samples,
+    }
+}
+
+/// The 3 by 3 frame the fixture must draw, corner to centre.
+fn expected(present: u8) -> Vec<[u8; 4]> {
+    let mut frame = Vec::new();
+    for row in 0..3_u32 {
+        for column in 0..3_u32 {
+            let corner = (row == 0 || row == 2) && (column == 0 || column == 2);
+            let byte = if corner { 0 } else { present };
+            frame.push([byte, byte, byte, 255]);
+        }
+    }
+    frame
+}
+
+/// The frame a stale viewport must leave. The pass still begins and the load
+/// op clears the target to `wgpu::Color::BLACK`, opaque, so every byte is the
+/// clear colour and none of it is drawn content.
+fn blanked() -> Vec<[u8; 4]> {
+    vec![[0, 0, 0, 255]; 9]
+}
+
+fn chain(inverted: bool) -> LutChain {
+    let modality = ModalityTransform::new(None, Some(2.0), Some(-1024.0));
+    let window = VoiTransform::new(None, &[-823.0], &[4.0], 0, VoiFunction::Linear, 0.0, 255.0);
+    assert!(modality.is_ok() && window.is_ok());
+    let (Ok(modality), Ok(window)) = (modality, window) else {
+        unreachable!("asserted immediately above")
+    };
+    let photometric = if inverted {
+        PhotometricInterpretation::Monochrome1
+    } else {
+        PhotometricInterpretation::Monochrome2
+    };
+    let built = LutChain::new(
+        modality,
+        window,
+        photometric,
+        PresentationLutEvidence::Absent,
+    );
+    assert!(built.is_ok());
+    match built {
+        Ok(chain) => chain,
+        Err(_) => unreachable!("asserted immediately above"),
+    }
+}
+
+/// The identity pair, whose difference from the fixture pair marks the
+/// viewport stale.
+fn identity_chain() -> LutChain {
+    let modality = ModalityTransform::new(None, Some(1.0), Some(0.0));
+    let window = VoiTransform::new(None, &[-823.0], &[4.0], 0, VoiFunction::Linear, 0.0, 255.0);
+    assert!(modality.is_ok() && window.is_ok());
+    let (Ok(modality), Ok(window)) = (modality, window) else {
+        unreachable!("asserted immediately above")
+    };
+    let built = LutChain::new(
+        modality,
+        window,
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+    );
+    assert!(built.is_ok());
+    match built {
+        Ok(chain) => chain,
+        Err(_) => unreachable!("asserted immediately above"),
+    }
+}
+
+fn params(chain: &LutChain) -> VoiParams {
+    match VoiParams::from_chain(chain) {
+        Ok(voi) => voi,
+        Err(_) => unreachable!("this chain has a uniform"),
+    }
+}
+
+fn presentation(inverted: bool) -> Presentation {
+    let photometric = if inverted {
+        PhotometricInterpretation::Monochrome1
+    } else {
+        PhotometricInterpretation::Monochrome2
+    };
+    Presentation::new(
+        chain(inverted),
+        photometric,
+        PresentationLutEvidence::Absent,
+        Colormap::Grey,
+    )
+}
+
+fn native_clock() -> impl FnMut() -> u64 {
+    let start = std::time::Instant::now();
+    move || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn session() -> Option<(ocelli_render::ResolvedAdapter, ocelli_render::GpuContext)> {
+    let mut clock = native_clock();
+    let adapter = pollster::block_on(ocelli_render::resolve_adapter(
+        ocelli_render::TierRequest::Auto,
+        &mut clock,
+    ))?;
+    let context = pollster::block_on(adapter.open()).ok()?;
+    Some((adapter, context))
+}
+
+fn target(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::TextureView, wgpu::Texture) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("background target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (view, texture)
+}
+
+fn read_bytes(
+    context: &ocelli_render::GpuContext,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Vec<[u8; 4]> {
+    let rows = usize::try_from(height).unwrap_or(0);
+    let cols = usize::try_from(width).unwrap_or(0);
+    let size = 256_u64.saturating_mul(u64::try_from(rows).unwrap_or(0));
+    let device = context.device();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("background readback"),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("background readback"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    context.queue().submit(std::iter::once(encoder.finish()));
+    let slice = buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    let _ = receiver.recv();
+    let Ok(data) = slice.get_mapped_range() else {
+        return Vec::new();
+    };
+    let bytes: &[u8] = &data;
+    let mut frame = Vec::new();
+    for row in 0..rows {
+        for col in 0..cols {
+            let start = row
+                .saturating_mul(256)
+                .saturating_add(col.saturating_mul(4));
+            let Some(end) = start.checked_add(4) else {
+                return frame;
+            };
+            let Some(chunk) = bytes.get(start..end) else {
+                return frame;
+            };
+            let Ok(pixel) = <[u8; 4]>::try_from(chunk) else {
+                return frame;
+            };
+            frame.push(pixel);
+        }
+    }
+    frame
+}
+
+#[test]
+#[ignore = "needs a real adapter, run by the gpu gate"]
+fn mask_draws_byte_zero_at_a_corner_under_the_normal_window() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let built = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(built.is_ok());
+    let Ok(mut graph) = built else { return };
+    let chain = chain(false);
+    let (view, texture) = target(context.device(), 3, 3);
+    let registered = graph.register_stored(
+        &context,
+        &adapter,
+        view,
+        3,
+        3,
+        Pass::Stack(StackPass {
+            voi: params(&chain),
+            blend: BlendMode::Composite,
+        }),
+        StoredRoute::PreApplied,
+    );
+    assert!(registered.is_ok());
+    let Ok(viewport) = registered else { return };
+    // The series pair reaches the graph before the first show_ortho, so the
+    // upload pre-applies it and the shader never applies it twice.
+    assert!(graph.set_voi(&context, viewport, &chain).is_ok());
+    assert!(
+        graph
+            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .is_ok()
+    );
+    assert_eq!(graph.uploads(), 1);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_eq!(
+        read_bytes(&context, &texture, 3, 3),
+        expected(PRESENT_BYTE_NORMAL)
+    );
+}
+
+#[test]
+#[ignore = "needs a real adapter, run by the gpu gate"]
+fn mask_draws_byte_zero_at_a_corner_under_the_inverted_window() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let built = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(built.is_ok());
+    let Ok(mut graph) = built else { return };
+    let chain = chain(true);
+    let (view, texture) = target(context.device(), 3, 3);
+    let registered = graph.register_stored(
+        &context,
+        &adapter,
+        view,
+        3,
+        3,
+        Pass::Stack(StackPass {
+            voi: params(&chain),
+            blend: BlendMode::Composite,
+        }),
+        StoredRoute::PreApplied,
+    );
+    assert!(registered.is_ok());
+    let Ok(viewport) = registered else { return };
+    assert!(graph.set_voi(&context, viewport, &chain).is_ok());
+    assert!(
+        graph
+            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .is_ok()
+    );
+    assert_eq!(graph.uploads(), 1);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_eq!(
+        read_bytes(&context, &texture, 3, 3),
+        expected(PRESENT_BYTE_INVERTED)
+    );
+}
+
+#[test]
+#[ignore = "needs a real adapter, run by the gpu gate"]
+fn a_pair_changing_set_voi_after_show_ortho_draws_nothing_until_the_next_show_ortho() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let built = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(built.is_ok());
+    let Ok(mut graph) = built else { return };
+    let chain = chain(false);
+    let (view, texture) = target(context.device(), 3, 3);
+    let registered = graph.register_stored(
+        &context,
+        &adapter,
+        view,
+        3,
+        3,
+        Pass::Stack(StackPass {
+            voi: params(&chain),
+            blend: BlendMode::Composite,
+        }),
+        StoredRoute::PreApplied,
+    );
+    assert!(registered.is_ok());
+    let Ok(viewport) = registered else { return };
+    assert!(graph.set_voi(&context, viewport, &chain).is_ok());
+    assert!(
+        graph
+            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .is_ok()
+    );
+    assert_eq!(graph.uploads(), 1);
+    // The pair change leaves the staged bytes computed with a rescale the
+    // pass no longer records, so the viewport draws nothing.
+    assert!(graph.set_voi(&context, viewport, &identity_chain()).is_ok());
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_eq!(read_bytes(&context, &texture, 3, 3), blanked());
+    // The next show_ortho re-uploads with the recorded pair and draws again.
+    assert!(
+        graph
+            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .is_ok()
+    );
+    assert_eq!(graph.uploads(), 2);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    // The identity pair uploads the stored 100.5 raw, and the window clamps
+    // it to ymax, 255. The mask still draws byte 0 at the corners.
+    assert_eq!(read_bytes(&context, &texture, 3, 3), expected(255));
+}
+
+#[test]
+#[ignore = "needs a real adapter, run by the gpu gate"]
+fn an_oversize_plane_refuses_the_upload_and_keeps_the_last_plane() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let built = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(built.is_ok());
+    let Ok(mut graph) = built else { return };
+    let chain = chain(false);
+    let (view, texture) = target(context.device(), 3, 3);
+    let registered = graph.register_stored(
+        &context,
+        &adapter,
+        view,
+        3,
+        3,
+        Pass::Stack(StackPass {
+            voi: params(&chain),
+            blend: BlendMode::Composite,
+        }),
+        StoredRoute::PreApplied,
+    );
+    assert!(registered.is_ok());
+    let Ok(viewport) = registered else { return };
+    assert!(graph.set_voi(&context, viewport, &chain).is_ok());
+    assert!(
+        graph
+            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .is_ok()
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let drawn = read_bytes(&context, &texture, 3, 3);
+    assert_eq!(drawn, expected(PRESENT_BYTE_NORMAL));
+    let limit = context.device().limits().max_texture_dimension_2d;
+    let Some(wide) = limit.checked_add(1) else {
+        return;
+    };
+    let count = usize::try_from(wide).unwrap_or(0);
+    let oversize = OrthoImage {
+        width: wide,
+        height: 1,
+        column_mm: 1.0,
+        row_mm: 1.0,
+        samples: vec![PlaneSample::Present(STORED_PRESENT); count],
+    };
+    let refused = graph.show_ortho(&context, &adapter, viewport, &oversize, Background::Mask);
+    assert!(matches!(
+        refused,
+        Err(OrthoError::Upload(UploadError::ExtentUnavailable))
+    ));
+    assert_eq!(graph.uploads(), 1);
+    // The refusal changed nothing, so the frame is idle and the previous
+    // texture is what a readback still sees.
+    assert_eq!(graph.tick(&context), FrameOutcome::Noop);
+    assert_eq!(read_bytes(&context, &texture, 3, 3), drawn);
+}
+
+#[test]
+#[ignore = "needs a real adapter, run by the gpu gate"]
+fn a_masked_plane_at_a_new_extent_replaces_the_texture_and_the_mask() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let built = RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba8Unorm);
+    assert!(built.is_ok());
+    let Ok(mut graph) = built else { return };
+    let chain = chain(false);
+    let (view, texture) = target(context.device(), 3, 3);
+    let registered = graph.register_stored(
+        &context,
+        &adapter,
+        view,
+        3,
+        3,
+        Pass::Stack(StackPass {
+            voi: params(&chain),
+            blend: BlendMode::Composite,
+        }),
+        StoredRoute::PreApplied,
+    );
+    assert!(registered.is_ok());
+    let Ok(viewport) = registered else { return };
+    assert!(graph.set_voi(&context, viewport, &chain).is_ok());
+    // A 2 by 2 all-present plane at the 3 by 3 registration replaces the
+    // texture and the mask. Inside the new extent the byte is 170, and the
+    // fragments past it are the shader's own opaque-black edge.
+    let small = OrthoImage {
+        width: 2,
+        height: 2,
+        column_mm: 1.0,
+        row_mm: 1.0,
+        samples: vec![PlaneSample::Present(STORED_PRESENT); 4],
+    };
+    assert!(
+        graph
+            .show_ortho(&context, &adapter, viewport, &small, Background::Mask)
+            .is_ok()
+    );
+    assert_eq!(graph.uploads(), 1);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let drawn = read_bytes(&context, &texture, 3, 3);
+    assert_eq!(drawn.first().copied(), Some([170, 170, 170, 255]));
+    assert_eq!(drawn.get(8).copied(), Some([0, 0, 0, 255]));
+    // Back at the registered extent. A mask left at the old 2 by 2 extent
+    // would read out of bounds, treat texel (2, 0) as absent, and draw black
+    // where 170 is required.
+    assert!(
+        graph
+            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .is_ok()
+    );
+    assert_eq!(graph.uploads(), 2);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    assert_eq!(
+        read_bytes(&context, &texture, 3, 3),
+        expected(PRESENT_BYTE_NORMAL)
+    );
+}
+
+#[test]
+fn tier_c_mask_draws_byte_zero_at_a_corner_and_the_same_present_bytes() {
+    let mut raster = match CpuRaster::open(3.0, 3.0, 1.0) {
+        Ok(raster) => raster,
+        Err(_) => unreachable!("the canvas size is finite and positive"),
+    };
+    let device = raster.device();
+    let length =
+        usize::try_from(device[0]).unwrap_or(0) * usize::try_from(device[1]).unwrap_or(0) * 4;
+    let quality = RasterQuality::Settled {
+        generation: raster.generation(),
+    };
+    let mut out = vec![9_u8; length];
+    let presented = present_cpu_plane(
+        &mut raster,
+        &View::new(),
+        &presentation(false),
+        &plane(),
+        Background::Mask,
+        quality,
+        &mut out,
+    );
+    assert!(presented.is_ok());
+    let frame: Vec<[u8; 4]> = out
+        .chunks_exact(4)
+        .map(|pixel| <[u8; 4]>::try_from(pixel).unwrap_or([0, 0, 0, 0]))
+        .collect();
+    assert_eq!(frame, expected(PRESENT_BYTE_NORMAL));
+
+    // The inverted window maps the placeholder's own display value to 255, so
+    // a substituted sample would read 255 here and only the mask reads 0.
+    let mut raster = match CpuRaster::open(3.0, 3.0, 1.0) {
+        Ok(raster) => raster,
+        Err(_) => unreachable!("the canvas size is finite and positive"),
+    };
+    let quality = RasterQuality::Settled {
+        generation: raster.generation(),
+    };
+    let mut out = vec![9_u8; length];
+    let presented = present_cpu_plane(
+        &mut raster,
+        &View::new(),
+        &presentation(true),
+        &plane(),
+        Background::Mask,
+        quality,
+        &mut out,
+    );
+    assert!(presented.is_ok());
+    let frame: Vec<[u8; 4]> = out
+        .chunks_exact(4)
+        .map(|pixel| <[u8; 4]>::try_from(pixel).unwrap_or([0, 0, 0, 0]))
+        .collect();
+    assert_eq!(frame, expected(PRESENT_BYTE_INVERTED));
+
+    // The default mode keeps the F-X004 refusal and writes nothing.
+    let mut raster = match CpuRaster::open(3.0, 3.0, 1.0) {
+        Ok(raster) => raster,
+        Err(_) => unreachable!("the canvas size is finite and positive"),
+    };
+    let quality = RasterQuality::Settled {
+        generation: raster.generation(),
+    };
+    let mut out = vec![7_u8; length];
+    let refused = present_cpu_plane(
+        &mut raster,
+        &View::new(),
+        &presentation(false),
+        &plane(),
+        Background::Refuse,
+        quality,
+        &mut out,
+    );
+    assert!(matches!(refused, Err(OrthoError::PlaneIncomplete)));
+    assert_eq!(out, vec![7_u8; length]);
+}

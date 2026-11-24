@@ -50,7 +50,7 @@ use crate::gpu::{GpuContext, Recovered, SurfaceError, first_render_attachment};
 use crate::interpolation::Interpolation;
 pub use crate::labelmap::LabelmapDrawError;
 use crate::opacity::{OpacityPreset, OpacityTable};
-use crate::ortho::{self, OrthoError};
+use crate::ortho::{self, Background, OrthoError};
 use crate::probe::ResolvedAdapter;
 use crate::progressive::{self, ProgressError, ProgressReport};
 use crate::shade::{ShadeWeights, spacing_mm_ok};
@@ -665,8 +665,11 @@ pub enum UploadError {
 /// table, also reserved by `voi.wgsl`. Group 0 binding 3 is the colour-table
 /// address. Group 0 binding 4 is the column-major camera matrix. Group 1
 /// binding 0 is the caller's stored-value texture. Group 1 binding 1 is the
-/// `Rgba8Unorm` colour table. Both textures are read with `textureLoad`. No
-/// sampler state decides anything and no compute or storage buffer appears.
+/// `Rgba8Unorm` colour table. Group 1 binding 2 is the `R8Unorm` presence
+/// mask, one byte per texel, `255` present and `0` absent, which F-203's
+/// background rule applies after the LUT. All three textures are read with
+/// `textureLoad`. No sampler state decides anything and no compute or storage
+/// buffer appears.
 ///
 /// `colour.mode` 2 indexes the table by the stored sample and does not call
 /// `lut_chain`. `colour.mode` 1 calls `lut_chain` and indexes by that display
@@ -694,6 +697,7 @@ struct DeviceCamera {
 @group(0) @binding(4) var<uniform> camera : DeviceCamera;
 @group(1) @binding(0) var stored_tex : texture_2d<f32>;
 @group(1) @binding(1) var colour_lut : texture_2d<f32>;
+@group(1) @binding(2) var presence_tex : texture_2d<f32>;
 
 fn round_half_even_byte(value : f32) -> f32 {
     if ((value - value) != 0.0 || !(value > 0.0)) {
@@ -831,6 +835,9 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
             if (need_x && need_y) {
                 c11 = palette_at(vec2<i32>(i32(x0 + 1.0), i32(y0 + 1.0)));
             }
+            if (textureLoad(presence_tex, vec2<i32>(i32(x0), i32(y0)), 0).r < 0.5) {
+                return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            }
             return (1.0 - tx) * (1.0 - ty) * c00 + tx * (1.0 - ty) * c10 + (1.0 - tx) * ty * c01 + tx * ty * c11;
         }
         let p00 = lut_chain(textureLoad(stored_tex, vec2<i32>(i32(x0), i32(y0)), 0).r);
@@ -847,17 +854,28 @@ fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
             p11 = lut_chain(textureLoad(stored_tex, vec2<i32>(i32(x0 + 1.0), i32(y0 + 1.0)), 0).r);
         }
         let display = (1.0 - tx) * (1.0 - ty) * p00 + tx * (1.0 - ty) * p10 + (1.0 - tx) * ty * p01 + tx * ty * p11;
+        if (textureLoad(presence_tex, vec2<i32>(i32(x0), i32(y0)), 0).r < 0.5) {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
         return present_display(display);
     }
     let texel = vec2<i32>(i32(mapped.x), i32(mapped.y));
     let stored = textureLoad(stored_tex, texel, 0).r;
+    var shown = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (colour.mode == 2u) {
         let index = table_index(stored - f32(colour.origin), colour.last);
-        return textureLoad(colour_lut, vec2<i32>(index, 0), 0);
+        shown = textureLoad(colour_lut, vec2<i32>(index, 0), 0);
+    } else {
+        // `present_display` normalises into the colour target, or indexes a
+        // preset. A LINEAR body outside `[ymin, ymax]` stays outside it.
+        shown = present_display(lut_chain(stored));
     }
-    // `present_display` normalises into the colour target, or indexes a
-    // preset. A LINEAR body outside `[ymin, ymax]` stays outside it.
-    return present_display(lut_chain(stored));
+    // F-203. The presence mask applies after the LUT, so an absent texel
+    // draws display byte 0 under any window and under invert.
+    if (textureLoad(presence_tex, texel, 0).r < 0.5) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    return shown;
 }
 ";
 
@@ -1208,6 +1226,11 @@ struct GpuSlot {
     /// The stored-sample view bound at group 1. Rebuilt when either texture
     /// object changes. Caller-owned views have no texture beside this one.
     source: wgpu::TextureView,
+    /// The presence mask at group 1 binding 2, one `R8Unorm` byte per texel,
+    /// `255` present and `0` absent. A caller-owned view binds a stand-in at
+    /// the view's own extent, which is all-present.
+    mask: wgpu::Texture,
+    mask_view: wgpu::TextureView,
     uniform: wgpu::Buffer,
     /// The 16-byte route uniform at group 0 binding 1.
     route_uniform: wgpu::Buffer,
@@ -1909,7 +1932,7 @@ impl RenderGraph {
             });
         let source_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ocelli graph source"),
-            entries: &[texture_binding(0), texture_binding(1)],
+            entries: &[texture_binding(0), texture_binding(1), texture_binding(2)],
         });
         let uint_texture = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
             binding,
@@ -2290,6 +2313,19 @@ impl RenderGraph {
         });
         let colour_texture = colour_texture_for(device, ctx.queue(), colour.as_ref());
         let colour_view = colour_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // The presence mask covers the stored extent. A caller-owned view has
+        // no stored texture, so its stand-in covers the view's own extent and
+        // is all-present.
+        let (mask_width, mask_height) = match &stored {
+            Some(stored) => (stored.width, stored.height),
+            None => (source.texture().width(), source.texture().height()),
+        };
+        let mask = create_presence_mask(device, ctx.queue(), mask_width, mask_height)
+            // The extent was just accepted by `create_texture`, so the only
+            // failure is the row-padding arithmetic, which an accepted extent
+            // cannot overflow. The callers erase the variant anyway.
+            .map_err(|_| RouteError::RangeOutside)?;
+        let mask_view = mask.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_uniform = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ocelli graph voi"),
             layout: &self.uniform_layout,
@@ -2316,10 +2352,12 @@ impl RenderGraph {
                 },
             ],
         });
-        let bind_source = self.bind_source_group(device, &source, &colour_view);
+        let bind_source = self.bind_source_group(device, &source, &colour_view, &mask_view);
         Ok(GpuSlot {
             target,
             source,
+            mask,
+            mask_view,
             uniform,
             route_uniform,
             modality_table,
@@ -2342,6 +2380,7 @@ impl RenderGraph {
         device: &wgpu::Device,
         source: &wgpu::TextureView,
         colour: &wgpu::TextureView,
+        mask: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ocelli graph source"),
@@ -2354,6 +2393,10 @@ impl RenderGraph {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::TextureView(colour),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(mask),
                 },
             ],
         })
@@ -3096,7 +3139,7 @@ impl RenderGraph {
                 .get(index)
                 .and_then(Option::as_ref)
                 .ok_or(GraphError::ViewportNotRebound)?;
-            self.bind_source_group(ctx.device(), &slot.source, &colour_view)
+            self.bind_source_group(ctx.device(), &slot.source, &colour_view, &slot.mask_view)
         };
         let slot = self
             .gpu
@@ -3138,11 +3181,12 @@ impl RenderGraph {
     /// [`UploadError::UnknownViewport`] for an id this graph never issued.
     /// [`UploadError::NotStored`] when the viewport has no owned texture.
     /// [`UploadError::WrongLength`] when `samples` does not cover the extent,
-    /// in which case nothing is written. [`UploadError::NotRebound`] when a
-    /// rebuild has not yet recreated the slot. [`UploadError::FormatUnavailable`]
-    /// when a new extent cannot be sampled, in which case the old texture
-    /// stays. [`UploadError::ExtentUnavailable`] when an axis is longer than
-    /// the device `max_texture_dimension_2d`. [`UploadError::SampleOutsideTable`]
+    /// or the presence mask is not one byte per texel, in which case nothing
+    /// is written. [`UploadError::NotRebound`] when a rebuild has not yet
+    /// recreated the slot. [`UploadError::FormatUnavailable`] when a new
+    /// extent cannot be sampled, in which case the old texture stays.
+    /// [`UploadError::ExtentUnavailable`] when an axis is longer than the
+    /// device `max_texture_dimension_2d`. [`UploadError::SampleOutsideTable`]
     /// when an all-integral upload has a sample outside the declared
     /// container range. The old texture stays and `uploads` does not change.
     pub fn upload_stored(
@@ -3154,6 +3198,29 @@ impl RenderGraph {
         height: u32,
         samples: &[f32],
     ) -> Result<(), UploadError> {
+        // A non-orthographic stack upload carries no mask of its own. It
+        // binds the all-present one, so nothing it draws is refused.
+        self.upload_stored_present(ctx, adapter, id, width, height, samples, None)
+    }
+
+    /// [`RenderGraph::upload_stored`] with the plane's own presence mask.
+    ///
+    /// `Some(mask)` is one `u8` per texel, `255` present and `0` absent, and
+    /// rides the same upload as the samples. `None` writes the all-present
+    /// mask.
+    // The shape is the upload path's own, with the mask the one addition, so
+    // the width and the height stay the API rather than a bundle.
+    #[allow(clippy::too_many_arguments)]
+    fn upload_stored_present(
+        &mut self,
+        ctx: &GpuContext,
+        adapter: &ResolvedAdapter,
+        id: ViewportId,
+        width: u32,
+        height: u32,
+        samples: &[f32],
+        mask: Option<&[u8]>,
+    ) -> Result<(), UploadError> {
         let current = self.remembered(id)?;
         let format = self.remembered_format(id)?;
         let upload = Upload::from_extent(
@@ -3162,6 +3229,11 @@ impl RenderGraph {
             ctx.device().limits().max_texture_dimension_2d,
         )?;
         upload.accepts(samples)?;
+        if let Some(mask) = mask
+            && mask.len() != samples.len()
+        {
+            return Err(UploadError::WrongLength);
+        }
         stored_bytes_per_row(upload.width(), format)?;
         let slot_present = self
             .gpu
@@ -3185,7 +3257,7 @@ impl RenderGraph {
             UploadContent::Raw { samples, .. } => samples,
             UploadContent::PreApplied { staged, .. } => staged,
         };
-        self.write_slot(ctx, id, upload, to_write)?;
+        self.write_slot(ctx, id, upload, to_write, mask)?;
         self.uploads += 1;
         if let Some(state) = self.registry.state_mut(id) {
             state.stored = Some(upload);
@@ -3389,6 +3461,9 @@ impl RenderGraph {
     ) -> Result<(), UploadError> {
         let texture = create_stored_texture(ctx.device(), upload, format);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mask =
+            create_presence_mask(ctx.device(), ctx.queue(), upload.width(), upload.height())?;
+        let mask_view = mask.create_view(&wgpu::TextureViewDescriptor::default());
         let colour_view = {
             let slot = self
                 .gpu
@@ -3398,13 +3473,15 @@ impl RenderGraph {
             slot.colour_texture
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
-        let bind_source = self.bind_source_group(ctx.device(), &view, &colour_view);
+        let bind_source = self.bind_source_group(ctx.device(), &view, &colour_view, &mask_view);
         let slot = self
             .gpu
             .get_mut(usize::try_from(id.0).unwrap_or(usize::MAX))
             .and_then(Option::as_mut)
             .ok_or(UploadError::NotRebound)?;
         slot.source = view;
+        slot.mask = mask;
+        slot.mask_view = mask_view;
         slot.bind_source = bind_source;
         slot.stored = Some(StoredTexture {
             texture,
@@ -3421,6 +3498,7 @@ impl RenderGraph {
         id: ViewportId,
         upload: Upload,
         samples: &[f32],
+        mask: Option<&[u8]>,
     ) -> Result<(), UploadError> {
         let slot = self
             .gpu
@@ -3431,7 +3509,16 @@ impl RenderGraph {
         if stored.width != upload.width() || stored.height != upload.height() {
             return Err(UploadError::WrongLength);
         }
-        write_stored_samples(ctx.queue(), &stored.texture, upload, stored.format, samples)
+        write_stored_samples(ctx.queue(), &stored.texture, upload, stored.format, samples)?;
+        // The presence mask rides the same upload, beside the stored texture
+        // at group 1 binding 2.
+        write_presence_mask(
+            ctx.queue(),
+            &slot.mask,
+            upload.width(),
+            upload.height(),
+            mask,
+        )
     }
 
     /// Copy one brick into a 3D texture at its true extent.
@@ -4130,9 +4217,12 @@ impl RenderGraph {
     /// the image is read and does not change the selected mode. A successful
     /// upload records that the stored texture is an orthographic plane.
     /// [`RenderGraph::set_stack_interpolation`] then refuses linear until the
-    /// next stack upload. An absent sample is [`OrthoError::PlaneIncomplete`]
-    /// and `upload_stored` is not called, so `uploads` and the previous
-    /// texture stay.
+    /// next stack upload. Under [`Background::Refuse`] an absent sample is
+    /// [`OrthoError::PlaneIncomplete`] and `upload_stored` is not called, so
+    /// `uploads` and the previous texture stay. Under [`Background::Mask`]
+    /// the absent texels are uploaded with the placeholder value 0.0 and a
+    /// presence mask beside the texture, in the same upload, and the plane
+    /// shader draws display byte 0 there after the LUT.
     ///
     /// # Errors
     ///
@@ -4143,13 +4233,22 @@ impl RenderGraph {
         adapter: &ResolvedAdapter,
         id: ViewportId,
         image: &OrthoImage,
+        background: Background,
     ) -> Result<(), OrthoError> {
         if self.stack_interpolation(id) == Some(Interpolation::Linear) {
             return Err(OrthoError::SecondInterpolant);
         }
         let tier = self.tier;
-        ortho::present_plane(tier, image, |samples| {
-            self.upload_stored(ctx, adapter, id, image.width, image.height, samples)
+        ortho::present_plane(tier, image, background, |samples, mask| {
+            self.upload_stored_present(
+                ctx,
+                adapter,
+                id,
+                image.width,
+                image.height,
+                samples,
+                Some(mask),
+            )
         })?;
         if let Some(state) = self.registry.state_mut(id) {
             state.orthographic = true;
@@ -5757,6 +5856,119 @@ fn create_stored_texture(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
+}
+
+/// One presence-mask texel per stored texel, `R8Unorm`.
+///
+/// F-203. The mask is created all-present, so a stack upload that carries no
+/// mask of its own still binds one that refuses nothing.
+fn create_presence_mask(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+) -> Result<wgpu::Texture, UploadError> {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ocelli presence mask"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    write_presence_mask(queue, &texture, width, height, None)?;
+    Ok(texture)
+}
+
+/// Write the presence mask beside a stored texture, in the same upload.
+///
+/// `mask` is one `u8` per texel, `255` present and `0` absent. `None` is the
+/// all-present mask a non-orthographic stack upload binds. The rows are
+/// padded to the 256-byte copy alignment, which the stored-sample write
+/// handles the same way.
+///
+/// # Errors
+///
+/// [`UploadError::WrongLength`] when `mask` is not one byte per texel.
+/// [`UploadError::ExtentOverflow`] when the extent does not fit the copy.
+fn write_presence_mask(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    mask: Option<&[u8]>,
+) -> Result<(), UploadError> {
+    let columns = usize::try_from(width).map_err(|_| UploadError::ExtentOverflow)?;
+    let rows = usize::try_from(height).map_err(|_| UploadError::ExtentOverflow)?;
+    let pixels = columns
+        .checked_mul(rows)
+        .ok_or(UploadError::ExtentOverflow)?;
+    if let Some(mask) = mask
+        && mask.len() != pixels
+    {
+        return Err(UploadError::WrongLength);
+    }
+    let bytes_per_row = columns
+        .checked_add(255)
+        .map(|padded| padded / 256 * 256)
+        .ok_or(UploadError::ExtentOverflow)?;
+    let bytes_per_row = u32::try_from(bytes_per_row).map_err(|_| UploadError::ExtentOverflow)?;
+    let copy = wgpu::TexelCopyTextureInfo {
+        texture,
+        mip_level: 0,
+        origin: wgpu::Origin3d::ZERO,
+        aspect: wgpu::TextureAspect::All,
+    };
+    let layout = wgpu::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(bytes_per_row),
+        rows_per_image: Some(height),
+    };
+    let extent = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    match mask {
+        // The padding bytes are never sampled, so the all-present fill can
+        // run through them without a second buffer.
+        None => {
+            let padded = vec![
+                255_u8;
+                usize::try_from(bytes_per_row)
+                    .unwrap_or(0)
+                    .saturating_mul(rows)
+            ];
+            queue.write_texture(copy, &padded, layout, extent);
+        }
+        Some(mask) if usize::try_from(bytes_per_row) == Ok(columns) => {
+            queue.write_texture(copy, mask, layout, extent);
+        }
+        Some(mask) => {
+            let row_bytes = usize::try_from(bytes_per_row).unwrap_or(0);
+            let mut padded = vec![0_u8; row_bytes.saturating_mul(rows)];
+            for row in 0..rows {
+                let source = row.saturating_mul(columns);
+                let target = row.saturating_mul(row_bytes);
+                let Some(source_row) = mask.get(source..source.saturating_add(columns)) else {
+                    return Err(UploadError::ExtentOverflow);
+                };
+                let Some(target_row) = padded.get_mut(target..target.saturating_add(columns))
+                else {
+                    return Err(UploadError::ExtentOverflow);
+                };
+                target_row.copy_from_slice(source_row);
+            }
+            queue.write_texture(copy, &padded, layout, extent);
+        }
+    }
+    Ok(())
 }
 
 fn write_stored_samples(
