@@ -1,7 +1,7 @@
 # Volumes
 
-**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222
-**Last updated:** 2026-11-05
+**F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203
+**Last updated:** 2026-11-24
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -24,6 +24,11 @@ C.7.6.2.1.1. `SpacingBetweenSlices`, `SliceThickness`, `SliceLocation`,
 | `VolumeKey` | The series id a cached volume is stored under |
 | `VolumeCache` | Its own `Lru` on `CacheTier::Decoded`, with its own budget |
 | `HeldPlane` | One plane held at an index. The anchor is the world point of index 0. `Volume` does not store this plane or the UID |
+| `PlaneRecord` | One slice's header-only evidence: frame of reference, `ImagePlane`, `StoredPixelDescription`, Rescale Slope, Rescale Intercept and Modality LUT form |
+| `ModalityLutKind` | `Rescale` or `Sequence`, the form of one instance's Modality LUT |
+| `PlaneCandidate` | The one grouped set of plane records, ready for `Volume::assemble_planes` |
+| `PlaneName` | `Acquired`, `Axial`, `Sagittal` or `Coronal` |
+| `NamedPlane` | One named plane's `OrthoImage` plus the origin, display row cosine and display column cosine of the plane equation |
 
 ## How a series becomes a volume
 
@@ -233,6 +238,90 @@ and draws that slice with `CpuRaster`. It does not resample. An absent
 sample or a raster refusal writes nothing. There is no CPU volume ray.
 SIMD timing is not measured on a host whose `SimdSupport` is
 `NotApplicable`. The scalar copy is the sample lock.
+
+## Header-only planes and the plane-only path
+
+`frame_plane` builds one `ImagePlane` from already-extracted header values,
+DICOM PS3.3 C.7.6.2.1-1. It takes the three Image Position (Patient)
+numbers, the six Image Orientation (Patient) numbers, the two PixelSpacing
+numbers in DICOM's row-then-column order, Table C.7-10, Rows, Columns, the
+Frame of Reference UID string and the `StoredPixelDescription`, and it
+parses no DICOM, because `ocelli-volume` links no `ocelli-dicom` edge. Rows
+and Columns must agree with the description's own dimensions, because both
+are extracted from the same header and a disagreement means the extraction
+is broken. A missing or non-finite position, orientation or spacing, or a
+zero spacing on a non-singleton dimension, is
+`VolumeError::FrameAttributes` carrying the named pixel refusal. An empty
+Frame of Reference UID is `VolumeError::MissingFrameOfReference`. Disagreeing
+Rows and Columns are `VolumeError::DescriptionMismatch`.
+
+`group_planes(inputs: Vec<PlaneRecord>, budget_bytes: u64)` groups the
+records into one `PlaneCandidate`. Every record must share one
+`FrameOfReferenceUID` and one `ImageOrientationPatient`, because the result
+is one candidate and a split set is not one volume, so a split set is
+`NotOneVolume`. A record carrying a Modality LUT Sequence refuses
+`ModalityLutSequence`, and records disagreeing on Rescale Slope or Rescale
+Intercept refuse `ModalityDisagreement`, compared bit-exactly, because
+interpolating stored units through one slice's transform would be a quietly
+wrong value. The assembled byte size Rows * Columns * slice count * bytes
+per voxel is computed from the records alone and refuses
+`VolumeError::ResidencyExceeded { bytes, budget }` before any decode runs.
+A description whose kind `VoxelKind` cannot name skips that size check and
+is refused by `Volume::assemble_planes` instead.
+
+`Volume::assemble_planes(candidate: PlaneCandidate)` assembles the grouped
+candidate into a cleared volume over the same `prepare`, now generic over
+each slice's plane and stored pixel description, so `Volume::assemble`,
+`Volume::construct`, `VolumeCandidate` and the `Volume` struct are unchanged
+and both paths refuse by the same names. Slices decode one at a time after
+it returns and are placed through `Volume::place` in the public `order`, so
+the decoded series is never held whole.
+
+## Named planes
+
+`named_plane(volume, name)` resolves a `PlaneName` and returns a
+`NamedPlane`, the `OrthoImage` plus the origin, display row cosine and
+display column cosine of the plane equation, so pixel `(c, r)` sits at
+`origin + c * image.column_mm * row + r * image.row_mm * column`, the same
+equation `ObliquePlane` states.
+
+`Acquired` is the volume's own slice plane, served by `Volume::reslice` with
+`OrthoPlane::Axial` at the centre slice index. Axial, sagittal and coronal
+name patient axes, with the view up and view right of cornerstone3D 5.8.2's
+`MPR_CAMERA_VALUES` (`mprCameraValues.js`), so superior is at the top of a
+sagittal or coronal plane and a coronally acquired series shows its axial
+plane correctly under `Axial`. The still axis is the volume axis whose unit
+direction is nearest the name's patient axis, at the centre index along that
+axis, so an obliquely acquired volume shows its nearest volume plane. The
+display row runs along the volume axis nearest view right and the display
+column along the volume axis nearest the negated view up, reversed where the
+volume axis opposes the display direction. The output index of each display
+axis is the exact index along that volume axis and no index is recomputed in
+floating point, so a complete volume has no `Absent` sample on any named
+plane. A volume-axis plane served under a patient name reads a transposed or
+flipped voxel and cannot pass the coronal-acquisition fixture. A zero
+dimension on the resolved still axis is `VolumeError::PlaneOutOfRange`.
+
+## The user oblique
+
+`oblique_plane(volume, base, index, horizontal_degrees, vertical_degrees)`
+builds one `ObliquePlane` from two angles in degrees. The base plane names
+the rotation frame, the cell's current named plane, axial by default. The
+first rotation turns the base plane's view up about the base plane's
+horizontal axis, the view right, by `horizontal_degrees`, right-handed. The
+second turns the display row, the view right, about that rotated view up by
+`vertical_degrees`. The display column direction is the negated rotated view
+up, because the vertical axis is view up, screen up. The centre is the
+volume centre whatever the base plane and whatever `index` is, so `index`
+only names the base plane the rotation starts from. The output spacing is
+the smallest of the volume's three spacings. The extent is the projection of
+the volume's bounding box corners on the two display directions, and the
+sample count along each display axis is that extent over the output spacing
+plus one, rounded up to an odd count, so the grid keeps the projected
+bounding box and its centre pixel is the volume centre. Samples outside the
+volume are `PlaneSample::Absent`. A non-finite angle or index, a zero
+dimension, or a spacing that is not strictly positive is
+`VolumeError::ObliquePlane`.
 
 ## Thick slab
 
