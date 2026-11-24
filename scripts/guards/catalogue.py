@@ -18347,6 +18347,18 @@ GUARDS: tuple[Guard, ...] = (
                 level=1,
             ),
         ),
+        limit="Four claims have no probe: the did-not-end throw at runner "
+              "line 422, the pgrep count throw at line 658, the byte-length "
+              "throw at line 748 and the padding throw at line 767. The "
+              "covered_by test never drives them. Its vm harness fakes "
+              "`http.request` and `spawn` in process with a fabricated pid, "
+              "so it reaches the same-worded `caseValidityFailures` pushes "
+              "and `isPinnedTrailingPadding` but not these throws. The pgrep "
+              "and did-not-end throws read the real OS process tree under a "
+              "real `/usr/bin/time` child, and the byte-length and padding "
+              "throws sit inside `run`, downstream of that child, so driving "
+              "any of the four red needs a real child process rather than "
+              "the harness's fakes.",
         covered_by=("tools/bench/tests/viewer_auto_window_peak_test.mjs",),
     ),
     Guard(

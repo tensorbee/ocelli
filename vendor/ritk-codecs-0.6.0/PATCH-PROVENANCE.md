@@ -50,10 +50,17 @@ photometric names that transform. The patch's own text adds no `unsafe`.
 
 Their SHA-256 digests are:
 
-- `src/jpeg_2000/image.rs`: `56a1d7c05e2a26ea94e3aa80061e8bf722df1fe7733624c00f7cfc144c1577b6`
+- `src/jpeg_2000/image.rs`: `8c7a1c8b1147369c60b11fdd3132339cf798b2f4c40327ac00ffd34ca3f30e44`
 - `src/jpeg_2000/mod.rs`: `a3e14bca44ec66090df7a1d3a69da08e74f01f2b8cbcd769c9073c300bf7d52a`
-- `src/jpeg_2000/packet/reader.rs`: `f95bea0f5d64ab501896d1a3f92ddd8d34be920560ac7dfea808b4f5c02e9d54`
+- `src/jpeg_2000/packet/reader.rs`: `2ed1bf22d0607915048fcb807f6ccaa599c05eb29057a2b19c95ef73e611efc1`
 - `src/lib.rs`: `accfac2f2cfe750a0b8df2f3409e00a46c98ed2eeeef338469a84ad997ed7def`
+
+Two of the digests above are historical. The F-270 patch below edited
+`image.rs` and `packet/reader.rs` again, and the 2026-11-24 formatting below
+reformatted them, so the F-270 section's digests for those two files
+supersede the ones above. The `mod.rs` and `lib.rs` digests above remain
+current, since neither F-270 nor the 2026-11-24 formatting touched those
+files.
 
 Every other published file is byte-identical to the archive, and the pins
 gate refuses any unrecorded byte. F-239's patch adds one test of its own to
@@ -591,8 +598,10 @@ time. `src/jpeg_2000/mod.rs` and `src/lib.rs` are unchanged by F-270 and
 keep their F-239 digests. Every other published file is byte-identical to
 the archive, and the pins gate refuses any unrecorded byte.
 
-On 2026-11-24 the patched hunks were rustfmt-formatted with
+On 2026-11-24 the eight patched `jpeg_2000` files were rustfmt-formatted
+whole, not hunk by hunk, with
 `cargo fmt --manifest-path vendor/ritk-codecs-0.6.0/Cargo.toml`, which
-changed whitespace, line breaks and rustfmt's own trailing-comma placement
-in eight `jpeg_2000` files and nothing else, and the digests above are the
-formatted bytes.
+changed whitespace, line breaks and rustfmt's own trailing-comma placement,
+reordered two imports in `src/jpeg_2000/packet/reader.rs` lines 7-8, where
+`tag_tree::TagTree` now precedes `wavelet::ceil_div_pow2`, and changed
+nothing else, and the digests above are the formatted bytes.

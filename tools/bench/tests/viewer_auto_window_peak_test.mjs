@@ -463,11 +463,13 @@ async function lifecycleHarness(mode, sourceOverride) {
           if (failure === "error") {
             try {
               response.emit("error", new Error("mock response failed"));
-              // Swallowing the unhandled error emission is what keeps the
-              // test alive and exposes the still-pending request promise,
-              // which is the state under test here.
             } catch {
-              // The emission has no listener by construction.
+              // Both response readers attach response.on("error") in the
+              // runner, so a passing run reaches that listener and this
+              // catch is unreachable. It only guards a regression that
+              // drops the listener, where a listenerless "error" emission
+              // would throw here instead of rejecting the request promise
+              // under test.
             }
             return;
           }

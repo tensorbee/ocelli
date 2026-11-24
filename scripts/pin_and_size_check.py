@@ -122,7 +122,7 @@ RITK_INVENTORY_SHA256 = "066d80ffd6b74bd9410df63f1d694c209431be8e3efde37b7c427f7
 # comment-only audit whose corrections landed in four jpeg_ls files. On
 # 2026-11-24 the F-270 patch's hunks were rustfmt-formatted, which moved the
 # digests of eight jpeg_2000 files and of this record beside them.
-RITK_PROVENANCE_SHA256 = "90eb1642fe307d8b626892db2255d9a03ca106cbc314eaa31b8adb92a2ab88de"
+RITK_PROVENANCE_SHA256 = "a5bca972fcdaed9ec7a734f77207ae13620320ad45c82f560cabe96ea1cc8974"
 # Every published source file this repository has patched, with the exact
 # bytes of the reviewed patch. Anything else must stay byte-identical to the
 # archive.
