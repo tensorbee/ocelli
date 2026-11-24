@@ -26,15 +26,35 @@
 
 use anyhow::{bail, Context, Result};
 
-/// `ceil(n / 2^k)`.
+/// `ceil(n / 2^k)`, total for every `usize` input and exponent.
+///
+/// Zero maps to zero. For a nonzero value whose exponent is at least the
+/// integer's bit width, the mathematical divisor `2^k` exceeds `n`, so the
+/// ceiling is one; the power is never formed and the shift is never by the
+/// width or more, which is the wasm32 boundary the decomposition field's
+/// legal maximum of 32 reaches. Smaller exponents divide and take the
+/// remainder, which cannot overflow the way the former
+/// `n + 2^k - 1` numerator does at `n` near `usize::MAX`.
+///
+/// The decomposition-level refusal bounds the field at 32, so decode-path
+/// exponents reach at most 32; this helper is nevertheless total for any
+/// exponent so no caller can panic it on any input.
 #[inline]
 pub(crate) fn ceil_div_pow2(n: usize, k: u32) -> usize {
-    (n + (1usize << k) - 1) >> k
+    if n == 0 {
+        return 0;
+    }
+    if k >= usize::BITS {
+        return 1;
+    }
+    let denominator = 1usize << k;
+    n / denominator + usize::from(n % denominator != 0)
 }
 
 /// Apply N levels of the inverse 5/3 DWT to a row-major Mallat-layout buffer
 /// in-place. After the call, `samples[y * width + x]` holds the reconstructed
-/// DC-shifted integer sample for pixel `(x, y)`.
+/// DC-shifted integer sample for pixel `(x, y)`. The tile-component origin is
+/// zero.
 ///
 /// # Errors
 /// Returns an error when the dimensions overflow or do not match
@@ -47,6 +67,23 @@ pub fn inverse_dwt_5_3(
     height: usize,
     num_levels: u8,
 ) -> Result<()> {
+    inverse_dwt_5_3_at(samples, width, height, num_levels, 0, 0)
+}
+
+/// Apply N levels of the inverse 5/3 DWT to a row-major Mallat-layout buffer
+/// whose tile-component spans `[tc_x0, tc_x0 + width) × [tc_y0, tc_y0 + height)`
+/// on the reference grid.
+///
+/// # Errors
+/// Returns the same errors as [`inverse_dwt_5_3`].
+pub fn inverse_dwt_5_3_at(
+    samples: &mut [i32],
+    width: usize,
+    height: usize,
+    num_levels: u8,
+    tc_x0: usize,
+    tc_y0: usize,
+) -> Result<()> {
     validate_transform_geometry(samples.len(), width, height, num_levels, "inverse_dwt_5_3")?;
     if num_levels == 0 {
         return Ok(());
@@ -57,16 +94,23 @@ pub fn inverse_dwt_5_3(
     let (buf, line) = workspace.split_at_mut(max_dimension);
 
     // Synthesise level by level from the coarsest rectangle up to full size.
+    // Each level's rectangle is B-14's resolution domain of the tile-component,
+    // and its start parity on each axis is the parity of the B-14 start
+    // coordinate, which is what places the lows at even true coordinates per
+    // F.3.3 and selects F.3.6's length-one rule.
     for lvl in (1..=u32::from(num_levels)).rev() {
-        let cur_w = ceil_div_pow2(width, lvl - 1);
-        let cur_h = ceil_div_pow2(height, lvl - 1);
-        synth_2d_5_3(samples, width, cur_w, cur_h, buf, line);
+        let n_x = b14_span(tc_x0, width, lvl - 1);
+        let n_y = b14_span(tc_y0, height, lvl - 1);
+        let i0_x = ceil_div_pow2(tc_x0, lvl - 1) % 2;
+        let i0_y = ceil_div_pow2(tc_y0, lvl - 1) % 2;
+        synth_2d_5_3_at(samples, width, n_x, n_y, i0_x, i0_y, buf, line);
     }
     Ok(())
 }
 
 /// Apply N levels of the forward 5/3 DWT to a row-major buffer in-place,
 /// producing the Mallat coefficient layout consumed by [`inverse_dwt_5_3`].
+/// The tile-component origin is zero.
 ///
 /// # Errors
 /// Returns an error when the dimensions overflow or do not match
@@ -79,6 +123,22 @@ pub fn forward_dwt_5_3(
     height: usize,
     num_levels: u8,
 ) -> Result<()> {
+    forward_dwt_5_3_at(samples, width, height, num_levels, 0, 0)
+}
+
+/// Apply N levels of the forward 5/3 DWT over the tile-component spanning
+/// `[tc_x0, tc_x0 + width) × [tc_y0, tc_y0 + height)` on the reference grid.
+///
+/// # Errors
+/// Returns the same errors as [`forward_dwt_5_3`].
+pub fn forward_dwt_5_3_at(
+    samples: &mut [i32],
+    width: usize,
+    height: usize,
+    num_levels: u8,
+    tc_x0: usize,
+    tc_y0: usize,
+) -> Result<()> {
     validate_transform_geometry(samples.len(), width, height, num_levels, "forward_dwt_5_3")?;
     if num_levels == 0 {
         return Ok(());
@@ -89,11 +149,33 @@ pub fn forward_dwt_5_3(
     let (buf, line) = workspace.split_at_mut(max_dimension);
 
     for lvl in 1..=u32::from(num_levels) {
-        let cur_w = ceil_div_pow2(width, lvl - 1);
-        let cur_h = ceil_div_pow2(height, lvl - 1);
-        analyse_2d_5_3(samples, width, cur_w, cur_h, buf, line);
+        let n_x = b14_span(tc_x0, width, lvl - 1);
+        let n_y = b14_span(tc_y0, height, lvl - 1);
+        let i0_x = ceil_div_pow2(tc_x0, lvl - 1) % 2;
+        let i0_y = ceil_div_pow2(tc_y0, lvl - 1) % 2;
+        analyse_2d_5_3_at(samples, width, n_x, n_y, i0_x, i0_y, buf, line);
     }
     Ok(())
+}
+
+/// B-14's reduced-resolution domain width of a tile-component spanning
+/// `[tc0, tc0 + size)` at exponent `k`:
+/// `ceil((tc0 + size)/2^k) - ceil(tc0/2^k)`.
+#[inline]
+fn b14_span(tc0: usize, size: usize, k: u32) -> usize {
+    let x1 = tc0.saturating_add(size);
+    ceil_div_pow2(x1, k) - ceil_div_pow2(tc0, k)
+}
+
+/// The number of true-even coordinates in a signal of length `n` starting at
+/// true-coordinate parity `i0`: the lows of the level rectangle.
+#[inline]
+fn low_count(n: usize, i0: usize) -> usize {
+    if i0 == 0 {
+        n.div_ceil(2)
+    } else {
+        n / 2
+    }
 }
 
 fn validate_transform_geometry(
@@ -130,170 +212,224 @@ fn transform_workspace(max_dimension: usize, operation: &str) -> Result<Vec<i32>
 
 // ── 2-D per-level passes ─────────────────────────────────────────────────────
 
-/// One synthesis level on the `[0..cur_h, 0..cur_w]` rectangle (stride
-/// `stride`): rows first (interleave [low|high] halves → inverse 1-D), then
-/// columns.
-fn synth_2d_5_3(
+/// One synthesis level on the `[0..n_y, 0..n_x]` rectangle (stride `stride`),
+/// whose true-coordinate start parities are `i0_x` and `i0_y`: rows first
+/// (interleave lows and highs to their true-coordinate parities → inverse
+/// 1-D), then columns.
+fn synth_2d_5_3_at(
     samples: &mut [i32],
     stride: usize,
-    cur_w: usize,
-    cur_h: usize,
+    n_x: usize,
+    n_y: usize,
+    i0_x: usize,
+    i0_y: usize,
     buf: &mut [i32],
     line: &mut [i32],
 ) {
-    let sn_x = cur_w.div_ceil(2);
-    let sn_y = cur_h.div_ceil(2);
+    let sn_x = low_count(n_x, i0_x);
+    let sn_y = low_count(n_y, i0_y);
 
-    // Horizontal pass: each row holds [lows (0..sn_x) | highs (sn_x..cur_w)].
-    for y in 0..cur_h {
-        let row = &samples[y * stride..y * stride + cur_w];
-        interleave(row, sn_x, &mut buf[..cur_w]);
-        idwt_1d_5_3(&mut buf[..cur_w]);
-        samples[y * stride..y * stride + cur_w].copy_from_slice(&buf[..cur_w]);
+    // Horizontal pass: each row holds [lows | highs] over [0, n_x).
+    for y in 0..n_y {
+        let row = &samples[y * stride..y * stride + n_x];
+        interleave_at(row, sn_x, i0_x, &mut buf[..n_x]);
+        idwt_1d_5_3_at(&mut buf[..n_x], i0_x);
+        samples[y * stride..y * stride + n_x].copy_from_slice(&buf[..n_x]);
     }
 
-    // Vertical pass: each column holds [lows (0..sn_y) | highs (sn_y..cur_h)].
-    for x in 0..cur_w {
-        for y in 0..cur_h {
+    // Vertical pass: each column holds [lows | highs] over [0, n_y).
+    for x in 0..n_x {
+        for y in 0..n_y {
             line[y] = samples[y * stride + x];
         }
-        interleave(&line[..cur_h], sn_y, &mut buf[..cur_h]);
-        idwt_1d_5_3(&mut buf[..cur_h]);
-        for y in 0..cur_h {
+        interleave_at(&line[..n_y], sn_y, i0_y, &mut buf[..n_y]);
+        idwt_1d_5_3_at(&mut buf[..n_y], i0_y);
+        for y in 0..n_y {
             samples[y * stride + x] = buf[y];
         }
     }
 }
 
-/// One analysis level on the `[0..cur_h, 0..cur_w]` rectangle — the exact
-/// inverse of [`synth_2d_5_3`]: columns first, then rows, de-interleaving the
-/// lifted output into [low|high] halves.
-fn analyse_2d_5_3(
+/// One analysis level on the `[0..n_y, 0..n_x]` rectangle — the exact inverse
+/// of [`synth_2d_5_3_at`]: columns first, then rows, de-interleaving the
+/// lifted output into [low | high] halves.
+fn analyse_2d_5_3_at(
     samples: &mut [i32],
     stride: usize,
-    cur_w: usize,
-    cur_h: usize,
+    n_x: usize,
+    n_y: usize,
+    i0_x: usize,
+    i0_y: usize,
     buf: &mut [i32],
     line: &mut [i32],
 ) {
-    let sn_x = cur_w.div_ceil(2);
-    let sn_y = cur_h.div_ceil(2);
+    let sn_x = low_count(n_x, i0_x);
+    let sn_y = low_count(n_y, i0_y);
 
     // Vertical pass.
-    for x in 0..cur_w {
-        for y in 0..cur_h {
+    for x in 0..n_x {
+        for y in 0..n_y {
             line[y] = samples[y * stride + x];
         }
-        fdwt_1d_5_3(&mut line[..cur_h]);
-        deinterleave(&line[..cur_h], sn_y, &mut buf[..cur_h]);
-        for y in 0..cur_h {
+        fdwt_1d_5_3_at(&mut line[..n_y], i0_y);
+        deinterleave_at(&line[..n_y], sn_y, i0_y, &mut buf[..n_y]);
+        for y in 0..n_y {
             samples[y * stride + x] = buf[y];
         }
     }
 
     // Horizontal pass.
-    for y in 0..cur_h {
-        line[..cur_w].copy_from_slice(&samples[y * stride..y * stride + cur_w]);
-        fdwt_1d_5_3(&mut line[..cur_w]);
-        deinterleave(&line[..cur_w], sn_x, &mut buf[..cur_w]);
-        samples[y * stride..y * stride + cur_w].copy_from_slice(&buf[..cur_w]);
+    for y in 0..n_y {
+        line[..n_x].copy_from_slice(&samples[y * stride..y * stride + n_x]);
+        fdwt_1d_5_3_at(&mut line[..n_x], i0_x);
+        deinterleave_at(&line[..n_x], sn_x, i0_x, &mut buf[..n_x]);
+        samples[y * stride..y * stride + n_x].copy_from_slice(&buf[..n_x]);
     }
 }
 
-/// `[low half | high half] → interleaved (even = low, odd = high)`.
+/// `[low half | high half] → interleaved with the lows at the offsets whose
+/// true coordinate is even, i.e. the offsets congruent to `i0` modulo 2`.
 #[inline]
-fn interleave(halves: &[i32], sn: usize, out: &mut [i32]) {
+fn interleave_at(halves: &[i32], sn: usize, i0: usize, out: &mut [i32]) {
     for (i, &v) in halves[..sn].iter().enumerate() {
-        out[2 * i] = v;
+        out[i0 + 2 * i] = v;
     }
     for (i, &v) in halves[sn..].iter().enumerate() {
-        out[2 * i + 1] = v;
+        out[1 - i0 + 2 * i] = v;
     }
 }
 
-/// `interleaved (even = low, odd = high) → [low half | high half]`.
+/// `interleaved (lows at offsets ≡ i0 mod 2) → [low half | high half]`.
 #[inline]
-fn deinterleave(inter: &[i32], sn: usize, out: &mut [i32]) {
+fn deinterleave_at(inter: &[i32], sn: usize, i0: usize, out: &mut [i32]) {
     for i in 0..sn {
-        out[i] = inter[2 * i];
+        out[i] = inter[i0 + 2 * i];
     }
     for i in 0..inter.len() - sn {
-        out[sn + i] = inter[2 * i + 1];
+        out[sn + i] = inter[1 - i0 + 2 * i];
     }
 }
 
 // ── 1-D lifting kernels ───────────────────────────────────────────────────────
 
 /// 1-D inverse 5/3 integer lifting (ISO 15444-1 §F.3.8.2) on an interleaved
-/// buffer (even indices = `s[i]` lows, odd = `d[i]` highs). Whole-sample-symmetric
-/// boundary extension.
-fn idwt_1d_5_3(buf: &mut [i32]) {
+/// buffer whose signal starts at true-coordinate parity `i0`: the lows sit at
+/// the offsets congruent to `i0` modulo 2 and the even-coordinate lifting
+/// steps apply there (F.3.3). Whole-sample-symmetric boundary extension.
+fn idwt_1d_5_3_at(buf: &mut [i32], i0: usize) {
     let n = buf.len();
-    if n <= 1 {
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        // Corrected F.3.6: X(i0) = Y(i0) at an even true coordinate and
+        // X(i0) = Y(i0)/2 at an odd one, exact in integers for an even Y.
+        if i0 == 1 {
+            buf[0] >>= 1;
+        }
         return;
     }
 
-    let sn = n.div_ceil(2); // number of low (even-index) samples
-    let dn = n / 2; // number of high (odd-index) samples
+    let sn = low_count(n, i0); // number of low samples
+    let dn = n - sn; // number of high samples
+    let low = |i: usize| i0 + 2 * i;
+    let high = |i: usize| 1 - i0 + 2 * i;
 
     // Each phase reads only the opposite parity, so the consumed parity can
     // be overwritten in place without changing a later input.
-    // Step 1: undo update — restore even (low) samples.
-    // x[2i] = s[i] − floor((d[i−1] + d[i] + 2) / 4); clamp d-index to [0, dn-1].
+    // Step 1: undo update — restore the low samples.
+    // x[2i] = s[i] − floor((d[i−1] + d[i] + 2) / 4); the true-coordinate
+    // neighbours of the i-th low are the (i−1)-th and i-th highs at i0 = 0
+    // and the i-th and (i+1)-th at i0 = 1, clamped at the boundaries per the
+    // periodic-symmetric extension.
     for i in 0..sn {
-        let dl = if i == 0 { buf[1] } else { buf[2 * i - 1] };
-        let dr = if i >= dn {
-            buf[2 * (dn - 1) + 1]
+        let (dl, dr) = if i0 == 0 {
+            (
+                if i == 0 { buf[high(0)] } else { buf[high(i - 1)] },
+                if i >= dn { buf[high(dn - 1)] } else { buf[high(i)] },
+            )
         } else {
-            buf[2 * i + 1]
+            (
+                buf[high(i)],
+                if i + 1 >= dn { buf[high(dn - 1)] } else { buf[high(i + 1)] },
+            )
         };
-        buf[2 * i] -= (dl + dr + 2) >> 2;
+        buf[low(i)] -= (dl + dr + 2) >> 2;
     }
 
-    // Step 2: undo predict — restore odd (high) samples from restored lows.
-    // x[2i+1] = d[i] + floor((x[2i] + x[2i+2]) / 2); clamp s-index to [0, sn-1].
+    // Step 2: undo predict — restore the high samples from restored lows.
+    // x[2i+1] = d[i] + floor((x[2i] + x[2i+2]) / 2); the true-coordinate
+    // neighbours of the i-th high are the i-th and (i+1)-th lows at i0 = 0
+    // and the (i−1)-th and i-th at i0 = 1, clamped per the extension.
     for i in 0..dn {
-        let sr = if i + 1 >= sn {
-            buf[2 * (sn - 1)]
+        let (sl, sr) = if i0 == 0 {
+            (
+                buf[low(i)],
+                if i + 1 >= sn { buf[low(sn - 1)] } else { buf[low(i + 1)] },
+            )
         } else {
-            buf[2 * (i + 1)]
+            (
+                buf[low(i.saturating_sub(1))],
+                if i >= sn { buf[low(sn - 1)] } else { buf[low(i)] },
+            )
         };
-        buf[2 * i + 1] += (buf[2 * i] + sr) >> 1;
+        buf[high(i)] += (sl + sr) >> 1;
     }
 }
 
-/// 1-D forward 5/3 integer lifting — exact inverse of [`idwt_1d_5_3`]; output
-/// is interleaved (even = low, odd = high).
-fn fdwt_1d_5_3(buf: &mut [i32]) {
+/// 1-D forward 5/3 integer lifting — exact inverse of [`idwt_1d_5_3_at`];
+/// output is interleaved with the lows at the offsets congruent to `i0`.
+fn fdwt_1d_5_3_at(buf: &mut [i32], i0: usize) {
     let n = buf.len();
-    if n <= 1 {
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        // 1D_SD at a length-one signal: Y(i0) = X(i0) at even i0 and
+        // Y(i0) = 2 X(i0) at odd i0, the inverse of F.3.6's rule.
+        if i0 == 1 {
+            buf[0] *= 2;
+        }
         return;
     }
 
-    let sn = n.div_ceil(2);
-    let dn = n / 2;
+    let sn = low_count(n, i0);
+    let dn = n - sn;
+    let low = |i: usize| i0 + 2 * i;
+    let high = |i: usize| 1 - i0 + 2 * i;
 
     // Each phase reads only the opposite parity, so the consumed parity can
     // be overwritten in place without changing a later input.
     // Step 1: predict — d[i] = x[2i+1] − floor((x[2i] + x[2i+2]) / 2).
     for i in 0..dn {
-        let sr = if i + 1 >= sn {
-            buf[2 * (sn - 1)]
+        let (sl, sr) = if i0 == 0 {
+            (
+                buf[low(i)],
+                if i + 1 >= sn { buf[low(sn - 1)] } else { buf[low(i + 1)] },
+            )
         } else {
-            buf[2 * (i + 1)]
+            (
+                buf[low(i.saturating_sub(1))],
+                if i >= sn { buf[low(sn - 1)] } else { buf[low(i)] },
+            )
         };
-        buf[2 * i + 1] -= (buf[2 * i] + sr) >> 1;
+        buf[high(i)] -= (sl + sr) >> 1;
     }
 
     // Step 2: update — s[i] = x[2i] + floor((d[i−1] + d[i] + 2) / 4).
     for i in 0..sn {
-        let dl = if i == 0 { buf[1] } else { buf[2 * i - 1] };
-        let dr = if i >= dn {
-            buf[2 * (dn - 1) + 1]
+        let (dl, dr) = if i0 == 0 {
+            (
+                if i == 0 { buf[high(0)] } else { buf[high(i - 1)] },
+                if i >= dn { buf[high(dn - 1)] } else { buf[high(i)] },
+            )
         } else {
-            buf[2 * i + 1]
+            (
+                buf[high(i)],
+                if i + 1 >= dn { buf[high(dn - 1)] } else { buf[high(i + 1)] },
+            )
         };
-        buf[2 * i] += (dl + dr + 2) >> 2;
+        buf[low(i)] += (dl + dr + 2) >> 2;
     }
 }
 
@@ -305,9 +441,45 @@ mod tests {
 
     fn round_trip_1d(signal: &[i32]) {
         let mut buf = signal.to_vec();
-        fdwt_1d_5_3(&mut buf);
-        idwt_1d_5_3(&mut buf);
+        fdwt_1d_5_3_at(&mut buf, 0);
+        idwt_1d_5_3_at(&mut buf, 0);
         assert_eq!(&buf, signal, "5/3 1-D round-trip failed");
+    }
+
+    /// The shared ceiling is total for every `usize` input and exponent at
+    /// the target's width boundary and beyond: zero maps to zero, and a
+    /// nonzero value maps to one once the mathematical divisor `2^k`
+    /// reaches the integer's width, without forming that power or shifting
+    /// by it. The width-relative exponents below are the boundary the
+    /// decomposition field's legal maximum of 32 reaches: on a 64-bit
+    /// host they are 63, 64 and 65, and the same assertions on wasm32
+    /// exercise 31, 32 and 33, where the former `1usize << k` trapped.
+    #[test]
+    fn ceil_div_pow2_is_total_at_the_width_boundary_and_beyond() {
+        assert_eq!(ceil_div_pow2(0, usize::BITS - 1), 0);
+        assert_eq!(ceil_div_pow2(0, usize::BITS), 0);
+        assert_eq!(ceil_div_pow2(0, usize::BITS + 1), 0);
+        assert_eq!(ceil_div_pow2(usize::MAX, usize::BITS - 1), 2);
+        assert_eq!(ceil_div_pow2(usize::MAX, usize::BITS), 1);
+        assert_eq!(ceil_div_pow2(usize::MAX, usize::BITS + 1), 1);
+        assert_eq!(ceil_div_pow2(1, usize::BITS + 1), 1);
+    }
+
+    /// Below the width the ceiling keeps its exact integer semantics,
+    /// including the wasm32 trap pair the review probed: `(66, 32)` is 1
+    /// because `2^32` exceeds 66, and the maximum integer at exponent one
+    /// ceils by division instead of overflowing the former
+    /// `n + 2^k - 1` numerator.
+    #[test]
+    fn ceil_div_pow2_keeps_its_exact_semantics_below_the_width() {
+        assert_eq!(ceil_div_pow2(0, 0), 0);
+        assert_eq!(ceil_div_pow2(usize::MAX, 0), usize::MAX);
+        assert_eq!(ceil_div_pow2(4, 1), 2);
+        assert_eq!(ceil_div_pow2(5, 1), 3);
+        assert_eq!(ceil_div_pow2(64, 6), 1);
+        assert_eq!(ceil_div_pow2(65, 6), 2);
+        assert_eq!(ceil_div_pow2(66, 32), 1);
+        assert_eq!(ceil_div_pow2(usize::MAX, 1), 1usize << (usize::BITS - 1));
     }
 
     #[test]
@@ -333,8 +505,41 @@ mod tests {
     #[test]
     fn idwt_1d_single_element_is_noop() {
         let mut buf = [42i32];
-        idwt_1d_5_3(&mut buf);
+        idwt_1d_5_3_at(&mut buf, 0);
         assert_eq!(buf, [42]);
+    }
+
+    #[test]
+    fn idwt_1d_length_one_odd_origin_halves_per_f36() {
+        // Corrected F.3.6: a length-one signal at an odd true coordinate
+        // reconstructs to Y(i0)/2, exact in integers for an even Y, and the
+        // forward direction doubles it. The even-i0 row is the identity.
+        let mut even = [42i32];
+        idwt_1d_5_3_at(&mut even, 0);
+        assert_eq!(even, [42]);
+        let mut odd = [42i32];
+        idwt_1d_5_3_at(&mut odd, 1);
+        assert_eq!(odd, [21]);
+        let mut forward = [21i32];
+        fdwt_1d_5_3_at(&mut forward, 1);
+        assert_eq!(forward, [42]);
+    }
+
+    #[test]
+    fn idwt_1d_odd_origin_round_trips() {
+        // The parity-taking kernels invert exactly at an odd true-coordinate
+        // start: the same buffer through the forward and inverse at i0 = 1.
+        for signal in [
+            vec![5, -3, 17, 0, 5, 22, -11],
+            vec![1, 2],
+            vec![7],
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8],
+        ] {
+            let mut buf = signal.clone();
+            fdwt_1d_5_3_at(&mut buf, 1);
+            idwt_1d_5_3_at(&mut buf, 1);
+            assert_eq!(buf, signal, "5/3 1-D round-trip at i0 = 1 failed");
+        }
     }
 
     #[test]
@@ -420,5 +625,39 @@ mod tests {
     fn dwt_2d_round_trip_single_row_and_column() {
         round_trip_2d(9, 1, 2);
         round_trip_2d(1, 9, 2);
+    }
+
+    fn round_trip_2d_at(w: usize, h: usize, levels: u8, tc_x0: usize, tc_y0: usize) {
+        // Deterministic LCG image.
+        let mut state = 0xDEADBEEFu64;
+        let original: Vec<i32> = (0..w * h)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 33) & 0xFF) as i32 - 128
+            })
+            .collect();
+        let mut buf = original.clone();
+        forward_dwt_5_3_at(&mut buf, w, h, levels, tc_x0, tc_y0).unwrap();
+        inverse_dwt_5_3_at(&mut buf, w, h, levels, tc_x0, tc_y0).unwrap();
+        assert_eq!(
+            buf, original,
+            "2-D 5/3 round-trip failed ({w}×{h}, L{levels}, origin {tc_x0},{tc_y0})"
+        );
+    }
+
+    #[test]
+    fn dwt_2d_round_trip_odd_origins() {
+        // The B-14 level rectangles and the F.3.3 parities invert exactly at
+        // odd tile-component origins, including the mixed per-level parity of
+        // an origin (3, 2) and the 1-wide geometry of a 65-wide tile.
+        for levels in 0..=3u8 {
+            round_trip_2d_at(64, 64, levels, 1, 1);
+            round_trip_2d_at(65, 63, levels, 1, 1);
+            round_trip_2d_at(64, 64, levels, 3, 2);
+            round_trip_2d_at(1, 1, levels, 64, 64);
+            round_trip_2d_at(31, 32, levels, 1, 32);
+        }
     }
 }

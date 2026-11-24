@@ -102,7 +102,7 @@ The independent confirmation found 5 defects, 6 smells and 5 nitpicks. It reprod
 
 12. **S5, "opj clamping count for count" holds only for `ct12_n1_r8` and `sc16_n1_r8`.** Measured opj at-limit counts on the pinned sources this session: `ct12_n1_r8` 2832 at -2048 and 0 at 2047 against the vendored 2832 below and 0 above, equal, `ct12_n4_r30` 2199 and 69 against the vendored 2195 below and 69 above, `ct16_n4_r30` 2183 and 75 against 885 and 66, and `sc16_n1_r8` equal per channel as in item 2. The round-3 intro's "clamping count for count at exactly the stored limits on every one" and the same sentence in Facts not verifiable are corrected: the pre-fix decodes disagree, so the piles they leave differ, and only the zero-level pair and the colour source match count for count. The reviewer's ct12 and ct16 figures were reproduced exactly.
 
-13. **S6, AC15 pins triples for the two `-n 4 -r 30` cases.** `ct12_n4_r30` and `ct16_n4_r30` pin exact (differing, max, signed sum) triples plus a digest through the coordinator amendment, never byte-for-byte equality with opj: they are the matrix's first four-level float cases, and the multi-level class measures a residual on its five-level sibling, 771 of 4096 at max 1, with the four-level figures measured at implementation. `ct12_n1_r8` and `sc16_n1_r8` stay byte-for-byte equal to opj's decode, the zero-level integer class AC3 already covers, and any moved figure on them goes to the coordinator before pinning on the round-2 S5 model.
+13. **S6, AC15 pins triples for the two `-n 4 -r 30` cases.** `ct12_n4_r30` and `ct16_n4_r30` pin exact (differing, max, signed sum) triples plus a digest through the coordinator amendment, never byte-for-byte equality with opj: they are the matrix's first four-level float cases, and the multi-level class measures a residual on its five-level sibling, 771 of 4096 at max 1, with the four-level figures measured at implementation. `ct12_n1_r8` and `sc16_n1_r8` stay byte-for-byte equal to opj's decode. The former has the zero-level integer class and the latter has the continuous ICT class clarified by the 2026-11-15 amendment, and any moved figure on them goes to the coordinator before pinning on the round-2 S5 model.
 
 14. **Nitpicks.** N1: the DEF2 census gains `encoder.rs:588`, which calls `subband_layout(8, 8, 2)` inside the encoder's test module, verified this session. N2: B.6 is at page 49 of the 2002 printing, verified against the page footers this session (B-14 and B-15 end page 48, Table B.1 and B.6 end page 49, B.7 ends page 50), so the round-3 S1 item's "page 50" and AC14's "B.6 and B.7 at page 50" are corrected, B.7 stays at 50. N3: `-n 3` is two decomposition levels, the origins at the three scales are the tile-component (3, 2), LL_1's (2, 1) and LL_2's (1, 1), stated in the DEF1 item. N4: the pass-count refusal text from `decoder.rs:74` is quoted verbatim in AC4. N5: "decodes correctly", not "decodes today", in the two compatibility sentences.
 
@@ -431,7 +431,7 @@ Per round-2 S1: AC1 and AC2 pass on the unpatched base and their failing evidenc
 | AC3 | The tracked `m16_n1_r8` codestream decodes through the adapter against its tracked OpenJPEG reference with zero differing samples once clamped. Before the fix the round-2 session measured 3584 of 4096 differing, max 1024, signed sum -2048, re-confirmed this session. Every truncated matrix case holds the same zero-differing property, measured across the monochrome 8, 12 and 16-bit, the colour 8, 12 and 16-bit, the MCT 0 control and the reversible ratio-8 codestream, per the round-3 N4 ruling, which drops the untruncated reversible odd-origin cases from this row because they are AC16's. T.800 E-6 per coefficient | `crates/ocelli-codec/tests/jpeg2000.rs`, one test per matrix case, asserting zero difference against the tracked reference | The block-wide lowest plane of the current code, which measures max 1024 on this codestream, or any constant bias that does not track the coefficient's own decoded planes | implementation, watched-failing on base |
 | AC4 | The two tracked style-1 codestreams decode through the adapter. The one-level rewrite matches OpenJPEG at its pinned exact (differing, max, signed sum) plus digest, with the round-2 measured basis max 35 pre-fix and max 1 on the patched scratch copy. The five-level rewrite decodes and matches at its pinned exact figures plus digest, where the unpatched decoder refuses with the measured pass-count refusal, whose full text at `ebcot/decoder.rs:74` is `J2K EBCOT declares {num_passes} coding passes for {num_bit_planes} bit-planes; maximum is {maximum_passes}`, observed as `J2K EBCOT declares 55 coding passes for 14 bit-planes; maximum is 40`. Per round-2 S5 the pins are exact triples and digests, never a `<=` tolerance, and **the post-fix figures go to the coordinator as an amendment before they are pinned**. T.800 E-5, Table F.1 | Two adapter tests with tracked references, plus the vendored `expanded_pairs` unit test asserting the one-level and five-level tables exactly | No expansion, which keeps both red, an exponent-only expansion that drops `mu_o`, which measures max 15435 on the five-level rewrite, or a backwards E-5 sign `eps_o + N_L - n_b`, rejected by the five-level `expanded_pairs` table per round-2 N3, which yields 22, 22, 23, 24, 25 and 26 against the expected ladder | implementation, watched-failing on base |
 | AC5 | Reversible truncation. The tracked `rev16_n1_r8` codestream decodes through the adapter with zero differing samples against OpenJPEG. Before the fix the round-2 session measured max 2048, 3835 of 4096 differing, signed sum 2048. The untruncated reversible fixture is byte-exact before and after. T.800 E.1.2.2, E-7, E-8 | Adapter test on both reversible fixtures | Returning the raw truncated magnitude, the current code, which measures max 2048, or applying a bias to a fully decoded coefficient, which would break the byte-exact untruncated case | implementation, watched-failing on base |
-| AC6 | Monochrome unsigned clamp. The tracked `m8_n1_r8` codestream decodes through the adapter and its clamped output equals OpenJPEG's byte for byte. Before the fix the unclamped reconstruction leaves 38 of 4096 samples below 0 and none above 255, measured by the AC8 remove-the-clamp mutation on base, and the stored-domain conversion refuses the whole frame with `UnsupportedPixelFormat`. The tracked `m16_n2_r8` codestream likewise decodes clamped, and its unclamped reconstruction leaves 47 of 4096 samples above 65535 with none below, so the upper half of the unsigned clamp is pinned by its own case and a missing upper clamp turns this row red, and opj's decode of the same codestream sits 1 sample at 0 and 47 at 65535, measured this session from opj's PGM output. The unsigned fixtures are not both-nonzero and the generator asserts no both-limits property on them, per the round-4 S4 ruling | Adapter tests asserting success and the exact clamped bytes on both unsigned fixtures, plus an unpatched-behaviour probe recorded in the review | Routing the out-of-range frame to the `sample_convert` refusal, the current behaviour, or clamping only the lower bound | implementation, watched-failing on base |
+| AC6 | Monochrome unsigned clamp. The tracked `m8_n1_r8` codestream decodes through the adapter and its clamped output equals OpenJPEG's byte for byte. Before the fix the unclamped reconstruction leaves 38 of 4096 samples below 0 and none above 255, measured by the AC8 remove-the-clamp mutation on base, and the stored-domain conversion refuses the whole frame with `UnsupportedPixelFormat`. The tracked `m16_n2_r8` codestream decodes clamped and pins the post-fix adapter output at 12 differing samples, maximum 1 code and signed sum 4 against OpenJPEG, with output SHA-256 `08dcd4eb557385efdbc9d53bb441ca60b214521bcd311b7ccde16c92b34b615a`, under the 2026-11-15 residual amendment below. Its unclamped reconstruction leaves 47 of 4096 samples above 65535 with none below, so a missing upper clamp must still turn this row red. OpenJPEG's decode sits 1 sample at 0 and 47 at 65535. The unsigned fixtures are not both-nonzero and the generator asserts no both-limits property on them, per the round-4 S4 ruling | Adapter tests asserting success, exact reference bytes on m8_n1_r8 and the exact measured triple plus output digest on m16_n2_r8, plus the upper-clamp mutation and unpatched-behaviour probe recorded in the review | Routing the out-of-range frame to the `sample_convert` refusal, the current behaviour, or clamping only the lower bound | implementation, watched-failing on base |
 | AC7 | The full measurement matrix runs and its table lands in `docs/lld/codecs.md` with the three comparison columns per case, each labelled pre-fix or post-fix, side by side, the pinned post-fix output digest per case, and a D14 divergence sentence naming the residual's cause classes: the r choice on the fully decoded exact integer, the float rounding class the five-level residual belongs to, attributed at implementation, and nothing claimed as impossible. The matrix is the forty-two codestreams of "What the specification does not cover" item 1, including the three marker-heuristic reproducer rows per the round-4 D5 ruling | The recorded table, checked by the reviewer against a fresh run of the generator's verification mode | A table written from one case and generalized, or figures not re-run after the last edit to the patched files | implementation, reviewer reads the fresh numbers |
 | AC8 | Mutations. Holding the bias at a constant `0.5 * Delta` turns AC1 red. Restoring the block-wide plane write turns AC3 red. Dropping the expansion turns AC4 red. Dropping the reversible bias turns AC5 red. Removing the unsigned mono clamp turns AC6 red, and removing only its upper bound turns the `m16_n2_r8` half red. Removing the signed clamp turns AC15 red on the both-limits `ct12_n4_r30` and `ct16_n4_r30` fixtures. Removing the signed colour clamp turns the `sc16_n1_r8` row red. Changing one of the five coefficients in `wavelet_9_7.rs:32` to `:36` by more than 1e-3 turns AC2 red. Feeding the old interleaved arrays `[100, 10, 200]` as if Mallat turns AC2's length-3 row red. Making the 5/3 length-one rule parity-blind turns AC2's 5/3 odd-i0 row red. **Restoring the origin-blind `div_ceil` split in `subband.rs:50` to `:51`, `wavelet.rs:144` to `:145` and `wavelet_9_7.rs:118` to `:119` turns AC16 red on `odd65_rev_n3`, where the band sizes diverge, per the round-3 DEF1 ruling, and is inert on the 64 by 64 `-d 1,1` fixtures where the sizes coincide.** Reusing the level-0 parity at every level, and swapping the x and y origins, each turn AC16 red on the `-d 3,2` pair. Omitting the per-tile `+ bounds.x0` and `+ bounds.y0` turns AC16 red on `mtile_rev_n3`. Restoring the band-local code-block anchor in `packet/mod.rs:74` to `:75` turns AC16 red on `odd_irv_n1_r8`. Under branch (a), restoring the synthesized-marker threshold at `ebcot/decoder.rs:288` to `:290` turns AC17 red on all three reproducer rows, per the round-4 D5 ruling, and under branch (b) removing that threshold turns AC17's refusal assertion red | Recorded in the review with each mutated run's output | A test suite that passes on the wrong code | implementation, reviewer |
 | AC9 | No regression on the unchanged paths. The `.90` corpus rows and the lossless fixtures decode byte for byte. The published vendored suite passes, and no published vendored test call site changes beyond the three `TileCodingParams` constructors, per the round-3 DEF2 ruling and the call-site census in the round-3 amendment. The three published constructors at `packet/tests.rs:9`, `:444` and `:504` carry the per-band pairs their fallback used to supply, written as pairs per the round-3 N1 ruling: `&[(8, 0)]`, `&[(8, 0), (9, 0), (9, 0), (10, 0)]` and `&[(8, 0)]`, approved by the round-2 S4 ruling and named as an edit to published tests under D-20 on the F-243 precedent, with the reason recorded in `PATCH-PROVENANCE.md`. One published test's disposition follows the DEF1 choice, per the round-5 DEF2 ruling: `ebcot_rejects_body_exhaustion_before_declared_passes` at `ebcot/tests.rs:44` to `:60`, `expect_err` at `:58` and the assertion at `:59`, pins the heuristic. Under branch (a) it is rewritten to the S4 equality triple, an edit to a published vendored test under D-20 on the round-2 S4 precedent, recorded in `PATCH-PROVENANCE.md`. Under branch (b) it stays unchanged. The `.91` corpus pin, `crates/ocelli-codec/tests/jpeg2000.rs:378` to `:397` with differing 418 signed sum 30 and differing 1,232 signed sum 730, and its `docs/lld/codecs.md:105` to `:111` record, is a control, and if the fix moves its figures the moved pin goes to the coordinator with the post-fix table before it is re-pinned, per the round-3 N5 ruling. The round-2 session ran the published suite green on a patched scratch copy, 322 tests, and the round-5 session ran the pristine vendored suite green at 321 tests and the relaxed-threshold copy at 320 passed and 1 failed, exactly the marker-count test, so the count difference is the round-2 scratch's own added test and not a suite change | The existing suites, green unmodified except for the recorded constructor update and, under branch (a), the rewritten marker-count test | A fix that perturbs the 5/3 values, the style-0 exponents, the corpus pin, or the published test expectations | implementation |
@@ -452,7 +452,7 @@ The smallest implementation in terms of the transcribed source. Each quantizer a
 2. **Reversible E-8, `packet/reader.rs`.** In the reversible branch at `reader.rs:386` to `:388`, before `inverse_dwt_5_3`, reconstruct each coefficient as `dequantize(mallat[idx], 1.0, bp_plane[idx], false)` rounded to integer. At plane 0 this is E-7's exact value and changes nothing, measured byte-exact on the untruncated reversible fixture and on the published 5/3 round-trip tests. Above plane 0 it is E-8's midpoint with r = 1/2.
 3. **E-5 expansion, `codestream.rs` and `image.rs`.** Add `QcdMarker::expanded_pairs(num_decomp_levels) -> Result<Vec<(u32, u32)>>`: styles 0 and 2 return their per-band entries as pairs, style 0 with mantissa 0, and style 1 derives `(eps_o - N_L + n_b, mu_o)` with n_b from Table F.1, refusing an entry-count mismatch and refusing the `u32` underflow of `eps_o - N_L + n_b`. Build `TileCodingParams` from the expanded pairs at both call sites in `image.rs` (`:50` to `:51` with `:176` to `:190`, and `:262` to `:263` with `:375` to `:390`), so `total_bit_planes` at `reader.rs:361` and `step_size` at `reader.rs:401` both see derived exponents and mantissas, and both `.get` sites refuse instead of falling back. The three published constructors at `packet/tests.rs:9`, `:444` and `:504` pass the pairs `(precision + gain, 0)`, per round-2 S4.
 4. **Stored-range clamp for both signednesses, `image.rs`.** `restore_component_sample` at `image.rs:213` to `:220` and the colour branch at `:402` to `:406` are replaced by one `restore_clamped_sample(dc_shifted, precision, signed)`: unsigned clamps to `0 ..= 2^p - 1` exactly as `restore_clamped_colour_sample` at `:229` to `:233` does today, signed clamps to `-2^(p-1) ..= 2^(p-1)-1` per round-2 D1. The comment at `:222` to `:228` is reworded to measured tool behaviour: opj's decode of the named signed fixtures returns values clamped to exactly the stored minimum and maximum, measured, and openjph-core's shift undo behaves likewise per the D-31 record.
-5. **Origin parity, `subband.rs` first.** `subband_layout` at `subband.rs:32` keeps its published `(width, height, num_levels)` signature and delegates to a new `subband_layout_at` that takes the tile-component origin `(tc_x0, tc_y0)` and computes each band's domain per B-15 with Table B.1's `(xob, yob)`: low-pass bands take `ceil((tc - 2^(nb-1) * xob) / 2^nb)` and high-pass bands the same with floor, per axis, from which the band sizes and their Mallat positions follow. `Subband` carries its domain origin so the partition and the transforms can derive parity without recomputing B-15. The published `subband_layout` tests and the encoder and writer callers keep calling the wrapper.
+5. **Origin parity, `subband.rs` first.** `subband_layout` at `subband.rs:32` keeps its published `(width, height, num_levels)` signature and delegates to a new `subband_layout_at` that takes the tile-component origin `(tc_x0, tc_y0)` and computes each band's domain per B-15 with Table B.1's `(xob, yob)`: every band bound takes `ceil((tc - 2^(nb-1) * xob) / 2^nb)`, with Table B.1 choosing the orientation offset per axis. All four B-15 bounds use ceiling after the offset. The band sizes and their Mallat positions follow from those domains. `Subband` carries its domain origin so the partition and the transforms can derive parity without recomputing B-15. The published `subband_layout` tests and the encoder and writer callers keep calling the wrapper.
 6. **Origin parity, the 1D kernels and the 2D drivers.** `inverse_dwt_5_3` at `wavelet.rs:44` and `inverse_dwt_9_7` at `wavelet_9_7.rs:63` keep their published signatures and delegate to origin-taking internals, as do `forward_dwt_5_3`, `forward_dwt_9_7`, `idwt_1d_5_3`, `fdwt_1d_5_3`, `idwt_1d_9_7` and `fdwt_1d_9_7`, per the round-3 DEF2 ruling. The internal inverse drivers' level loops at `wavelet.rs:60` to `:64` and `wavelet_9_7.rs:77` to `:81` compute the per-level rectangle from B-14, `ceil(tcx0 / 2^(lvl-1))` to `ceil(tcx1 / 2^(lvl-1))`, in place of `ceil_div_pow2(width, lvl - 1)`, and pass each row and column's start parity, `(ceil(tcx0 / 2^(lvl-1)) mod 2)`, to the 1D kernels: the even-coordinate steps apply where the true coordinate is even, the F.3.3 placement of lows at even and highs at odd follows it, and the corrected F.3.6 length-one rule selects `Y(i0)` or `Y(i0)/2` by the parity of `i0`. The forward kernels take the same parity so the published round-trip tests keep inverting exactly at origin zero and at odd origins.
 7. **Origin parity, the code-block partition.** `cblk_grid` at `packet/mod.rs:61` to `:63` becomes origin-aware, taking the `Subband` and anchoring the partition at band-domain multiples of `2^xcb'` per B.7 from the band's domain origin, per the round-4 S2 ruling. Its four callers all change with it: `band_cblks` at `packet/mod.rs:70`, `band_trees` at `packet/mod.rs:102`, the reader's `band_trees` at `reader.rs:134` and the `band_ranges` loop at `reader.rs:252`, and `band_trees` calls `cblk_grid` itself rather than receiving a grid. `band_cblks` at `:66` to `:88` computes the first cell boundary at or after `tbx0` as `ceil(tbx0 / 2^xcb') * 2^xcb'`, and the code-blocks are the intersections of the band with the cells, which is where the measured `odd_irv_n1_r8` structural refusal comes from. The tag trees' shape and `band_ranges`'s index arithmetic are unchanged by the origin work, only the grid they derive from moves.
 8. **Threading the origin, `image.rs` and the tile entry.** `decode_tile_part` at `reader.rs:186` to `:201` and `decode_tile_planes` at `:216` to `:223` keep their published signatures and delegate to `decode_tile_part_at` and an origin-taking `decode_tile_planes_at`, per the round-3 DEF2 ruling. `image.rs` computes the origin in exactly one place, `siz.xo_siz + bounds.x0` and `siz.yo_siz + bounds.y0` at `:176` to `:190` and `:379` to `:390`, because `tile_bounds` returns image-relative offsets (`codestream.rs:128` to `:135`) and the parity that B-15 needs is the reference-grid parity, and passes it once per tile as a parameter of the two `_at` entry points, not as a `TileCodingParams` field, per the round-4 D3 ruling. The encoder call sites, `encoder.rs:153` and `:176` through `packet/writer.rs:164`, call the unchanged wrappers and keep origin zero with no behaviour change, because nothing in this repository encodes with a nonzero origin and the published round-trip tests are origin-zero.
@@ -586,7 +586,210 @@ Stated plainly rather than guessed.
 - The damage catalogue covers single-byte XOR after SOD and physical truncation. Other damage classes, multi-byte corruption, header-field damage and appended garbage, are not catalogued, and no claim is made about the check's behaviour on them.
 - Whether any published vendored test pins the block-wide bias was answered in the round-2 session: none does, the published suite passes on the patched copy once the three `TileCodingParams` constructors carry the pairs their fallback used to supply, and AC9 records the reason.
 
+## Coordinator factual clarification, B-15, 2026-11-15
+
+Approach item 5 now states the same all-ceiling B-15 equations already
+transcribed in this plan. The former high-pass floor phrase contradicted
+those equations. For `tc=3`, `nb=2`, `xob=1`, the offset numerator is1,
+and the bound is `ceil(1/4)=1`, not0. This changes no selected scope,
+fixture tolerance, measured pin or operator decision. The final independent
+implementation review must confirm the geometry against the cited source.
+
+## Coordinator residual amendment, 2026-11-15
+
+AC6's original byte-exact promise for `m16_n2_r8` is replaced by its
+measured post-fix triple and digest above. The immutable-source independent
+adapter replay reproduced 12 of 4096 differences, maximum 1 and signed
+sum 4. The actual differing indices are 254, 1086, 1859, 1991, 1992, 2195,
+2564, 2721, 2819, 2824, 3065 and 3958. The implementation's pre-round f32
+values reproduce those output bytes. Four are exact half ties and the
+other eight lie within 0.009765625 of a half boundary. An isolated f64
+diagnostic changes outcomes in both directions and gives 16 differences,
+maximum 1 and signed sum -2. This establishes rounding-boundary and
+precision sensitivity, not a more accurate reference or a proof that every
+OpenJPEG difference has one cause. Record the measured float and final
+rounding classes under D14 without changing the product rounding policy.
+
+This is a case-specific design correction. It introduces no general
+tolerance and does not weaken clamp refusal or the required upper-clamp
+mutation, whose 47 out-of-range samples must still make the case fail.
+The other proposed exact triples and output digests are independently
+reproduced. `odd_irv_n1_r8` strengthens its planned pin to byte-exact
+OpenJPEG agreement. The full-colour zero-decomposition rows use the
+continuous ICT reconstruction class, yielding exact agreement at 8 and
+12 bits and one differing red sample at 16 bits, maximum 1 and sum -1.
+The final matrix records these measured results after all source edits.
+
+Independent implementation review must assess this amendment and its
+attribution with the final code and tests. No final feature verification
+or approval of the separate marker damage catalogue is supplied here.
+
+## Coordinator coefficient-domain amendment, 2026-11-15
+
+Independent decoder checkpoint pass 1 reproduced an inherited panic through
+the public adapter after changing a synthetic stream's QCD guard bits to 7
+and exponents to 31. Those are representable header fields, not proof that
+the edited complete stream is well-formed. The current magnitude buffer is
+`u32` and decoded signed coefficients are `i32`. An unchecked shift or signed
+cast must not stand in for a supported coefficient-domain decision.
+
+Keep the existing coefficient representation. A positive-pass code-block
+supports at most 31 magnitude bit-planes. Its largest possible magnitude
+is then `2^31 - 1`, so every shift and both sign conversions fit the declared
+types. Refuse larger positive-pass budgets with a named unsupported-domain
+error before any affected shift or signed conversion. Do not mask shift
+counts, truncate the budget, wrap, saturate intermediate coefficients or
+widen the arithmetic casually. This is a representation support limit, not
+a pixel comparison tolerance. The zero-pass all-zero shortcut remains
+accepted without rejecting solely for a large nominal budget.
+
+Extend AC10's permanent public-adapter controls with the retained synthetic
+header edit: return `CodecError::DecoderFailure`, leave a sentinel caller
+buffer untouched and decode a valid input successfully into that same
+buffer afterwards. A caught panic is a failing outcome. Test the vendored
+31-plane boundary with positive and negative `i32::MAX` magnitudes through
+the existing code-block encoder and decoder, retaining the hand-defined
+input values. Test 32 and larger positive-pass budgets refusing before
+shifts, and a zero-pass large-budget all-zero control. Assert this support
+contract in debug and release. Removing the new support check must make
+the real negative control fail. Update the existing patched-file hashes
+and provenance, without adding a new vendored file.
+
+The LLD names the conservative positive-pass coefficient limit and its
+atomic refusal as a capability bound. Legal QCD field values alone must
+not be described as invalid syntax. This addition does not claim general
+malformed-stream detection or resolve the separate odd one-wide tile
+qualification from checkpoint smell S1. Independent amendment and final
+implementation review are required. No operator tolerance, budget or
+selected decoder policy is changed.
+
+## Coordinator zero-precinct resolution amendment, 2026-11-15
+
+Checkpoint S1 is qualified by the coordinator's retained one-pixel constant
+controls and T.800 B-16. The detailed construction and direct exits are in
+`.claude/reviews/F-270-odd-tile-qualification-codex-pass-1.md`. Three known
+stored values, 32769, 40000 and 48064, each decode exactly in OpenJPEG after
+isolating the final tile with true domain `[65,66)` on both axes. The
+unchanged adapter gets each one-pixel image wrong. An isolated diagnostic
+that observes B-16 restores all three without changing the exact 71 by 71
+seven-wide-edge sibling. This confirms a packet-domain defect independently
+of the original varied-image encoder roundtrip discrepancy.
+
+For each resolution and tile-component, compute its B-14 reduced axis
+endpoints with checked geometry arithmetic. B-16 sets the precinct count
+to zero if either axis has equal endpoints. Such a resolution has no
+packet headers. Skip it before the LRCP per-component header read and
+before the current end-of-data check. Keep the default multi-precinct
+refusal and all normal resolution ordering. Do not infer packet absence
+from empty code-block bands: an existing but empty precinct still requires
+an empty packet header under B.6 and B.9. The diagnostic's raw small-case
+shift expression is not a final target-width-safe implementation.
+
+Add supplemental geometry controls outside the fixed 42-case comparison
+matrix, without silently changing that matrix's counts or source pins:
+
+- The three qualified one-pixel odd-origin constants, using the retained
+  generator construction and input values as exact gold. Preserve their
+  source, SIZ domain, sole tile-part and tool identities.
+- X-only and Y-only zero-resolution domains, with an independently
+  qualified known sample and the exact nondegenerate sibling.
+- A permanent discriminator for the distinct existing-empty-precinct rule,
+  including required header consumption. A shortcut that skips all empty
+  sub-band resolutions must fail it.
+- A mutation restoring unconditional header consumption must fail the
+  real qualified one-pixel adapter test, with baseline and restored GREEN.
+
+Hand-computed domain assertions are `[17,17)`, `[33,33)` and `[65,66)` for
+the one-pixel tile at resolutions 0, 1 and 2 with two decompositions. The
+first two have no packets, the last has one default precinct. Keep the
+original varied 65 by 63 image separate: both OpenJPEG and the diagnostic
+still differ from the encoder input there at 63 samples. That source
+assertion is not accepted as expected truth or changed into a tolerance.
+
+This is within the approved odd-origin and B.7 packet geometry correction,
+with no API, pixel tolerance, decoder replacement or budget change. GLM
+implements the final checked provider logic and permanent controls. This
+design addition and the final code require independent review. No feature
+completion is implied by the isolated diagnostic.
+
+
+## Lead amendment after decoder checkpoint review pass 2
+
+Independent checkpoint review of staged tree
+`20f9138023563094e2cdacae9b62c48de06ecd7f` reports three defects. The
+coefficient-domain refusal and the qualified zero-domain packet cases
+close the prior findings. This amendment closes the remaining geometry,
+lint and factual-record gaps without changing any tolerance or size budget.
+
+### Decomposition levels and target-width-safe geometry
+
+T.800 (2019) Table A.15 limits the decomposition-level field to 0 through
+32. Reject a larger field through an existing decoder error before any
+subband layout, precinct or wavelet geometry evaluates a power of two.
+This is a bounded field refusal, not a claim to reject every malformed
+codestream. Preserve the existing supported routes and error registry.
+Do not add a public API, decoder replacement or unrelated arithmetic change.
+
+Make the shared unsigned ceil-by-power-of-two helper total for its declared
+integer inputs. A zero value has result zero. If the exponent is at least
+the target integer's bit width, a nonzero value has result one, without
+forming that power or shifting by the width. At smaller exponents use
+integer division that cannot overflow while computing the ceiling. The
+legal maximum of 32 must remain safe on wasm32. Check every downstream
+signed power calculation reached by the validated level range. The
+out-of-range refusal must precede calculations whose range proof depends
+on it. Do not merely move the first panic to another helper.
+
+Keep permanent native controls for zero and nonzero values at the integer
+width minus one, the width and the width plus one, with boundary values
+including the maximum integer. Keep public-adapter controls for 32, 33,
+64 and 255, with matching QCD entries, unchanged output on refusal and a
+valid retry. The edited streams are robustness inputs, not established
+fully valid codestreams. Re-run the actual wasm32 public-adapter harness
+in Node: the level-32 case must return a defined result rather than trap,
+and out-of-range cases must refuse before geometry. Record the harness
+source, generated module and actual exits. No browser or GPU is needed.
+A removed field refusal or unsafe shift mutation must make the relevant
+permanent control fail, followed by exact restoration and a green run.
+
+### Whole-feature lint obligations
+
+The two lint failures in `crates/ocelli-codec/tests/jpeg2000.rs` were added
+by earlier F-270 implementation, although they predate this repair round.
+Replace the fixture helper's `expect` and the unchecked AC10 fixture
+slicing with fallible or checked test access. Keep the same assertions and
+fixtures. Do not suppress a lint or weaken the clippy gate. The codec's
+all-target clippy command must pass on the complete feature union.
+
+### Correct fixture and mutation claims
+
+The even-origin 1x1 positive control does not kill the forbidden shortcut
+that skips headers when all high bands are empty. Only the new qualified
+even-origin 1x2 varied control discriminates that shortcut. State each
+control's actual role and keep its assertions. For the varied tile with
+y-domain `[64,66)`, its level-1 reduced upper endpoint is 33, not 34.
+Correct the source and generator comments from B-14 and the observed
+mutation evidence. Do not change test expectations to fit a comment.
+
+All changes remain in the existing F-270 write set: the marker parser,
+shared geometry helper and their current tests, codec fixture tests,
+fixture-generator comments and the corresponding provenance and pin
+records. Stage the complete owned union before scoped guards. Run debug
+and release adapter and vendored tests, the generator, clippy, pins,
+prose and content, preserving each command's own exit status. Then obtain
+a fresh independent checkpoint review. The three-column matrix record,
+marker-only catalogue, AC12 quiet timing, final profile and integration
+remain separate open obligations.
+
 ## Carried to S49, 2026-11-23
 
 The operator closed S48 with the ready set and carried F-270. Its AC12
 acceptance needs a quiet host.
+
+## Operator ruling on measurement order, 2026-11-23
+
+In the S49 design round the operator ruled that every release measurement
+runs in one batch on an idle F-216-class host near the end of the sprint.
+AC12's two medians are taken in that batch, the base from a worktree at the
+S49 base commit `410a747f` and the tip from the integrated tree. Nothing
+else in this plan changes.
