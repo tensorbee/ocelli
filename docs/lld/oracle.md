@@ -1493,7 +1493,11 @@ add path, records the ECG and CALIBRATION metadata modules, drives the legacy
 `ViewportType.ECG` viewport through `setEcg`, and for R1 additionally the
 `ViewportType.ECG_NEXT` viewport through `setDisplaySets`. It reads the drawn
 canvas back as per-row counts of trace white, baseline brown and label
-yellow, so no pixel leaves the page. R1 is the positive control: the driver
+yellow plus each row's first and last white column, so no pixel leaves the
+page. Each record's console capture is settled shut inside the page after
+the readback, and the driver attributes every console and pageerror message
+its listener collects after the ready window to exactly one record, failing
+the run otherwise. R1 is the positive control: the driver
 reports no later row from a run in which AC1 failed, and it exits non-zero
 unless every record produced an observation.
 

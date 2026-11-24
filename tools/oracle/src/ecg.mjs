@@ -521,22 +521,28 @@ function buildChecks(record, entry) {
       // lane, counted from the lane's floor to its baseline, must sit within
       // 2 rows of the hand-derived spike top (baseline - 1000 * channelScale
       // * ratio). A spike drawn too short fails its lane, and so does one
-      // drawn too tall, which a presence-only check would accept.
+      // drawn too tall, which a presence-only check would accept. The tops
+      // are computed only when the three baseline bands exist, so a broken
+      // draw writes a failed check here instead of crashing on a missing
+      // band.
+      const bandsOk = baselineBands_.length === 3;
       const laneFloor = (index) =>
         index === 0 ? 0 : baselineBands_[index - 1].last + 1;
-      const spikeTops = expected.baselines.map((baseline, index) => {
-        const lane = spikeRows.filter(
-          (y) => y >= laneFloor(index) && y < baseline,
-        );
-        return lane.length > 0 ? Math.min(...lane) : null;
-      });
+      const spikeTops = bandsOk
+        ? expected.baselines.map((baseline, index) => {
+            const lane = spikeRows.filter(
+              (y) => y >= laneFloor(index) && y < baseline,
+            );
+            return lane.length > 0 ? Math.min(...lane) : null;
+          })
+        : expected.baselines.map(() => null);
       const spikesOk = expected.baselines.every((baseline, index) =>
         spikeTops[index] !== null && within(spikeTops[index], spikes[index], 2),
       );
       checks.push({
         ac: "AC3 spike position",
         record: record.id,
-        pass: spikesOk && plateaus.length === 0 && baselineBands_.length === 3,
+        pass: spikesOk && plateaus.length === 0 && bandsOk,
         detail: {
           measuredSpikeTops: spikeTops,
           expectedSpikes: spikes.map(round2),
@@ -915,11 +921,21 @@ async function main() {
       fail(`page versions are not the pinned ${PIN}: ${JSON.stringify(ready.versions)}`);
     }
 
+    // The driver's own listener collects every console message and pageerror
+    // the page emits, including ones the page's wrapper never sees (a
+    // pageerror outside a render call, for example). Each record's
+    // attribution window opens when its evaluate starts and closes after a
+    // settle round trip, so a message deferred past the draw still lands in
+    // the window of the record that caused it. After the loop, every message
+    // after the ready window must sit in exactly one record's window.
+    let attributed = consoleMessages.length;
     for (const [index, record] of records.entries()) {
       // The per-record console capture is the page's own, collected inside
       // its renderRow for this render call only, so a message delivered after
       // one record's evaluate resolved can never land in the next record's
-      // window.
+      // window. renderRow settles its capture shut before returning, so a
+      // message deferred during the render is in this record's own capture
+      // and in this record's listener window below.
       const entry = await page.evaluate(
         (request) => globalThis.__oracleEcg.render(request),
         {
@@ -928,6 +944,14 @@ async function main() {
           runNext: record.id === "R1",
         },
       );
+      // Settle round trip before this record's listener window closes, for
+      // messages the page's own settle cannot see (a pageerror outside a
+      // render call, for example).
+      await page.evaluate(
+        () => new Promise((resolve) => globalThis.setTimeout(resolve, 0)),
+      );
+      entry.listenerConsole = consoleMessages.slice(attributed);
+      attributed = consoleMessages.length;
       entry.console = Array.isArray(entry.console) ? entry.console : [];
       entry.title = record.title;
       entry.showcase = record.showcase;
@@ -958,6 +982,18 @@ async function main() {
       if (index === records.length - 1) {
         break;
       }
+    }
+
+    // Every message the listener collected after the ready window now sits in
+    // exactly one record's window: a message left over here was emitted after
+    // the last record's window closed and belongs to no record, so the run
+    // fails with the orphans named.
+    await page.evaluate(
+      () => new Promise((resolve) => globalThis.setTimeout(resolve, 0)),
+    );
+    const unattributed = consoleMessages.slice(attributed);
+    if (unattributed.length > 0) {
+      fail(`console messages attributed to no record: ${JSON.stringify(unattributed)}`);
     }
 
     for (const check of checks) {

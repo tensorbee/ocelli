@@ -391,6 +391,12 @@ async function renderRow(request) {
     observation.outcome = "refused";
     observation.error = String(error?.message ?? error);
   } finally {
+    // Settle round trip before this capture closes: a task the render
+    // deferred (a setTimeout cleanup in the draw path, for example) fires
+    // while the window is still open, so a message printed after the draw
+    // belongs to this record's console and not to no record's. Timers
+    // scheduled during the render run before this resolve.
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
     observation.console = window.__oracleEcgConsole.map((message) => ({
       type: message.type,
       text: message.text,

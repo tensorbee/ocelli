@@ -17868,8 +17868,9 @@ GUARDS: tuple[Guard, ...] = (
              "asserts id uniqueness before the run",
         reason="No gate row runs the ECG comparison driver. The F-288 story "
                "runs `node tools/oracle/src/ecg.mjs` itself, and that driver "
-               "imports this record-set module, so the refusal fires on "
-               "every run of the comparison.",
+               "imports this record-set module, so the uniqueness check is "
+               "evaluated on every run of the comparison and the refusal "
+               "fires on a duplicate id.",
         refuses="A record set whose record ids are not unique, which would "
                 "alias two instances in the metadata store.",
         claims=("record ids are not unique",),
