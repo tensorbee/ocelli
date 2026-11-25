@@ -1259,3 +1259,18 @@ geometry disagree the drawn geometry wins.
   `packages/core/src/index.ts`, entered in `index.test.ts`'s census and
   documented in `docs/lld/public-api.md`, as `markNearGeometry` was. Its
   internal seams stay out of `index.ts`.
+
+## Lead rulings for the sculptor push, slice A2b review pass 2, 2026-11-25
+
+- **Correction to pass 1's equality ruling.** The reference's only `isEqual`
+  call compares a point length with zero (`SculptorTool.js:217`), so point
+  equality uses 1e-5 as the reference does. The reference compares the entry
+  and exit angles exactly. This plan departs there: entry and exit angles
+  whose gap, measured modulo 2 pi so a gap wrapping across 0 and 2 pi
+  counts, is at most 1e-5 rad are equal and the push is a no-op. The
+  departure is measurably better: under exact equality, moving one vertex of
+  the Tests row's fifth ring by 1e-6 px opens a 5e-8 rad gap and the push
+  laps the whole cursor into a 34-point ring instead of returning the ring
+  unchanged.
+- **Scope 2's `!containsPoint` wording** is superseded by pass 1's
+  containment ruling, which counts the closing edge.
