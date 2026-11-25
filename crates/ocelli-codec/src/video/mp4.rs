@@ -52,9 +52,12 @@ impl Mp4Box {
 /// 0 meaning the box runs to the end of its parent. A `uuid` box carries a
 /// 16-byte extended type after that.
 ///
-/// `top_level` admits PS3.5 A.4's pad byte: the stream of an odd-length
-/// video carries exactly one trailing zero byte after its last complete
-/// box, so the byte after the last box of the whole stream is that pad and
+/// PS3.5 A.4 requires even-length items and lets the last fragment be
+/// padded, but it does not give the pad value for an MPEG-2 stream. This
+/// decoder's reading, which `top_level` admits: the stream of an
+/// odd-length video carries exactly one trailing zero byte after its last
+/// complete box, so the byte after the last box of the whole stream is that
+/// pad and
 /// the top-level call ends its walk there. A nested list that runs one zero
 /// byte past its last child is a truncated child instead, and any other
 /// remainder too short for a box header is a truncated one everywhere.

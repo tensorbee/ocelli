@@ -5,8 +5,12 @@
 //! over u and v, with `C` of 1/sqrt(2) at index 0 and 1 otherwise. The
 //! mathematical integer form rounds to the nearest integer with half-integers
 //! away from zero and no clamping, and the saturated mathematical integer
-//! form clamps to -256 through 255. The operator decision in the F-242 plan,
-//! question 1, is a separable IDCT in `f64` written directly from that
+//! form clamps to -256 through 255. These are the 02/2000 definitions. The
+//! in-force H.262 (02/2012) edition replaced that Annex A by a requirement
+//! of conformance to ISO/IEC 23002-1 and its Annexes A and B, a
+//! payment-only ISO standard nobody on the project has read, so conformance
+//! to ISO/IEC 23002-1 is open evidence. The operator decision in the F-242
+//! plan, question 1, is a separable IDCT in `f64` written directly from that
 //! definition, its result rounded once after both one-dimensional passes and
 //! saturated once. A fixed-point IDCT may replace it only after passing the
 //! same Annex A accuracy test, `tests/mpeg2_idct.rs`.

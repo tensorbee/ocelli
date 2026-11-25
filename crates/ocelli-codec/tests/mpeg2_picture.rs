@@ -32,7 +32,7 @@
 use ocelli_codec::video::VideoError;
 use ocelli_codec::video::mpeg2::motion::{ChromaFormat, FieldParity, PictureStructure};
 use ocelli_codec::video::mpeg2::picture::{
-    FieldOutcome, FirstField, Frame, QuantMatrices, SequenceParams, decode_field_picture,
+    FieldOutcome, FirstField, Frame, Level, QuantMatrices, SequenceParams, decode_field_picture,
     decode_picture, picture_structure,
 };
 use ocelli_codec::video::mpeg2::vlc::PictureCodingType;
@@ -47,6 +47,10 @@ fn sequence(horizontal_size: u32, vertical_size: u32, progressive: bool) -> Sequ
         chroma_format: ChromaFormat::Chroma420,
         progressive,
         scalable: false,
+        // The High level, whose Table 8-8 f_code bounds are the loosest
+        // this slice admits, so a refusal here is the picture layer's and
+        // not the level's.
+        level: Level::High,
     }
 }
 

@@ -21,7 +21,7 @@ The operator answered questions 1 to 6 on 2026-11-07. Every answer is applied be
 
 F-241's plan transcribes the `Decoder` trait and the registry rule. This story adds no `Decoder` implementer. MPEG-2 frames depend on earlier frames, so the decoder is a session behind F-241's `VideoStream` interface, item 1 of F-241's "What the specification does not cover".
 
-### DICOM PS3.5 2026d, sections 8.2.5 and 8.2.6, read at dicom.nema.org on 2026-11-07
+### DICOM PS3.5 2026d, sections 8.2.5 and 8.2.6, read at dicom.nema.org on 2026-11-07, reconciled against 2026e by AC14
 
 ```text
 8.2.5   MPEG2 MP@ML. Photometric Interpretation (0028,0004) shall be
@@ -47,7 +47,7 @@ F-241's plan transcribes the `Decoder` trait and the registry rule. This story a
         1920 if Rows is 1080", at 25, 30, 50 or 60 per second.
 ```
 
-Read through the site's own summary, as F-241's transcription was, and checked against the text by AC14.
+Read through the site's own summary, as F-241's transcription was, and checked against the text by AC14. The review checked the transcription against PS3.5 2026e, whose 8.2.5 and 8.2.6 carry it unchanged in substance, and noted three things the site's summary omits from 8.2.6: that 1080 by 1920 at 50 and 60 per second progressive is not supported, that Frame Time Vector is an alternative to Frame Time, and that aspect_ratio_information shall be 0011.
 
 ### DICOM PS3.6 2026d, Table A-1
 
@@ -59,10 +59,10 @@ The forward equations, transcribed in F-241's plan, whose conversion this story 
 
 ### ITU-T H.262 | ISO/IEC 13818-2, not yet transcribed
 
-H.262 is the same text as ISO/IEC 13818-2 and is published by ITU-T without charge, so it is the edition this story reads. The implementer transcribes, before writing code, from the edition AC14 names:
+H.262 is the same text as ISO/IEC 13818-2. The in-force 02/2012 edition is payment-only at ITU, and only superseded editions and the Amd.4 (02/2012) prepublished text are served free, so this story reads the editions AC14 could obtain, the Amd.4 text and the superseded 02/2000 edition. The implementer transcribes, before writing code, from the edition AC14 names:
 
 - clause 6, the syntax and semantics of the sequence, sequence extension, GOP, picture, picture coding extension, quantiser matrix extension, slice and macroblock layers,
-- clause 7.2 and Annex B, the variable length codes, Tables B-1 to B-15,
+- clause 7.2 and Annex B, the variable length codes, Tables B.1 to B.16,
 - clause 7.3, the zigzag and alternate scans,
 - clause 7.4, inverse quantisation: the intra DC rule by `intra_dc_precision`, the formula for the other coefficients with `quantiser_scale` and the weighting matrices, saturation to `-2048 ..= 2047`, and mismatch control on coefficient 63,
 - clause 7.5 and Annex A, the IDCT definition and its accuracy requirement,
@@ -85,8 +85,8 @@ No HLD section mentions video or MPEG-2. Everything below about decoding is the 
 2. **Output.** Three 8-bit planes, `I420`, the shape F-241's conversion already accepts, so stage 4 is unchanged. Display order is the sample table's presentation order, and B pictures are reordered as H.262's display process gives, never by time multiplied by rate.
 3. **Interlace.** A field picture pair is woven into one frame, as are frame pictures with field DCT. The page names the stream interlaced and no deinterlacing is applied, as F-241 item 11 does for H.264.
 4. **Colour.** The sequence display extension's `matrix_coefficients`, when present, selects the matrix by F-241 item 6's rule, and its absence selects PS3.3's. MPEG-2 has no full-range flag, so the range is studio.
-5. **MONOCHROME2.** PS3.5 8.2.5 allows a single-component MPEG-2 file, and an H.262 4:2:0 stream always carries chroma. **Decided by the operator, question 2:** when Photometric Interpretation is MONOCHROME2, the Y plane is the frame, an 8-bit MONOCHROME2 frame through the monochrome LUT chain with its stored values unchanged, so studio-range black stays stored value 16 and the window decides how it is shown. The chroma planes are decoded, because prediction needs them, and not drawn, and the page says the file carried chroma that was not drawn. PS3.5 8.2.8's precedence sentence is not read as overriding this, because the stream does not signal a photometric interpretation.
-6. **IDCT.** **Decided by the operator, question 1:** a separable IDCT in `f64` written directly from H.262 Annex A's definition, its result rounded once to an integer and saturated as clause 7.5 says. A fixed-point IDCT replaces it only if AC16 or AC17 miss their threshold, and only after it passes AC5's Annex A accuracy test, the same test the `f64` form is held to.
+5. **MONOCHROME2.** PS3.5 8.2.5 allows a single-component MPEG-2 file, and an H.262 4:2:0 stream always carries chroma. **Decided by the operator, question 2:** when Photometric Interpretation is MONOCHROME2, the Y plane is the frame, an 8-bit MONOCHROME2 frame through the monochrome LUT chain with its stored values unchanged, so studio-range black stays stored value 16 and the window decides how it is shown. The chroma planes are decoded, because prediction needs them, and not drawn, and the page says the file carried chroma that was not drawn. PS3.5 8.2.5's precedence sentence, repeated in 8.2.6, is not read as overriding this, because the stream does not signal a photometric interpretation.
+6. **IDCT.** **Decided by the operator, question 1:** a separable IDCT in `f64` written directly from H.262 Annex A's definition, its result rounded once to an integer and saturated once. The saturation is H.262 (02/2000) Annex A's `saturate()`, clause 7.5 saying nothing of saturation in either edition. A fixed-point IDCT replaces it only if AC16 or AC17 miss their threshold, and only after it passes AC5's Annex A accuracy test, the same test the `f64` form is held to.
 7. **Size limits.** A coded size above the level's limit or F-239's `MAX_PIXELS` is refused by name before any plane is allocated. Every table index and every motion vector is range-checked against the reference picture, and a vector pointing outside it is a named refusal, never a clamped read.
 8. **Errors.** A corrupt slice refuses the frame by name and keeps the last good frame. No error concealment is applied, because concealment draws pixels the stream does not contain.
 9. **Patents.** `docs/SOURCE-POLICY.md`'s patent section, written in F-241's approving change, records the operator's decision that MPEG-2 is decoded in Rust and what it relies on. **Decided by the operator, question 3:** proceed with the risk recorded. The approving change of this plan writes into that section the two Malaysian patents, MY 163465-A and MY 177139-A, their possible expiry in 2032 and 2035, that the operator decided to proceed knowing them, and that this is not legal advice.
@@ -164,10 +164,10 @@ Synthetic clips are written by `scripts/corpus_synth.py` with ffmpeg's MPEG-2 en
 | ID | Trigger and expected behavior | Test / observation | Wrong implementation rejected | Evidence stage / owner |
 |----|-------------------------------|--------------------|-------------------------------|------------------------|
 | AC1 | Inverse quantisation, H.262 7.4. Hand-computed blocks for an intra DC at each `intra_dc_precision`, a non-intra coefficient under the default matrix and a loaded matrix, linear and non-linear `quantiser_scale`, saturation at both bounds, and mismatch control on an even sum. The implementer computes each value from the transcribed formula and records the working | `crates/ocelli-codec/tests/mpeg2_quant.rs`, H.262 7.4 | The intra rule applied to a non-intra block, a missing sign term, mismatch control on the wrong coefficient | implementation |
-| AC2 | VLC and scan. A hand-assembled bitstream for one macroblock decodes to the coefficients its codes say, under both scans and both intra VLC tables, B-14 and B-15 | `tests/mpeg2_vlc.rs`, Annex B | Table B-15 read for B-14, the alternate scan ignored | implementation |
+| AC2 | VLC and scan. A hand-assembled bitstream for one macroblock decodes to the coefficients its codes say, under both scans and both intra VLC tables, B.14 and B.15 | `tests/mpeg2_vlc.rs`, Annex B | Table B.15 read for B.14, the alternate scan ignored | implementation |
 | AC3 | Half-sample prediction, H.262 7.6. A 4 by 4 block over a 5 by 5 reference with distinct values, a vector of half a sample in x, in y and in both, gives the hand-computed averages with H.262's rounding | `tests/mpeg2_motion.rs` | Truncating division, or rounding the two-tap and four-tap cases alike | implementation |
 | AC4 | Field and dual-prime prediction. Hand-computed predictions for field prediction in a frame picture, 16 by 8 prediction in a field picture and dual prime, from H.262 7.6's transcribed rules | same | The wrong parity field, or the dual-prime differential vector unscaled | implementation |
-| AC4a | Dual prime through picture assembly, H.262 7.6.3.6 and 7.6.3.7, in 4:2:0, in P-pictures only as 7.6.2 allows. In a frame picture both fields predict their same parity with chroma(vector'[0][0]) from the reference field of the predicted field's parity, and their opposite parity from the other field of the same reference frame, the top field with chroma(vector'[2]) and the bottom field with chroma(vector'[3]), each vector derived by 7.6.3.6 before 7.6.3.7 scales it. In a field picture the same parity prediction uses chroma(vector'[0][0]) and the opposite parity prediction uses chroma(vector'[2]), each read from the most recently decoded reference field of that parity, 7.6.2.1, which for the second field of a coded frame is that frame's own first field when it has the opposite parity. The implementer hand-computes one `decode_picture` fixture per field of a frame picture and one per field of a field-picture P frame, the second field's first field a P field as 7.6.3.5 requires, each citing 7.6.3.6 and 7.6.3.7 with the working shown | `tests/mpeg2_picture.rs`, the frame-picture fixtures with P frame-picture assembly and the field-picture fixtures with P field-picture assembly, under Approach steps 5 and 6 | Chroma scaled before the derivation, the bottom field given vector'[2], the same parity and opposite parity planes swapped, or a second field picture's opposite parity read from the previous frame instead of its own first field | implementation |
+| AC4a | Dual prime through picture assembly, H.262 7.6.3.6 and 7.6.3.7, in 4:2:0, in P-pictures only as 7.6.1 allows. In a frame picture both fields predict their same parity with chroma(vector'[0][0]) from the reference field of the predicted field's parity, and their opposite parity from the other field of the same reference frame, the top field with chroma(vector'[2]) and the bottom field with chroma(vector'[3]), each vector derived by 7.6.3.6 before 7.6.3.7 scales it. In a field picture the same parity prediction uses chroma(vector'[0][0]) and the opposite parity prediction uses chroma(vector'[2]), each read from the most recently decoded reference field of that parity, 7.6.2.1, which for the second field of a coded frame is that frame's own first field when it has the opposite parity. The implementer hand-computes one `decode_picture` fixture per field of a frame picture and one per field of a field-picture P frame, the second field's first field a P field as 7.6.3.5 requires, each citing 7.6.3.6 and 7.6.3.7 with the working shown | `tests/mpeg2_picture.rs`, the frame-picture fixtures with P frame-picture assembly and the field-picture fixtures with P field-picture assembly, under Approach steps 5 and 6 | Chroma scaled before the derivation, the bottom field given vector'[2], the same parity and opposite parity planes swapped, or a second field picture's opposite parity read from the previous frame instead of its own first field | implementation |
 | AC5 | IDCT accuracy, H.262 Annex A, question 1. The `f64` IDCT passes the accuracy test Annex A specifies, over the input ranges and block count it specifies, each statistic recorded beside its limit. A fixed-point IDCT, if AC16 or AC17 force one, passes the same test before it replaces the `f64` form, and both results are recorded | `tests/mpeg2_idct.rs` | A fast IDCT adopted without the test, or one whose error exceeds the limit at the range edges | implementation |
 | AC6 | Demux. The same synthetic clip in MPEG-PS, a bare PES, an elementary stream, MPEG-TS and MP4 gives the same sample table | `tests/video_demux.rs` | A pack header read as a PES, a PTS wrap | implementation |
 | AC7 | Frame identity, natively. For each synthetic clip, frame `n` requested in a shuffled order carries the embedded code `n`, all `N` of `N`, for progressive, interlaced field-picture and interlaced frame-picture clips. A MONOCHROME2 file of the progressive clip gives each frame's Y plane as its stored values, byte for byte against the YBR_PARTIAL_420 file's Y plane, through the monochrome chain, and the page shows the chroma-not-drawn sentence, question 2 | `examples/folder-viewer/tests/video.rs` | Decode order shown as display order, a field pair shown as two frames, a MONOCHROME2 file range-expanded or drawn in colour | implementation |
@@ -458,12 +458,25 @@ the story incomplete. These remain.
   `examples/folder-viewer/tests/preview.rs`'s
   `colour_server_channels_and_held_window_survive_a_refusal`, which holds
   the preview server's one-channel reply to a MONOCHROME2 frame.
-- **AC5, IEEE 1180 statistics, done in S49 slice C.** Annex A requirement 2 was recorded as
-  limits, not measured values. `tests/mpeg2_idct.rs` now runs the standard's
-  six conditions over IEEE 1180's own deterministic generator and records
-  every measured statistic, all zero for the `f64` IDCT, beside its limit in
-  `docs/lld/codecs.md`.
-- **AC14.** The reconciliation against the in-force H.262 edition is open.
+- **AC5, IEEE 1180 statistics, done in S49 slice C, open against the in-force edition.** The statistics
+  come from H.262 (02/2000) Annex A, whose requirement 2 incorporates IEEE Std
+  1180-1990 and whose requirement text was recorded as limits, not measured
+  values. `tests/mpeg2_idct.rs` now runs that standard's six conditions over
+  IEEE 1180's own deterministic generator and records every measured
+  statistic, all zero for the `f64` IDCT, beside its limit in
+  `docs/lld/codecs.md`. The in-force H.262 (02/2012) edition replaced that
+  Annex A by a requirement of conformance to ISO/IEC 23002-1 and its
+  Annexes A and B, a payment-only ISO standard nobody on the project has
+  read, so conformance to ISO/IEC 23002-1 is open evidence.
+- **AC14, done in S49 for the editions named here.** The reviewer's note,
+  `.claude/reviews/F-242-AC14-review.md`, checked every transcription
+  against H.262 02/2012 (Amd.4 consolidated text), H.262 02/2000 for the
+  diff, H.222.0 v9 08/2023 (superseded) and DICOM PS3.5 2026e, and found no
+  clause, table or figure the code and docs cite renumbered. The in-force
+  H.262 Amd.1 (03/2013), the in-force H.222.0 04/2025, ISO/IEC 23002-1 and
+  IEEE Std 1180-1990 were not read, all payment-only or otherwise
+  unobtained, and the differences between the two H.262 editions are
+  recorded in `docs/lld/codecs.md`'s editions table.
 - **AC13, attributed by symbol, done in S49 slice C.** `pkg-video` measures 3,087,206 bytes against a recorded
   2,943,774 and a 3,090,962 ceiling. The largest attributed contributor to the growth is F-241's owned
   DICOMweb input path, and no record attributed the growth by symbol before this slice. The tip build

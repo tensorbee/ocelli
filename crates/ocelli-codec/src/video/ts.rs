@@ -252,9 +252,12 @@ fn wrapped_step(from: i64, to: i64) -> i64 {
 
 /// Reads the first video stream of the first program.
 pub(crate) fn demux(data: &[u8], codec: VideoCodec) -> Result<SampleTable, VideoError> {
-    // PS3.5 A.4's pad byte: the stream of an odd-length video carries exactly
+    // PS3.5 A.4 requires even-length items and lets the last fragment be
+    // padded, but it does not give the pad value for an MPEG-2 stream. This
+    // decoder's reading: the stream of an odd-length video carries exactly
     // one trailing zero byte after its last complete packet, so a one byte
-    // remainder of zero is dropped. Any other remainder is a truncated packet.
+    // remainder of zero is dropped. Any other remainder is a truncated
+    // packet.
     let packets = match data.len() % PACKET {
         0 => data,
         1 if data.last() == Some(&0) => data.get(..data.len() - 1).unwrap_or_default(),

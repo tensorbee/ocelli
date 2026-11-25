@@ -196,6 +196,21 @@ pub enum FieldOutcome {
     Complete(Frame),
 }
 
+/// The level identification of Table 8-3 this slice admits, the four
+/// levels whose f_code bounds Table 8-8 gives. The session reads it from
+/// profile_and_level_indication and hands it to every picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// Table 8-3's 1010.
+    Low,
+    /// Table 8-3's 1000.
+    Main,
+    /// Table 8-3's 0110.
+    High1440,
+    /// Table 8-3's 0100.
+    High,
+}
+
 /// The sequence level parameters a picture needs, which the session hands
 /// each picture. The quantiser matrices are not among them, because a
 /// picture's quant matrix extension changes them for every later picture,
@@ -214,6 +229,8 @@ pub struct SequenceParams {
     /// Whether a sequence_scalable_extension is present. This slice reads
     /// no scalable mode.
     pub scalable: bool,
+    /// The level of Table 8-3, whose f_code bounds Table 8-8 gives.
+    pub level: Level,
 }
 
 /// The four quantiser matrices of 6.3.11 in force, in the raster order
@@ -688,24 +705,73 @@ fn decode(
         }
         PictureCodingType::Bidirectional => {}
     }
-    // Table 8-8, printed p. 112: in a frame picture the vertical f_codes
-    // are 1 to 5 at the Main, High-1440 and High levels, so the vertical vector
-    // stays in [-128 : 127.5]. 15 is "not used", 6.3.10, and the
-    // horizontal f_codes keep 6.3.10's 1 to 9, the looser of the two
-    // levels this decoder's size cap admits. A field picture tightens the
-    // vertical f_codes to 1 to 4, Table 8-8's field picture rows, so its
-    // vertical vector stays in [-64 : 63.5].
-    let vertical_bound = if parity.is_some() { 4 } else { 5 };
-    if params
-        .f_code
-        .iter()
-        .any(|&[_, vertical]| vertical > vertical_bound && vertical <= 9)
-    {
-        return Err(refusal(if parity.is_some() {
-            "a vertical f_code above 4 in a field picture, which Table 8-8 forbids at the Main, High-1440 and High levels"
-        } else {
-            "a vertical f_code above 5 in a frame picture, which Table 8-8 forbids at the Main, High-1440 and High levels"
-        }));
+    // Table 8-8, printed p. 112: the f_code bounds follow the level of
+    // Table 8-3 the session reads from profile_and_level_indication and
+    // hands every picture. The Low level bounds the horizontal f_codes at
+    // 7 and the vertical f_codes at 4 in a frame picture and 3 in a field
+    // picture, the Main level at 8, 5 and 4, and the High-1440 and High
+    // levels at 9, 5 and 4. 15 is "not used", 6.3.10, and a vector that
+    // arrives under it is refused where it is read, and 10 to 14 are
+    // refused where an f_code is read, so only a value at most 9 is
+    // measured against a bound here.
+    let (horizontal_bound, vertical_frame_bound) = match sequence.level {
+        Level::Low => (7, 4),
+        Level::Main => (8, 5),
+        Level::High1440 | Level::High => (9, 5),
+    };
+    let vertical_bound = if parity.is_some() {
+        match sequence.level {
+            Level::Low => 3,
+            Level::Main | Level::High1440 | Level::High => 4,
+        }
+    } else {
+        vertical_frame_bound
+    };
+    for &[horizontal, vertical] in &params.f_code {
+        if horizontal > horizontal_bound && horizontal <= 9 {
+            return Err(match sequence.level {
+                Level::Low => {
+                    refusal("a horizontal f_code above 7 at the Low level, which Table 8-8 forbids")
+                }
+                Level::Main => refusal(
+                    "a horizontal f_code above 8 at the Main level, which Table 8-8 forbids",
+                ),
+                Level::High1440 => refusal(
+                    "a horizontal f_code above 9 at the High-1440 level, which Table 8-8 forbids",
+                ),
+                Level::High => refusal(
+                    "a horizontal f_code above 9 at the High level, which Table 8-8 forbids",
+                ),
+            });
+        }
+        if vertical > vertical_bound && vertical <= 9 {
+            return Err(match (sequence.level, parity.is_some()) {
+                (Level::Low, false) => refusal(
+                    "a vertical f_code above 4 in a frame picture at the Low level, which Table 8-8 forbids",
+                ),
+                (Level::Low, true) => refusal(
+                    "a vertical f_code above 3 in a field picture at the Low level, which Table 8-8 forbids",
+                ),
+                (Level::Main, false) => refusal(
+                    "a vertical f_code above 5 in a frame picture at the Main level, which Table 8-8 forbids",
+                ),
+                (Level::Main, true) => refusal(
+                    "a vertical f_code above 4 in a field picture at the Main level, which Table 8-8 forbids",
+                ),
+                (Level::High1440, false) => refusal(
+                    "a vertical f_code above 5 in a frame picture at the High-1440 level, which Table 8-8 forbids",
+                ),
+                (Level::High1440, true) => refusal(
+                    "a vertical f_code above 4 in a field picture at the High-1440 level, which Table 8-8 forbids",
+                ),
+                (Level::High, false) => refusal(
+                    "a vertical f_code above 5 in a frame picture at the High level, which Table 8-8 forbids",
+                ),
+                (Level::High, true) => refusal(
+                    "a vertical f_code above 4 in a field picture at the High level, which Table 8-8 forbids",
+                ),
+            });
+        }
     }
     let (layout, mut frame) = match (entry, parity) {
         (Entry::Frame { forward, backward }, _) => (
@@ -1357,7 +1423,7 @@ fn read_picture_header(picture: &[u8]) -> Result<(usize, PictureCodingType), Vid
         PictureCodingType::Bidirectional => 37u32,
     };
     while vlc.flag()? {
-        let _extra_information_picture = vlc.bits(8)?;
+        let _content_description_data = vlc.bits(8)?;
         bits = bits
             .checked_add(9)
             .ok_or_else(|| refusal("a picture header with too many extra bits"))?;
@@ -3428,6 +3494,8 @@ mod tests {
             chroma_format: ChromaFormat::Chroma422,
             progressive: true,
             scalable: false,
+            // The level is not reached: the 4:2:2 refusal comes first.
+            level: Level::High,
         }
     }
 

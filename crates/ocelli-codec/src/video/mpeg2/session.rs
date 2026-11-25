@@ -117,8 +117,9 @@
 use std::ops::Range;
 
 use super::picture::{
-    FieldOutcome, FirstField, Frame, QuantMatrices, SequenceParams, apply_quant_matrix_extensions,
-    decode_field_picture, decode_picture, picture_coding_type, picture_structure,
+    FieldOutcome, FirstField, Frame, Level, QuantMatrices, SequenceParams,
+    apply_quant_matrix_extensions, decode_field_picture, decode_picture, picture_coding_type,
+    picture_structure,
 };
 use super::{motion::ChromaFormat, motion::PictureStructure, vlc::PictureCodingType};
 use crate::video::{
@@ -530,12 +531,23 @@ impl Mpeg2Session {
             0b01 => ChromaFormat::Chroma420,
             _ => return Err(refusal("a chroma_format other than 4:2:0 passed the check")),
         };
+        // Table 8-3's level identification, which check_sequence has
+        // already validated and bounded, kept for the per-level f_code
+        // bounds of Table 8-8.
+        let level = match fields.profile_and_level_indication & 0b1111 {
+            0b0100 => Level::High,
+            0b0110 => Level::High1440,
+            0b1000 => Level::Main,
+            0b1010 => Level::Low,
+            _ => return Err(refusal("a level identification check_sequence refuses")),
+        };
         let sequence = SequenceParams {
             horizontal_size: fields.horizontal_size(),
             vertical_size: fields.vertical_size(),
             chroma_format,
             progressive: fields.progressive_sequence,
             scalable: false,
+            level,
         };
         Ok(Self {
             stream,
@@ -1197,10 +1209,12 @@ fn check_sequence(fields: &SequenceFields) -> Result<(), VideoError> {
     }
     // Table 8-3: 0100 High, 0110 High 1440, 1000 Main and 1010 Low, the
     // rest reserved. Table 8-11's Main profile column bounds each: samples
-    // per line and lines per frame. Table 8-3 gives 0000 to 0011 no name,
-    // and naming them above High is an inference from clause 8's sentence
-    // that a numerically larger identification is a subset of a smaller
-    // one, so the refusal says above High while the table says reserved.
+    // per line and lines per frame. Table 8-3 of the in-force 02/2012
+    // edition names 0010 HighP, which 02/2000 reserved, and 0000, 0001
+    // and 0011 stay reserved with no name. Clause 8's sentence that a
+    // numerically larger identification is a subset of a smaller one makes
+    // "above High" right for HighP and an inference for the three reserved
+    // values, so the refusal says above High while the table says reserved.
     let (samples_per_line, lines_per_frame, level_reason) = match indication & 0b1111 {
         0b0100 => (
             1920,
