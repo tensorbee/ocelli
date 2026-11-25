@@ -1043,9 +1043,14 @@ fn palette_fixture() -> Vec<u8> {
             us_words(0x1101, &[12, 0, 8]),
             us_words(0x1102, &[12, 0, 8]),
             us_words(0x1103, &[12, 0, 8]),
-            el(0x28, 0x1201, "OB", red.to_vec()),
-            el(0x28, 0x1202, "OB", green.to_vec()),
-            el(0x28, 0x1203, "OB", blue.to_vec()),
+            // The data dictionary gives the Palette LUT Data elements VR
+            // OW. The bytes stay one per 8-bit entry, because the
+            // descriptors declare 8-bit entries, C.7.6.3.1.5's "equivalent
+            // to 8 bits allocated". The packing is deliberate, so a later
+            // reader does not word-widen it.
+            el(0x28, 0x1201, "OW", red.to_vec()),
+            el(0x28, 0x1202, "OW", green.to_vec()),
+            el(0x28, 0x1203, "OW", blue.to_vec()),
             el(0x7fe0, 0x10, "OB", vec![2, 5]),
         ]
         .concat(),
@@ -1081,6 +1086,106 @@ fn padded_instance() -> Vec<u8> {
         ]
         .concat(),
     )
+}
+
+/// A windowless monochrome instance whose Pixel Padding Range Limit has no
+/// Pixel Padding Value, PS3.3 C.7.5.1.1.2. A limit alone cannot name a
+/// range, so the padding attributes cannot be read. It stores 0 to 149
+/// over 15 by 10 pixels, rescale slope 1 and intercept 0.
+fn padding_limit_without_value_instance() -> Vec<u8> {
+    let stored = (0_u16..150).flat_map(u16::to_le_bytes).collect();
+    flat_instance(
+        &[
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 15),
+            us(0x11, 10),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            us(0x121, 149),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            el(0x7fe0, 0x10, "OW", stored),
+        ]
+        .concat(),
+    )
+}
+
+/// A windowless monochrome instance whose padding range is in the wrong
+/// order for MONOCHROME2, PS3.3 C.7.5.1.1.2: Pixel Padding Value 149 and
+/// Pixel Padding Range Limit 100, so the value sits above the limit where
+/// this photometric interpretation requires it at or below. It stores 0 to
+/// 149 over 15 by 10 pixels, rescale slope 1 and intercept 0.
+fn misordered_padding_instance() -> Vec<u8> {
+    let stored = (0_u16..150).flat_map(u16::to_le_bytes).collect();
+    flat_instance(
+        &[
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 15),
+            us(0x11, 10),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            us(0x120, 149),
+            us(0x121, 100),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            el(0x7fe0, 0x10, "OW", stored),
+        ]
+        .concat(),
+    )
+}
+
+/// A monochrome instance declared at 32 stored bits, PS3.3 C.7.5.1.1.2
+/// with the route's 24-bit exactness bound. The padding range 100 to 149
+/// is readable, but the stored values 0 to 149 are u32 words, so the
+/// padding comparison in f32 above 24 stored bits could be inexact and
+/// the range is refused. With `with_window` the file also stores Window
+/// Center 64 and Window Width 128, the stored window that must still
+/// apply when the padding is refused.
+fn wide_padded_instance(with_window: bool) -> Vec<u8> {
+    let stored = (0_u32..150).flat_map(u32::to_le_bytes).collect();
+    let mut elements = vec![
+        text(8, 0x16, "UI", SOP),
+        text(8, 0x18, "UI", INSTANCE),
+        text(0x20, 0x0d, "UI", STUDY),
+        text(0x20, 0x0e, "UI", SERIES),
+        us(2, 1),
+        text(0x28, 4, "CS", "MONOCHROME2"),
+        text(0x28, 8, "IS", "1"),
+        us(0x10, 15),
+        us(0x11, 10),
+        us(0x100, 32),
+        us(0x101, 32),
+        us(0x102, 31),
+        us(0x103, 0),
+        us(0x120, 100),
+        us(0x121, 149),
+        text(0x28, 0x1052, "DS", "0"),
+        text(0x28, 0x1053, "DS", "1"),
+    ];
+    if with_window {
+        // DS Window Center and Window Width, the pair the route's window
+        // slots read, PS3.3 C.11.2.1.2.
+        elements.push(text(0x28, 0x1050, "DS", "64"));
+        elements.push(text(0x28, 0x1051, "DS", "128"));
+    }
+    elements.push(el(0x7fe0, 0x10, "OW", stored));
+    flat_instance(&elements.concat())
 }
 
 fn u32_at(record: &[u8], at: usize) -> u32 {
@@ -1155,7 +1260,15 @@ fn a_windowless_monochrome_frame_carries_the_automatic_window() {
 ///   not past 69.08 is 69.
 ///
 /// The quantizer is `display_index`'s largest-code-not-past-half rule, so
-/// SIGMOID draws 30, 128, 225, 69 at these inputs. At the same four inputs
+/// SIGMOID draws 30, 128, 225, 69 at these inputs. The scan below is that
+/// rule re-derived in the test, not a call of
+/// `ocelli_render::colour::display_index`: the render crate is an
+/// optional dependency this build does not enable, the decode-worker
+/// build keeps it out of its graph on purpose, and calling it from here
+/// would add a dev-dependency edge this slice does not take. A change to
+/// `display_index` therefore does not turn this fixture red on its own,
+/// and the browser pixel read of the row names, the F-202 browser step
+/// that is still to do, is what covers it. At the same four inputs
 /// in ascending order, -160, -60, 40, 240, the LINEAR bytes are 0, 64,
 /// 128, 255 and the LINEAR_EXACT bytes are 0, 64, 128, 255, both distinct
 /// from the SIGMOID bytes, and the 1024-wide ramp reads neither function.
@@ -1203,7 +1316,7 @@ fn a_sigmoid_window_record_names_sigmoid_and_draws_the_sigmoid_bytes() {
 
 /// AC21. The palette decode side maps the STORED index through the palette,
 /// per D-23, PS3.3 C.7.6.3.1.5's descriptor rule. The descriptors declare
-/// six entries, first mapped input 0 and 8-bit entries, so the LUT Data
+/// twelve entries, first mapped input 0 and 8-bit entries, so the LUT Data
 /// bytes are the entry values themselves. Stored index 2 reads entry 2,
 /// red 200, green 100, blue 0, and stored index 5 reads entry 5, red 0,
 /// green 50, blue 250. The rescale slope 2 decoy would send a modality
@@ -1248,8 +1361,9 @@ fn a_palette_colour_frame_maps_the_stored_index_through_the_palette() {
 /// The ranks are AC16's, 99.div_ceil(100) = 1 and (99 * 99).div_ceil(100) =
 /// 99, so the percentiles are 1 and 99 and the window is AC16's, centre
 /// 49.99993896484375 and width 97.9998779296875. A window computed with no
-/// padding would count 1 to 149 and read the 148th value, 148, as the high
-/// percentile, centre 74.9998779296875 and width 147.999755859375.
+/// padding would count 1 to 149, so the low rank is 149.div_ceil(100) = 2
+/// and the high rank is 148, giving centre 74.9998779296875 and width
+/// 145.999755859375.
 #[test]
 fn the_automatic_window_leaves_the_padding_range_out() {
     let mut route = StagedDecode::new();
@@ -1276,6 +1390,132 @@ fn the_automatic_window_leaves_the_padding_range_out() {
     );
     assert_eq!(u32_at(facts, 28), 1, "window_fn LINEAR_EXACT");
     assert_eq!(u32_at(facts, 36), 1, "window_source automatic");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// The padding row's limit without a value, PS3.3 C.7.5.1.1.2. A Pixel
+/// Padding Range Limit with no Pixel Padding Value cannot name a range, so
+/// the padding attributes cannot be read and the image's own automatic
+/// window refuses, the local route's window refusal, carried by the
+/// record's `window_source` 2. The frame still decodes and the samples
+/// still transfer, so a series or request window the page sends can draw
+/// it. The record carries the no-window disposition, centre 0, width 0,
+/// `window_fn` LINEAR and the automatic index, the same shape the colour
+/// no-window row records.
+#[test]
+fn a_padding_limit_without_a_value_refuses_only_the_automatic_window() {
+    use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, REFUSED_AUTO_WINDOW_SOURCE};
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(
+        &mut route,
+        &multipart(padding_limit_without_value_instance()),
+    );
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    // The refusal names the window, not the frame: all 150 stored values
+    // are transferred, 0 to 149 as f32.
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let expected =
+            f32::from(u16::try_from(pixel).unwrap_or_else(|_| unreachable!("150 pixels")));
+        assert_eq!(slot, expected.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0, "no window centre to apply");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0, "no window width to apply");
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR, the no-window form");
+    assert_eq!(
+        u32_at(facts, 36),
+        REFUSED_AUTO_WINDOW_SOURCE,
+        "the image's own window refused"
+    );
+    assert_eq!(u32_at(facts, 40), AUTO_WINDOW_INDEX, "no stored pair");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// The padding row's wrong order, PS3.3 C.7.5.1.1.2. For MONOCHROME2 the
+/// padding value sits at or below the limit, so Pixel Padding Value 149
+/// with Pixel Padding Range Limit 100 cannot be read as a range and the
+/// image's own automatic window refuses, the local route's window
+/// refusal, carried by the record's `window_source` 2. The samples still
+/// transfer.
+#[test]
+fn a_padding_range_in_the_wrong_order_refuses_only_the_automatic_window() {
+    use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, REFUSED_AUTO_WINDOW_SOURCE};
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(misordered_padding_instance()));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let expected =
+            f32::from(u16::try_from(pixel).unwrap_or_else(|_| unreachable!("150 pixels")));
+        assert_eq!(slot, expected.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0, "no window centre to apply");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0, "no window width to apply");
+    assert_eq!(
+        u32_at(facts, 36),
+        REFUSED_AUTO_WINDOW_SOURCE,
+        "the image's own window refused"
+    );
+    assert_eq!(u32_at(facts, 40), AUTO_WINDOW_INDEX, "no stored pair");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// The padding row's 24-bit bound. A range on an instance declared at 32
+/// stored bits is refused, because the padding comparison in f32 above 24
+/// stored bits could be inexact, so the image's own automatic window
+/// refuses with the record's `window_source` 2 and the samples still
+/// transfer. A loosened bound would compute the padding-excluded window
+/// over the counted values 1 to 99, centre 49.99993896484375, which is
+/// the mutation this fixture kills.
+#[test]
+fn a_padding_range_above_the_stored_bit_bound_refuses_only_the_automatic_window() {
+    use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, REFUSED_AUTO_WINDOW_SOURCE};
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(wide_padded_instance(false)));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let expected =
+            f32::from(u16::try_from(pixel).unwrap_or_else(|_| unreachable!("150 pixels")));
+        assert_eq!(slot, expected.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0, "no window centre to apply");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0, "no window width to apply");
+    assert_eq!(
+        u32_at(facts, 36),
+        REFUSED_AUTO_WINDOW_SOURCE,
+        "the image's own window refused"
+    );
+    assert_eq!(u32_at(facts, 40), AUTO_WINDOW_INDEX, "no stored pair");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// The padding row's stored window, PS3.3 C.11.2.1.2. The same 32-bit
+/// padded instance with Window Center 64 and Window Width 128 stored
+/// decodes at that pair with `window_source` 0, because a stored window
+/// never reads the padding, the local route's explicit-window path. The
+/// samples still transfer, so the page draws the same bytes the local
+/// route draws at the same pair.
+#[test]
+fn a_stored_window_still_applies_when_the_padding_is_refused() {
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(wide_padded_instance(true)));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    for (pixel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let expected =
+            f32::from(u16::try_from(pixel).unwrap_or_else(|_| unreachable!("150 pixels")));
+        assert_eq!(slot, expected.to_le_bytes().as_slice(), "pixel {pixel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(f32_at(facts, 20).to_bits(), 0x4280_0000, "window center 64");
+    assert_eq!(f32_at(facts, 24).to_bits(), 0x4300_0000, "window width 128");
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR");
+    assert_eq!(u32_at(facts, 36), 0, "window_source file pair");
+    assert_eq!(u32_at(facts, 40), 0, "the file's first pair");
     assert_eq!(route.parse_count(), 1);
 }
 

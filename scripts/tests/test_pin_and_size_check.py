@@ -598,25 +598,39 @@ class DecodeSize(unittest.TestCase):
                 for problem in problems),
             problems)
 
+    def require_measured_gzip_boundary(self) -> None:
+        # The two boundary tests below write their recorded figures as the
+        # literals measured against this fixture's payload, not as a search
+        # over the gate's own ceiling expression. A search with
+        # `int(r * (1 + 0.05))` skips one ceiling value in every 21, so a
+        # host whose zlib lands the built figure on a skipped value found
+        # no recorded figure at all and raised StopIteration, an ERROR and
+        # not a red. The guard turns that host difference into the plain
+        # failure the mutation needs.
+        built = self.gzip9()
+        if built != 942:
+            self.fail(
+                f"the fixture's level 9 gzip figure is {built}, not the 942 "
+                "the boundary figures in these tests were measured against")
+
     def test_gate_passes_gzip_exactly_at_its_ceiling(self):
         # M3 and M20 of the pass 1 review, on the gzip ceiling. The
-        # recorded figure is the hand computation of the boundary: the
-        # figure whose own ceiling is exactly the built module's gzip, so
-        # the built figure passes and one byte more is refused in the
-        # test beside this one. A widened multiplier and a >= comparison
-        # die here where the half-figure over-ceiling test cannot see
-        # them.
-        built = self.gzip9()
-        recorded = next(r for r in range(int(built / (1 + 0.05)), built + 1)
-                        if int(r * (1 + 0.05)) == built)
-        problems, _, _, _ = self.gate(self.base_record(gzip_bytes=recorded))
+        # recorded figure 898 is the hand computation of the boundary for
+        # this payload, whose level 9 figure is 942: the gate's ceiling is
+        # the recorded figure times 1 + TOLERANCE rounded down, so
+        # int(898 * 1.05) = 942 and the built module passes exactly at it.
+        # A widened multiplier and a >= comparison die here where the
+        # half-figure over-ceiling test cannot see them.
+        self.require_measured_gzip_boundary()
+        problems, _, _, _ = self.gate(self.base_record(gzip_bytes=898))
         self.assertEqual(problems, [])
 
     def test_gate_refuses_gzip_one_byte_over_its_ceiling(self):
-        built = self.gzip9()
-        recorded = next(r for r in range(int((built - 1) / (1 + 0.05)), built)
-                        if int(r * (1 + 0.05)) == built - 1)
-        problems, _, _, _ = self.gate(self.base_record(gzip_bytes=recorded))
+        # The recorded figure 897 is the same hand computation one step
+        # down: int(897 * 1.05) = 941, one byte under the built 942, so
+        # the built module is refused by the gzip ceiling alone.
+        self.require_measured_gzip_boundary()
+        problems, _, _, _ = self.gate(self.base_record(gzip_bytes=897))
         self.assertTrue(
             any("gzip" in problem and "ceiling" in problem
                 for problem in problems),

@@ -845,7 +845,12 @@ class Binaries(unittest.TestCase):
         records, members = L._rust_shipped()
         third = [package for ident, package in records.items()
                  if ident not in members]
-        self.assertEqual(len(third), 160)
+        # Measured on this tree: the render wasm graph reaches flate2 1.1.10
+        # through dicom-transfer-syntax-registry's normal edge, and flate2
+        # 1.1.10 pulls zlib-rs 0.6.7, so the closure is 161, not the 160
+        # the previous literal recorded. The recorded THIRD_PARTY_LICENSES
+        # lacked the zlib-rs row until this round regenerated it.
+        self.assertEqual(len(third), 161)
         blob = L.generate_third_party_licenses()
         text = blob.decode("utf-8")
         names = []
@@ -1892,6 +1897,30 @@ class Binaries(unittest.TestCase):
             "widget 1.0.0 earlier pin URL commit none differs from the "
             "commit the row claims absent"])
 
+    def plant_dicom_core_registry(self) -> Path:
+        """A registry root planting dicom-core 0.10.0's folder, N1 pass 6.
+
+        Both binding tests patch `_registry_roots` to this root, so
+        neither reads the host's cargo registry cache and both keep their
+        power over the binding with `CARGO_HOME` pointing anywhere. The
+        folder's Cargo.toml binds dicom-core 0.10.0 exactly, the shape
+        the binding must keep.
+        """
+        temp = tempfile.TemporaryDirectory(prefix="f202-registry-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name) / "index"
+        folder = root / "dicom-core-0.10.0"
+        folder.mkdir(parents=True)
+        (folder / "Cargo.toml").write_text(
+            "[package]\n"
+            "name = \"dicom-core\"\n"
+            "version = \"0.10.0\"\n"
+            "repository = \"https://github.com/Enet4/dicom-rs\"\n",
+            encoding="utf-8")
+        (folder / ".cargo_vcs_info.json").write_text(
+            json.dumps({"git": {"sha1": "e" * 40}}), encoding="utf-8")
+        return root
+
     def test_the_registry_folder_binds_only_an_exact_name_and_version(
             self) -> None:
         # N1, review pass 5. The registry folder name joins the crate
@@ -1901,28 +1930,17 @@ class Binaries(unittest.TestCase):
         # commit and repository. The folder binds only when the
         # Cargo.toml inside records that exact package name and
         # version.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "index"
-            folder = root / "dicom-core-0.10.0"
-            folder.mkdir(parents=True)
-            (folder / "Cargo.toml").write_text(
-                "[package]\n"
-                "name = \"dicom-core\"\n"
-                "version = \"0.10.0\"\n"
-                "repository = \"https://github.com/Enet4/dicom-rs\"\n",
-                encoding="utf-8")
-            published = "e" * 40
-            (folder / ".cargo_vcs_info.json").write_text(
-                json.dumps({"git": {"sha1": published}}), encoding="utf-8")
-            with patch.object(L, "_registry_roots", return_value=[root]):
-                self.assertEqual(
-                    L.published_sha1("dicom-core", "0.10.0"), published)
-                self.assertEqual(
-                    L.published_repository("dicom-core", "0.10.0"),
-                    "https://github.com/Enet4/dicom-rs")
-                self.assertIsNone(L.published_sha1("dicom", "core-0.10.0"))
-                self.assertEqual(
-                    L.published_repository("dicom", "core-0.10.0"), "")
+        root = self.plant_dicom_core_registry()
+        published = "e" * 40
+        with patch.object(L, "_registry_roots", return_value=[root]):
+            self.assertEqual(
+                L.published_sha1("dicom-core", "0.10.0"), published)
+            self.assertEqual(
+                L.published_repository("dicom-core", "0.10.0"),
+                "https://github.com/Enet4/dicom-rs")
+            self.assertIsNone(L.published_sha1("dicom", "core-0.10.0"))
+            self.assertEqual(
+                L.published_repository("dicom", "core-0.10.0"), "")
 
     def test_verify_upstream_refuses_a_row_bound_through_another_crate(
             self) -> None:
@@ -1949,8 +1967,17 @@ class Binaries(unittest.TestCase):
         def fetch(url: str) -> bytes | None:
             return pinned if url == row["url"] else None
 
-        with patch.object(L, "upstream_pin_rows",
-                          return_value=([dict(row)], [])), \
+        # N1, review pass 6. The row's binding power must not depend on
+        # dicom-core 0.10.0 sitting in the host's cargo registry cache.
+        # The planted registry patches `_registry_roots`, so the folder
+        # is here under every `CARGO_HOME`, and removing the name and
+        # version binding in `_registry_package` makes the row inherit
+        # dicom-core's repository and published commit, which turns this
+        # test red instead of leaving it green on an absent folder.
+        with patch.object(L, "_registry_roots",
+                          return_value=[self.plant_dicom_core_registry()]), \
+                patch.object(L, "upstream_pin_rows",
+                             return_value=([dict(row)], [])), \
                 patch.object(L, "crate_pin_rows", return_value=[dict(row)]):
             problems = L.verify_upstream_problems(blob_at=fetch)
         self.assertEqual(problems, [

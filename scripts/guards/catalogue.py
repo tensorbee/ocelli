@@ -11072,11 +11072,14 @@ GUARDS: tuple[Guard, ...] = (
             Probe("pins.decode-size-ceiling", _oversize_decode_wasm,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),
-                  "bytes, over the",
+                  "byte baseline). Either reduce it or re-baseline the "
+                  "decode module",
                   note="F-110. The render module stays under its own ceiling. "
                        "Only the decode artefact is over the recorded one. "
-                       "The fragment names the raw ceiling: both decode "
-                       "refusals start with the same words, and the gzip "
+                       "The fragment names the raw ceiling's tail, which "
+                       "only the decode refusal carries: the render, video "
+                       "and mpeg2 raw refusals share its opening words but "
+                       "re-baseline their own modules, and the gzip "
                        "ceiling has its own probe beside this one."),
             Probe("pins.video-size-ceiling", _oversize_video_wasm,
                   script("python3", "scripts/pin_and_size_check.py",

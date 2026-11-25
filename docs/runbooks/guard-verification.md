@@ -313,7 +313,7 @@ it, for the reason `CLAUDE.md` gives about tier C and the LUT chain.
 | 99 | `scripts/pin_and_size_check.py` | `pins.openjph-patched-source-drift`, level 3 | must refuse, output carries `undeclared changes beyond the exact D-31` | floor | `bin/ocelli.sh gate guards` |
 | 100 | `scripts/pin_and_size_check.py` | `pins.openjph-patch-provenance`, level 3 | must refuse, output carries `does not match the exact reviewed patch record` | floor | `bin/ocelli.sh gate guards` |
 | 101 | `scripts/pin_and_size_check.py` | `pins.ritk-rayon`, level 3 | must refuse, output carries `Rayon is present` | floor | `bin/ocelli.sh gate guards` |
-| 102 | `scripts/pin_and_size_check.py` | `pins.decode-size-ceiling`, level 3 | must refuse, output carries `bytes, over the` | floor | `bin/ocelli.sh gate guards` |
+| 102 | `scripts/pin_and_size_check.py` | `pins.decode-size-ceiling`, level 3 | must refuse, output carries `byte baseline). Either reduce it or re-baseline the decode module` | floor | `bin/ocelli.sh gate guards` |
 | 103 | `scripts/pin_and_size_check.py` | `pins.video-size-ceiling`, level 3 | must refuse, output carries `video wasm module is` | floor | `bin/ocelli.sh gate guards` |
 | 104 | `scripts/pin_and_size_check.py` | `pins.video-export-missing`, level 3 | must refuse, output carries `video bindings do not export video_open` | floor | `bin/ocelli.sh gate guards` |
 | 105 | `scripts/pin_and_size_check.py` | `pins.video-budget-absent`, level 3 | must refuse, output carries `wasm-video-size.json is absent` | floor | `bin/ocelli.sh gate guards` |

@@ -1202,7 +1202,9 @@ unaligned access.
 32  u32 invert        1 when the file's presentation inverts,
                         MONOCHROME1
 36  u32 window_source 0 explicit file window, 1 the ocelli_pixel
-                        automatic window
+                        automatic window, 2 the image's own window
+                        refused, the local route's window refusal with
+                        the no-window disposition
 40  u32 window_index  the selected Window Center and Width pair,
                         0xffff_ffff when automatic
 44  u32 icc           0 absent, 1 applied, 2 present and not applied
@@ -1219,7 +1221,12 @@ unaligned access.
 ```
 
 The window fields carry the frame's own window: its position-paired slot
-and function, or the automatic window. Because the record is written per
+and function, or the automatic window. `window_source` 2 records the
+refused automatic window, the local route's window refusal when the
+padding attributes cannot be read or the pool refuses the computation:
+the frame still decodes, the samples still transfer, and the page applies
+a series or request window to them as the local route allows. Because the
+record is written per
 decode, per-frame windows ride the record and the page re-sends the frame's
 window from the record on each step, so no separate re-request exists and
 R8's requirement is met by the record. The `window_fn` codes are the tree's

@@ -46,6 +46,16 @@
 //! "no window applied" form. The page never applies a window to colour.
 //! This row is documented here because the plan's record table does not
 //! name a colour no-window case.
+//!
+//! A monochrome frame whose image's own automatic window refuses is
+//! recorded the same way, with `window_source` 2 and the no-window
+//! disposition: a padding range that cannot be read, PS3.3 C.7.5.1.1.2,
+//! or an automatic window the pool refuses, is the local route's window
+//! refusal and not a frame refusal, so the samples still transfer and a
+//! series or request window the page sends can still draw the frame. The
+//! page wiring that applies a window to such a record is the F-202
+//! browser row that is still to do, so the workers' record validation
+//! still refuses `window_source` 2 until that row lands.
 
 // Tag and VR are ocelli-dicom's own public re-exports. Every pixel-chain
 // type is ocelli-pixel's, because the LUT chain exists once, there. This
@@ -89,6 +99,13 @@ pub const FACTS_BYTES: usize = 76;
 
 /// The record's `window_index` when no stored pair was selected.
 pub const AUTO_WINDOW_INDEX: u32 = 0xffff_ffff;
+
+/// The record's `window_source` when the image's own automatic window was
+/// refused: the local route's window refusal, `PreviewError::Window`,
+/// carried by name so the page can still apply a series or request window
+/// to the transferred samples. The record's centre and width then carry
+/// the no-window disposition, centre 0 and width 0.
+pub const REFUSED_AUTO_WINDOW_SOURCE: u32 = 2;
 
 /// The stored-bit bound the local route applies to a declared padding range,
 /// `EXACT_STORED_BITS` in the folder viewer's value module. Above it the
@@ -454,7 +471,8 @@ struct Staged {
     /// whose stage 1 is built per decode from the frame's own rescale.
     colour: Option<ColorTransform>,
     /// The padding range for the automatic window, read once at staging,
-    /// or the carried refusal the automatic window's decode raises.
+    /// or the carried refusal the automatic window's decode turns into
+    /// the record's refused automatic-window source.
     padding: Result<Option<StoredRange>, RemoteError>,
     /// The ICC record column: 0 absent, 1 applied, 2 present and not applied.
     icc: u32,
@@ -1116,18 +1134,32 @@ impl StagedDecode {
             let transform = ModalityTransform::new(None, Some(slope), Some(intercept))
                 .map_err(|_| RemoteError::Attribute)?;
             // PS3.3 C.7.5.1.1.2, the padding range left out, exactly as the
-            // local route's automatic window leaves it out. The carried
-            // refusal is raised here, where the window is needed.
-            let padding = staged.padding.map_err(|_| RemoteError::Attribute)?;
-            let auto = auto_window(&staged.stored_scratch, &transform, padding)
-                .map_err(|_| RemoteError::Attribute)?;
-            (
-                auto.center,
-                auto.width,
-                WINDOW_FN_LINEAR_EXACT,
-                1_u32,
-                AUTO_WINDOW_INDEX,
-            )
+            // local route's automatic window leaves it out. A padding range
+            // that cannot be read, or an automatic window the pool refuses,
+            // refuses only this image's own window, the local route's
+            // window refusal, and the record names it with `window_source`
+            // 2 and the no-window disposition. The samples still transfer,
+            // so a series or request window the page sends can still draw
+            // the frame.
+            match staged.padding.and_then(|padding| {
+                auto_window(&staged.stored_scratch, &transform, padding)
+                    .map_err(|_| RemoteError::Attribute)
+            }) {
+                Ok(auto) => (
+                    auto.center,
+                    auto.width,
+                    WINDOW_FN_LINEAR_EXACT,
+                    1_u32,
+                    AUTO_WINDOW_INDEX,
+                ),
+                Err(_) => (
+                    0.0,
+                    0.0,
+                    WINDOW_FN_LINEAR,
+                    REFUSED_AUTO_WINDOW_SOURCE,
+                    AUTO_WINDOW_INDEX,
+                ),
+            }
         } else {
             (0.0, 0.0, WINDOW_FN_LINEAR, 1_u32, AUTO_WINDOW_INDEX)
         };
