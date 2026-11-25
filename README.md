@@ -170,9 +170,9 @@ The page opens a local folder or the synthetic study, and with
 `OCELLI_VIEWER_STUDIES_SERVICE_URL` and `OCELLI_VIEWER_WADO_URI_URL` set it
 also offers a DICOMweb source, described under Start the local series viewer
 below. The viewer draws the file's DICOM overlay planes and display shutter
-with one toolbar toggle on the local route, described on the More page. The
-remote display does not yet apply display shutters or overlay planes, and a
-remote frame says so on screen. The Use book the viewer
+with one toolbar toggle, described on the More page, on the local route and
+on the remote display alike, and a remote frame names a refused mask or an
+absent shutter value on screen. The Use book the viewer
 serves at `/use` and the More page at `/more`
 carry the user-facing detail.
 

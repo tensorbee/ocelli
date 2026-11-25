@@ -381,8 +381,11 @@ const { EVENT_HEADER_BYTES, EVENT_RING_DROPPED_OFFSET } = generatedModule;
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
   stage: ["kind", "id", "canvas", "width", "height", "dpr", "port", "probeAdapter", "decode", "sourceKind"],
+  // F-247. `mask` is the optional flag-only form of the presentation-mask
+  // accept, present or absent together with nothing else new. A mask-only
+  // batch carries an empty command buffer.
   commands: ["kind", "id", "generation", "intent", "frame", "buffer", "interpolation",
-    "interpolationGeneration"],
+    "interpolationGeneration", "mask"],
   show: ["kind", "id", "generation", "frame"],
   settle: ["kind", "id", "frame", "intent", "refine"],
   "ecg-view": ["kind", "id", "generation", "intent", "frame", "view", "readout", "caliper"],
@@ -392,8 +395,10 @@ const REQUEST_KEYS = {
 };
 
 /** The landed decode worker's two port message shapes, this worker's input
- * contract. Anything else is refused. */
-const PORT_FRAME_KEYS = ["kind", "frameId", "buffer", "meta"];
+ * contract. Anything else is refused. F-247: a masked frame carries one
+ * more own field, `mask`, the wire buffer the session accepts after the
+ * frame commit, and an unmasked frame omits the field whole. */
+const PORT_FRAME_KEYS = ["kind", "frameId", "buffer", "meta", "mask"];
 const PORT_FACTS_KEYS = ["kind", "id", "frame", "facts", "aspect", "generation"];
 const HANDOFF_META_KEYS = ["series", "instance", "frame", "bytes"];
 
@@ -423,6 +428,14 @@ let cacheAdapter = null;
 let boundPort = null;
 let canvasBound = false;
 let boundCanvas = null;
+/** F-247. The wasm export that accepts the displayed frame's presentation
+ * mask, or null when the loaded glue lacks it. Detected at instantiation
+ * like the two cached-frame routes. */
+let maskAccept = null;
+/** F-247. Whether the drawn frame applies its accepted mask. The page's
+ * toggle owns the flag, sent on the commands envelope's `mask` field, and
+ * the default is the page's own default, on. */
+let maskEnabled = true;
 let waveformContext = null;
 let waveformModule = null;
 let sourceKind = null;
@@ -632,6 +645,10 @@ async function ensureInstance() {
     if (Object.hasOwn(glue, "commit_cached_frame") && typeof glue.commit_cached_frame === "function") {
       bulkExports.commit_cached_frame = guarded("commit_cached_frame");
     }
+    // F-247. Own-property detected like the cached-frame routes.
+    if (Object.hasOwn(glue, "accept_presentation_mask") && typeof glue.accept_presentation_mask === "function") {
+      maskAccept = guarded("accept_presentation_mask");
+    }
     bulkSinkAdapter = bulkModule.sessionBulkSink(bulkExports);
     const applySelection = requireExport("apply_commands");
     const applyFrame = Object.hasOwn(glue, "apply_frame_commands_with_aspect")
@@ -663,6 +680,49 @@ async function ensureInstance() {
 
 function invalid(code, message) {
   return new errorModule.OcelliError(code, message);
+}
+
+/**
+ * F-247. The flag-only form of the mask accept, ticket 0: the session flips
+ * the enable flag and invalidates the raster, with no bytes re-sent and no
+ * slot consumed. 1 applied, 0 refused as stale.
+ */
+function acceptPresentationMaskFlagOnly(enable, current) {
+  if (maskAccept === null) {
+    throw invalid("ExportUnavailable", "the render glue lacks the presentation-mask accept");
+  }
+  return maskAccept(0, 0, enable, current.frame, stackEpoch, current.facts.content);
+}
+
+/**
+ * F-247. Copy the held mask wire into the session's bulk slot and accept it
+ * for the just-committed frame, the same ticketed shape
+ * `acceptTransferredFrame` commits frames by. The export answers 1 when the
+ * mask was accepted or applied, 0 when the identity is stale and 2 when the
+ * mask's wire form is refused, which leaves the just-committed frame
+ * unmasked. The slot is released on any answer below 1, so a refusal never
+ * strands the outstanding allocation.
+ */
+function acceptPresentationMask(buffer, enable, frame, content) {
+  if (maskAccept === null) {
+    throw invalid("ExportUnavailable", "the render glue lacks the presentation-mask accept");
+  }
+  const len = buffer.byteLength;
+  const ptr = bulkSinkAdapter.alloc(len);
+  if (ptr === 0) {
+    throw invalid("AllocationRefused", "allocation refused");
+  }
+  const ticket = bulkSinkAdapter.allocationTicket?.() ?? 0;
+  try {
+    // Build the view AFTER the allocation. Use it immediately. Let it go.
+    new Uint8Array(instanceExports.memory.buffer, ptr, len).set(new Uint8Array(buffer));
+    const code = maskAccept(ticket, len, enable, frame, stackEpoch, content);
+    if (code !== 1) bulkSinkAdapter.releaseAllocated?.(ticket);
+    return code;
+  } catch (error) {
+    bulkSinkAdapter.releaseAllocated?.(ticket);
+    throw error;
+  }
 }
 
 /**
@@ -1062,6 +1122,13 @@ function validateRequest(data) {
     request.generation = u32IndexOf(data.generation, "commands generation");
     request.intent = u32IndexOf(data.intent, "commands intent");
     if (Object.hasOwn(data, "frame")) request.frame = frameIndexOf(data);
+    // F-247. The optional flag-only mask accept, the page toggle's field.
+    if (Object.hasOwn(data, "mask")) {
+      if (data.mask !== 0 && data.mask !== 1) {
+        throw invalid("InvalidValue", "commands mask flag is not 0 or 1");
+      }
+      request.mask = data.mask;
+    }
     if (!(data.buffer instanceof ArrayBuffer)) {
       throw invalid("InvalidValue", "commands message buffer is not an ArrayBuffer");
     }
@@ -1503,13 +1570,25 @@ async function runCommands(request) {
     }
     current.eligible = false;
     frameCommandContext = current;
+    let maskApplied = false;
     try {
       // Empty input remains the existing successful no-op status, but its
       // zero count never applies geometry or grants publication eligibility.
       const count = applyPackedBatch(request.buffer);
-      if (count > 0 && publication === current) current.eligible = true;
+      // F-247. The flag-only mask accept, the page toggle's field: the
+      // session flips the enable flag and invalidates, with no bytes
+      // re-sent. It grants publication eligibility like any applied
+      // presentation change.
+      if (request.mask !== undefined) {
+        const code = acceptPresentationMaskFlagOnly(request.mask === 1, current);
+        maskApplied = code === 1;
+      }
+      if ((count > 0 || maskApplied) && publication === current) current.eligible = true;
     } finally { frameCommandContext = null; }
   } else {
+    if (request.mask !== undefined) {
+      throw invalid("InvalidValue", "the flag-only mask accept names the frame it toggles");
+    }
     if (publication !== null) publication.eligible = false;
     applyPackedBatch(request.buffer);
     if (!sourceReady) preStackBatches.push(request.buffer);
@@ -1742,6 +1821,16 @@ function commitHeld(held, factsMessage, miss) {
       content: facts.content,
     },
   );
+  // F-247. The frame's own mask, accepted after the frame commit with the
+  // same frame identity. A refused wire leaves the just-committed frame
+  // unmasked and names the refusal on the relayed facts, and an omitted
+  // mask field leaves the commit's own clear standing, so the frame draws
+  // unmasked. The mask is never relayed to the page: the relayed facts
+  // object carries only the plain `presentation` notice field.
+  if (held.mask instanceof ArrayBuffer) {
+    const code = acceptPresentationMask(held.mask, maskEnabled, held.frame, facts.content);
+    if (code !== 1) facts.presentation = "refused-mask";
+  }
   keptFrames.set(held.frame, { facts, aspect });
   outstandingMiss = null;
   publication = { frame: held.frame, facts, aspect, epoch: stackEpoch, eligible: false, intent: miss.intent, generation };
@@ -1800,7 +1889,20 @@ function validatePortMessage(data) {
     if (meta.bytes !== data.buffer.byteLength) {
       throw invalid("LengthMismatch", "render port frame length disagrees with its handoff meta");
     }
-    return { kind: "frame", frameId, buffer: data.buffer, meta };
+    // F-247. A masked frame's own field. The buffer is the mask's wire
+    // form, at least its 44-byte header, and it goes to the session after
+    // the frame commit. It is never relayed to the page.
+    let mask;
+    if (Object.hasOwn(data, "mask")) {
+      if (!(data.mask instanceof ArrayBuffer)) {
+        throw invalid("InvalidValue", "render port frame mask is not an ArrayBuffer");
+      }
+      if (data.mask.byteLength < 44) {
+        throw invalid("LengthMismatch", "render port frame mask is shorter than its header");
+      }
+      mask = data.mask;
+    }
+    return { kind: "frame", frameId, buffer: data.buffer, meta, mask };
   }
   if (data.kind === "facts") {
     optionsModule.refuseUnknownOptions("RenderPortFacts", data, PORT_FACTS_KEYS);
@@ -1894,6 +1996,7 @@ async function dispatchPort(data) {
       frame: message.meta.frame,
       buffer: message.buffer,
       meta: message.meta,
+      mask: message.mask,
     };
   } catch (error) {
     // A failed port envelope retires the FIFO-held buffer: a rejected frame

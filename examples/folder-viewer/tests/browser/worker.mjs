@@ -35,7 +35,7 @@
 // files remain in memory on the DICOMweb upstream.
 //
 // Browser globals inside page.evaluate callbacks.
-/* global remoteOwner, remotePairs, remoteFlushBatch */
+/* global remoteOwner, remotePairs, remoteFlushBatch, MessagePort, self */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { createServer } from "node:net";
@@ -50,6 +50,7 @@ const STUDY = "2.25.203001";
 const SERIES = "2.25.203002";
 const QUADRANTS = "2.25.203003";
 const JXL = "2.25.203004";
+const MASKED = "2.25.203005";
 const FETCHED = "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.";
 const SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
 
@@ -138,8 +139,188 @@ function jpegXlImage(uid) {
   ]);
 }
 
-async function freePort() {
-  const server = createServer();
+// F-247. A three-frame masked instance, PS3.3 C.9.2 and C.9.2.1.4. The
+// quadrant image three times, one top-level overlay group 6000 whose 64 by
+// 64 plane, origin 1\1, sets image rows 1 to 32 and columns 1 to 32, so the
+// drawn top-left quadrant substitutes the viewer's chosen overlay maximum
+// 255 and the other three quadrants draw their own chain bytes, and the
+// same overlay draws on every frame. No shutter, so the facts' presentation
+// notice token is the no-notice one while the mask applies.
+function maskedMultiFrameImage(uid) {
+  const sop = "1.2.840.10008.5.1.4.1.1.7";
+  const meta = Buffer.concat([
+    longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", text(sop, true)),
+    shortEl(2, 3, "UI", text(uid, true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.1", true)),
+    shortEl(2, 0x12, "UI", text("2.25.203", true))
+  ]);
+  const groupLength = Buffer.alloc(4); groupLength.writeUInt32LE(meta.length);
+  const pixels = Buffer.alloc(3 * 64 * 64 * 2);
+  for (let frame = 0; frame < 3; frame++) {
+    for (let y = 0; y < 64; y++) for (let x = 0; x < 64; x++) {
+      const at = ((frame * 64 + y) * 64 + x) * 2;
+      pixels.writeUInt16LE([0, 64, 128, 255][(y >= 32 ? 2 : 0) + (x >= 32 ? 1 : 0)], at);
+    }
+  }
+  // The overlay plane's packed bits, ceil(64*64/8) = 512 bytes, low bit
+  // first, row major. Image rows 0 to 31 (overlay rows 1 to 32) set bits 0
+  // to 31 of each row: the four bytes at each row's own 8-byte stride.
+  const overlay = Buffer.alloc(512);
+  for (let row = 0; row < 32; row++) for (let byte = 0; byte < 4; byte++) {
+    overlay[row * 8 + byte] = 0xff;
+  }
+  const origin = Buffer.alloc(4);
+  origin.writeInt16LE(1, 0); origin.writeInt16LE(1, 2);
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
+    shortEl(8, 0x16, "UI", text(sop, true)), shortEl(8, 0x18, "UI", text(uid, true)),
+    shortEl(8, 0x60, "CS", text("OT")),
+    shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
+    shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
+    shortEl(0x28, 8, "IS", text("3")),
+    shortEl(0x28, 0x10, "US", u16(64)), shortEl(0x28, 0x11, "US", u16(64)),
+    shortEl(0x28, 0x100, "US", u16(16)), shortEl(0x28, 0x101, "US", u16(16)),
+    shortEl(0x28, 0x102, "US", u16(15)), shortEl(0x28, 0x103, "US", u16(0)),
+    shortEl(0x28, 0x1050, "DS", text("127.5")), shortEl(0x28, 0x1051, "DS", text("255")),
+    shortEl(0x28, 0x1056, "CS", text("LINEAR_EXACT")),
+    shortEl(0x6000, 0x10, "US", u16(64)), shortEl(0x6000, 0x11, "US", u16(64)),
+    shortEl(0x6000, 0x40, "CS", text("G")),
+    shortEl(0x6000, 0x50, "SS", origin),
+    shortEl(0x6000, 0x100, "US", u16(1)), shortEl(0x6000, 0x102, "US", u16(0)),
+    longEl(0x6000, 0x3000, "OB", overlay),
+    longEl(0x7fe0, 0x10, "OW", pixels)
+  ]);
+}
+
+// F-247 AC24. The page-inbound observation, installed before any remote
+// display. The Worker subclass records every message the page receives with
+// a whole-payload walk for ArrayBuffers, so a relayed mask buffer is seen
+// wherever it hides, and each facts object's own field set is recorded. The
+// MessagePort.prototype.postMessage wrap is the F-265 mechanism: both
+// channel ends were transferred into the workers, so the page's own port
+// posts count stays at zero and any mask the page itself forwarded would
+// show as a port post with a transfer.
+async function installPageInboundWrap(page) {
+  await page.evaluate(() => {
+    window.__f247Inbound = [];
+    window.__f247PortPosts = 0;
+    window.__f247DecodeFrames = [];
+    const hasArrayBuffer = (value, depth) => {
+      if (depth > 8 || value === null || typeof value !== "object") return false;
+      if (value instanceof ArrayBuffer) return true;
+      if (Array.isArray(value)) return value.some((entry) => hasArrayBuffer(entry, depth + 1));
+      return Object.values(value).some((entry) => hasArrayBuffer(entry, depth + 1));
+    };
+    const OriginalWorker = window.Worker;
+    window.Worker = class extends OriginalWorker {
+      constructor(url, options) {
+        super(url, options);
+        this.__f247Decode = new URL(String(url), location.href).pathname === "/decode-worker.js";
+        this.addEventListener("message", (event) => {
+          const data = event.data;
+          const facts = data && typeof data === "object" ? data.facts : undefined;
+          window.__f247Inbound.push({
+            kind: data?.kind,
+            buffer: hasArrayBuffer(data, 0),
+            envelopeMask: data && typeof data === "object" ? Object.hasOwn(data, "mask") : false,
+            factsPresentation: typeof facts?.presentation === "string" ? facts.presentation : null,
+            factsMask: facts !== null && typeof facts === "object" ? Object.hasOwn(facts, "mask") : false
+          });
+        });
+      }
+      postMessage(...args) {
+        const message = args[0];
+        if (this.__f247Decode && message?.kind === "decode") {
+          window.__f247DecodeFrames.push(message.frame);
+        }
+        return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
+      }
+    };
+    const portPost = MessagePort.prototype.postMessage;
+    MessagePort.prototype.postMessage = function (...args) {
+      window.__f247PortPosts += 1;
+      return Reflect.apply(portPost, this, args);
+    };
+  });
+}
+
+// F-247 AC15. The decode worker's own port wrap, installed after the pair
+// exists and before the next decode. The next armed frame message's mask is
+// rewritten to a valid wire for a 64 by 32 extent, a pixel count that
+// disagrees with the committed 64 by 64 frame, or dropped whole. One
+// tamper per arming, then the pass-through is exact.
+async function armDecodeMaskTamper(decodeWorker, mode) {
+  await decodeWorker.evaluate((armed) => {
+    if (!self.__f247PortWrapped) {
+      const original = MessagePort.prototype.postMessage;
+      self.__f247PortWrapped = true;
+      self.__f247Tamper = "none";
+      MessagePort.prototype.postMessage = function (...args) {
+        const message = args[0];
+        if (message && message.kind === "frame" && self.__f247Tamper !== "none"
+          && message.mask instanceof ArrayBuffer) {
+          if (self.__f247Tamper === "shorten") {
+            // A valid wire for half the rows: same columns, rows 32, the
+            // display slots kept, each present plane kept at its own
+            // ceil(64*32/8) = 256 bytes.
+            const source = new Uint8Array(message.mask);
+            const flags = new DataView(message.mask).getUint32(8, true);
+            const planes = (flags & 1 ? 1 : 0) + (flags & 2 ? 1 : 0);
+            const plane = 256;
+            const shortened = new ArrayBuffer(44 + planes * plane);
+            const out = new Uint8Array(shortened);
+            out.set(source.subarray(0, 44));
+            new DataView(shortened).setUint32(4, 32, true);
+            for (let index = 0; index < planes; index++) {
+              out.set(source.subarray(44 + index * plane, 44 + index * plane + plane), 44 + index * plane);
+            }
+            args[0] = { ...message, mask: shortened };
+          } else if (self.__f247Tamper === "omit") {
+            const { mask, ...rest } = message;
+            void mask;
+            args[0] = rest;
+          }
+          self.__f247Tamper = "none";
+        }
+        return Reflect.apply(original, this, args);
+      };
+    }
+    self.__f247Tamper = armed;
+  }, mode);
+}
+
+// F-247 AC24. The source check on both worker scripts' field allowlists:
+// the decode worker's frame message gains the mask field on the handoff and
+// its facts object gains only the plain token, and the render worker's port
+// allowlist names the mask field while nothing it posts to the page does.
+async function assertWorkerSourceAllowlists() {
+  const { readFile } = await import("node:fs/promises");
+  const decodeSource = await readFile(new URL("../../src/decode-worker.js", import.meta.url), "utf8");
+  const renderSource = await readFile(new URL("../../src/render-worker.js", import.meta.url), "utf8");
+  assert.ok(decodeSource.includes("PRESENTATION_TOKENS"),
+    "the decode worker maps the record's notice code through a closed token table");
+  assert.ok(decodeSource.includes("if (maskLen > 0) {"),
+    "the mask copy-out runs only for a nonzero mask length");
+  assert.ok(decodeSource.includes("handoff.message.mask = mask;"),
+    "the mask is its own field on the decode worker's frame message");
+  assert.ok(decodeSource.includes("presentation: PRESENTATION_TOKENS[presentationCode]"),
+    "the facts object carries the plain presentation token");
+  for (const line of decodeSource.split("\n")) {
+    if (/kind: "facts"/.test(line)) {
+      assert.ok(!/\bmask:/.test(line), `the decode worker's facts message names no mask field: ${line.trim()}`);
+    }
+  }
+  assert.ok(renderSource.includes('PORT_FRAME_KEYS = ["kind", "frameId", "buffer", "meta", "mask"]'),
+    "the render worker's port frame allowlist names the mask field");
+  for (const line of renderSource.split("\n")) {
+    if (/post\(\{|kind: "facts"/.test(line)) {
+      assert.ok(!/\bmask:/.test(line), `the render worker's page relay names no mask field: ${line.trim()}`);
+    }
+  }
+}
+
+async function freePort() {  const server = createServer();
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
   const port = server.address().port;
   await new Promise((resolve) => server.close(resolve));
@@ -227,7 +408,8 @@ async function main() {
   if (!binary) throw new Error("F202_VIEWER_BINARY must name the separately built normal viewer");
   const port = await freePort(), origin = `http://127.0.0.1:${port}`;
   const upstream = await startSyntheticDicomweb({ origin, study: STUDY, series: SERIES,
-    instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }, { uid: JXL, part10: jpegXlImage(JXL) }] });
+    instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }, { uid: JXL, part10: jpegXlImage(JXL) },
+      { uid: MASKED, part10: maskedMultiFrameImage(MASKED) }] });
   const nativePort = await freePort();
   const proxy = await relay(port, nativePort);
   let viewer, browser;
@@ -240,6 +422,7 @@ async function main() {
     const errors = [];
     page.on("pageerror", (error) => { errors.push(error.message); console.error("page error", error.message); });
     await page.goto(origin);
+    await installPageInboundWrap(page);
     await page.click("#source-dicomweb");
     await page.locator("#remote-list button", { hasText: STUDY }).click();
     await page.locator("#remote-list button", { hasText: SERIES }).click();
@@ -422,6 +605,126 @@ async function main() {
       "the workers stay usable before any draw: the valid instance displays");
     assert.deepEqual(firstErrors, []);
     console.log("AC8: the JPEG XL stage refusal names no fallback draw and the valid instance displays before and after a settled draw:", JSON.stringify(refusal));
+
+    // ------------------------------------------------------------------
+    // F-247, AC14, AC15 and AC24 on the masked three-frame instance.
+    // ------------------------------------------------------------------
+    await assertWorkerSourceAllowlists();
+    const corner = () => page.evaluate(() =>
+      (document.querySelector(".cell.active .overlay.br")?.textContent || ""));
+    // The AC8 flow left the quadrants frame displayed: return to local, so
+    // the masked instance's own Display press starts from the idle panel.
+    await page.click("#remote-local");
+    await state(page, "The DICOMweb panel is idle.");
+    await page.evaluate(() => { window.__f247DecodeFrames = []; });
+    await page.locator("#remote-list button", { hasText: MASKED }).click();
+    await state(page, FETCHED);
+    await page.click("#remote-display");
+    await state(page, SHOWN);
+    await page.waitForFunction(() => remoteOwner?.publishedFrame === 0
+      && remoteOwner?.publishedFacts?.parseCount === 1);
+    // AC14, frame 0: the mask draws. The top-left quadrant substitutes the
+    // chosen overlay maximum 255, the other three quadrants their chain
+    // bytes, and the corner names no problem.
+    assert.deepEqual(await remotePixels(page), [255, 64, 128, 255],
+      "frame 0 draws its own mask over the chain bytes");
+    assert.equal(await corner(), "", "a mask with nothing wrong shows no notice");
+
+    // AC14, the step 0, 1, 0. The return answers from the cache with no
+    // second decode and draws frame 0's own mask again.
+    await page.locator("#scrub").focus();
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction(() => remoteOwner?.publishedFrame === 1
+      && remoteOwner?.publishedFacts?.parseCount === 1);
+    assert.deepEqual(await remotePixels(page), [255, 64, 128, 255],
+      "frame 1 draws the same top-level overlay, C.9.2.1.4");
+    await page.evaluate(() => { window.__f247PrevFacts = remoteOwner.publishedFacts; });
+    await page.keyboard.press("ArrowLeft");
+    await page.waitForFunction(() => remoteOwner?.publishedFrame === 0
+      && remoteOwner?.publishedFacts !== window.__f247PrevFacts);
+    assert.deepEqual(await remotePixels(page), [255, 64, 128, 255],
+      "the resident return draws frame 0's own mask");
+    const decodes = await page.evaluate(() => [...window.__f247DecodeFrames]);
+    assert.deepEqual(decodes, [0, 1],
+      `the resident return answers from the cache with no second decode, got ${JSON.stringify(decodes)}`);
+    const inboundAfterSteps = await page.evaluate(() => ({
+      frames: [...window.__f247Inbound],
+      portPosts: window.__f247PortPosts
+    }));
+    // AC24. No page-inbound message carries any ArrayBuffer at all, so no
+    // transfer list can have carried the mask; every relayed facts object
+    // carries the plain presentation token and no mask field, on the facts
+    // object or the envelope; and the page itself never posts on a port.
+    for (const entry of inboundAfterSteps.frames) {
+      assert.equal(entry.buffer, false,
+        `no page-inbound message carries an ArrayBuffer: ${JSON.stringify(entry)}`);
+      assert.equal(entry.envelopeMask, false,
+        `no page-inbound envelope names a mask field: ${JSON.stringify(entry)}`);
+      if (entry.kind === "facts") {
+        assert.equal(typeof entry.factsPresentation, "string",
+          `the relayed facts carry the plain presentation token: ${JSON.stringify(entry)}`);
+        assert.equal(entry.factsMask, false,
+          `the relayed facts object names no mask field: ${JSON.stringify(entry)}`);
+      }
+    }
+    assert.equal(inboundAfterSteps.portPosts, 0, "the page never posts on a port");
+    const presentations = inboundAfterSteps.frames
+      .filter((entry) => entry.kind === "facts").map((entry) => entry.factsPresentation);
+    assert.ok(presentations.length > 0, "the masked display relayed facts");
+    assert.ok(presentations.every((token) => token === "none"),
+      `every masked frame's notice is the no-notice token: ${JSON.stringify(presentations)}`);
+
+    // AC15. The decode worker's next fresh frame message carries a mask
+    // whose pixel count disagrees with the committed frame: a valid wire for
+    // a 64 by 32 extent. Frame 1 is a resident hit with no frame message,
+    // so the step goes on to frame 2, whose decode the armed wrap rewrites.
+    // The session refuses it, frame 2 draws unmasked and the corner names
+    // the refusal.
+    const decodeWorker = page.workers().find((worker) =>
+      new URL(worker.url()).pathname === "/decode-worker.js");
+    assert.ok(decodeWorker, "the real decode worker is observable");
+    await armDecodeMaskTamper(decodeWorker, "shorten");
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction(() => remoteOwner?.publishedFrame === 1);
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction(() => remoteOwner?.publishedFrame === 2);
+    assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
+      "the wrong-length mask refuses and the committed frame draws unmasked");
+    assert.equal(await corner(), "The overlay and shutter could not be read: mask.",
+      "the refusal is named on the corner");
+
+    // AC15. A valid retry: the re-display restages, releases the session's
+    // cache and decodes frame 0 again with its own untampered mask, which
+    // draws, before the next settled state.
+    await page.click("#remote-local");
+    await state(page, "The DICOMweb panel is idle.");
+    await page.locator("#remote-list button", { hasText: MASKED }).click();
+    await state(page, FETCHED);
+    await page.click("#remote-display");
+    await state(page, SHOWN);
+    await page.waitForFunction(() => remoteOwner?.publishedFrame === 0
+      && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+    assert.deepEqual(await remotePixels(page), [255, 64, 128, 255],
+      "the valid retry decodes the frame's own mask");
+    assert.equal(await corner(), "", "the retried mask shows no notice");
+
+    // AC15. An omitted mask buffer on a new frame message leaves the new
+    // frame unmasked: the re-display restages again and decodes frame 0,
+    // whose mask the armed wrap omits whole.
+    await armDecodeMaskTamper(decodeWorker, "omit");
+    await page.click("#remote-local");
+    await state(page, "The DICOMweb panel is idle.");
+    await page.locator("#remote-list button", { hasText: MASKED }).click();
+    await state(page, FETCHED);
+    await page.click("#remote-display");
+    await state(page, SHOWN);
+    await page.waitForFunction(() => remoteOwner?.publishedFrame === 0
+      && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+    assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
+      "an omitted mask buffer leaves the new frame unmasked");
+    assert.equal(await corner(), "", "an unmasked frame with a no-notice token shows no notice");
+    assert.deepEqual(errors, []);
+    console.log("F-247: the masked remote display draws, steps, restores, refuses by name and never reaches the page");
   } finally {
     try { if (browser) await browser.close(); }
     finally {

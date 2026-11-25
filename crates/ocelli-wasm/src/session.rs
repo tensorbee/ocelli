@@ -14,7 +14,9 @@ use ocelli_cache::{
     ImageCache, Pressure, PressureBand, SeriesId, TelemetryEvent, TierCounters, TierTelemetry,
 };
 use ocelli_core::Stored;
-use ocelli_render::{CpuRaster, RasterError, RasterGrid, RasterQuality, RasterResult};
+use ocelli_render::{
+    CpuRaster, PresentationMask, RasterError, RasterGrid, RasterQuality, RasterResult,
+};
 use ocelli_viewport::commands::{CommandError, STATE_BYTES, StackViewport};
 use ocelli_viewport::ring::EventRing;
 use ocelli_viewport::scroll::StackSequence;
@@ -63,6 +65,10 @@ pub enum SessionError {
     Viewport,
     /// A frame names a stale stack epoch or a different selected index.
     Selection,
+    /// The accepted presentation mask's wire form is refused, F-247: a mask
+    /// the wire cannot decode, or one whose extent disagrees with the
+    /// committed frame. Nothing was stored and the frame draws unmasked.
+    Mask,
 }
 
 #[derive(Debug)]
@@ -121,6 +127,15 @@ pub struct Session {
     /// residency query or a show can name any index and not only the
     /// selected one.
     stack_keys: Vec<FrameKey>,
+    /// The displayed frame's accepted presentation mask, F-247, PS3.3 C.9.2
+    /// and C.7.6.11. Set by `accept_presentation_mask`, cleared at every
+    /// frame commit and source clear, and restored from the cache on a
+    /// resident hit. `None` draws unmasked.
+    mask: Option<PresentationMask>,
+    /// Whether the drawn frame applies the accepted mask. The page's toggle
+    /// owns the flag; the mask itself stays stored for a re-enable, which is
+    /// the flag-only accept's toggle path.
+    mask_enabled: bool,
 }
 
 impl Session {
@@ -148,6 +163,8 @@ impl Session {
             last_band: PressureBand::Low,
             counters: TierCounters::default(),
             stack_keys: Vec::new(),
+            mask: None,
+            mask_enabled: true,
         }
     }
 
@@ -369,8 +386,22 @@ impl Session {
         self.last_meta = None;
         self.last_frame.clear();
         self.stored_samples.clear();
+        // F-247. Source clearing never leaves a mask behind.
+        self.clear_displayed_mask();
         self.viewport
             .set_loading(!self.viewport.scroll().is_empty());
+    }
+
+    /// Clear the displayed frame's mask state, F-247.
+    ///
+    /// The session's accepted mask drops and the raster draws unmasked. The
+    /// page's enable flag is not the mask: it survives, so a later accepted
+    /// mask draws under the flag the page last sent.
+    fn clear_displayed_mask(&mut self) {
+        self.mask = None;
+        if let Some(raster) = self.cpu.as_mut() {
+            raster.set_mask(None);
+        }
     }
 
     fn commit_current_frame(
@@ -409,6 +440,10 @@ impl Session {
             return Err(SessionError::Shape);
         }
         self.adopted_payload = None;
+        // F-247. A frame commit clears the session mask before the new
+        // frame's mask arrives, so a new frame never shows the previous
+        // frame's mask and an omitted mask leaves it unmasked.
+        self.clear_displayed_mask();
         self.remember_frame(&bulk.bytes);
         self.last_meta = Some(meta);
         self.viewport.set_loading(false);
@@ -506,6 +541,140 @@ impl Session {
         self.stack_keys.get(index).copied()
     }
 
+    /// Whether the frame identity names the current displayed commit, F-247.
+    ///
+    /// The same triple `commit_cached_frame` committed under: the selected
+    /// stack index, the stack epoch it committed at and the content id its
+    /// bytes carry. A source change before an accept answers false.
+    fn displays_identity(&self, index: u32, epoch: u32, content: u64) -> bool {
+        match self.adopted_payload {
+            Some(displayed) => {
+                displayed.index == index
+                    && displayed.epoch == epoch
+                    && displayed.content == content
+                    && epoch != 0
+                    && epoch == self.stack_epoch
+            }
+            None => false,
+        }
+    }
+
+    /// Apply the session's mask state to the raster, F-247.
+    ///
+    /// The flag decides: an enabled session applies the accepted mask, a
+    /// disabled one draws unmasked and keeps the mask stored for the
+    /// re-enable. No bytes move either way.
+    fn apply_mask_to_raster(&mut self) {
+        let applied = if self.mask_enabled {
+            self.mask.as_ref()
+        } else {
+            None
+        };
+        if let Some(raster) = self.cpu.as_mut() {
+            raster.set_mask(applied);
+        }
+    }
+
+    /// Accept the displayed frame's presentation mask, F-247, PS3.3 C.9.2
+    /// and C.7.6.11.
+    ///
+    /// `ticket` names the outstanding bulk slot that carries the mask's
+    /// wire form, or 0 for the flag-only form, the page toggle's path, which
+    /// sends no mask bytes and changes only the enable flag. A nonzero
+    /// ticket accepts a wire-form mask over the ticketed bulk slot after
+    /// the frame commit: the frame identity must name the current displayed
+    /// commit, the same triple `commit_cached_frame` committed under, and
+    /// the mask's extent must equal the committed frame's pixel count. A
+    /// source change before the accept returns `Stale` and preserves the
+    /// new source's cleared mask state. A refused mask stores nothing, so
+    /// the just-committed frame draws unmasked. A repeated identical accept
+    /// of the same frame is a no-op. The accepted mask charges the cached
+    /// entry beside its samples: the matching cached frame is removed,
+    /// carries the mask and reinserts under the same key, emitting the
+    /// ordinary admission events, so a mask growth past the budget evicts
+    /// or refuses with the displayed masked frame still usable but
+    /// uncached, and an already evicted entry creates no unrelated one.
+    ///
+    /// Returns 1 on every accepted or applied call.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Stale`] when the identity does not name the displayed
+    /// commit or the ticket is not the outstanding slot's,
+    /// [`SessionError::Length`] when the wire length is not the outstanding
+    /// buffer's, [`SessionError::Mask`] when the wire form is refused.
+    pub fn accept_presentation_mask(
+        &mut self,
+        ticket: u32,
+        len: u32,
+        enable: bool,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> Result<u32, SessionError> {
+        let identity_ok = self.displays_identity(index, epoch, content);
+        // The flag-only form never consumes a foreign slot and never
+        // changes cached bytes.
+        if ticket == 0 {
+            if !identity_ok {
+                return Err(SessionError::Stale);
+            }
+            self.mask_enabled = enable;
+            self.apply_mask_to_raster();
+            return Ok(1);
+        }
+        if !identity_ok {
+            // A nonzero-ticket accept consumes the caller's slot whenever
+            // it is the outstanding one, so a refusal never strands the
+            // allocation and the next commit's alloc still answers.
+            if self.ticket_is_current(ticket) {
+                self.bulk = None;
+            }
+            return Err(SessionError::Stale);
+        }
+        if !self.ticket_is_current(ticket) {
+            return Err(SessionError::Stale);
+        }
+        let Some(bulk) = self.bulk.take() else {
+            return Err(SessionError::Stale);
+        };
+        let Ok(size) = usize::try_from(len) else {
+            return Err(SessionError::Length);
+        };
+        if size != bulk.bytes.len() {
+            return Err(SessionError::Length);
+        }
+        let mask = PresentationMask::decode(&bulk.bytes).map_err(|_| SessionError::Mask)?;
+        let displayed = self
+            .adopted_payload
+            .unwrap_or_else(|| unreachable!("the identity was checked"));
+        let committed_pixels = u64::from(displayed.columns) * u64::from(displayed.rows);
+        if u64::from(mask.columns()) * u64::from(mask.rows()) != committed_pixels {
+            return Err(SessionError::Mask);
+        }
+        // A repeated identical accept of the same frame is a no-op: no
+        // re-charge, no cache churn, no invalidate.
+        if enable == self.mask_enabled && self.mask.as_ref() == Some(&mask) {
+            return Ok(1);
+        }
+        self.mask = Some(mask.clone());
+        self.mask_enabled = enable;
+        self.apply_mask_to_raster();
+        // The cache charge follows the acceptance. An entry that was
+        // already evicted stays gone: no unrelated entry is created under
+        // the displayed frame's key.
+        if let Some(key) = self.stack_key_at(index)
+            && let Some(mut frame) = self.frames.remove(&key)
+        {
+            frame.set_mask(self.mask.clone());
+            let events = self.frames.insert(key, ContentId(content), frame);
+            self.emit(&events);
+            self.note_counters(&events);
+            self.emit_band();
+        }
+        Ok(1)
+    }
+
     /// Whether the stack key at `index` holds a frame committed from bytes
     /// whose identity is `content` at `columns` by `rows`.
     ///
@@ -592,6 +761,16 @@ impl Session {
                     generation: 0,
                 });
                 self.viewport.set_loading(false);
+                // F-247. The shown frame's cached mask restores without
+                // decode, after the previous frame's mask cleared, so a
+                // resident unmasked frame never shows the previous frame's
+                // mask. An absent kept mask draws unmasked.
+                let shown_mask = frame.mask();
+                self.mask = shown_mask.cloned();
+                if let Some(raster) = self.cpu.as_mut() {
+                    let applied = if self.mask_enabled { shown_mask } else { None };
+                    raster.set_mask(applied);
+                }
                 true
             }
             FrameLookup::Stale { .. } => {
@@ -1884,6 +2063,38 @@ pub(crate) mod bind {
                 Err(_) => 0,
             },
         )
+        .unwrap_or(0)
+    }
+
+    /// F-247. 1 accepted or applied, 0 refused as stale or foreign, and 2
+    /// when the mask's wire form is refused, which leaves the just-committed
+    /// frame unmasked. The caller releases its slot ticket on any return
+    /// below 1, so a refusal never strands the outstanding allocation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a wasm-bindgen export takes the frame's identity as flat numbers, \
+                  as commit_cached_frame does"
+    )]
+    #[wasm_bindgen(js_name = accept_presentation_mask)]
+    pub fn accept_presentation_mask(
+        ticket: u32,
+        len: u32,
+        enable: bool,
+        index: u32,
+        epoch: u32,
+        content: u64,
+    ) -> u32 {
+        with_session(|session| {
+            session
+                .accept_presentation_mask(ticket, len, enable, index, epoch, content)
+                .map_or_else(
+                    |error| match error {
+                        SessionError::Mask => 2,
+                        _ => 0,
+                    },
+                    |accepted| accepted,
+                )
+        })
         .unwrap_or(0)
     }
 
@@ -4025,6 +4236,506 @@ mod tests {
             commit_flat(&mut session, 0, epoch, CONTENTS[0], 10.0);
             assert_eq!(session.frame_cache_pressure().used, FRAME_BYTES);
             assert_eq!(kinds(&drain(&mut session)).len(), 1);
+        }
+        // -----------------------------------------------------------------------
+        // F-247, the remote route's mask state: the accept, the commit clear,
+        // the resident restore and the cache charge, AC14 and AC15's Rust
+        // session rows. The fixtures are 2 by 2 monochrome frames of stored 40,
+        // so the Grey preset at the plan's window, centre 40 and width 400
+        // LINEAR, draws 128, and an overlay bit draws the chosen maximum 255 on
+        // both routes' quantizers, the same agreement AC12 pins.
+        // -----------------------------------------------------------------------
+
+        use ocelli_pixel::{MaskDisplay, PresentationMask};
+        use ocelli_viewport::boundary::{COLORMAP_GREY, KIND_SET_COLORMAP, KIND_SET_WINDOW};
+
+        /// One 2 by 2 overlay mask with one set bit, PS3.3 C.9.2. The overlay
+        /// display is the viewer's chosen maximum, the raw P-value `0xFFFF`,
+        /// whose consumer scale `65535 * 255 / 65535` is exactly the byte 255.
+        fn overlay_mask(set_bit: u32) -> PresentationMask {
+            PresentationMask::new(
+                2,
+                2,
+                Some(vec![if set_bit == 0 { 0x01 } else { 0x02 }].into_boxed_slice()),
+                None,
+                MaskDisplay::PValue(0xFFFF),
+                None,
+            )
+            .unwrap_or_else(|_| unreachable!("the tiny mask builds"))
+        }
+
+        /// The mask's wire form, the bytes the decode worker would copy out.
+        fn mask_wire(mask: &PresentationMask) -> Vec<u8> {
+            let mut wire = Vec::new();
+            mask.encode(&mut wire);
+            wire
+        }
+
+        /// A mask whose extent disagrees with the 2 by 2 committed frame, AC15's
+        /// wrong-length mask. The extent is 2 by 3, so its one plane is
+        /// ceil(6 / 8) = 1 byte.
+        fn wrong_extent_mask() -> PresentationMask {
+            PresentationMask::new(
+                2,
+                3,
+                Some(vec![0x01].into_boxed_slice()),
+                None,
+                MaskDisplay::PValue(0xFFFF),
+                None,
+            )
+            .unwrap_or_else(|_| unreachable!("the tiny mask builds"))
+        }
+
+        /// The Grey preset at the plan's window, so the drawn bytes are the
+        /// chain's own 128 with the overlay's 255 where the mask sets a bit.
+        fn apply_grey_window(session: &mut Session) {
+            for (kind, payload) in [
+                (KIND_SET_COLORMAP, vec![COLORMAP_GREY]),
+                (KIND_SET_WINDOW, {
+                    let mut payload = Vec::new();
+                    payload.extend_from_slice(&40.0_f64.to_le_bytes());
+                    payload.extend_from_slice(&400.0_f64.to_le_bytes());
+                    payload.push(0_u8);
+                    payload
+                }),
+            ] {
+                let bytes = command_bytes(kind, &payload);
+                let len = u32::try_from(bytes.len()).unwrap_or(0);
+                let (address, ticket) = slot(session, len);
+                fill(session, address, &bytes);
+                assert_ne!(session.apply_commands(ticket, len), 0);
+            }
+        }
+
+        /// Accept `wire` as the displayed frame's mask under the enabled flag.
+        fn accept_mask(
+            session: &mut Session,
+            index: u32,
+            epoch: u32,
+            content: u64,
+            wire: &[u8],
+        ) -> Result<u32, SessionError> {
+            let len = u32::try_from(wire.len()).unwrap_or(0);
+            let (address, ticket) = slot(session, len);
+            fill(session, address, wire);
+            session.accept_presentation_mask(ticket, len, true, index, epoch, content)
+        }
+
+        /// Draw the committed frame and return one grey byte per device pixel.
+        fn drawn_grey_bytes(session: &mut Session) -> Vec<u8> {
+            let drawn = session
+                .draw_committed_mono()
+                .unwrap_or_else(|error| unreachable!("the committed draw: {error:?}"));
+            assert!(drawn.wrote, "the draw wrote the frame");
+            let frame = session.presented_frame();
+            frame
+                .chunks_exact(4)
+                .filter_map(|cell| cell.first())
+                .copied()
+                .collect()
+        }
+
+        #[test]
+        fn a_mask_accept_charges_the_cached_frame_with_the_mask() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            // The samples alone: four `Stored` samples, one f32 each.
+            assert_eq!(session.frame_cache_pressure().used, 16);
+            drain(&mut session);
+
+            let mask = overlay_mask(0);
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&mask)),
+                Ok(1)
+            );
+            // The charge is the samples plus the mask's actual owned bit-plane
+            // capacity, one byte, plus the mask descriptor's actual size.
+            let expected = 16 + mask.heap_bytes() + size_of::<PresentationMask>();
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                expected,
+                "the mask charges beside its committed samples"
+            );
+        }
+
+        #[test]
+        fn an_identical_reaccept_does_not_charge_twice() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            drain(&mut session);
+            let mask = overlay_mask(0);
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&mask)),
+                Ok(1)
+            );
+            let used = session.frame_cache_pressure().used;
+            drain(&mut session);
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+
+            // The same wire again, the same flag: a no-op. No re-charge, no
+            // cache event, no churn, and no invalidate: the next draw is
+            // idle.
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&mask)),
+                Ok(1)
+            );
+            assert_eq!(session.frame_cache_pressure().used, used);
+            assert_eq!(drain(&mut session).len(), 16, "the ring carries no event");
+            let idle = session
+                .draw_committed_mono()
+                .unwrap_or_else(|error| unreachable!("the idle draw: {error:?}"));
+            assert!(!idle.wrote, "the identical accept invalidated nothing");
+        }
+
+        #[test]
+        fn a_mask_growth_evicts_a_neighbour_and_keeps_the_display_usable() {
+            let keys: Vec<FrameKey> = (0..2).map(|instance| key(5, instance)).collect();
+            let (mut session, epoch) = cached_session(&keys);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            apply_grey_window(&mut session);
+            let mask = overlay_mask(0);
+            // The budget fits exactly one masked frame and both bare frames.
+            with_budget(
+                &mut session,
+                16 + mask.heap_bytes() + size_of::<PresentationMask>(),
+            );
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            assert_eq!(session.frame_cache_pressure().used, 32);
+            drain(&mut session);
+
+            // Back to frame 0 through the resident hit, then the accept: the
+            // masked reinsert no longer fits beside frame 1, which evicts.
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&mask)),
+                Ok(1)
+            );
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                16 + mask.heap_bytes() + size_of::<PresentationMask>()
+            );
+            assert!(session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+            assert!(!session.frame_resident(1, epoch, CONTENTS[1], 2, 2));
+            // The displayed frame is still usable and still masked: image pixel
+            // (1,1) draws the overlay maximum, the rest the chain's own 128.
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+        }
+
+        #[test]
+        fn a_mask_growth_past_the_budget_refuses_and_keeps_the_display_usable() {
+            let keys: Vec<FrameKey> = (0..2).map(|instance| key(5, instance)).collect();
+            let (mut session, epoch) = cached_session(&keys);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            apply_grey_window(&mut session);
+            with_budget(&mut session, 32);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            assert_eq!(session.frame_cache_pressure().used, 32);
+            drain(&mut session);
+
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            // The masked value cannot fit any budget that holds the bare
+            // frame: the insert refuses, and the entry that was removed
+            // stays out. The refused insert changes nothing in the map, so
+            // frame 1 keeps its sixteen bytes, and the displayed masked
+            // frame is uncached.
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(session.frame_cache_pressure().used, 16);
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+            assert!(session.frame_resident(1, epoch, CONTENTS[1], 2, 2));
+            // The displayed masked frame is still usable: the raster holds the
+            // accepted mask and the draw writes it.
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+            // A later resident lookup misses instead of restoring an old
+            // unmasked entry.
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(0));
+        }
+
+        #[test]
+        fn a_source_change_before_accept_returns_stale_and_leaves_the_new_frame_unmasked() {
+            let keys: Vec<FrameKey> = (0..2).map(|instance| key(5, instance)).collect();
+            let (mut session, epoch) = cached_session(&keys);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+            drain(&mut session);
+
+            // A source change: the selection moves and the new frame commits.
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            // The old frame's accept is stale: nothing stored, nothing drawn.
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Err(SessionError::Stale)
+            );
+            // The new frame draws unmasked, and a correct accept still works.
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    1,
+                    epoch,
+                    CONTENTS[1],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+        }
+
+        #[test]
+        fn a_wrong_length_mask_refuses_and_the_valid_retry_draws_its_own_mask() {
+            let keys: Vec<FrameKey> = (0..2).map(|instance| key(5, instance)).collect();
+            let (mut session, epoch) = cached_session(&keys);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+            drain(&mut session);
+
+            // Frame N+1 commits: the mask cleared. Its mask's pixel count
+            // disagrees with the committed frame.
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    1,
+                    epoch,
+                    CONTENTS[1],
+                    &mask_wire(&wrong_extent_mask())
+                ),
+                Err(SessionError::Mask),
+                "the wrong-length mask refuses"
+            );
+            // The just-committed frame draws unmasked: the previous mask was
+            // cleared at the commit and the refused bytes were never stored.
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+            // The valid retry draws N+1's own mask, before and after a
+            // settled draw: the accept invalidated, so the settled draw
+            // writes the masked bytes and a further draw leaves them.
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    1,
+                    epoch,
+                    CONTENTS[1],
+                    &mask_wire(&overlay_mask(1))
+                ),
+                Ok(1)
+            );
+            let settled = session
+                .draw_settled_committed()
+                .unwrap_or_else(|error| unreachable!("the settled draw: {error:?}"));
+            assert!(settled.wrote, "the settled draw wrote the retried mask");
+            let frame = session.presented_frame();
+            let after: Vec<u8> = frame
+                .chunks_exact(4)
+                .filter_map(|cell| cell.first())
+                .copied()
+                .collect();
+            assert_eq!(after, [128, 255, 128, 128]);
+        }
+
+        #[test]
+        fn an_omitted_mask_leaves_the_newly_committed_frame_unmasked() {
+            let keys: Vec<FrameKey> = (0..2).map(|instance| key(5, instance)).collect();
+            let (mut session, epoch) = cached_session(&keys);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+
+            // The same displayed frame re-committed with no mask message,
+            // with no scroll in between, clears the mask: the commit is the
+            // clear, D8's refused-accept leaves the new frame unmasked.
+            commit_at(&mut session, 0, epoch, CONTENTS[0] ^ 1, 2, 2, &[40.0; 4]);
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+            // And the mask can still be accepted for the re-committed frame.
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0] ^ 1,
+                    &mask_wire(&overlay_mask(1))
+                ),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 255, 128, 128]);
+
+            // The next frame commits with no mask message at all.
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+        }
+
+        #[test]
+        fn a_three_frame_masked_instance_steps_and_the_resident_return_draws_frame_zero_s_own_mask()
+        {
+            let keys: Vec<FrameKey> = (0..3).map(|instance| key(5, instance)).collect();
+            let (mut session, epoch) = cached_session(&keys);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            // Each frame carries its own mask: frame 0 hides image pixel (1,1)
+            // and frame 1 hides (1,2), so a restored mask that is not the
+            // frame's own draws its 255 in the wrong pixel.
+            for (at, set_bit) in [0_u32, 1, 0].into_iter().enumerate() {
+                let index = u32::try_from(at).unwrap_or(0);
+                if index > 0 {
+                    scroll(&mut session, 1);
+                }
+                let content = CONTENTS.get(at).copied().unwrap_or(0);
+                commit_at(&mut session, index, epoch, content, 2, 2, &[40.0; 4]);
+                assert_eq!(
+                    accept_mask(
+                        &mut session,
+                        index,
+                        epoch,
+                        content,
+                        &mask_wire(&overlay_mask(set_bit))
+                    ),
+                    Ok(1)
+                );
+            }
+            drain(&mut session);
+            assert!(session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+
+            // Step to 1 and back to 0. The return answers from the cache and
+            // draws frame 0's own mask, pixel (1,1), not frame 1's.
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(1, epoch, CONTENTS[1], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 255, 128, 128]);
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+        }
+
+        #[test]
+        fn a_cleared_source_and_a_new_unmasked_frame_keep_no_mask() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+
+            // Clear the selected source: a new stack install. Then load an
+            // unmasked frame. No mask survives.
+            let new_epoch = install_stack(&mut session, &[key(7, 0)]);
+            assert_ne!(new_epoch, epoch);
+            commit_at(&mut session, 0, new_epoch, CONTENTS[3], 2, 2, &[40.0; 4]);
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+            assert!(!session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
+        }
+
+        #[test]
+        fn the_flag_only_accept_toggles_the_draw_without_consuming_a_slot_or_recaching() {
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+            let used = session.frame_cache_pressure().used;
+            drain(&mut session);
+
+            // The toggle, ticket 0: the flag flips, no slot is consumed, no
+            // cached bytes change, and the draw applies the other mask state.
+            assert_eq!(
+                session.accept_presentation_mask(0, 0, false, 0, epoch, CONTENTS[0]),
+                Ok(1)
+            );
+            assert_eq!(session.frame_cache_pressure().used, used);
+            assert_eq!(drain(&mut session).len(), 16, "the ring carries no event");
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+            // And back on, still with no bytes.
+            assert_eq!(
+                session.accept_presentation_mask(0, 0, true, 0, epoch, CONTENTS[0]),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
         }
     }
 

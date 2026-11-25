@@ -40,6 +40,7 @@ const LIFECYCLE = ["remoteWaveformView", "remoteLayoutWaveform", "remoteSendWave
   "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey",
   "assignText", "assignEdge", "paintOverlays", "presentationNotice", "paintScale", "paintEdges", "renderInk", "clearLine",
   "clearImageLines", "syncRefLayer", "hideLineNodes", "mprCell", "countLinkSources", "clearLinkCapSentence",
+  "remotePresentationNotice",
   "chooseWindow", "remoteChooseWindow", "honourOwedDraw"];
 
 interface FakeNode {
@@ -312,7 +313,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   runInContext(scaleSizes.getText(parsed), context);
   for (const node of parsed.statements) {
     if (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name)
-      && ["DRAW", "NAV", "TOOLS", "PROFILES", "REMOTE_MASK_UNAPPLIED"].includes(d.name.text))) runInContext(node.getText(parsed), context);
+      && ["DRAW", "NAV", "TOOLS", "PROFILES"].includes(d.name.text))) runInContext(node.getText(parsed), context);
   }
   for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped", ...names])) {
     const text = functions.get(name);
@@ -793,14 +794,15 @@ describe("local writer isolation while a remote frame owns the cell", () => {
   });
 
   it("clears the corner, scale and edge writers over the remote canvas", () => {
-    const { h, vp } = ownedHarness(["assignText", "assignEdge", "remoteOwns", "paintOverlays", "paintScale", "paintEdges"]);
+    const { h, vp } = ownedHarness(["assignText", "assignEdge", "remoteOwns", "paintOverlays", "paintScale", "paintEdges", "remotePresentationNotice"]);
     h.call("paintOverlays", vp);
     const dom = domOf(vp);
     expect(dom.corners.tl.textContent).toBe("");
     expect(dom.corners.tr.textContent).toBe("");
     expect(dom.corners.bl.textContent).toBe("");
-    // The remote image frame's own notice holds the bottom right corner.
-    expect(dom.corners.br.textContent).toBe("This instance's shutter or overlay is not applied to the remote display.");
+    // The remote image frame's own notice holds the bottom right corner,
+    // and this harness's owner carries no facts token, so it is empty.
+    expect(dom.corners.br.textContent).toBe("");
     expect(dom.corners.tl.hidden && dom.corners.tr.hidden && dom.corners.bl.hidden).toBe(true);
     expect(dom.corners.br.hidden).toBe(false);
     expect(dom.scale.hidden).toBe(true);
@@ -1513,55 +1515,64 @@ describe("single-use facts authority and presentation publication barrier", () =
 // same .overlay.br element and assignText mechanism the drawn frame's
 // refused-mask corner notice uses, with a mask declared or without one.
 // The status line stays F-202's own sentence, by exact equality.
-describe("the unapplied remote shutter or overlay notice", () => {
-  const NOTICE = "This instance's shutter or overlay is not applied to the remote display.";
+describe("the remote frame's presentation notice", () => {
+  const REFUSED = "The overlay and shutter could not be read: mask.";
+  const ABSENT = "The shutter presentation value is absent.";
   const SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
 
-  it("names the gap on the corner notice when the drawn frame's facts carry a shutter", async () => {
-    const run = await published({
-      fixtureFacts: { presentation: { overlayBits: 0, shutter: "applied" } }
-    });
-    expect(domOf(run.vp).corners.br.textContent).toBe(NOTICE);
+  it("shows no notice when the drawn frame's mask applied with nothing wrong", async () => {
+    const run = await published({ fixtureFacts: { presentation: "none" } });
+    expect(domOf(run.vp).corners.br.textContent).toBe("");
+    expect(run.h.state.textContent).toBe(SHOWN);
+  });
+
+  it("names a refused mask on the corner notice", async () => {
+    const run = await published({ fixtureFacts: { presentation: "refused-mask" } });
+    expect(domOf(run.vp).corners.br.textContent).toBe(REFUSED);
     expect(domOf(run.vp).corners.br.hidden).toBe(false);
     expect(run.h.state.textContent).toBe(SHOWN);
   });
 
-  it("names the gap on the corner notice when the drawn frame's facts carry no mask at all", async () => {
+  it("names the absent shutter presentation value on the corner notice", async () => {
+    const run = await published({ fixtureFacts: { presentation: "absent-value" } });
+    expect(domOf(run.vp).corners.br.textContent).toBe(ABSENT);
+    expect(domOf(run.vp).corners.br.hidden).toBe(false);
+    expect(run.h.state.textContent).toBe(SHOWN);
+  });
+
+  it("shows no notice when the facts carry no token at all", async () => {
     const run = await published({});
-    expect(domOf(run.vp).corners.br.textContent).toBe(NOTICE);
-    expect(domOf(run.vp).corners.br.hidden).toBe(false);
-    expect(run.h.state.textContent).toBe(SHOWN);
-  });
-
-  it("names the gap for an overlay plane without a shutter", async () => {
-    const run = await published({
-      fixtureFacts: { presentation: { overlayBits: 12, shutter: "none" } }
-    });
-    expect(domOf(run.vp).corners.br.textContent).toBe(NOTICE);
-    expect(domOf(run.vp).corners.br.hidden).toBe(false);
-    expect(run.h.state.textContent).toBe(SHOWN);
+    expect(domOf(run.vp).corners.br.textContent).toBe("");
   });
 
   it("clears the notice when the cell returns to local", async () => {
-    const run = await published({});
-    expect(domOf(run.vp).corners.br.textContent).toBe(NOTICE);
+    const run = await published({ fixtureFacts: { presentation: "refused-mask" } });
+    expect(domOf(run.vp).corners.br.textContent).toBe(REFUSED);
     run.h.call("remoteRelease");
     expect(run.vp.remoteDisplayed).toBe(false);
     // The local corner writer owns the corner again, so the released text
     // is whatever the local image's own corner line says, never the notice.
-    expect(domOf(run.vp).corners.br.textContent).not.toContain(NOTICE);
+    expect(domOf(run.vp).corners.br.textContent).not.toBe(REFUSED);
     expect(domOf(run.vp).corners.br.hidden).toBe(false);
     expect(run.h.state.textContent).toBe("The DICOMweb panel is idle.");
   });
 
-  it("restates the notice on the corner notice and sets no status line when the overlay toggle is pressed", async () => {
-    const run = await published({});
+  it("queues the flag-only mask batch and repaints the corner when the overlay toggle is pressed", async () => {
+    const run = await published({ fixtureFacts: { presentation: "refused-mask" } });
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
     run.h.context.showPresentationMask = true;
-    run.h.state.textContent = SHOWN;
     click(run, "toggle-overlays");
     expect(run.h.context.showPresentationMask).toBe(false);
+    for (const callback of run.h.raf.splice(0)) callback();
+    // The flag-only form: an empty command buffer with the mask flag
+    // beside it, on the frame the owner shows, and no status line.
+    const batch = lastRemoteMessage(run.pair.render, "commands") as Record<string, unknown>;
+    expect(batch.mask).toBe(0);
+    expect((batch.buffer as ArrayBuffer).byteLength).toBe(0);
+    expect(batch.frame).toBe(owner.frame);
     expect(run.h.state.textContent).toBe(SHOWN);
-    expect(domOf(run.vp).corners.br.textContent).toBe(NOTICE);
+    // The corner repaints from the facts' own token, not from the toggle.
+    expect(domOf(run.vp).corners.br.textContent).toBe(REFUSED);
   });
 });
 

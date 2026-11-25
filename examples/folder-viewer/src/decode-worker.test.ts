@@ -54,6 +54,8 @@ const SLOT_PTR = 1024;
 const SAMPLE_PTR = 4096;
 const FACTS_PTR = 8192;
 const ASPECT_PTR = 12288;
+// F-247. The mask wire's fixture address, inside the 64 KiB test memory.
+const MASK_PTR = 16384;
 const ASPECT = { rowStep: 2, columnStep: 1, source: 2, status: 0, sourceFrame: 0, duplicates: 1 };
 const PANIC_PTR = 16384;
 const MEMORY_BYTES = 65536;
@@ -97,6 +99,7 @@ const EXPECTED_FACTS = {
   content: 0x0102030405060708n,
   series: 0x1122334455667788n,
   parseCount: 1,
+  presentation: "none",
 };
 
 interface WorkerRealm {
@@ -136,6 +139,8 @@ interface GlueConfig {
   aspectLength?: number;
   aspectPointer?: number;
   aspectRead?: (frame: number, memory: { buffer: ArrayBuffer }) => void;
+  /** F-247. The mask wire bytes the fake decode writes at MASK_PTR. */
+  maskBytes?: Uint8Array;
 }
 
 interface GlueFixture {
@@ -271,6 +276,7 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
         if (frame >= FRAMES) throw "frame";
         write(FACTS_PTR, config.factsRecord ?? factsRecordBytes());
         write(SAMPLE_PTR, config.sampleBytes ?? sampleBytes());
+        if (config.maskBytes !== undefined) write(MASK_PTR, config.maskBytes);
         return config.sampleLen ?? SAMPLE_LEN;
       }),
     sample_ptr: () => {
@@ -289,6 +295,18 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
     facts_ptr: () => {
       calls.push("facts_ptr");
       return FACTS_PTR;
+    },
+    // F-247. The mask wire's pointer and length. The default fixture's
+    // frames carry no mask, so the length is 0 and the copy-out is skipped;
+    // a mask config writes the wire bytes at MASK_PTR and names their
+    // length.
+    mask_ptr: () => {
+      calls.push("mask_ptr");
+      return MASK_PTR;
+    },
+    mask_len: () => {
+      calls.push("mask_len");
+      return config.maskBytes?.byteLength ?? 0;
     },
   };
   if (config.withProbeTrigger === true) {
@@ -468,16 +486,22 @@ describe("the decode worker's staged decode path", () => {
       "decode_staged:0",
       "sample_ptr",
       "facts_ptr",
+      "mask_ptr",
+      "mask_len",
       "display_aspect_staged:0",
       "display_aspect_ptr",
       "decode_staged:1",
       "sample_ptr",
       "facts_ptr",
+      "mask_ptr",
+      "mask_len",
       "display_aspect_staged:1",
       "display_aspect_ptr",
       "decode_staged:2",
       "sample_ptr",
       "facts_ptr",
+      "mask_ptr",
+      "mask_len",
       "display_aspect_staged:2",
       "display_aspect_ptr",
     ]);
@@ -516,10 +540,28 @@ describe("the decode worker's staged decode path", () => {
       content: 0x0102030405060708n,
       series: 0x1122334455667788n,
       parseCount: 1,
+      presentation: "none",
     });
     const facts = reply.facts as { content: bigint; series: bigint };
     expect(typeof facts.content).toBe("bigint");
     expect(typeof facts.series).toBe("bigint");
+  });
+
+  it("maps the presentation notice code to the plain facts token, F-247", async () => {
+    // Code 1 is the absent shutter display value, C.7.6.11's undefined
+    // case, and the facts object carries it as the plain token string.
+    const absent = makeGlue({ factsRecord: factsRecordBytes({ reserved: 1 }) });
+    const absentRealm = await bootStaged(absent);
+    send(absentRealm.realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
+    const absentReply = await waitReply(2, "facts");
+    expect((absentReply.facts as { presentation: string }).presentation).toBe("absent-value");
+
+    // Code 8 is a reader refusal the known tokens do not name.
+    const refused = makeGlue({ factsRecord: factsRecordBytes({ reserved: 8 }) });
+    const refusedRealm = await bootStaged(refused);
+    send(refusedRealm.realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
+    const refusedReply = await waitReply(2, "facts");
+    expect((refusedReply.facts as { presentation: string }).presentation).toBe("refused-mask");
   });
 
   it("sends the exact section 24 frame message on the port and no buffer to the page", async () => {
@@ -548,6 +590,43 @@ describe("the decode worker's staged decode path", () => {
       expect(containsBuffer(entry.message)).toBe(false);
       expect(entry.transfer).toBeUndefined();
     }
+  });
+
+  it("carries the frame's mask on the frame message and omits it when the length is 0, F-247", async () => {
+    // A masked frame: the wire bytes the fake decode writes at MASK_PTR,
+    // the 46-byte AC12 shape, a 44-byte header then one two-byte plane.
+    const wire = new Uint8Array(46);
+    new DataView(wire.buffer).setUint32(0, 4, true);
+    new DataView(wire.buffer).setUint32(4, 4, true);
+    new DataView(wire.buffer).setUint32(8, 1, true);
+    wire[44] = 0x01;
+    const masked = makeGlue({ maskBytes: wire });
+    const maskedBoot = await bootStaged(masked);
+    send(maskedBoot.realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
+    await waitReply(2, "facts");
+    const framePost = maskedBoot.portCalls[0];
+    const mask = framePost!.message.mask as ArrayBuffer | undefined;
+    expect(mask).toBeInstanceOf(ArrayBuffer);
+    expect(mask!.byteLength).toBe(46);
+    expect(new Uint8Array(mask!)).toEqual(wire);
+    // The mask buffer joins the transfer list beside the frame buffer.
+    const transfer = framePost!.transfer as ArrayBuffer[];
+    expect(transfer).toHaveLength(2);
+    expect(transfer[1]).toBe(mask);
+    // The facts object carries the notice token and never the mask.
+    const factsReply = maskedBoot.portCalls[1];
+    expect((factsReply!.message.facts as { presentation: string }).presentation).toBe("none");
+    expect(Object.hasOwn(factsReply!.message.facts as object, "mask")).toBe(false);
+
+    // An unmasked frame omits the field whole: no mask key, no extra
+    // transfer entry.
+    const plain = makeGlue();
+    const plainBoot = await bootStaged(plain);
+    send(plainBoot.realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
+    await waitReply(2, "facts");
+    const plainFrame = plainBoot.portCalls[0];
+    expect(Object.hasOwn(plainFrame!.message, "mask")).toBe(false);
+    expect(plainFrame!.transfer).toHaveLength(1);
   });
 
   it("answers a facts request from the kept table with no decode, export or sample copy", async () => {
@@ -705,7 +784,10 @@ describe("the decode worker's refusals", () => {
       { icc: 2, iccKind: 0 },
       { icc: 0, iccKind: 9 },
       { parseCount: 0 },
-      { reserved: 1 },
+      // F-247. The reserved u32 is the presentation notice code now, and
+      // only the closed vocabulary's codes parse. One past the last token
+      // is refused.
+      { reserved: 10 },
     ];
     for (const overrides of broken) {
       const fixture = makeGlue({ factsRecord: factsRecordBytes(overrides) });
