@@ -643,6 +643,34 @@ async function excludedOnlySource(page, url, folder, kind) {
 }
 
 /**
+ * D1: with no request wanted, a shown cell keeps nothing drawn from a cell
+ * that went hidden. Both toggles hold in cell 0, whose cut from cell 1 and
+ * grid lines from cell 1's series draw, then the layout goes to one cell:
+ * setLayout schedules, no request is wanted, so no sweep runs, and the
+ * shown cell's stale nodes would stay drawn. The notes settle beside them.
+ */
+async function oneCellHidesSources(page, url, folder) {
+  await openLocal(page, url, folder, 2, 1, [[0, 1], [1, 2]]);
+  await clickCell(page, 0);
+  await page.locator("#toggle-sliceinter").click();
+  await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
+  await page.locator("#toggle-overlaygrid").click();
+  await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
+  const before = await observe(page, 0);
+  await page.locator("#layout").click();
+  await page.locator('#layout-picker [aria-label="1 by 1"]').click();
+  // The wait is soft: a kept node is problems()' report, not a timeout,
+  // so the row reads what the page actually shows.
+  await page.waitForFunction((cell) => {
+    const cuts = viewports[cell].dom.cutLines;
+    const grids = viewports[cell].dom.gridLines;
+    const kept = (map) => Boolean(map && [...map.values()].some((nodes) => nodes[0].style.display !== "none"));
+    return !kept(cuts) && !kept(grids);
+  }, 0, { timeout: 10000 }).catch(() => {});
+  return { before, after: await observe(page, 0) };
+}
+
+/**
  * N2: turning one toggle off keeps the notice while the cell's other
  * toggle still holds. Both toggles hold in cell 0 beside two parallel
  * axial cells, every further request is held so no reply can rewrite the
@@ -917,6 +945,18 @@ function problems(rows) {
       found.push(`D1: the toggled cell's notice does not name the excluded ${kind} source: ${excludedNote}`);
     }
   }
+  // D1: with no request wanted, a shown cell keeps nothing drawn from a
+  // cell that went hidden, and its notice names nothing stale.
+  const oneCell = rows.oneCellHidesSources;
+  if (oneCell.before.cut !== 1 || oneCell.before.grid < 1) {
+    found.push(`D1: cell 0 held cut ${oneCell.before.cut} and grid ${oneCell.before.grid} before the layout went to one cell, not the drawn cut and grid from cell 1`);
+  }
+  if (oneCell.after.cut !== 0 || oneCell.after.grid !== 0) {
+    found.push(`D1: after the one-cell layout cell 0 keeps cut ${oneCell.after.cut} and grid ${oneCell.after.grid} drawn from the hidden cell 1, not none`);
+  }
+  if (oneCell.after.note === null || (!oneCell.after.note.hidden && oneCell.after.note.words !== "")) {
+    found.push(`D1: after the one-cell layout cell 0's notice does not settle to nothing stale: ${JSON.stringify(oneCell.after.note)}`);
+  }
   // N2: one toggle off keeps the notice while the cell's other toggle
   // still holds, and the notice settles to the remaining toggle's reasons.
   const r11 = rows.toggleOffKeepsNote;
@@ -1055,6 +1095,8 @@ async function main() {
     console.log(`D1: every source excluded, MPR cell 1, cell 0 cut ${rows.excludedMpr.after.cut}, note ${rows.excludedMpr.after.note && !rows.excludedMpr.after.note.hidden ? rows.excludedMpr.after.note.words : "(hidden)"}`);
     rows.excludedRemote = await run((page) => excludedOnlySource(page, localServer.url, folder, "remote"));
     console.log(`D1: every source excluded, remote cell 1, cell 0 cut ${rows.excludedRemote.after.cut}, note ${rows.excludedRemote.after.note && !rows.excludedRemote.after.note.hidden ? rows.excludedRemote.after.note.words : "(hidden)"}`);
+    rows.oneCellHidesSources = await run((page) => oneCellHidesSources(page, localServer.url, folder));
+    console.log(`D1: one cell after cell 0 drew cell 1's cut and grid, cell 0 cut ${rows.oneCellHidesSources.after.cut} grid ${rows.oneCellHidesSources.after.grid}, note ${rows.oneCellHidesSources.after.note && !rows.oneCellHidesSources.after.note.hidden ? rows.oneCellHidesSources.after.note.words : "(hidden)"}`);
     rows.toggleOffKeepsNote = await run((page) => toggleOffKeepsNote(page, localServer.url, folder));
     console.log(`N2: with both toggles the notice reads ${rows.toggleOffKeepsNote.withBoth.note && !rows.toggleOffKeepsNote.withBoth.note.hidden ? rows.toggleOffKeepsNote.withBoth.note.words : "(hidden)"}, held ${rows.toggleOffKeepsNote.held.note && !rows.toggleOffKeepsNote.held.note.hidden ? rows.toggleOffKeepsNote.held.note.words : "(hidden)"}, settled ${rows.toggleOffKeepsNote.settled.note && !rows.toggleOffKeepsNote.settled.note.hidden ? rows.toggleOffKeepsNote.settled.note.words : "(hidden)"}`);
     rows.capClearsWhenUnwanted = await run((page) => capClearsWhenUnwanted(page, localServer.url, folder));

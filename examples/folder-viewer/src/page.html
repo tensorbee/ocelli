@@ -13544,8 +13544,14 @@ function scheduleLink() {
   if (!linkWanted()) {
     // No further request is built here: a layout of one cell, or the last
     // toggle gone off with the reference lines and linked scroll off. The
-    // count sentence yields with the state that wrote it.
+    // count sentence yields with the state that wrote it. No request also
+    // means no sweep over the kept sources, so the shown cells' cut and
+    // grid nodes keyed to sources this layout no longer names would stay
+    // drawn. The line nodes go and the notices settle, as the
+    // empty-request path in sendLink does.
     clearLinkCapSentence();
+    clearLinkGeometry();
+    settleLinkNotes([]);
     return;
   }
   linkState.want = true;
@@ -13833,7 +13839,12 @@ function applyLink(reply, request) {
 // One sentence per pair that draws nothing. A source the page never sends
 // is named for what owns it, and the process's reason word is answered
 // with the sentence for what it refused, in the page's voice, never as the
-// protocol field the reply carried.
+// protocol field the reply carried. The not-coplanar word cannot reach a
+// note today: the process gives it only on a ref answer, because
+// closest_coplanar runs only for the ref purpose, and applyLink records
+// reasons only from cut and grid answers. Its sentence stays, worded as
+// the orientation the process tests, the shown image's normal against the
+// source's, so the map keeps describing every token the reply can carry.
 const LINK_REASON_WORDS = {
   remote: "a remote frame owns it, so no local geometry is computed from it",
   mpr: "an MPR mode draws its plane in the volume worker, so no local geometry is computed from it",
@@ -13841,7 +13852,7 @@ const LINK_REASON_WORDS = {
   "frame-of-reference": "the two series do not share a frame of reference",
   "no-plane": "an image of the pair carries no plane",
   degenerate: "the drawn image's geometry is degenerate, so no line is computed",
-  "not-coplanar": "no image of the series shares the source image's plane",
+  "not-coplanar": "the shown image's plane is not aligned with the source's",
 };
 function linkReasonWords(cell, reason) {
   const words = LINK_REASON_WORDS[reason];

@@ -3185,3 +3185,52 @@ describe("remote ECG unsent resize source retirement",()=>{
     expect(run.h.context.remoteOwner).toBeNull();expect(run.vp.remoteDisplayed).toBe(false);
   });
 });
+
+// F-283 N1. The actual LINK_REASON_WORDS and linkReasonWords, so a deleted
+// key or a changed sentence turns red. The reply tokens are the refused
+// literals link.rs writes (frame-of-reference, no-plane, degenerate) and
+// the words reason_of maps LinkError to (not-coplanar, parallel,
+// degenerate), plus the page's own remote and mpr exclusion reasons. The
+// sentences are written here, not read back from the page, so the test
+// derives from what link.rs refuses and not from the implementation's
+// output.
+describe("F-283 N1 the actual link reason sentences",()=>{
+  const mapStatement=parsed.statements.find((node):node is ts.VariableStatement=>
+    ts.isVariableStatement(node)&&node.declarationList.declarations.some(d=>d.name.getText(parsed)==="LINK_REASON_WORDS"));
+  const context=createContext({Map});
+  runInContext(mapStatement?.getText(parsed)??"",context);
+  runInContext(functions.get("linkReasonWords")!,context);
+  const words=(cell:number,reason:string):string=>
+    runInContext(`linkReasonWords(${cell}, ${JSON.stringify(reason)})`,context) as string;
+  // not-coplanar cannot reach a note today: link.rs gives it only on a ref
+  // answer (closest_coplanar runs only for the ref purpose) and applyLink
+  // records reasons only from cut and grid answers. Its sentence is
+  // asserted anyway, worded as the orientation link.rs tests, so the map
+  // keeps describing every token the reply can carry.
+  const REPLY_REASONS:Array<[string,string]>=[
+    ["frame-of-reference","the two series do not share a frame of reference"],
+    ["no-plane","an image of the pair carries no plane"],
+    ["degenerate","the drawn image's geometry is degenerate, so no line is computed"],
+    ["parallel","the planes are parallel"],
+    ["not-coplanar","the shown image's plane is not aligned with the source's"],
+  ];
+  const PAGE_REASONS:Array<[string,string]>=[
+    ["remote","a remote frame owns it, so no local geometry is computed from it"],
+    ["mpr","an MPR mode draws its plane in the volume worker, so no local geometry is computed from it"],
+  ];
+  it.each(REPLY_REASONS)("answers the reply token %s with its sentence",(token,sentence)=>{
+    expect(words(2,token)).toBe("Cell 2 draws no line: "+sentence+".");
+  });
+  it.each(PAGE_REASONS)("answers the page's own %s exclusion with its sentence",(token,sentence)=>{
+    expect(words(4,token)).toBe("Cell 4 draws no line: "+sentence+".");
+  });
+  it("names an unknown token's cell rather than dropping the reason",()=>{
+    expect(words(3,"some-future-reason")).toBe("Cell 3 draws no line.");
+  });
+  it("carries a sentence for exactly the reply tokens and the page's own two",()=>{
+    // A top-level const is a global lexical binding, not a context
+    // property, so the map is read in the context, not off it.
+    const keys=runInContext("Object.keys(LINK_REASON_WORDS)",context) as string[];
+    expect(keys.sort()).toEqual(["degenerate","frame-of-reference","mpr","no-plane","not-coplanar","parallel","remote"]);
+  });
+});
