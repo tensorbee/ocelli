@@ -502,8 +502,8 @@ export function mipIndex(samples: readonly number[]): number | null {
 
 const TAU = Math.PI * 2;
 
-// The plan's own floor. 5.8.2 never reads a spacing floor, this is the
-// caller-supplied minSpacing argument, 1 client px in the page.
+// The reference's literal arc step, 0.25 rad per sample
+// (SculptorTool.js 229).
 const ARC_STEP_RAD = 0.25;
 
 /**
@@ -544,9 +544,20 @@ function ringSignedArea(points: readonly { x: number; y: number }[]): number {
 }
 
 /**
- * Whether the point sits inside the closed ring, the reference's
- * containsPoint (utilities/math/polyline/containsPoint.js) with closed
- * set, the even-odd ray cast along x.
+ * Whether the point sits inside the closed ring, the even-odd ray cast
+ * along x. This is a stated departure from the reference's
+ * containsPoint call (SculptorTool.js 384-386): there the option
+ * closed is set true, which in containsPoint.js only means the
+ * polyline already repeats its first point, so its last tested edge
+ * stops at length - 2 and the closing edge from the last vertex to
+ * the first is never tested. This test counts every edge of the
+ * closed ring, the closing one included, which is the containment a
+ * closed ring actually has. The departure is measurable: for the
+ * fixture row's third ring the reference's call returns false for the
+ * press at the centre and would push over the far side, shrinking the
+ * region, where counting the closing edge calls that press internal
+ * and the push grows it, the reading the row's third case requires
+ * and the better answer for a press inside the contour.
  */
 function ringContains(
   points: readonly { x: number; y: number }[],
@@ -636,7 +647,10 @@ function walkIntersections(
     }
     result.push({
       isEnter: inCursor,
-      index: i % length,
+      // The unwrapped walk index, length at the wrap, the reference's
+      // own record (SculptorTool.js 204). The selection sort and the
+      // merge test read it raw, so a wrap entry must sort last.
+      index: i,
       angle: Math.atan2((previous.y + point.y) / 2 - y, (previous.x + point.x) / 2 - x),
     });
   }
@@ -764,7 +778,8 @@ function pairSelections(
  * when the entry and exit angles are equal, count 0, where the
  * reference's step division is 0 / 0 and this plan's push is a no-op.
  * A zero-length entry to exit span pushes no samples, the reference's
- * isEqual guard at 217-219.
+ * isEqual guard at 217-219, whose isEqual tolerance is 1e-5, so the
+ * guard here is the same tolerance and not exact equality.
  */
 function pushArcSamples(
   dest: { x: number; y: number }[],
@@ -781,7 +796,9 @@ function pushArcSamples(
   if (p0 === undefined || p1 === undefined) {
     return true;
   }
-  if (p0.x === p1.x && p0.y === p1.y) {
+  // The reference's isEqual guard (SculptorTool.js 217) with isEqual's
+  // 1e-5 tolerance, not exact equality.
+  if (Math.hypot(p1.x - p0.x, p1.y - p0.y) <= 1e-5) {
     return true;
   }
   const a0 = (enter.angle + TAU) % TAU;
@@ -858,11 +875,21 @@ export function sculptApplySelections(
  * Drops any point closer than minSpacing client px to the last kept
  * point, the later point of the pair going and the predecessor kept.
  * This runs on the clockwise working copy before it is reversed back to
- * the note's drawn order. The pass is linear over the indices, the
- * first point has no predecessor in it, and a negative minSpacing drops
- * nothing.
+ * the note's drawn order. minSpacing is this plan's own floor, the
+ * caller-supplied argument, 1 client px in the page: 5.8.2 never reads
+ * a spacing floor, minSpacing reaches only getMaxSpacing
+ * (SculptorTool.js 107) and the uncalled
+ * interpolatePointsWithinMaxSpacing (SculptorTool.js 310-321) whose
+ * stored value is never read, so the reference runs no spacing pass
+ * over the pushed points and never compares the ring's last point
+ * with its first. That uncalled helper's pair walk is the only
+ * adjacent-pair walk in the file and it would wrap through contourIndex
+ * (SculptorTool.js 314, 483-485), but with no caller it decides
+ * nothing, so there is no reference reading for the closing pair to
+ * follow and the pass stays linear over the indices, the first point
+ * having no predecessor in it. A negative minSpacing drops nothing.
  */
-function dropBelowSpacing(
+export function dropBelowSpacing(
   points: readonly { x: number; y: number }[],
   minSpacing: number,
 ): { x: number; y: number }[] {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  dropBelowSpacing,
   eraseNearest,
   markNearGeometry,
   mipIndex,
@@ -1035,6 +1036,161 @@ describe("sculptor push, F-284 slice A2b", () => {
       expectRing(pushed.slice(14, 15), [[-15, 0]]);
       expect(Math.abs(Math.atan2(pushed[17].y, pushed[17].x) - -2.473303)).toBeLessThanOrEqual(1e-4);
     }
+  });
+
+  it("records a wrap crossing with the reference's unwrapped index", () => {
+    // The row's fourth ring rotated to start at (8, 0), so the wrap
+    // crossing, the transition from the last vertex (30, -30) to the
+    // first (8, 0), is an entry. The reference records a crossing's
+    // index as the unwrapped walk index, length at the wrap
+    // (SculptorTool.js 204), and the selection sort
+    // (SculptorTool.js 257) and the merge test
+    // (SculptorTool.js 277) read that raw index, so a wrap entry must
+    // sort last for the two selections to merge in the reference's
+    // walk order. An index taken modulo the ring's length sorts the
+    // wrap entry first, the merged selection then starts its walk at
+    // the wrap's pushRange and the ring comes back in a different
+    // drawn order, so this rotation pins the reference's form.
+    const rotated = [
+      { x: 8, y: 0 },
+      { x: 30, y: 30 },
+      { x: -30, y: 30 },
+      { x: -8, y: 0 },
+      { x: -30, y: -30 },
+      { x: 30, y: -30 },
+    ];
+    // The row's fourth case's 18 points in the order the reference
+    // produces for this rotation, derived from the row's own numbers:
+    // with the wrap entry sorted last the merge joins the selections
+    // into one walk that starts at the first selection's exit's
+    // relIndex 7, so the pushRange from 7 to the entry at 3 first
+    // keeps the corners (30, 30) and (-30, 30), the left arc from the
+    // row's 2.473303 to 3.809882 follows, then pushRange keeps
+    // (-30, -30) and (30, -30), then the right arc from the row's
+    // 5.614896 to 6.951475. Each arc is count 6 on radius 15 about
+    // (0, 0), each sample the reference's divided step
+    // (SculptorTool.js 229-233).
+    const arc = (a0: number, ae: number): { x: number; y: number }[] => {
+      const samples: { x: number; y: number }[] = [];
+      for (let i = 0; i <= 6; i += 1) {
+        const a = (a0 * (6 - i) + i * ae) / 6;
+        samples.push({ x: 15 * Math.cos(a), y: 15 * Math.sin(a) });
+      }
+      return samples;
+    };
+    const pushed = sculptPush(rotated, 0, 0, 15, 1);
+    expectRing(pushed, [
+      [30, 30],
+      [-30, 30],
+      ...arc(2.473303, 3.809882).map((point) => [point.x, point.y] as const),
+      [-30, -30],
+      [30, -30],
+      ...arc(5.614896, 6.951475).map((point) => [point.x, point.y] as const),
+    ]);
+  });
+
+  it("drops a point closer than minSpacing to the last kept point", () => {
+    // The minSpacing drop's seam, exported from sculpt.ts only, not
+    // from index.ts, per the lead ruling on the review's Question 3.
+    // Scope 2's rule: on the clockwise working copy, any point closer
+    // than minSpacing to its predecessor is dropped, the later point
+    // of the pair going and the predecessor kept. The first line
+    // drops (0.5, 0), 0.5 client px from (0, 0) at minSpacing 1. The
+    // second pins "the predecessor kept" as the last kept point, not
+    // the original neighbour: (0.6, 0) goes, and (1.2, 0) is 1.2 from
+    // the last kept (0, 0), so it stays, though it is only 0.6 from
+    // the dropped (0.6, 0).
+    expect(dropBelowSpacing([{ x: 0, y: 0 }, { x: 0.5, y: 0 }, { x: 2, y: 0 }], 1)).toEqual([
+      { x: 0, y: 0 },
+      { x: 2, y: 0 },
+    ]);
+    expect(dropBelowSpacing([{ x: 0, y: 0 }, { x: 0.6, y: 0 }, { x: 1.2, y: 0 }], 1)).toEqual([
+      { x: 0, y: 0 },
+      { x: 1.2, y: 0 },
+    ]);
+  });
+
+  it("drops a vertex the walk left, keeping the row's output verbatim", () => {
+    // The row's first ring with one extra vertex (20, 30.5) after
+    // (20, 30), per the lead ruling on the review's Question 3. The
+    // added vertex is far outside the circle, so the walk, the
+    // crossings and the arc are the row's unchanged, and the expected
+    // output is the row's first case verbatim, 14 points, because the
+    // drop removes (20, 30.5), 0.5 client px from its predecessor
+    // (20, 30) on the clockwise working copy.
+    const pushed = sculptPush(
+      [
+        { x: -20, y: 5 },
+        { x: 0, y: 5 },
+        { x: 20, y: 5 },
+        { x: 20, y: 30 },
+        { x: 20, y: 30.5 },
+        { x: -20, y: 30 },
+      ],
+      0,
+      0,
+      10,
+      1,
+    );
+    expectRing(pushed, [
+      [20, 5],
+      [20, 30],
+      [-20, 30],
+      [-20, 5],
+      [-8.9443, 4.4721],
+      [-7.5857, 6.5159],
+      [-5.7703, 8.1673],
+      [-3.6073, 9.3267],
+      [-1.2271, 9.9244],
+      [1.2271, 9.9244],
+      [3.6073, 9.3267],
+      [5.7703, 8.1673],
+      [7.5857, 6.5159],
+      [8.9443, 4.4721],
+    ]);
+  });
+
+  it("drops on the clockwise working copy before the reversal back", () => {
+    // The row's second ring, the counter-clockwise one, with the same
+    // extra vertex (20, 30.5) after (20, 30). Normalised clockwise,
+    // the working copy holds (20, 30.5) before (20, 30), so the later
+    // point of the pair is (20, 30) and the drop keeps the added
+    // (20, 30.5). In the note's drawn order the pair would run the
+    // other way and (20, 30.5) would go, so asserting the added point
+    // in the output pins the drop running on the clockwise working
+    // copy before the reversal back, the lead ruling's ordering
+    // clause. The rest of the ring is the row's second case, its ten
+    // samples in reverse order ahead of the kept corners.
+    const pushed = sculptPush(
+      [
+        { x: -20, y: 30 },
+        { x: 20, y: 30 },
+        { x: 20, y: 30.5 },
+        { x: 20, y: 5 },
+        { x: 0, y: 5 },
+        { x: -20, y: 5 },
+      ],
+      0,
+      0,
+      10,
+      1,
+    );
+    expectRing(pushed, [
+      [8.9443, 4.4721],
+      [7.5857, 6.5159],
+      [5.7703, 8.1673],
+      [3.6073, 9.3267],
+      [1.2271, 9.9244],
+      [-1.2271, 9.9244],
+      [-3.6073, 9.3267],
+      [-5.7703, 8.1673],
+      [-7.5857, 6.5159],
+      [-8.9443, 4.4721],
+      [-20, 5],
+      [-20, 30],
+      [20, 30.5],
+      [20, 5],
+    ]);
   });
 
   it("returns the ring unchanged when the entry and exit angles are equal", () => {

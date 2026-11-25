@@ -236,7 +236,13 @@ export {
 
 export { cropDrag, cropPlanes } from "./crop.js";
 
-export { eraseNearest, markNearGeometry, mipIndex, sculptVertex } from "./sculpt.js";
+export {
+  eraseNearest,
+  markNearGeometry,
+  mipIndex,
+  sculptPush,
+  sculptVertex,
+} from "./sculpt.js";
 export type { MarkNearKind } from "./sculpt.js";
 
 export { contentTree, provenanceItems } from "./sr.js";
