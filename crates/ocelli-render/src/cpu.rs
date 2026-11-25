@@ -313,9 +313,9 @@ impl CpuRaster {
     /// Reserve colour scratch for one source grid.
     ///
     /// The draw does not call this. A source larger than the last reservation
-    /// is refused until the caller reserves it again. Under Linear this grows
-    /// the colour scratch and the one display plane the masked Stops
-    /// monochrome draw reads, `pixels` floats: the coordinator ruling on
+    /// is refused until the caller reserves it again. This grows the colour
+    /// scratch in either mode, and under Linear the one display plane the
+    /// masked Stops monochrome draw reads, `pixels` floats: the coordinator ruling on
     /// F-246 slice B removed the three-plane buffer the old plane path
     /// reserved, and every other linear draw samples per corner through the
     /// chain or the prepared colour scratch and reads no plane at all,
@@ -994,7 +994,8 @@ impl CpuRaster {
     /// display floats were reserved, this draw needs `pixels`, so it now
     /// draws where the old tail refused with one to three pixel counts of
     /// display scratch. The drawn pixels are the ones the old tail would
-    /// have drawn, so the relaxation is pixels only, not behaviour.
+    /// have drawn, so the pixels are unchanged and only the `Extent` refusal
+    /// is narrower.
     fn write_mono_linear_colour_domain(
         &mut self,
         presentation: &Presentation,

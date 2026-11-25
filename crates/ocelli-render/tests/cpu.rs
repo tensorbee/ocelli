@@ -801,7 +801,7 @@ fn the_linear_rgb_blend_reads_each_channel_and_the_mask_bytes_per_plane() {
 
 #[test]
 fn the_masked_stops_linear_path_blends_the_mask_bytes_after_the_colormap() {
-    // The masked Stops linear tail's own row. PS3.3 C.11.2.1.2's LINEAR_EXACT
+    // The masked Stops linear tail's own row. PS3.3 C.11.2.1.3.2's LINEAR_EXACT
     // identity window, centre 127.5 width 255, maps each stored sample to its
     // own display value, and the Stops preset table addresses that display
     // value, so texel 0 draws the entry at 0, black, texel 2 the entry at
@@ -1889,7 +1889,7 @@ fn converted_draw_requires_explicit_source_reservation_without_allocating() {
 }
 
 #[test]
-fn converted_idle_still_refuses_unreserved_growth_and_linear_scratch() {
+fn converted_idle_still_refuses_unreserved_growth_and_draws_linear_from_the_colour_scratch() {
     // The coordinator ruling on F-246 slice B, pass 2: the converted route
     // reads no display plane, so the Linear scratch this row pins is the
     // colour scratch alone, and `reserve_source` grows the masked Stops
