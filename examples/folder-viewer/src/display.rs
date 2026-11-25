@@ -21,8 +21,8 @@ use crate::colour::{self, ColourRecipe, ColourUnavailableReason};
 use crate::held::Workspace;
 use crate::preview::{
     DisplayMask, FrameRequest, HeldFrame, MAX_PIXELS, Preview, PreviewError, Recipe,
-    RenderedWindow, decode_held, display_byte, display_mask, finish_preview_with, fit_exact,
-    monochrome_chain, validate_frame_request,
+    RenderedWindow, ShutterState, decode_held, display_byte, display_mask, finish_preview_with,
+    fit_exact, monochrome_chain, validate_frame_request,
 };
 
 /// A display draw one preview request carries, F-246 slice A.
@@ -181,6 +181,19 @@ impl DisplayGrid {
     }
 }
 
+/// The mask outcome one display reply reports, F-246 slice A review pass 3,
+/// D1. A request whose `hide_presentation_mask` is set draws no mask, so it
+/// reports the same defaults `(0, [`ShutterState::None`])` the source-size
+/// path reports for that request, `apply_mask_post_pass`'s hidden arm,
+/// never the outcome of the mask it skipped.
+fn reported_mask_outcome(resolved: &DisplayMask, request: &FrameRequest) -> (u32, ShutterState) {
+    if request.hide_presentation_mask {
+        (0, ShutterState::None)
+    } else {
+        (resolved.bits, resolved.state)
+    }
+}
+
 /// Draw the monochrome display, F-246 slice A.
 ///
 /// The window resolves once through [`monochrome_chain`], the same
@@ -268,7 +281,7 @@ fn monochrome_display(
         false,
         false,
         display.target,
-        (resolved.bits, resolved.state),
+        reported_mask_outcome(&resolved, &request),
     )
 }
 
@@ -424,7 +437,9 @@ pub fn preview_display_frame(
 /// checks the source-size draw makes run here too, on the terms each route
 /// reaches them: [`RasterColor::supported`] resolves once before the window
 /// here, where the source-size draw runs it after [`colour::colour_window`],
-/// so a frame both checks refuse can answer a different name on each route.
+/// so a palette that [`RasterColor::supported`] refuses, drawn with a window
+/// that [`colour::colour_window`] refuses, answers a different name on each
+/// route.
 /// The display-byte predicate runs in [`ColourRows::ensure_row`], on the
 /// rows this draw reads, where the source-size draw checks every band it
 /// unpacks. Bounded one-row bands map through [`colour::map_band`], so
@@ -589,7 +604,7 @@ fn colour_display(
         packed.palette_fallback,
         packed.icc.present(),
         display.target,
-        (resolved.bits, resolved.state),
+        reported_mask_outcome(&resolved, &request),
     )
 }
 

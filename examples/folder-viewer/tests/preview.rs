@@ -9797,6 +9797,32 @@ fn overlay_hit_elements() -> Result<Vec<u8>, String> {
     ]))
 }
 
+/// A 2x1 RGB frame, 8-bit, carrying the AC3 shutter geometry with
+/// presentation `0xFFFF`, PS3.3 C.7.6.11. The shuttered area is outside
+/// columns 2 to 4 and rows 1 to 4, one-based, so on this frame source
+/// pixel (0, 0) alone is hidden and draws the replicated mask byte 255,
+/// 255, 255.
+fn colour_2x1_with_shutter() -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    data.extend(short_le(
+        (0x0008, 0x0016),
+        *b"UI",
+        &ui(b"1.2.840.10008.5.1.4.1.1.7"),
+    )?);
+    data.extend(short_le((0x0028, 0x0002), *b"US", &3_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0006), *b"US", &0_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0004), *b"CS", &text_pad("RGB"))?);
+    data.extend(short_le((0x0028, 0x0010), *b"US", &1_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0011), *b"US", &2_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0100), *b"US", &8_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0101), *b"US", &8_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0102), *b"US", &7_u16.to_le_bytes())?);
+    data.extend(short_le((0x0028, 0x0103), *b"US", &0_u16.to_le_bytes())?);
+    data.extend(shutter_elements(0xFFFF)?);
+    data.extend(long_le((0x7FE0, 0x0010), *b"OB", &[0, 0, 0, 1, 1, 1])?);
+    part10(data)
+}
+
 /// AC3 on the local route. The chain bytes for stored -160, -60, 40, 240
 /// are 0, 64, 128, 255, from HLD 18.3's rows 0.000, 63.910, 127.819 and
 /// 255.000. Column 1 is the only hidden column, because column 1 is below
@@ -10455,6 +10481,104 @@ fn a_display_reply_keeps_the_source_facts_and_the_source_size_reply_stays_plain(
     let (_, nearest_body) = split_http(&nearest)?;
     if nearest_body != [0, 100, 200, 255] {
         return Err(format!("the 2x2 nearest display drew {nearest_body:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_display_reply_reports_the_mask_outcome_the_source_size_reply_reports() -> Result<(), String> {
+    // F-246 slice A review pass 3, D1. PS3.3 C.7.6.11 and C.9.2: a reply
+    // names only the outcome of a mask it actually drew, so when
+    // `X-Ocelli-Overlays: 0` hides the mask both display arms report the
+    // same defaults the source-size path reports for that request, `(0,
+    // none)`, never the outcome of the mask they skipped. The four
+    // fixtures carry an applied shutter, one set overlay bit, a refused
+    // per-frame overlay group and a colour shutter, each with its
+    // spec-derived outcome beside it. Every display reply must equal the
+    // source-size reply's `X-Ocelli-Overlay-Bits` and `X-Ocelli-Shutter`
+    // for the same request, on Nearest and Linear, with the mask shown and
+    // hidden.
+    let addr = viewer_on(8 * 1024 * 1024)?;
+    let fixtures = [
+        (
+            "shutter",
+            mono_signed_4x1("MONOCHROME2", &[shutter_elements(0xFFFF)?])?,
+            ("4", "1"),
+            ("0", "applied"),
+            ("0", "none"),
+        ),
+        (
+            "overlay",
+            mono_4x4_with_overlay()?,
+            ("4", "4"),
+            ("1", "none"),
+            ("0", "none"),
+        ),
+        (
+            "refused",
+            enhanced_with_per_frame_overlay(true)?,
+            ("1", "1"),
+            ("0", "refused-frame-overlay-unsupported"),
+            ("0", "none"),
+        ),
+        (
+            "colour shutter",
+            colour_2x1_with_shutter()?,
+            ("2", "1"),
+            ("0", "applied"),
+            ("0", "none"),
+        ),
+    ];
+    for (name, file, (width, height), shown, hidden) in fixtures {
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| format!("{name}: the file id was missing"))?;
+        for (hide, (want_bits, want_shutter)) in [("1", shown), ("0", hidden)] {
+            let plain = exchange(
+                addr,
+                &preview_id(id, &format!("X-Ocelli-Overlays: {hide}\r\n")),
+            )?;
+            let (plain_head, _) = split_http(&plain)?;
+            for (header_name, want) in [
+                ("X-Ocelli-Overlay-Bits", want_bits),
+                ("X-Ocelli-Shutter", want_shutter),
+            ] {
+                let got = header_line(plain_head, header_name)
+                    .ok_or_else(|| format!("{name}: the source-size reply missed {header_name}"))?;
+                if got != want {
+                    return Err(format!(
+                        "{name}: the source-size reply named {header_name} {got}, not {want}"
+                    ));
+                }
+            }
+            for mode in ["0", "1"] {
+                let extra = format!(
+                    "X-Ocelli-Overlays: {hide}\r\n{}",
+                    display_headers(mode, width, height)
+                );
+                let reply = exchange(addr, &preview_id(id, &extra))?;
+                let (head, _) = split_http(&reply)?;
+                if !head.starts_with("HTTP/1.1 200 ") {
+                    return Err(format!(
+                        "{name}: mode {mode} with overlays {hide} was refused: {}",
+                        head.lines().next().unwrap_or("")
+                    ));
+                }
+                for header_name in ["X-Ocelli-Overlay-Bits", "X-Ocelli-Shutter"] {
+                    let want = header_line(plain_head, header_name).ok_or_else(|| {
+                        format!("{name}: the source-size reply missed {header_name}")
+                    })?;
+                    let got = header_line(head, header_name)
+                        .ok_or_else(|| format!("{name}: the display reply missed {header_name}"))?;
+                    if want != got {
+                        return Err(format!(
+                            "{name}: mode {mode} with overlays {hide} named {header_name} {got}, not the source-size reply's {want}"
+                        ));
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
