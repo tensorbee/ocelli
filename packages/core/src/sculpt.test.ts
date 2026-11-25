@@ -1423,11 +1423,12 @@ describe("sculptor push, F-284 slice A2b", () => {
     // of 13 points with the cursor centre (-2.0352718234062195,
     // -4.847538471221924), radius 12.641392469406128 and minSpacing 1,
     // copied from the review's selfIntInt sweep, chosen so the push's
-    // result is exactly three points. The expected ring is printed from
-    // the reference transcription, rev-284p4/refpush.mjs, the literal
-    // SculptorTool.js 97-309 walk with closed = true, never from the
-    // port, and the transcription is the cited source, the sculptor
-    // push being a UI interaction rule with no PS3.3 object behind it.
+    // result is exactly three points. The expected ring is the
+    // reference's own output for this input, cornerstone3D 5.8.2's
+    // SculptorTool.js 97-309 walk with closed = true transcribed
+    // literally and run by the review, never the port's, and the
+    // reference is the cited source, the sculptor push being a UI
+    // interaction rule with no PS3.3 object behind it.
     const ring = [
       { x: 9, y: 18 },
       { x: 20, y: 3 },
