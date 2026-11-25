@@ -5295,6 +5295,97 @@ fn the_page_counts_its_link_sources_against_the_process_bound() -> Result<(), St
     Ok(())
 }
 
+#[test]
+fn the_page_sentences_every_reason_token_the_link_process_emits() -> Result<(), String> {
+    // The page answers every reason token the link process can write with a
+    // sentence beside the toggled viewport's notice, and an unmapped token
+    // names itself. A new refused literal or reason_of arm in link.rs
+    // without a page sentence must turn red here, not reach a note unnamed.
+    // Both inventories are read from their sources, never copied: the
+    // tokens from the link source, the keys from the served page. The
+    // page's own remote and mpr exclusion reasons are the only keys the
+    // process does not emit, refused before any request is sent.
+    let response = one_exchange(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let (header, body) = split_http(&response)?;
+    if !header.contains("200") {
+        return Err("the page response was not 200".to_owned());
+    }
+    let page = std::str::from_utf8(body).map_err(|_| "the page is not utf-8".to_owned())?;
+    let mark = "const LINK_REASON_WORDS = {";
+    let at = page
+        .find(mark)
+        .ok_or_else(|| "the page declares no LINK_REASON_WORDS".to_owned())?
+        + mark.len();
+    let end = page[at..]
+        .find("\n};")
+        .ok_or_else(|| "LINK_REASON_WORDS does not close".to_owned())?
+        + at;
+    let mut page_keys: Vec<String> = page[at..end]
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(key, _)| key.trim().trim_matches('"').to_owned())
+        .collect();
+    page_keys.sort();
+    page_keys.dedup();
+    if page_keys.is_empty() {
+        return Err("LINK_REASON_WORDS declares no key".to_owned());
+    }
+    let link = include_str!("../src/link.rs");
+    let mut tokens: Vec<String> = Vec::new();
+    let mut rest = link;
+    while let Some(at) = rest.find("refused(\"") {
+        rest = &rest[at + "refused(\"".len()..];
+        let end = rest
+            .find('"')
+            .ok_or_else(|| "a refused literal does not close".to_owned())?;
+        tokens.push(rest[..end].to_owned());
+    }
+    let at = link
+        .find("fn reason_of")
+        .ok_or_else(|| "link.rs has no reason_of".to_owned())?;
+    let body = link[at..]
+        .find("\n}")
+        .map(|end| &link[at..at + end])
+        .ok_or_else(|| "reason_of does not close".to_owned())?;
+    let mut rest = body;
+    while let Some(at) = rest.find("=> \"") {
+        rest = &rest[at + "=> \"".len()..];
+        let end = rest
+            .find('"')
+            .ok_or_else(|| "a reason_of arm does not close".to_owned())?;
+        tokens.push(rest[..end].to_owned());
+    }
+    if tokens.is_empty() {
+        return Err("link.rs emits no reason token".to_owned());
+    }
+    tokens.sort();
+    tokens.dedup();
+    for token in &tokens {
+        if !page_keys.contains(token) {
+            return Err(format!(
+                "the link process can emit {token}, and the page writes it no sentence"
+            ));
+        }
+    }
+    for own in ["mpr", "remote"] {
+        if !page_keys.iter().any(|key| key == own) {
+            return Err(format!("the page writes its own {own} exclusion no sentence"));
+        }
+    }
+    let extra: Vec<&str> = page_keys
+        .iter()
+        .map(String::as_str)
+        .filter(|key| *key != "mpr" && *key != "remote" && !tokens.iter().any(|token| token == key))
+        .collect();
+    if !extra.is_empty() {
+        return Err(format!(
+            "the page sentences tokens the link process cannot emit: {}",
+            extra.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// The text of `function <name>(` up to the first line that is `}`.
 fn function_body<'a>(page: &'a str, name: &str) -> Result<&'a str, String> {
     let at = page

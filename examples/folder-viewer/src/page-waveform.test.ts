@@ -107,6 +107,9 @@ function signalHarness() {
     // F-248. The histogram panel the remote paths invalidate.
     histogram: { generation: 0, timer: 0, issued: null, committed: null, counts: null, span: null },
     histogramRefuseRemote: vi.fn(), scheduleHistogram: vi.fn(),
+    // F-283 D1. The remote ownership change schedules the link, a
+    // collaborator these transitions do not assert on.
+    scheduleLink: vi.fn(),
     // F-249. The Headers sheet's remote branch and the badge the remote paths resync.
     remoteHeaders: null, remoteHeadersSheet: null, remoteHeadersSettle: vi.fn(), remoteHeadersRelease: vi.fn(), remoteHeadersReply: vi.fn(), syncChecksBadge: vi.fn(),
     vp: undefined,

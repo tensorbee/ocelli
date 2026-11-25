@@ -643,14 +643,79 @@ async function excludedOnlySource(page, url, folder, kind) {
 }
 
 /**
+ * D1: a cell that goes remote-displayed through the real UI stops being a
+ * local source, and the link reschedules on its own. Cell 0 holds both
+ * toggles beside the coronal cell 1, whose cut and grid lines draw. Cell 1
+ * is outlined and shows the remote instance through the panel, never by
+ * setting the flag or scheduling here: the stale lines go and cell 0's
+ * notice names the remote exclusion. Show local returns cell 1 to local,
+ * and the cut and grid draw again.
+ */
+async function remoteToggleReschedules(page, url, folder) {
+  await openLocal(page, url, folder, 2, 1, [[0, 1], [1, 2]]);
+  await clickCell(page, 0);
+  await page.locator("#toggle-sliceinter").click();
+  await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
+  await page.locator("#toggle-overlaygrid").click();
+  await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
+  const before = await observe(page, 0);
+  // Cell 1 is outlined, then fetches and displays the remote instance the
+  // F-202 rows use, through the panel's own controls.
+  await clickCell(page, 1);
+  await page.click("#source-dicomweb");
+  await page.locator("#remote-list button", { hasText: REMOTE_STUDY }).click();
+  await page.locator("#remote-list button", { hasText: REMOTE_SERIES }).click();
+  await page.locator("#remote-list button", { hasText: REMOTE_INSTANCE }).click();
+  await page.waitForFunction((expected) => document.getElementById("remote-state").textContent === expected, FETCHED, { timeout: 15000 })
+    .catch(async (error) => {
+      console.error("the remote instance did not fetch:", await page.evaluate(() => ({
+        state: document.getElementById("remote-state").textContent,
+        rows: [...document.querySelectorAll("#remote-list button")].map((button) => button.textContent),
+      })));
+      throw error;
+    });
+  await page.click("#remote-display");
+  await page.waitForFunction((expected) => document.getElementById("remote-state").textContent === expected, SHOWN, { timeout: 15000 })
+    .catch(async (error) => {
+      console.error("the remote frame did not show:", await page.evaluate(() => ({
+        state: document.getElementById("remote-state").textContent,
+        owner: typeof remoteOwner === "undefined" || remoteOwner === null ? null : { intent: remoteOwner.intent, done: remoteOwner.done, dead: remoteOwner.dead },
+        pairs: typeof remotePairs === "undefined" ? [] : [...remotePairs.values()].map((pair) => ({ dead: pair.dead, pending: [...pair.pending.values()].map((entry) => entry.kind) })),
+      })));
+      throw error;
+    });
+  // The wait is soft: a stale line or a missing sentence is problems()'
+  // report, not a timeout, so the row reads what the page actually shows.
+  await page.waitForFunction((cell) => {
+    const vp = viewports[cell];
+    const kept = (map) => Boolean(map && [...map.values()].some((nodes) => nodes[0].style.display !== "none"));
+    const note = vp.dom.linkNote;
+    return !kept(vp.dom.cutLines) && !kept(vp.dom.gridLines)
+      && Boolean(note && !note.hidden && note.textContent.includes("Cell 1") && note.textContent.includes("remote"));
+  }, 0, { timeout: 10000 }).catch(() => {});
+  const during = await observe(page, 0);
+  // Show local returns cell 1 to local through the panel's own button.
+  await page.click("#remote-local");
+  await page.waitForFunction((cell) => {
+    const vp = viewports[cell];
+    const shown = (map) => Boolean(map && [...map.values()].some((nodes) => nodes[0].style.display !== "none"));
+    return shown(vp.dom.cutLines) && shown(vp.dom.gridLines);
+  }, 0, { timeout: 10000 }).catch(() => {});
+  const after = await observe(page, 0);
+  return { before, during, after };
+}
+
+/**
  * D1: with no request wanted, a shown cell keeps nothing drawn from a cell
- * that went hidden. Both toggles hold in cell 0, whose cut from cell 1 and
- * grid lines from cell 1's series draw, then the layout goes to one cell:
- * setLayout schedules, no request is wanted, so no sweep runs, and the
- * shown cell's stale nodes would stay drawn. The notes settle beside them.
+ * that went hidden, and a notice that is showing settles with the lines.
+ * Cell 0 holds both toggles beside the coronal cell 1 and the parallel
+ * axial cell 2, so cell 1's cut and grid draw while cell 2's pairs are
+ * refused by name, then the layout goes to one cell: setLayout schedules,
+ * no request is wanted, so no sweep runs, and the shown cell's stale nodes
+ * would stay drawn. The notices settle beside them.
  */
 async function oneCellHidesSources(page, url, folder) {
-  await openLocal(page, url, folder, 2, 1, [[0, 1], [1, 2]]);
+  await openLocal(page, url, folder, 3, 1, [[0, 1], [1, 2], [2, 3]]);
   await clickCell(page, 0);
   await page.locator("#toggle-sliceinter").click();
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
@@ -945,14 +1010,40 @@ function problems(rows) {
       found.push(`D1: the toggled cell's notice does not name the excluded ${kind} source: ${excludedNote}`);
     }
   }
+  // D1: a cell that goes remote-displayed through the real UI stops being
+  // a local source. The toggled cell's stale cut and grid from the remote
+  // cell's local image go, the notice names the remote exclusion, and Show
+  // local draws them again.
+  const remoteToggle = rows.remoteToggleReschedules;
+  if (remoteToggle.before.cut !== 1 || remoteToggle.before.grid < 1) {
+    found.push(`D1: cell 0 held cut ${remoteToggle.before.cut} and grid ${remoteToggle.before.grid} before cell 1 went remote-displayed, not the drawn cut and grid from cell 1`);
+  }
+  if (remoteToggle.during.cut !== 0 || remoteToggle.during.grid !== 0) {
+    found.push(`D1: after cell 1 went remote-displayed cell 0 keeps cut ${remoteToggle.during.cut} and grid ${remoteToggle.during.grid} drawn from cell 1's local image, not none`);
+  }
+  const remoteToggleNote = noteWords(remoteToggle.during);
+  if (!remoteToggleNote.includes("Cell 1") || !remoteToggleNote.includes("remote")) {
+    found.push(`D1: the toggled cell's notice does not name the remote-owned cell 1 after the real-UI display: ${remoteToggleNote}`);
+  }
+  if (remoteToggle.after.cut !== 1 || remoteToggle.after.grid < 1) {
+    found.push(`D1: after Show local cell 0 holds cut ${remoteToggle.after.cut} and grid ${remoteToggle.after.grid}, not cell 1's cut and grid drawn again`);
+  }
+  if (noteWords(remoteToggle.after) !== "") {
+    found.push(`D1: after Show local cell 0's notice does not settle to nothing: ${noteWords(remoteToggle.after)}`);
+  }
   // D1: with no request wanted, a shown cell keeps nothing drawn from a
-  // cell that went hidden, and its notice names nothing stale.
+  // cell that went hidden, and its notice settles from a showing parallel
+  // reason to nothing stale.
   const oneCell = rows.oneCellHidesSources;
   if (oneCell.before.cut !== 1 || oneCell.before.grid < 1) {
     found.push(`D1: cell 0 held cut ${oneCell.before.cut} and grid ${oneCell.before.grid} before the layout went to one cell, not the drawn cut and grid from cell 1`);
   }
+  const oneCellBeforeNote = noteWords(oneCell.before);
+  if (!oneCellBeforeNote.includes("Cell 2") || !oneCellBeforeNote.includes("parallel")) {
+    found.push(`D1: cell 0's notice before the one-cell layout does not name the parallel cell 2: ${oneCellBeforeNote}`);
+  }
   if (oneCell.after.cut !== 0 || oneCell.after.grid !== 0) {
-    found.push(`D1: after the one-cell layout cell 0 keeps cut ${oneCell.after.cut} and grid ${oneCell.after.grid} drawn from the hidden cell 1, not none`);
+    found.push(`D1: after the one-cell layout cell 0 keeps cut ${oneCell.after.cut} and grid ${oneCell.after.grid} drawn from the hidden cells 1 and 2, not none`);
   }
   if (oneCell.after.note === null || (!oneCell.after.note.hidden && oneCell.after.note.words !== "")) {
     found.push(`D1: after the one-cell layout cell 0's notice does not settle to nothing stale: ${JSON.stringify(oneCell.after.note)}`);
@@ -1095,8 +1186,10 @@ async function main() {
     console.log(`D1: every source excluded, MPR cell 1, cell 0 cut ${rows.excludedMpr.after.cut}, note ${rows.excludedMpr.after.note && !rows.excludedMpr.after.note.hidden ? rows.excludedMpr.after.note.words : "(hidden)"}`);
     rows.excludedRemote = await run((page) => excludedOnlySource(page, localServer.url, folder, "remote"));
     console.log(`D1: every source excluded, remote cell 1, cell 0 cut ${rows.excludedRemote.after.cut}, note ${rows.excludedRemote.after.note && !rows.excludedRemote.after.note.hidden ? rows.excludedRemote.after.note.words : "(hidden)"}`);
+    rows.remoteToggleReschedules = await run((page) => remoteToggleReschedules(page, origin, folder));
+    console.log(`D1: cell 1 remote-displayed through the real UI, cell 0 cut ${rows.remoteToggleReschedules.during.cut} grid ${rows.remoteToggleReschedules.during.grid}, after Show local cut ${rows.remoteToggleReschedules.after.cut} grid ${rows.remoteToggleReschedules.after.grid}`);
     rows.oneCellHidesSources = await run((page) => oneCellHidesSources(page, localServer.url, folder));
-    console.log(`D1: one cell after cell 0 drew cell 1's cut and grid, cell 0 cut ${rows.oneCellHidesSources.after.cut} grid ${rows.oneCellHidesSources.after.grid}, note ${rows.oneCellHidesSources.after.note && !rows.oneCellHidesSources.after.note.hidden ? rows.oneCellHidesSources.after.note.words : "(hidden)"}`);
+    console.log(`D1: one cell after cell 0 drew cell 1's cut and grid beside the parallel cell 2, cell 0 cut ${rows.oneCellHidesSources.after.cut} grid ${rows.oneCellHidesSources.after.grid}, note ${rows.oneCellHidesSources.after.note && !rows.oneCellHidesSources.after.note.hidden ? rows.oneCellHidesSources.after.note.words : "(hidden)"}`);
     rows.toggleOffKeepsNote = await run((page) => toggleOffKeepsNote(page, localServer.url, folder));
     console.log(`N2: with both toggles the notice reads ${rows.toggleOffKeepsNote.withBoth.note && !rows.toggleOffKeepsNote.withBoth.note.hidden ? rows.toggleOffKeepsNote.withBoth.note.words : "(hidden)"}, held ${rows.toggleOffKeepsNote.held.note && !rows.toggleOffKeepsNote.held.note.hidden ? rows.toggleOffKeepsNote.held.note.words : "(hidden)"}, settled ${rows.toggleOffKeepsNote.settled.note && !rows.toggleOffKeepsNote.settled.note.hidden ? rows.toggleOffKeepsNote.settled.note.words : "(hidden)"}`);
     rows.capClearsWhenUnwanted = await run((page) => capClearsWhenUnwanted(page, localServer.url, folder));

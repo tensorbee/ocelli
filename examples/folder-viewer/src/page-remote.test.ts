@@ -3193,7 +3193,10 @@ describe("remote ECG unsent resize source retirement",()=>{
 // degenerate), plus the page's own remote and mpr exclusion reasons. The
 // sentences are written here, not read back from the page, so the test
 // derives from what link.rs refuses and not from the implementation's
-// output.
+// output. An unmapped token names itself in the note, and the Rust pin
+// the_page_sentences_every_reason_token_the_link_process_emits holds the
+// same inventory against link.rs itself, so a new token there without a
+// page sentence goes red before a reply could carry it.
 describe("F-283 N1 the actual link reason sentences",()=>{
   const mapStatement=parsed.statements.find((node):node is ts.VariableStatement=>
     ts.isVariableStatement(node)&&node.declarationList.declarations.some(d=>d.name.getText(parsed)==="LINK_REASON_WORDS"));
@@ -3224,8 +3227,8 @@ describe("F-283 N1 the actual link reason sentences",()=>{
   it.each(PAGE_REASONS)("answers the page's own %s exclusion with its sentence",(token,sentence)=>{
     expect(words(4,token)).toBe("Cell 4 draws no line: "+sentence+".");
   });
-  it("names an unknown token's cell rather than dropping the reason",()=>{
-    expect(words(3,"some-future-reason")).toBe("Cell 3 draws no line.");
+  it("names an unmapped token in the note",()=>{
+    expect(words(3,"some-future-reason")).toBe("Cell 3 draws no line: some-future-reason.");
   });
   it("carries a sentence for exactly the reply tokens and the page's own two",()=>{
     // A top-level const is a global lexical binding, not a context

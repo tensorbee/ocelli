@@ -2260,6 +2260,12 @@ function remoteRelease() {
     paintEdges(vp);
     if (vp.cell === activeCell && currentImage(vp)) showIndex(vp, vp.viewIndex);
   }
+  // F-283 D1. The released cells are local sources again, so the link
+  // state changed: one schedule covers the whole release, and the next
+  // request redraws the pairs the remote exclusion had dropped. An
+  // inactive released cell gets no showIndex, so without this its lines
+  // would stay absent until some other schedule.
+  scheduleLink();
   const active = activeViewport();
   if (active && !remoteOwns(active)) {
     syncControls();
@@ -3971,6 +3977,13 @@ function showRemoteFrame(vp) {
     fitView(vp, { remoteActivation: true, propagate: false });
   }
   vp.remoteDisplayed = true;
+  // F-283 D1. The ownership change is a link-state change: the cell stops
+  // being a local source, so the next request must drop it and name the
+  // exclusion, and the lines the other cells drew from its local image
+  // must go. Only the activation changes ownership, so the republish and
+  // waveform paths that call this with the flag already set do not
+  // reschedule.
+  if (activating) scheduleLink();
   syncChecksBadge();
   // F-248. The remote invalidation: the generation bumps, the settle timer
   // cancels, and the clear-and-refuse step runs, so no local graph is
@@ -13839,7 +13852,9 @@ function applyLink(reply, request) {
 // One sentence per pair that draws nothing. A source the page never sends
 // is named for what owns it, and the process's reason word is answered
 // with the sentence for what it refused, in the page's voice, never as the
-// protocol field the reply carried. The not-coplanar word cannot reach a
+// protocol field the reply carried. A token the map does not know names
+// itself, so a reason the page has not met still says something true
+// beside the notice. The not-coplanar word cannot reach a
 // note today: the process gives it only on a ref answer, because
 // closest_coplanar runs only for the ref purpose, and applyLink records
 // reasons only from cut and grid answers. Its sentence stays, worded as
@@ -13856,7 +13871,7 @@ const LINK_REASON_WORDS = {
 };
 function linkReasonWords(cell, reason) {
   const words = LINK_REASON_WORDS[reason];
-  return "Cell " + cell + " draws no line" + (words ? ": " + words + "." : ".");
+  return "Cell " + cell + " draws no line: " + (words || reason) + ".";
 }
 
 // One sentence per recorded exclusion, the first reason per source cell
