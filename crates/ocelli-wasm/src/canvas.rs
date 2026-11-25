@@ -875,6 +875,30 @@ pub fn publish_cpu_canvas() -> Result<(), String> {
     publish_after(stage_committed, true).map(|_| ())
 }
 
+/// Select the CPU raster's interpolation mode, F-246.
+///
+/// `0` is nearest and `1` is linear. This is the canvas export the render
+/// worker's `commands` envelope drives: the worker applies the packed batch,
+/// calls this, then publishes once through its owned canvas, and no pixel
+/// value crosses to the page. The setter refuses before anything changes, so
+/// a refused mode preserves the mode and every drawn byte, and an identical
+/// repeat invalidates nothing, so the next publication draws nothing.
+///
+/// # Errors
+///
+/// The other canvas exports' string convention: [`RasterError`]'s own
+/// message for a refused mode or an unbound raster, and the busy error when
+/// the session slot is in use.
+#[wasm_bindgen(js_name = setCpuInterpolation)]
+pub fn set_cpu_interpolation(mode: u32) -> Result<(), String> {
+    canvas_is_bound()?;
+    match with_session(|session| session.set_interpolation(mode)) {
+        Some(Ok(())) => Ok(()),
+        Some(Err(error)) => Err(error.to_string()),
+        None => Err("session is busy".to_owned()),
+    }
+}
+
 /// Draw interleaved native RGB when `photometric` is 1.
 ///
 /// Every other code returns unavailable and does not draw, blit or publish.

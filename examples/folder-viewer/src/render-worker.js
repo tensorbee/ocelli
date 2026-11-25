@@ -23,7 +23,8 @@
  *
  *   stage    { kind, id, canvas?, width?, height?, dpr?, port?,
  *              probeAdapter?, decode? }
- *   commands { kind, id, generation, intent, buffer }
+ *   commands { kind, id, generation, intent, buffer,
+ *              interpolation?, interpolationGeneration? }
  *   show     { kind, id, generation, frame }
  *   settle   { kind, id, frame, intent, refine? }
  *   ecg-view { kind, id, generation, intent, frame:0, view, readout, caliper }
@@ -36,6 +37,11 @@
  * when the page prepared the message. The worker checks them against its
  * current source and intent before anything is applied or retired, so an
  * old source's or an older intent's control cannot mutate a newer one.
+ * A batch that also carries F-246's `interpolation` and
+ * `interpolationGeneration`, present or absent together, applies its packed
+ * buffer, calls the raster's interpolation setter and publishes once through
+ * the owned canvas; `publishInterpolationTrial` below owns that trial's
+ * commit and recovery.
  * There is no unowned fallback: a message without its captured ownership is
  * refused. `id` is an arbitrary correlation, never an ownership token, and
  * its numeric order is immaterial.
@@ -206,9 +212,18 @@
  *                                          `intent` is the retained
  *                                          publication's own intent, never
  *                                          a minted one
- *   status { kind, ok: false, code, id? }  a refusal reply, `id` present
+ *   status { kind, ok: false, code, id?, generation?,
+ *            interpolationGeneration?, previousInterpolation? }
+ *                                          a refusal reply, `id` present
  *                                          when the message was well formed
- *                                          enough to correlate
+ *                                          enough to correlate. F-246's
+ *                                          interpolation trial refusals
+ *                                          also carry the current source
+ *                                          generation, the failed trial's
+ *                                          interpolation generation and,
+ *                                          when the trial was terminal and
+ *                                          the worker restored it, the
+ *                                          previous mode
  *   facts  { kind, id, frame, facts, intent, generation, via }
  *                                          via "decode": relayed only after
  *                                          the render commit succeeded, `id`
@@ -366,7 +381,8 @@ const { EVENT_HEADER_BYTES, EVENT_RING_DROPPED_OFFSET } = generatedModule;
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
   stage: ["kind", "id", "canvas", "width", "height", "dpr", "port", "probeAdapter", "decode", "sourceKind"],
-  commands: ["kind", "id", "generation", "intent", "frame", "buffer"],
+  commands: ["kind", "id", "generation", "intent", "frame", "buffer", "interpolation",
+    "interpolationGeneration"],
   show: ["kind", "id", "generation", "frame"],
   settle: ["kind", "id", "frame", "intent", "refine"],
   "ecg-view": ["kind", "id", "generation", "intent", "frame", "view", "readout", "caliper"],
@@ -450,6 +466,16 @@ let pendingBuffer = null;
  * reinstall. Only a newer show, a replacement stage, a release, a trap or
  * a newer publication retires it. */
 let publication = null;
+/** The last interpolation this worker published successfully, with the
+ * envelope generation that carried it, F-246. Null before the first mode
+ * batch publishes, where the raster's own default is nearest. A source
+ * replacement clears it, because the next source's selection belongs to the
+ * page's own first mode batch. */
+let interpolationPublished = null;
+/** The interpolation trial the raster holds but has not published, F-246.
+ * A canvas failure leaves it here, so the next publish retries the same
+ * trial with the same generation; a terminal refusal cancels it. */
+let interpolationTrial = null;
 /** Page-packed batches admitted before the first stack install. The native
  * viewport has no stack yet, so a Scroll's selection cannot take effect
  * while camera and presentation setters can; their exact bytes are
@@ -1040,6 +1066,23 @@ function validateRequest(data) {
       throw invalid("InvalidValue", "commands message buffer is not an ArrayBuffer");
     }
     request.buffer = data.buffer;
+    // F-246. The interpolation trial rides the batch as two optional fields
+    // that are present or absent together, beside the transferred buffer.
+    const hasMode = Object.hasOwn(data, "interpolation");
+    const hasTrial = Object.hasOwn(data, "interpolationGeneration");
+    if (hasMode !== hasTrial) {
+      throw invalid("InvalidValue", "commands interpolation fields are present or absent together");
+    }
+    if (hasMode) {
+      if (data.interpolation !== 0 && data.interpolation !== 1) {
+        throw invalid("InvalidValue", "commands interpolation is not 0 or 1");
+      }
+      request.interpolation = data.interpolation;
+      request.interpolationGeneration = u32IndexOf(
+        data.interpolationGeneration,
+        "commands interpolationGeneration",
+      );
+    }
   } else if (data.kind === "ecg-view") {
     request.generation = u32IndexOf(data.generation, "waveform render generation");
     request.intent = u32IndexOf(data.intent, "waveform intent");
@@ -1174,6 +1217,17 @@ function replyRefusal(id, error) {
   if (id !== null) {
     reply.id = id;
   }
+  // F-246. An interpolation trial's refusal names its interpolation
+  // generation, the current remote source generation and, when the trial was
+  // terminal, the mode the worker restored, so the page restores its
+  // selector only when that failed generation is still current.
+  if (error instanceof Error && Number.isSafeInteger(error.interpolationGeneration)) {
+    reply.interpolationGeneration = error.interpolationGeneration;
+    reply.generation = generation;
+    if (error.previousInterpolation !== undefined) {
+      reply.previousInterpolation = error.previousInterpolation;
+    }
+  }
   post(reply);
 }
 
@@ -1244,6 +1298,8 @@ function dropSource() {
   stackEpoch = 0;
   stackSeries = null;
   stackFrames = 0;
+  interpolationPublished = null;
+  interpolationTrial = null;
 }
 
 /**
@@ -1443,7 +1499,93 @@ async function runCommands(request) {
     applyPackedBatch(request.buffer);
     if (!sourceReady) preStackBatches.push(request.buffer);
   }
+  if (request.interpolation !== undefined) {
+    publishInterpolationTrial(request);
+  }
   replyStatus(request);
+}
+
+/**
+ * Apply one commands envelope's interpolation trial and publish it once, F-246.
+ *
+ * The setter is the trial: it validates the mode against the raster's own
+ * table and refuses transactionally, and it marks the frame dirty only when
+ * the mode changes, so an identical repeat invalidates nothing and the
+ * publish draws nothing and blits nothing. The publish is the one redraw and
+ * blit through the worker's owned canvas, the route the current publication's
+ * kind selects, and it runs only when a publication exists: before the first
+ * shown frame there is nothing to publish and the trial simply commits.
+ * Success commits the trial as the published record, the record a later
+ * refusal restores from. A canvas failure keeps the trial unsettled, so the
+ * next publish retries the same trial with the same generation, and its
+ * refusal names the trial's interpolation generation and the current source
+ * generation but no previous mode, so the page keeps its selector. A raster
+ * refusal, the draw and validation vocabulary the raster's own errors speak,
+ * is terminal: the trial is cancelled, the raster is restored to the
+ * published mode, and the refusal names that mode, so the page restores its
+ * selector only when the failed generation is still current. A newer intent
+ * is never rolled back by an old failure, because the envelope reports the
+ * failed trial's own generation.
+ */
+function publishInterpolationTrial(request) {
+  requireExport("setCpuInterpolation")(request.interpolation);
+  interpolationTrial = {
+    mode: request.interpolation,
+    generation: request.interpolationGeneration,
+  };
+  if (publication !== null) {
+    try {
+      if (publication.facts.kind === 0) {
+        requireExport("publishCpuCanvas")();
+      } else {
+        requireExport("publishCpuColor")(COLOUR_PHOTOMETRIC);
+      }
+    } catch (error) {
+      const terminal = rasterRefusal(error);
+      if (terminal) {
+        cancelInterpolationTrial();
+      }
+      throw interpolationRefusal(error, request, terminal);
+    }
+  }
+  interpolationPublished = interpolationTrial;
+  interpolationTrial = null;
+}
+
+/**
+ * Whether one caught error is the raster's own refusal vocabulary. The
+ * canvas exports surface the draw's RasterError strings verbatim and every
+ * one of them names the cpu raster, while canvas, blit and session-busy
+ * failures never do, so the prefix is the whole classification. A raster
+ * refusal is deterministic, so retrying that trial would refuse again.
+ */
+function rasterRefusal(error) {
+  return typeof error === "string" && error.startsWith("cpu raster ");
+}
+
+/**
+ * Cancel one pending trial: the raster returns to the last published mode
+ * and the trial is never retried. The restore is the setter's own
+ * transaction, so a refused restore leaves the state it refused.
+ */
+function cancelInterpolationTrial() {
+  requireExport("setCpuInterpolation")(interpolationPublished?.mode ?? 0);
+  interpolationTrial = null;
+}
+
+/**
+ * The refusal one interpolation trial reports. It extends the existing error
+ * status, never a successful acknowledgement: the envelope carries the
+ * failed trial's interpolation generation and the current source generation,
+ * and, for a terminal trial, the previous mode the worker restored.
+ */
+function interpolationRefusal(error, request, terminal) {
+  const refusal = error instanceof Error ? error : new Error(String(error));
+  refusal.interpolationGeneration = request.interpolationGeneration;
+  if (terminal) {
+    refusal.previousInterpolation = interpolationPublished?.mode ?? 0;
+  }
+  return refusal;
 }
 
 /**

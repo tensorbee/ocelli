@@ -82,6 +82,7 @@ interface BuiltExports {
     dpr: number,
   ): void;
   previewCpuCanvasResize(cssWidth:number,cssHeight:number,dpr:number):number;
+  setCpuInterpolation(mode:number):void;
   publishCpuCanvas(): void;
   publishCpuInteraction(): void;
   publishCpuColor(photometric: number): void;
@@ -213,6 +214,9 @@ async function loadModule(): Promise<BuiltExports> {
     release_series: glue.release_series,
     request_frame_pressure: glue.request_frame_pressure,
     content_id: glue.content_id,
+    // F-246. The Result<(), String> export throws through the wrapped name,
+    // the canvas convention, and answers a flag pair through the raw one.
+    setCpuInterpolation: glue.setCpuInterpolation,
   } as BuiltExports;
 }
 
@@ -903,12 +907,72 @@ describe("wasm session boundary", () => {
     expect(names).toContain("publishCpuCanvas");
     expect(names).toContain("resizeCpuCanvas");
     expect(names).toContain("previewCpuCanvasResize");
+    expect(names).toContain("setCpuInterpolation");
     const declarations = new TextDecoder().decode(await readFile(GLUE.replace(/\.js$/, ".d.ts")));
     expect(declarations).toContain("export function previewCpuCanvasResize(css_width: number, css_height: number, dpr: number): number;");
+    expect(declarations).toContain("export function setCpuInterpolation(mode: number): void;");
     expect(names).toContain("resolvedTier");
     for (const banned of ["cpu_frame", "stored_samples", "pixels", "getPixels", "readPixels"]) {
       expect(names).not.toContain(banned);
     }
+  });
+
+  it("selects the interpolation through the real setter and republishes only changed pixels", async () => {
+    // F-246 slice B's built-target rows, AC3 and AC9's wasm half, through
+    // the real generated module. PS3.3 C.11.2.1.3.2's identity window over
+    // stored 0, 100, 200 and 255: at canvas 4x4 the pixel (1, 2) samples the
+    // centre-origin coordinate (0.25, 0.75), so nearest reads texel (0, 1),
+    // byte 200, and linear blends the AC2 weights to 166.5625, byte 167. The
+    // identical repeat invalidates nothing and blits nothing, a refused mode
+    // changes nothing, and the valid retry restores the nearest bytes.
+    installCanvasStubs();
+    const wasm = await loadModule();
+    const keys = [{ series: 5n, instance: 0, frame: 0 }];
+    const epoch = writeStack(wasm, keys);
+    const sink = sessionBulkSink(wasm);
+    const canvas = new StubCanvas();
+    wasm.bindCpuCanvas(canvas, 4, 4, 1);
+    expect(
+      submit(
+        wasm,
+        packCommands(1, [
+          { kind: "Fit", width: 4, height: 4, columns: 2, rows: 2 },
+          { kind: "SetWindow", centre: 127.5, width: 255, function: "linear_exact" },
+        ]),
+      ),
+    ).toBe(2);
+    const meta = { series: 5, instance: 0, frame: 0, bytes: 16 };
+    const target = { viewport: 1, columns: 2, rows: 2, generation: 1, stackIndex: 0, stackEpoch: epoch };
+    const samples = new Float32Array([0, 100, 200, 255]);
+    acceptTransferredFrame({ memory: wasm.memory }, sink, samples.buffer, meta, target);
+    const pixelAt = (index: number): number => blittedPixels(canvas)[index * 4] as number;
+
+    wasm.publishCpuCanvas();
+    expect(canvas.recording.blits).toBe(1);
+    expect(pixelAt(2 * 4 + 1)).toBe(200);
+
+    wasm.setCpuInterpolation(1);
+    wasm.publishCpuCanvas();
+    expect(canvas.recording.blits).toBe(2);
+    expect(pixelAt(2 * 4 + 1)).toBe(167);
+
+    // The identical repeat invalidates nothing, so the publish draws nothing
+    // and blits nothing: the same selected mode does not republish.
+    wasm.setCpuInterpolation(1);
+    wasm.publishCpuCanvas();
+    expect(canvas.recording.blits).toBe(2);
+
+    // An unknown mode is refused and preserves the settled frame.
+    expect(() => wasm.setCpuInterpolation(2)).toThrow();
+    wasm.publishCpuCanvas();
+    expect(canvas.recording.blits).toBe(2);
+    expect(pixelAt(2 * 4 + 1)).toBe(167);
+
+    // The valid retry commits nearest again.
+    wasm.setCpuInterpolation(0);
+    wasm.publishCpuCanvas();
+    expect(canvas.recording.blits).toBe(3);
+    expect(pixelAt(2 * 4 + 1)).toBe(200);
   });
 
   it("previews valid/refused/valid actual native extents without session or canvas mutation", async () => {
