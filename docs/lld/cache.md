@@ -1,6 +1,6 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-248, F-275, F-279
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279
 **Last updated:** 2026-11-23
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
@@ -295,6 +295,15 @@ is given at most 16 KiB and only the time left, because a send that keeps
 moving bytes keeps its own socket timeout alive. `GET /held` reports `grey`,
 every grey byte under the cap, and `grey_replies`, the part held by replies
 not yet written.
+
+F-246's display requests are admitted through this same gate by the drawn
+target's byte length, not the source's, and the native process keeps no cache
+of display replies. The only reply identity the page owns today is its
+`cacheKey` over the request inputs. The full display cache key the F-246 plan
+lists under its step 4, source and file and frame, window, preset, invert and
+mask, mode and unrotated target extent, is the page's identity and lands with
+the page slice, plan step 6. Until then a display reply is drawn per request
+and charged like any other grey.
 
 A page that abandons a request closes its connection, which releases its grey
 at once, within a millisecond when measured. A client that keeps a connection

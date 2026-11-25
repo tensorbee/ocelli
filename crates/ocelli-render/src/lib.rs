@@ -105,7 +105,8 @@ pub use colour::{
 pub use contour::{ContourDrawError, ContourView};
 pub use cpu::{
     CpuRaster, RasterColor, RasterError, RasterGrid, RasterQuality, RasterResult,
-    byte_from_channel, colour_bytes_into, converted_rgb_bytes_into, texel_of,
+    byte_from_channel, colour_bytes_into, converted_rgb_bytes_into,
+    stored_colour_is_a_display_byte, texel_of,
 };
 pub use extent::{ExtentError, css_from_device, device_extent};
 pub use fusion::{

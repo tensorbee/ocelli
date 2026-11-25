@@ -75,8 +75,8 @@ struct Request {
     body: Vec<u8>,
     frame: FrameRequest,
     file_id: Option<FileId>,
-    /// The optional F-246 display request, `/preview` only.
-    display: Option<DisplayRequest>,
+    /// The F-246 display headers as they arrived, `/preview` only.
+    display: DisplayHeaders,
     /// `X-Ocelli-Page`, read only by `/file`.
     page: Option<PageToken>,
     /// `X-Ocelli-Points`, read only by `/value`.
@@ -1154,13 +1154,25 @@ fn preview_route(
         );
     }
     if let Some(id) = request.file_id {
-        return preview_held(viewer, id, request.frame, request.display, stream);
+        return preview_held(viewer, id, request.frame, &request.display, stream);
     }
     let body = request.body;
     if !viewer.schedules() {
         // The direct path decodes on the caller, which is the thread that
-        // allocated the body here.
-        let mut reply = match request.display {
+        // allocated the body here. The frame checks run before the display
+        // headers resolve, the same order the held route keeps.
+        if let Err(error) = validate_frame_request(request.frame) {
+            retire_request_body(charge, body);
+            return (error_reply(error), None);
+        }
+        let display = match display_request_from(&request.display) {
+            Ok(display) => display,
+            Err(reply) => {
+                retire_request_body(charge, body);
+                return (reply, None);
+            }
+        };
+        let mut reply = match display {
             Some(display) => {
                 from_display_preview(preview_display_frame(&body, request.frame, display))
             }
@@ -1178,6 +1190,15 @@ fn preview_route(
         retire_request_body(charge, body);
         return (error_reply(error), None);
     }
+    // The display headers resolve after the frame and window checks above,
+    // F-246.
+    let display = match display_request_from(&request.display) {
+        Ok(display) => display,
+        Err(reply) => {
+            retire_request_body(charge, body);
+            return (reply, None);
+        }
+    };
     let home = charge.slot.as_ref().map(BodyPermit::worker);
     let mut live = || stream.is_none_or(peer_open);
     let Some(permit) = viewer.acquire_decode(home, &mut live) else {
@@ -1189,7 +1210,6 @@ fn preview_route(
     let gate = viewer.grey_gate();
     let cache = viewer.cache_handle();
     let frame = request.frame;
-    let display = request.display;
     let body = BodyHome {
         body: Some(body),
         retire: body_retire,
@@ -1728,7 +1748,7 @@ fn preview_held_on_worker(
     viewer: &Viewer,
     id: FileId,
     request: FrameRequest,
-    display: Option<DisplayRequest>,
+    headers: &DisplayHeaders,
     stream: Option<&TcpStream>,
 ) -> (Reply, Option<GreyHome>) {
     if let Err(error) = validate_frame_request(request) {
@@ -1763,6 +1783,12 @@ fn preview_held_on_worker(
             PreviewSource::VideoRequired => {
                 return (error_reply(PreviewError::VideoFrameRequired), None);
             }
+        };
+        // The display headers resolve after the held-file check above, so a
+        // gone file with an unusable target answers 410, F-246.
+        let display = match display_request_from(headers) {
+            Ok(display) => display,
+            Err(reply) => return (reply, None),
         };
         let Some(permit) = viewer.acquire_decode(home, &mut live) else {
             return (busy_reply(), None);
@@ -1983,11 +2009,11 @@ fn preview_held(
     viewer: &Viewer,
     id: FileId,
     request: FrameRequest,
-    display: Option<DisplayRequest>,
+    headers: &DisplayHeaders,
     stream: Option<&TcpStream>,
 ) -> (Reply, Option<GreyHome>) {
     if viewer.schedules() {
-        return preview_held_on_worker(viewer, id, request, display, stream);
+        return preview_held_on_worker(viewer, id, request, headers, stream);
     }
     if let Err(error) = validate_frame_request(request) {
         return (error_reply(error), None);
@@ -1998,6 +2024,20 @@ fn preview_held(
     if let Some(started) = lookup_started {
         note_lookup(started.elapsed().as_micros());
     }
+    // The display headers resolve here, after the held-file lookup could
+    // refuse a gone file and after the frame and window checks above, so a
+    // gone file with an unusable target answers 410 and the page's re-post
+    // recovery runs, F-246.
+    let display = match found {
+        PreviewSource::Gone => return (gone(), None),
+        PreviewSource::VideoRequired => {
+            return (error_reply(PreviewError::VideoFrameRequired), None);
+        }
+        PreviewSource::Hit(_) | PreviewSource::Shared(_) => match display_request_from(headers) {
+            Ok(display) => display,
+            Err(reply) => return (reply, None),
+        },
+    };
     // A free permit serves the request already read, including a client that
     // has finished sending. A thread waits for a permit only while that client
     // is still there, so a closed peer does not keep the connection slot.
@@ -3667,7 +3707,7 @@ fn read_request_charged(
             body: Vec::new(),
             frame: FrameRequest::default(),
             file_id: None,
-            display: None,
+            display: DisplayHeaders::default(),
             page: None,
             points: PointsHeader::Absent,
             shape: None,
@@ -4622,8 +4662,11 @@ struct HeaderParts {
     points: PointsHeader,
     shape: Option<String>,
     region: Option<String>,
-    /// The optional display request, F-246, resolved after the loop.
-    display: Option<DisplayRequest>,
+    /// The F-246 display headers as they arrived, resolved on `/preview`
+    /// only, after that route's own held-file, frame and window checks. The
+    /// way `PointsHeader` is `/value`'s alone, a malformed display set never
+    /// refuses another route.
+    display: DisplayHeaders,
     close: bool,
 }
 
@@ -4758,9 +4801,7 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
     let mut seen_series = false;
     let mut seen_page = false;
     let mut seen_overlays = false;
-    let mut mode = None;
-    let mut display_width = None;
-    let mut display_height = None;
+    let mut display = DisplayHeaders::default();
     let mut page = None;
     let mut shape = None;
     let mut region = None;
@@ -4855,48 +4896,22 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
                 _ => return Err(header_unusable()),
             };
         } else if name.eq_ignore_ascii_case("x-ocelli-interpolation") {
-            if mode.is_some() {
-                return Err(display_request_unusable());
+            if display.mode.is_some() {
+                display.unusable = true;
             }
-            mode = Some(parse_display_number(text)?);
+            display.mode = parse_display_number(text);
         } else if name.eq_ignore_ascii_case("x-ocelli-display-width") {
-            if display_width.is_some() {
-                return Err(display_request_unusable());
+            if display.width.is_some() {
+                display.unusable = true;
             }
-            display_width = Some(parse_display_number(text)?);
+            display.width = parse_display_number(text);
         } else if name.eq_ignore_ascii_case("x-ocelli-display-height") {
-            if display_height.is_some() {
-                return Err(display_request_unusable());
+            if display.height.is_some() {
+                display.unusable = true;
             }
-            display_height = Some(parse_display_number(text)?);
+            display.height = parse_display_number(text);
         }
     }
-    // F-246. The three display headers must occur together, once each.
-    // Unknown modes, partial sets, non-integers and a product that no u32
-    // reply can carry refuse 400 `interpolation`. A target above MAX_PIXELS
-    // refuses `too-large`, also before any allocation.
-    let display = match (mode, display_width, display_height) {
-        (None, None, None) => None,
-        (mode, width, height) => {
-            let (mode, width, height) = match (mode, width, height) {
-                (Some(mode), Some(width), Some(height)) => (mode, width, height),
-                _ => return Err(display_request_unusable()),
-            };
-            match DisplayRequest::new(mode, width, height) {
-                Ok(display) => Some(display),
-                Err(DisplayRequestError::Mode | DisplayRequestError::Extent) => {
-                    return Err(display_request_unusable());
-                }
-                Err(DisplayRequestError::TooLarge) => {
-                    return Err(text_reply(
-                        400,
-                        Some("too-large"),
-                        "the display target is larger than this preview will draw",
-                    ));
-                }
-            }
-        }
-    };
     Ok(HeaderParts {
         method: method.to_owned(),
         path: path.to_owned(),
@@ -4912,10 +4927,62 @@ fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
     })
 }
 
-/// One display header's unsigned integer, F-246. Anything a u32 does not
-/// read, including a negative or non-integer text, refuses the request.
-fn parse_display_number(text: &str) -> Result<u32, Reply> {
-    text.parse::<u32>().map_err(|_| display_request_unusable())
+/// The F-246 display headers as they arrived. They are resolved by
+/// `/preview` only, so a malformed or overlarge set never refuses another
+/// route, the way `PointsHeader` is `/value`'s alone.
+#[derive(Debug, Default)]
+struct DisplayHeaders {
+    mode: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    /// A display header arrived twice or was not a plain count.
+    unusable: bool,
+}
+
+/// Resolve the display headers on `/preview`, F-246. The three headers must
+/// occur together, once each, digits only. Unknown modes, partial sets,
+/// non-integers and a product that no u32 reply can carry refuse 400
+/// `interpolation`. A target above MAX_PIXELS refuses `too-large`, also
+/// before any allocation.
+///
+/// # Errors
+///
+/// [`display_request_unusable`] for an unusable or partial set, and the
+/// `too-large` reply for a target above the preview's pixel cap.
+fn display_request_from(headers: &DisplayHeaders) -> Result<Option<DisplayRequest>, Reply> {
+    if headers.unusable {
+        return Err(display_request_unusable());
+    }
+    let (Some(mode), Some(width), Some(height)) = (headers.mode, headers.width, headers.height)
+    else {
+        if headers.mode.is_none() && headers.width.is_none() && headers.height.is_none() {
+            return Ok(None);
+        }
+        return Err(display_request_unusable());
+    };
+    match DisplayRequest::new(mode, width, height) {
+        Ok(display) => Ok(Some(display)),
+        Err(DisplayRequestError::Mode | DisplayRequestError::Extent) => {
+            Err(display_request_unusable())
+        }
+        Err(DisplayRequestError::TooLarge) => Err(text_reply(
+            400,
+            Some("too-large"),
+            "the display target is larger than this preview will draw",
+        )),
+    }
+}
+
+/// One display header's unsigned integer, F-246. `None` for anything a u32
+/// does not read, including a leading `+` and a non-integer text: the plan's
+/// display request is a positive u32, and the refusal belongs to the route
+/// that resolves the headers.
+fn parse_display_number(text: &str) -> Option<u32> {
+    // Digits only. `parse` alone would also take a leading `+`.
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>().ok()
 }
 
 fn display_request_unusable() -> Reply {
@@ -6008,7 +6075,7 @@ mod tests {
                 body,
                 frame: FrameRequest::default(),
                 file_id: None,
-                display: None,
+                display: DisplayHeaders::default(),
                 page: None,
                 points: PointsHeader::Absent,
                 shape: None,
@@ -6399,7 +6466,7 @@ mod tests {
             body: Vec::new(),
             frame: FrameRequest::default(),
             file_id: None,
-            display: None,
+            display: DisplayHeaders::default(),
             page: None,
             points: PointsHeader::Absent,
             shape: None,
@@ -6763,7 +6830,7 @@ mod tests {
                 body,
                 frame: FrameRequest::default(),
                 file_id: None,
-                display: None,
+                display: DisplayHeaders::default(),
                 page: None,
                 points: PointsHeader::Absent,
                 shape: None,
@@ -6795,7 +6862,13 @@ mod tests {
                 cached.inflight, cached.files, cached.pressure.used
             ));
         }
-        let (preview, _permit) = preview_held(&viewer, id, FrameRequest::default(), None, None);
+        let (preview, _permit) = preview_held(
+            &viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if preview.status != 200 {
             return Err(format!("the preview status was {}", preview.status));
         }
@@ -6901,7 +6974,13 @@ mod tests {
         let id = viewer
             .insert_file(bytes)
             .ok_or("the synthetic slice was not held")?;
-        let (first, _permit) = preview_held(&viewer, id, FrameRequest::default(), None, None);
+        let (first, _permit) = preview_held(
+            &viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if first.status != 200 {
             return Err(format!("the first preview status was {}", first.status));
         }
@@ -6927,7 +7006,13 @@ mod tests {
                 "the grey buffer capacity was {grey} for {pixels} pixels"
             ));
         }
-        let (second, _permit) = preview_held(&viewer, id, FrameRequest::default(), None, None);
+        let (second, _permit) = preview_held(
+            &viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if second.status != 200 {
             return Err(format!("the second preview status was {}", second.status));
         }
@@ -7218,7 +7303,13 @@ mod tests {
         let probe_id = probe
             .insert_file(file_a.clone())
             .ok_or("the probe file was refused")?;
-        let (probe_reply, _) = preview_held(&probe, probe_id, FrameRequest::default(), None, None);
+        let (probe_reply, _) = preview_held(
+            &probe,
+            probe_id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if probe_reply.status != 200 {
             return Err(format!(
                 "the probe preview status was {}",
@@ -7240,7 +7331,13 @@ mod tests {
             cache_bytes: budget,
         });
         let id_a = viewer.insert_file(file_a).ok_or("file A was refused")?;
-        let (first, _) = preview_held(&viewer, id_a, FrameRequest::default(), None, None);
+        let (first, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if first.status != 200 {
             return Err(format!("preview A status was {}", first.status));
         }
@@ -7254,7 +7351,13 @@ mod tests {
         let id_b = viewer.insert_file(file_b).ok_or("file B was refused")?;
         let fresh = preview_frame(&file_b_copy, FrameRequest::default())
             .map_err(|error| format!("a fresh decode of B failed: {error}"))?;
-        let (second, _) = preview_held(&viewer, id_b, FrameRequest::default(), None, None);
+        let (second, _) = preview_held(
+            &viewer,
+            id_b,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if second.status != 200 {
             return Err(format!("preview B status was {}", second.status));
         }
@@ -7263,7 +7366,13 @@ mod tests {
         }
         // The image on screen is still served from the cache. A 410 would
         // make the page re-post the file.
-        let (again, _) = preview_held(&viewer, id_a, FrameRequest::default(), None, None);
+        let (again, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if again.status != 200 {
             return Err(format!(
                 "the frame being read answered {}: the page would re-post",
@@ -7341,7 +7450,13 @@ mod tests {
         let id = viewer
             .insert_file(file)
             .ok_or_else(|| format!("file {name} was refused"))?;
-        let (reply, _) = preview_held(viewer, id, FrameRequest::default(), None, None);
+        let (reply, _) = preview_held(
+            viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if reply.status != 200 {
             return Err(format!("preview {name} status was {}", reply.status));
         }
@@ -7401,7 +7516,13 @@ mod tests {
                  {reused_after} fresh {fresh_after}, so it did not steal X's buffer"
             ));
         }
-        let (again, _) = preview_held(&viewer, id_a, FrameRequest::default(), None, None);
+        let (again, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if again.status != 200 || again.source != Some("held") {
             return Err(format!(
                 "the frame being read answered {} from {:?}",
@@ -7409,7 +7530,13 @@ mod tests {
             ));
         }
         // X's frame left with its buffer, and its bytes had already gone.
-        let (stolen, _) = preview_held(&viewer, id_x, FrameRequest::default(), None, None);
+        let (stolen, _) = preview_held(
+            &viewer,
+            id_x,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if stolen.status != 410 {
             return Err(format!(
                 "frame X answered {} after its buffer was stolen",
@@ -7456,7 +7583,13 @@ mod tests {
                 "held bytes were {used}, not A and a B with a 256-byte unit"
             ));
         }
-        let (again, _) = preview_held(&viewer, id_a, FrameRequest::default(), None, None);
+        let (again, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if again.status != 200 || again.source != Some("held") {
             return Err(format!(
                 "the frame being read answered {} from {:?}",
@@ -7488,7 +7621,13 @@ mod tests {
         let probe_id = probe
             .insert_file(file_a.clone())
             .ok_or("the probe file was refused")?;
-        let (probe_reply, _) = preview_held(&probe, probe_id, FrameRequest::default(), None, None);
+        let (probe_reply, _) = preview_held(
+            &probe,
+            probe_id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if probe_reply.status != 200 {
             return Err(format!(
                 "the probe preview status was {}",
@@ -7505,7 +7644,13 @@ mod tests {
             cache_bytes: budget,
         });
         let id_a = viewer.insert_file(file_a).ok_or("file A was refused")?;
-        let (first, _) = preview_held(&viewer, id_a, FrameRequest::default(), None, None);
+        let (first, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if first.status != 200 {
             return Err(format!("preview A status was {}", first.status));
         }
@@ -7516,11 +7661,23 @@ mod tests {
             }
         };
         let id_b = viewer.insert_file(file_b).ok_or("file B was refused")?;
-        let (second, _) = preview_held(&viewer, id_b, FrameRequest::default(), None, None);
+        let (second, _) = preview_held(
+            &viewer,
+            id_b,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if second.status != 200 {
             return Err(format!("preview B status was {}", second.status));
         }
-        let (again, _) = preview_held(&viewer, id_a, FrameRequest::default(), None, None);
+        let (again, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if again.status != 200 || again.source != Some("held") {
             return Err(format!(
                 "the frame being read answered {} from {:?}",
@@ -7584,7 +7741,13 @@ mod tests {
         let probe_id = probe
             .insert_file(file_a.clone())
             .ok_or("the probe file was refused")?;
-        let (probe_reply, _) = preview_held(&probe, probe_id, FrameRequest::default(), None, None);
+        let (probe_reply, _) = preview_held(
+            &probe,
+            probe_id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if probe_reply.status != 200 {
             return Err(format!(
                 "the probe preview status was {}",
@@ -7608,7 +7771,13 @@ mod tests {
             cache_bytes: budget,
         });
         let id_a = viewer.insert_file(file_a).ok_or("file A was refused")?;
-        let (reply_a, _) = preview_held(&viewer, id_a, FrameRequest::default(), None, None);
+        let (reply_a, _) = preview_held(
+            &viewer,
+            id_a,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if reply_a.status != 200 {
             return Err(format!("preview A status was {}", reply_a.status));
         }
@@ -7621,7 +7790,13 @@ mod tests {
             .ok_or("the evicted buffer was not parked")?;
         let fresh = preview_frame(&file_b, FrameRequest::default())
             .map_err(|error| format!("a fresh decode of B failed: {error}"))?;
-        let (reply_b, _) = preview_held(&viewer, id_b, FrameRequest::default(), None, None);
+        let (reply_b, _) = preview_held(
+            &viewer,
+            id_b,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         if reply_b.status != 200 {
             return Err(format!("preview B status was {}", reply_b.status));
         }
@@ -7737,7 +7912,7 @@ mod tests {
         let id = viewer
             .insert_file(bytes.to_vec())
             .ok_or_else(|| format!("manifest row {row} frame {index} was refused"))?;
-        let (first, _) = preview_held(viewer, id, request, None, None);
+        let (first, _) = preview_held(viewer, id, request, &DisplayHeaders::default(), None);
         if first.status != 200 {
             return Err(format!(
                 "manifest row {row} frame {index} preview status was {}",
@@ -7776,7 +7951,7 @@ mod tests {
             })?
         };
         let reused_before = viewer.buffer_claims().0;
-        let (second, _) = preview_held(viewer, again_id, request, None, None);
+        let (second, _) = preview_held(viewer, again_id, request, &DisplayHeaders::default(), None);
         if second.status != 200 {
             return Err(format!(
                 "manifest row {row} frame {index} recycled preview status was {}",
@@ -10180,7 +10355,13 @@ mod f239_palette_admission {
             cache_bytes: 64 * 1024 * 1024,
         });
         let probeid = probe.insert_file(a.clone()).ok_or("probe post refused")?;
-        let (first, _) = preview_held(&probe, probeid, FrameRequest::default(), None, None);
+        let (first, _) = preview_held(
+            &probe,
+            probeid,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         assert_eq!(first.status, 200);
         let frame = probe.pressure().used;
         let budget = frame
@@ -10192,9 +10373,15 @@ mod f239_palette_admission {
         });
         let aid = viewer.insert_file(a).ok_or("A post refused")?;
         assert_eq!(
-            preview_held(&viewer, aid, FrameRequest::default(), None, None)
-                .0
-                .status,
+            preview_held(
+                &viewer,
+                aid,
+                FrameRequest::default(),
+                &DisplayHeaders::default(),
+                None
+            )
+            .0
+            .status,
             200
         );
         let reading = match viewer.preview_source(aid, 0) {
@@ -10202,9 +10389,21 @@ mod f239_palette_admission {
             _ => return Err("A not held".to_owned()),
         };
         let bid = viewer.insert_file(b).ok_or("B post refused")?;
-        let (second, _) = preview_held(&viewer, bid, FrameRequest::default(), None, None);
+        let (second, _) = preview_held(
+            &viewer,
+            bid,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         assert_eq!(second.status, 200);
-        let (again, _) = preview_held(&viewer, aid, FrameRequest::default(), None, None);
+        let (again, _) = preview_held(
+            &viewer,
+            aid,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         assert_eq!(
             (again.status, again.source),
             (200, Some("held")),
@@ -10232,7 +10431,13 @@ mod f239_palette_admission {
         let id = viewer
             .insert_file(bytes)
             .ok_or("missing-palette file was not held")?;
-        let (first, _) = preview_held(&viewer, id, FrameRequest::default(), None, None);
+        let (first, _) = preview_held(
+            &viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         assert_eq!(
             (first.status, first.error),
             (400, Some("colour-unavailable"))
@@ -10252,7 +10457,13 @@ mod f239_palette_admission {
         )
         .map_err(|error| error.to_string())?;
         assert_eq!(result, json);
-        let (again, _) = preview_held(&viewer, id, FrameRequest::default(), None, None);
+        let (again, _) = preview_held(
+            &viewer,
+            id,
+            FrameRequest::default(),
+            &DisplayHeaders::default(),
+            None,
+        );
         assert_eq!(
             (again.status, again.error),
             (400, Some("colour-unavailable"))

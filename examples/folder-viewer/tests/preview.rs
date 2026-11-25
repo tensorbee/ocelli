@@ -10460,6 +10460,50 @@ fn a_display_reply_keeps_the_source_facts_and_the_source_size_reply_stays_plain(
 }
 
 #[test]
+fn a_cached_frame_still_names_its_source_extent() -> Result<(), String> {
+    // The second display request for the same id is served from the held
+    // frame, not a decode, on the scheduled viewer through the pooled Hit
+    // path and on the direct viewer through the held Hit path. It must still
+    // carry both source headers beside the target headers: a cached reply
+    // without them would let the page take the target extent for the stored
+    // dimensions, the confusion the display geometry contract forbids.
+    for (name, addr) in display_viewers()? {
+        let file = two_by_two([0, 100, 200, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the file id was missing".to_owned())?;
+        let extra = format!("{}{}", ac1_window_headers(), display_headers("1", "1", "1"));
+        for round in 0..2 {
+            let reply = exchange(addr, &preview_id(id, &extra))?;
+            let (head, body) = split_http(&reply)?;
+            if !head.starts_with("HTTP/1.1 200 ") {
+                return Err(format!(
+                    "{name}: round {round} was refused: {}",
+                    head.lines().next().unwrap_or("")
+                ));
+            }
+            for want in [
+                "X-Ocelli-Width: 1",
+                "X-Ocelli-Height: 1",
+                "X-Ocelli-Source-Width: 2",
+                "X-Ocelli-Source-Height: 2",
+                "X-Ocelli-Channels: 1",
+            ] {
+                if !head.contains(want) {
+                    return Err(format!("{name}: round {round} missed {want}: {head}"));
+                }
+            }
+            // PS3.3 C.11.2.1.3.2's identity blend 138.75, byte 139.
+            if body != [139] {
+                return Err(format!("{name}: round {round} drew {body:?}, not 139"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_display_request_follows_the_weights_not_the_axes() -> Result<(), String> {
     // PS3.3 C.11.2.1.3.2 with F-194's weights. Target 4x4, pixel (1, 2):
     // the centre-origin point is (0.25, 0.75), weights 0.1875, 0.0625,
@@ -10551,7 +10595,7 @@ fn a_display_request_refuses_before_it_draws_and_retries_valid() -> Result<(), S
         let (header, _) = split_http(&posted)?;
         let id = header_line(header, "X-Ocelli-File")
             .ok_or_else(|| "the file id was missing".to_owned())?;
-        let refusals: [(&str, &str); 6] = [
+        let refusals: [(&str, &str); 9] = [
             (
                 // An unknown mode.
                 &display_headers("2", "4", "4"),
@@ -10569,6 +10613,30 @@ fn a_display_request_refuses_before_it_draws_and_retries_valid() -> Result<(), S
                     display_headers("1", "4", "4"),
                     "X-Ocelli-Interpolation: 0\r\n"
                 ),
+                "interpolation",
+            ),
+            (
+                // A duplicate width header.
+                &format!(
+                    "{}{}",
+                    display_headers("1", "4", "4"),
+                    "X-Ocelli-Display-Width: 8\r\n"
+                ),
+                "interpolation",
+            ),
+            (
+                // A duplicate height header.
+                &format!(
+                    "{}{}",
+                    display_headers("1", "4", "4"),
+                    "X-Ocelli-Display-Height: 8\r\n"
+                ),
+                "interpolation",
+            ),
+            (
+                // A leading plus is not a digit, so the extent is not the
+                // positive u32 the plan's display request names.
+                &display_headers("1", "+4", "4"),
                 "interpolation",
             ),
             (
@@ -10607,6 +10675,56 @@ fn a_display_request_refuses_before_it_draws_and_retries_valid() -> Result<(), S
         let (head, body) = split_http(&reply)?;
         if !head.starts_with("HTTP/1.1 200 ") || body != [139] {
             return Err(format!("{name}: the valid retry did not draw 139"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_gone_file_with_an_overlarge_display_target_answers_gone() -> Result<(), String> {
+    // The plan's Scope resolves the display request on the preview route,
+    // after the same held-file, frame and window validation. A gone file
+    // with an overlarge display target must therefore answer the held-file
+    // refusal, 410 file-gone, which the page's re-post recovery runs, and
+    // never the target's 400 too-large.
+    for (name, addr) in display_viewers()? {
+        let file = two_by_two([0, 100, 200, 255])?;
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the file id was missing".to_owned())?;
+        let body = id.to_owned();
+        let (forgotten, _) = forget_exchange(addr, "", body.as_bytes())?;
+        if !forgotten.starts_with("HTTP/1.1 200 ") {
+            return Err(format!("{name}: the forget was refused: {forgotten}"));
+        }
+        let extra = format!(
+            "{}{}",
+            ac1_window_headers(),
+            display_headers("1", "8192", "8193")
+        );
+        let reply = exchange(addr, &preview_id(id, &extra))?;
+        let (head, _) = split_http(&reply)?;
+        if !head.starts_with("HTTP/1.1 410 ") || !head.contains("X-Ocelli-Error: file-gone") {
+            return Err(format!(
+                "{name}: the gone file answered {} instead of 410 file-gone",
+                head.lines().next().unwrap_or("")
+            ));
+        }
+        // The same request on a file the process still holds refuses the
+        // target by its own name, so the ordering is the gone check's place
+        // and not a lost refusal.
+        let posted = exchange(addr, &http_post_to("/file", "", &file))?;
+        let (header, _) = split_http(&posted)?;
+        let id = header_line(header, "X-Ocelli-File")
+            .ok_or_else(|| "the second file id was missing".to_owned())?;
+        let reply = exchange(addr, &preview_id(id, &extra))?;
+        let (head, _) = split_http(&reply)?;
+        if !head.starts_with("HTTP/1.1 400 ") || !head.contains("X-Ocelli-Error: too-large") {
+            return Err(format!(
+                "{name}: the held file answered {} instead of 400 too-large",
+                head.lines().next().unwrap_or("")
+            ));
         }
     }
     Ok(())

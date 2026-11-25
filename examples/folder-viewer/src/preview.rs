@@ -386,6 +386,7 @@ impl PreviewError {
             Self::Window => "window",
             Self::Frame => "frame",
             Self::Point => "point",
+            Self::DisplayExtent => "interpolation",
             Self::Calibration => "calibration",
             Self::SelfIntersecting => "self-intersecting",
             Self::Degenerate => "degenerate",
@@ -424,6 +425,12 @@ pub enum PreviewError {
     /// Linear.
     #[error("this display interpolation does not apply to this frame")]
     InterpolationSource,
+    /// A display request's target extent is empty, F-246.
+    /// `DisplayRequest::new` refuses a zero axis first, so only a request
+    /// another path built can reach this. It carries the route's own
+    /// display-request token, `interpolation`.
+    #[error("the display target extent is empty")]
+    DisplayExtent,
     /// The codec registry or the frame decode refused the pixels.
     #[error("the frame could not be decoded")]
     Decode,

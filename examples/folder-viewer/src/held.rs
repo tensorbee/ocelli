@@ -679,7 +679,9 @@ impl Drop for WorkspaceGuard<'_> {
     }
 }
 
-fn workspace_bytes(workspace: &Workspace) -> usize {
+/// The counted capacity of one workspace, in bytes. `pub(crate)` so the
+/// display provider's capacity tests read the same terms the guard charges.
+pub(crate) fn workspace_bytes(workspace: &Workspace) -> usize {
     workspace
         .scratch
         .capacity()

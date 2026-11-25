@@ -1486,7 +1486,12 @@ fn rgb_bytes(rgb: Rgb) -> [u8; 3] {
 /// is the value stage 4 reads, so a 12-bit sample of 4095 is accepted as 255
 /// and an unscaled 4095 is refused. A palette was checked when it was
 /// accepted, and its stored value is an index rather than a sample.
-fn stored_colour_is_a_display_byte(transform: &ColorTransform, stored: &[Stored]) -> bool {
+///
+/// Public so the folder viewer's display draw runs the same admission the
+/// source-size colour draw runs, beside [`byte_from_channel`], the one byte
+/// sink both paths share.
+#[must_use]
+pub fn stored_colour_is_a_display_byte(transform: &ColorTransform, stored: &[Stored]) -> bool {
     if transform.palette().is_some() {
         return true;
     }
