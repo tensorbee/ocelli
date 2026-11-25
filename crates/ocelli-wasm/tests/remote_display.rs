@@ -3,8 +3,11 @@
 //! rows: PS3.3 C.11.2.1.3.2's identity window for AC1 and AC2, and the lead
 //! amendment's replaced fixture under PS3.3 C.11.2.1.2's LINEAR
 //! re-definition. The cross-route rows compare the remote draw's byte with
-//! the native route's own quantizer rule, `blend_points` once and
-//! `display_index` once, over the same synthetic samples.
+//! a test-local restatement of the native consumer's quantizer rule,
+//! `blend_points` once and `display_index` once, over the same synthetic
+//! samples. The folder viewer's display path pins its own byte for that
+//! fixture independently, so the cross-route equality holds through the two
+//! hand-computed rows.
 #![cfg(feature = "render-worker")]
 use ocelli_core::Stored;
 use ocelli_render::{blend_points, display_index};
@@ -102,10 +105,15 @@ fn first_pixel(
     Ok(pixel)
 }
 
-/// The native route's byte for one centre-origin coordinate: the chain's own
-/// display floats blended once through `blend_points` and quantized once
-/// through `display_index`, the rule the local display provider applies.
-fn native_route_byte(
+/// A test-local restatement of the native consumer's quantizer rule for one
+/// centre-origin coordinate: the chain's own display floats blended once
+/// through `blend_points` and quantized once through `display_index`. This
+/// is not the native consumer itself. The folder viewer's display path pins
+/// its own byte for the replaced fixture independently, at
+/// `examples/folder-viewer/src/display.rs`'s window-before-blend row, so the
+/// cross-route equality holds through the two hand-computed rows rather than
+/// through a dependency on that binary crate.
+fn native_rule_byte(
     presentation: &Presentation,
     stored: &[Stored],
     width: u32,
@@ -194,11 +202,14 @@ fn the_setter_refuses_before_it_changes_and_the_valid_retry_commits() -> TestRes
 }
 
 #[test]
-fn the_remote_draw_matches_the_native_route_byte_on_the_replaced_fixture() -> TestResult {
+fn the_remote_draw_matches_the_native_rule_byte_on_the_replaced_fixture() -> TestResult {
     // The lead amendment's replaced fixture, through the remote route, and
     // the cross-route row: the same synthetic instance through the remote
-    // draw and through the native route's own quantizer rule. PS3.3
-    // C.11.2.1.2's LINEAR re-definition turns centre 2.75 width 4 into
+    // draw and through a test-local restatement of the native consumer's
+    // quantizer rule, not through the native consumer itself. The folder
+    // viewer's display path pins its own 120 for this fixture independently,
+    // so the two hand-computed rows carry the cross-route equality.
+    // PS3.3 C.11.2.1.2's LINEAR re-definition turns centre 2.75 width 4 into
     // c' = 2.25 and w' = 3, so stored 0, 3, 2 and 4 read 0, 191.25, 106.25
     // and 255. At target 4x4 pixel (1, 2) the AC2 weights blend the chain
     // floats once to 3825/32 = 119.53125: the remote ramp reads bin 480 and
@@ -221,13 +232,13 @@ fn the_remote_draw_matches_the_native_route_byte_on_the_replaced_fixture() -> Te
         .map_err(|_| "the linear trial was refused")?;
     let remote = first_pixel_at(&mut session, &stored, [2, 2], [4, 4], 2 * 4 + 1)?;
     assert_eq!(remote, [120, 120, 120, 255], "the amendment's ramp byte");
-    let native = native_route_byte(&presentation, &stored, 2, 0.25, 0.75)?;
+    let native = native_rule_byte(&presentation, &stored, 2, 0.25, 0.75)?;
     assert_eq!(
         u32::from(remote[0]),
         u32::from(native),
         "the cross-route row"
     );
-    assert_eq!(native, 120, "the native route's own hand-computed byte");
+    assert_eq!(native, 120, "the native rule's own hand-computed byte");
 
     session
         .set_interpolation(0)
@@ -278,13 +289,15 @@ fn first_pixel_at(
 fn the_remote_rgb_draw_needs_no_display_plane_for_linear() -> TestResult {
     // The ownership row's session half: the RGB draw reserves the colour
     // scratch alone, so a Linear trial on an RGB source draws with no prior
-    // reservation and no full display plane behind it.
+    // reservation and no full display plane behind it. The reservation is
+    // the one allocation, so routing the draw back through the display-plane
+    // reservation is a second allocation and fails the row.
     let mut session = session()?;
-    assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
-    apply(&mut session, KIND_FIT, &fit_payload(2.0, 2.0, 2, 2))?;
+    assert!(session.bind_cpu(4.0, 4.0, 1.0).is_ok());
+    apply(&mut session, KIND_FIT, &fit_payload(4.0, 4.0, 2, 2))?;
     let mut bytes = Vec::new();
     for value in [
-        1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        0.0_f32, 64.0, 160.0, 192.0, 32.0, 96.0, 128.0, 240.0, 16.0, 48.0, 176.0, 208.0,
     ] {
         bytes.extend(value.to_le_bytes());
     }
@@ -301,17 +314,47 @@ fn the_remote_rgb_draw_needs_no_display_plane_for_linear() -> TestResult {
     session
         .set_interpolation(1)
         .map_err(|_| "the linear trial was refused")?;
-    let generation = session.viewport().generation();
+    let before = session.cpu_allocations();
     let stored = session.stored_samples().to_vec();
     let drawn = session
         .draw_cpu_rgb(
             &stored,
             [2, 2],
-            [2, 2],
-            ocelli_render::RasterQuality::Settled { generation },
+            [4, 4],
+            ocelli_render::RasterQuality::Settled {
+                generation: session.viewport().generation(),
+            },
         )
         .map_err(|error| format!("the RGB draw was refused: {error:?}"))?;
     assert!(drawn.wrote, "the RGB linear draw wrote the frame");
+    assert_eq!(
+        session.cpu_allocations(),
+        before + 1,
+        "the draw allocated the colour scratch alone"
+    );
+    // PS3.3 C.7.6.3.1 puts the integer index on the pixel centre, so target
+    // pixel (1, 2)'s centre, css (1.5, 2.5), maps to the centre-origin index
+    // (0.25, 0.75) and blends the four texels with the weights 0.1875,
+    // 0.0625, 0.5625 and 0.1875. The three channels differ at every texel,
+    // (0, 64, 160), (192, 32, 96), (128, 240, 16) and (48, 176, 208), so the
+    // blended channels are r (3*0 + 192 + 9*128 + 3*48) / 16 = 93,
+    // g (3*64 + 32 + 9*240 + 3*176) / 16 = 182 and
+    // b (3*160 + 96 + 9*16 + 3*208) / 16 = 84, all exact in binary32. A
+    // channel swap or a one-channel-for-all-planes read fails a byte.
+    let frame = session.cpu_frame();
+    let index = 2_u32.checked_mul(4).and_then(|row| row.checked_add(1));
+    let start = usize::try_from(index.unwrap_or(u32::MAX))
+        .ok()
+        .and_then(|row| row.checked_mul(4))
+        .ok_or_else(|| "pixel offset".to_owned())?;
+    let pixel = frame
+        .get(start..start + 4)
+        .ok_or_else(|| "the drawn frame is too short".to_owned())?;
+    assert_eq!(
+        pixel,
+        &[93, 182, 84, 255],
+        "the hand-computed per-channel blend"
+    );
     Ok(())
 }
 

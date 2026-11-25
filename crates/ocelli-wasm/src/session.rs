@@ -1451,8 +1451,10 @@ impl Session {
             .ok_or(RasterError::Canvas)
     }
 
-    #[cfg(test)]
-    fn cpu_allocations(&self) -> u32 {
+    /// The CPU raster's allocation counter, the reservation tests' observation
+    /// point. Reading it calls nothing and moves nothing.
+    #[must_use]
+    pub fn cpu_allocations(&self) -> u32 {
         self.cpu.as_ref().map(CpuRaster::allocations).unwrap_or(0)
     }
 

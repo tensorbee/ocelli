@@ -690,7 +690,7 @@ fn the_identity_fixture_substitutes_the_mask_before_the_grey_blend() {
     // mask whose display value is 255. The mask substitutes in the chain's
     // own output space before the blend, so the centre-origin coordinate 0.5
     // blends (255 + 128) / 2 = 191.5, which both consumers read as grey 192:
-    // the ramp's bin 769 rounds 191.7478 up and the single round floors
+    // the ramp's bin 769 rounds 191.6862 up and the single round floors
     // 192.0. The mask value is never colormapped and never user-inverted.
     let mut raster = require_raster(1.0, 1.0, 1.0);
     let mask = PresentationMask::new(
@@ -719,13 +719,94 @@ fn the_identity_fixture_substitutes_the_mask_before_the_grey_blend() {
 }
 
 #[test]
+fn the_linear_rgb_blend_reads_each_channel_and_the_mask_bytes_per_plane() {
+    // PS3.3 C.7.6.3.1 puts the integer index on the pixel centre, so a 2x2
+    // interleaved RGB source fitted into 4x4 css pixels maps target pixel
+    // (1, 2)'s centre, css (1.5, 2.5), to the centre-origin index
+    // (0.25, 0.75): the AC2 corner weights are w00 0.1875, w10 0.0625,
+    // w01 0.5625 and w11 0.1875. The converted-channel window is the
+    // identity bypass, so the stored channels are the display channels.
+    // The four texels carry three distinct channels each,
+    // (0, 64, 160), (192, 32, 96), (128, 240, 16) and (48, 176, 208), so
+    // pixel (1, 2) reads r (3*0 + 192 + 9*128 + 3*48) / 16 = 93,
+    // g (3*64 + 32 + 9*240 + 3*176) / 16 = 182 and
+    // b (3*160 + 96 + 9*16 + 3*208) / 16 = 84, all exact in binary32.
+    // Swapping the green read for the blue one, or reading one scratch
+    // channel for all three planes, fails a byte.
+    let mut raster = require_raster(4.0, 4.0, 1.0);
+    assert!(raster.set_interpolation(1).is_ok());
+    assert!(raster.reserve_rgb_source(2, 2).is_ok());
+    let mut view = View::new();
+    view.fit(4.0, 4.0, 2, 2);
+    let rgb = require_color(PhotometricInterpretation::Rgb, None);
+    let samples = stored(&[
+        0.0, 64.0, 160.0, 192.0, 32.0, 96.0, 128.0, 240.0, 16.0, 48.0, 176.0, 208.0,
+    ]);
+    let mut out = [7_u8; 64];
+    let drawn = raster.raster_color_into(
+        &view,
+        accepted(&rgb),
+        &samples,
+        RasterGrid {
+            source: [2, 2],
+            target: [4, 4],
+        },
+        RasterQuality::Settled {
+            generation: raster.generation(),
+        },
+        &mut out,
+    );
+    assert!(drawn.is_ok());
+    assert_eq!(rgba_at(&out, 2 * 4 + 1), [93, 182, 84, 255]);
+
+    // The mask half, PS3.3 C.9.2's overlay display. One chosen sRGB triple
+    // serves the whole plane, and its linear channels (0.0, 1.0, 0.5) encode
+    // through the landed IEC 61966-2-1 encode: 12.92 * linear below the
+    // 0.0031308 knee and 1.055 * linear^(1/2.4) - 0.055 above it, then the
+    // scale by 255 and the round. Red 0.0 gives 0, green 1.0 gives 255, and
+    // blue 0.5^(1/2.4) = 0.749154, so 0.749154 * 1.055 - 0.055 = 0.735357
+    // and 0.735357 * 255 = 187.516, which rounds to 188. Every texel is
+    // masked, so each corner reads the same triple and the weights, which
+    // sum to one, cancel exactly: 255 * (0.1875 + 0.0625 + 0.5625 +
+    // 0.1875) = 255 and 188 * 1 = 188, both exact in binary32. A mask
+    // substitution that answers channel 0 for every plane, or the red byte
+    // for all three, fails the green or the blue byte.
+    let mask = PresentationMask::new(
+        2,
+        2,
+        Some(vec![0b1111].into_boxed_slice()),
+        None,
+        MaskDisplay::LinearRgb([0.0, 1.0, 0.5]),
+        None,
+    )
+    .unwrap_or_else(|_| unreachable!("a four pixel overlay mask builds"));
+    raster.set_mask(Some(&mask));
+    let mut masked = [7_u8; 64];
+    let masked_draw = raster.raster_color_into(
+        &view,
+        accepted(&rgb),
+        &samples,
+        RasterGrid {
+            source: [2, 2],
+            target: [4, 4],
+        },
+        RasterQuality::Settled {
+            generation: raster.generation(),
+        },
+        &mut masked,
+    );
+    assert!(masked_draw.is_ok());
+    assert_eq!(rgba_at(&masked, 2 * 4 + 1), [0, 255, 188, 255]);
+}
+
+#[test]
 fn the_corrected_invert_control_rounds_through_one_table() {
     // The coordinator correction of 2026-11-24. PS3.3 C.11.2.1.3.2,
     // LINEAR_EXACT centre 100 width 255, stored 100: (100 - 100) / 255 + 0.5
     // = 0.5 and 0.5 * 255 = 127.5, both exact in binary32. The user invert
     // is the chain's own presentation stage, so the remote ramp complements
     // the table entry: the rising entry at coordinate 0.5 is bin 512,
-    // 512 * 255 / 1023 = 127.7478, which rounds to 128, and the inverted
+    // 512 * 255 / 1023 = 127.6246, which rounds to 128, and the inverted
     // entry reads 1 - 512/1023, which rounds to 127. Both remote modes draw
     // through that one table, so the 128-then-invert against invert-then-
     // round order discriminator the correction names is the native preview's.

@@ -1284,6 +1284,8 @@ function disarmRingTimer() {
  * release, always through the guarded export, and never after a trap.
  */
 function dropSource() {
+  const published = interpolationPublished !== null;
+  const trial = interpolationTrial !== null;
   heldWaveform = null;
   waveformTerminal = false;
   if (sourceKind === 0 && sourceReady && cacheAdapter !== null) {
@@ -1300,6 +1302,18 @@ function dropSource() {
   stackFrames = 0;
   interpolationPublished = null;
   interpolationTrial = null;
+  // F-246. The canvas binds exactly once per spawn, so the raster persists
+  // across stages and releases and keeps the previous source's mode while
+  // the records above forget it. The raster only ever leaves Nearest
+  // through this worker's own setter calls, and each of them leaves a
+  // record in one of those two slots, so a record before the drop is the
+  // one signal that the raster holds a mode the next source must not
+  // inherit. Reset it to Nearest, the mode the null record names, before
+  // the next source's first draw. The setter's own transaction makes an
+  // already-Nearest raster a no-op that invalidates nothing.
+  if (canvasBound && (published || trial)) {
+    requireExport("setCpuInterpolation")(0);
+  }
 }
 
 /**
@@ -1625,6 +1639,16 @@ async function runSettle(request) {
     // A colour frame has no interaction publisher: the colour route is the
     // only path, refined or settled.
     requireExport("publishCpuColor")(COLOUR_PHOTOMETRIC);
+  }
+  // F-246. A successful publish is the plan's commit point for the mode it
+  // drew with. A trial left pending by an earlier retryable blit failure
+  // holds the raster's actual mode, so this very publish put that mode's
+  // pixels on the canvas: the published record commits it here, and a
+  // later terminal refusal restores and reports the mode the canvas
+  // actually shows, never the pre-trial one.
+  if (interpolationTrial !== null) {
+    interpolationPublished = interpolationTrial;
+    interpolationTrial = null;
   }
   // The publication authority is retained after publishing: a newer show,
   // a replacement stage or a release retires it, never a successful settle.
