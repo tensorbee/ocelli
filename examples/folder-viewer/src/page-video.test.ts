@@ -365,7 +365,7 @@ describe("mixed tiles, painted labels and failed cine", () => {
   it("asks linked geometry for the painted series and index", () => {
     const f = fixture(), targetImage = { ...f.image, seriesKey: "old" };
     const source = { ...f.owner, cell: 0, paintedImage: f.image }, target = { ...f.owner, cell: 1, viewIndex: 9, paintedImage: targetImage };
-    const p = page(["displayedImage", "linkRequest", "mprCell", "countLinkSources", "syncRefLayer", "hideLineNodes"], { activeCell: 0, activeViewport: () => source, shownViewports: () => [source, target], currentImage: () => ({}),
+    const p = page(["displayedImage", "linkRequest", "mprCell", "countLinkSources", "syncRefLayer", "hideLineNodes"], { status: { dataset: {}, textContent: "" }, activeCell: 0, activeViewport: () => source, shownViewports: () => [source, target], currentImage: () => ({}),
       frameUid: () => "sourceframe", planeToken: () => "plane", seriesByKey: new Map([["old", { images: [targetImage] }]]), FRAME_LIST_CAP: 100, LINK_SOURCES: 100,
       links: { scroll: false }, linkList: () => " old-frame", clearLine: vi.fn() });
     const request = p.call<{ body: string; sent: { image: unknown }[] }>("linkRequest");

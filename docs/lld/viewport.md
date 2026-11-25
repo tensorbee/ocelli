@@ -416,8 +416,8 @@ target's plane stack and its single Frame of Reference once per body and
 checks each source against that one UID, and `answer` computes an index only
 when the target's scroll field holds and the source's purpose is `ref`, so a
 `cut` or `grid` entry always answers a null index. A body over
-`LINK_BODY_CAP`, `LINK_SOURCES * 385 + 9` target lines, is refused from its
-declared length before any of it is read.
+`LINK_BODY_CAP`, `LINK_SOURCES * 385 + 9 * 23724049` bytes, is refused from
+its declared length before any of it is read.
 
 On the page the two toggles are per-viewport state outside `TOOLS`. Slice
 intersection sends one `cut`-marked source line per shown viewport, each

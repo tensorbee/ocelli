@@ -344,6 +344,14 @@
   .tr { top: 8px; right: 10px; text-align: right; }
   .bl { bottom: 8px; left: 10px; }
   .br { bottom: 8px; right: 10px; text-align: right; }
+  /* The link reasons sit beside the corner notices, above the bottom left
+     one, and wrap because a sentence names the cell and its reason. */
+  .link-note {
+    bottom: 30px;
+    left: 10px;
+    max-width: calc(100% - 20px);
+    white-space: pre-wrap;
+  }
   .edge { font-size: 14px; font-weight: 600; }
   .edge.left { left: 10px; top: 50%; transform: translateY(-50%); }
   .edge.right { right: 10px; top: 50%; transform: translateY(-50%); }
@@ -936,6 +944,7 @@
     <div class="overlay tr"></div>
     <div class="overlay bl"></div>
     <div class="overlay br"></div>
+    <p class="overlay link-note" hidden></p>
     <div class="scale" hidden><span class="scale-label"></span><div class="scale-line"></div></div>
     <div class="edge left" hidden></div>
     <div class="edge right" hidden></div>
@@ -13112,6 +13121,7 @@ function ensureViewport(cell) {
         bl: node.querySelector(".overlay.bl"),
         br: node.querySelector(".overlay.br")
       },
+      linkNote: node.querySelector(".link-note"),
       scale: node.querySelector(".scale"),
       scaleLabel: node.querySelector(".scale-label"),
       scaleLine: node.querySelector(".scale-line"),
@@ -13412,14 +13422,22 @@ function setSliceInter(on) {
   if (vp.sliceInter) {
     scheduleLink();
   } else {
-    // This cell's own cut nodes go, and every viewport's cut nodes drawn
-    // from this cell go with them, because the follow-up body no longer
-    // names this cell as a cut source.
+    // This cell's own cut nodes go with the toggle. When no other viewport
+    // still holds the toggle, this cell stops being a cut source for every
+    // other viewport too, and their nodes drawn from this cell go with it
+    // here, because the follow-up request may never come. When another
+    // viewport still holds it, this cell stays a cut source for that one
+    // and the follow-up reply redraws the line, so hiding it here would
+    // only blink it off for one reply.
+    const alone = !shownViewports().some((other) => other !== vp && other.sliceInter);
     clearCutLines(vp);
-    for (const other of viewports) {
-      const nodes = other.dom?.cutLines?.get(vp.cell);
-      if (nodes) hideLineNodes(nodes);
-      syncRefLayer(other);
+    showLinkNote(vp, "");
+    if (alone) {
+      for (const other of viewports) {
+        const nodes = other.dom?.cutLines?.get(vp.cell);
+        if (nodes) hideLineNodes(nodes);
+        syncRefLayer(other);
+      }
     }
     scheduleLink();
   }
@@ -13436,18 +13454,27 @@ function setOverlayGrid(on) {
   if (vp.overlayGrid) {
     scheduleLink();
   } else {
-    // This cell's own grid nodes go, and every viewport's grid nodes drawn
-    // from this cell's series go with them.
+    // This cell's own grid nodes go with the toggle. When no other viewport
+    // still holds the toggle, this cell's series stops being a grid source
+    // for every other viewport too, and their nodes drawn from its images
+    // go with it here, because the follow-up request may never come. When
+    // another viewport still holds it, those images stay grid sources for
+    // that one and the follow-up reply redraws the lines, so hiding them
+    // here would only blink them off for one reply.
+    const alone = !shownViewports().some((other) => other !== vp && other.overlayGrid);
     clearGridLines(vp);
-    const painted = displayedImage(vp);
-    const series = painted ? seriesByKey.get(painted.seriesKey) : null;
-    const images = series ? new Set(series.images) : new Set();
-    for (const other of viewports) {
-      if (!other.dom?.gridLines) continue;
-      for (const [image, nodes] of other.dom.gridLines) {
-        if (images.has(image)) hideLineNodes(nodes);
+    showLinkNote(vp, "");
+    if (alone) {
+      const painted = displayedImage(vp);
+      const series = painted ? seriesByKey.get(painted.seriesKey) : null;
+      const images = series ? new Set(series.images) : new Set();
+      for (const other of viewports) {
+        if (!other.dom?.gridLines) continue;
+        for (const [image, nodes] of other.dom.gridLines) {
+          if (images.has(image)) hideLineNodes(nodes);
+        }
+        syncRefLayer(other);
       }
-      syncRefLayer(other);
     }
     scheduleLink();
   }
@@ -13522,16 +13549,29 @@ function linkRequest() {
   // Each visible viewport holding a toggle makes the others sources, each
   // cutting viewport sent once however many viewports hold the toggle, and
   // a viewport that is the only one holding the toggle is not a source,
-  // because its only pair would be its own.
+  // because its only pair would be its own. A cell the request refuses to
+  // read geometry from is recorded with its reason, so the toggled
+  // viewport can name the exclusion instead of staying silent.
+  const dropped = [];
   const cutHolders = shownViewports().filter((vp) => vp.sliceInter);
   for (const vp of cutHolders.length ? shownViewports() : []) {
-    if (remoteOwns(vp) || mprCell(vp) || !displayedImage(vp)) continue;
+    if (remoteOwns(vp) || mprCell(vp) || !displayedImage(vp)) {
+      if (remoteOwns(vp)) dropped.push({ cell: vp.cell, reason: "remote" });
+      else if (mprCell(vp)) dropped.push({ cell: vp.cell, reason: "mpr" });
+      continue;
+    }
     if (cutHolders.length === 1 && vp.cell === cutHolders[0].cell) continue;
     sources.push({ cell: vp.cell, purpose: "cut", image: displayedImage(vp) });
   }
   const gridHolders = shownViewports().filter((vp) => vp.overlayGrid);
   for (const vp of gridHolders.length ? shownViewports() : []) {
-    if (remoteOwns(vp) || mprCell(vp)) continue;
+    if (remoteOwns(vp) || mprCell(vp)) {
+      if (!dropped.some((cell) => cell.cell === vp.cell)) {
+        if (remoteOwns(vp)) dropped.push({ cell: vp.cell, reason: "remote" });
+        else dropped.push({ cell: vp.cell, reason: "mpr" });
+      }
+      continue;
+    }
     if (gridHolders.length === 1 && vp.cell === gridHolders[0].cell) continue;
     const painted = displayedImage(vp);
     const series = painted ? seriesByKey.get(painted.seriesKey) : null;
@@ -13587,17 +13627,29 @@ function linkRequest() {
     }
     syncRefLayer(vp);
   }
-  return { body: lines.join("\n"), sources: kept, sent: targets };
+  return { body: lines.join("\n"), sources: kept, sent: targets, dropped };
 }
 
 // The page counts its own source lines before sending and refuses past the
 // count one body carries. The refusal takes the grid lines only: the
 // reference and cut sources ride the same body beside the grid's and still
 // send, so the grid's refusal does not stop the reference lines or linked
-// scroll. The sentence names the count.
+// scroll. The sentence names the count on the status line, and a later
+// call within the cap clears it again, but only if the line still carries
+// the sentence, so a message written since keeps its place.
 function countLinkSources(sources) {
-  if (sources.length <= LINK_SOURCES) return sources;
-  setWindowNotice("The link request asks " + sources.length + " source lines, past the " + LINK_SOURCES + " one body carries, so the overlay grid's lines are left out.");
+  if (sources.length <= LINK_SOURCES) {
+    if (status.dataset.linkCap === "1" && status.textContent === status.dataset.linkWords) {
+      status.textContent = "";
+    }
+    delete status.dataset.linkCap;
+    delete status.dataset.linkWords;
+    return sources;
+  }
+  const words = "The link request asks " + sources.length + " source lines, past the " + LINK_SOURCES + " one body carries, so the overlay grid's lines are left out.";
+  status.dataset.linkCap = "1";
+  status.dataset.linkWords = words;
+  status.textContent = words;
   return sources.filter((source) => source.purpose !== "grid");
 }
 
@@ -13661,8 +13713,19 @@ async function sendLink() {
 // intersection holds, a grid entry only where the overlay grid holds. The
 // index moves a target only from the one ref entry, and the outlined cell
 // is drawn as lines only, never moved.
+//
+// A pair that draws nothing is named in the target viewport's notice
+// beside its other notices: the reply's own reason for a pair it refused,
+// and the request's recorded reason for a source cell the page never sent.
+function drawnAnswer(answer) {
+  const line = answer?.line;
+  return Array.isArray(line) && line.length === 4 && line.every(Number.isFinite);
+}
+
 function applyLink(reply, request) {
   const replySources = Array.isArray(reply.sources) ? reply.sources : [];
+  const reasons = new Map();
+  const touched = new Set();
   for (let at = 0; at < request.sources.length && at < replySources.length; at += 1) {
     const source = request.sources[at];
     const entry = replySources[at];
@@ -13677,16 +13740,87 @@ function applyLink(reply, request) {
       // request a new link after painting, rather than moving the old bitmap.
       if (displayedImage(vp) !== currentImage(vp)) continue;
       if (source.purpose === "ref") {
+        touched.add(vp);
         if (links.scroll && Number.isInteger(answer.index) && answer.index !== vp.viewIndex) showIndex(vp, answer.index);
         if (showReference && !vp.sliceInter) drawLine(vp, answer.line);
         else clearLine(vp);
       } else if (source.purpose === "cut" && vp.sliceInter) {
+        touched.add(vp);
         drawCut(vp, source, answer.line);
+        if (!drawnAnswer(answer)) recordLinkReason(reasons, vp, source.cell, answer?.reason);
       } else if (source.purpose === "grid" && vp.overlayGrid) {
+        touched.add(vp);
         drawGrid(vp, source, answer.line);
+        if (!drawnAnswer(answer)) recordLinkReason(reasons, vp, source.cell, answer?.reason);
       }
     }
   }
+  // The notices and the layer's display settle once per viewport, after
+  // every entry is applied, so a reply never repaints an overlay per entry.
+  const dropped = Array.isArray(request.dropped) ? request.dropped : [];
+  for (const vp of shownViewports()) {
+    if (!cellShown(vp)) continue;
+    const sentences = [];
+    if (vp.sliceInter || vp.overlayGrid) {
+      const named = new Set();
+      for (const cell of dropped) {
+        if (!named.has(cell.cell)) {
+          named.add(cell.cell);
+          sentences.push(linkReasonWords(cell.cell, cell.reason));
+        }
+      }
+      const perCell = reasons.get(vp.cell);
+      if (perCell) {
+        for (const [cell, reason] of perCell) {
+          if (!named.has(cell)) {
+            named.add(cell);
+            sentences.push(linkReasonWords(cell, reason));
+          }
+        }
+      }
+    }
+    showLinkNote(vp, sentences.join("\n"));
+  }
+  for (const vp of touched) syncRefLayer(vp);
+}
+
+// One sentence per pair that draws nothing. The reply's reason is the
+// process's word for what it refused, and a source the page never sends is
+// named for what owns it.
+function linkReasonWords(cell, reason) {
+  if (reason === "remote") {
+    return "Cell " + cell + " draws no line: a remote frame owns it, so no local geometry is computed from it.";
+  }
+  if (reason === "mpr") {
+    return "Cell " + cell + " draws no line: an MPR mode draws its plane in the volume worker, so no local geometry is computed from it.";
+  }
+  return "Cell " + cell + " draws no line: " + reason + ".";
+}
+
+function showLinkNote(vp, words) {
+  const note = vp?.dom?.linkNote;
+  if (!note) return;
+  if (words) {
+    if (note.hidden || note.textContent !== words) {
+      note.hidden = false;
+      note.textContent = words;
+    }
+  } else if (!note.hidden || note.textContent !== "") {
+    note.hidden = true;
+    note.textContent = "";
+  }
+}
+
+// One reason per source cell, the first pair's reason winning, so a source
+// whose every image answers null is named once.
+function recordLinkReason(reasons, vp, cell, reason) {
+  if (!reason) return;
+  let perCell = reasons.get(vp.cell);
+  if (!perCell) {
+    perCell = new Map();
+    reasons.set(vp.cell, perCell);
+  }
+  if (!perCell.has(cell)) perCell.set(cell, reason);
 }
 
 // One underlay and one line per cell, made once and reused. The cut and
@@ -13752,55 +13886,51 @@ function drawLine(vp, line) {
     clearLine(vp);
     return;
   }
-  for (const node of vp.dom.refLines) {
+  paintLineNodes(vp.dom.refLines, line);
+  syncRefLayer(vp);
+}
+
+// The four attributes one line pair carries, painted without touching the
+// layer's display, so a reply applies every entry before applyLink scans
+// the layer once per target.
+function paintLineNodes(nodes, line) {
+  for (const node of nodes) {
     node.setAttribute("x1", String(line[0]));
     node.setAttribute("y1", String(line[1]));
     node.setAttribute("x2", String(line[2]));
     node.setAttribute("y2", String(line[3]));
     node.style.display = "";
   }
-  syncRefLayer(vp);
 }
 
 // A cut line from one source viewport, keyed by its cell so a later reply
 // from the same source reuses the pair. The numbers are page points from
-// the process, drawn as they are.
+// the process, drawn as they are. A null answer hides a pair drawn before
+// and makes no node of its own. Only applyLink calls this, and it scans
+// the layer once per target after the reply.
 function drawCut(vp, source, line) {
   if (remoteOwns(vp) || vp.signalDisplayed) return;
-  const nodes = lineNodes(vp.dom.cutLines, source.cell, vp.dom.refs);
+  const held = vp.dom.cutLines.get(source.cell);
   if (!Array.isArray(line) || line.length !== 4 || !line.every(Number.isFinite)) {
-    hideLineNodes(nodes);
-    syncRefLayer(vp);
+    if (held) hideLineNodes(held);
     return;
   }
-  for (const node of nodes) {
-    node.setAttribute("x1", String(line[0]));
-    node.setAttribute("y1", String(line[1]));
-    node.setAttribute("x2", String(line[2]));
-    node.setAttribute("y2", String(line[3]));
-    node.style.display = "";
-  }
-  syncRefLayer(vp);
+  paintLineNodes(held ?? lineNodes(vp.dom.cutLines, source.cell, vp.dom.refs), line);
 }
 
 // A grid line from one source image, keyed by the image the page sent so
-// the reply entry maps back to it by body order.
+// the reply entry maps back to it by body order. A null or parallel answer
+// makes no node and hides a pair drawn before, so the map holds only pairs
+// a reply drew and syncRefLayer scans only drawn nodes. Only applyLink
+// calls this, and it scans the layer once per target after the reply.
 function drawGrid(vp, source, line) {
   if (remoteOwns(vp) || vp.signalDisplayed) return;
-  const nodes = lineNodes(vp.dom.gridLines, source.image, vp.dom.refs);
+  const held = vp.dom.gridLines.get(source.image);
   if (!Array.isArray(line) || line.length !== 4 || !line.every(Number.isFinite)) {
-    hideLineNodes(nodes);
-    syncRefLayer(vp);
+    if (held) hideLineNodes(held);
     return;
   }
-  for (const node of nodes) {
-    node.setAttribute("x1", String(line[0]));
-    node.setAttribute("y1", String(line[1]));
-    node.setAttribute("x2", String(line[2]));
-    node.setAttribute("y2", String(line[3]));
-    node.style.display = "";
-  }
-  syncRefLayer(vp);
+  paintLineNodes(held ?? lineNodes(vp.dom.gridLines, source.image, vp.dom.refs), line);
 }
 
 function clearLine(vp) {
@@ -13820,6 +13950,12 @@ function clearImageLines(vp) {
   if (!dom || vp.remoteDisplayed) return;
   if (dom.cutLines) for (const nodes of dom.cutLines.values()) hideLineNodes(nodes);
   if (dom.gridLines) for (const nodes of dom.gridLines.values()) hideLineNodes(nodes);
+  // The reasons died with the image they were computed for. The follow-up
+  // reply, if one comes, writes the notice again.
+  if (dom.linkNote) {
+    dom.linkNote.hidden = true;
+    dom.linkNote.textContent = "";
+  }
   syncRefLayer(vp);
 }
 

@@ -3,7 +3,7 @@
 // the reference lines, and the refusals.
 //
 // The page globals the scenarios drive are the viewer's own top-level names.
-/* global sentence, countLinkSources, drawLine, setReference, scheduleLink, remoteOwner, remotePairs, mprCell, SENTENCE */
+/* global countLinkSources, drawLine, setReference, scheduleLink, remoteOwner, remotePairs, mprCell, SENTENCE, linkState */
 //
 // The synthetic folder holds four series in one Frame of Reference, PS3.3
 // C.7.4.1.1.1: series 1 axial at z = 0 to 3, series 2 coronal, series 3
@@ -18,9 +18,11 @@
 // The AC3 hand-computed geometry fixture, a 128 by 96 axial target of
 // Pixel Spacing 0.7\0.5 cut by a sagittal plane at x = 32, is asserted in
 // the Rust suite (link_route_carries_the_hand_computed_cut, PS3.3
-// C.7.6.2.1.1 and 10.7.1.3). The page draws the reply's page points as they
-// are, so the browser rows here assert the nodes the reply reached, never
-// recomputed geometry.
+// C.7.6.2.1.1 and 10.7.1.3). The browser suite writes the same fixture as
+// two one-image series and reads the drawn SVG nodes' attributes against
+// the hand-computed page points, so a cut drawn off by even half a pixel
+// goes red. The other rows assert the nodes the reply reached, the reasons
+// beside the toggled viewport's notices and the status line.
 
 import { Buffer } from "node:buffer";
 import http from "node:http";
@@ -63,8 +65,8 @@ function u32(value) {
   return bytes;
 }
 
-/** One 32 by 32 mono16 CT slice, explicit VR little endian, no patient attributes. */
-function slice({ sop, series, number, position, orientation }) {
+/** One mono16 CT slice, explicit VR little endian, no patient attributes. */
+function slice({ sop, series, number, position, orientation, rows = 32, columns = 32, spacing = "1\\1" }) {
   const sopClass = "1.2.840.10008.5.1.4.1.1.2";
   const meta = Buffer.concat([
     longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
@@ -73,8 +75,8 @@ function slice({ sop, series, number, position, orientation }) {
     shortEl(0x0002, 0x0010, "UI", uid("1.2.840.10008.1.2.1")),
     shortEl(0x0002, 0x0012, "UI", uid("2.25.283")),
   ]);
-  const pixels = Buffer.alloc(32 * 32 * 2);
-  for (let at = 0; at < 32 * 32; at += 1) pixels.writeUInt16LE(1000 + ((at * 7) % 200), at * 2);
+  const pixels = Buffer.alloc(rows * columns * 2);
+  for (let at = 0; at < rows * columns; at += 1) pixels.writeUInt16LE(1000 + ((at * 7) % 200), at * 2);
   return Buffer.concat([
     Buffer.alloc(128),
     Buffer.from("DICM"),
@@ -91,9 +93,9 @@ function slice({ sop, series, number, position, orientation }) {
     shortEl(0x0020, 0x0052, "UI", uid(FRAME_OF_REFERENCE)),
     shortEl(0x0028, 0x0002, "US", u16(1)),
     shortEl(0x0028, 0x0004, "CS", text("MONOCHROME2")),
-    shortEl(0x0028, 0x0010, "US", u16(32)),
-    shortEl(0x0028, 0x0011, "US", u16(32)),
-    shortEl(0x0028, 0x0030, "DS", text("1\\1")),
+    shortEl(0x0028, 0x0010, "US", u16(rows)),
+    shortEl(0x0028, 0x0011, "US", u16(columns)),
+    shortEl(0x0028, 0x0030, "DS", text(spacing)),
     shortEl(0x0028, 0x0100, "US", u16(16)),
     shortEl(0x0028, 0x0101, "US", u16(16)),
     shortEl(0x0028, 0x0102, "US", u16(15)),
@@ -165,6 +167,28 @@ function writeFolder(folder) {
 }
 
 /**
+ * The AC3 hand-computed geometry fixture as a folder of two one-image
+ * series in one Frame of Reference. The target is a 128 column by 96 row
+ * axial at IPP (0,0,0), IOP 1\0\0\0\1\0 and Pixel Spacing 0.7\0.5. The
+ * source is a sagittal at x = 32 with IPP (32,0,50), IOP 0\1\0\0\0\-1,
+ * 96 columns at column spacing 0.5 and 128 rows at row spacing 0.7, whose
+ * edges cut the target's plane z = 0 at (32, 0, 0) and (32, 47.5, 0)
+ * (PS3.3 C.7.6.2.1.1).
+ */
+function writeGeometryFolder(folder) {
+  writeFileSync(join(folder, "g1-0.dcm"), slice({
+    sop: "2.25.283051", series: "2.25.283052", number: 1,
+    position: "0\\0\\0", orientation: "1\\0\\0\\0\\1\\0",
+    rows: 96, columns: 128, spacing: "0.7\\0.5",
+  }));
+  writeFileSync(join(folder, "g2-0.dcm"), slice({
+    sop: "2.25.283053", series: "2.25.283054", number: 2,
+    position: "32\\0\\50", orientation: "0\\1\\0\\0\\0\\-1",
+    rows: 128, columns: 96, spacing: "0.7\\0.5",
+  }));
+}
+
+/**
  * One `/link` interceptor. Every request body is recorded. `holdAfter(n)`
  * holds every request past the nth until `release()` fulfils them, so a
  * test can read the page between a reply-driven move and the follow-up
@@ -209,7 +233,10 @@ const observe = (page, cell) => page.evaluate((cell) => {
     layer: vp.dom.refs.style.display,
     cutLines: vp.dom.cutLines
       ? [...vp.dom.cutLines.entries()].map(([key, nodes]) => [key, nodes.map((node) => `${node.getAttribute("x1")},${node.getAttribute("y1")},${node.getAttribute("x2")},${node.getAttribute("y2")}`)]) : [],
+    gridLines: vp.dom.gridLines
+      ? [...vp.dom.gridLines.values()].map((nodes) => nodes.map((node) => `${node.getAttribute("x1")},${node.getAttribute("y1")},${node.getAttribute("x2")},${node.getAttribute("y2")}`)) : [],
     gridKeys: vp.dom.gridLines ? [...vp.dom.gridLines.keys()].length : 0,
+    note: vp.dom.linkNote ? { hidden: vp.dom.linkNote.hidden, words: vp.dom.linkNote.textContent } : null,
     sliceInter: vp.sliceInter,
     overlayGrid: vp.overlayGrid,
   };
@@ -232,14 +259,17 @@ async function clickCell(page, cell) {
 
 const remoteStateText = (page) => page.evaluate(() => document.getElementById("remote-state").textContent);
 
-async function openLocal(page, url, folder, columns, rows, cells) {
+async function openLocal(page, url, folder, columns, rows, cells, seriesCount = 4) {
   await page.goto(url);
   await page.locator("#folder").setInputFiles(folder);
-  await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("4 series."), null, { timeout: 20000 })
+  await page.waitForFunction((count) => (document.getElementById("status").textContent || "").startsWith(`${count} series.`), seriesCount, { timeout: 20000 })
     .catch(async (error) => {
       console.error("the folder did not open:", await page.evaluate(() => ({
         status: document.getElementById("status").textContent,
         fault: document.querySelector(".fault")?.textContent ?? "",
+        ready: document.readyState,
+        chosen: document.getElementById("folder").files.length,
+        cells: viewports.length,
       })));
       throw error;
     });
@@ -287,6 +317,47 @@ async function oneHolder(page, url, folder) {
   }, 0, { timeout: 10000 });
   row.afterOff = await observe(page, 0);
   return row;
+}
+
+/**
+ * D1: the drawn cut and grid nodes read against AC3's hand-computed page
+ * points, within 1e-9, in the fixture folder's own page. The target is a
+ * 128 column by 96 row axial at IPP (0,0,0), IOP 1\0\0\0\1\0 and Pixel
+ * Spacing 0.7\0.5, so its voxel (i, j) sits at (0.5 i, 0.7 j, 0). The
+ * source is a sagittal at x = 32 with IPP (32,0,50), IOP 0\1\0\0\0\-1, 96
+ * columns at column spacing 0.5 and 128 rows at row spacing 0.7, so it
+ * spans y = 0 to 95 * 0.5 = 47.5 and z = 50 down to 50 - 127 * 0.7,
+ * and its edges cut the target's plane z = 0 at (32, 0, 0) and
+ * (32, 47.5, 0) (PS3.3 C.7.6.2.1.1). In the target's index space
+ * (PS3.3 10.7.1.3) element 1 divides x and element 0 divides y: column
+ * 32 / 0.5 = 64, row 0 to 47.5 / 0.7 = 67.857142857142857. The reply adds
+ * the page pixel centre 0.5 to each index, so the drawn page segment
+ * carries (64.5, 0.5) to (64.5, 68.357142857142857).
+ */
+const CUT_X = 32 / 0.5 + 0.5;
+const CUT_Y0 = 0 / 0.7 + 0.5;
+const CUT_Y1 = 47.5 / 0.7 + 0.5;
+
+function segmentHolds(words) {
+  const parts = words.split(",").map(Number);
+  return parts.length === 4
+    && Math.abs(parts[0] - CUT_X) <= 1e-9 && Math.abs(parts[2] - CUT_X) <= 1e-9
+    && ((Math.abs(parts[1] - CUT_Y0) <= 1e-9 && Math.abs(parts[3] - CUT_Y1) <= 1e-9)
+      || (Math.abs(parts[1] - CUT_Y1) <= 1e-9 && Math.abs(parts[3] - CUT_Y0) <= 1e-9));
+}
+
+async function cutGeometry(page, url, folder) {
+  const link = intercept(page);
+  await openLocal(page, url, folder, 2, 2, [], 2);
+  await clickCell(page, 0);
+  await page.locator("#toggle-sliceinter").click();
+  await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
+  const cut = await observe(page, 0);
+  await page.locator("#toggle-overlaygrid").click();
+  await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
+  const grid = await observe(page, 0);
+  void link;
+  return { cut, grid };
 }
 
 /** AC3 row 2: two toggled cells beside two more, four cut lines in one body. */
@@ -355,13 +426,21 @@ async function overlayGrid(page, url, folder) {
   await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
   const body = [...link.bodies].reverse().find((candidate) => candidate.includes(" grid ")) ?? link.bodies.at(-1);
   const cell0 = await observe(page, 0);
+  // D2: the cells that do not hold the toggle draw no grid node.
+  const cell1 = await observe(page, 1);
+  const cell2 = await observe(page, 2);
+  const cell3 = await observe(page, 3);
   // The count refusal, driven at the named function: 65537 sources keep the
-  // ref line and drop every grid line, and the sentence names the count.
+  // ref line and drop every grid line, the sentence names the count on the
+  // status line, and a later within-cap call clears the line again.
   await page.mouse.move(4, 4);
   const driven = await page.evaluate(() => {
+    const status = document.getElementById("status");
     const sources = Array.from({ length: 65537 }, (_, at) => ({ purpose: at ? "grid" : "ref" }));
     const kept = countLinkSources(sources);
-    return { kept: kept.length, keptPurpose: kept[0]?.purpose, words: sentence.textContent };
+    const words = status.textContent;
+    const under = countLinkSources(Array.from({ length: 10 }, () => ({ purpose: "grid" })));
+    return { kept: kept.length, keptPurpose: kept[0]?.purpose, words, cleared: status.textContent, under: under.length };
   });
   const control = await page.evaluate(() => countLinkSources(Array.from({ length: 65536 }, () => ({ purpose: "grid" }))).length);
   return {
@@ -370,6 +449,9 @@ async function overlayGrid(page, url, folder) {
     gridCellsInBody: [...body.matchAll(/source (\d) grid /g)].length,
     drawn: cell0.grid,
     gridKeys: cell0.gridKeys,
+    cell1,
+    cell2,
+    cell3,
     driven,
     control,
   };
@@ -482,12 +564,18 @@ async function imagelessActive(page, url, folder) {
   await page.locator("#toggle-sliceinter").click();
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
   await clickCell(page, 5);
-  link.holdAfter(link.bodies.length);
-  const [body] = await Promise.all([
-    page.waitForRequest("**/link").then((request) => request.postData() ?? ""),
-    page.evaluate(() => scheduleLink()),
-  ]);
-  await link.release();
+  // A request the toggle's reply or a late paint schedules can still be in
+  // flight here, and the interceptor counts a request only when its route
+  // handler has run, so a body count taken now can sit below the requests
+  // the page has issued and hold one of them, which pins the page's sender
+  // until release. The row drains first: busy false means no link request
+  // is open, then the schedule below sends exactly one more, whose body
+  // the row reads at its known place in the record.
+  await page.waitForFunction(() => !linkState.busy, null, { timeout: 10000 });
+  const sent = link.bodies.length;
+  await page.evaluate(() => scheduleLink());
+  await page.waitForFunction(() => !linkState.busy, null, { timeout: 10000 });
+  const body = link.bodies.at(sent) ?? "";
   await page.waitForTimeout(500);
   return {
     body: {
@@ -496,6 +584,30 @@ async function imagelessActive(page, url, folder) {
     },
     cell0: await observe(page, 0),
   };
+}
+
+/**
+ * D3's MPR row, open evidence until F-203's MPR mode lands: the exclusion
+ * predicate the plan names is driven on a real cell by setting the state
+ * that mode will set, so the toggled cell's notice is read through the
+ * same linkRequest and applyLink path a real MPR cell will take.
+ */
+async function mprSource(page, url, folder) {
+  await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
+  await clickCell(page, 0);
+  await page.locator("#toggle-sliceinter").click();
+  await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
+  await page.evaluate(() => {
+    viewports[3].mprMode = true;
+    scheduleLink();
+  });
+  // The wait is soft: a missing sentence is problems()' report, not a
+  // timeout, so the row reads what the page actually shows.
+  await page.waitForFunction((cell) => {
+    const note = viewports[cell].dom.linkNote;
+    return Boolean(note && !note.hidden && note.textContent.includes("Cell 3") && note.textContent.includes("MPR"));
+  }, 0, { timeout: 10000 }).catch(() => {});
+  return observe(page, 0);
 }
 
 /** AC6: the drawn grey bytes are identical before, during and after. */
@@ -542,16 +654,32 @@ function problems(rows) {
   }
   if (r1.row4.ref !== 1) found.push(`AC3 row 4: the reference line does not draw beside the toggle (ref ${r1.row4.ref})`);
   if (r1.afterOff.cut !== 0) found.push(`AC3 row 1: cell 0 keeps ${r1.afterOff.cut} cut nodes after the toggle went off`);
+  // D3: the parallel pairs are named in the toggled cell's notice. Cells 2
+  // and 3 are axial beside the toggled axial cell 0, so both pairs draw
+  // nothing and the reply's reason names each.
+  const noteWords = (observed) => (observed.note && !observed.note.hidden ? observed.note.words : "");
+  const cell0Note = noteWords(r1.cell0);
+  if (!cell0Note.includes("Cell 2") || !cell0Note.includes("Cell 3") || !cell0Note.includes("parallel")) {
+    found.push(`AC3 row 1: the toggled cell's notice does not name the parallel pairs: ${cell0Note}`);
+  }
+  const rg = rows.cutGeometry;
+  if (!(rg.cut.cut === 1 && rg.cut.cutLines.some(([key, pairs]) => key === 1 && pairs.length === 2 && pairs.every(segmentHolds)))) {
+    found.push(`D1: the drawn cut in the geometry cell is ${JSON.stringify(rg.cut.cutLines)}, not the hand-computed page segment (64.5, 0.5) to (64.5, ${CUT_Y1}) within 1e-9`);
+  }
+  if (!(rg.grid.grid >= 1 && rg.grid.gridLines.some((pairs) => pairs.length === 2 && pairs.every(segmentHolds)))) {
+    found.push(`D1: the drawn grid line in the geometry cell is ${JSON.stringify(rg.grid.gridLines)}, not the hand-computed page segment (64.5, 0.5) to (64.5, ${CUT_Y1}) within 1e-9`);
+  }
   const r2 = rows.twoHolders;
   if (JSON.stringify(r2.cutCells) !== JSON.stringify([0, 1, 2, 3])) {
     found.push(`AC3 row 2: the body's cut sources are ${r2.cutCells}, not [0, 1, 2, 3] sent once`);
   }
   // Cell 0 (axial) is cut by the coronal cell 1 and answered null by the
-  // parallel axial cells 2 and 3, so one drawn segment over three entries.
-  // Cell 1 (coronal) is cut by all three axial sources.
+  // parallel axial cells 2 and 3, and a null answer makes no node, so one
+  // drawn segment over one pair. Cell 1 (coronal) is cut by all three axial
+  // sources.
   const cell0From = r2.cell0.cutLines.map(([key]) => key).sort();
-  if (!(JSON.stringify(cell0From) === JSON.stringify([1, 2, 3]) && r2.cell0.cut === 1)) {
-    found.push(`AC3 row 2: cell 0 holds cuts from ${cell0From} with ${r2.cell0.cut} drawn, not [1, 2, 3] with the coronal one drawn`);
+  if (!(JSON.stringify(cell0From) === JSON.stringify([1]) && r2.cell0.cut === 1)) {
+    found.push(`AC3 row 2: cell 0 holds cuts from ${cell0From} with ${r2.cell0.cut} drawn, not [1] with the coronal one drawn and no node for a null answer`);
   }
   const cell1From = r2.cell1.cutLines.map(([key]) => key).sort();
   if (!(JSON.stringify(cell1From) === JSON.stringify([0, 2, 3]) && r2.cell1.cut === 3)) {
@@ -578,14 +706,20 @@ function problems(rows) {
     found.push(`AC4: the body's grid sources are ${r4.gridSources}, not one line per image of cells 1, 2 and 3`);
   }
   if (!r4.refInBody) found.push("AC4: the body lost the ref line beside the grid's");
-  if (!(r4.drawn === 4 && r4.gridKeys === 12)) {
-    found.push(`AC4: cell 0 draws ${r4.drawn} grid lines over ${r4.gridKeys} sent images, not the coronal four of twelve`);
+  if (!(r4.drawn === 4 && r4.gridKeys === 4)) {
+    found.push(`AC4: cell 0 draws ${r4.drawn} grid lines over ${r4.gridKeys} node pairs, not the coronal four with no pair made for a null answer`);
+  }
+  if (!(r4.cell1.grid === 0 && r4.cell2.grid === 0 && r4.cell3.grid === 0)) {
+    found.push(`AC4: grid lines drew in cells that do not hold the toggle (cell1 ${r4.cell1.grid}, cell2 ${r4.cell2.grid}, cell3 ${r4.cell3.grid})`);
   }
   if (r4.driven.kept !== 1 || r4.driven.keptPurpose !== "ref") {
     found.push(`AC4: countLinkSources kept ${r4.driven.kept} of 65537, not the ref line only`);
   }
   if (!r4.driven.words.includes("65537")) {
-    found.push(`AC4: the count sentence does not name 65537: ${r4.driven.words}`);
+    found.push(`AC4: the count sentence does not name 65537 on the status line: ${r4.driven.words}`);
+  }
+  if (r4.driven.cleared !== "") {
+    found.push(`AC4: the count sentence did not clear when the request fell under the cap: ${r4.driven.cleared}`);
   }
   if (r4.control !== 65536) found.push(`AC4: countLinkSources kept ${r4.control} at the cap, not 65536`);
   const r5 = rows.hidePaths;
@@ -619,12 +753,20 @@ function problems(rows) {
     found.push(`AC18: the body's cut sources are ${r6.body.cutCells}, not [1, 2] with the remote-owned cell and the sole holder left out`);
   }
   if (r6.cell0.cut < 1) found.push("AC18: the local cell's cuts did not stay with a remote-owned outlined cell");
+  const remoteNote = noteWords(r6.cell0);
+  if (!remoteNote.includes("Cell 3") || !remoteNote.includes("remote")) {
+    found.push(`D3: the toggled cell's notice does not name the remote-owned source: ${remoteNote}`);
+  }
   const r7 = rows.imagelessActive;
   if (r7.body.refLines !== 0) found.push(`AC18: the body carries ${r7.body.refLines} ref lines with an imageless outlined cell`);
   if (JSON.stringify(r7.body.cutCells) !== JSON.stringify([1, 2, 3])) {
     found.push(`AC18: the body's cut sources are ${r7.body.cutCells}, not [1, 2, 3]`);
   }
   if (r7.cell0.cut < 1) found.push("AC18: the cuts did not stay with an imageless outlined cell");
+  const mprNote = noteWords(rows.mprSource);
+  if (!mprNote.includes("Cell 3") || !mprNote.includes("MPR")) {
+    found.push(`AC15 open evidence: the toggled cell's notice does not name the MPR source: ${mprNote}`);
+  }
   const r8 = rows.greyIdentity;
   if (!r8.cutUnchanged) found.push("AC6: the slice intersection toggle changed the drawn grey bytes");
   if (!r8.gridUnchanged) found.push("AC6: the overlay grid toggle changed the drawn grey bytes");
@@ -692,6 +834,7 @@ async function main() {
     const run = async (scenario) => {
       const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
       page.on("pageerror", (error) => console.error("page error", error.message));
+      page.on("console", (message) => { if (message.type() === "error") console.error("console", message.text()); });
       try {
         return await scenario(page);
       } finally {
@@ -714,10 +857,18 @@ async function main() {
     console.log(`AC5 and AC18: ${rows.remoteRefusals.sliceWords} | body ref ${rows.remoteRefusals.body.refLines} cut ${rows.remoteRefusals.body.cutCells}, local cell keeps cut ${rows.remoteRefusals.cell0.cut}`);
     rows.imagelessActive = await run((page) => imagelessActive(page, localServer.url, folder));
     console.log(`AC18: imageless outlined cell, body ref ${rows.imagelessActive.body.refLines} cut ${rows.imagelessActive.body.cutCells}, local cell keeps cut ${rows.imagelessActive.cell0.cut}`);
-    // AC15. F-203's MPR mode is not on this branch, so the browser case
-    // with an MPR cell cannot run here and stays open evidence, never a
-    // pass. The exclusion predicate this slice implements is driven
-    // directly: a cell in that mode is excluded by name.
+    const geometryFolder = mkdtempSync(join(tmpdir(), "ocelli-f283-geo-"));
+    writeGeometryFolder(geometryFolder);
+    rows.cutGeometry = await run((page) => cutGeometry(page, localServer.url, geometryFolder));
+    rmSync(geometryFolder, { recursive: true, force: true });
+    console.log(`D1: cut ${rows.cutGeometry.cut.cutLines.at(-1)?.[1]?.join(" | ")}, grid ${rows.cutGeometry.grid.gridLines.at(-1)?.join(" | ")}`);
+    rows.mprSource = await run((page) => mprSource(page, localServer.url, folder));
+    console.log(`D3 open evidence: the toggled cell's notice names the MPR source: ${rows.mprSource.note ? rows.mprSource.note.words : "(none)"}`);
+    // AC15. F-203's MPR mode is not on this branch, so the real MPR cell and
+    // the mode-change clearing stay open evidence, never a pass. The
+    // exclusion predicate this slice implements is driven directly, and the
+    // row above reads the exclusion sentence through the same linkRequest
+    // and applyLink path a real MPR cell will take.
     const mpr = await run(async (page) => {
       await page.goto(localServer.url);
       return page.evaluate(() => ({
