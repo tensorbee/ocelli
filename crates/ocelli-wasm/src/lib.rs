@@ -68,6 +68,15 @@ mod tier_label;
 #[cfg(all(feature = "video-worker", any(test, target_arch = "wasm32")))]
 mod video;
 
+// F-203 slice C2a. The volume worker's staging, construction and residency.
+// The exports that touch no canvas compile beside the host tests in the
+// video module's pattern, so the native tests drive the exports directly.
+// The canvas accessor, the OffscreenCanvas calls and the recovery driver
+// are the wasm32-only submodule slice C2b adds, as the plan's module split
+// states.
+#[cfg(all(feature = "volume-worker", any(test, target_arch = "wasm32")))]
+mod volume;
+
 pub mod panic;
 
 #[cfg(feature = "render-worker")]

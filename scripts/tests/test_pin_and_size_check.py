@@ -998,6 +998,43 @@ class WasmPaths(unittest.TestCase):
         self.assertIn("previewCpuCanvasResize", output)
         self.assertIn("ocelli_wasm.js", output)
 
+    def test_volume_bindings_absence_is_refused_by_name(self):
+        # Slice C1 review pass 2 S1. The volume check refuses a pack whose
+        # bindings were never emitted, so a glue file the build did not
+        # write is named here instead of surfacing as a FileNotFoundError
+        # traceback out of the bindings reader, or passing silently if the
+        # refusal were dropped.
+        (self.wasm / "pkg-volume" / "ocelli_wasm.js").unlink()
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("The volume pack did not emit bindings", output)
+        self.assertIn("ocelli_wasm.js", output)
+
+    def test_volume_bindings_refusal_survives_a_missing_record(self):
+        # Slice C1 review pass 2 N1. The bindings refusal runs before the
+        # record checks and joins every early return, so a pack carrying
+        # the render-only binding is refused by that name even when the
+        # record is missing, and the absent-record refusal cannot hide it.
+        self.plant(b"export function previewCpuCanvasResize(): void;\n",
+                   "pkg-volume", "ocelli_wasm.d.ts")
+        self.volume_budget.unlink()
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("previewCpuCanvasResize", output)
+        self.assertIn("wasm-volume-size.json is absent", output)
+
+    def test_video_bindings_refusal_survives_a_missing_record(self):
+        # Slice C1 review pass 2 N1, the same ordering applied to the video
+        # check, which had the same shape: a pack whose bindings were never
+        # emitted is refused by that name even when the record is missing,
+        # so neither refusal can hide the other.
+        (self.wasm / "pkg-video" / "ocelli_wasm.d.ts").unlink()
+        self.video_budget.unlink()
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("The video pack did not emit bindings", output)
+        self.assertIn("wasm-video-size.json is absent", output)
+
     def test_present_volume_dir_requires_its_module(self):
         # F-203 joins the S48 review S4 rule: pkg-volume is served by the
         # showcase, so a present directory that carries no .wasm is

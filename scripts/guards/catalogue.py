@@ -1165,7 +1165,6 @@ def _healthy_volume_package(box: Sandbox, *, volume_bytes: int = 1000,
     previewCpuCanvasResize binding in the emitted bindings, so a clean
     package plants a d.ts and a glue file that carry none.
     """
-    import pin_and_size_check as pins
     _healthy_decode_package(box)
     box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm",
               b"\x00" * volume_bytes)
@@ -1231,6 +1230,14 @@ def _widen_volume_tolerance(box: Sandbox) -> None:
 def _drop_volume_wasm(box: Sandbox) -> None:
     _healthy_volume_package(box)
     box.delete("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm")
+
+
+def _drop_volume_bindings(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    # Slice C1 review pass 2 S1. The glue file is the one removed, so the
+    # refusal names a missing emitted file in a pack whose module and
+    # record are otherwise healthy.
+    box.delete("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js")
 
 
 def _drop_decode_wasm(box: Sandbox) -> None:
@@ -10864,7 +10871,8 @@ GUARDS: tuple[Guard, ...] = (
                 "stored ceiling_bytes disagrees with its own bytes and "
                 "tolerance, a volume record in unmeasured state, an absent "
                 "volume record, a volume pack whose bindings carry the "
-                "render-only previewCpuCanvasResize binding, or a tree "
+                "render-only previewCpuCanvasResize binding, a volume pack "
+                "that never emitted its bindings, or a tree "
                 "whose volume module was never built, the last of these on "
                 "the size path and on the accept path alike. "
                 "For openjph-core under D-22 and D-31: a changed, absent or "
@@ -11219,9 +11227,11 @@ GUARDS: tuple[Guard, ...] = (
                          "--with-size"),
                   "wasm-volume-size.json is unmeasured",
                   note="F-203 slice C1 review N1, the mpeg2 guard carried "
-                       "over: a record in unmeasured state is refused by "
-                       "name instead of raising a KeyError out of the "
-                       "checker."),
+                       "over. The probe plants a byte count beside the "
+                       "unmeasured marker, so it drives the marker check "
+                       "alone. The missing-bytes half of the same refusal "
+                       "is the unit test "
+                       "test_volume_record_without_bytes_refuses_by_name."),
             Probe("pins.volume-render-only-export",
                   _volume_carries_render_only_export,
                   script("python3", "scripts/pin_and_size_check.py",
@@ -11234,6 +11244,17 @@ GUARDS: tuple[Guard, ...] = (
                        "build, so the emitted bindings carrying it is "
                        "refused by name until slice C2's full "
                        "VOLUME_EXPORTS check replaces it."),
+            Probe("pins.volume-bindings-absent", _drop_volume_bindings,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume pack did not emit bindings",
+                  note="F-203 slice C1 review pass 2 S1. A volume pack "
+                       "whose glue was never emitted is refused by that "
+                       "sentence instead of a FileNotFoundError out of the "
+                       "bindings reader, or a silent pass if the refusal "
+                       "were dropped. The match is the volume sentence "
+                       "alone, not the shared substring the video and "
+                       "mpeg2 checks also emit."),
             Probe("pins.decode-export-missing", _decode_drops_version,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),

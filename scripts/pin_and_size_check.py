@@ -688,13 +688,17 @@ def check_volume_size() -> list[str]:
     if size is None:
         return [f"no .wasm found under {VOLUME_PKG.relative_to(ROOT)}. "
                 f"Run `bin/ocelli.sh wasm-volume` first."]
+    # Slice C1 review N1. The bindings refusal runs before every record
+    # check and joins each early return, so a missing or unmeasured record
+    # cannot hide a leaking module, and --accept-volume's record checks
+    # are never the only answer a leaking pack gets.
+    bindings = check_volume_exports(VOLUME_PKG)
     if not VOLUME_BUDGET.exists():
         return ["ci/wasm-volume-size.json is absent. Record the measured "
                 "volume module with `python3 scripts/pin_and_size_check.py "
                 "--accept-volume` after `bin/ocelli.sh wasm-volume`. "
-                "Do not invent the byte count."]
-    recorded = json.loads(VOLUME_BUDGET.read_text())
-    # Slice C1 review N1, the mpeg2 guard. A record that lost its bytes
+                "Do not invent the byte count."] + bindings
+    recorded = json.loads(VOLUME_BUDGET.read_text())    # Slice C1 review N1, the mpeg2 guard. A record that lost its bytes
     # key is unmeasured state, refused by name, not a KeyError traceback
     # out of the checker.
     if recorded.get("unmeasured") or "bytes" not in recorded:
@@ -702,6 +706,7 @@ def check_volume_size() -> list[str]:
                 "measured volume module with `python3 "
                 "scripts/pin_and_size_check.py --accept-volume` after "
                 "`bin/ocelli.sh wasm-volume`. Do not invent the byte count."]
+        + bindings
     baseline = recorded["bytes"]
     tolerance = recorded["tolerance"]
     if tolerance != TOLERANCE:
@@ -731,7 +736,7 @@ def check_volume_size() -> list[str]:
             f"not the computed ceiling {ceiling:,} ({tolerance:.0%} above "
             f"the {baseline:,} byte baseline). Re-record with "
             f"--accept-volume.")
-    problems.extend(check_volume_exports(VOLUME_PKG))
+    problems.extend(bindings)
     return problems
 
 
@@ -973,11 +978,16 @@ def check_video_size() -> list[str]:
     if size is None:
         return [f"no .wasm found under {VIDEO_PKG.relative_to(ROOT)}. "
                 f"Run `bin/ocelli.sh wasm-video` first."]
+    # Slice C1 review N1, the volume check's ordering carried to the video
+    # check, which had the same shape: the bindings refusal runs before
+    # every record check and joins each early return, so a missing record
+    # cannot hide a pack whose bindings were never emitted.
+    bindings = check_video_exports(VIDEO_PKG)
     if not VIDEO_BUDGET.exists():
         return ["ci/wasm-video-size.json is absent. Record the measured "
                 "video module with `python3 scripts/pin_and_size_check.py "
                 "--accept-video` after `bin/ocelli.sh wasm-video`. "
-                "Do not invent the byte count."]
+                "Do not invent the byte count."] + bindings
     recorded = json.loads(VIDEO_BUDGET.read_text())
     baseline = recorded["bytes"]
     tolerance = recorded["tolerance"]
@@ -1006,7 +1016,7 @@ def check_video_size() -> list[str]:
             f"not the computed ceiling {ceiling:,} ({tolerance:.0%} above "
             f"the {baseline:,} byte baseline). Re-record with "
             f"--accept-video.")
-    problems.extend(check_video_exports(VIDEO_PKG))
+    problems.extend(bindings)
     return problems
 
 
