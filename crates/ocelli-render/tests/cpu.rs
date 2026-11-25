@@ -493,9 +493,9 @@ fn the_rgb_only_reservation_never_allocates_the_display_plane() {
 fn linear_colour_draws_from_the_prepared_scratch_without_a_display_plane() {
     // F-246's remote ownership. The blended colour draw reads the prepared
     // colour scratch per corner, so a Linear colour draw needs only the
-    // colour reservation and never the full three-plane display buffer. The
-    // public reserve_source still grows that plane under Linear, the
-    // behaviour its existing callers reserve for, and it changes no byte.
+    // colour reservation and never the three-plane display buffer the old
+    // plane path read. The public reserve_source grows the masked Stops
+    // draw's one display plane under Linear, and it changes no byte.
     let mut raster = require_raster(1.0, 1.0, 1.0);
     let rgb = require_color(PhotometricInterpretation::Rgb, None);
     let samples = stored(&[1.0, 2.0, 3.0]);
@@ -797,6 +797,71 @@ fn the_linear_rgb_blend_reads_each_channel_and_the_mask_bytes_per_plane() {
     );
     assert!(masked_draw.is_ok());
     assert_eq!(rgba_at(&masked, 2 * 4 + 1), [0, 255, 188, 255]);
+}
+
+#[test]
+fn the_masked_stops_linear_path_blends_the_mask_bytes_after_the_colormap() {
+    // The masked Stops linear tail's own row. PS3.3 C.11.2.1.2's LINEAR_EXACT
+    // identity window, centre 127.5 width 255, maps each stored sample to its
+    // own display value, and the Stops preset table addresses that display
+    // value, so texel 0 draws the entry at 0, black, texel 2 the entry at
+    // 128, red 255, 0, 0, and texel 3 the entry at 255, white. PS3.4 N.2's
+    // order note keeps the shutter a display value: the masked texel
+    // contributes its own display bytes, grey 128 from P-value 0x8000, at
+    // blend time, after the colormap, and its value never passes through the
+    // preset table.
+    //
+    // PS3.3 C.7.6.3.1 puts the integer index on the pixel centre, so a 4x1
+    // source fitted into 2x1 css pixels puts target pixel x's centre at the
+    // centre-origin index 2x + 0.5, and each pixel blends its two
+    // neighbouring texels at half weight, w00 0.5 and w10 0.5, exact in
+    // binary32.
+    //
+    // Pixel 0 mixes the visible black texel 0 with the masked texel 1:
+    // r = g = b = 0.5 * 0 + 0.5 * 128 = 64. Pixel 1 mixes the red entry at
+    // 128 with the white entry at 255: r = 0.5 * 255 + 0.5 * 255 = 255 and
+    // g = b = 0.5 * 0 + 0.5 * 255 = 127.5, which the one byte sink rounds
+    // ties even to 128. If the mask value were colormapped before the
+    // blend, texel 1 would carry the red entry at 128 and pixel 0 would read
+    // 0.5 * 0 + 0.5 * 255 = 127.5, 0, 0, and the display-float substitution
+    // would draw both pixels from pre-colormap grey values. Either
+    // substitution fails a byte here.
+    let mut raster = require_raster(2.0, 1.0, 1.0);
+    let stops = presentation_with(
+        1.0,
+        0.0,
+        VoiSpec {
+            center: 127.5,
+            width: 255.0,
+            function: VoiFunction::LinearExact,
+        },
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+        Colormap::Stops,
+    );
+    let mask = PresentationMask::new(
+        4,
+        1,
+        None,
+        Some(vec![0b0000_0010].into_boxed_slice()),
+        MaskDisplay::PValue(255),
+        Some(MaskDisplay::PValue(0x8000)),
+    )
+    .unwrap_or_else(|_| unreachable!("a four pixel shutter mask builds"));
+    raster.set_mask(Some(&mask));
+    assert!(raster.set_interpolation(1).is_ok());
+    assert!(raster.reserve_source(4, 1).is_ok());
+    let mut view = View::new();
+    view.fit(2.0, 1.0, 4, 1);
+    let frame = draw(
+        &mut raster,
+        &view,
+        &stops,
+        &stored(&[0.0, 128.0, 128.0, 255.0]),
+        [4, 1],
+    );
+    assert_eq!(rgba_at(&frame, 0), [64, 64, 64, 255]);
+    assert_eq!(rgba_at(&frame, 1), [255, 128, 128, 255]);
 }
 
 #[test]
@@ -1825,6 +1890,11 @@ fn converted_draw_requires_explicit_source_reservation_without_allocating() {
 
 #[test]
 fn converted_idle_still_refuses_unreserved_growth_and_linear_scratch() {
+    // The coordinator ruling on F-246 slice B, pass 2: the converted route
+    // reads no display plane, so the Linear scratch this row pins is the
+    // colour scratch alone, and `reserve_source` grows the masked Stops
+    // draw's one display plane, `pixels` floats, where it used to grow
+    // three.
     let view = View::new();
     let mut raster = require_raster(1.0, 1.0, 1.0);
     let window = ColourWindow::initial();
@@ -1863,6 +1933,10 @@ fn converted_idle_still_refuses_unreserved_growth_and_linear_scratch() {
     assert_eq!(raster.refining(), refining);
     assert_eq!(raster.allocations(), allocations);
     assert!(raster.set_interpolation(1).is_ok());
+    // The Linear converted draw reads the colour scratch alone: the
+    // reserved single-pixel source draws the same bytes with no further
+    // allocation, where the removed three-plane display requirement used to
+    // refuse until a display plane existed.
     let result = raster.raster_converted_rgb_into(
         &view,
         &window,
@@ -1874,10 +1948,27 @@ fn converted_idle_still_refuses_unreserved_growth_and_linear_scratch() {
         quality,
         &mut output,
     );
+    assert!(matches!(result, Ok(ref drawn) if drawn.wrote), "{result:?}");
+    assert_eq!(output, before);
+    assert_eq!(raster.allocations(), allocations);
+    // A larger source still refuses unreserved growth under Linear.
+    let result = raster.raster_converted_rgb_into(
+        &view,
+        &window,
+        &larger,
+        RasterGrid {
+            source: [2, 1],
+            target: [1, 1],
+        },
+        quality,
+        &mut output,
+    );
     assert!(matches!(result, Err(RasterError::Extent)), "{result:?}");
     assert_eq!(output, before);
     assert_eq!(raster.allocations(), allocations);
+    // The reservation grows the masked Stops draw's one display plane.
     assert!(raster.reserve_source(1, 1).is_ok());
+    assert_eq!(raster.allocations(), allocations + 1);
     let allocations = raster.allocations();
     assert!(
         raster

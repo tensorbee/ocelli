@@ -313,12 +313,14 @@ impl CpuRaster {
     /// Reserve colour scratch for one source grid.
     ///
     /// The draw does not call this. A source larger than the last reservation
-    /// is refused until the caller reserves it again. The display plane this
-    /// method still grows under Linear is the masked Stops monochrome draw's
-    /// own input, F-247; every other linear draw samples per corner through
-    /// the chain or the prepared colour scratch and reads no plane, F-246.
-    /// The remote RGB draw reserves through [`Self::reserve_rgb_source`]
-    /// instead, so selecting Linear allocates no plane at all.
+    /// is refused until the caller reserves it again. Under Linear this grows
+    /// the colour scratch and the one display plane the masked Stops
+    /// monochrome draw reads, `pixels` floats: the coordinator ruling on
+    /// F-246 slice B removed the three-plane buffer the old plane path
+    /// reserved, and every other linear draw samples per corner through the
+    /// chain or the prepared colour scratch and reads no plane at all,
+    /// F-246. The remote RGB draw reserves through
+    /// [`Self::reserve_rgb_source`], which grows no plane.
     ///
     /// # Errors
     ///
@@ -329,9 +331,8 @@ impl CpuRaster {
             return Ok(());
         }
         let pixels = pixel_count([columns, rows])?;
-        let display_len = pixels.checked_mul(3).ok_or(RasterError::Extent)?;
-        if self.display_scratch.len() < display_len {
-            self.display_scratch = vec![0.0; display_len];
+        if self.display_scratch.len() < pixels {
+            self.display_scratch = vec![0.0; pixels];
             self.allocations = self.allocations.saturating_add(1);
         }
         Ok(())
@@ -341,10 +342,10 @@ impl CpuRaster {
     /// plane, F-246.
     ///
     /// The remote RGB draw's reservation. Selecting Linear must not allocate
-    /// the full three-plane display buffer, because the blended colour draw
-    /// reads the prepared colour scratch per corner and never fills that
-    /// plane. The public [`Self::reserve_source`] keeps the display-plane
-    /// behaviour its existing callers reserve for.
+    /// a display buffer, because the blended colour draw reads the prepared
+    /// colour scratch per corner and never fills a plane. The public
+    /// [`Self::reserve_source`] additionally grows the one display plane the
+    /// masked Stops draw reads.
     ///
     /// # Errors
     ///
@@ -496,8 +497,8 @@ impl CpuRaster {
     /// # Errors
     ///
     /// [`RasterError::Extent`] for an empty or overflowing grid, a target
-    /// outside the canvas or a settled target unequal to its extent, or source
-    /// scratch not reserved for the selected interpolation.
+    /// outside the canvas or a settled target unequal to its extent, or colour
+    /// scratch not reserved for the source.
     /// [`RasterError::OutputLength`] when `out` is not exactly four bytes per target pixel.
     /// [`RasterError::Stale`] when the settled generation is stale.
     /// [`RasterError::Length`] when `stored` is not three samples per source pixel.
@@ -515,11 +516,7 @@ impl CpuRaster {
         let gated = self.gate(target, quality, out)?;
         Self::accept_converted_source(stored, source)?;
         let pixels = pixel_count(source)?;
-        let display_len = pixels.checked_mul(3).ok_or(RasterError::Extent)?;
-        if self.rgb_scratch.len() < pixels
-            || (self.interpolation == Interpolation::Linear
-                && self.display_scratch.len() < display_len)
-        {
+        if self.rgb_scratch.len() < pixels {
             return Err(RasterError::Extent);
         }
         if let Some(done) = gated {
@@ -990,6 +987,14 @@ impl CpuRaster {
     /// own mask substitution does not run here, and the pipeline's own
     /// rounding is the only rounding an image texel keeps. The preset table
     /// runs once per visible texel and never on a mask value.
+    ///
+    /// The draw reads one display plane, the `pixels` floats
+    /// [`Self::fill_display`] fills. Where the plane-based tail this
+    /// function replaced refused [`RasterError::Extent`] until `3 * pixels`
+    /// display floats were reserved, this draw needs `pixels`, so it now
+    /// draws where the old tail refused with one to three pixel counts of
+    /// display scratch. The drawn pixels are the ones the old tail would
+    /// have drawn, so the relaxation is pixels only, not behaviour.
     fn write_mono_linear_colour_domain(
         &mut self,
         presentation: &Presentation,

@@ -1306,11 +1306,12 @@ function dropSource() {
   // across stages and releases and keeps the previous source's mode while
   // the records above forget it. The raster only ever leaves Nearest
   // through this worker's own setter calls, and each of them leaves a
-  // record in one of those two slots, so a record before the drop is the
-  // one signal that the raster holds a mode the next source must not
-  // inherit. Reset it to Nearest, the mode the null record names, before
-  // the next source's first draw. The setter's own transaction makes an
-  // already-Nearest raster a no-op that invalidates nothing.
+  // record in one of those two slots, so a record of either mode before
+  // the drop is the one signal that the raster may hold a mode the next
+  // source must not inherit. Reset it to Nearest, the mode the null record
+  // names, before the next source's first draw. The reset also runs when
+  // the published record itself names Nearest, and the setter's own
+  // transaction makes that call a no-op that invalidates nothing.
   if (canvasBound && (published || trial)) {
     requireExport("setCpuInterpolation")(0);
   }

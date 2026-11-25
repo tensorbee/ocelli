@@ -228,9 +228,11 @@ async function loadModule(): Promise<BuiltExports> {
     release_series: glue.release_series,
     request_frame_pressure: glue.request_frame_pressure,
     content_id: glue.content_id,
-    // F-246. The Result<(), String> export throws through the wrapped name,
-    // the canvas convention, and answers a flag pair through the raw one.
+    // F-246. The Result<(), String> exports throw through the wrapped names,
+    // the canvas convention, and answer a flag pair through the raw ones.
     setCpuInterpolation: glue.setCpuInterpolation,
+    publishCpuCanvas: glue.publishCpuCanvas,
+    publishCpuColor: glue.publishCpuColor,
   } as BuiltExports;
 }
 
@@ -1000,12 +1002,11 @@ describe("wasm session boundary", () => {
     // The first putImageData throws, so the blit fails, nothing is
     // recorded, and the staged presentation is never accepted: the retry
     // below redraws, which only happens when the failed publish left the
-    // frame deferred. This build's wrapped export answers that refused
-    // publish without throwing the canvas error string (measured against
-    // this wasm-bindgen build: the putImageData exception reaches the
-    // module's exception store and is consumed there), so the refusal
-    // status of the failed blit stays pinned by the worker test's mock
-    // refusal, and the status surface is named for slice C's browser row.
+    // frame deferred. The wrapped export surfaces the module's canvas
+    // refusal as the thrown string "canvas blit failed", so the failed
+    // blit's status is asserted here, the same refusal the worker test's
+    // mock pins by name, and the row takes publishCpuCanvas and
+    // publishCpuColor from the glue like setCpuInterpolation.
     installCanvasStubs();
     const wasm = await loadModule();
     const keys = [{ series: 5n, instance: 0, frame: 0 }];
@@ -1034,7 +1035,7 @@ describe("wasm session boundary", () => {
     const pixelAt = (index: number): number => blittedPixels(canvas)[index * 4] as number;
 
     wasm.setCpuInterpolation(1);
-    wasm.publishCpuCanvas();
+    expect(() => wasm.publishCpuCanvas()).toThrow("canvas blit failed");
     expect(canvas.recording.blits).toBe(0);
     // The failed blit keeps the staging open, so the retry redraws the
     // trial the failure interrupted: still linear, the selector the

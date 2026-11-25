@@ -2918,6 +2918,46 @@ describe("the render worker's interpolation trial", () => {
     ]);
   });
 
+  it("publishes a colour source's trial through publishCpuColor(1) by name", async () => {
+    const fixture = makeGlue();
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverFrame(
+      realm,
+      port,
+      2,
+      0,
+      generation,
+      { ...FACTS, kind: 1, sampleLen: 48 },
+      1,
+      colourSampleBytes(),
+    );
+    await armFrame(realm, relay, 3, 0);
+    send(realm, { kind: "settle", id: 4, frame: 0, intent: relay.intent });
+    expect(await waitReply(4, "status")).toMatchObject({ ok: true, published: 0 });
+    // The settle published the kind-1 frame through the colour export.
+    expect(fixture.calls.filter((x) => x.startsWith("publishCpu"))).toEqual([
+      "publishCpuColor:1",
+    ]);
+    send(realm, {
+      kind: "commands",
+      id: 5,
+      generation,
+      intent: relay.intent,
+      interpolation: 1,
+      interpolationGeneration: 7,
+      buffer: packedBuffer(),
+    });
+    expect(await waitReply(5, "status")).toMatchObject({ ok: true });
+    expect(fixture.calls).toContain("setCpuInterpolation:1");
+    // The kind-1 trial's publish routes through the colour export too,
+    // pinned by name: a trial that blitted the owned canvas through
+    // publishCpuCanvas would show that name here instead.
+    expect(fixture.calls.filter((x) => x.startsWith("publishCpu"))).toEqual([
+      "publishCpuColor:1",
+      "publishCpuColor:1",
+    ]);
+  });
+
   it("commits a mode-only trial before any publication without publishing", async () => {
     const fixture = makeGlue();
     const { realm, generation, intent } = await bootReady(fixture);
