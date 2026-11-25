@@ -36,7 +36,10 @@
 //!
 //! Refusals keep the last plane. Every construct refusal is answered by
 //! name in a status reply (the message layer is slice D) and lands a
-//! refused event on the ring, and the resident state is untouched.
+//! refused event on the ring, and the resident state is untouched:
+//! eviction chooses its victims before removing anything, so a refused
+//! construct evicts nothing and the refused event is the only event
+//! about it.
 
 use std::cell::RefCell;
 
@@ -501,10 +504,10 @@ impl VolumeWorker {
         // only here, on a successful construct after the last slice is
         // placed, so a construct refusal still leaves the resident state
         // untouched and the decode never pays for a volume that a later
-        // refusal would strand. The ruling's own refusal: when the only
-        // evictable residencies free too little, the construct refuses
-        // ResidencyExceeded by name and evicts nothing, keeping the
-        // staged set for the retry.
+        // refusal would strand. The ruling's own refusal: when even all
+        // the evictable residencies together free too little, the
+        // construct refuses ResidencyExceeded by name and evicts
+        // nothing, keeping the staged set for the retry.
         self.evict_for(bytes, viewport)
             .map_err(VolumeRefusal::Volume)?;
         let id = u64::from(self.next_residency_id);
@@ -622,33 +625,65 @@ impl VolumeWorker {
     /// the summed budget instead: the refused event lands from the
     /// construct's own refusal path, the cell keeps drawing its last
     /// plane, and the resident state is untouched.
+    ///
+    /// Fix round 4, the same review's measured defect: the victims are
+    /// chosen before anything is removed. The evictable residencies are
+    /// walked least recently used first and summed until they free
+    /// enough, and when even all of them together free too little the
+    /// refusal returns with the residency table and the ring untouched,
+    /// so a construct that is then refused has evicted nothing and the
+    /// refused event is the only event about it.
     fn evict_for(&mut self, needed: u64, viewport: u32) -> Result<(), VolumeError> {
-        loop {
-            let resident = self.residencies.iter().fold(0_u64, |total, residency| {
-                total.saturating_add(residency.bytes)
-            });
-            if resident.saturating_add(needed) <= self.residency_budget {
-                return Ok(());
+        let resident = self.residencies.iter().fold(0_u64, |total, residency| {
+            total.saturating_add(residency.bytes)
+        });
+        if resident.saturating_add(needed) <= self.residency_budget {
+            return Ok(());
+        }
+        // The candidates, least recently used first. A stable sort keeps
+        // the table's order between equal stamps, the order the removed
+        // one-at-a-time sweep read them in.
+        let mut candidates: Vec<(usize, u64, u64, u64)> = self
+            .residencies
+            .iter()
+            .enumerate()
+            // `all` over an empty `holds` is true, so a residency no
+            // viewport holds is a candidate beside one only the
+            // constructing viewport holds.
+            .filter(|(_, residency)| residency.holds.iter().all(|held| *held == viewport))
+            .map(|(position, residency)| {
+                (position, residency.id, residency.bytes, residency.last_used)
+            })
+            .collect();
+        candidates.sort_by_key(|&(.., last_used)| last_used);
+        // Sum the candidates until they free enough. If they run out
+        // first, refuse with the table untouched, so nothing has been
+        // removed and no evicted event has landed.
+        let mut freed = 0_u64;
+        let mut chosen = 0_usize;
+        for (index, &(_, _, bytes, _)) in candidates.iter().enumerate() {
+            freed = freed.saturating_add(bytes);
+            chosen = index + 1;
+            if resident.saturating_sub(freed).saturating_add(needed) <= self.residency_budget {
+                break;
             }
-            let candidate = self
-                .residencies
-                .iter()
-                .enumerate()
-                // `all` over an empty `holds` is true, so a residency no
-                // viewport holds is a candidate beside one only the
-                // constructing viewport holds.
-                .filter(|(_, residency)| residency.holds.iter().all(|held| *held == viewport))
-                .min_by_key(|(_, residency)| residency.last_used)
-                .map(|(position, residency)| (position, residency.id));
-            let Some((position, id)) = candidate else {
-                return Err(VolumeError::ResidencyExceeded {
-                    bytes: resident.saturating_add(needed),
-                    budget: self.residency_budget,
-                });
-            };
+        }
+        if resident.saturating_sub(freed).saturating_add(needed) > self.residency_budget {
+            return Err(VolumeError::ResidencyExceeded {
+                bytes: resident.saturating_add(needed),
+                budget: self.residency_budget,
+            });
+        }
+        candidates.truncate(chosen);
+        // Remove the chosen victims highest position first, so every
+        // remaining position still addresses the table, then land one
+        // evicted event each.
+        candidates.sort_by_key(|&(position, ..)| core::cmp::Reverse(position));
+        for &(position, id, _, _) in &candidates {
             self.residencies.remove(position);
             self.push_evicted(id);
         }
+        Ok(())
     }
 
     /// An eviction lands an evicted event on the ring, with the residency
@@ -1121,7 +1156,9 @@ pub fn volume_stage(
 /// viewport's hold on the residency.
 ///
 /// Returns the residency handle, or 0 on a refusal, which lands a refused
-/// event on the ring and leaves the resident state untouched.
+/// event on the ring and leaves the resident state untouched: the victims
+/// are chosen before anything is removed, so the refused event is the only
+/// event a refusal lands.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_construct))]
 #[must_use]
 pub fn volume_construct(series: u32, viewport: u32) -> u32 {
@@ -2705,6 +2742,107 @@ mod tests {
             payload_bytes::<8>(&event(&events, 0).2, 0),
             evicted_id.to_le_bytes(),
             "the evicted residency id is the constructing viewport's own"
+        );
+    }
+
+    #[test]
+    fn a_construct_whose_evictable_residencies_free_too_little_refuses_without_evicting() {
+        // Slice C2a review D1, fix round 4: the victims are chosen before
+        // anything is removed, so when every evictable residency together
+        // still frees too little the construct refuses ResidencyExceeded
+        // with the residency table and the ring untouched: no evicted
+        // event lands, then the construct's own refusal path lands the
+        // refused event. Budget 30: viewport 1 holds series 80 at 8 bytes
+        // and viewport 2 holds series 81 at 16. Viewport 1 constructs
+        // series 82 at 16, which is 24 + 16 = 40 over 30, and the only
+        // evictable residency, series 80, frees 8, which leaves
+        // 16 + 16 = 32, still over 30. The construct refuses and viewport
+        // 1's volume must still be resident with its id. The three
+        // fixtures are native 8-bit OB, one sample per pixel, so each
+        // slice's bytes are Rows times Columns, PS3.3 C.7.6.3, and the
+        // series' residency bytes are that summed over the two instances.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for instance in 0..2_u32 {
+            stage_slice(
+                80,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![10, 11, 12, 13],
+                    rows: 2,
+                    columns: 2,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        for instance in 0..2_u32 {
+            stage_slice(
+                81,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![10, 11, 12, 13, 14, 15, 16, 17],
+                    rows: 2,
+                    columns: 4,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(80, 1), 0);
+        assert_ne!(volume_construct(81, 2), 0);
+        let own_id = residency_holds(80).0;
+        let other_id = residency_holds(81).0;
+        assert_eq!(residency_holds(80).1, vec![1], "viewport 1 holds its own");
+        assert_eq!(residency_holds(81).1, vec![2], "viewport 2 holds its own");
+        assert!(drained_events().is_empty(), "no events before the pressure");
+        for instance in 0..2_u32 {
+            stage_slice(
+                82,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![10, 11, 12, 13, 14, 15, 16, 17],
+                    rows: 2,
+                    columns: 4,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(
+            volume_construct(82, 1),
+            0,
+            "the evictable residencies free too little, so the refusal"
+        );
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "only the refused event, never an evicted event first"
+        );
+        assert_eq!(event(&events, 0).0, KIND_REFUSED, "the refused kind");
+        assert_eq!(event(&events, 0).1, 1, "the asking viewport");
+        assert_eq!(refusal_code(&events, 0), 22, "ResidencyExceeded");
+        // The refused construct keeps the resident state untouched: the
+        // constructing viewport's own volume is still resident under the
+        // id it carried before, and so is the other cell's.
+        assert_eq!(
+            residency_holds(80),
+            (own_id, vec![1]),
+            "viewport 1's volume survives its own refused construct"
+        );
+        assert_eq!(
+            residency_holds(81),
+            (other_id, vec![2]),
+            "viewport 2's volume was never a candidate"
+        );
+        assert_eq!(
+            staged_count(82),
+            Some(2),
+            "the staged set stays for the retry"
         );
     }
 

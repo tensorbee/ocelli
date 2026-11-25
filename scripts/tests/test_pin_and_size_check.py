@@ -1135,6 +1135,61 @@ class WasmPaths(unittest.TestCase):
         self.assertIn("The video pack did not emit bindings", output)
         self.assertIn("wasm-video-size.json is absent", output)
 
+    def test_mpeg2_bindings_refusal_survives_a_missing_module(self):
+        # F-203 slice C1 fix round 4, the review's outside-this-slice
+        # finding: check_mpeg2_size's early returns are the pass 3 D1
+        # shape on F-242's module. The no-.wasm return joins the bindings
+        # problems, so a pack that never built names its missing bindings
+        # beside the build sentence. The check is called directly, so the
+        # path scan's presence rule cannot supply either sentence, and
+        # the two problems prove the join.
+        (self.wasm / "pkg-mpeg2" / "ocelli_wasm_bg.wasm").unlink()
+        (self.wasm / "pkg-mpeg2" / "ocelli_wasm.d.ts").unlink()
+        with mock.patch.object(pin_and_size_check, "ROOT", self.root), \
+             mock.patch.object(pin_and_size_check, "MPEG2_PKG",
+                               self.wasm / "pkg-mpeg2"), \
+             mock.patch.object(pin_and_size_check, "MPEG2_BUDGET",
+                               self.mpeg2_budget), \
+             mock.patch.object(pin_and_size_check, "MPEG2_EXPORTS", ()):
+            problems = pin_and_size_check.check_mpeg2_size()
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("no .wasm found", problems[0])
+        self.assertIn("The mpeg2 pack did not emit bindings", problems[1])
+
+    def test_mpeg2_bindings_refusal_survives_a_missing_record(self):
+        # The absent-record return joins the bindings problems in one
+        # expression, in the shape the volume and video checks already
+        # use, so a missing record cannot hide a pack whose bindings
+        # were never emitted.
+        (self.wasm / "pkg-mpeg2" / "ocelli_wasm.d.ts").unlink()
+        self.mpeg2_budget.unlink()
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("The mpeg2 pack did not emit bindings", output)
+        self.assertIn("wasm-mpeg2-size.json is absent", output)
+
+    def test_mpeg2_bindings_refusal_survives_an_unmeasured_record(self):
+        # The unmeasured return joins the bindings problems too, so an
+        # unmeasured record cannot hide the missing bindings either.
+        (self.wasm / "pkg-mpeg2" / "ocelli_wasm.d.ts").unlink()
+        self.mpeg2_budget.write_text(
+            '{"bytes": 1000, "unmeasured": true, "tolerance": 0.05}\n')
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm-mpeg2-size.json is unmeasured", output)
+        self.assertIn("The mpeg2 pack did not emit bindings", output)
+
+    def test_mpeg2_bindings_refusal_survives_a_wrong_tolerance(self):
+        # The tolerance return had the same single-sentence shape: a pack
+        # whose bindings were never emitted is named beside the tolerance
+        # refusal, so neither can hide the other.
+        (self.wasm / "pkg-mpeg2" / "ocelli_wasm.d.ts").unlink()
+        self.mpeg2_budget.write_text('{"bytes": 10000, "tolerance": 0.10}\n')
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("mpeg2 size tolerance is 0.1", output)
+        self.assertIn("The mpeg2 pack did not emit bindings", output)
+
     def test_present_volume_dir_requires_its_module(self):
         # F-203 joins the S48 review S4 rule: pkg-volume is served by the
         # showcase, so a present directory that carries no .wasm is

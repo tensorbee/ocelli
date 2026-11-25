@@ -126,6 +126,12 @@ class Probe:
     mutate: Callable[[Sandbox], None] | None
     invoke: Invoke
     expect: str
+    # A sentence that must be ABSENT from a red run. Some probes aim at a
+    # refusal that must happen WITHOUT a side effect beside it: an accept
+    # path that refuses a leaking pack must not also rewrite the record it
+    # refuses to certify, and the rewritten run still exits 1 with the
+    # expected sentence. The absence assertion is what sees that.
+    expect_absent: str = ""
     needs: str = "none"
     profile: str = "floor"
     level: int = 3
@@ -1305,10 +1311,24 @@ def _missing_video_bindings_without_module(box: Sandbox) -> None:
     box.delete("crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm")
 
 
+def _missing_mpeg2_bindings_without_module(box: Sandbox) -> None:
+    # F-203 slice C1 fix round 4, the mpeg2 check's same ordering: the
+    # dropped d.ts is named beside the absent module instead of the build
+    # sentence alone.
+    _healthy_decode_package(box)
+    _healthy_mpeg2_package(box)
+    box.delete("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm.d.ts")
+    box.delete("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm_bg.wasm")
+
+
 def _accept_missing_mpeg2_bindings(box: Sandbox) -> None:
     # Slice C1 review pass 4, the mpeg2 accept: the dropped bindings are
     # refused before the record write, in the shape the video and volume
-    # accepts already use.
+    # accepts already use. The decode package rides along because the
+    # path scan refuses a tree without every pack the pins name, and a
+    # path refusal would block the accept write before the export gate
+    # this probe exists to watch could act.
+    _healthy_decode_package(box)
     _healthy_mpeg2_package(box)
     box.delete("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm.d.ts")
 
@@ -11397,15 +11417,30 @@ GUARDS: tuple[Guard, ...] = (
                   note="F-203 slice C1 review pass 4 N1, the video "
                        "check's same ordering: the missing bindings are "
                        "named beside the absent module."),
+            Probe("pins.mpeg2-module-absent-bindings",
+                  _missing_mpeg2_bindings_without_module,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "mpeg2 pack did not emit bindings",
+                  note="F-203 slice C1 fix round 4, the review's "
+                       "outside-this-slice finding: check_mpeg2_size's "
+                       "no-.wasm return joins the bindings problems, the "
+                       "pass 4 N1 shape on F-242's module, so a pack that "
+                       "never built names its missing bindings instead of "
+                       "the build sentence alone."),
             Probe("pins.mpeg2-accept-bindings",
                   _accept_missing_mpeg2_bindings,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--accept-mpeg2"),
                   "mpeg2 pack did not emit bindings",
+                  expect_absent="re-baselined",
                   note="F-203 slice C1 review pass 4, the mpeg2 accept "
                        "runs the bindings check before its write, the "
                        "pass 3 D2 shape on F-242's module, so a leaking "
-                       "pack is refused and no record is written."),
+                       "pack is refused and no record is written. Pass 5 "
+                       "N1: the run must never print re-baselined, so a "
+                       "write gate dropped beside the refusal is red here "
+                       "and not only in the unit test."),
             Probe("pins.decode-export-missing", _decode_drops_version,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),
@@ -18226,8 +18261,9 @@ GUARDS: tuple[Guard, ...] = (
         spec="`.claude/plans/F-X009-design.md` section 4, the recursion",
         refuses="A probe whose guard exited 0, a guard that failed its "
                 "unmutated control, an unknown `--only` id, a run in which "
-                "zero probes executed, and a harness that left residue in the "
-                "developer's repository.",
+                "zero probes executed, a probe whose red run also carries "
+                "the sentence its `expect_absent` declares absent, and a "
+                "harness that left residue in the developer's repository.",
         claims=("*",),
         probes=(
             Probe("probe-runner.self-test", None,

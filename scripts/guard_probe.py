@@ -373,6 +373,16 @@ def run_probe(box: sb.Sandbox, guard_id: str, probe: Probe,
             f"      {output.strip()[:400]}")
         return "fail"
 
+    if probe.expect_absent and probe.expect_absent in output:
+        problems.append(
+            f"probe {probe.id} ({guard_id}) got the exit status it wanted "
+            f"and the expected refusal, but the output also contains "
+            f"{probe.expect_absent!r}, which the probe declares must be "
+            f"absent: the side effect the probe exists to prevent happened "
+            f"beside the refusal, so the refusal alone proves nothing.\n"
+            f"      {output.strip()[:400]}")
+        return "fail"
+
     if probe.defect:
         problems.append(
             f"probe {probe.id} ({guard_id}) is declared as known defect "

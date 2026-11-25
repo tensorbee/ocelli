@@ -1173,25 +1173,34 @@ def check_mpeg2_size() -> list[str]:
     The budget is the first measurement of the mpeg2 worker, recorded when
     the module first built. It is never edited by hand.
     """
+    # F-203 slice C1 fix round 4, the review's outside-this-slice finding:
+    # the volume and video checks run the bindings refusal before every
+    # record check and join it onto each early return, so a missing,
+    # unmeasured or mistoleranced record cannot hide a pack whose
+    # bindings were never emitted. This check had the pass 3 D1 shape on
+    # F-242's module and now joins the same way.
+    bindings = check_video_exports(MPEG2_PKG, "mpeg2", MPEG2_EXPORTS)
     size = wasm_bytes(MPEG2_PKG)
     if size is None:
         return [f"no .wasm found under {MPEG2_PKG.relative_to(ROOT)}. "
-                f"Run `bin/ocelli.sh wasm-mpeg2` first."]
+                f"Run `bin/ocelli.sh wasm-mpeg2` first."] + bindings
     if not MPEG2_BUDGET.exists():
         return ["ci/wasm-mpeg2-size.json is absent. Record the measured "
                 "mpeg2 module with `python3 scripts/pin_and_size_check.py "
                 "--accept-mpeg2` after `bin/ocelli.sh wasm-mpeg2`. "
-                "Do not invent the byte count."]
+                "Do not invent the byte count."] + bindings
     recorded = json.loads(MPEG2_BUDGET.read_text())
     if recorded.get("unmeasured") or "bytes" not in recorded:
         return ["ci/wasm-mpeg2-size.json is unmeasured. Record the "
                 "measured mpeg2 module with `python3 "
                 "scripts/pin_and_size_check.py --accept-mpeg2` after "
-                "`bin/ocelli.sh wasm-mpeg2`. Do not invent the byte count."]
+                "`bin/ocelli.sh wasm-mpeg2`. Do not invent the byte count."] \
+            + bindings
     baseline = recorded["bytes"]
     tolerance = recorded["tolerance"]
     if tolerance != TOLERANCE:
-        return [f"mpeg2 size tolerance is {tolerance}, not {TOLERANCE}."]
+        return [f"mpeg2 size tolerance is {tolerance}, not {TOLERANCE}."] \
+            + bindings
     ceiling = int(baseline * (1 + tolerance))
     print(f"  mpeg2 wasm size {size:,} bytes, baseline {baseline:,}, "
           f"ceiling {ceiling:,}")

@@ -362,7 +362,7 @@
     "panic-probe": 1,
     "pins": 117,
     "populate-corpus": 10,
-    "probe-runner": 20,
+    "probe-runner": 21,
     "prose": 5,
     "provenance": 7,
     "quirk-mutation-boundaries": 2,
