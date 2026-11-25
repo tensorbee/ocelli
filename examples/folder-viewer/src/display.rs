@@ -183,8 +183,8 @@ impl DisplayGrid {
 
 /// The mask outcome one display reply reports, F-246 slice A review pass 3,
 /// D1. A request whose `hide_presentation_mask` is set draws no mask, so it
-/// reports the same defaults `(0, [`ShutterState::None`])` the source-size
-/// path reports for that request, `apply_mask_post_pass`'s hidden arm,
+/// reports overlay bits 0 and [`ShutterState::None`], the defaults the
+/// source-size path reports for that request through `finish_preview`,
 /// never the outcome of the mask it skipped.
 fn reported_mask_outcome(resolved: &DisplayMask, request: &FrameRequest) -> (u32, ShutterState) {
     if request.hide_presentation_mask {
