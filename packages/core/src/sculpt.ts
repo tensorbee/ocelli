@@ -248,13 +248,15 @@ function ellipseDistance(points: readonly Point[], x: number, y: number): number
   // division x1 = b^2 q1 / (t + b^2) turns that into a relative error
   // of about ulp(b^2) / (t + b^2) in x1, so a root a few hundred ulps
   // from the pole still loses tenths of a px, and one within a few
-  // ulps returns Infinity. Above the threshold b x b x 65536 x
-  // Number.EPSILON that relative error is under 2^-14, and below it
-  // the snap to the axis moves the true distance by at most q1 because
-  // the distance is 1-Lipschitz in the click. Measured worst error
-  // against the on-axis limit over semi-axes 3.7 by 1.1 to 2000 by
-  // 500, seven frame rotations, q0 swept 0 to 2a: 1.242e-5 px at the
-  // threshold and 1.655e-5 px just past it, against the 1e-3 px the
+  // ulps returns Infinity. The threshold b x b x 65536 x
+  // Number.EPSILON scales with b^2, which bounds the absolute error near
+  // it at about 2^-15 px for any b, and below it the snap to the axis
+  // moves the true distance by at most q1 because the distance is
+  // 1-Lipschitz in the click. Measured worst error against the on-axis
+  // limit over ten shapes with semi-axes up to 2000 by 500, among them
+  // 1000 by 5 and 1000 by 999, seven frame rotations, q0 swept 0 to 2a:
+  // 1.242e-5 px for a click that rounded just past the threshold into
+  // the bisection and 1.655e-5 px further past it, against the 1e-3 px the
   // page simulation demands. The reviewer's page simulation over 9918
   // on-axis clicks under 90, 180 and 270 degree view rotation reports
   // 0 clicks more than 1e-3 px wrong.
@@ -330,7 +332,8 @@ const ETDRS_CENTRE_PX = 10;
  *   shaft only, PS3.3 C.18.6.1.2 POLYLINE
  * - height, the bracket's four drawn points, start, mid column at the
  *   start's row, mid column at the end's row, end, as an open chain
- *   of the three segments the page draws
+ *   of the three segments the page draws, the bracket built in image
+ *   space and mapped to client px by the page before it is passed
  * - angle, the two arms of its three points
  * - bidirectional and cobb, the two segments of two pairs each
  * - rect, the four edges of its corners, the corners in cyclic order

@@ -608,8 +608,41 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
       { x: 26, y: 7 },
     ];
     expect(markNearGeometry(tilted, "ellipse", 8, 6, 10)).toBe(true);
-    expect(markNearGeometry(tilted, "ellipse", 8, 6, 7.56)).toBe(true);
-    expect(markNearGeometry(tilted, "ellipse", 8, 6, 7.55)).toBe(false);
+    expect(markNearGeometry(tilted, "ellipse", 8, 6, 7.5594)).toBe(true);
+    expect(markNearGeometry(tilted, "ellipse", 8, 6, 7.5592)).toBe(false);
+  });
+
+  it("takes the on-axis form for a click a stated residue off the major axis", () => {
+    // An axis-aligned ellipse with semi-axes a and b and a click on the
+    // major axis at x inside the evolute limit (a^2 - b^2) / a has its
+    // nearest outline point at the off-axis normal foot, at distance
+    // b sqrt(1 - x^2 / (a^2 - b^2)). The residues below sit under the
+    // on-axis threshold b^2 x 65536 x Number.EPSILON (1.455e-9 at b = 10,
+    // 2.33e-6 at b = 400) and above the thresholds b^2 x Number.EPSILON
+    // and b^2 x 256 x Number.EPSILON and the absolute 1e-9, so a smaller
+    // or absolute threshold sends them into the bisection.
+    // a = 25, b = 10, x = 15: limit 21, distance 10 sqrt(300 / 525) =
+    // 20 / sqrt(7), about 7.559289.
+    const wide = [
+      { x: -25, y: 0 },
+      { x: 25, y: 0 },
+      { x: 0, y: -10 },
+      { x: 0, y: 10 },
+    ];
+    for (const residue of [1e-13, 1e-11]) {
+      expect(markNearGeometry(wide, "ellipse", 15, residue, 7.5594)).toBe(true);
+      expect(markNearGeometry(wide, "ellipse", 15, residue, 7.5592)).toBe(false);
+    }
+    // a = 1000, b = 400, x = 500: limit 840, distance
+    // 400 sqrt(1 - 250000 / 840000), about 335.232682.
+    const large = [
+      { x: -1000, y: 0 },
+      { x: 1000, y: 0 },
+      { x: 0, y: -400 },
+      { x: 0, y: 400 },
+    ];
+    expect(markNearGeometry(large, "ellipse", 500, 1e-8, 335.2328)).toBe(true);
+    expect(markNearGeometry(large, "ellipse", 500, 1e-8, 335.2326)).toBe(false);
   });
 
   it("measures the true distance to an eccentric ellipse's outline", () => {
@@ -664,11 +697,11 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     // from the centre, inside the evolute limit, so the nearest
     // outline point is the off-axis normal foot at
     // cos t = 15 x 20 / 336 = 25/28, and the distance is
-    // sqrt(1036) / 7, about 4.5981, confirmed by sampling. The radii
+    // sqrt(1036) / 7, about 4.598136, confirmed by sampling. The radii
     // straddle the worked value to 1e-4, so a wrong distance like the
     // 4.9156 the bisection returned before the axis snap cannot pass.
-    expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 4.6)).toBe(true);
-    expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 4.59)).toBe(false);
+    expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 4.5982)).toBe(true);
+    expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 4.5980)).toBe(false);
   });
 
   it("refuses non-finite input, a non-positive radius and an unknown shape", () => {
