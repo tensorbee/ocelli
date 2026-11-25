@@ -425,6 +425,13 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    where the source image's plane cuts it, when both share a Frame of
    Reference UID and the planes are not parallel. The local process chooses
    the image and computes the line, through `ocelli_viewport::link`.
+   Slice intersection and Overlay grid are per-viewport toggles beside
+   Reference lines and act on the outlined viewport: the first draws the
+   plane cut of every other shown viewport's displayed image in it, the
+   second draws where each image of the other shown viewports' series cuts
+   it, both computed by the local process through the same link route, and
+   both refuse by name on a remote frame, on a waveform and in an MPR mode.
+   A parallel pair draws nothing and the reply names the reason.
 5. Space plays and pauses. Playback loops. Between two frames of one
    multi-frame file, Play waits that file's Frame Time `(0018,1063)` in
    milliseconds, PS3.3 C.7.6.5, and the line beside the FPS control gives it,
@@ -447,9 +454,10 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    Rotate 90, Flip horizontal, Flip vertical), the
    display (Pointer cross, Magnifier, Corners, Orientation letters), the
    layout (Layout `G`, which opens a 3 by 3 picker, Four images `Shift G`,
-   which shows four neighbouring images in the outlined viewport, Link and
-   Reference lines, which have no key), and Key image, Headers, Fit, One to
-   one, Reset and Full screen. Key image flags the image, and Save marks
+   which shows four neighbouring images in the outlined viewport, Link,
+   Reference lines, Slice intersection and Overlay grid, which have no key),
+   and Key image, Headers, Fit, One to one, Reset and Full screen. Key image
+   flags the image, and Save marks
    writes the flags as a Key Object Selection. The view, window, Fit, Reset,
    Key image and Headers act on the outlined viewport. The mouse profile picks
    the tool that starts active, Scroll or W/L, and choosing a profile also

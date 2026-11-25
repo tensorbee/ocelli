@@ -18,7 +18,9 @@ use crate::held::{
     Workspace, detach_grey, retire_bytes, with_decode_workspace,
 };
 use crate::held::{InflightCharge, SourceLease};
-use crate::link::{CELLS, COUNT_FIELD_CHARS, SOURCE_WORD, TARGET_WORD, TOKEN_MAX_CHARS, link_json};
+use crate::link::{
+    CELLS, COUNT_FIELD_CHARS, LINK_SOURCES, SOURCE_WORD, TARGET_WORD, TOKEN_MAX_CHARS, link_json,
+};
 use crate::measure::{
     FREEFORM_POINT_CAP, HistogramForm, HistogramRefusal, LivewireRefusal, MeasureShape,
     histogram_json, livewire_json_with_scratch, measure_json_with_scratch, parse_livewire_body,
@@ -4729,8 +4731,21 @@ const fn digits(value: usize) -> usize {
 
 /// One listed image at its longest: a space, a UID, a space and a token.
 const LINK_IMAGE_MAX: usize = 1 + UID_MAX_CHARS + 1 + TOKEN_MAX_CHARS;
-/// `source <uid> <plane>` and its newline.
-const LINK_SOURCE_LINE_MAX: usize = SOURCE_WORD.len() + 1 + UID_MAX_CHARS + 1 + TOKEN_MAX_CHARS + 1;
+/// The longest purpose word, `grid`.
+const LINK_PURPOSE_MAX_CHARS: usize = 4;
+/// `source <cell> <purpose> <uid> <token>` and its newline. The cell field
+/// is a count of at most `COUNT_FIELD_CHARS` digits, so the bound holds
+/// whatever value the grammar admits, including a leading-zero cell.
+const LINK_SOURCE_LINE_MAX: usize = SOURCE_WORD.len()
+    + 1
+    + LINK_PURPOSE_MAX_CHARS
+    + 1
+    + COUNT_FIELD_CHARS
+    + 1
+    + UID_MAX_CHARS
+    + 1
+    + TOKEN_MAX_CHARS
+    + 1;
 /// `target <cell> <shown> <scroll>`, `FRAME_LIST_CAP` images and a newline.
 const LINK_TARGET_LINE_MAX: usize = TARGET_WORD.len()
     + 1
@@ -4741,11 +4756,15 @@ const LINK_TARGET_LINE_MAX: usize = TARGET_WORD.len()
     + 1
     + FRAME_LIST_CAP * LINK_IMAGE_MAX
     + 1;
-/// Every shown cell but the active one is a target.
-const LINK_TARGETS: usize = CELLS - 1;
+/// Every shown cell may be a target: a target line's cell may equal a
+/// source cell when the target holds a toggle, and the self pair is skipped
+/// rather than refusing the body.
+const LINK_TARGETS: usize = CELLS;
 /// Longest `/link` body. A longer one is refused from its declared length,
-/// before any of it is read. Its terms are the grammar in `link.rs`.
-const LINK_BODY_CAP: usize = LINK_SOURCE_LINE_MAX + LINK_TARGETS * LINK_TARGET_LINE_MAX;
+/// before any of it is read. Its terms are the grammar in `link.rs`:
+/// `LINK_SOURCES` source lines and `LINK_TARGETS` target lines.
+const LINK_BODY_CAP: usize =
+    LINK_SOURCES * LINK_SOURCE_LINE_MAX + LINK_TARGETS * LINK_TARGET_LINE_MAX;
 const _: () = assert!(LINK_BODY_CAP < BODY_CAP);
 const _: () = assert!(COUNT_FIELD_CHARS >= digits(FRAME_LIST_CAP - 1));
 

@@ -67,7 +67,7 @@ GATES=(
   "errors|no|error codes agree across Rust, TypeScript and the registry (HLD 23)"
   "panic|no|the wasm panic record survives the trap and needs no export (HLD 23)"
   "bench|no|the benchmark harness's registry, refusals and pins (E1.6, HLD 26)"
-  "viewer-browser|no|the folder viewer in headless Chromium: aspect.mjs, readout.mjs, link.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, marks-tools.mjs, conformance.mjs, colour.mjs, overlays.mjs, auto.mjs, histogram.mjs, dicomweb.mjs, one-to-one.mjs, preferences.mjs, window-link.mjs, waveform.mjs, waveform-refusals.mjs, waveform-readouts.mjs, waveform-decimation.mjs, remote-display.mjs, worker.mjs, remote-waveform.mjs at DPR1/2, waveform-boundary.mjs, waveform-geometry.mjs, waveform-painters.mjs, waveform-lifecycle.mjs, metadata.mjs, compare.mjs and launcher.mjs (F-208, F-209, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205, F-202, F-265, F-248, F-263, F-247, F-280, F-249, F-250)"
+  "viewer-browser|no|the folder viewer in headless Chromium: aspect.mjs, readout.mjs, link.mjs, view-tools.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, marks-tools.mjs, conformance.mjs, colour.mjs, overlays.mjs, auto.mjs, histogram.mjs, dicomweb.mjs, one-to-one.mjs, preferences.mjs, window-link.mjs, waveform.mjs, waveform-refusals.mjs, waveform-readouts.mjs, waveform-decimation.mjs, remote-display.mjs, worker.mjs, remote-waveform.mjs at DPR1/2, waveform-boundary.mjs, waveform-geometry.mjs, waveform-painters.mjs, waveform-lifecycle.mjs, metadata.mjs, compare.mjs and launcher.mjs (F-208, F-209, F-283, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205, F-202, F-265, F-248, F-263, F-247, F-280, F-249, F-250)"
   "provenance|no|source-provenance policy, read-blocked projects (HLD C.2.1)"
   "licences|no|one allowlist over Rust, npm and Python manifests"
   "licences-wheels|no|installed Python wheels and the libraries they bundle"
@@ -334,6 +334,7 @@ run_gate() {
                  node examples/folder-viewer/tests/browser/aspect.mjs &&
                  node examples/folder-viewer/tests/browser/readout.mjs &&
                  node examples/folder-viewer/tests/browser/link.mjs &&
+                 node examples/folder-viewer/tests/browser/view-tools.mjs &&
                  node examples/folder-viewer/tests/browser/forget.mjs &&
                  node examples/folder-viewer/tests/browser/window.mjs &&
                  node examples/folder-viewer/tests/browser/corners.mjs &&

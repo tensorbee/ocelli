@@ -214,7 +214,8 @@ describe("physical painted identity", () => {
     const dom = { canvas: {}, ink: { setAttribute: vi.fn(), childElementCount: 0 }, refs: { setAttribute: vi.fn() } };
     const vp = { ...f.owner, dom, paintedImage: old, viewContext: {}, tileMode: true, inkViewBox: "" };
     const paint = vi.fn(() => expect(vp.paintedImage).toBe(old));
-    const p = page(["applyGrey", "drawGrey", "adoptGrey"], { paintGrey: paint, greyAspect: () => ({ x: 1, y: 1 }), windowWord: () => "colour", syncStage: vi.fn(), refreshMag: vi.fn(),
+    const p = page(["applyGrey", "drawGrey", "adoptGrey", "clearImageLines", "syncRefLayer", "hideLineNodes", "anyToggleHeld", "shownViewports"],
+      { layout: { columns: 1, rows: 1 }, viewports: [], paintGrey: paint, greyAspect: () => ({ x: 1, y: 1 }), windowWord: () => "colour", syncStage: vi.fn(), refreshMag: vi.fn(),
       currentImage: () => f.image, activeCell: -1, valueState: { cell: -1 }, noteKey: (image: { frame: number }) => image.frame,
       hideFault: vi.fn(), clearLine: vi.fn(), commitLabels: vi.fn(), paintOverlays: vi.fn(), paintEdges: vi.fn() });
     expect(p.call("applyGrey", vp, grey, f.image)).toBe(true); expect(paint).toHaveBeenCalledOnce(); expect(vp.paintedImage).toBe(f.image);
@@ -364,8 +365,8 @@ describe("mixed tiles, painted labels and failed cine", () => {
   it("asks linked geometry for the painted series and index", () => {
     const f = fixture(), targetImage = { ...f.image, seriesKey: "old" };
     const source = { ...f.owner, cell: 0, paintedImage: f.image }, target = { ...f.owner, cell: 1, viewIndex: 9, paintedImage: targetImage };
-    const p = page(["displayedImage", "linkRequest"], { activeCell: 0, activeViewport: () => source, shownViewports: () => [source, target], currentImage: () => ({}),
-      frameUid: () => "sourceframe", planeToken: () => "plane", seriesByKey: new Map([["old", { images: [targetImage] }]]), FRAME_LIST_CAP: 100,
+    const p = page(["displayedImage", "linkRequest", "mprCell", "countLinkSources", "syncRefLayer", "hideLineNodes"], { activeCell: 0, activeViewport: () => source, shownViewports: () => [source, target], currentImage: () => ({}),
+      frameUid: () => "sourceframe", planeToken: () => "plane", seriesByKey: new Map([["old", { images: [targetImage] }]]), FRAME_LIST_CAP: 100, LINK_SOURCES: 100,
       links: { scroll: false }, linkList: () => " old-frame", clearLine: vi.fn() });
     const request = p.call<{ body: string; sent: { image: unknown }[] }>("linkRequest");
     expect(request.body).toContain("target 1 0 0 old-frame"); expect(request.sent[0]!.image).toBe(targetImage);
@@ -491,7 +492,9 @@ describe("live preview adoption composition", () => {
     const state = { cell: 2, abort: new AbortController(), generation: 3, shown: "old RGB", want: {} };
     const counter = { textContent: "2 / 4" }, scrubber = { value: "1", max: "3", disabled: false };
     const checks = vi.fn(), clear = vi.fn();
-    const p = page([...common, "scheduleLive", "applyGrey", "adoptGrey", "resetValue", "displayedImage", "commitLabels"], { currentImage: () => next,
+    const p = page([...common, "scheduleLive", "applyGrey", "adoptGrey", "resetValue", "displayedImage", "commitLabels",
+      "clearImageLines", "syncRefLayer", "hideLineNodes", "anyToggleHeld", "shownViewports"], { layout: { columns: 1, rows: 1 }, viewports: [],
+      currentImage: () => next,
       requestGrey: (_image: unknown, options: { transport: { file: string } }) => { options.transport.file = "a.b"; return response.promise; }, filePosts: new Map([[f.file, "a.b"]]), noteKey: (image: { frame: number } | null) => image ? String(image.frame) : "", activeCell: 2, selected: 8, valueState: state,
       drawGrey: (view: typeof vp) => { expect(p.context.selected).toBe(8); expect(state.shown).toBe("old RGB"); expect(counter.textContent).toBe("2 / 4"); view.scale = 999; return true; },
       greyAspect: () => ({ x: 1, y: 1 }), windowWord: () => "", syncStage: vi.fn(), refreshMag: vi.fn(), notes: new Map(), draft: null, renderInk: vi.fn(),
@@ -555,7 +558,9 @@ describe("video grid visible-publication composition", () => {
       if (value instanceof Error) throw value; return value;
     });
     const draw = vi.fn(); const copy = vi.fn();
-    const p = page([...common, "publishVideoGrid", "paintTiles", "adoptGrey", "resetValue", "displayedImage", "commitLabels", "chooseWindow", "startPlay"], {
+    const p = page([...common, "publishVideoGrid", "paintTiles", "adoptGrey", "resetValue", "displayedImage", "commitLabels", "chooseWindow", "startPlay",
+      "clearImageLines", "syncRefLayer", "hideLineNodes", "anyToggleHeld", "shownViewports"], {
+      layout: { columns: 1, rows: 1 }, viewports: [],
       currentImage: () => f.image, cellShown: () => true, seriesOf: () => ({ images: [f.image, second] }), cacheKey: () => "k", drawable: () => true,
       refreshFrameWindows: vi.fn(), windowWord: () => "", fetchGrey: fetcher, paintGrey: vi.fn(), autoWords: () => "", greyAspect: () => ({ x: 1, y: 1 }), sizeTile: vi.fn(), lastPointer: null,
       filePosts: new Map([[f.file, "a.b"]]), activeCell: 2, selected: 8, valueState: state, noteKey: (image: { frame: number } | null) => image ? String(image.frame) : "", hideFault: vi.fn(), syncStage: vi.fn(), refreshMag: vi.fn(),

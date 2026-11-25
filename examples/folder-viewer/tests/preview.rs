@@ -9,13 +9,14 @@ use std::time::Duration;
 use ocelli_core::{Index, Pt};
 use ocelli_dicom::{FrameGeometry, MetadataSet, MultiframeMetadata, parse_part10};
 use ocelli_folder_viewer::{
-    AutoSource, FRAME_LIST_CAP, FrameRequest, ImagePoint, MeasureShape, Preview, PreviewError,
-    SLICES, ShutterState, Viewer, ViewerConfig, age_text, dicom_date_text, dicom_time_text,
-    exposure_mas, handle_connection, headers_json, inspect_json, measure_frame,
+    AutoSource, FRAME_LIST_CAP, FrameRequest, ImagePoint, LINK_SOURCES, MeasureShape, Preview,
+    PreviewError, SLICES, ShutterState, Viewer, ViewerConfig, age_text, dicom_date_text,
+    dicom_time_text, exposure_mas, handle_connection, headers_json, inspect_json, measure_frame,
     patient_orientation_letters, person_name_text, plane_from_token, plane_token,
     preview_first_frame, preview_frame, serve_on, slice,
 };
 use ocelli_pixel::VoiFunction;
+use ocelli_viewport::link::reference_segment;
 use ocelli_viewport::presentation::WindowPreset;
 
 #[test]
@@ -4687,19 +4688,25 @@ fn link_route_draws_the_axial_level() -> Result<(), String> {
     if source != axial_token("5e0") {
         return Err(format!("slice 2 is {source}"));
     }
-    let body = format!("source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
-    let want = r#"{"targets":[{"cell":1,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":"not-coplanar"}]}"#;
+    let body = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
+    let want = concat!(
+        r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":1,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":"not-coplanar"}]}]}"#
+    );
     for (name, addr) in link_viewers()? {
         expect_link(addr, name, &body, want)?;
         // An identical repeat is the same answer.
         expect_link(addr, name, &body, want)?;
         // With scroll off the line is drawn and no reason is given.
-        let off = format!("source 2.25.44000 {source}\ntarget 1 0 0 2.25.44000 {CORONAL}\n");
+        let off = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 0 2.25.44000 {CORONAL}\n");
         expect_link(
             addr,
             name,
             &off,
-            r#"{"targets":[{"cell":1,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]}"#,
+            concat!(
+                r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":1,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]}]}"#
+            ),
         )?;
     }
     Ok(())
@@ -4713,7 +4720,7 @@ fn link_route_scrolls_to_the_nearest_position() -> Result<(), String> {
     let source = axial_token("5e0");
     let stack = [axial_token("0e0"), axial_token("2.5e0"), axial_token("5e0")];
     let body = format!(
-        "source 2.25.44000 {source}\ntarget 4 0 1 2.25.44000 {} 2.25.44000 {} 2.25.44000 {}",
+        "source 4 ref 2.25.44000 {source}\ntarget 5 0 1 2.25.44000 {} 2.25.44000 {} 2.25.44000 {}",
         stack[0], stack[1], stack[2]
     );
     for (name, addr) in link_viewers()? {
@@ -4721,15 +4728,21 @@ fn link_route_scrolls_to_the_nearest_position() -> Result<(), String> {
             addr,
             name,
             &body,
-            r#"{"targets":[{"cell":4,"index":2,"line":null,"reason":"parallel"}]}"#,
+            concat!(
+                r#"{"sources":[{"cell":4,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":5,"index":2,"line":null,"reason":"parallel"}]}]}"#
+            ),
         )?;
         // Already on the nearest image: it does not move.
-        let still = body.replacen("target 4 0 1", "target 4 2 1", 1);
+        let still = body.replacen("target 5 0 1", "target 5 2 1", 1);
         expect_link(
             addr,
             name,
             &still,
-            r#"{"targets":[{"cell":4,"index":null,"line":null,"reason":"parallel"}]}"#,
+            concat!(
+                r#"{"sources":[{"cell":4,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":5,"index":null,"line":null,"reason":"parallel"}]}]}"#
+            ),
         )?;
     }
     Ok(())
@@ -4741,15 +4754,25 @@ fn link_route_refuses_another_frame() -> Result<(), String> {
     // C.7.4.1.1.1, and no registration is done. A missing source UID links
     // nothing either.
     let source = axial_token("5e0");
-    let want = r#"{"targets":[{"cell":1,"index":null,"line":null,"reason":"frame-of-reference"}]}"#;
+    let want = concat!(
+        r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":1,"index":null,"line":null,"reason":"frame-of-reference"}]}]}"#
+    );
     for (name, addr) in link_viewers()? {
-        let other = format!("source 2.25.44000 {source}\ntarget 1 0 1 2.25.44001 {CORONAL}");
+        let other = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44001 {CORONAL}");
         expect_link(addr, name, &other, want)?;
-        let missing = format!("source - {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
-        expect_link(addr, name, &missing, want)?;
+        // A source with no UID links nothing either, and the reply carries
+        // the `-` the body sent.
+        let missing = format!("source 0 ref - {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
+        expect_link(
+            addr,
+            name,
+            &missing,
+            r#"{"sources":[{"cell":0,"purpose":"ref","uid":"-","targets":[{"cell":1,"index":null,"line":null,"reason":"frame-of-reference"}]}]}"#,
+        )?;
         // One listed image in another frame refuses the whole target.
         let mixed = format!(
-            "source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL} 2.25.44001 {CORONAL}"
+            "source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL} 2.25.44001 {CORONAL}"
         );
         expect_link(addr, name, &mixed, want)?;
     }
@@ -4763,15 +4786,30 @@ fn link_route_refuses_a_missing_plane() -> Result<(), String> {
     // skipping the gap would move it on a list it cannot place.
     let source = axial_token("5e0");
     let body = format!(
-        "source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {} 2.25.44000 - 2.25.44000 {}",
+        "source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {} 2.25.44000 - 2.25.44000 {}",
         axial_token("0e0"),
         axial_token("5e0")
     );
-    let want = r#"{"targets":[{"cell":1,"index":null,"line":null,"reason":"no-plane"}]}"#;
     for (name, addr) in link_viewers()? {
-        expect_link(addr, name, &body, want)?;
-        let sourceless = format!("source 2.25.44000 -\ntarget 1 0 1 2.25.44000 {CORONAL}");
-        expect_link(addr, name, &sourceless, want)?;
+        expect_link(
+            addr,
+            name,
+            &body,
+            concat!(
+                r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":1,"index":null,"line":null,"reason":"no-plane"}]}]}"#
+            ),
+        )?;
+        let sourceless = format!("source 0 ref 2.25.44000 -\ntarget 1 0 1 2.25.44000 {CORONAL}");
+        expect_link(
+            addr,
+            name,
+            &sourceless,
+            concat!(
+                r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":1,"index":null,"line":null,"reason":"no-plane"}]}]}"#
+            ),
+        )?;
     }
     Ok(())
 }
@@ -4781,21 +4819,29 @@ fn link_route_answers_each_target() -> Result<(), String> {
     // Two targets in one body: cell 2 another frame, cell 5 `C`.
     let source = axial_token("5e0");
     let body = format!(
-        "source 2.25.44000 {source}\ntarget 2 0 0 2.25.1 {CORONAL}\ntarget 5 0 0 2.25.44000 {CORONAL}"
+        "source 0 ref 2.25.44000 {source}\ntarget 2 0 0 2.25.1 {CORONAL}\ntarget 5 0 0 2.25.44000 {CORONAL}"
     );
     let want = concat!(
-        r#"{"targets":[{"cell":2,"index":null,"line":null,"reason":"frame-of-reference"},"#,
-        r#"{"cell":5,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]}"#
+        r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":2,"index":null,"line":null,"reason":"frame-of-reference"},"#,
+        r#"{"cell":5,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]}]}"#
     );
     for (name, addr) in link_viewers()? {
         expect_link(addr, name, &body, want)?;
-        // A source with no target is an empty answer.
+        // A source with no target is an empty answer, and the one-source
+        // form without a cell and a purpose is refused.
         expect_link(
             addr,
             name,
-            &format!("source - {source}"),
-            r#"{"targets":[]}"#,
+            &format!("source 0 ref - {source}"),
+            r#"{"sources":[{"cell":0,"purpose":"ref","uid":"-","targets":[]}]}"#,
         )?;
+        let (header, _) = post_link(addr, format!("source - {source}").as_bytes())?;
+        if !header.starts_with("HTTP/1.1 400 ") {
+            return Err(format!(
+                "{name}: the one-source form was accepted: {header}"
+            ));
+        }
     }
     Ok(())
 }
@@ -4805,7 +4851,7 @@ fn link_route_refuses_a_malformed_body() -> Result<(), String> {
     // AC13. The page sends only text this process wrote, so anything else
     // is 400 `link` and links nothing.
     let source = axial_token("5e0");
-    let good = format!("source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
+    let good = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {CORONAL}");
     let non_unit = "0e0,0e0,0e0,2e0,0e0,0e0,0e0,1e0,0e0,7e-1,5e-1,96,128";
     let wide_field = format!(
         "{},0e0,0e0,1e0,0e0,0e0,0e0,1e0,0e0,7e-1,5e-1,96,128",
@@ -4814,23 +4860,38 @@ fn link_route_refuses_a_malformed_body() -> Result<(), String> {
     let cases: Vec<(&str, String)> = vec![
         ("empty", String::new()),
         ("no source", format!("target 1 0 1 2.25.44000 {CORONAL}")),
+        // Two source lines are well formed, so the refusal is the one-ref
+        // rule, and a body of one ref and one cut is the control below.
         (
-            "two sources",
-            format!("source - {source}\nsource - {source}"),
+            "two ref sources",
+            format!("source 0 ref - {source}\nsource 0 ref - {source}"),
         ),
         (
             "an unknown word",
             format!("{good}\nmove 1 0 1 2.25.44000 {CORONAL}"),
         ),
         (
-            "a source field more",
-            format!("source 2.25.44000 {source} 1\ntarget 1 0 1 - -"),
+            "a source word after a target line",
+            format!("{good}\nsource 2 cut - {source}"),
         ),
-        ("a source field less", "source 2.25.44000".to_owned()),
+        (
+            "a source field more",
+            format!("source 0 ref 2.25.44000 {source} 1\ntarget 1 0 1 - -"),
+        ),
+        ("a source field less", "source 0 ref 2.25.44000".to_owned()),
+        ("a source without a cell", format!("source - {source}")),
+        (
+            "a source cell past 8",
+            format!("source 9 ref - {source}\ntarget 1 0 1 - -"),
+        ),
+        (
+            "an unknown purpose",
+            format!("source 0 link - {source}\ntarget 1 0 1 - -"),
+        ),
         ("a double space", good.replacen("target 1", "target  1", 1)),
         (
             "a blank line",
-            format!("source - {source}\n\ntarget 1 0 1 - -"),
+            format!("source 0 ref - {source}\n\ntarget 1 0 1 - -"),
         ),
         ("two trailing newlines", format!("{good}\n\n")),
         ("a carriage return", good.replace('\n', "\r\n")),
@@ -4862,9 +4923,9 @@ fn link_route_refuses_a_malformed_body() -> Result<(), String> {
         ),
         (
             "a uid without a plane",
-            format!("source - {source}\ntarget 1 0 1 2.25.44000"),
+            format!("source 0 ref - {source}\ntarget 1 0 1 2.25.44000"),
         ),
-        ("no image", format!("source - {source}\ntarget 1 0 1")),
+        ("no image", format!("source 0 ref - {source}\ntarget 1 0 1")),
         (
             "shown out of range",
             good.replacen("target 1 0 1", "target 1 1 1", 1),
@@ -4898,6 +4959,13 @@ fn link_route_refuses_a_malformed_body() -> Result<(), String> {
         if !header.starts_with("HTTP/1.1 200 ") {
             return Err(format!("{name}: the good body was refused: {header}"));
         }
+        // Two source lines that differ in purpose are one body, not a
+        // refusal: the one-ref rule refuses two ref lines only.
+        let two = format!("source 0 ref - {source}\nsource 0 cut - {source}");
+        let (header, _) = post_link(addr, two.as_bytes())?;
+        if !header.starts_with("HTTP/1.1 200 ") {
+            return Err(format!("{name}: a ref and a cut were refused: {header}"));
+        }
     }
     Ok(())
 }
@@ -4912,12 +4980,16 @@ fn widest(digit: char, exponent: &str) -> String {
 #[test]
 fn link_body_cap_admits_the_largest_body() -> Result<(), String> {
     // AC13, the declared-length cap. The largest body the page can send:
-    // a 64 character UID on every line, PS3.5 Table 6.2-1, a token whose
-    // eleven `f64` fields are 24 characters and whose two `u32` fields are
-    // 10, eight targets, which is MAX_SIDE 3 squared less the source, each
-    // listing FRAME_LIST_CAP images and showing the last, and a newline after
-    // every line. It is accepted whole, and one byte more is refused from
-    // the declared length before any body is sent.
+    // 65536 source lines, which is LINK_SOURCES, each of the longest 385
+    // characters the grammar admits, a count field of ten digits so a
+    // leading-zero cell, the four character `grid` purpose, a 64 character
+    // UID on every line, PS3.5 Table 6.2-1, and a token whose eleven `f64`
+    // fields are 24 characters and whose two `u32` fields are 10, and nine
+    // targets, which is MAX_SIDE 3 squared now a target line's cell may
+    // equal a source cell, each listing FRAME_LIST_CAP images and showing
+    // the last, and a newline after every line. It is accepted whole, and
+    // one byte more is refused from the declared length before any body is
+    // sent.
     let uid = format!("2.25.{}", "1".repeat(59));
     let zero = widest('0', "0");
     let one = widest('1', "0");
@@ -4946,8 +5018,18 @@ fn link_body_cap_admits_the_largest_body() -> Result<(), String> {
     }
     let image = format!(" {uid} {token}");
     let shown = FRAME_LIST_CAP - 1;
-    let mut body = format!("source {uid} {token}\n");
-    for cell in 1..=8 {
+    let mut body = String::new();
+    for _ in 0..LINK_SOURCES {
+        let line = format!("source 0000000001 grid {uid} {token}\n");
+        if line.len() != 385 {
+            return Err(format!(
+                "the largest source line is {} characters",
+                line.len()
+            ));
+        }
+        body.push_str(&line);
+    }
+    for cell in 0..9 {
         body.push_str(&format!("target {cell} {shown} 1"));
         for _ in 0..FRAME_LIST_CAP {
             body.push_str(&image);
@@ -4963,12 +5045,15 @@ fn link_body_cap_admits_the_largest_body() -> Result<(), String> {
         request.extend_from_slice(body.as_bytes());
         let response = long_exchange(addr, &request)?;
         let (header, reply) = split_http(&response)?;
-        // Every image is at the same position, so each target moves to the
-        // first, index 0, and the axial planes are parallel.
+        // Every image is at the same position, so each pair's line is
+        // refused as parallel, and a grid pair answers a null index
+        // however the scroll field is set.
         let reply = std::str::from_utf8(reply).map_err(|_| "the reply is not text".to_owned())?;
+        let prefix =
+            format!(r#"{{"sources":[{{"cell":1,"purpose":"grid","uid":"{uid}","targets":"#);
         if !header.starts_with("HTTP/1.1 200 ")
-            || !reply
-                .starts_with(r#"{"targets":[{"cell":1,"index":0,"line":null,"reason":"parallel"}"#)
+            || !reply.starts_with(&prefix)
+            || !reply.contains(r#"{"cell":0,"index":null,"line":null,"reason":"parallel"}"#)
         {
             return Err(format!("{name}: the largest body was refused: {header}"));
         }
@@ -5005,6 +5090,209 @@ fn long_exchange(addr: SocketAddr, request: &[u8]) -> Result<Vec<u8>, String> {
         .read_to_end(&mut response)
         .map_err(|error| error.to_string())?;
     Ok(response)
+}
+
+/// The four numbers of the one `"line"` array in a reply, read back for a
+/// comparison against hand-computed values.
+fn line_numbers(reply: &str) -> Result<[f64; 4], String> {
+    let mark = r#""line":["#;
+    let at = reply
+        .find(mark)
+        .ok_or_else(|| "the reply carries no line".to_owned())?
+        + mark.len();
+    let end = reply[at..]
+        .find(']')
+        .ok_or_else(|| "the line does not close".to_owned())?
+        + at;
+    let mut numbers = [0.0; 4];
+    for (slot, field) in reply[at..end].split(',').enumerate() {
+        *numbers
+            .get_mut(slot)
+            .ok_or_else(|| "the line carries more than four numbers".to_owned())? =
+            field
+                .parse()
+                .map_err(|_| format!("{field} is not a number"))?;
+    }
+    Ok(numbers)
+}
+
+/// The four numbers of a hand-computed segment, asserted within 1e-9.
+fn within(nines: &str, got: [f64; 4], want: [f64; 4]) -> Result<(), String> {
+    for (at, (got, want)) in got.iter().zip(want).enumerate() {
+        if (got - want).abs() > 1e-9 {
+            return Err(format!("{nines}: number {at} is {got}, not {want}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn link_route_carries_the_hand_computed_cut() -> Result<(), String> {
+    // AC3, the hand-computed geometry fixture. The target is the synthetic
+    // axial geometry at IPP 0\0\0: 128 columns of 0.5 mm along x and 96
+    // rows of 0.7 mm along y, plane z = 0, PS3.3 C.7.6.2.1.1. The source is
+    // sagittal at x = 32: IPP 32\0\50, the row cosine 0\1\0 carrying 96
+    // columns of 0.5 mm and the column cosine 0\0\-1 carrying 128 rows of
+    // 0.7 mm, so its plane is x = 32 and its corners span y 0 to 47.5. Its
+    // left and right edges cut the target plane at (32, 0, 0) and
+    // (32, 47.5, 0), which in the target's index space, PS3.3 10.7.1.3 with
+    // Pixel Spacing element 1 dividing x and element 0 dividing y, is
+    // (64, 0) to (64, 67.857142857142857). A direct `reference_segment`
+    // call returns that, and the reply writes `ImagePoint::from_index` of
+    // it, which adds the page's pixel centre 0.5, so the page segment is
+    // (64.5, 0.5) to (64.5, 68.357142857142857).
+    let source = "3.2e1,0e0,5e1,0e0,1e0,0e0,0e0,0e0,-1e0,7e-1,5e-1,128,96";
+    let target = axial_token("0e0");
+    let source_plane = plane_from_token(source).ok_or("the sagittal token was refused")?;
+    let target_plane = plane_from_token(&target).ok_or("the axial token was refused")?;
+    let (start, end) =
+        reference_segment(&source_plane, &target_plane).map_err(|error| format!("{error:?}"))?;
+    within(
+        "the direct index segment",
+        [start.x, start.y, end.x, end.y],
+        // 47.5 / 0.7, PS3.3 10.7.1.3.
+        [64.0, 0.0, 64.0, 67.857_142_857_142_86],
+    )?;
+    let body = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 0 2.25.44000 {target}");
+    for (name, addr) in link_viewers()? {
+        let (header, reply) = post_link(addr, body.as_bytes())?;
+        if !header.starts_with("HTTP/1.1 200 ") {
+            return Err(format!("{name}: {header}"));
+        }
+        within(
+            "the reply page segment",
+            line_numbers(&reply)?,
+            // from_index adds the page's pixel centre 0.5 to each.
+            [64.5, 0.5, 64.5, 68.357_142_857_142_86],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn link_route_attributes_each_result_to_its_source() -> Result<(), String> {
+    // Two source lines in one body, answered in body order: the ref source
+    // shares the target's frame and draws the axial level, the cut source
+    // carries another frame and is refused, so each entry carries its own
+    // result and none is lost or swapped.
+    let source = axial_token("5e0");
+    let body = format!(
+        "source 0 ref 2.25.44000 {source}\nsource 1 cut 2.25.44001 {source}\ntarget 2 0 0 2.25.44000 {CORONAL}"
+    );
+    let want = concat!(
+        r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":2,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]},"#,
+        r#"{"cell":1,"purpose":"cut","uid":"2.25.44001","targets":"#,
+        r#"[{"cell":2,"index":null,"line":null,"reason":"frame-of-reference"}]}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_link(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn link_route_answers_no_index_on_a_grid_pair() -> Result<(), String> {
+    // The same stack, the same shown image and the same scroll field
+    // against two sources that differ only in purpose: the ref source
+    // moves the target to the nearest position, the grid source answers a
+    // null index, because the index moves a target only from the outlined
+    // viewport's displayed image.
+    let stack = [axial_token("0e0"), axial_token("2.5e0"), axial_token("5e0")];
+    let at = axial_token("2.5e0");
+    let body = format!(
+        "source 0 grid 2.25.44000 {at}\nsource 1 ref 2.25.44000 {at}\ntarget 2 0 1 2.25.44000 {} 2.25.44000 {} 2.25.44000 {}",
+        stack[0], stack[1], stack[2]
+    );
+    let want = concat!(
+        r#"{"sources":[{"cell":0,"purpose":"grid","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":2,"index":null,"line":null,"reason":"parallel"}]},"#,
+        r#"{"cell":1,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":2,"index":1,"line":null,"reason":"parallel"}]}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_link(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn link_route_skips_the_self_pair() -> Result<(), String> {
+    // The outlined cell holds a toggle, so the body names it as both a
+    // source and a target: the self pair is skipped, not refused, and the
+    // other target is still answered.
+    let source = axial_token("5e0");
+    let body = format!(
+        "source 0 ref 2.25.44000 {source}\ntarget 0 0 0 2.25.44000 {CORONAL}\ntarget 1 0 0 2.25.44000 {CORONAL}"
+    );
+    let want = concat!(
+        r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+        r#"[{"cell":1,"index":null,"line":[0.5,10.5,127.5,10.5],"reason":""}]}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_link(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn link_route_refuses_past_the_source_cap() -> Result<(), String> {
+    // A body carries at most LINK_SOURCES source lines, the same bound a
+    // target line's image list takes. One more is refused whole, and the
+    // cap itself is answered.
+    let line = "source 1 cut - -\n";
+    let at_cap = line.repeat(LINK_SOURCES);
+    let over = format!("{at_cap}{line}");
+    for (name, addr) in link_viewers()? {
+        let (header, reply) = post_link(addr, at_cap.as_bytes())?;
+        let prefix = r#"{"sources":[{"cell":1,"purpose":"cut","uid":"-","targets":[]}"#;
+        if !header.starts_with("HTTP/1.1 200 ") || !reply.starts_with(prefix) {
+            return Err(format!(
+                "{name}: LINK_SOURCES sources were refused: {header}"
+            ));
+        }
+        let (header, _) = post_link(addr, over.as_bytes())?;
+        if !header.starts_with("HTTP/1.1 400 ")
+            || header_line(&header, "X-Ocelli-Error") != Some("link")
+        {
+            return Err(format!(
+                "{name}: one source past the cap was read: {header}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_page_counts_its_link_sources_against_the_process_bound() -> Result<(), String> {
+    // The page refuses its grid sources past the process's LINK_SOURCES
+    // before sending, so the page constant and the Rust one must stay one
+    // value, read from the served page and the crate, never copied.
+    let response = one_exchange(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let (header, body) = split_http(&response)?;
+    if !header.contains("200") {
+        return Err("the page response was not 200".to_owned());
+    }
+    let page = std::str::from_utf8(body).map_err(|_| "the page is not utf-8".to_owned())?;
+    let mark = "const LINK_SOURCES = ";
+    let at = page
+        .find(mark)
+        .ok_or_else(|| "the page declares no LINK_SOURCES".to_owned())?
+        + mark.len();
+    let end = page[at..]
+        .find(';')
+        .ok_or_else(|| "LINK_SOURCES does not close".to_owned())?
+        + at;
+    let value: usize = page[at..end]
+        .trim()
+        .parse()
+        .map_err(|_| "LINK_SOURCES is not a number".to_owned())?;
+    if value != LINK_SOURCES {
+        return Err(format!(
+            "the page counts {value}, the process {LINK_SOURCES}"
+        ));
+    }
+    Ok(())
 }
 
 /// The text of `function <name>(` up to the first line that is `}`.
@@ -5115,7 +5403,7 @@ fn link_route_draws_the_line_on_the_moved_image() -> Result<(), String> {
     // 17.857142..., so a line left on image 0 would be at 18.357....
     let source = axial_token("5e0");
     let body = format!(
-        "source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {} 2.25.44000 {} 2.25.44000 {}",
+        "source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {} 2.25.44000 {} 2.25.44000 {}",
         tilted_token("0e0"),
         tilted_token("5e0"),
         tilted_token("1e1")
@@ -5125,7 +5413,10 @@ fn link_route_draws_the_line_on_the_moved_image() -> Result<(), String> {
             addr,
             name,
             &body,
-            r#"{"targets":[{"cell":1,"index":1,"line":[0.5,0.5,64,0.5],"reason":""}]}"#,
+            concat!(
+                r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":1,"index":1,"line":[0.5,0.5,64,0.5],"reason":""}]}]}"#
+            ),
         )?;
     }
     Ok(())
@@ -5138,13 +5429,16 @@ fn link_route_names_the_scroll_refusal_first() -> Result<(), String> {
     // The scroll refusal is named.
     let source = axial_token("5e0");
     let flat = "0e0,2e1,3e1,1e0,0e0,0e0,0e0,0e0,-1e0,0e0,5e-1,1,128";
-    let body = format!("source 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {flat}");
+    let body = format!("source 0 ref 2.25.44000 {source}\ntarget 1 0 1 2.25.44000 {flat}");
     for (name, addr) in link_viewers()? {
         expect_link(
             addr,
             name,
             &body,
-            r#"{"targets":[{"cell":1,"index":null,"line":null,"reason":"not-coplanar"}]}"#,
+            concat!(
+                r#"{"sources":[{"cell":0,"purpose":"ref","uid":"2.25.44000","targets":"#,
+                r#"[{"cell":1,"index":null,"line":null,"reason":"not-coplanar"}]}]}"#
+            ),
         )?;
     }
     Ok(())
@@ -5156,7 +5450,7 @@ fn link_route_refuses_a_target_past_the_frame_list() -> Result<(), String> {
     // more is refused whole, although it is far inside LINK_BODY_CAP.
     let source = axial_token("5e0");
     let at_cap = format!(
-        "source - {source}\ntarget 1 0 0{}",
+        "source 0 ref - {source}\ntarget 1 0 0{}",
         " - -".repeat(FRAME_LIST_CAP)
     );
     let over = format!("{at_cap} - -");

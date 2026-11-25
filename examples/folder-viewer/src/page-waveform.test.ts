@@ -112,7 +112,10 @@ function signalHarness() {
     vp: undefined,
   });
   const names = ["placeSignalControls", "remoteWaveformInput", "remoteLocalAction", "blankViewport", "remoteDeferred", "abortError", "signalCode", "retireSignal", "signalCurrent", "readSignalResponse",
-    "showLocalWaveform", "queueSignalDraw", "drawSignal", "layoutViewport", "retireSignalImageGestures", "clearSignalInput", "signalInputOwner", "syncSignalControls", "signalClearCaliper", "signalScale", "signalPoint", "signalReadout", "signalWheel", "signalPointerDown", "signalPointerMove", "signalPointerUp"];
+    "showLocalWaveform", "queueSignalDraw", "drawSignal", "layoutViewport", "retireSignalImageGestures", "clearSignalInput", "signalInputOwner", "syncSignalControls", "signalClearCaliper", "signalScale", "signalPoint", "signalReadout", "signalWheel", "signalPointerDown", "signalPointerMove", "signalPointerUp",
+    // The image-change line clearing the waveform display runs, with its
+    // own pair helpers, as the page's actual source.
+    "clearImageLines", "syncRefLayer", "hideLineNodes"];
   for (const name of names) runInContext(functions.get(name)!, context);
   const vp = runInContext("blankViewport(0)", context) as Record<string, unknown>;
   vp.dom = dom; context.vp = vp;
