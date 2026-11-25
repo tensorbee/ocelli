@@ -240,7 +240,9 @@ fn padding_unreadable_instance() -> Vec<u8> {
 
 /// Stage one synthetic Part 10 body on a fresh remote route and decode
 /// frame 0, the shared shape of the route half of each cross-route case.
-fn decoded_remote(file: &[u8]) -> StagedDecode {
+/// `expected` is the decode's transferred sample byte count, asserted so a
+/// fixture whose shape changed cannot pass quietly.
+fn decoded_remote_of(file: &[u8], expected: u32) -> StagedDecode {
     let body = multipart(file);
     let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
     let mut route = StagedDecode::new();
@@ -255,8 +257,17 @@ fn decoded_remote(file: &[u8]) -> StagedDecode {
         route.stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE),
         Ok(1)
     );
-    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    assert_eq!(
+        route.decode_staged(0, STUDY, SERIES, INSTANCE),
+        Ok(expected)
+    );
     route
+}
+
+/// `decoded_remote_of` for the 15 by 10 monochrome fixtures, 150 f32
+/// samples.
+fn decoded_remote(file: &[u8]) -> StagedDecode {
+    decoded_remote_of(file, 600)
 }
 
 /// Both routes refuse only the image's own automatic window when the
@@ -360,4 +371,216 @@ fn a_request_window_windows_the_transferred_samples_to_the_local_route_s_bytes()
         "stored 149 sits past the upper bound"
     );
     assert_eq!(drawn.as_slice(), preview.grey.as_slice(), "the same bytes");
+}
+
+// ---------------------------------------------------------------------------
+// Slice R2, S4's colour rows. The two routes draw one colour frame's bytes:
+// the local route's Preview.grey and the decode route's transferred samples
+// through the shared CpuRaster byte sink, read as u8 at the same positions.
+// ---------------------------------------------------------------------------
+
+/// AC28's colour row builder. An RGB photometric instance, PS3.3 C.7.6.3:
+/// five 8-bit pixels storing the device codes 5, 64, 128, 192 and 255, one
+/// code per pixel, interleaved, no window. `icc` writes the profile bytes
+/// into `(0028,2000)` before Pixel Data, PS3.3 C.7.6.3.1.6.
+fn rgb_instance(icc: Option<&[u8]>) -> Vec<u8> {
+    let mut pixels = Vec::new();
+    for value in [5_u8, 64, 128, 192, 255] {
+        pixels.extend([value, value, value]);
+    }
+    // PS3.5 6.2: an OB value pads to even length.
+    pixels.push(0);
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny meta"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    let mut dataset = [
+        text(8, 0x16, "UI", SOP),
+        text(8, 0x18, "UI", INSTANCE),
+        text(0x20, 0x0d, "UI", STUDY),
+        text(0x20, 0x0e, "UI", SERIES),
+        us(2, 3),
+        us(6, 0),
+        text(0x28, 4, "CS", "RGB"),
+        text(0x28, 8, "IS", "1"),
+        us(0x10, 5),
+        us(0x11, 1),
+        us(0x100, 8),
+        us(0x101, 8),
+        us(0x102, 7),
+        us(0x103, 0),
+    ]
+    .concat();
+    if let Some(profile) = icc {
+        dataset.extend(el(0x28, 0x2000, "OB", profile.to_vec()));
+    }
+    dataset.extend(el(0x7fe0, 0x10, "OB", pixels));
+    file.extend(dataset);
+    file
+}
+
+/// AC28's colour row, fixture two. The same frame carrying the committed
+/// F-240 gamma-1.0 sRGB profile in `(0028,2000)`. The profile is the one
+/// the local route's own ICC tests run (`fixtures/ICC-PROVENANCE.md`), and
+/// its hand rows are `crates/ocelli-pixel/tests/icc.rs:309` to `:344`.
+fn icc_rgb_instance() -> Vec<u8> {
+    rgb_instance(Some(include_bytes!("fixtures/icc_gamma1.icc")))
+}
+
+/// The decode route's transferred f32 display samples through the shared
+/// byte sink: one RGB triple per pixel, then `converted_rgb_bytes_into`
+/// applies the given window and the one byte rule (`byte_from_channel`,
+/// round half to even) and writes u8 bytes. This is the geometry-free
+/// counterpart of `CpuRaster::raster_converted_rgb_into`, the same module's
+/// window owner and byte sink, so the remote half of the comparison reads
+/// the same quantity the local route's `Preview.grey` carries.
+fn colour_bytes_from_samples(
+    samples: &[u8],
+    columns: usize,
+    center: f32,
+    width: f32,
+    invert: bool,
+) -> Vec<u8> {
+    use ocelli_pixel::{ColourWindow, Rgb};
+    let rgb: Vec<Rgb> = samples
+        .chunks_exact(12)
+        .map(|slot| Rgb {
+            r: f32::from_le_bytes(
+                slot.get(0..4)
+                    .and_then(|cell| cell.try_into().ok())
+                    .unwrap_or_else(|| unreachable!("an f32 channel")),
+            ),
+            g: f32::from_le_bytes(
+                slot.get(4..8)
+                    .and_then(|cell| cell.try_into().ok())
+                    .unwrap_or_else(|| unreachable!("an f32 channel")),
+            ),
+            b: f32::from_le_bytes(
+                slot.get(8..12)
+                    .and_then(|cell| cell.try_into().ok())
+                    .unwrap_or_else(|| unreachable!("an f32 channel")),
+            ),
+        })
+        .collect();
+    let window = ColourWindow::new(center, width, invert)
+        .unwrap_or_else(|error| unreachable!("the colour window: {error:?}"));
+    let mut out = vec![0_u8; rgb.len() * 3];
+    let mut scratch = Vec::new();
+    ocelli_render::converted_rgb_bytes_into(
+        &window,
+        &rgb,
+        u32::try_from(columns).unwrap_or_else(|_| unreachable!("tiny columns")),
+        &mut scratch,
+        &mut out,
+    )
+    .unwrap_or_else(|error| unreachable!("the shared byte sink: {error:?}"));
+    out
+}
+
+/// AC28, S4's first colour fixture. Both routes draw one RGB frame's bytes.
+/// The local route's colour window is the identity on 0 to 255, the skipped
+/// table at centre 128 and width 256, so the hand bytes are the device
+/// codes themselves, and `Preview`'s public fields carry that identity
+/// pair. The remote record carries the colour no-window form, centre 0 and
+/// width 0 with `window_source` 1 and `window_fn` LINEAR, the remote
+/// route's documented colour form, and both draw the same u8 bytes. A
+/// colour transform applied on one route only would leave one side's bytes
+/// somewhere else.
+#[test]
+fn the_two_routes_draw_one_rgb_frames_bytes() {
+    let file = rgb_instance(None);
+    let preview = preview_first_frame(&file)
+        .unwrap_or_else(|error| unreachable!("the RGB frame was refused: {error:?}"));
+    assert_eq!(preview.channels, 3, "one RGB preview");
+    assert_eq!(preview.auto, AutoSource::None, "colour carries no auto");
+    assert_eq!(preview.window_center.to_bits(), 0x4300_0000, "centre 128");
+    assert_eq!(preview.window_width.to_bits(), 0x4380_0000, "width 256");
+    assert_eq!(preview.window_function, "LINEAR");
+    assert!(!preview.inverted, "colour not inverted");
+    assert!(!preview.icc, "no profile requested");
+    // The identity window leaves the device codes, the hand bytes.
+    let hand: Vec<u8> = [5_u8, 64, 128, 192, 255]
+        .iter()
+        .flat_map(|value| [*value; 3])
+        .collect();
+    assert_eq!(preview.grey, hand, "the local route draws the device codes");
+
+    let route = decoded_remote_of(&file, 60);
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 0), 1, "kind colour");
+    assert_eq!(u32_at(facts, 20), 0, "the colour no-window form");
+    assert_eq!(u32_at(facts, 24), 0, "the colour no-window form");
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR");
+    assert_eq!(u32_at(facts, 32), 0, "not inverted");
+    assert_eq!(u32_at(facts, 36), 1, "the colour no-window source");
+    assert_eq!(u32_at(facts, 40), AUTO_WINDOW_INDEX, "no stored pair");
+    assert_eq!(u32_at(facts, 44), 0, "no profile present");
+    assert_eq!(route.samples().len(), 60, "five pixels, three f32 channels");
+    let drawn = colour_bytes_from_samples(
+        route.samples(),
+        5,
+        preview.window_center,
+        preview.window_width,
+        preview.inverted,
+    );
+    assert_eq!(drawn, preview.grey, "the same bytes at the same positions");
+    assert_eq!(drawn, hand, "the device codes through the shared sink");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// AC28, S4's second colour fixture. The same two routes, one frame
+/// carrying the committed F-240 gamma-1.0 sRGB profile. Both routes apply
+/// the profile exactly once, in the local recipe and at the decode route's
+/// stage 4, so the u8 bytes are the hand rows of
+/// `crates/ocelli-pixel/tests/icc.rs:339` to `:343`, 38, 137, 188, 225 and
+/// 255. A colour or ICC transform applied on one route only would leave
+/// one side at the device codes 5, 64, 128, 192, 255, and a second
+/// application would darken both.
+#[test]
+fn the_two_routes_draw_one_icc_frames_bytes() {
+    let file = icc_rgb_instance();
+    let preview = preview_first_frame(&file)
+        .unwrap_or_else(|error| unreachable!("the ICC frame was refused: {error:?}"));
+    assert_eq!(preview.channels, 3, "one RGB preview");
+    assert!(preview.icc, "the file requested ICC colour management");
+    // The hand rows of icc.rs:339 to :343, per channel, neutral pixels.
+    let hand: Vec<u8> = [38_u8, 137, 188, 225, 255]
+        .iter()
+        .flat_map(|value| [*value; 3])
+        .collect();
+    assert_eq!(preview.grey, hand, "the local route draws the hand rows");
+
+    let route = decoded_remote_of(&file, 60);
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 44), 1, "the profile is applied");
+    assert_eq!(u32_at(facts, 48), 0, "an applied profile names no kind");
+    assert_eq!(route.samples().len(), 60, "five pixels, three f32 channels");
+    let drawn = colour_bytes_from_samples(
+        route.samples(),
+        5,
+        preview.window_center,
+        preview.window_width,
+        preview.inverted,
+    );
+    assert_eq!(drawn, preview.grey, "the same bytes at the same positions");
+    assert_eq!(drawn, hand, "the hand rows through the shared sink");
+    assert_eq!(route.parse_count(), 1);
 }

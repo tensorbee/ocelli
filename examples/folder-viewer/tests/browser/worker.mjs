@@ -49,6 +49,7 @@ import { startSyntheticDicomweb } from "./dicomweb.mjs";
 const STUDY = "2.25.203001";
 const SERIES = "2.25.203002";
 const QUADRANTS = "2.25.203003";
+const JXL = "2.25.203004";
 const FETCHED = "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.";
 const SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
 
@@ -90,6 +91,50 @@ function quadrantImage(uid) {
     shortEl(0x28, 0x102, "US", u16(15)), shortEl(0x28, 0x103, "US", u16(0)),
     shortEl(0x28, 0x1050, "DS", text("127.5")), shortEl(0x28, 0x1051, "DS", text("255")),
     shortEl(0x28, 0x1056, "CS", text("LINEAR_EXACT")), longEl(0x7fe0, 0x10, "OW", pixels)
+  ]);
+}
+
+// F-202 AC8. A monochrome instance whose transfer syntax is JPEG XL JPEG
+// Recompression, PS3.5 Annex A's 1.2.840.10008.1.2.4.111, known to the
+// registry and unregistered in this build. PS3.5 A.4 and 7.5: an
+// encapsulated transfer syntax carries Pixel Data as an undefined-length OB
+// with an empty Basic Offset Table item, one fragment and the sequence end.
+// The fragment bytes are never read: the refusal happens at the decode
+// worker's stage-time registry lookup.
+function jpegXlImage(uid) {
+  const sop = "1.2.840.10008.5.1.4.1.1.7";
+  const meta = Buffer.concat([
+    longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", text(sop, true)),
+    shortEl(2, 3, "UI", text(uid, true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.4.111", true)),
+    shortEl(2, 0x12, "UI", text("2.25.203", true))
+  ]);
+  const groupLength = Buffer.alloc(4); groupLength.writeUInt32LE(meta.length);
+  const item = (bytes) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt16LE(0xfffe, 0); header.writeUInt16LE(0xe000, 2);
+    header.writeUInt32LE(bytes.length, 4);
+    return Buffer.concat([header, bytes]);
+  };
+  const pixel = Buffer.concat([
+    Buffer.from([0xe0, 0x7f, 0x10, 0x00]), Buffer.from("OB"), Buffer.from([0, 0]),
+    Buffer.from([0xff, 0xff, 0xff, 0xff]),
+    item(Buffer.alloc(0)), item(Buffer.alloc(16)),
+    Buffer.from([0xfe, 0xff, 0xdd, 0xe0]), Buffer.from([0, 0, 0, 0])
+  ]);
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
+    shortEl(8, 0x16, "UI", text(sop, true)), shortEl(8, 0x18, "UI", text(uid, true)),
+    shortEl(8, 0x60, "CS", text("OT")),
+    shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
+    shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
+    shortEl(0x28, 8, "IS", text("1")),
+    shortEl(0x28, 0x10, "US", u16(64)), shortEl(0x28, 0x11, "US", u16(64)),
+    shortEl(0x28, 0x100, "US", u16(16)), shortEl(0x28, 0x101, "US", u16(16)),
+    shortEl(0x28, 0x102, "US", u16(15)), shortEl(0x28, 0x103, "US", u16(0)),
+    shortEl(0x28, 0x1052, "DS", text("0")), shortEl(0x28, 0x1053, "DS", text("1")),
+    pixel
   ]);
 }
 
@@ -161,7 +206,7 @@ async function main() {
   if (!binary) throw new Error("F202_VIEWER_BINARY must name the separately built normal viewer");
   const port = await freePort(), origin = `http://127.0.0.1:${port}`;
   const upstream = await startSyntheticDicomweb({ origin, study: STUDY, series: SERIES,
-    instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }] });
+    instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }, { uid: JXL, part10: jpegXlImage(JXL) }] });
   const nativePort = await freePort();
   const proxy = await relay(port, nativePort);
   let viewer, browser;
@@ -302,6 +347,54 @@ async function main() {
     assert.deepEqual(errors, []);
     console.log(`remote batch supersession: suspended ${JSON.stringify(flushes.suspended)}, dispatched ${JSON.stringify(flushes.dispatched)}, window ${JSON.stringify(window_)}, pixels ${JSON.stringify(pixels)}`);
     console.log("the held remote batch never dispatches after a newer choice on the same viewport");
+
+    // F-202 AC8. A staged instance whose transfer syntax is JPEG XL JPEG
+    // Recompression refuses `unsupported-syntax` by name, the workers stay
+    // usable, and a following valid instance displays. The page's
+    // stage-refusal sentence is the one it writes today, the AC36
+    // precedent: the code travels in the refusal reply, and the sentence
+    // names only the waveform codes by design, so the assertion matches
+    // what the page writes.
+    const refusal = "The remote instance could not be staged.";
+    // After a settled draw. The quadrants frame above is published and
+    // settled, so the release and the refusal run after a settled draw.
+    await page.click("#remote-local"); await state(page, "The DICOMweb panel is idle.");
+    await page.locator("#remote-list button", { hasText: JXL }).click();
+    await state(page, FETCHED);
+    await page.click("#remote-display");
+    await state(page, refusal);
+    assert.equal(await page.evaluate(() => activeViewport().remoteDisplayed), false,
+      "the refusal drew no fallback frame");
+    await page.locator("#remote-list button", { hasText: QUADRANTS }).click();
+    await state(page, FETCHED);
+    await page.click("#remote-display");
+    await state(page, SHOWN);
+    assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
+      "the workers stay usable: the valid instance displays after the refusal");
+    // Before any settled draw: a fresh page refuses first and still serves
+    // the valid instance afterwards.
+    const first = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+    first.setDefaultTimeout(30000);
+    const firstErrors = [];
+    first.on("pageerror", (error) => firstErrors.push(error.message));
+    await first.goto(origin);
+    await first.click("#source-dicomweb");
+    await first.locator("#remote-list button", { hasText: STUDY }).click();
+    await first.locator("#remote-list button", { hasText: SERIES }).click();
+    await first.locator("#remote-list button", { hasText: JXL }).click();
+    await state(first, FETCHED);
+    await first.click("#remote-display");
+    await state(first, refusal);
+    assert.equal(await first.evaluate(() => activeViewport().remoteDisplayed), false,
+      "the first display is the refusal, never a fallback draw");
+    await first.locator("#remote-list button", { hasText: QUADRANTS }).click();
+    await state(first, FETCHED);
+    await first.click("#remote-display");
+    await state(first, SHOWN);
+    assert.deepEqual(await remotePixels(first), [0, 64, 128, 255],
+      "the workers stay usable before any draw: the valid instance displays");
+    assert.deepEqual(firstErrors, []);
+    console.log("AC8: the JPEG XL stage refusal names no fallback draw and the valid instance displays before and after a settled draw:", JSON.stringify(refusal));
   } finally {
     try { if (browser) await browser.close(); }
     finally {

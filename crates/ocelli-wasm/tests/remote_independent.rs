@@ -1519,6 +1519,416 @@ fn a_stored_window_still_applies_when_the_padding_is_refused() {
     assert_eq!(route.parse_count(), 1);
 }
 
+// ---------------------------------------------------------------------------
+// Slice R2. The F-240 ICC subset on the decode route, PS3.3 C.7.6.3.1.6, and
+// the JPEG XL JPEG Recompression refusal, PS3.5 Annex A. The applied
+// profile is the committed F-240 gamma-1.0 fixture the icc.rs rows run
+// against, and the refused shapes are built with the minimal-profile shape
+// of crates/ocelli-pixel/tests/icc.rs:134.
+// ---------------------------------------------------------------------------
+
+/// The tier C byte rule, `docs/lld/render-graph.md`, the same rule
+/// `crates/ocelli-pixel/tests/icc.rs:80` implements: a value at or below 0
+/// stores 0, a value at or above 255 stores 255, and otherwise the nearest
+/// code stores with a tie to the even code.
+fn byte(value: f32) -> u8 {
+    use ocelli_core::exact_f32_integer;
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    if value >= 255.0 {
+        return 255;
+    }
+    let floor = value.floor();
+    let Ok(exact) = exact_f32_integer(floor) else {
+        return 0;
+    };
+    let frac = value - floor;
+    let floor_is_even = exact.magnitude % 2 == 0;
+    let tie = frac.to_bits() == 0.5_f32.to_bits();
+    let up = frac > 0.5 || (tie && !floor_is_even);
+    let code = exact.magnitude + u64::from(up);
+    u8::try_from(code).unwrap_or(255)
+}
+
+/// A colour instance carrying an ICC Profile element, PS3.3 C.7.6.3.1.6's
+/// `(0028,2000)`. Five 8-bit RGB pixels store the device codes 5, 64, 128,
+/// 192 and 255, one code per pixel, interleaved, so the ICC rows of
+/// `crates/ocelli-pixel/tests/icc.rs:322` to `:344` read directly off the
+/// samples. The device code 5 row is the knee row: reading the transfer
+/// function's knee as the decode threshold would answer about 64.6 there
+/// instead of 38, `icc.rs:315` to `:320`. `icc` is the profile bytes, or
+/// None for the twin without a profile.
+fn icc_rgb_instance(icc: Option<&[u8]>) -> Vec<u8> {
+    let mut pixels = Vec::new();
+    for value in [5_u8, 64, 128, 192, 255] {
+        pixels.extend([value, value, value]);
+    }
+    // PS3.5 6.2: an OB value pads to even length. The pad adds no profile
+    // byte, because every ICC.1 tag is padded to four bytes.
+    pixels.push(0);
+    let mut dataset = [
+        text(8, 0x16, "UI", SOP),
+        text(8, 0x18, "UI", INSTANCE),
+        text(0x20, 0x0d, "UI", STUDY),
+        text(0x20, 0x0e, "UI", SERIES),
+        us(2, 3),
+        us(6, 0),
+        text(0x28, 4, "CS", "RGB"),
+        text(0x28, 8, "IS", "1"),
+        us(0x10, 5),
+        us(0x11, 1),
+        us(0x100, 8),
+        us(0x101, 8),
+        us(0x102, 7),
+        us(0x103, 0),
+    ]
+    .concat();
+    if let Some(profile) = icc {
+        dataset.extend(el(0x28, 0x2000, "OB", profile.to_vec()));
+    }
+    dataset.extend(el(0x7fe0, 0x10, "OB", pixels));
+    flat_instance(&dataset)
+}
+
+/// One tag's signature and its payload bytes, `icc.rs`'s own shape.
+type IccTag = ([u8; 4], Vec<u8>);
+
+/// Assemble a refused profile with the minimal-profile shape of
+/// `crates/ocelli-pixel/tests/icc.rs:134`: the ICC.1:2022 7.2 header over
+/// the 7.3 tag table, each tag padded to its four-byte boundary, and the
+/// size field written last. The header carries 7.2.4's version 4.4.0.0,
+/// 7.2.9's signature and 7.2.16's D50 illuminant.
+fn refused_profile(class: &[u8; 4], space: &[u8; 4], pcs: &[u8; 4], tags: &[IccTag]) -> Vec<u8> {
+    let mut out = vec![0_u8; 128];
+    out.get_mut(8..12)
+        .unwrap_or_default()
+        .copy_from_slice(&[0x04, 0x40, 0x00, 0x00]);
+    out.get_mut(12..16)
+        .unwrap_or_default()
+        .copy_from_slice(class);
+    out.get_mut(16..20)
+        .unwrap_or_default()
+        .copy_from_slice(space);
+    out.get_mut(20..24).unwrap_or_default().copy_from_slice(pcs);
+    out.get_mut(36..40)
+        .unwrap_or_default()
+        .copy_from_slice(b"acsp");
+    out.get_mut(68..80).unwrap_or_default().copy_from_slice(&[
+        0x00, 0x00, 0xF6, 0xD6, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xD3, 0x2D,
+    ]);
+    let mut entries = Vec::new();
+    entries.extend_from_slice(&u32::try_from(tags.len()).unwrap_or(0).to_be_bytes());
+    let mut offset = 128 + 4 + tags.len() * 12;
+    for (signature, payload) in tags {
+        entries.extend_from_slice(signature);
+        entries.extend_from_slice(&u32::try_from(offset).unwrap_or(u32::MAX).to_be_bytes());
+        entries.extend_from_slice(
+            &u32::try_from(payload.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        offset += payload.len();
+        offset = offset.div_ceil(4) * 4;
+    }
+    out.extend_from_slice(&entries);
+    for (_signature, payload) in tags {
+        out.extend_from_slice(payload);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    let size = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    out.get_mut(0..4)
+        .unwrap_or_default()
+        .copy_from_slice(&size.to_be_bytes());
+    out
+}
+
+/// AC22. The committed F-240 gamma-1.0 sRGB matrix profile,
+/// `crates/ocelli-pixel/tests/fixtures/icc/gamma1.icc`, the exact bytes the
+/// fixture rows of `crates/ocelli-pixel/tests/icc.rs` run against and the
+/// same published colourants its hand computation derives, ICC.1:2022
+/// Table 7 and the sRGB characterisation note. Its TRC is the
+/// u8Fixed8Number 1.0, so the linear value is the device code over 255 and
+/// the IEC 61966-2-1 encoding gives, per channel, about 38.25, 137.2066,
+/// 187.845, 224.9999 and 255, hand-computed at `icc.rs:309` to `:344`. The
+/// decode route applies the profile once, at stage 4, so the transferred
+/// samples carry the transform, the record marks `icc` 1, and the u8
+/// replies are the hand rows 38, 137, 188, 225 and 255.
+#[test]
+fn an_icc_profile_in_the_f240_subset_is_applied_decode_side() {
+    use ocelli_core::Stored;
+    use ocelli_pixel::{
+        ColorTransform, DecodedLayout, DecodedPhotometric, IccProfile, IccTransform,
+        PhotometricInterpretation, PixelDataEncoding, PlanarConfiguration, Rgb, SampleLayout,
+    };
+    // icc.rs's one tolerance, its module comment: the s15Fixed16 colourant
+    // quantisation reaches at most 0.0029 of 255 on these rows, and the
+    // smallest wrong implementation moves a row by about 0.31.
+    const TOLERANCE: f32 = 0.05;
+    let profile: &[u8] = include_bytes!("../../ocelli-pixel/tests/fixtures/icc/gamma1.icc");
+    // The independent expected route: the pixel crate's own transform over
+    // the fixture samples, the route icc.rs proves by hand, built here from
+    // the published constants and never from the decode route's output.
+    let layout = SampleLayout::new(
+        3,
+        PhotometricInterpretation::Rgb,
+        Some(PlanarConfiguration::Interleaved),
+    )
+    .unwrap_or_else(|error| unreachable!("an interleaved RGB layout: {error:?}"));
+    let transform = ColorTransform::resolve(
+        layout,
+        PixelDataEncoding::Native,
+        DecodedPhotometric::Preserved,
+        DecodedLayout::Preserved,
+        None,
+    )
+    .unwrap_or_else(|error| unreachable!("an RGB route: {error:?}"))
+    .with_icc(IccTransform::from(
+        IccProfile::parse(profile)
+            .unwrap_or_else(|error| unreachable!("the F-240 profile parses: {error:?}")),
+    ));
+    let stored: Vec<Stored> = [5.0_f32, 64.0, 128.0, 192.0, 255.0]
+        .into_iter()
+        .flat_map(|value| [value, value, value])
+        .map(Stored)
+        .collect();
+    let mut expected = vec![Rgb::BLACK; 5];
+    transform
+        .map_into(&stored, &mut expected, 5)
+        .unwrap_or_else(|error| unreachable!("the expected route maps: {error:?}"));
+
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(icc_rgb_instance(Some(profile))));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(60));
+    let samples = route.samples();
+    assert_eq!(samples.len(), 60, "five pixels, three f32 channels each");
+    let mut replies = [0_u8; 5];
+    for (pixel, want) in expected.iter().enumerate() {
+        let at = pixel * 12;
+        let channel = |start: usize| {
+            f32::from_le_bytes(
+                samples
+                    .get(start..start + 4)
+                    .and_then(|slot| slot.try_into().ok())
+                    .unwrap_or_else(|| unreachable!("sample at {start}")),
+            )
+        };
+        let (red, green, blue) = (channel(at), channel(at + 4), channel(at + 8));
+        assert!(
+            (red - want.r).abs() < TOLERANCE
+                && (green - want.g).abs() < TOLERANCE
+                && (blue - want.b).abs() < TOLERANCE,
+            "pixel {pixel} was ({red}, {green}, {blue}), wanted ({}, {}, {})",
+            want.r,
+            want.g,
+            want.b
+        );
+        let reply = byte(red);
+        assert_eq!(byte(green), reply, "a neutral pixel stays neutral");
+        assert_eq!(byte(blue), reply, "a neutral pixel stays neutral");
+        *replies
+            .get_mut(pixel)
+            .unwrap_or_else(|| unreachable!("five rows")) = reply;
+    }
+    assert_eq!(
+        replies,
+        [38, 137, 188, 225, 255],
+        "the hand rows of icc.rs:339 to :343"
+    );
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 44), 1, "the profile is applied");
+    assert_eq!(u32_at(facts, 48), 0, "an applied profile names no kind");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// AC22's twin. The same frame without the profile draws the device codes
+/// unchanged, exact in f32 through the 8-bit identity scale, so the applied
+/// profile's samples differ from these by the profile's transform. A route
+/// that drops the profile quietly would transfer these bytes for both
+/// frames.
+#[test]
+fn the_same_frame_without_the_profile_keeps_the_device_codes() {
+    let mut route = StagedDecode::new();
+    stage_preset_fixture(&mut route, &multipart(icc_rgb_instance(None)));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(60));
+    // Three interleaved f32 channels per pixel, so flat channel i carries
+    // device code i / 3.
+    for (channel, slot) in route.samples().chunks_exact(4).enumerate() {
+        let wanted = [5.0_f32, 64.0, 128.0, 192.0, 255.0]
+            .get(channel / 3)
+            .unwrap_or_else(|| unreachable!("fifteen channels"));
+        assert_eq!(slot, wanted.to_le_bytes().as_slice(), "channel {channel}");
+    }
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 44), 0, "no profile present");
+    assert_eq!(u32_at(facts, 48), 0, "no kind");
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// AC23. The three refused profile kinds the record names, PS3.3
+/// C.7.6.3.1.6 with D-30's named notice. Each frame still draws in device
+/// RGB, the samples unchanged, and the record marks `icc` 2 with `icc_kind`
+/// 1, 9 and 10, the folder viewer's `read_profile` order restated in the
+/// route's `icc_kinds` table. A silent device-RGB draw with no notice would
+/// carry `icc` 0, a refusal that left the frame undrawn would decode
+/// nothing, and a kind list that is not the 15 of `colour.rs:89` to `:109`
+/// would renumber these.
+#[test]
+fn refused_icc_profiles_keep_device_rgb_and_name_their_kind() {
+    // Kind 1, a lookup-table profile. ICC.1:2022 8.10: one A2B0 tag asks
+    // for the lookup-table answer, refused even beside the matrix tags.
+    let lut = refused_profile(b"mntr", b"RGB ", b"XYZ ", &[(*b"A2B0", vec![0; 4])]);
+    // Kind 9, an unsupported data colour space, ICC.1:2022 Table 19.
+    let cmyk = refused_profile(b"mntr", b"CMYK", b"XYZ ", &[]);
+    // Kind 10, a Lab PCS, ICC.1:2022 7.2.7.
+    let lab = refused_profile(b"mntr", b"RGB ", b"Lab ", &[]);
+    for (profile, kind) in [(lut, 1_u32), (cmyk, 9), (lab, 10)] {
+        let mut route = StagedDecode::new();
+        stage_preset_fixture(&mut route, &multipart(icc_rgb_instance(Some(&profile))));
+        assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(60));
+        // Three interleaved f32 channels per pixel, so flat channel i
+        // carries device code i / 3.
+        for (channel, slot) in route.samples().chunks_exact(4).enumerate() {
+            let wanted = [5.0_f32, 64.0, 128.0, 192.0, 255.0]
+                .get(channel / 3)
+                .unwrap_or_else(|| unreachable!("fifteen channels"));
+            assert_eq!(slot, wanted.to_le_bytes().as_slice(), "channel {channel}");
+        }
+        let facts = route.facts();
+        assert_eq!(facts.len(), 76);
+        assert_eq!(u32_at(facts, 44), 2, "present and not applied");
+        assert_eq!(u32_at(facts, 48), kind, "the record's kind code");
+        assert_eq!(route.parse_count(), 1);
+    }
+}
+
+/// AC8. A staged instance whose transfer syntax is JPEG XL JPEG
+/// Recompression, PS3.5 Annex A's `1.2.840.10008.1.2.4.111`, is known to
+/// the registry (`crates/ocelli-codec/src/registry.rs:38`'s
+/// `KNOWN_TRANSFER_SYNTAXES`) and unregistered in this build, so the stage
+/// refuses by name with `unsupported-syntax` and changes nothing. The
+/// worker stays usable: the same route stages and decodes a following
+/// valid instance, both before any draw and again after a settled one, so
+/// a refusal poisons nothing.
+#[test]
+fn a_jpeg_xl_jpeg_recompression_stage_refuses_by_name_and_the_worker_stays_usable() {
+    const JPEG_XL_JPEG_RECOMPRESSION: &str = "1.2.840.10008.1.2.4.111";
+    assert!(
+        ocelli_codec::KNOWN_TRANSFER_SYNTAXES.contains(&JPEG_XL_JPEG_RECOMPRESSION),
+        "the syntax is known to the registry"
+    );
+    let mut route = StagedDecode::new();
+    // Before any draw: a fresh route refuses by name.
+    let mut staged = stage_preset_fixture_result(&mut route, &multipart(jpeg_xl_instance()));
+    assert_eq!(
+        staged.err().as_deref(),
+        Some("unsupported-syntax"),
+        "the refusal is named, not a generic decode error"
+    );
+    // The refusal left the slot droppable and nothing staged.
+    assert_eq!(route.release_body(), 1);
+    // A following valid instance stages and decodes. AC16's fixture is ten
+    // by ten, so one hundred f32 modality values, 400 bytes.
+    stage_preset_fixture(&mut route, &multipart(auto_window_fixture()));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(400));
+    assert_eq!(route.facts().len(), 76);
+    // After a settled draw: the refusal again, then recovery on the same
+    // route.
+    assert_eq!(route.release_body(), 1);
+    staged = stage_preset_fixture_result(&mut route, &multipart(jpeg_xl_instance()));
+    assert_eq!(staged.err().as_deref(), Some("unsupported-syntax"));
+    assert_eq!(route.release_body(), 1);
+    stage_preset_fixture(&mut route, &multipart(auto_window_fixture()));
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(400));
+    assert_eq!(route.facts().len(), 76);
+    assert_eq!(route.parse_count(), 1);
+}
+
+/// `stage_preset_fixture`'s Result form, for a staged body that is expected
+/// to refuse: the body is admitted and written exactly the same way, and
+/// the stage outcome returns to the caller.
+fn stage_preset_fixture_result(route: &mut StagedDecode, body: &[u8]) -> Result<String, String> {
+    let len = u32::try_from(body.len()).unwrap_or_default();
+    let address = route.alloc(len);
+    assert_ne!(address, 0);
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted synthetic slot"))
+        .copy_from_slice(body);
+    route
+        .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
+        .map(|frames| format!("{frames}"))
+        .map_err(|error| error.code().to_owned())
+}
+
+/// AC8. A monochrome instance whose transfer syntax is JPEG XL JPEG
+/// Recompression. PS3.5 A.4: an encapsulated transfer syntax carries Pixel
+/// Data as an undefined-length OB holding an empty Basic Offset Table item
+/// and one fragment, the shape the bounded parse requires before the
+/// stage-time registry lookup refuses the syntax.
+fn jpeg_xl_instance() -> Vec<u8> {
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.4.111"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny meta"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    // The encapsulated Pixel Data element, PS3.5 A.4 and 7.5: OB with an
+    // undefined length, an empty Basic Offset Table item, one fragment and
+    // the sequence end. The fragment bytes are never read: the refusal
+    // happens at the stage-time registry lookup, before any frame decode.
+    let mut pixel = vec![0xe0, 0x7f, 0x10, 0x00];
+    pixel.extend(b"OB");
+    pixel.extend([0, 0]);
+    pixel.extend(0xffff_ffff_u32.to_le_bytes());
+    pixel.extend(item(Vec::new()));
+    pixel.extend(item(vec![0; 16]));
+    pixel.extend(0xfffe_u16.to_le_bytes());
+    pixel.extend(0xe0dd_u16.to_le_bytes());
+    pixel.extend(0_u32.to_le_bytes());
+    file.extend(
+        [
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 15),
+            us(0x11, 10),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            pixel,
+        ]
+        .concat(),
+    );
+    file
+}
+
 /// A no-window 2 by 2 16-bit MONOCHROME2 file, rescale 1 and 0, so the
 /// decode takes the automatic window over this frame's own samples. The
 /// frame's bytes are the four stored samples 100, 200, 300 and 400, which
