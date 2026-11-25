@@ -376,7 +376,8 @@ fn a_request_window_windows_the_transferred_samples_to_the_local_route_s_bytes()
 // ---------------------------------------------------------------------------
 // Slice R2, S4's colour rows. The two routes draw one colour frame's bytes:
 // the local route's Preview.grey and the decode route's transferred samples
-// through the shared CpuRaster byte sink, read as u8 at the same positions.
+// committed into a host-side render session and drawn by the route's real
+// draw, read as u8 at the same positions.
 // ---------------------------------------------------------------------------
 
 /// AC28's colour row builder. An RGB photometric instance, PS3.3 C.7.6.3:
@@ -443,54 +444,66 @@ fn icc_rgb_instance() -> Vec<u8> {
     rgb_instance(Some(include_bytes!("fixtures/icc_gamma1.icc")))
 }
 
-/// The decode route's transferred f32 display samples through the shared
-/// byte sink: one RGB triple per pixel, then `converted_rgb_bytes_into`
-/// applies the given window and the one byte rule (`byte_from_channel`,
-/// round half to even) and writes u8 bytes. This is the geometry-free
-/// counterpart of `CpuRaster::raster_converted_rgb_into`, the same module's
-/// window owner and byte sink, so the remote half of the comparison reads
-/// the same quantity the local route's `Preview.grey` carries.
-fn colour_bytes_from_samples(
-    samples: &[u8],
-    columns: usize,
-    center: f32,
-    width: f32,
-    invert: bool,
-) -> Vec<u8> {
-    use ocelli_pixel::{ColourWindow, Rgb};
-    let rgb: Vec<Rgb> = samples
-        .chunks_exact(12)
-        .map(|slot| Rgb {
-            r: f32::from_le_bytes(
-                slot.get(0..4)
-                    .and_then(|cell| cell.try_into().ok())
-                    .unwrap_or_else(|| unreachable!("an f32 channel")),
-            ),
-            g: f32::from_le_bytes(
-                slot.get(4..8)
-                    .and_then(|cell| cell.try_into().ok())
-                    .unwrap_or_else(|| unreachable!("an f32 channel")),
-            ),
-            b: f32::from_le_bytes(
-                slot.get(8..12)
-                    .and_then(|cell| cell.try_into().ok())
-                    .unwrap_or_else(|| unreachable!("an f32 channel")),
-            ),
+/// The decode route's real colour draw, the review pass 1 D1 fix. The
+/// transferred samples are committed into a host-side `ocelli_wasm::Session`
+/// exactly as the decode worker commits them, over the fixture's real
+/// one by five grid, and drawn by `Session::draw_committed_rgb`, the entry
+/// the page's `publishCpuColor` reaches through `stage_color`. That draw is
+/// `draw_cpu_rgb` into `CpuRaster::raster_rgb_into`, whose stage 4 runs
+/// `interleaved_native_rgb` through `raster_color_into`, so a colour or ICC
+/// transform applied render side, or a refusal anywhere on that path, is
+/// red and not quiet. The native RGB route applies no window: the samples
+/// are already display values and the final byte sink is the only clip, so
+/// nothing the local route owns is fed into the draw. The read takes the
+/// three colour bytes of each RGBA device pixel, the u8 positions the local
+/// route's `Preview.grey` carries over the same grid.
+fn committed_colour_bytes(samples: &[u8]) -> Vec<u8> {
+    use ocelli_viewport::commands::StackViewport;
+    use ocelli_wasm::{FrameMeta, Session};
+    let mut session = Session::new(
+        StackViewport::try_identity(7)
+            .unwrap_or_else(|error| unreachable!("the fixture viewport: {error:?}")),
+    );
+    let device = session
+        .bind_cpu(1.0, 5.0, 1.0)
+        .unwrap_or_else(|error| unreachable!("the one by five grid binds: {error:?}"));
+    assert_eq!(device, [1, 5], "the fixture's real grid, Columns 1, Rows 5");
+    let len = u32::try_from(samples.len()).unwrap_or_else(|_| unreachable!("tiny samples"));
+    let address = session.alloc(len);
+    assert_ne!(address, 0, "the transferred samples fit one slot");
+    let ticket = session.bulk_ticket();
+    session
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("the admitted slot"))
+        .copy_from_slice(samples);
+    session
+        .commit_frame(
+            ticket,
+            len,
+            FrameMeta {
+                viewport: 7,
+                columns: 1,
+                rows: 5,
+                generation: 3,
+            },
+        )
+        .unwrap_or_else(|error| unreachable!("the colour commit: {error:?}"));
+    let drawn = session
+        .draw_committed_rgb()
+        .unwrap_or_else(|error| unreachable!("the decode route's real draw: {error:?}"));
+    assert!(drawn.wrote, "the draw wrote the frame");
+    assert_eq!(drawn.extent, [1, 5], "the full grid drew");
+    let frame = session.presented_frame();
+    assert_eq!(frame.len(), 20, "five RGBA device pixels");
+    frame
+        .chunks_exact(4)
+        .flat_map(|pixel| {
+            pixel
+                .get(..3)
+                .unwrap_or_else(|| unreachable!("an RGBA pixel"))
         })
-        .collect();
-    let window = ColourWindow::new(center, width, invert)
-        .unwrap_or_else(|error| unreachable!("the colour window: {error:?}"));
-    let mut out = vec![0_u8; rgb.len() * 3];
-    let mut scratch = Vec::new();
-    ocelli_render::converted_rgb_bytes_into(
-        &window,
-        &rgb,
-        u32::try_from(columns).unwrap_or_else(|_| unreachable!("tiny columns")),
-        &mut scratch,
-        &mut out,
-    )
-    .unwrap_or_else(|error| unreachable!("the shared byte sink: {error:?}"));
-    out
+        .copied()
+        .collect()
 }
 
 /// AC28, S4's first colour fixture. Both routes draw one RGB frame's bytes.
@@ -499,9 +512,10 @@ fn colour_bytes_from_samples(
 /// codes themselves, and `Preview`'s public fields carry that identity
 /// pair. The remote record carries the colour no-window form, centre 0 and
 /// width 0 with `window_source` 1 and `window_fn` LINEAR, the remote
-/// route's documented colour form, and both draw the same u8 bytes. A
-/// colour transform applied on one route only would leave one side's bytes
-/// somewhere else.
+/// route's documented colour form, and the native RGB draw applies no
+/// window at all, so both routes read the same u8 bytes. A colour or ICC
+/// transform applied on one route only, render side or decode side, would
+/// leave one side's bytes somewhere else.
 #[test]
 fn the_two_routes_draw_one_rgb_frames_bytes() {
     let file = rgb_instance(None);
@@ -533,26 +547,26 @@ fn the_two_routes_draw_one_rgb_frames_bytes() {
     assert_eq!(u32_at(facts, 40), AUTO_WINDOW_INDEX, "no stored pair");
     assert_eq!(u32_at(facts, 44), 0, "no profile present");
     assert_eq!(route.samples().len(), 60, "five pixels, three f32 channels");
-    let drawn = colour_bytes_from_samples(
-        route.samples(),
-        5,
-        preview.window_center,
-        preview.window_width,
-        preview.inverted,
-    );
+    let drawn = committed_colour_bytes(route.samples());
     assert_eq!(drawn, preview.grey, "the same bytes at the same positions");
-    assert_eq!(drawn, hand, "the device codes through the shared sink");
+    assert_eq!(
+        drawn, hand,
+        "the device codes through the decode route's real draw"
+    );
     assert_eq!(route.parse_count(), 1);
 }
 
 /// AC28, S4's second colour fixture. The same two routes, one frame
 /// carrying the committed F-240 gamma-1.0 sRGB profile. Both routes apply
-/// the profile exactly once, in the local recipe and at the decode route's
-/// stage 4, so the u8 bytes are the hand rows of
-/// `crates/ocelli-pixel/tests/icc.rs:339` to `:343`, 38, 137, 188, 225 and
-/// 255. A colour or ICC transform applied on one route only would leave
-/// one side at the device codes 5, 64, 128, 192, 255, and a second
-/// application would darken both.
+/// the profile exactly once: the local recipe applies it, and the decode
+/// route applies it as its stage 4, so the transferred samples already
+/// carry the transform and the render draw's own stage 4 through
+/// `interleaved_native_rgb` must stay free of any second application. The
+/// u8 bytes are the hand rows of `crates/ocelli-pixel/tests/icc.rs:339` to
+/// `:343`, 38, 137, 188, 225 and 255. A colour or ICC transform applied on
+/// one route only would leave one side at the device codes 5, 64, 128,
+/// 192, 255, and a second application on either route would darken the
+/// drawn bytes against the hand rows.
 #[test]
 fn the_two_routes_draw_one_icc_frames_bytes() {
     let file = icc_rgb_instance();
@@ -573,14 +587,11 @@ fn the_two_routes_draw_one_icc_frames_bytes() {
     assert_eq!(u32_at(facts, 44), 1, "the profile is applied");
     assert_eq!(u32_at(facts, 48), 0, "an applied profile names no kind");
     assert_eq!(route.samples().len(), 60, "five pixels, three f32 channels");
-    let drawn = colour_bytes_from_samples(
-        route.samples(),
-        5,
-        preview.window_center,
-        preview.window_width,
-        preview.inverted,
-    );
+    let drawn = committed_colour_bytes(route.samples());
     assert_eq!(drawn, preview.grey, "the same bytes at the same positions");
-    assert_eq!(drawn, hand, "the hand rows through the shared sink");
+    assert_eq!(
+        drawn, hand,
+        "the hand rows through the decode route's real draw"
+    );
     assert_eq!(route.parse_count(), 1);
 }

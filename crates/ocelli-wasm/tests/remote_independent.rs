@@ -1780,7 +1780,7 @@ fn the_same_frame_without_the_profile_keeps_the_device_codes() {
 #[test]
 fn refused_icc_profiles_keep_device_rgb_and_name_their_kind() {
     // Kind 1, a lookup-table profile. ICC.1:2022 8.10: one A2B0 tag asks
-    // for the lookup-table answer, refused even beside the matrix tags.
+    // for the lookup-table answer.
     let lut = refused_profile(b"mntr", b"RGB ", b"XYZ ", &[(*b"A2B0", vec![0; 4])]);
     // Kind 9, an unsupported data colour space, ICC.1:2022 Table 19.
     let cmyk = refused_profile(b"mntr", b"CMYK", b"XYZ ", &[]);
@@ -1829,7 +1829,8 @@ fn a_jpeg_xl_jpeg_recompression_stage_refuses_by_name_and_the_worker_stays_usabl
         Some("unsupported-syntax"),
         "the refusal is named, not a generic decode error"
     );
-    // The refusal left the slot droppable and nothing staged.
+    // The refusal leaves a staged body or an admitted slot held, which the
+    // release's 1 shows.
     assert_eq!(route.release_body(), 1);
     // A following valid instance stages and decodes. AC16's fixture is ten
     // by ten, so one hundred f32 modality values, 400 bytes.

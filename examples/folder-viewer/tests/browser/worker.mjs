@@ -168,6 +168,27 @@ async function state(page, expected) {
   await page.waitForFunction((value) => document.querySelector("#remote-state")?.textContent === value, expected);
 }
 
+// The decode worker puts its refusal code in the stage reply the page
+// receives, but the page names only the waveform codes in its status
+// sentence, so the sentence alone cannot tell `unsupported-syntax` from any
+// other stage refusal (review pass 1, S1). This wraps the page's stage
+// reply handler, the hook pattern the suites use for such reads, and
+// records every refusal code the page receives.
+async function watchStageRefusalCodes(page) {
+  await page.evaluate(() => {
+    window.__f202StageCodes = [];
+    const original = window.remoteStageReply;
+    window.remoteStageReply = (pair, owner, reply) => {
+      if (!reply || reply.ok !== true) window.__f202StageCodes.push(reply?.code ?? null);
+      return original(pair, owner, reply);
+    };
+  });
+}
+
+async function lastStageRefusalCode(page) {
+  return page.evaluate(() => (window.__f202StageCodes || []).at(-1) ?? null);
+}
+
 async function remotePixels(page) {
   return page.evaluate(() => {
     const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
@@ -352,17 +373,20 @@ async function main() {
     // Recompression refuses `unsupported-syntax` by name, the workers stay
     // usable, and a following valid instance displays. The page's
     // stage-refusal sentence is the one it writes today, the AC36
-    // precedent: the code travels in the refusal reply, and the sentence
-    // names only the waveform codes by design, so the assertion matches
-    // what the page writes.
+    // precedent, and the code itself is read from the reply the page
+    // receives through the wrapped stage reply handler above, so a fixture
+    // refused as anything but `unsupported-syntax` goes red.
     const refusal = "The remote instance could not be staged.";
     // After a settled draw. The quadrants frame above is published and
     // settled, so the release and the refusal run after a settled draw.
+    await watchStageRefusalCodes(page);
     await page.click("#remote-local"); await state(page, "The DICOMweb panel is idle.");
     await page.locator("#remote-list button", { hasText: JXL }).click();
     await state(page, FETCHED);
     await page.click("#remote-display");
     await state(page, refusal);
+    assert.equal(await lastStageRefusalCode(page), "unsupported-syntax",
+      "the page received the named stage refusal code");
     assert.equal(await page.evaluate(() => activeViewport().remoteDisplayed), false,
       "the refusal drew no fallback frame");
     await page.locator("#remote-list button", { hasText: QUADRANTS }).click();
@@ -378,6 +402,7 @@ async function main() {
     const firstErrors = [];
     first.on("pageerror", (error) => firstErrors.push(error.message));
     await first.goto(origin);
+    await watchStageRefusalCodes(first);
     await first.click("#source-dicomweb");
     await first.locator("#remote-list button", { hasText: STUDY }).click();
     await first.locator("#remote-list button", { hasText: SERIES }).click();
@@ -385,6 +410,8 @@ async function main() {
     await state(first, FETCHED);
     await first.click("#remote-display");
     await state(first, refusal);
+    assert.equal(await lastStageRefusalCode(first), "unsupported-syntax",
+      "the fresh page received the named stage refusal code");
     assert.equal(await first.evaluate(() => activeViewport().remoteDisplayed), false,
       "the first display is the refusal, never a fallback draw");
     await first.locator("#remote-list button", { hasText: QUADRANTS }).click();
