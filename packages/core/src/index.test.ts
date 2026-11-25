@@ -165,8 +165,9 @@ const PUBLISHED: readonly string[] = [
   // ./crop.js, F-092
   "cropDrag",
   "cropPlanes",
-  // ./sculpt.js, F-093
+  // ./sculpt.js, F-093 and F-284 slice A2a
   "eraseNearest",
+  "markNearGeometry",
   "mipIndex",
   "sculptVertex",
   // ./sr.js, F-094
