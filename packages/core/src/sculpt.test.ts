@@ -104,18 +104,13 @@ describe("sculpt, eraser and MIP index", () => {
 });
 
 describe("markNearGeometry, the eraser's per-kind near test", () => {
-  it("measures a point distance for probe and text marks", () => {
+  it("measures a point distance for probe marks", () => {
     // PS3.3 C.18.6.1.2: POINT is one (column,row) pair. The probe's point
     // is (3, 4) and the click is (0, 0), so the distance is the 3-4-5
     // hypotenuse, 5, inside the eraser's 10 client px radius.
     const probe = [{ x: 3, y: 4 }];
     expect(markNearGeometry(probe, "probe", 0, 0, 10)).toBe(true);
     expect(markNearGeometry(probe, "probe", 0, 0, 4)).toBe(false);
-    // The text anchor is (0, 0) and the click is (12, 5), the 5-12-13
-    // triangle. 13 equals the radius and an equal distance is near.
-    const text = [{ x: 0, y: 0 }];
-    expect(markNearGeometry(text, "text", 12, 5, 13)).toBe(true);
-    expect(markNearGeometry(text, "text", 12, 5, 12)).toBe(false);
     // The nearest of the mark's points decides.
     const two = [
       { x: 100, y: 100 },
@@ -124,7 +119,47 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     expect(markNearGeometry(two, "probe", 0, 0, 10)).toBe(true);
   });
 
-  it("measures segment distances for length, height and arrow", () => {
+  it("measures a text mark at its anchor or inside its label box", () => {
+    // The page draws a text mark from its anchor at the baseline start
+    // and measures the drawn label's bounding box, which it passes in
+    // with the anchor: three points, the anchor first, then two
+    // opposite corners of the box in client px. The anchor is (0, 0)
+    // and the box runs from (2, -4) to (78, 18). Client px are y down,
+    // so y = -4 is the box's top edge and y = 18 its bottom edge.
+    const text = [
+      { x: 0, y: 0 },
+      { x: 2, y: -4 },
+      { x: 78, y: 18 },
+    ];
+    // Inside the box is near whatever the radius.
+    expect(markNearGeometry(text, "text", 40, 10, 1)).toBe(true);
+    // The corner (2, -4) is on the box's edge and an equal distance is
+    // near, as is the point (40, -4) on the top edge.
+    expect(markNearGeometry(text, "text", 2, -4, 1)).toBe(true);
+    expect(markNearGeometry(text, "text", 40, -4, 1)).toBe(true);
+    // Outside the box, and hypot(90, 10), about 90.55, from the anchor.
+    expect(markNearGeometry(text, "text", 90, 10, 5)).toBe(false);
+    // The anchor rule reaches outside the box: (0, -8) is 8 from the
+    // anchor and above the box's top edge.
+    expect(markNearGeometry(text, "text", 0, -8, 10)).toBe(true);
+    expect(markNearGeometry(text, "text", 0, -20, 10)).toBe(false);
+    // A text mark without its box refuses.
+    expect(markNearGeometry([{ x: 0, y: 0 }], "text", 0, 0, 10)).toBeNull();
+    expect(
+      markNearGeometry(
+        [
+          { x: 0, y: 0 },
+          { x: 2, y: -4 },
+        ],
+        "text",
+        0,
+        0,
+        10,
+      ),
+    ).toBeNull();
+  });
+
+  it("measures segment distances for length and arrow", () => {
     // PS3.3 C.18.6.1.2: POLYLINE connects consecutive pairs. The length
     // runs (0, 0) to (6, 8), 10 long. The click (3, 0) projects to the
     // foot (1.08, 1.44), so the distance is hypot(1.92, 1.44), which is
@@ -139,13 +174,6 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     // endpoint (6, 8) and the distance is hypot(3, 7), about 7.62.
     expect(markNearGeometry(length, "length", 3, 15, 8)).toBe(true);
     expect(markNearGeometry(length, "length", 3, 15, 7)).toBe(false);
-    // The height runs (0, 0) to (0, 12). The click (5, 6) is 5 away.
-    const height = [
-      { x: 0, y: 0 },
-      { x: 0, y: 12 },
-    ];
-    expect(markNearGeometry(height, "height", 5, 6, 5)).toBe(true);
-    expect(markNearGeometry(height, "height", 5, 6, 4)).toBe(false);
     // The plan's case list gives the arrow a segment distance, so the
     // near geometry is the shaft (0, 0) to (10, 0), not the head barbs.
     // The click (5, 8) is 8 from the shaft.
@@ -155,6 +183,63 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     ];
     expect(markNearGeometry(arrow, "arrow", 5, 8, 10)).toBe(true);
     expect(markNearGeometry(arrow, "arrow", 5, 8, 7)).toBe(false);
+  });
+
+  it("measures the three drawn bracket segments of a height", () => {
+    // The page draws a height as the three-segment bracket from the
+    // start to the mid column at the start's row, up the mid column to
+    // the end's row, then to the end, the page's height branch, so the
+    // near geometry is those four drawn points as an open chain,
+    // PS3.3 C.18.6.1.2 POLYLINE. The height (0, 0) to (100, 100) draws
+    // the bracket (0, 0), (50, 0), (50, 100), (100, 100). The click
+    // (25, 0) sits on the first leg, 0 away, and 25/sqrt(2), about
+    // 17.68, from the undrawn diagonal, so a diagonal test would
+    // refuse a click on the ink.
+    const bracket = [
+      { x: 0, y: 0 },
+      { x: 50, y: 0 },
+      { x: 50, y: 100 },
+      { x: 100, y: 100 },
+    ];
+    expect(markNearGeometry(bracket, "height", 25, 0, 10)).toBe(true);
+    // The click (25, 5) is 5 off the first leg and hypot(25, 5), about
+    // 25.5, from the mid column.
+    expect(markNearGeometry(bracket, "height", 25, 5, 5)).toBe(true);
+    expect(markNearGeometry(bracket, "height", 25, 5, 4)).toBe(false);
+    // The click (55, 50) is 5 off the mid column leg, the middle
+    // segment, and hypot(5, 50), about 50.2, from the first and last
+    // legs, so a rule that tested only the first and last segments
+    // would refuse it.
+    expect(markNearGeometry(bracket, "height", 55, 50, 5)).toBe(true);
+    expect(markNearGeometry(bracket, "height", 55, 50, 4)).toBe(false);
+    // The click (25, 25) sits on the undrawn diagonal, 25 from the
+    // first leg and 25 from the mid column, and on no drawn ink.
+    expect(markNearGeometry(bracket, "height", 25, 25, 10)).toBe(false);
+    expect(markNearGeometry(bracket, "height", 25, 25, 25)).toBe(true);
+    // A vertical height draws zero-length first and last legs, (0, 0),
+    // (0, 0), (0, 12), (0, 12), and the click (5, 6) is 5 from the mid
+    // column.
+    const vertical = [
+      { x: 0, y: 0 },
+      { x: 0, y: 0 },
+      { x: 0, y: 12 },
+      { x: 0, y: 12 },
+    ];
+    expect(markNearGeometry(vertical, "height", 5, 6, 5)).toBe(true);
+    expect(markNearGeometry(vertical, "height", 5, 6, 4)).toBe(false);
+    // The two mark points without the bracket refuse.
+    expect(
+      markNearGeometry(
+        [
+          { x: 0, y: 0 },
+          { x: 100, y: 100 },
+        ],
+        "height",
+        25,
+        0,
+        10,
+      ),
+    ).toBeNull();
   });
 
   it("measures the two segments of an angle", () => {
@@ -168,6 +253,13 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     ];
     expect(markNearGeometry(angle, "angle", 6, 1, 2)).toBe(true);
     expect(markNearGeometry(angle, "angle", 6, 1, 1)).toBe(false);
+    // The click (0.8, 3.1) sits 2 from the undrawn closing side a
+    // closed chain would add between (4, 3) and (0, 0), since
+    // abs(3 x 0.8 - 4 x 3.1) / 5 = 2, while it is 3 from the first arm
+    // and hypot(3.2, 0.1), about 3.2, from the second, so a closed
+    // chain would erase a click on no ink.
+    expect(markNearGeometry(angle, "angle", 0.8, 3.1, 3)).toBe(false);
+    expect(markNearGeometry(angle, "angle", 0.8, 3.1, 4)).toBe(true);
   });
 
   it("measures the two axes of a bidirectional and the two Cobb segments", () => {
@@ -194,14 +286,33 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     ];
     expect(markNearGeometry(cobb, "cobb", 5, 9, 3)).toBe(true);
     expect(markNearGeometry(cobb, "cobb", 5, 9, 2)).toBe(false);
+    // A second bidirectional, axes (0, 0) to (10, 0) and (5, -4) to
+    // (5, 12). The click (9, -4) is 4 from the first axis, 4 from the
+    // second and 4 from the endpoint (5, -4), and 16/sqrt(41), about
+    // 2.5, from the undrawn connector a chain would draw from (10, 0)
+    // to (5, -4), so a chain test would erase a click 4 px from the
+    // ink at a radius of 3.
+    const crossed = [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 5, y: -4 },
+      { x: 5, y: 12 },
+    ];
+    expect(markNearGeometry(crossed, "bidirectional", 9, -4, 3)).toBe(false);
+    expect(markNearGeometry(crossed, "bidirectional", 9, -4, 4)).toBe(true);
+    // The click (5, 3) between the two Cobb segments is 3 from each
+    // and sits on the undrawn connector a chain would draw from (10, 0)
+    // to (0, 6), so a chain test would erase it at any radius.
+    expect(markNearGeometry(cobb, "cobb", 5, 3, 2)).toBe(false);
+    expect(markNearGeometry(cobb, "cobb", 5, 3, 4)).toBe(true);
   });
 
   it("measures the four edges of a rect", () => {
     // The corners are (0, 0), (10, 0), (10, 6) and (0, 6). The click
     // (15, 3) is 5 from the right edge. The click (5, -4) is 4 from the
-    // bottom edge but hypot(5, 4), about 6.4, from the first corner, so
-    // a representative-point test would miss it. The click (5, 9) is 3
-    // from the top edge.
+    // top edge, client px are y down, but hypot(5, 4), about 6.4, from
+    // the first corner, so a representative-point test would miss it.
+    // The click (5, 9) is 3 from the bottom edge.
     const rect = [
       { x: 0, y: 0 },
       { x: 10, y: 0 },
@@ -259,7 +370,7 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     ];
     expect(markNearGeometry(square, "contour", -6, 5, 7)).toBe(true);
     expect(markNearGeometry(square, "contour", -6, 5, 5)).toBe(false);
-    // The click (5, -6) is 6 from the bottom edge.
+    // The click (5, -6) is 6 from the top edge, client px are y down.
     expect(markNearGeometry(square, "contour", 5, -6, 6)).toBe(true);
     expect(markNearGeometry(square, "contour", 5, -6, 5)).toBe(false);
     // The spline's near geometry is the polygon path of its points.
@@ -270,84 +381,252 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     expect(markNearGeometry(square, "livewire", 20, 5, 9)).toBe(false);
   });
 
-  it("measures the analytic distance to a circle's outline", () => {
-    // PS3.3 C.18.6.1.2: CIRCLE is two pairs, the centre then a point on
-    // the circle. The centre is (0, 0) and the rim point (50, 0), so the
-    // radius is 50 and the near distance is the click's distance from
-    // the centre minus 50. The ETDRS grid's near geometry is its outer
-    // circle, the 3 mm ring of OUTER_RADIUS_MM at marks.ts, which the
-    // page maps as a CIRCLE pair too.
+  it("measures a circle by its drawn semi-axes", () => {
+    // The circle takes the ellipse rule with its drawn semi-axes in
+    // client px, because the page draws a circle as an SVG ellipse and
+    // an index-space circle under a display aspect is a client
+    // ellipse. The input is four points, the first pair the endpoints
+    // of one drawn axis and the second the endpoints of the other, in
+    // either order. A client circle of radius 50 centred at the origin:
     const circle = [
-      { x: 0, y: 0 },
+      { x: -50, y: 0 },
       { x: 50, y: 0 },
+      { x: 0, y: -50 },
+      { x: 0, y: 50 },
     ];
     expect(markNearGeometry(circle, "circle", 58, 0, 10)).toBe(true);
     expect(markNearGeometry(circle, "circle", 62, 0, 10)).toBe(false);
-    expect(markNearGeometry(circle, "circle", 0, -57, 10)).toBe(true);
     expect(markNearGeometry(circle, "circle", 0, 0, 10)).toBe(false);
+    // The click (0, -57) is 7 from the outline at (0, -50).
+    expect(markNearGeometry(circle, "circle", 0, -57, 10)).toBe(true);
     // An equal distance is near, as in eraseNearest.
     expect(markNearGeometry(circle, "circle", 60, 0, 10)).toBe(true);
-    expect(markNearGeometry(circle, "etdrs", 58, 0, 10)).toBe(true);
-    expect(markNearGeometry(circle, "etdrs", 62, 0, 10)).toBe(false);
+    // A circle drawn on a 1:2 aspect is 40 by 80 client px. The click
+    // (0, 84) is 4 from the drawn outline at (0, 80) and the click
+    // (44, 0) is 4 from it at (40, 0).
+    const drawn = [
+      { x: -40, y: 0 },
+      { x: 40, y: 0 },
+      { x: 0, y: -80 },
+      { x: 0, y: 80 },
+    ];
+    expect(markNearGeometry(drawn, "circle", 0, 84, 4)).toBe(true);
+    expect(markNearGeometry(drawn, "circle", 0, 84, 3)).toBe(false);
+    expect(markNearGeometry(drawn, "circle", 44, 0, 4)).toBe(true);
+    expect(markNearGeometry(drawn, "circle", 44, 0, 3)).toBe(false);
+    // The click (0, 44) is 36 from the drawn outline at (0, 80). A rule
+    // that read the drawn mark as a client circle of radius 40 would
+    // call it 4 away and erase it.
+    expect(markNearGeometry(drawn, "circle", 0, 44, 10)).toBe(false);
+    // The click (20, 30) sits inside the drawn outline, 16.6928 from
+    // the nearest drawn point, sampled from the outline at 20,000,000
+    // parameter steps with a local refinement. The frame reads the
+    // longer drawn axis as the major one, so a rule that kept the
+    // first pair as the major would bisect to the far side of the
+    // curve and refuse the click.
+    expect(markNearGeometry(drawn, "circle", 20, 30, 17)).toBe(true);
+    expect(markNearGeometry(drawn, "circle", 20, 30, 16)).toBe(false);
+    // A drawn axis of zero length refuses.
+    expect(
+      markNearGeometry(
+        [
+          { x: 0, y: 0 },
+          { x: 0, y: 0 },
+          { x: 0, y: -80 },
+          { x: 0, y: 80 },
+        ],
+        "circle",
+        10,
+        10,
+        10,
+      ),
+    ).toBeNull();
   });
 
-  it("measures the analytic distance to an ellipse's outline", () => {
+  it("measures an ETDRS grid by its drawn rings, spokes and centre", () => {
+    // The page draws the grid as the polylines of the note's marks, so
+    // the near test takes the centre point plus those drawn chains in
+    // an extra chains argument, each chain the open polyline given,
+    // rings already closed. Near is within the eraser radius of any
+    // drawn ring or spoke, or within 10 px of the centre, the
+    // reference's rule. The centre is (0, 0), the inner ring the
+    // diamond (30, 0), (0, 30), (-30, 0), (0, -30) closed back to
+    // (30, 0), and one spoke the 45 degree segment from (21.2132,
+    // 21.2132), the rim of a radius 30 ring, to (42.4264, 42.4264).
+    const centre = [{ x: 0, y: 0 }];
+    const chains = [
+      [
+        { x: 30, y: 0 },
+        { x: 0, y: 30 },
+        { x: -30, y: 0 },
+        { x: 0, y: -30 },
+        { x: 30, y: 0 },
+      ],
+      [
+        { x: 15 * Math.SQRT2, y: 15 * Math.SQRT2 },
+        { x: 30 * Math.SQRT2, y: 30 * Math.SQRT2 },
+      ],
+    ];
+    // The click (0, 34) is 4 from the ring at the vertex (0, 30) and
+    // hypot(21.2132, 12.7868), about 24.77, from the spoke's near end.
+    expect(markNearGeometry(centre, "etdrs", 0, 34, 4, chains)).toBe(true);
+    expect(markNearGeometry(centre, "etdrs", 0, 34, 3, chains)).toBe(false);
+    // The click (31, 29) is sqrt(2), about 1.4142, from the spoke, its
+    // foot on the spoke's line x = y at (30, 30), and 30/sqrt(2),
+    // about 21.21, from the ring along the line x + y = 30.
+    expect(markNearGeometry(centre, "etdrs", 31, 29, 2, chains)).toBe(true);
+    expect(markNearGeometry(centre, "etdrs", 31, 29, 1, chains)).toBe(false);
+    // The centre rule is a fixed 10 px, not the eraser radius: (0, 9)
+    // and the boundary (0, 10) are near at a radius of 1, while (0, 11)
+    // is 19/sqrt(2), about 13.44, from the ring and about 23.54 from
+    // the spoke and not near at a radius of 5.
+    expect(markNearGeometry(centre, "etdrs", 0, 9, 1, chains)).toBe(true);
+    expect(markNearGeometry(centre, "etdrs", 0, 10, 1, chains)).toBe(true);
+    expect(markNearGeometry(centre, "etdrs", 0, 11, 5, chains)).toBe(false);
+    // A grid without its drawn chains refuses, as does a chain with a
+    // single point, and chains on a kind that takes none.
+    expect(markNearGeometry(centre, "etdrs", 0, 34, 4)).toBeNull();
+    expect(markNearGeometry(centre, "etdrs", 0, 34, 4, [])).toBeNull();
+    expect(markNearGeometry(centre, "etdrs", 0, 34, 4, [[{ x: 30, y: 0 }]])).toBeNull();
+    expect(markNearGeometry([{ x: 3, y: 4 }], "probe", 0, 0, 10, chains)).toBeNull();
+    // The old centre-and-rim pair shape refuses.
+    expect(
+      markNearGeometry(
+        [
+          { x: 0, y: 0 },
+          { x: 50, y: 0 },
+        ],
+        "etdrs",
+        0,
+        0,
+        10,
+      ),
+    ).toBeNull();
+  });
+
+  it("measures the shortest distance to an ellipse's outline", () => {
     // PS3.3 C.18.6.1.2: ELLIPSE is four pairs, the major axis endpoints
-    // then the minor, the reading sr.ts already encodes. The analytic
-    // distance is measured from the click to the outline along the ray
-    // from the centre through the click, which is exact on both axes,
-    // and from the centre it is the minor semi-axis. The major (20, 20)
-    // to (20, 60) gives the centre (20, 40) and semi-axis 20, the minor
-    // (10, 40) to (30, 40) gives semi-axis 10.
+    // then the minor, the reading sr.ts already encodes. The near
+    // distance is the shortest distance from the click to the outline,
+    // the closest point on the curve, in the ellipse's own rotated
+    // frame. The major (20, 20) to (20, 60) gives the centre (20, 40)
+    // and semi-axis 20, the minor (10, 40) to (30, 40) gives
+    // semi-axis 10, and the evolute limit (a^2 - b^2) / a is 15.
     const ellipse = [
       { x: 20, y: 20 },
       { x: 20, y: 60 },
       { x: 10, y: 40 },
       { x: 30, y: 40 },
     ];
-    // The click (20, 65) is 25 along the major axis, past the outline at
-    // 20 by a factor of 1.25, so the distance is 25 times 0.25 / 1.25, 5.
+    // The click (20, 65) is on the major axis, 25 from the centre and
+    // past the evolute limit, so the nearest outline point is the
+    // vertex and the distance is 5.
     expect(markNearGeometry(ellipse, "ellipse", 20, 65, 10)).toBe(true);
-    // The click (20, 80) is 40 along the major axis, a factor of 2, so
-    // the distance is 40 times 1 / 2, 20, outside a radius of 10.
+    // The click (20, 80) is 40 along the major axis, so the vertex is
+    // 20 away, outside a radius of 10.
     expect(markNearGeometry(ellipse, "ellipse", 20, 80, 10)).toBe(false);
-    // The click (35, 40) is 15 along the minor axis, a factor of 1.5, so
-    // the distance is 15 times 0.5 / 1.5, 5.
+    // The click (35, 40) is on the minor axis, 15 from the centre, and
+    // the nearest outline point is the minor vertex, so 5.
     expect(markNearGeometry(ellipse, "ellipse", 35, 40, 10)).toBe(true);
     expect(markNearGeometry(ellipse, "ellipse", 35, 40, 4)).toBe(false);
-    // From the centre the distance is the minor semi-axis, 10, and an
-    // equal distance is near.
+    // From the centre the nearest outline point is a minor vertex, 10
+    // away, and an equal distance is near.
     expect(markNearGeometry(ellipse, "ellipse", 20, 40, 10)).toBe(true);
     // A second ellipse, major (100, 0) to (140, 0) and minor (120, -8)
-    // to (120, 8), centre (120, 0), semi-axes 20 and 8.
+    // to (120, 8), centre (120, 0), semi-axes 20 and 8, evolute limit
+    // (20^2 - 8^2) / 20 = 16.8.
     const wide = [
       { x: 100, y: 0 },
       { x: 140, y: 0 },
       { x: 120, y: -8 },
       { x: 120, y: 8 },
     ];
-    // The click (145, 0) is 25 along the major axis, a factor of 1.25,
-    // so the distance is 25 times 0.25 / 1.25, 5.
+    // The click (145, 0) is 25 along the major axis, past the evolute
+    // limit, so the nearest outline point is the vertex and the
+    // distance is 5.
     expect(markNearGeometry(wide, "ellipse", 145, 0, 10)).toBe(true);
-    // The click (155, 0) is 35 along the major axis, a factor of 1.75,
-    // so the distance is 35 times 0.75 / 1.75, 15.
+    // The click (155, 0) is 35 along the major axis, so the vertex is
+    // 15 away, outside a radius of 10.
     expect(markNearGeometry(wide, "ellipse", 155, 0, 10)).toBe(false);
-    // The click (120, 11) is 11 along the minor axis, a factor of 1.375,
-    // so the distance is 11 times 0.375 / 1.375, 3.
+    // The click (120, 11) is on the minor axis, so the minor vertex is
+    // 3 away.
     expect(markNearGeometry(wide, "ellipse", 120, 11, 10)).toBe(true);
-    // The click (126, 0) sits 6 along the major axis inside the outline,
-    // so s is 0.3 and the ray from the centre through the click reaches
-    // the outline 20 out, 14 beyond the click.
-    expect(markNearGeometry(wide, "ellipse", 126, 0, 10)).toBe(false);
-    expect(markNearGeometry(wide, "ellipse", 126, 0, 14)).toBe(true);
-    // The click (150, 12) scales to u = 1.5 and w = 1.5, so s is about
-    // 2.1213 and the click sits about 32.311 from the centre, giving a
-    // distance of about 17.08.
+    // The click (126, 0) sits 6 along the major axis, inside the
+    // evolute limit 16.8, so the nearest outline point is the normal
+    // foot off the axis, at cos t = 6 x 20 / (20^2 - 8^2) = 5/14, the
+    // point (50/7, 12 sqrt(19) / 7), about (7.1429, 7.4724), and the
+    // distance is sqrt(2800) / 7 = 20 / sqrt(7), about 7.5593, not the
+    // 14 the ray from the centre through the click measures.
+    expect(markNearGeometry(wide, "ellipse", 126, 0, 8)).toBe(true);
+    expect(markNearGeometry(wide, "ellipse", 126, 0, 7)).toBe(false);
+    // The click (150, 12) is 14.5345 from the outline, sampled from
+    // the curve at 20,000,000 parameter steps with a local refinement,
+    // not the 17.08 the ray measures.
     expect(markNearGeometry(wide, "ellipse", 150, 12, 10)).toBe(false);
-    // The click (134, 8) scales to u = 0.7 and w = 1, so s is about
-    // 1.2207 and the click sits about 16.125 from the centre, giving a
-    // distance of about 2.91.
+    expect(markNearGeometry(wide, "ellipse", 150, 12, 15)).toBe(true);
+    expect(markNearGeometry(wide, "ellipse", 150, 12, 14)).toBe(false);
+    // The click (134, 8) is 2.1427 from the outline by the same
+    // sampling, not the 2.91 ray value, and an equal distance is near.
     expect(markNearGeometry(wide, "ellipse", 134, 8, 10)).toBe(true);
+    expect(markNearGeometry(wide, "ellipse", 134, 8, 3)).toBe(true);
+    expect(markNearGeometry(wide, "ellipse", 134, 8, 2)).toBe(false);
+  });
+
+  it("measures the true distance to an eccentric ellipse's outline", () => {
+    // The review's counter-example, semi-axes 100 and 20 centred at
+    // the origin. The refused ray rule measures 10.19 for the first
+    // click, hypot(40, 14) x (1 - s) / s at s = hypot(0.4, 0.7), while
+    // the true distance to the outline is 4.3137, inside the eraser
+    // radius. Both true distances are sampled from the outline at
+    // 20,000,000 parameter steps with a local ternary refinement, not
+    // taken from the function under test.
+    const eccentric = [
+      { x: -100, y: 0 },
+      { x: 100, y: 0 },
+      { x: 0, y: -20 },
+      { x: 0, y: 20 },
+    ];
+    // The click (40, 14) samples to 4.3137156, and the tight radii
+    // straddle it to four decimals.
+    expect(markNearGeometry(eccentric, "ellipse", 40, 14, 4.3138)).toBe(true);
+    expect(markNearGeometry(eccentric, "ellipse", 40, 14, 4.3137)).toBe(false);
+    expect(markNearGeometry(eccentric, "ellipse", 40, 14, 5)).toBe(true);
+    expect(markNearGeometry(eccentric, "ellipse", 40, 14, 4)).toBe(false);
+    // The click (60, 10) samples to 5.9320748.
+    expect(markNearGeometry(eccentric, "ellipse", 60, 10, 6)).toBe(true);
+    expect(markNearGeometry(eccentric, "ellipse", 60, 10, 5)).toBe(false);
+  });
+
+  it("measures a rotated ellipse in its own frame", () => {
+    // The F-283 ellipse can rotate by a non-quadrant angle, so the
+    // frame must rotate the click by the ellipse's own angle. The
+    // semi-axes 20 and 8 rotated by 30 degrees, cos 30 =
+    // 0.8660254037844387: the major endpoints are plus and minus
+    // (17.320508075688774, 10) and the minor plus and minus
+    // (-4, 6.928203230275509). The evolute limit is 16.8 as before.
+    const cosine = Math.cos(Math.PI / 6);
+    const sine = Math.sin(Math.PI / 6);
+    const rotated = [
+      { x: -20 * cosine, y: -20 * sine },
+      { x: 20 * cosine, y: 20 * sine },
+      { x: 8 * sine, y: -8 * cosine },
+      { x: -8 * sine, y: 8 * cosine },
+    ];
+    // The click (26 cos 30, 26 sin 30) is on the rotated major axis 26
+    // from the centre, past the evolute limit, so the vertex is 6
+    // away, confirmed by sampling the outline, 6.0000000. A frame
+    // rotated the wrong way would rotate the click by +30 degrees
+    // instead and read the point (13, 22.5167), 15.8671 from the
+    // outline, and refuse the click at a radius of 6.
+    expect(markNearGeometry(rotated, "ellipse", 26 * cosine, 26 * sine, 6)).toBe(true);
+    expect(markNearGeometry(rotated, "ellipse", 26 * cosine, 26 * sine, 5)).toBe(false);
+    // The click (15 cos 30, 15 sin 30) is on the rotated major axis 15
+    // from the centre, inside the evolute limit, so the nearest
+    // outline point is the off-axis normal foot at
+    // cos t = 15 x 20 / 336 = 25/28, and the distance is
+    // sqrt(1036) / 7, about 4.5981, confirmed by sampling.
+    expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 5)).toBe(true);
+    expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 4)).toBe(false);
   });
 
   it("refuses non-finite input, a non-positive radius and an unknown shape", () => {
@@ -432,16 +711,19 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
         10,
       ),
     ).toBeNull();
-    // A circle of zero radius and an ellipse of zero major axis refuse.
+    // A circle with a zero drawn axis and an ellipse of zero major
+    // axis refuse.
     expect(
       markNearGeometry(
         [
           { x: 0, y: 0 },
           { x: 0, y: 0 },
+          { x: 0, y: -80 },
+          { x: 0, y: 80 },
         ],
         "circle",
-        0,
-        0,
+        10,
+        10,
         10,
       ),
     ).toBeNull();

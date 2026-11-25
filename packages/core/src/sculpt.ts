@@ -96,30 +96,8 @@ export function eraseNearest(
 }
 
 /**
- * Whether the click sits within the radius of a mark's drawn geometry,
- * the eraser's per-kind near test, F-284 Scope 1. The points are the
- * mark's client CSS px points the page mapped through `imageToClient`,
- * so the function converts nothing. Per kind:
- *
- * - probe and text, the nearest point, PS3.3 C.18.6.1.2 POINT
- * - length, arrow and height, the segments of consecutive pairs, the
- *   arrow's shaft only, PS3.3 C.18.6.1.2 POLYLINE
- * - angle, the two arms of its three points
- * - bidirectional and cobb, the two segments of two pairs each
- * - rect, the four edges of its corners
- * - contour, spline and livewire, the drawn polygon path, closed back
- *   to the first point
- * - circle and etdrs, the analytic distance to the circle's outline,
- *   the centre then a rim point, PS3.3 C.18.6.1.2 CIRCLE, the ETDRS
- *   outer ring being the 3 mm circle of OUTER_RADIUS_MM
- * - ellipse, the analytic distance to the outline measured along the
- *   ray from the centre through the click, which is exact on both
- *   axes, from four pairs, major endpoints then minor, PS3.3
- *   C.18.6.1.2 ELLIPSE
- *
- * An equal distance is near. Non-finite input, a non-positive radius, a
- * wrong point count for the kind, an unknown kind, and a circle or
- * ellipse with a zero axis refuse with null. The mark is not removed.
+ * The mark kinds the eraser's near test takes, one per drawn mark
+ * type, F-284 Scope 1.
  */
 export type MarkNearKind =
   | "probe"
@@ -210,11 +188,23 @@ function pairDistance(points: readonly Point[], x: number, y: number): number | 
 }
 
 /**
- * The distance from the click to the ellipse's outline along the ray
- * from the centre through the click, exact on both axes. From the
- * centre it is the minor semi-axis. The first pair is the major axis,
- * the second the minor, so the minor's direction is unused and its
- * length is the second semi-axis.
+ * The shortest distance from the click to the ellipse's outline, the
+ * closest point on the curve. The first pair is the major axis and the
+ * second the minor, PS3.3 C.18.6.1.2 ELLIPSE, and the pairs may come
+ * in either order, the longer taken as the major. From the centre the
+ * nearest outline point is a minor vertex, so the distance is the
+ * minor semi-axis.
+ *
+ * The click is mapped into the ellipse's own rotated frame, mirrored
+ * into the first quadrant, and the closest point is found by bisection
+ * on the parameter t of the closest-point equation, per axis
+ * x = a^2 q / (t + a^2), Eberly's distance from a point to an ellipse.
+ * F(t) = (a q0 / (t + a^2))^2 + (b q1 / (t + b^2))^2 - 1 falls
+ * strictly from its pole at t = -b^2 to -1, so each sign picks a half
+ * of the bracket and the loop stops when the bracket cannot split
+ * further. A click on the major axis closer than the evolute limit
+ * (a^2 - b^2) / a has its nearest outline point off the axis, at
+ * cos t = q0 a / (a^2 - b^2), so that case is solved directly.
  */
 function ellipseDistance(points: readonly Point[], x: number, y: number): number | null {
   const m0 = points[0];
@@ -231,19 +221,71 @@ function ellipseDistance(points: readonly Point[], x: number, y: number): number
   if (!(major > 0) || !(minor > 0)) {
     return null;
   }
-  const a = major / 2;
-  const b = minor / 2;
+  let a = major / 2;
+  let b = minor / 2;
   const cosine = vx / major;
   const sine = vy / major;
   const dx = x - (m0.x + m1.x) / 2;
   const dy = y - (m0.y + m1.y) / 2;
-  const ex = dx * cosine + dy * sine;
-  const ey = -dx * sine + dy * cosine;
-  const s = Math.hypot(ex / a, ey / b);
-  if (s === 0) {
-    return Math.min(a, b);
+  let ex = dx * cosine + dy * sine;
+  let ey = -dx * sine + dy * cosine;
+  if (b > a) {
+    const axis = a;
+    a = b;
+    b = axis;
+    const coordinate = ex;
+    ex = ey;
+    ey = coordinate;
   }
-  return (Math.hypot(dx, dy) * Math.abs(s - 1)) / s;
+  const q0 = Math.abs(ex);
+  const q1 = Math.abs(ey);
+  if (q0 === 0 && q1 === 0) {
+    return b;
+  }
+  if (q1 === 0) {
+    const limit = (a * a - b * b) / a;
+    if (q0 >= limit) {
+      return Math.abs(q0 - a);
+    }
+    const cosT = (q0 * a) / (a * a - b * b);
+    return Math.hypot(q0 - a * cosT, b * Math.sqrt(1 - cosT * cosT));
+  }
+  if (q0 === 0) {
+    return Math.abs(q1 - b);
+  }
+  const onOutline = (q0 * q0) / (a * a) + (q1 * q1) / (b * b) - 1;
+  if (onOutline === 0) {
+    return 0;
+  }
+  let lo: number;
+  let hi: number;
+  if (onOutline > 0) {
+    lo = 0;
+    hi = Math.SQRT2 * Math.hypot(q0, q1) * a;
+  } else {
+    lo = -b * b;
+    hi = 0;
+  }
+  for (let step = 0; step < 100; step += 1) {
+    const mid = 0.5 * (lo + hi);
+    if (mid === lo || mid === hi) {
+      break;
+    }
+    const u = (a * q0) / (mid + a * a);
+    const v = (b * q1) / (mid + b * b);
+    const f = u * u + v * v - 1;
+    if (f > 0) {
+      lo = mid;
+    } else if (f < 0) {
+      hi = mid;
+    } else {
+      break;
+    }
+  }
+  const t = 0.5 * (lo + hi);
+  const x0 = (a * a * q0) / (t + a * a);
+  const x1 = (b * b * q1) / (t + b * b);
+  return Math.hypot(q0 - x0, q1 - x1);
 }
 
 function inRadius(distance: number | null, radius: number): boolean | null {
@@ -253,12 +295,53 @@ function inRadius(distance: number | null, radius: number): boolean | null {
   return distance <= radius;
 }
 
+// The reference erases an ETDRS grid when the click is within 10 canvas
+// px of its centre whatever the eraser radius is, so the same fixed
+// 10 client px applies here.
+const ETDRS_CENTRE_PX = 10;
+
+/**
+ * Whether the click sits within the radius of a mark's drawn geometry,
+ * the eraser's per-kind near test, F-284 Scope 1. The points are the
+ * mark's client CSS px geometry the page mapped through
+ * `imageToClient`, so the function converts nothing. Per kind:
+ *
+ * - probe, the nearest point, PS3.3 C.18.6.1.2 POINT
+ * - text, three points, the anchor then two opposite corners of the
+ *   drawn label box the page measures, near at the anchor within the
+ *   radius or anywhere inside the box, edges included
+ * - length and arrow, the segments of consecutive pairs, the arrow's
+ *   shaft only, PS3.3 C.18.6.1.2 POLYLINE
+ * - height, the bracket's four drawn points, start, mid column at the
+ *   start's row, mid column at the end's row, end, as an open chain
+ *   of the three segments the page draws
+ * - angle, the two arms of its three points
+ * - bidirectional and cobb, the two segments of two pairs each
+ * - rect, the four edges of its corners, the corners in cyclic order
+ * - contour, spline and livewire, the drawn polygon path, closed back
+ *   to the first point
+ * - circle, the ellipse rule with its drawn semi-axes in client px,
+ *   the first pair the endpoints of one drawn axis and the second the
+ *   endpoints of the other, in either order
+ * - ellipse, the shortest distance to the outline, the closest point
+ *   on the curve, from four pairs, major endpoints then minor,
+ *   PS3.3 C.18.6.1.2 ELLIPSE, in either order
+ * - etdrs, the centre point plus the drawn polylines in chains, near
+ *   within the radius of any drawn ring or spoke, or within 10 px of
+ *   the centre
+ *
+ * An equal distance is near. Non-finite input, a non-positive radius,
+ * a wrong point count for the kind, an unknown kind, a zero ellipse
+ * axis, an etdrs grid without chains, and chains on a kind that takes
+ * none refuse with null. The mark is not removed.
+ */
 export function markNearGeometry(
   points: readonly Point[],
   kind: MarkNearKind,
   x: number,
   y: number,
   radius: number,
+  chains?: readonly (readonly Point[])[],
 ): boolean | null {
   if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(radius) || !(radius > 0)) {
     return null;
@@ -271,9 +354,25 @@ export function markNearGeometry(
       return null;
     }
   }
+  if (kind === "etdrs") {
+    if (chains === undefined || chains.length === 0) {
+      return null;
+    }
+    for (const chain of chains) {
+      if (chain.length < 2) {
+        return null;
+      }
+      for (const point of chain) {
+        if (point === undefined || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+          return null;
+        }
+      }
+    }
+  } else if (chains !== undefined) {
+    return null;
+  }
   switch (kind) {
-    case "probe":
-    case "text": {
+    case "probe": {
       let best = Number.POSITIVE_INFINITY;
       for (const point of points) {
         const distance = Math.hypot(point.x - x, point.y - y);
@@ -283,10 +382,30 @@ export function markNearGeometry(
       }
       return best <= radius;
     }
+    case "text": {
+      if (points.length !== 3) {
+        return null;
+      }
+      const anchor = points[0];
+      const first = points[1];
+      const second = points[2];
+      if (anchor === undefined || first === undefined || second === undefined) {
+        return null;
+      }
+      if (Math.hypot(anchor.x - x, anchor.y - y) <= radius) {
+        return true;
+      }
+      const minX = Math.min(first.x, second.x);
+      const maxX = Math.max(first.x, second.x);
+      const minY = Math.min(first.y, second.y);
+      const maxY = Math.max(first.y, second.y);
+      return x >= minX && x <= maxX && y >= minY && y <= maxY;
+    }
     case "length":
     case "arrow":
-    case "height":
       return points.length === 2 ? inRadius(chainDistance(points, x, y, false), radius) : null;
+    case "height":
+      return points.length === 4 ? inRadius(chainDistance(points, x, y, false), radius) : null;
     case "angle":
       return points.length === 3 ? inRadius(chainDistance(points, x, y, false), radius) : null;
     case "bidirectional":
@@ -299,23 +418,30 @@ export function markNearGeometry(
     case "livewire":
       return points.length >= 2 ? inRadius(chainDistance(points, x, y, true), radius) : null;
     case "circle":
+    case "ellipse":
+      return points.length === 4 ? inRadius(ellipseDistance(points, x, y), radius) : null;
     case "etdrs": {
-      if (points.length !== 2) {
+      if (points.length !== 1 || chains === undefined) {
         return null;
       }
       const centre = points[0];
-      const rim = points[1];
-      if (centre === undefined || rim === undefined) {
+      if (centre === undefined) {
         return null;
       }
-      const rimRadius = Math.hypot(rim.x - centre.x, rim.y - centre.y);
-      if (!(rimRadius > 0)) {
-        return null;
+      if (Math.hypot(centre.x - x, centre.y - y) <= ETDRS_CENTRE_PX) {
+        return true;
       }
-      return Math.abs(Math.hypot(x - centre.x, y - centre.y) - rimRadius) <= radius;
+      for (const chain of chains) {
+        const distance = chainDistance(chain, x, y, false);
+        if (distance === null) {
+          return null;
+        }
+        if (distance <= radius) {
+          return true;
+        }
+      }
+      return false;
     }
-    case "ellipse":
-      return points.length === 4 ? inRadius(ellipseDistance(points, x, y), radius) : null;
     default:
       return null;
   }
