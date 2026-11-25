@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 
-import { eraseNearest, markNearGeometry, mipIndex, sculptVertex } from "./sculpt.js";
-import type { MarkNearKind } from "./sculpt.js";
+import {
+  eraseNearest,
+  markNearGeometry,
+  mipIndex,
+  sculptApplySelections,
+  sculptPush,
+  sculptVertex,
+} from "./sculpt.js";
+import type { MarkNearKind, SculptIntersection } from "./sculpt.js";
 
 describe("sculpt, eraser and MIP index", () => {
   it("moves one vertex by the pixel delta", () => {
@@ -816,5 +823,286 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
         10,
       ),
     ).toBeNull();
+  });
+});
+
+describe("sculptor push, F-284 slice A2b", () => {
+  // The push runs in client CSS px on a closed ring. The page maps the
+  // mark through imageToClient before calling, so every fixture below is
+  // a client space input and the function converts nothing. The expected
+  // rings are the plan's Tests fixture row, hand computed under the rule
+  // Scope 2 states, which ports the reference walk in SculptorTool.js
+  // 126-233, 235-271 and 376-386 with the edge angles of
+  // CircleSculptCursor.js 50-57. The sculptor push is a UI interaction
+  // rule, there is no PS3.3 object behind it, so the row and the
+  // reference lines are the cited source for every expected value, the
+  // way the row itself cites them.
+
+  // The row prints its samples to four decimals, so the comparison
+  // tolerance is 1e-4 on every coordinate.
+  function expectRing(
+    actual: readonly { x: number; y: number }[] | null,
+    expected: readonly (readonly [number, number])[],
+  ): void {
+    expect(actual).not.toBeNull();
+    if (actual === null) {
+      return;
+    }
+    expect(actual).toHaveLength(expected.length);
+    for (let i = 0; i < expected.length; i += 1) {
+      const point = actual[i];
+      const want = expected[i];
+      if (point === undefined || want === undefined) {
+        continue;
+      }
+      expect(Math.abs(point.x - want[0])).toBeLessThanOrEqual(1e-4);
+      expect(Math.abs(point.y - want[1])).toBeLessThanOrEqual(1e-4);
+    }
+  }
+
+  const externalRing = [
+    { x: -20, y: 5 },
+    { x: 0, y: 5 },
+    { x: 20, y: 5 },
+    { x: 20, y: 30 },
+    { x: -20, y: 30 },
+  ];
+
+  it("pushes an external press on a clockwise ring to the circle's edge", () => {
+    // The row's first case. Ring (-20, 5), (0, 5), (20, 5), (20, 30),
+    // (-20, 30), signed area +1000, circle centre (0, 0) and radius 10
+    // client px, the cursor outside the contour. The crossing segments'
+    // midpoints (-10, 5) and (10, 5) give a0 = atan2(5, -10) =
+    // 2.677945 rad and ae = atan2(5, 10) = 0.463648 rad, external and
+    // closed takes aeAlt, count = ceil(2.214297 / 0.25) = 9 and the
+    // step is -0.246033 rad. (0, 5) is removed and no pair is dropped.
+    // The row's second sample (-7.5857, 6.5159) is the divided step,
+    // not the fixed 0.25 rad step whose second sample the row gives as
+    // (-7.5598, 6.5460), so the asserted sample pins the division.
+    const pushed = sculptPush(externalRing, 0, 0, 10, 1);
+    expectRing(pushed, [
+      [20, 5],
+      [20, 30],
+      [-20, 30],
+      [-20, 5],
+      [-8.9443, 4.4721],
+      [-7.5857, 6.5159],
+      [-5.7703, 8.1673],
+      [-3.6073, 9.3267],
+      [-1.2271, 9.9244],
+      [1.2271, 9.9244],
+      [3.6073, 9.3267],
+      [5.7703, 8.1673],
+      [7.5857, 6.5159],
+      [8.9443, 4.4721],
+    ]);
+    expect(externalRing[1]).toEqual({ x: 0, y: 5 });
+  });
+
+  it("normalises a counter-clockwise ring before the walk and reverses back", () => {
+    // The row's second case. The same ring reversed, (-20, 30), (20, 30),
+    // (20, 5), (0, 5), (-20, 5), signed area -1000. Normalised clockwise
+    // before the walk, its result is the same ten samples in reverse
+    // order ahead of the same four kept corners. Without the
+    // normalisation the walk would take aeAlt = -3.605240 and count 17,
+    // over the cursor's far side. The row pins the samples and the
+    // corner set, the corner run's order is the working copy's run
+    // reversed back, (20, 5), (20, 30), (-20, 30), (-20, 5) read
+    // backwards.
+    const reversed = [
+      { x: -20, y: 30 },
+      { x: 20, y: 30 },
+      { x: 20, y: 5 },
+      { x: 0, y: 5 },
+      { x: -20, y: 5 },
+    ];
+    const pushed = sculptPush(reversed, 0, 0, 10, 1);
+    expectRing(pushed, [
+      [8.9443, 4.4721],
+      [7.5857, 6.5159],
+      [5.7703, 8.1673],
+      [3.6073, 9.3267],
+      [1.2271, 9.9244],
+      [-1.2271, 9.9244],
+      [-3.6073, 9.3267],
+      [-5.7703, 8.1673],
+      [-7.5857, 6.5159],
+      [-8.9443, 4.4721],
+      [-20, 5],
+      [-20, 30],
+      [20, 30],
+      [20, 5],
+    ]);
+  });
+
+  it("pushes an internal press outward on the increasing arc", () => {
+    // The row's third case. Ring (20, 5), (0, 5), (-20, 5), (-20, -30),
+    // (20, -30), signed area +1400, centre (0, 0) inside the ring, so
+    // the press is internal by containment (SculptorTool.js 376-386)
+    // and ae stays the increasing arc, a0 = 0.463648 to ae = 2.677945,
+    // count 9. The ten samples run outside the region.
+    const ring = [
+      { x: 20, y: 5 },
+      { x: 0, y: 5 },
+      { x: -20, y: 5 },
+      { x: -20, y: -30 },
+      { x: 20, y: -30 },
+    ];
+    const pushed = sculptPush(ring, 0, 0, 10, 1);
+    expectRing(pushed, [
+      [-20, 5],
+      [-20, -30],
+      [20, -30],
+      [20, 5],
+      [8.9443, 4.4721],
+      [7.5857, 6.5159],
+      [5.7703, 8.1673],
+      [3.6073, 9.3267],
+      [1.2271, 9.9244],
+      [-1.2271, 9.9244],
+      [-3.6073, 9.3267],
+      [-5.7703, 8.1673],
+      [-7.5857, 6.5159],
+      [-8.9443, 4.4721],
+    ]);
+  });
+
+  it("pairs four crossings by angle and merges them into one selection", () => {
+    // The row's fourth case. Ring (-30, -30), (30, -30), (8, 0),
+    // (30, 30), (-30, 30), (-8, 0), signed area +2280, circle centre
+    // (0, 0) and radius 15, press inside. The crossing midpoints
+    // (19, -15), (19, 15), (-19, 15) and (-19, -15) sit at angles
+    // -0.668289, 0.668289, 2.473303 and -2.473303, findNext pairs them
+    // into two selections and the sort and merge join them into one.
+    // All four corners are kept, the neck vertices (8, 0) and (-8, 0)
+    // are replaced by a right arc from 5.614896 to 6.951475 and a left
+    // arc from 2.473303 to 3.809882, count 6 each, through (15, 0) and
+    // (-15, 0), 18 points.
+    const ring = [
+      { x: -30, y: -30 },
+      { x: 30, y: -30 },
+      { x: 8, y: 0 },
+      { x: 30, y: 30 },
+      { x: -30, y: 30 },
+      { x: -8, y: 0 },
+    ];
+    const pushed = sculptPush(ring, 0, 0, 15, 1);
+    expect(pushed).not.toBeNull();
+    if (pushed === null) {
+      return;
+    }
+    expect(pushed).toHaveLength(18);
+    // The corners keep their places, 0 to 1 before the right arc, 9 to
+    // 10 between the arcs, and the neck vertices are gone.
+    expectRing(pushed.slice(0, 2), [
+      [-30, -30],
+      [30, -30],
+    ]);
+    expectRing(pushed.slice(9, 11), [
+      [30, 30],
+      [-30, 30],
+    ]);
+    for (const point of pushed) {
+      expect(point.x === 8 && point.y === 0).toBe(false);
+      expect(point.x === -8 && point.y === 0).toBe(false);
+    }
+    // Every arc sample sits on the cursor circle, radius 15 from the
+    // row's centre. The right arc is samples 2 to 8, seven samples for
+    // count 6, from the row's 5.614896 through (15, 0) to 6.951475.
+    for (let i = 2; i <= 8; i += 1) {
+      const point = pushed[i];
+      if (point !== undefined) {
+        expect(Math.hypot(point.x, point.y)).toBeLessThanOrEqual(15 + 1e-4);
+        expect(Math.hypot(point.x, point.y)).toBeGreaterThanOrEqual(15 - 1e-4);
+      }
+    }
+    if (pushed[2] !== undefined && pushed[5] !== undefined && pushed[8] !== undefined) {
+      expect(Math.abs(Math.atan2(pushed[2].y, pushed[2].x) - -0.668289)).toBeLessThanOrEqual(1e-4);
+      expectRing(pushed.slice(5, 6), [[15, 0]]);
+      expect(Math.abs(Math.atan2(pushed[8].y, pushed[8].x) - 0.668289)).toBeLessThanOrEqual(1e-4);
+    }
+    // The left arc is samples 11 to 17, from the row's 2.473303 through
+    // (-15, 0) to 3.809882, whose atan2 is -2.473303.
+    for (let i = 11; i <= 17; i += 1) {
+      const point = pushed[i];
+      if (point !== undefined) {
+        expect(Math.hypot(point.x, point.y)).toBeLessThanOrEqual(15 + 1e-4);
+        expect(Math.hypot(point.x, point.y)).toBeGreaterThanOrEqual(15 - 1e-4);
+      }
+    }
+    if (pushed[11] !== undefined && pushed[14] !== undefined && pushed[17] !== undefined) {
+      expect(Math.abs(Math.atan2(pushed[11].y, pushed[11].x) - 2.473303)).toBeLessThanOrEqual(1e-4);
+      expectRing(pushed.slice(14, 15), [[-15, 0]]);
+      expect(Math.abs(Math.atan2(pushed[17].y, pushed[17].x) - -2.473303)).toBeLessThanOrEqual(1e-4);
+    }
+  });
+
+  it("returns the ring unchanged when the entry and exit angles are equal", () => {
+    // The row's fifth case. Ring (7, 9), (9, -1), (4, -6), (4, 10),
+    // (4, 30), (-30, 30), (-30, -30), (30, -30), (30, 9), circle centre
+    // (0, 0) and radius 10, press inside. The crossing midpoints (8, 4)
+    // and (4, 2) both sit at angle 0.463648, count is 0, and the push
+    // returns the ring unchanged and commits nothing.
+    const ring = [
+      { x: 7, y: 9 },
+      { x: 9, y: -1 },
+      { x: 4, y: -6 },
+      { x: 4, y: 10 },
+      { x: 4, y: 30 },
+      { x: -30, y: 30 },
+      { x: -30, y: -30 },
+      { x: 30, y: -30 },
+      { x: 30, y: 9 },
+    ];
+    const untouched = ring.map((point) => ({ ...point }));
+    expect(sculptPush(ring, 0, 0, 10, 1)).toBeNull();
+    expect(ring).toEqual(untouched);
+  });
+
+  it("refuses a push with no mark vertex within the radius", () => {
+    // The state table's refusal row for the sculptor drag, no mark
+    // within the radius, the drag does nothing and commits no entry.
+    // The row's first ring keeps its nearest vertex (0, 5) five client
+    // px from the centre, so a radius of 3 crosses nothing.
+    expect(sculptPush(externalRing, 0, 0, 3, 1)).toBeNull();
+  });
+
+  it("refuses non-finite input, a non-positive radius and a short ring", () => {
+    // The module's refusal style, the same non-finite and non-positive
+    // refusals sculptVertex and eraseNearest apply, since the row gives
+    // client space inputs only and names no further refusal.
+    expect(sculptPush(externalRing, Number.NaN, 0, 10, 1)).toBeNull();
+    expect(sculptPush(externalRing, 0, Number.NaN, 10, 1)).toBeNull();
+    expect(sculptPush(externalRing, 0, 0, 0, 1)).toBeNull();
+    expect(sculptPush(externalRing, 0, 0, -1, 1)).toBeNull();
+    expect(sculptPush(externalRing, 0, 0, Number.POSITIVE_INFINITY, 1)).toBeNull();
+    expect(sculptPush(externalRing, 0, 0, 10, Number.NaN)).toBeNull();
+    expect(sculptPush(externalRing.slice(0, 2), 0, 0, 10, 1)).toBeNull();
+    expect(
+      sculptPush([{ x: Number.NaN, y: 5 }, ...externalRing.slice(1)], 0, 0, 10, 1),
+    ).toBeNull();
+  });
+
+  it("skips every selection whose result has negative signed area through the seam", () => {
+    // The lead ruling for implementation slice A2, the every-selection-
+    // skipped no-op is tested through a seam, not a ring, because none
+    // of the five hand-computed rings leaves two selections unmerged.
+    // The push exposes sculptApplySelections, which takes the selections
+    // directly and is not exported from packages/core/src/index.ts. The
+    // test drives the row's first ring twice through the far-side
+    // pairing the row's second case names, entry index 2 at angle
+    // 0.463648 and exit index 1 at angle 2.677945 with relIndex 6,
+    // whose arc takes aeAlt = -3.605240 with count 17. Each result's
+    // signed area is negative, so both selections are skipped and the
+    // ring is unchanged. No new ring is derived.
+    const untouched = externalRing.map((point) => ({ ...point }));
+    const selection: SculptIntersection[] = [
+      { isEnter: true, index: 2, angle: 0.463648 },
+      { isEnter: false, index: 1, relIndex: 6, angle: 2.677945 },
+    ];
+    expect(
+      sculptApplySelections(externalRing, [selection, selection.slice()], true, 0, 0, 10),
+    ).toBeNull();
+    expect(externalRing).toEqual(untouched);
   });
 });

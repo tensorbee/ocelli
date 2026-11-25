@@ -490,3 +490,449 @@ export function mipIndex(samples: readonly number[]): number | null {
   }
   return index;
 }
+
+// The sculptor push, F-284 Scope 2. It ports the reference walk of the
+// pinned @cornerstonejs/tools 5.8.2 SculptorTool.js (MIT, in bounds),
+// sculpt 97-151, intersect 152-211, interpolatePoints 212-234,
+// getContourSelections 235-272 and selectFreehandTool 369-388, with the
+// CircleSculptCursor.js edge rule 50-57, and applies this plan's
+// departures. Everything is client CSS px, the page maps the ring in
+// through imageToClient and maps the result back through clientToImage,
+// so nothing converts here.
+
+const TAU = Math.PI * 2;
+
+// The plan's own floor. 5.8.2 never reads a spacing floor, this is the
+// caller-supplied minSpacing argument, 1 client px in the page.
+const ARC_STEP_RAD = 0.25;
+
+/**
+ * One in or out crossing of the cursor circle, the reference's
+ * intersection record. The angle is the reference's edge angle, taken
+ * from the circle centre to the crossing segment's midpoint
+ * (CircleSculptCursor.js 50-57), not from a true circle and segment
+ * intersection. relIndex is the exit's index unwrapped past the ring's
+ * end (SculptorTool.js 253-254), set by the pairing, read by the seam.
+ */
+export type SculptIntersection = {
+  isEnter: boolean;
+  index: number;
+  angle: number;
+  relIndex?: number;
+};
+
+/**
+ * The signed area of a closed ring, the reference's getSignedArea
+ * (utilities/math/polyline/getSignedArea.js 11-17). Positive is the
+ * clockwise winding the reference stores every closed contour with.
+ */
+function ringSignedArea(points: readonly { x: number; y: number }[]): number {
+  const ref = points[0];
+  if (points.length < 3 || ref === undefined) {
+    return 0;
+  }
+  let area = 0;
+  for (let i = 0; i < points.length; i += 1) {
+    const p1 = points[i];
+    const p2 = points[i === points.length - 1 ? 0 : i + 1];
+    if (p1 === undefined || p2 === undefined) {
+      return 0;
+    }
+    area += (p1.x - ref.x) * (p2.y - ref.y) - (p1.y - ref.y) * (p2.x - ref.x);
+  }
+  return area * 0.5;
+}
+
+/**
+ * Whether the point sits inside the closed ring, the reference's
+ * containsPoint (utilities/math/polyline/containsPoint.js) with closed
+ * set, the even-odd ray cast along x.
+ */
+function ringContains(
+  points: readonly { x: number; y: number }[],
+  x: number,
+  y: number,
+): boolean {
+  if (points.length < 3) {
+    return false;
+  }
+  let crossings = 0;
+  const length = points.length;
+  for (let i = 0; i < length; i += 1) {
+    const p1 = points[i];
+    const p2 = points[(i + 1) % length];
+    if (p1 === undefined || p2 === undefined) {
+      return false;
+    }
+    const maxX = p1.x >= p2.x ? p1.x : p2.x;
+    const minY = p1.y <= p2.y ? p1.y : p2.y;
+    const maxY = p1.y >= p2.y ? p1.y : p2.y;
+    if (x <= maxX && y >= minY && y < maxY) {
+      const intersects =
+        p1.x === p2.x || x <= ((y - p1.y) * (p2.x - p1.x)) / (p2.y - p1.y) + p1.x;
+      if (intersects) {
+        crossings += 1;
+      }
+    }
+  }
+  return crossings % 2 === 1;
+}
+
+/**
+ * The source points from start to end, wrapping past the ring's end,
+ * the reference's pushArr (SculptorTool.js 475-482).
+ */
+function pushRange(
+  dest: { x: number; y: number }[],
+  src: readonly { x: number; y: number }[],
+  start: number,
+  end: number,
+): void {
+  let last = end;
+  if (last < start) {
+    last += src.length;
+  }
+  for (let i = start; i < last; i += 1) {
+    const point = src[i % src.length];
+    if (point !== undefined) {
+      dest.push(point);
+    }
+  }
+}
+
+/**
+ * The walk's crossings, the reference's intersect (SculptorTool.js
+ * 152-211) for a closed ring. Each transition between in and out takes
+ * its angle from the centre to the crossing segment's midpoint. A
+ * vertex exactly on the circle counts as out, the reference's strict
+ * isInCursor (CircleSculptCursor.js 72-74).
+ */
+function walkIntersections(
+  points: readonly { x: number; y: number }[],
+  x: number,
+  y: number,
+  radius: number,
+): SculptIntersection[] {
+  const result: SculptIntersection[] = [];
+  const length = points.length;
+  let lastIn = false;
+  for (let i = 0; i <= length; i += 1) {
+    const point = points[i % length];
+    if (point === undefined) {
+      return [];
+    }
+    const inCursor = Math.hypot(point.x - x, point.y - y) < radius;
+    if (i === 0) {
+      lastIn = inCursor;
+      continue;
+    }
+    if (lastIn === inCursor) {
+      continue;
+    }
+    lastIn = inCursor;
+    const previous = points[i - 1];
+    if (previous === undefined) {
+      return [];
+    }
+    result.push({
+      isEnter: inCursor,
+      index: i % length,
+      angle: Math.atan2((previous.y + point.y) / 2 - y, (previous.x + point.x) / 2 - x),
+    });
+  }
+  return result;
+}
+
+/**
+ * The pairing, the reference's findNext (SculptorTool.js 284-309). An
+ * unset lastAngle of negative infinity gives a NaN relative angle, so
+ * the first matching crossing in walk order is taken, the reference's
+ * own quirk, kept as it stands. A single remaining crossing is returned
+ * without the isEnter test, also the reference's.
+ */
+function findNextIntersection(
+  intersections: SculptIntersection[],
+  lastAngle: number,
+  isEnter: boolean,
+): SculptIntersection | null {
+  if (intersections.length === 1) {
+    const only = intersections[0];
+    if (only === undefined) {
+      return null;
+    }
+    intersections.splice(0, 1);
+    return only;
+  }
+  let foundIndex = -1;
+  let found: SculptIntersection | undefined;
+  let testAngle: number | undefined;
+  for (let i = 0; i < intersections.length; i += 1) {
+    const intersection = intersections[i];
+    if (intersection === undefined || intersection.isEnter !== isEnter) {
+      continue;
+    }
+    const relativeAngle = (intersection.angle - lastAngle + TAU) % TAU;
+    if (foundIndex < 0 || relativeAngle < (testAngle as number)) {
+      foundIndex = i;
+      found = intersection;
+      testAngle = relativeAngle;
+    }
+  }
+  if (found === undefined || foundIndex < 0) {
+    return null;
+  }
+  intersections.splice(foundIndex, 1);
+  return found;
+}
+
+/**
+ * The merge test, the reference's findMergeable (SculptorTool.js
+ * 273-283). The first later selection whose entry index has reached the
+ * test selection's last exit's relIndex is spliced out and returned.
+ */
+function findMergeableSelection(
+  selections: SculptIntersection[][],
+  selection: SculptIntersection[],
+  from: number,
+): SculptIntersection[] | null {
+  const end = selection[selection.length - 1];
+  if (end === undefined || end.relIndex === undefined) {
+    return null;
+  }
+  for (let i = from + 1; i < selections.length; i += 1) {
+    const later = selections[i];
+    const enter = later?.[0];
+    if (later !== undefined && enter !== undefined && enter.index >= end.relIndex) {
+      selections.splice(i, 1);
+      return later;
+    }
+  }
+  return null;
+}
+
+/**
+ * The pairing, the reference's getContourSelections (SculptorTool.js
+ * 235-272). Crossings are paired by angle, exits are unwrapped to
+ * relIndex, the selections are sorted by entry index and merged when
+ * one selection's entry has reached the previous one's last exit.
+ */
+function pairSelections(
+  intersections: SculptIntersection[],
+  pointLength: number,
+): SculptIntersection[][] {
+  const result: SculptIntersection[][] = [];
+  const enterLength = intersections.length / 2;
+  if (!enterLength || intersections.length % 2) {
+    return result;
+  }
+  // The reference initialises lastAngle once and never reassigns it
+  // (SculptorTool.js 241), so the entry pairing falls through the NaN
+  // relative angle to walk order. Kept as it stands.
+  const lastAngle = Number.NEGATIVE_INFINITY;
+  const remaining = intersections.slice();
+  for (let enterCount = 0; enterCount < enterLength; enterCount += 1) {
+    const enter = findNextIntersection(remaining, lastAngle, true);
+    if (enter === null) {
+      continue;
+    }
+    const exit = findNextIntersection(remaining, enter.angle, false);
+    if (exit === null) {
+      continue;
+    }
+    exit.relIndex = exit.relIndex || (exit.index < enter.index ? exit.index + pointLength : exit.index);
+    result.push([enter, exit]);
+  }
+  result.sort((a, b) => (a[0]?.index ?? 0) - (b[0]?.index ?? 0));
+  for (let i = 0; i < result.length - 1; ) {
+    const selection = result[i];
+    const mergeable = selection === undefined ? null : findMergeableSelection(result, selection, i);
+    if (selection !== undefined && mergeable !== null) {
+      selection.push(...mergeable);
+    } else {
+      i += 1;
+    }
+  }
+  return result;
+}
+
+/**
+ * The arc samples for one exit, the reference's interpolatePoints
+ * (SculptorTool.js 212-234) for a closed ring. An external push takes
+ * aeAlt, an internal push the increasing arc, the plan's both arc
+ * branches. The samples run from a0 to ae in count + 1 steps of at most
+ * ARC_STEP_RAD, both ends included, on the cursor circle. Returns false
+ * when the entry and exit angles are equal, count 0, where the
+ * reference's step division is 0 / 0 and this plan's push is a no-op.
+ * A zero-length entry to exit span pushes no samples, the reference's
+ * isEqual guard at 217-219.
+ */
+function pushArcSamples(
+  dest: { x: number; y: number }[],
+  enter: SculptIntersection,
+  exit: SculptIntersection,
+  points: readonly { x: number; y: number }[],
+  external: boolean,
+  x: number,
+  y: number,
+  radius: number,
+): boolean {
+  const p0 = points[enter.index % points.length];
+  const p1 = points[exit.index % points.length];
+  if (p0 === undefined || p1 === undefined) {
+    return true;
+  }
+  if (p0.x === p1.x && p0.y === p1.y) {
+    return true;
+  }
+  const a0 = (enter.angle + TAU) % TAU;
+  const a1 = (exit.angle + TAU) % TAU;
+  let ae = a1 < a0 ? a1 + TAU : a1;
+  const aeAlt = a1 > a0 ? a1 - TAU : a1;
+  if (external) {
+    ae = aeAlt;
+  }
+  const count = Math.ceil(Math.abs(a0 - ae) / ARC_STEP_RAD);
+  if (count === 0) {
+    return false;
+  }
+  for (let i = 0; i <= count; i += 1) {
+    const a = (a0 * (count - i) + i * ae) / count;
+    dest.push({ x: x + Math.cos(a) * radius, y: y + Math.sin(a) * radius });
+  }
+  return true;
+}
+
+/**
+ * The seam the every-selection-skipped no-op is tested through, the
+ * reference's selection processing loop (SculptorTool.js 122-150) for a
+ * closed ring. It takes the paired selections directly, so the test can
+ * drive selections no walk produces, and it is not exported from
+ * index.ts. Each selection's vertices inside the circle are replaced by
+ * the arc samples, the selections before and after are spliced in from
+ * the unwrapped indices, and when more than one selection is given, one
+ * whose result has negative signed area is skipped, the reference's
+ * internal-area guard at 137-143. The first surviving selection's ring
+ * is returned, null when every selection is skipped or an arc is an
+ * equal-angle no-op. The caller list is not written.
+ */
+export function sculptApplySelections(
+  points: readonly { x: number; y: number }[],
+  selections: readonly (readonly SculptIntersection[])[],
+  external: boolean,
+  x: number,
+  y: number,
+  radius: number,
+): readonly { x: number; y: number }[] | null {
+  const multiple = selections.length > 1;
+  for (const selection of selections) {
+    const lastExit = selection[selection.length - 1];
+    if (lastExit === undefined || lastExit.relIndex === undefined || !Number.isFinite(lastExit.relIndex)) {
+      return null;
+    }
+    const newPoints: { x: number; y: number }[] = [];
+    let lastIndex = lastExit.relIndex;
+    let lastEnter: SculptIntersection | undefined;
+    for (const intersection of selection) {
+      if (intersection.isEnter) {
+        pushRange(newPoints, points, lastIndex, intersection.index);
+        lastEnter = intersection;
+      } else {
+        if (lastEnter === undefined) {
+          return null;
+        }
+        if (!pushArcSamples(newPoints, lastEnter, intersection, points, external, x, y, radius)) {
+          return null;
+        }
+      }
+      lastIndex = intersection.index;
+    }
+    if (multiple && ringSignedArea(newPoints) < 0) {
+      continue;
+    }
+    return newPoints;
+  }
+  return null;
+}
+
+/**
+ * Drops any point closer than minSpacing client px to the last kept
+ * point, the later point of the pair going and the predecessor kept.
+ * This runs on the clockwise working copy before it is reversed back to
+ * the note's drawn order. The pass is linear over the indices, the
+ * first point has no predecessor in it, and a negative minSpacing drops
+ * nothing.
+ */
+function dropBelowSpacing(
+  points: readonly { x: number; y: number }[],
+  minSpacing: number,
+): { x: number; y: number }[] {
+  const kept: { x: number; y: number }[] = [];
+  let last: { x: number; y: number } | undefined;
+  for (const point of points) {
+    if (last === undefined || Math.hypot(point.x - last.x, point.y - last.y) >= minSpacing) {
+      kept.push(point);
+      last = point;
+    }
+  }
+  return kept;
+}
+
+/**
+ * The sculptor push, F-284 Scope 2. The points are the mark's closed
+ * ring in client CSS px, x and y the cursor circle's client centre and
+ * radius its client radius, and minSpacing the caller's spacing floor,
+ * 1 client px in the page. Returns the pushed ring, or null when
+ * nothing changed and no history entry is committed, which covers the
+ * refusals, a push with no vertex within the radius, the equal-angle
+ * no-op and the every-selection-skipped no-op.
+ *
+ * Before the walk the ring is normalised clockwise by its signed area,
+ * this plan's departure, and the result is reversed back to the note's
+ * drawn order. The press decides external per press by containment,
+ * a press whose centre is inside the contour is internal and pushes the
+ * boundary outward on the increasing arc. Crossings are paired by angle
+ * and merged as the reference does, and the minSpacing drop runs on the
+ * clockwise working copy before the reversal back. Non-finite input, a
+ * non-positive radius, a ring of fewer than three points and a
+ * non-finite minSpacing refuse with null. The caller list is not
+ * written.
+ */
+export function sculptPush(
+  points: readonly { x: number; y: number }[],
+  x: number,
+  y: number,
+  radius: number,
+  minSpacing: number,
+): readonly { x: number; y: number }[] | null {
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(radius) ||
+    !(radius > 0) ||
+    !Number.isFinite(minSpacing)
+  ) {
+    return null;
+  }
+  if (points.length < 3) {
+    return null;
+  }
+  for (const point of points) {
+    if (point === undefined || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+      return null;
+    }
+  }
+  const reversed = ringSignedArea(points) < 0;
+  const working = reversed ? points.slice().reverse() : points;
+  const external = !ringContains(working, x, y);
+  const intersections = walkIntersections(working, x, y, radius);
+  if (intersections.length === 0) {
+    return null;
+  }
+  const selections = pairSelections(intersections, working.length);
+  const pushed = sculptApplySelections(working, selections, external, x, y, radius);
+  if (pushed === null) {
+    return null;
+  }
+  const spaced = dropBelowSpacing(pushed, minSpacing);
+  return reversed ? spaced.slice().reverse() : spaced;
+}
