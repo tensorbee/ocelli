@@ -5,9 +5,7 @@
 //! attributes.
 
 use ocelli_core::Modality;
-use ocelli_folder_viewer::{
-    AutoSource, FrameRequest, PreviewError, preview_first_frame, preview_frame,
-};
+use ocelli_folder_viewer::{AutoSource, FrameRequest, preview_first_frame, preview_frame};
 use ocelli_pixel::{VoiFunction, VoiTransform};
 use ocelli_render::display_index;
 use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, REFUSED_AUTO_WINDOW_SOURCE, StagedDecode};
@@ -304,12 +302,15 @@ fn the_two_routes_refuse_only_the_automatic_window_when_the_padding_is_unreadabl
 /// (`select_window`'s request branch), so the refused padding cannot block
 /// it, and the remote route's transferred samples window through the
 /// one VOI implementation to the local route's bytes. The LINEAR bytes at
-/// centre 64 and width 128, C.11.2.1.2's y = (x - (c - 0.5 - (w - 1) / 2)
+/// centre 64 and width 128, C.11.2.1.2's y = ((x - (c - 0.5 - (w - 1) / 2))
 /// / (w - 1)) * 255, are hand-computed at three inputs: stored 0 sits on
 /// the lower bound and draws 0, stored 64 draws 128.503937, which rounds
-/// to 129, and stored 149 sits past the upper bound and draws 255.
+/// to 129, and stored 149 sits past the upper bound and draws 255. The
+/// remote half windows the transferred samples with the shared VOI
+/// implementation and the local route's own byte step. Running the route's
+/// CpuRaster draw is the integrated browser row's job.
 #[test]
-fn a_request_window_draws_the_same_bytes_on_both_routes_when_the_padding_is_unreadable() {
+fn a_request_window_windows_the_transferred_samples_to_the_local_route_s_bytes() {
     let file = padding_unreadable_instance();
     let request = FrameRequest {
         window_center: Some(64.0),
@@ -351,8 +352,12 @@ fn a_request_window_draws_the_same_bytes_on_both_routes_when_the_padding_is_unre
                 .unwrap_or_else(|_| unreachable!("a display byte"))
         })
         .collect();
-    assert_eq!(drawn[0], 0, "stored 0 sits on the lower bound");
-    assert_eq!(drawn[64], 129, "stored 64 rounds to 129");
-    assert_eq!(drawn[149], 255, "stored 149 sits past the upper bound");
+    assert_eq!(drawn.first(), Some(&0), "stored 0 sits on the lower bound");
+    assert_eq!(drawn.get(64), Some(&129), "stored 64 rounds to 129");
+    assert_eq!(
+        drawn.get(149),
+        Some(&255),
+        "stored 149 sits past the upper bound"
+    );
     assert_eq!(drawn.as_slice(), preview.grey.as_slice(), "the same bytes");
 }

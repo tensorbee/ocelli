@@ -1194,36 +1194,6 @@ def _cargo_metadata(extra: list[str]) -> dict:
     return json.loads(completed.stdout)
 
 
-def _walk_closure(data: dict, root_name: str) -> dict[str, dict]:
-    """Package id to package record, following normal and build edges."""
-    packages = {item["id"]: item for item in data.get("packages", [])}
-    nodes = {item["id"]: item for item in data.get("resolve", {}).get("nodes", [])}
-    roots = [item["id"] for item in data.get("packages", [])
-             if item.get("name") == root_name]
-    found: dict[str, dict] = {}
-    stack = list(roots)
-    seen: set[str] = set()
-    while stack:
-        ident = stack.pop()
-        if ident in seen:
-            continue
-        seen.add(ident)
-        package = packages.get(ident)
-        if package and package.get("name"):
-            found[ident] = package
-        node = nodes.get(ident) or {}
-        for dep in node.get("deps", []):
-            kinds = dep.get("dep_kinds") or []
-            keep = False
-            for kind in kinds:
-                value = kind.get("kind") if isinstance(kind, dict) else None
-                if value in (None, "build"):
-                    keep = True
-            if keep and dep.get("pkg"):
-                stack.append(dep["pkg"])
-    return found
-
-
 # The platforms the native archive ships. F-238. The native half of the
 # closure is the union of these targets' shipped graphs, and each graph is
 # read with `cargo tree -p ocelli-native --no-default-features`, the exact
@@ -1243,9 +1213,9 @@ NATIVE_ARCHIVE_TARGETS = (
 
 # Path dependencies print with a ` (/path)` suffix and repeated subtrees with
 # a trailing ` (*)`. The name anchor ends at the space before `v`, so neither
-# suffix can reach the name. Normal plus build edges, matching
-# `_walk_closure`'s kinds, because a build-dependency crate and a proc-macro
-# crate stay in the list.
+# suffix can reach the name. Normal plus build edges, matching the wasm tree
+# walks' kinds (`-e normal,build`), because a build-dependency crate and a
+# proc-macro crate stay in the list.
 NATIVE_TREE_COMMAND = (
     "cargo", "tree", "--locked", "--offline", "-p", "ocelli-native",
     "--no-default-features", "-e", "normal,build", "--prefix", "none",
@@ -1316,41 +1286,55 @@ def _native_shipped(data: dict) -> dict[str, dict]:
     return found
 
 
-# F-202 slice L. The decode module. `packages/wasm/scripts/stage.mjs` ships
-# exactly two wasm modules: the render module (the default build, covered by
-# the filtered metadata query in `_rust_shipped`) and this one. The video and
+# F-202 slice L, closure tool corrected in slice R1 pass 2. The shipped wasm
+# modules. `packages/wasm/scripts/stage.mjs` ships exactly two wasm modules:
+# the render module (the default build) and the decode module. The video and
 # mpeg2 modules are built by `bin/ocelli.sh` but stage.mjs does not ship them
-# today, so their graphs stay out of the closure. The decode build command is
-# `bin/ocelli.sh wasm-decode`: --no-default-features --features
-# decode-worker. A default-feature resolve cannot serve here, because the
-# decode graph names crates only the `decode-worker` feature activates
-# (ocelli-codec's image codecs and ocelli-dicom's parser), and cargo metadata
-# cannot resolve one member's feature set alone (see `_native_shipped`), so
-# the reach half is a tree walk, on the same target the render half filters
-# to, and only the records are metadata.
-DECODE_WASM_TARGET = "wasm32-unknown-unknown"
+# today, so their graphs stay out of the closure. cargo metadata cannot
+# resolve one member's feature set alone (see `_native_shipped`), and its
+# resolve unifies features across every workspace member and dependency kind,
+# so a dev-dependency anywhere in the workspace can turn a feature on for
+# ocelli-wasm's metadata node and name a crate no shipped module compiles.
+# Neither wasm reach half is therefore a metadata walk. Both are `cargo tree`
+# walks on the same target, each at the feature set its shipped build uses,
+# and only the records are metadata.
+WASM_TREE_TARGET = "wasm32-unknown-unknown"
 
+RENDER_TREE_COMMAND = (
+    "cargo", "tree", "--locked", "--offline", "-p", "ocelli-wasm",
+    "-e", "normal,build", "--prefix", "none", "--format", "{p}",
+    "--target", WASM_TREE_TARGET,
+)
+
+# The decode build command is `bin/ocelli.sh wasm-decode`: --no-default-features
+# --features decode-worker. A default-feature resolve cannot serve here,
+# because the decode graph names crates only the `decode-worker` feature
+# activates (ocelli-codec's image codecs and ocelli-dicom's parser).
 DECODE_TREE_COMMAND = (
     "cargo", "tree", "--locked", "--offline", "-p", "ocelli-wasm",
     "--no-default-features", "--features", "decode-worker",
     "-e", "normal,build", "--prefix", "none", "--format", "{p}",
-    "--target", DECODE_WASM_TARGET,
+    "--target", WASM_TREE_TARGET,
 )
 
 
-def _decode_shipped(data: dict) -> dict[str, dict]:
-    """The decode module's shipped graph, as id to record.
+def _wasm_shipped(command: tuple[str, ...], label: str,
+                  data: dict) -> dict[str, dict]:
+    """One shipped wasm module's graph, as id to record.
 
-    `data` is an unfiltered metadata document, the same record source
-    `_native_shipped` reads.
+    `command` is the module's `cargo tree` walk at its shipped feature set,
+    and `data` is an unfiltered metadata document, the same record source the
+    native walk reads. The tree walk, not the metadata resolve, decides what
+    ships, so workspace feature unification from a dev-dependency can never
+    add a crate that is not built.
     """
     by_name_version, by_id = _records_by_key(data)
     found: dict[str, dict] = {}
-    for name, version in _tree_pairs(DECODE_TREE_COMMAND, "ocelli-wasm decode"):
+    for name, version in _tree_pairs(command, label):
         ident = by_name_version.get((name, version))
         if ident is None:
             raise ShippedClosureError(
-                f"{name} v{version} is in the decode module's shipped graph "
+                f"{name} v{version} is in the shipped wasm module's graph "
                 f"and not in cargo metadata's package list")
         package = by_id.get(ident)
         if package is not None:
@@ -1361,31 +1345,24 @@ def _decode_shipped(data: dict) -> dict[str, dict]:
 def _rust_shipped() -> tuple[dict[str, dict], set[str]]:
     """Records reachable from the shipped entry points, and the workspace ids.
 
-    The render wasm entry point is filtered to wasm32-unknown-unknown. The
-    decode module is stage.mjs's second shipped wasm module and is read at
-    its own feature set (`_decode_shipped`). The native entry point is the
-    union of `NATIVE_ARCHIVE_TARGETS`' shipped graphs, read from the feature
-    set `bin/ocelli.sh native` steps 5 and 6 check and link, so the result is
-    the same on every host. Workspace members stay in the record map. Callers
-    that want the third-party set drop those ids. Dev edges are not followed.
+    Both wasm modules are `cargo tree` walks at the feature set each shipped
+    build uses, on the target the wasm modules build for. The native entry
+    point is the union of `NATIVE_ARCHIVE_TARGETS`' shipped graphs, read from
+    the feature set `bin/ocelli.sh native` steps 5 and 6 check and link, so
+    the result is the same on every host. Workspace members stay in the
+    record map. Callers that want the third-party set drop those ids. Dev
+    edges are not followed.
     """
-    queries = (
-        ("ocelli-wasm", ["--filter-platform", "wasm32-unknown-unknown"]),
-    )
-    found: dict[str, dict] = {}
-    members: set[str] = set()
-    for root_name, extra in queries:
-        data = _cargo_metadata(extra)
-        found.update(_walk_closure(data, root_name))
-        for ident in data.get("workspace_members", []):
-            members.add(str(ident))
-    # The native half. An unfiltered document lists every package in the
-    # lock, so it is both the record source and the workspace member list.
+    # An unfiltered document lists every package in the lock, so it is both
+    # the record source and the workspace member list.
     data = _cargo_metadata([])
-    found.update(_native_shipped(data))
+    found: dict[str, dict] = {}
+    found.update(_wasm_shipped(RENDER_TREE_COMMAND, "ocelli-wasm render", data))
     # The decode module, stage.mjs's second shipped wasm module, at the
     # feature set wasm-decode builds with.
-    found.update(_decode_shipped(data))
+    found.update(_wasm_shipped(DECODE_TREE_COMMAND, "ocelli-wasm decode", data))
+    found.update(_native_shipped(data))
+    members: set[str] = set()
     for ident in data.get("workspace_members", []):
         members.add(str(ident))
     return found, members

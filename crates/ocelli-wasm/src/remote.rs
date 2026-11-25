@@ -1420,8 +1420,9 @@ fn prepare_instance(
     // exactly as the local route's `stored_padding` reads it: one US or SS
     // value and optional limit, refused when declared above 24 stored bits,
     // where an f32 comparison could be inexact. The Result is carried onto
-    // the staged instance, so the refusal blocks only the decode that needs
-    // it and a stored window still applies.
+    // the staged instance, so the refusal reaches only the automatic
+    // window, as the record's refused source, and a stored window still
+    // applies.
     let padding = read_padding(
         metadata,
         photometric,

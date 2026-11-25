@@ -845,12 +845,14 @@ class Binaries(unittest.TestCase):
         records, members = L._rust_shipped()
         third = [package for ident, package in records.items()
                  if ident not in members]
-        # Measured on this tree: the render wasm graph reaches flate2 1.1.10
-        # through dicom-transfer-syntax-registry's normal edge, and flate2
-        # 1.1.10 pulls zlib-rs 0.6.7, so the closure is 161, not the 160
-        # the previous literal recorded. The recorded THIRD_PARTY_LICENSES
-        # lacked the zlib-rs row until this round regenerated it.
-        self.assertEqual(len(third), 161)
+        # Measured on this tree with the tool's own walk: 159. The render
+        # half is a cargo tree walk at the shipped render build's own
+        # feature set and target, the way the decode half already walks, so
+        # a dev-dependency's feature unification in cargo metadata's resolve
+        # cannot add a crate that is not built. The previous literal 161
+        # counted zlib-rs 0.6.7 and termcolor 1.4.1, which the metadata
+        # walk's unified resolve named but no shipped graph compiles.
+        self.assertEqual(len(third), 159)
         blob = L.generate_third_party_licenses()
         text = blob.decode("utf-8")
         names = []
@@ -927,6 +929,69 @@ class Binaries(unittest.TestCase):
         # the gates stay green.
         self.assertEqual(_flag_value(command, "-e"),
                          _flag_value(L.NATIVE_TREE_COMMAND, "-e"))
+
+    def test_a_metadata_only_crate_stays_out_of_the_render_closure(self) -> None:
+        # A dev-dependency in any workspace member unifies its features into
+        # ocelli-wasm's metadata node, and cargo metadata's unified resolve
+        # can then name a crate no shipped graph compiles. The render half of
+        # the closure therefore reads the shipped graph from cargo tree, the
+        # way the decode and native halves already do, so a crate the unified
+        # resolve knows but the tree walk does not name stays out of the
+        # closure. The fixture plants such a crate: it is reachable from
+        # ocelli-wasm's own node on a normal edge in the resolve, and the
+        # faked tree walk does not list it.
+        def package(ident: str, name: str, version: str) -> dict:
+            return {"id": ident, "name": name, "version": version,
+                    "source": None,
+                    "manifest_path": f"/scratch/{name}/Cargo.toml"}
+
+        wasm_id = "path+file:///scratch/ocelli-wasm#0.1.0"
+        core_id = "path+file:///scratch/ocelli-core#0.1.0"
+        sample_id = "registry+https://example.com#sample-crate@1.0.0"
+        planted_id = "registry+https://example.com#planted-crate@9.9.9"
+        normal = {"kind": None, "target": None}
+        document = {
+            "packages": [
+                package(wasm_id, "ocelli-wasm", "0.1.0"),
+                package(core_id, "ocelli-core", "0.1.0"),
+                package(sample_id, "sample-crate", "1.0.0"),
+                package(planted_id, "planted-crate", "9.9.9"),
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": wasm_id, "deps": [
+                        {"pkg": core_id, "dep_kinds": [normal]},
+                        {"pkg": sample_id, "dep_kinds": [normal]},
+                        {"pkg": planted_id, "dep_kinds": [normal]},
+                    ]},
+                    {"id": core_id, "deps": []},
+                    {"id": sample_id, "deps": []},
+                    {"id": planted_id, "deps": []},
+                ],
+            },
+            "workspace_members": [wasm_id],
+        }
+
+        def fake_tree_pairs(command, label: str) -> set[tuple[str, str]]:
+            render = getattr(L, "RENDER_TREE_COMMAND", None)
+            if render is not None and command == render:
+                return {("ocelli-wasm", "0.1.0"),
+                        ("sample-crate", "1.0.0")}
+            return set()
+
+        with patch.object(L, "_cargo_metadata", return_value=document), \
+                patch.object(L, "_tree_pairs", fake_tree_pairs):
+            records, members = L._rust_shipped()
+        # The fixture is honest: the planted crate sits in the unified
+        # resolve, reachable from ocelli-wasm's own node.
+        nodes = {node["id"]: node for node in document["resolve"]["nodes"]}
+        self.assertIn(
+            planted_id,
+            [dep["pkg"] for dep in nodes[wasm_id]["deps"]])
+        names = {str(record["name"]) for ident, record in records.items()
+                 if ident not in members}
+        self.assertIn("sample-crate", names)
+        self.assertNotIn("planted-crate", names)
 
     def test_tracked_file_matches_regeneration(self) -> None:
         self.assertEqual(L.binaries_problems(), [])
