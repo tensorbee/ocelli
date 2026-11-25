@@ -1527,3 +1527,30 @@ The local half is integrated. AC12, AC14, AC15, AC19 and AC24, the remote
 rows, are open and wait on F-202's remote route. Until they land every remote
 frame states that its shutter or overlay is not applied. Video frames carry no
 shutter or overlay mask, which this plan does not yet name.
+
+## Lead rulings after the remote half's review pass 1, 2026-11-25
+
+- **The video module stays inside its budget.** The remote mask path is kept
+  out of the video build, because no video worker reaches it and this plan
+  already says video frames carry no shutter or overlay mask: the
+  `accept_presentation_mask` export and the resident-show mask restore are
+  `#[cfg(not(feature = "video-worker"))]`, and the video build clears the
+  displayed mask on a resident show. No budget moves.
+- **The facts record's reserved word carries a closed notice code.** The
+  76-byte record may not grow and its reserved word was zero under F-202, so
+  this plan's "overlay bit count and shutter state" travels as one closed code
+  of the shutter-state notice the page's sentences consume, each outcome its
+  own code. This replaces F-202's reserved-is-zero rule for that word, and
+  F-202's record table is amended to name it.
+- **The remote notice is written to the remote cell's corner.** `#remote-state`
+  is the DICOMweb panel's progress line, so the per-frame, self-clearing corner
+  the local route already uses carries the remote notice. Every sentence of this
+  plan that names `#remote-state` for the mask notice reads as the remote
+  cell's corner.
+- **AC15's browser retry.** The browser case retries with a fresh decode of
+  the refused frame and observes that retry's settled draw. The same-frame
+  retry on the session is pinned by the Rust test.
+- **One mask builder and one held copy.** The route glue that builds a frame's
+  mask exists once, shared by the local and remote routes, and an accepted
+  mask is held once and shared by reference, with the cache charging that one
+  holding.
