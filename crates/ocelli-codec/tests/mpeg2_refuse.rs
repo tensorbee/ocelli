@@ -2342,6 +2342,139 @@ fn the_table_8_8_f_code_bounds_follow_the_level() {
     }
 }
 
+/// Table 8-8, printed p. 112: a B picture codes vectors in both
+/// directions, 6.3.10, so its backward f_codes f_code[1][0] and
+/// f_code[1][1] meet the same per-level bounds as the forward ones. Each
+/// backward f_code is driven at its bound, where it passes this check and
+/// the refusal is the missing backward reference of 7.6.2, and one above
+/// it, where it is refused by name, in frame and field pictures at every
+/// level the session admits. A decoder that ran the horizontal check on
+/// the forward pair alone would admit a backward horizontal f_code
+/// outside the level's range.
+#[test]
+fn the_table_8_8_backward_f_code_bounds_follow_the_level() {
+    for (level, horizontal, frame_vertical, field_vertical) in [
+        (Level::Low, 7, 4, 3),
+        (Level::Main, 8, 5, 4),
+        (Level::High1440, 9, 5, 4),
+        (Level::High, 9, 5, 4),
+    ] {
+        let name = match level {
+            Level::Low => "Low",
+            Level::Main => "Main",
+            Level::High1440 => "High-1440",
+            Level::High => "High",
+        };
+        let frame = SequenceParams {
+            level,
+            ..slice4a_sequence()
+        };
+        let field = SequenceParams {
+            level,
+            ..field_sequence(16)
+        };
+        // The frame picture's refusal once the f_codes pass this check:
+        // 7.6.2.2's prediction from the two most recent reference frames.
+        const FRAME_EDGE: &str = "a B picture without a backward reference, which 7.6.2.2's prediction from the two most recent reference frames reads";
+        const FIELD_EDGE: &str = "a B field picture without a backward reference, which 7.6.2.1's prediction from the two most recent reference frames reads";
+        let decode_frame = |f_code: [[u32; 2]; 2]| {
+            decode_picture(
+                &b_picture_prefix(f_code, true),
+                &frame,
+                &mut QuantMatrices::defaults(),
+                None,
+                None,
+            )
+        };
+        let decode_field = |f_code: [[u32; 2]; 2]| {
+            decode_field_picture(
+                &field_picture(&B_HEADER, f_code, "01", "00001 0"),
+                &field,
+                &mut QuantMatrices::defaults(),
+                None,
+                None,
+                None,
+            )
+        };
+        // Backward horizontal, f_code[1][0], in a frame picture.
+        assert!(
+            refused_as(&decode_frame([[1, 1], [horizontal, 1]]), FRAME_EDGE),
+            "the {name} level admits a backward horizontal f_code of {horizontal} in a frame picture"
+        );
+        // One above it. At the High-1440 and High levels the bound is 9,
+        // so the first value above is a reserved f_code, refused where an
+        // f_code is read, 6.3.10.
+        let above_horizontal = format!(
+            "a horizontal f_code above {horizontal} at the {name} level, which Table 8-8 forbids"
+        );
+        if horizontal == 9 {
+            assert!(
+                refused_as(&decode_frame([[1, 1], [10, 1]]), "a reserved f_code"),
+                "a backward horizontal f_code of 10 at the {name} level is refused where it is read"
+            );
+        } else {
+            assert!(
+                refused_as(
+                    &decode_frame([[1, 1], [horizontal + 1, 1]]),
+                    &above_horizontal
+                ),
+                "a backward horizontal f_code of {} at the {name} level is refused by name",
+                horizontal + 1
+            );
+        }
+        // Backward vertical, f_code[1][1], in a frame picture.
+        assert!(
+            refused_as(&decode_frame([[1, 1], [1, frame_vertical]]), FRAME_EDGE),
+            "the {name} level admits a backward vertical f_code of {frame_vertical} in a frame picture"
+        );
+        assert!(
+            refused_as(
+                &decode_frame([[1, 1], [1, frame_vertical + 1]]),
+                &format!(
+                    "a vertical f_code above {frame_vertical} in a frame picture at the {name} level, which Table 8-8 forbids"
+                ),
+            ),
+            "a backward vertical f_code of {} in a frame picture at the {name} level is refused by name",
+            frame_vertical + 1
+        );
+        // The same two backward f_codes in a field picture, against the
+        // field's vertical bound.
+        assert!(
+            refused_as(&decode_field([[1, 1], [horizontal, 1]]), FIELD_EDGE),
+            "the {name} level admits a backward horizontal f_code of {horizontal} in a field picture"
+        );
+        if horizontal == 9 {
+            assert!(
+                refused_as(&decode_field([[1, 1], [10, 1]]), "a reserved f_code"),
+                "a backward horizontal f_code of 10 in a field picture at the {name} level is refused where it is read"
+            );
+        } else {
+            assert!(
+                refused_as(
+                    &decode_field([[1, 1], [horizontal + 1, 1]]),
+                    &above_horizontal
+                ),
+                "a backward horizontal f_code of {} in a field picture at the {name} level is refused by name",
+                horizontal + 1
+            );
+        }
+        assert!(
+            refused_as(&decode_field([[1, 1], [1, field_vertical]]), FIELD_EDGE),
+            "the {name} level admits a backward vertical f_code of {field_vertical} in a field picture"
+        );
+        assert!(
+            refused_as(
+                &decode_field([[1, 1], [1, field_vertical + 1]]),
+                &format!(
+                    "a vertical f_code above {field_vertical} in a field picture at the {name} level, which Table 8-8 forbids"
+                ),
+            ),
+            "a backward vertical f_code of {} in a field picture at the {name} level is refused by name",
+            field_vertical + 1
+        );
+    }
+}
+
 /// 6.1.1.4.1 and 6.3.10: the second field of a coded frame has the
 /// parity opposite the first's. A second top field after a top field is
 /// refused by name, and so is a second bottom field after a bottom one.

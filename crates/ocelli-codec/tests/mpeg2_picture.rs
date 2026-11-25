@@ -1019,13 +1019,15 @@ fn an_interlaced_frame_takes_the_frame_mb_height() -> Result<(), VideoError> {
 
 /// The variable length fields of the headers that decoding discards still
 /// set the position of everything after them: extra_information_picture,
-/// 8 bits per extra_bit_picture of 1, 6.2.3, the 20 bits of the composite
+/// 02/2000's name for the 8 bits per extra_bit_picture of 1 that 02/2012
+/// calls content_description_data(), 6.2.3, the 20 bits of the composite
 /// display fields, 6.2.3.1, and extra_information_slice, 8 bits per
 /// extra_bit_slice of 1, 6.2.4.
 ///
 /// Picture header bits after its start code: temporal_reference 10 zero
 /// bits, picture_coding_type 001, vbv_delay 16 zero bits, extra_bit_picture
-/// 1, extra_information_picture 00000001, extra_bit_picture 0, 39 bits and
+/// 1, the eight content_description_data() bits 00000001,
+/// extra_bit_picture 0, 39 bits and
 /// one zero bit to five bytes. A reader of 7 payload bits would take the
 /// payload's last 1 as another extra_bit_picture.
 ///

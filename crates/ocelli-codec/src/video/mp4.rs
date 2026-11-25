@@ -56,11 +56,11 @@ impl Mp4Box {
 /// padded, but it does not give the pad value for an MPEG-2 stream. This
 /// decoder's reading, which `top_level` admits: the stream of an
 /// odd-length video carries exactly one trailing zero byte after its last
-/// complete box, so the byte after the last box of the whole stream is that
-/// pad and
-/// the top-level call ends its walk there. A nested list that runs one zero
-/// byte past its last child is a truncated child instead, and any other
-/// remainder too short for a box header is a truncated one everywhere.
+/// complete box, so the byte after the last box of the whole stream is
+/// that pad and the top-level call ends its walk there. A nested list
+/// that runs one zero byte past its last child is a truncated child
+/// instead, and any other remainder too short for a box header is a
+/// truncated one everywhere.
 fn children(data: &[u8], range: Range<usize>, top_level: bool) -> Result<Vec<Mp4Box>, VideoError> {
     let mut found = Vec::new();
     let mut position = range.start;

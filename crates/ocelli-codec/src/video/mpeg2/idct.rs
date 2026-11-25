@@ -6,14 +6,18 @@
 //! mathematical integer form rounds to the nearest integer with half-integers
 //! away from zero and no clamping, and the saturated mathematical integer
 //! form clamps to -256 through 255. These are the 02/2000 definitions. The
-//! in-force H.262 (02/2012) edition replaced that Annex A by a requirement
-//! of conformance to ISO/IEC 23002-1 and its Annexes A and B, a
-//! payment-only ISO standard nobody on the project has read, so conformance
-//! to ISO/IEC 23002-1 is open evidence. The operator decision in the F-242
-//! plan, question 1, is a separable IDCT in `f64` written directly from that
-//! definition, its result rounded once after both one-dimensional passes and
-//! saturated once. A fixed-point IDCT may replace it only after passing the
-//! same Annex A accuracy test, `tests/mpeg2_idct.rs`.
+//! statistics are those of H.262 (02/2000) Annex A, the IEEE 1180 accuracy
+//! test, and AC5 is met against that edition. The in-force H.262 (02/2012)
+//! edition keeps these real-number and integer definitions and replaces
+//! Annex A's numbered requirements and IEEE 1180 by a reference to
+//! ISO/IEC 23002-1 and its Annexes A and B, which is a payment-only
+//! standard nobody on the project has read, so conformance to ISO/IEC
+//! 23002-1 is open evidence for that reason, never a pass. The operator
+//! decision in the F-242 plan, question 1, is a separable IDCT in `f64`
+//! written directly from that definition, its result rounded once after
+//! both one-dimensional passes and saturated once. A fixed-point IDCT may
+//! replace it only after passing the same Annex A accuracy test,
+//! `tests/mpeg2_idct.rs`.
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -25,8 +29,9 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI};
 /// pairs v with y, the pass over u pairs u with x, and the intermediate stays
 /// in `f64` so that the rounding happens once, after both passes. Rounding to
 /// the nearest integer with half-integers away from zero is `f64::round`,
-/// Annex A's `round()`, and the saturation to -256 through 255 is Annex A's
-/// `saturate()`, applied after the rounding and never before.
+/// H.262 (02/2000) Annex A's `round()`, and the saturation to -256 through
+/// 255 is that edition's `saturate()`, applied after the rounding and never
+/// before.
 pub fn idct(block: &[i32; 64]) -> [i32; 64] {
     // cos[x * 8 + u] = cos((2x + 1) u pi / 16), flat in raster order, read
     // back through the bounds-checked `cos_at`.
@@ -75,8 +80,9 @@ pub fn idct(block: &[i32; 64]) -> [i32; 64] {
     out
 }
 
-/// Annex A's `round()` then `saturate()`: to the nearest integer with
-/// half-integers away from zero, then clamped to -256 through 255.
+/// H.262 (02/2000) Annex A's `round()` then `saturate()`: to the nearest
+/// integer with half-integers away from zero, then clamped to -256 through
+/// 255.
 ///
 /// The one `f64` to `i32` cast is reached only with an integer inside -256
 /// to 255, after the two clamping arms, so it neither truncates nor

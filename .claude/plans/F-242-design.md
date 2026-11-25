@@ -191,7 +191,7 @@ Synthetic clips are written by `scripts/corpus_synth.py` with ffmpeg's MPEG-2 en
 2. `ps.rs` and `pes.rs`.
 3. Headers and slices, then the macroblock layer and VLCs.
 4. Inverse quantisation and the `f64` IDCT, item 6.
-5. Prediction, frame first, then field, 16 by 8 and dual prime. Field pictures must tighten the vertical f_codes f_code[s][1] to 1 to 4, Table 8-8's field picture rows at the Main, High-1440 and High levels, where frame pictures accept 1 to 5 and refuse 6 to 9 by name.
+5. Prediction, frame first, then field, 16 by 8 and dual prime. Field pictures must tighten the vertical f_codes f_code[s][1] to 1 to 4, Table 8-8's field picture rows at the Main, High-1440 and High levels and 1 to 3 at Low, where frame pictures accept 1 to 5, or 1 to 4 at Low, and the horizontal f_codes f_code[s][0] are bounded at 7, 8, 9 and 9 from Low through High, each bound refused by name one above it.
 6. The session, display reordering and the random access rule. After any refused picture the session must reset the quantiser matrices at the next sequence header, and decode no picture before it, because a refused picture's quant matrix extension may never have been read.
 7. Registry capability, both targets' refusal replaced by playback.
 8. Synthetic clips through `scripts/corpus_synth.py`, AC9's comparison, size and speed.
@@ -458,16 +458,17 @@ the story incomplete. These remain.
   `examples/folder-viewer/tests/preview.rs`'s
   `colour_server_channels_and_held_window_survive_a_refusal`, which holds
   the preview server's one-channel reply to a MONOCHROME2 frame.
-- **AC5, IEEE 1180 statistics, done in S49 slice C, open against the in-force edition.** The statistics
-  come from H.262 (02/2000) Annex A, whose requirement 2 incorporates IEEE Std
-  1180-1990 and whose requirement text was recorded as limits, not measured
-  values. `tests/mpeg2_idct.rs` now runs that standard's six conditions over
-  IEEE 1180's own deterministic generator and records every measured
-  statistic, all zero for the `f64` IDCT, beside its limit in
-  `docs/lld/codecs.md`. The in-force H.262 (02/2012) edition replaced that
-  Annex A by a requirement of conformance to ISO/IEC 23002-1 and its
-  Annexes A and B, a payment-only ISO standard nobody on the project has
-  read, so conformance to ISO/IEC 23002-1 is open evidence.
+- **AC5, IEEE 1180 statistics, done in S49 slice C, met against H.262 (02/2000)
+  Annex A, ISO/IEC 23002-1 conformance open.** The statistics are those of
+  H.262 (02/2000) Annex A, the IEEE 1180 accuracy test, and AC5 is met
+  against that edition. The in-force 02/2012 edition keeps the IDCT
+  definition and replaces Annex A's requirements by a reference to
+  ISO/IEC 23002-1 and its Annexes A and B, which is a payment-only standard
+  nobody on the project has read, so conformance to ISO/IEC 23002-1 is open
+  evidence for that reason, never a pass. `tests/mpeg2_idct.rs` now runs
+  the 02/2000 standard's six conditions over IEEE 1180's own deterministic
+  generator and records every measured statistic, all zero for the `f64`
+  IDCT, beside its limit in `docs/lld/codecs.md`.
 - **AC14, done in S49 for the editions named here.** The reviewer's note,
   `.claude/reviews/F-242-AC14-review.md`, checked every transcription
   against H.262 02/2012 (Amd.4 consolidated text), H.262 02/2000 for the

@@ -17,8 +17,8 @@ mod mpeg2_stream;
 use mpeg2_stream::{
     B_BACKWARD_COPY, B_FORWARD_COPY, CORRUPT_MACROBLOCK, INTERLACED, Kind, P_COPY, PROGRESSIVE,
     SEQUENCE_END, SLICE_HEADER, Sequence, Structure, bare_pes, coded_frame, empty_frame, group,
-    intra_macroblock, intra_matrix_extension, is_uniform, mp4, packed, picture, program_stream,
-    sequence_header, slice, transport_stream, uniform_frame,
+    intra_macroblock, intra_matrix_extension, is_uniform, mp4, packed, picture,
+    picture_with_f_codes, program_stream, sequence_header, slice, transport_stream, uniform_frame,
 };
 use ocelli_codec::video::mpeg2::picture::Frame;
 use ocelli_codec::video::mpeg2::session::Mpeg2Session;
@@ -132,6 +132,65 @@ fn a_presentation_order_other_than_6_1_1_11_is_refused_by_name() {
             reason: "a presentation order other than the frame re-ordering of 6.1.1.11",
         })
     );
+}
+
+/// Table 8-8, printed p. 112: the f_code bounds follow the level the
+/// session reads from profile_and_level_indication, Table 8-3, and hands
+/// every picture, so a Main level stream, 0x48, refuses a forward
+/// horizontal f_code of 9, one above Main's bound of 8, and a Low level
+/// stream, 0x4A, one of 8, one above Low's bound of 7, each by name. The
+/// I picture before the P picture gives it the forward reference
+/// 7.6.2.2's frame prediction reads, so the f_code check is the check the
+/// refusal comes from. The picture layer's bounds against hand built
+/// `SequenceParams` are `mpeg2_refuse.rs`'s, so this test pins the
+/// threading of the level from the sequence header through the session's
+/// read of Table 8-3 to the picture's check.
+#[test]
+fn the_level_read_from_the_sequence_header_reaches_the_f_code_check() -> Result<(), VideoError> {
+    for (profile_and_level, horizontal, reason) in [
+        (
+            0x48u8,
+            9u32,
+            "a horizontal f_code above 8 at the Main level, which Table 8-8 forbids",
+        ),
+        (
+            0x4A,
+            8,
+            "a horizontal f_code above 7 at the Low level, which Table 8-8 forbids",
+        ),
+    ] {
+        // Main profile 100 at each level, Table 8-2 and Table 8-3, in a
+        // 16 by 16 4:2:0 sequence inside every level's Table 8-11 bounds.
+        let sequence = Sequence {
+            profile_and_level,
+            ..PROGRESSIVE
+        };
+        let stream = [
+            sequence_header(&sequence),
+            group(false, false),
+            uniform_frame(0, Kind::I, 40, 128, 128),
+            [
+                // Forward f_codes horizontal and vertical, backward 15 15
+                // as 6.3.10 requires of a P picture.
+                picture_with_f_codes(1, Kind::P, Structure::Frame, false, [horizontal, 1, 15, 15]),
+                slice(1, &format!("{SLICE_HEADER} {P_COPY}")),
+            ]
+            .concat(),
+            SEQUENCE_END.to_vec(),
+        ]
+        .concat();
+        let mut session = open(&stream)?;
+        let mut out = empty_frame();
+        assert_eq!(
+            session.decode_to(1, &mut out).err(),
+            Some(VideoError::Malformed {
+                structure: "MPEG-2 video",
+                reason,
+            }),
+            "a forward horizontal f_code of {horizontal} is refused by the level's name"
+        );
+    }
+    Ok(())
 }
 
 /// 7.6.2: a P picture predicts from the most recently decoded reference

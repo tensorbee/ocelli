@@ -2376,12 +2376,14 @@ requirements: output always within [-256, 255], conformance to IEEE Std
 1180-1990, the bounded-input rule (when all rounded outputs sit in
 [-384, 383], outputs above 256 become 255, below -257 become -256, and inside
 [-257, 256] the error against the saturated form stays at most 2), and the
-4096-block DC test with peak error at most 1. The in-force H.262 (02/2012)
-edition keeps the real-number and integer IDCT definitions, drops the
-saturated form and the four numbered requirements, and requires instead that
-the IDCT conform to all requirements specified in ISO/IEC 23002-1 and its
-Annexes A and B. Nobody on the project has read that payment-only ISO
-standard, so conformance to ISO/IEC 23002-1 is open evidence. The dropped
+4096-block DC test with peak error at most 1. The statistics are those of
+H.262 (02/2000) Annex A, the IEEE 1180 accuracy test, and AC5 is met against
+that edition. The in-force H.262 (02/2012) edition keeps the real-number and
+integer IDCT definitions, drops the saturated form, and replaces Annex A's
+requirements by a reference to ISO/IEC 23002-1 and its Annexes A and B,
+which is a payment-only standard nobody on the project has read, so
+conformance to ISO/IEC 23002-1 is open evidence for that reason, never a
+pass. The dropped
 saturation cannot change a pixel, because 7.6.8 clamps `p + f` to 0 to 255
 with `p` in 0 to 255, so any `f` above 255 or below -256 lands on the same
 bound either way.
@@ -2408,10 +2410,13 @@ are helper-only, never post-reconstruction decoder blocks.
 ### The IEEE 1180 statistics, H.262 (02/2000) Annex A requirement 2, S49 slice C
 
 The statistics come from H.262 (02/2000), whose requirement 2 incorporates
-IEEE Std 1180-1990 by name. The in-force H.262 (02/2012) edition replaced
-that Annex A by a reference to ISO/IEC 23002-1 and its Annexes A and B, so
-these statistics are evidence against 02/2000 only and conformance to
-ISO/IEC 23002-1 stays open, as the IDCT section above records. The limits
+IEEE Std 1180-1990 by name. The statistics are those of H.262 (02/2000)
+Annex A, the IEEE 1180 accuracy test, and AC5 is met against that edition.
+The in-force H.262 (02/2012) edition keeps the IDCT definition and replaces
+Annex A's requirements by a reference to ISO/IEC 23002-1 and its Annexes A
+and B, which is a payment-only standard nobody on the project has read, so
+conformance to ISO/IEC 23002-1 is open evidence for that reason, never a
+pass, as the IDCT section above records. The limits
 and the measured values stand unchanged. The statistics are IEEE 1180's own
 conformance test, measured by
 `tests/mpeg2_idct.rs`'s `the_ieee_1180_statistics_meet_their_limits` and
@@ -2727,12 +2732,16 @@ intra_dc_precision 8, 9 or 10 bits, and the restricted slice structure of
 4:2:0, with at most two macroblocks in each horizontal row exceeding it.
 
 The level constraints, Table 8-8 printed p. 112, for frame pictures:
-f_code[0][0] and f_code[1][0] in 1 to 8 at Main and 1 to 9 at High, and
-f_code[0][1] and f_code[1][1] in 1 to 5 at both, with the vertical vector
-range -128 to 127.5. For field pictures the vertical f_codes are 1 to 4 at
-both and the vertical vector range -64 to 63.5. frame_rate_code is 1 to 5 at
-Main and 1 to 8 at High. For Simple profile bitstreams without B-pictures the
-backward f_codes shall be 15.
+f_code[0][0] and f_code[1][0] in 1 to 7 at Low, 1 to 8 at Main and 1 to 9 at
+High-1440 and High, and f_code[0][1] and f_code[1][1] in 1 to 4 at Low and
+1 to 5 at Main, High-1440 and High, with the vertical vector range -128 to
+127.5. For field pictures the vertical f_codes are 1 to 3 at Low and 1 to 4
+at Main, High-1440 and High, and the vertical vector range -64 to 63.5.
+frame_rate_code is 1 to 5 at Main and 1 to 8 at High. For Simple profile
+bitstreams without B-pictures the backward f_codes shall be 15. The four
+levels' f_code bounds are the transcription of H.262 (02/2012) Table 8-8
+that `.claude/reviews/F-242-AC14-review.md` checked against the standard's
+text.
 
 Table 8-11, printed p. 114, bounds the sampling density: at Main level 720
 samples per line, 576 lines per frame and 30 frames per second, and at High

@@ -2013,7 +2013,10 @@ fn grow_size_by_one(bytes: &mut [u8], start: usize) -> TestResult {
     Ok(())
 }
 
-/// PS3.5 A.4's pad byte, the F-241 lead amendment of 2026-11-12: the
+/// The pad byte of the F-241 lead amendment of 2026-11-12, in this
+/// decoder's reading of PS3.5 A.4, which requires even-length items and
+/// lets the last fragment be padded but does not give the pad value for an
+/// MPEG-2 stream: the
 /// encapsulated stream of an odd-length video carries exactly one trailing
 /// zero byte after its last complete box, packet or start code. Each
 /// demuxer accepts that one byte and gives the unpadded table, and the
