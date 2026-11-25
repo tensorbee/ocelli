@@ -3,7 +3,7 @@
 // the reference lines, and the refusals.
 //
 // The page globals the scenarios drive are the viewer's own top-level names.
-/* global countLinkSources, drawLine, setReference, scheduleLink, remoteOwner, remotePairs, mprCell, SENTENCE, linkState */
+/* global assignText, countLinkSources, drawLine, setReference, scheduleLink, remoteOwner, remotePairs, mprCell, SENTENCE, linkState */
 //
 // The synthetic folder holds four series in one Frame of Reference, PS3.3
 // C.7.4.1.1.1: series 1 axial at z = 0 to 3, series 2 coronal, series 3
@@ -449,6 +449,7 @@ async function overlayGrid(page, url, folder) {
     gridCellsInBody: [...body.matchAll(/source (\d) grid /g)].length,
     drawn: cell0.grid,
     gridKeys: cell0.gridKeys,
+    cell0,
     cell1,
     cell2,
     cell3,
@@ -610,6 +611,129 @@ async function mprSource(page, url, folder) {
   return observe(page, 0);
 }
 
+/**
+ * D1: a request whose every candidate source is excluded sends nothing and
+ * still names each exclusion (plan item 3, AC15). Two cells, slice
+ * intersection on in cell 0, whose cut from cell 1 draws. Cell 1 is then
+ * outlined and excluded, first through the MPR predicate, then separately
+ * as remote-owned: the outlined cell gives no ref source, cell 0 is the
+ * sole holder and is skipped, cell 1 is dropped, and no request is sent.
+ * The drawn cut goes and cell 0's notice names cell 1's reason.
+ */
+async function excludedOnlySource(page, url, folder, kind) {
+  await openLocal(page, url, folder, 2, 1, [[0, 1], [1, 2]]);
+  await clickCell(page, 0);
+  await page.locator("#toggle-sliceinter").click();
+  await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
+  const before = await observe(page, 0);
+  await clickCell(page, 1);
+  await page.evaluate((kind) => {
+    if (kind === "mpr") viewports[1].mprMode = true;
+    else viewports[1].remoteDisplayed = true;
+    scheduleLink();
+  }, kind);
+  // The wait is soft: a missing sentence is problems()' report, not a
+  // timeout, so the row reads what the page actually shows.
+  const word = kind === "mpr" ? "MPR" : "remote";
+  await page.waitForFunction((word) => {
+    const note = viewports[0].dom.linkNote;
+    return Boolean(note && !note.hidden && note.textContent.includes("Cell 1") && note.textContent.includes(word));
+  }, word, { timeout: 10000 }).catch(() => {});
+  return { before, after: await observe(page, 0) };
+}
+
+/**
+ * N2: turning one toggle off keeps the notice while the cell's other
+ * toggle still holds. Both toggles hold in cell 0 beside two parallel
+ * axial cells, every further request is held so no reply can rewrite the
+ * notice, then slice intersection goes off: the notice stays and still
+ * names the grid's parallel pairs, and it settles to them after the
+ * release.
+ */
+async function toggleOffKeepsNote(page, url, folder) {
+  const link = intercept(page);
+  await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
+  await clickCell(page, 0);
+  await page.locator("#toggle-sliceinter").click();
+  await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
+  await page.locator("#toggle-overlaygrid").click();
+  await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
+  const withBoth = await observe(page, 0);
+  link.holdAfter(link.bodies.length);
+  await page.locator("#toggle-sliceinter").click();
+  await page.waitForTimeout(300);
+  const held = await observe(page, 0);
+  await link.release();
+  await page.waitForTimeout(300);
+  const settled = await observe(page, 0);
+  return { withBoth, held, settled };
+}
+
+/**
+ * N3: the count sentence clears when the grid's source lines are no longer
+ * over the limit, including when no further request is built. The sentence
+ * is driven onto the status line with every further request held, then
+ * Reference lines go off and the grid goes off, which builds no request:
+ * the sentence yields with the state that wrote it. The same holds when
+ * the layout goes to one cell, where setLayout schedules and nothing is
+ * sent.
+ */
+async function capClearsWhenUnwanted(page, url, folder) {
+  const link = intercept(page);
+  await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
+  await clickCell(page, 0);
+  await page.locator("#toggle-overlaygrid").click();
+  await page.waitForFunction(gridVisible, 0, { timeout: 10000 });
+  link.holdAfter(link.bodies.length);
+  const drive = () => page.evaluate(() => {
+    const sources = Array.from({ length: 65537 }, (_, at) => ({ purpose: at ? "grid" : "ref" }));
+    countLinkSources(sources);
+    return document.getElementById("status").textContent;
+  });
+  const words = await drive();
+  await page.evaluate(() => setReference(false));
+  await page.locator("#toggle-overlaygrid").click();
+  await page.waitForTimeout(300);
+  const afterToggleOff = await page.evaluate(() => document.getElementById("status").textContent);
+  const again = await drive();
+  await page.locator("#layout").click();
+  await page.locator('#layout-picker [aria-label="1 by 1"]').click();
+  await page.waitForTimeout(300);
+  const oneCell = await page.evaluate(() => document.getElementById("status").textContent);
+  await link.release();
+  return { words, afterToggleOff, again, oneCell };
+}
+
+/**
+ * S2: the link note joins the bottom left corner's flow, so the note's box
+ * and the corner text's box do not intersect, whatever the corner carries.
+ * The corner is driven to five lines, the count a real CT corner shows
+ * (Image, Instance, Location, Thickness and the acquisition values), and
+ * the toggled cell's parallel note is read beside it through the page's
+ * own assignText.
+ */
+async function noteClearsCorner(page, url, folder) {
+  await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
+  await clickCell(page, 0);
+  await page.locator("#toggle-sliceinter").click();
+  await page.waitForFunction((cell) => {
+    const note = viewports[cell].dom.linkNote;
+    return Boolean(note && !note.hidden && note.textContent);
+  }, 0, { timeout: 10000 });
+  return page.evaluate(() => {
+    const vp = viewports[0];
+    assignText(vp.dom.corners.bl, ["Image 1 / 4", "Instance 2", "Location -2.5 mm", "Thickness 0.7 mm", "120 kVp  240 mAs"].join("\n"));
+    const noteBox = vp.dom.linkNote.getBoundingClientRect();
+    const cornerBox = vp.dom.corners.bl.getBoundingClientRect();
+    return {
+      shown: !vp.dom.linkNote.hidden && vp.dom.linkNote.textContent !== "",
+      cornerLines: vp.dom.corners.bl.textContent.split("\n").length,
+      intersects: noteBox.left < cornerBox.right && cornerBox.left < noteBox.right
+        && noteBox.top < cornerBox.bottom && cornerBox.top < noteBox.bottom,
+    };
+  });
+}
+
 /** AC6: the drawn grey bytes are identical before, during and after. */
 async function greyIdentity(page, url, folder) {
   await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
@@ -712,6 +836,17 @@ function problems(rows) {
   if (!(r4.cell1.grid === 0 && r4.cell2.grid === 0 && r4.cell3.grid === 0)) {
     found.push(`AC4: grid lines drew in cells that do not hold the toggle (cell1 ${r4.cell1.grid}, cell2 ${r4.cell2.grid}, cell3 ${r4.cell3.grid})`);
   }
+  // D2 and N1: the grid's parallel pairs are named in the toggled cell's
+  // notice, as sentences, not protocol words. Cells 2 and 3 are axial
+  // beside the toggled axial cell 0, so their grid pairs answer null with
+  // the parallel reason.
+  const gridNote = noteWords(r4.cell0);
+  if (!gridNote.includes("Cell 2") || !gridNote.includes("Cell 3")) {
+    found.push(`AC4: the toggled cell's notice does not name the grid's parallel sources: ${gridNote}`);
+  }
+  if (!gridNote.includes("the planes are parallel")) {
+    found.push(`AC4 and N1: the toggled cell's notice does not read the parallel reason as a sentence: ${gridNote}`);
+  }
   if (r4.driven.kept !== 1 || r4.driven.keptPurpose !== "ref") {
     found.push(`AC4: countLinkSources kept ${r4.driven.kept} of 65537, not the ref line only`);
   }
@@ -766,6 +901,58 @@ function problems(rows) {
   const mprNote = noteWords(rows.mprSource);
   if (!mprNote.includes("Cell 3") || !mprNote.includes("MPR")) {
     found.push(`AC15 open evidence: the toggled cell's notice does not name the MPR source: ${mprNote}`);
+  }
+  // D1: a request whose every candidate source is excluded sends nothing
+  // and still names each exclusion in the toggled cell's notice, once
+  // through the MPR predicate and once as remote-owned.
+  for (const [kind, row] of [["MPR", rows.excludedMpr], ["remote", rows.excludedRemote]]) {
+    if (row.before.cut !== 1) {
+      found.push(`D1: cell 0 held ${row.before.cut} cuts before cell 1 was excluded as ${kind}, not the one drawn cut`);
+    }
+    if (row.after.cut !== 0) {
+      found.push(`D1: cell 0 keeps ${row.after.cut} cut nodes after every candidate source was excluded as ${kind}, not none`);
+    }
+    const excludedNote = noteWords(row.after);
+    if (!excludedNote.includes("Cell 1") || !excludedNote.includes(kind)) {
+      found.push(`D1: the toggled cell's notice does not name the excluded ${kind} source: ${excludedNote}`);
+    }
+  }
+  // N2: one toggle off keeps the notice while the cell's other toggle
+  // still holds, and the notice settles to the remaining toggle's reasons.
+  const r11 = rows.toggleOffKeepsNote;
+  const bothNote = noteWords(r11.withBoth);
+  if (!bothNote.includes("Cell 2") || !bothNote.includes("parallel")) {
+    found.push(`N2: cell 0's notice with both toggles does not name the parallel pairs: ${bothNote}`);
+  }
+  if (r11.held.note === null || r11.held.note.hidden || !noteWords(r11.held).includes("Cell 2")) {
+    found.push(`N2: cell 0's notice did not keep the other toggle's reasons while the reply is held: ${JSON.stringify(r11.held.note)}`);
+  }
+  const settledNote = noteWords(r11.settled);
+  if (!settledNote.includes("Cell 2") || !settledNote.includes("parallel")) {
+    found.push(`N2: cell 0's notice after the release does not name the remaining grid pairs: ${settledNote}`);
+  }
+  // N3: the count sentence yields with the state that wrote it, including
+  // when no further request is built.
+  const r12 = rows.capClearsWhenUnwanted;
+  if (!r12.words.includes("65537")) {
+    found.push(`N3: the count sentence is not on the status line before the state change: ${r12.words}`);
+  }
+  if (r12.afterToggleOff !== "") {
+    found.push(`N3: the count sentence stayed after the grid went off with no further request built: ${r12.afterToggleOff}`);
+  }
+  if (!r12.again.includes("65537")) {
+    found.push(`N3: the count sentence was not written again before the layout change: ${r12.again}`);
+  }
+  if (r12.oneCell !== "") {
+    found.push(`N3: the count sentence stayed after the layout went to one cell: ${r12.oneCell}`);
+  }
+  // S2: the note's box and the corner text's box do not intersect, with a
+  // corner of five lines showing.
+  const r13 = rows.noteClearsCorner;
+  if (!r13.shown || r13.cornerLines !== 5) {
+    found.push(`S2: the note or the five-line corner did not show (note ${r13.shown}, corner ${r13.cornerLines} lines)`);
+  } else if (r13.intersects) {
+    found.push("S2: the link note's box intersects the five-line corner text's box");
   }
   const r8 = rows.greyIdentity;
   if (!r8.cutUnchanged) found.push("AC6: the slice intersection toggle changed the drawn grey bytes");
@@ -864,6 +1051,16 @@ async function main() {
     console.log(`D1: cut ${rows.cutGeometry.cut.cutLines.at(-1)?.[1]?.join(" | ")}, grid ${rows.cutGeometry.grid.gridLines.at(-1)?.join(" | ")}`);
     rows.mprSource = await run((page) => mprSource(page, localServer.url, folder));
     console.log(`D3 open evidence: the toggled cell's notice names the MPR source: ${rows.mprSource.note ? rows.mprSource.note.words : "(none)"}`);
+    rows.excludedMpr = await run((page) => excludedOnlySource(page, localServer.url, folder, "mpr"));
+    console.log(`D1: every source excluded, MPR cell 1, cell 0 cut ${rows.excludedMpr.after.cut}, note ${rows.excludedMpr.after.note && !rows.excludedMpr.after.note.hidden ? rows.excludedMpr.after.note.words : "(hidden)"}`);
+    rows.excludedRemote = await run((page) => excludedOnlySource(page, localServer.url, folder, "remote"));
+    console.log(`D1: every source excluded, remote cell 1, cell 0 cut ${rows.excludedRemote.after.cut}, note ${rows.excludedRemote.after.note && !rows.excludedRemote.after.note.hidden ? rows.excludedRemote.after.note.words : "(hidden)"}`);
+    rows.toggleOffKeepsNote = await run((page) => toggleOffKeepsNote(page, localServer.url, folder));
+    console.log(`N2: with both toggles the notice reads ${rows.toggleOffKeepsNote.withBoth.note && !rows.toggleOffKeepsNote.withBoth.note.hidden ? rows.toggleOffKeepsNote.withBoth.note.words : "(hidden)"}, held ${rows.toggleOffKeepsNote.held.note && !rows.toggleOffKeepsNote.held.note.hidden ? rows.toggleOffKeepsNote.held.note.words : "(hidden)"}, settled ${rows.toggleOffKeepsNote.settled.note && !rows.toggleOffKeepsNote.settled.note.hidden ? rows.toggleOffKeepsNote.settled.note.words : "(hidden)"}`);
+    rows.capClearsWhenUnwanted = await run((page) => capClearsWhenUnwanted(page, localServer.url, folder));
+    console.log(`N3: sentence ${rows.capClearsWhenUnwanted.words}, after the grid off ${rows.capClearsWhenUnwanted.afterToggleOff === "" ? "cleared" : rows.capClearsWhenUnwanted.afterToggleOff}, after one cell ${rows.capClearsWhenUnwanted.oneCell === "" ? "cleared" : rows.capClearsWhenUnwanted.oneCell}`);
+    rows.noteClearsCorner = await run((page) => noteClearsCorner(page, localServer.url, folder));
+    console.log(`S2: note shown ${rows.noteClearsCorner.shown}, corner ${rows.noteClearsCorner.cornerLines} lines, boxes intersect ${rows.noteClearsCorner.intersects}`);
     // AC15. F-203's MPR mode is not on this branch, so the real MPR cell and
     // the mode-change clearing stay open evidence, never a pass. The
     // exclusion predicate this slice implements is driven directly, and the

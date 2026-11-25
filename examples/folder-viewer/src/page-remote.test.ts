@@ -39,7 +39,7 @@ const LIFECYCLE = ["remoteWaveformView", "remoteLayoutWaveform", "remoteSendWave
   "remoteShutdownOwner", "remotePairPoisoned", "remotePairDisposeAll", "remoteDecodeReply",
   "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey",
   "assignText", "assignEdge", "paintOverlays", "presentationNotice", "paintScale", "paintEdges", "renderInk", "clearLine",
-  "clearImageLines", "syncRefLayer", "hideLineNodes", "mprCell", "countLinkSources",
+  "clearImageLines", "syncRefLayer", "hideLineNodes", "mprCell", "countLinkSources", "clearLinkCapSentence",
   "chooseWindow", "remoteChooseWindow", "honourOwedDraw"];
 
 interface FakeNode {
@@ -834,7 +834,7 @@ describe("local writer isolation while a remote frame owns the cell", () => {
 
   it("refuses local navigation and propagation for an owned cell", async () => {
     const layoutViewport = vi.fn();
-    const { h, vp } = ownedHarness(["remoteOwns", "showIndex", "copyWindow", "copyZoom", "linkRequest", "mprCell", "countLinkSources", "syncRefLayer", "hideLineNodes"], {
+    const { h, vp } = ownedHarness(["remoteOwns", "showIndex", "copyWindow", "copyZoom", "linkRequest", "mprCell", "countLinkSources", "clearLinkCapSentence", "syncRefLayer", "hideLineNodes"], {
       status: { dataset: {}, textContent: "" },
       links: { window: true, zoom: true }, layoutViewport, currentImage: () => ({ file: {}, info: { colour: false } }),
       shownViewports: () => [vp], FRAME_LIST_CAP: 100, LINK_SOURCES: 100, fitScale: () => 1, currentWindowText: () => ""
@@ -848,7 +848,7 @@ describe("local writer isolation while a remote frame owns the cell", () => {
     const layoutViewport2 = vi.fn();
     const source = fixtureViewport({ imageWidth: 10, imageHeight: 10, scale: 1 });
     const target = fixtureViewport({ cell: 1, remoteDisplayed: true });
-    const h2 = page(["remoteOwns", "linkRequest", "copyZoom", "mprCell", "countLinkSources", "syncRefLayer", "hideLineNodes"], {
+    const h2 = page(["remoteOwns", "linkRequest", "copyZoom", "mprCell", "countLinkSources", "clearLinkCapSentence", "syncRefLayer", "hideLineNodes"], {
       status: { dataset: {}, textContent: "" },
       viewports: [source, target], activeViewport: () => source, activeCell: 0,
       links: { window: true, zoom: true }, shownViewports: () => [source, target],

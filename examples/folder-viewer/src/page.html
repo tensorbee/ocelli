@@ -342,14 +342,28 @@
   }
   .tl { top: 8px; left: 10px; }
   .tr { top: 8px; right: 10px; text-align: right; }
-  .bl { bottom: 8px; left: 10px; }
   .br { bottom: 8px; right: 10px; text-align: right; }
-  /* The link reasons sit beside the corner notices, above the bottom left
-     one, and wrap because a sentence names the cell and its reason. */
-  .link-note {
-    bottom: 30px;
+  /* The link reasons join the bottom left corner's flow: one stack places
+     the note directly above the corner's text, so however many lines the
+     corner carries, the note's box and the corner text's box cannot
+     intersect. The note wraps because a sentence names the cell and its
+     reason. */
+  .bl-stack {
+    position: absolute;
+    bottom: 8px;
     left: 10px;
-    max-width: calc(100% - 20px);
+    right: 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    pointer-events: none;
+  }
+  .bl-stack .overlay {
+    position: static;
+  }
+  .link-note {
+    max-width: 100%;
     white-space: pre-wrap;
   }
   .edge { font-size: 14px; font-weight: 600; }
@@ -942,9 +956,11 @@
     <p class="cell-empty" hidden>Drag a series here.</p>
     <div class="overlay tl"></div>
     <div class="overlay tr"></div>
-    <div class="overlay bl"></div>
+    <div class="bl-stack">
+      <p class="overlay link-note" hidden></p>
+      <div class="overlay bl"></div>
+    </div>
     <div class="overlay br"></div>
-    <p class="overlay link-note" hidden></p>
     <div class="scale" hidden><span class="scale-label"></span><div class="scale-line"></div></div>
     <div class="edge left" hidden></div>
     <div class="edge right" hidden></div>
@@ -13431,7 +13447,11 @@ function setSliceInter(on) {
     // only blink it off for one reply.
     const alone = !shownViewports().some((other) => other !== vp && other.sliceInter);
     clearCutLines(vp);
-    showLinkNote(vp, "");
+    // The other toggle may still hold in this cell: its reasons stay in
+    // the notice, and the follow-up reply writes them again. Clearing the
+    // notice now would blink the remaining toggle's reasons off for one
+    // reply.
+    if (!vp.overlayGrid) showLinkNote(vp, "");
     if (alone) {
       for (const other of viewports) {
         const nodes = other.dom?.cutLines?.get(vp.cell);
@@ -13463,7 +13483,9 @@ function setOverlayGrid(on) {
     // here would only blink them off for one reply.
     const alone = !shownViewports().some((other) => other !== vp && other.overlayGrid);
     clearGridLines(vp);
-    showLinkNote(vp, "");
+    // The same hold: slice intersection may still hold in this cell, and
+    // its reasons stay until the follow-up reply rewrites them.
+    if (!vp.sliceInter) showLinkNote(vp, "");
     if (alone) {
       const painted = displayedImage(vp);
       const series = painted ? seriesByKey.get(painted.seriesKey) : null;
@@ -13519,7 +13541,13 @@ function anyToggleHeld() {
 // Every schedule in one task is one request, sent once the task is done,
 // so a load that fills several cells asks once.
 function scheduleLink() {
-  if (!linkWanted()) return;
+  if (!linkWanted()) {
+    // No further request is built here: a layout of one cell, or the last
+    // toggle gone off with the reference lines and linked scroll off. The
+    // count sentence yields with the state that wrote it.
+    clearLinkCapSentence();
+    return;
+  }
   linkState.want = true;
   if (linkState.busy) return;
   linkState.busy = true;
@@ -13536,7 +13564,7 @@ function scheduleLink() {
 // the toggle, and a viewport that is the only one holding the toggle is not
 // a source, because its only pair would be its own. A series longer than
 // the process lists is not named, so it is not moved and has no line.
-function linkRequest() {
+function linkRequest(record) {
   const sources = [];
   const targets = [];
   const active = activeViewport();
@@ -13585,6 +13613,9 @@ function linkRequest() {
   // The grid sends one source line per image, so a large study can ask past
   // the count one body carries. The refusal takes the grid lines only: the
   // reference and cut pairs ride the same body and still send.
+  // SendLink reads the exclusions back when this request sends nothing, so
+  // their reasons are still named beside the toggled viewports' notices.
+  if (record) record.dropped = dropped;
   const kept = countLinkSources(sources);
   if (!kept.length) return null;
   const lines = kept.map((source) =>
@@ -13607,20 +13638,28 @@ function linkRequest() {
   }
   if (!targets.length) return null;
   // A cut or grid source that this body no longer names leaves no line
-  // behind: the request defines what any viewport should show.
+  // behind: the request defines what any viewport should show. The kept
+  // keys are read once, so the sweep is linear in the nodes, not in the
+  // nodes times the kept sources.
+  const keptCuts = new Set();
+  const keptGrids = new Set();
+  for (const source of kept) {
+    if (source.purpose === "cut") keptCuts.add(source.cell);
+    else if (source.purpose === "grid") keptGrids.add(source.image);
+  }
   for (const vp of shownViewports()) {
     const dom = vp?.dom;
     if (!dom) continue;
     if (dom.cutLines) {
       for (const [cell, nodes] of dom.cutLines) {
-        if (!kept.some((source) => source.purpose === "cut" && source.cell === cell)) {
+        if (!keptCuts.has(cell)) {
           hideLineNodes(nodes);
         }
       }
     }
     if (dom.gridLines) {
       for (const [image, nodes] of dom.gridLines) {
-        if (!kept.some((source) => source.purpose === "grid" && source.image === image)) {
+        if (!keptGrids.has(image)) {
           hideLineNodes(nodes);
         }
       }
@@ -13634,16 +13673,21 @@ function linkRequest() {
 // count one body carries. The refusal takes the grid lines only: the
 // reference and cut sources ride the same body beside the grid's and still
 // send, so the grid's refusal does not stop the reference lines or linked
-// scroll. The sentence names the count on the status line, and a later
-// call within the cap clears it again, but only if the line still carries
-// the sentence, so a message written since keeps its place.
+// scroll. The sentence names the count on the status line. The yield clears
+// it only while the line still carries the sentence, so a message written
+// since keeps its place, and every path that stops holding the sentence's
+// state clears it here, so it never outlives what wrote it.
+function clearLinkCapSentence() {
+  if (status.dataset.linkCap === "1" && status.textContent === status.dataset.linkWords) {
+    status.textContent = "";
+  }
+  delete status.dataset.linkCap;
+  delete status.dataset.linkWords;
+}
+
 function countLinkSources(sources) {
   if (sources.length <= LINK_SOURCES) {
-    if (status.dataset.linkCap === "1" && status.textContent === status.dataset.linkWords) {
-      status.textContent = "";
-    }
-    delete status.dataset.linkCap;
-    delete status.dataset.linkWords;
+    clearLinkCapSentence();
     return sources;
   }
   const words = "The link request asks " + sources.length + " source lines, past the " + LINK_SOURCES + " one body carries, so the overlay grid's lines are left out.";
@@ -13667,11 +13711,17 @@ async function sendLink() {
     while (linkState.want) {
       linkState.want = false;
       if (!linkWanted()) break;
-      const request = linkRequest();
+      const record = {};
+      const request = linkRequest(record);
       // No source image, or no target: no line can be drawn from the
-      // outlined viewport, so none stays from an earlier source.
+      // outlined viewport, so none stays from an earlier source. The line
+      // nodes go, and the notices settle beside the corner: a request
+      // whose every candidate source is excluded still names each
+      // exclusion in the toggled viewports' notices (plan item 3, AC15),
+      // and one with no exclusion clears them, as a refused reply does.
       if (!request) {
-        clearAllLines();
+        clearLinkGeometry();
+        settleLinkNotes(record.dropped ?? []);
         continue;
       }
       const ticket = ++linkState.ticket;
@@ -13762,13 +13812,9 @@ function applyLink(reply, request) {
     if (!cellShown(vp)) continue;
     const sentences = [];
     if (vp.sliceInter || vp.overlayGrid) {
-      const named = new Set();
-      for (const cell of dropped) {
-        if (!named.has(cell.cell)) {
-          named.add(cell.cell);
-          sentences.push(linkReasonWords(cell.cell, cell.reason));
-        }
-      }
+      const named = new Set(dropped.map((cell) => cell.cell));
+      const droppedSentence = droppedWords(dropped);
+      if (droppedSentence) sentences.push(droppedSentence);
       const perCell = reasons.get(vp.cell);
       if (perCell) {
         for (const [cell, reason] of perCell) {
@@ -13784,17 +13830,38 @@ function applyLink(reply, request) {
   for (const vp of touched) syncRefLayer(vp);
 }
 
-// One sentence per pair that draws nothing. The reply's reason is the
-// process's word for what it refused, and a source the page never sends is
-// named for what owns it.
+// One sentence per pair that draws nothing. A source the page never sends
+// is named for what owns it, and the process's reason word is answered
+// with the sentence for what it refused, in the page's voice, never as the
+// protocol field the reply carried.
+const LINK_REASON_WORDS = {
+  remote: "a remote frame owns it, so no local geometry is computed from it",
+  mpr: "an MPR mode draws its plane in the volume worker, so no local geometry is computed from it",
+  parallel: "the planes are parallel",
+  "frame-of-reference": "the two series do not share a frame of reference",
+  "no-plane": "an image of the pair carries no plane",
+  degenerate: "the drawn image's geometry is degenerate, so no line is computed",
+  "not-coplanar": "no image of the series shares the source image's plane",
+};
 function linkReasonWords(cell, reason) {
-  if (reason === "remote") {
-    return "Cell " + cell + " draws no line: a remote frame owns it, so no local geometry is computed from it.";
+  const words = LINK_REASON_WORDS[reason];
+  return "Cell " + cell + " draws no line" + (words ? ": " + words + "." : ".");
+}
+
+// One sentence per recorded exclusion, the first reason per source cell
+// winning, as applyLink writes them. SendLink reads this back when a
+// request sends nothing, so the exclusions are named whatever happened to
+// the body.
+function droppedWords(dropped) {
+  const sentences = [];
+  const named = new Set();
+  for (const cell of dropped) {
+    if (!named.has(cell.cell)) {
+      named.add(cell.cell);
+      sentences.push(linkReasonWords(cell.cell, cell.reason));
+    }
   }
-  if (reason === "mpr") {
-    return "Cell " + cell + " draws no line: an MPR mode draws its plane in the volume worker, so no local geometry is computed from it.";
-  }
-  return "Cell " + cell + " draws no line: " + reason + ".";
+  return sentences.join("\n");
 }
 
 function showLinkNote(vp, words) {
@@ -13977,6 +14044,32 @@ function clearGridLines(vp) {
 function clearAllLines() {
   linkState.ticket += 1;
   for (const vp of viewports) clearImageLines(vp);
+}
+
+// The line nodes of every viewport go without touching the notices, so a
+// request that sends nothing can settle the notices separately. SendLink
+// calls this on its empty path, where the exclusions, if there are any,
+// are named after the clear.
+function clearLinkGeometry() {
+  linkState.ticket += 1;
+  for (const vp of viewports) {
+    clearLine(vp);
+    const dom = vp?.dom;
+    if (!dom || vp.remoteDisplayed) continue;
+    if (dom.cutLines) for (const nodes of dom.cutLines.values()) hideLineNodes(nodes);
+    if (dom.gridLines) for (const nodes of dom.gridLines.values()) hideLineNodes(nodes);
+    syncRefLayer(vp);
+  }
+}
+
+// Every viewport's notice settles: a shown viewport holding a toggle names
+// the recorded exclusions, any other viewport's notice goes with the lines.
+function settleLinkNotes(dropped) {
+  const words = droppedWords(dropped);
+  for (const vp of viewports) {
+    const notice = cellShown(vp) && (vp.sliceInter || vp.overlayGrid) ? words : "";
+    showLinkNote(vp, notice);
+  }
 }
 
 // A window committed in the outlined viewport goes to every other shown one

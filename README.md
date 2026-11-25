@@ -434,9 +434,12 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    A parallel pair draws nothing and the reply names the reason beside the
    toggled viewport's notices, and so does a source the page never sends: a
    cell a remote frame owns, or a cell in an MPR mode whose plane the volume
-   worker draws. When the overlay grid's source lines would pass the count
-   one link body carries, the count sentence goes to the status line and
-   clears when a later request is within the count.
+   worker draws. When every candidate source of a request is excluded, the
+   request sends nothing and the exclusions still name themselves beside the
+   toggled viewport's notices. When the overlay grid's source lines would
+   pass the count one link body carries, the count sentence goes to the
+   status line and clears when the grid's lines are no longer left out,
+   including when no further request is built.
 5. Space plays and pauses. Playback loops. Between two frames of one
    multi-frame file, Play waits that file's Frame Time `(0018,1063)` in
    milliseconds, PS3.3 C.7.6.5, and the line beside the FPS control gives it,
