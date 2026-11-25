@@ -5369,7 +5369,9 @@ fn the_page_sentences_every_reason_token_the_link_process_emits() -> Result<(), 
     }
     for own in ["mpr", "remote"] {
         if !page_keys.iter().any(|key| key == own) {
-            return Err(format!("the page writes its own {own} exclusion no sentence"));
+            return Err(format!(
+                "the page writes its own {own} exclusion no sentence"
+            ));
         }
     }
     let extra: Vec<&str> = page_keys
