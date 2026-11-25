@@ -777,9 +777,13 @@ function pairSelections(
  * ARC_STEP_RAD, both ends included, on the cursor circle. Returns false
  * when the entry and exit angles are equal, count 0, where the
  * reference's step division is 0 / 0 and this plan's push is a no-op.
- * A zero-length entry to exit span pushes no samples, the reference's
- * isEqual guard at 217-219, whose isEqual tolerance is 1e-5, so the
- * guard here is the same tolerance and not exact equality.
+ * The lead ruling for review pass 2 departs from the reference, which
+ * compares the angles exactly and has no angle guard: angles whose gap
+ * measured modulo 2 pi is at most 1e-5 rad, isEqual's tolerance, are
+ * equal and the push is a no-op, so a gap wrapping across 0 and 2 pi
+ * counts too. A zero-length entry to exit span pushes no samples, the
+ * reference's isEqual guard at 217-219, whose isEqual tolerance is 1e-5,
+ * so the guard here is the same tolerance and not exact equality.
  */
 function pushArcSamples(
   dest: { x: number; y: number }[],
@@ -803,6 +807,15 @@ function pushArcSamples(
   }
   const a0 = (enter.angle + TAU) % TAU;
   const a1 = (exit.angle + TAU) % TAU;
+  // The equal-angle no-op, the lead ruling for review pass 2, decided
+  // before ae is chosen. The reference compares the angles exactly and
+  // has no angle guard: the ruling's gap, measured modulo 2 pi so a gap
+  // wrapping across 0 and 2 pi counts, of at most 1e-5 rad, isEqual's
+  // tolerance, makes the push a no-op.
+  const gap = (a1 - a0 + TAU) % TAU;
+  if (gap <= 1e-5 || gap >= TAU - 1e-5) {
+    return false;
+  }
   let ae = a1 < a0 ? a1 + TAU : a1;
   const aeAlt = a1 > a0 ? a1 - TAU : a1;
   if (external) {
@@ -878,12 +891,13 @@ export function sculptApplySelections(
  * the note's drawn order. minSpacing is this plan's own floor, the
  * caller-supplied argument, 1 client px in the page: 5.8.2 never reads
  * a spacing floor, minSpacing reaches only getMaxSpacing
- * (SculptorTool.js 107) and the uncalled
- * interpolatePointsWithinMaxSpacing (SculptorTool.js 310-321) whose
- * stored value is never read, so the reference runs no spacing pass
- * over the pushed points and never compares the ring's last point
- * with its first. That uncalled helper's pair walk is the only
- * adjacent-pair walk in the file and it would wrap through contourIndex
+ * (SculptorTool.js 107), and the sculptData.maxSpacing it stores is
+ * never read, while the uncalled interpolatePointsWithinMaxSpacing
+ * (SculptorTool.js 310-321) takes its own spacing argument, so the
+ * reference runs no spacing pass over the pushed points and never
+ * compares the ring's last point with its first. That uncalled
+ * helper's pair walk is the only adjacent-pair spacing walk in the
+ * file and it would wrap through contourIndex
  * (SculptorTool.js 314, 483-485), but with no caller it decides
  * nothing, so there is no reference reading for the closing pair to
  * follow and the pass stays linear over the indices, the first point
@@ -910,8 +924,9 @@ export function dropBelowSpacing(
  * radius its client radius, and minSpacing the caller's spacing floor,
  * 1 client px in the page. Returns the pushed ring, or null when
  * nothing changed and no history entry is committed, which covers the
- * refusals, a push with no vertex within the radius, the equal-angle
- * no-op and the every-selection-skipped no-op.
+ * refusals, a push whose ring never crosses the cursor circle, with no
+ * vertex within the radius or with every vertex within it, the
+ * equal-angle no-op and the every-selection-skipped no-op.
  *
  * Before the walk the ring is normalised clockwise by its signed area,
  * this plan's departure, and the result is reversed back to the note's

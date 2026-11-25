@@ -1215,6 +1215,112 @@ describe("sculptor push, F-284 slice A2b", () => {
     expect(ring).toEqual(untouched);
   });
 
+  it("returns null when a 1e-6 px vertex move opens a negative angle gap inside the tolerance", () => {
+    // The lead ruling for review pass 2: entry and exit angles whose gap,
+    // measured modulo 2 pi so a gap wrapping across 0 and 2 pi counts, is
+    // at most 1e-5 rad are equal and the push is a no-op. The row's fifth
+    // case with its vertex (4, 10) moved to (4.000001, 10): the exit
+    // midpoint becomes (4.0000005, 2), whose angle is atan2(2, 4.0000005),
+    // and the gap to the entry angle atan2(4, 8) is -5e-8 rad. Under the
+    // exact equality the fifth case's bit-identical angles hide, that gap
+    // gives count 26 and a 34-point full lap instead of null.
+    const ring = [
+      { x: 7, y: 9 },
+      { x: 9, y: -1 },
+      { x: 4, y: -6 },
+      { x: 4.000001, y: 10 },
+      { x: 4, y: 30 },
+      { x: -30, y: 30 },
+      { x: -30, y: -30 },
+      { x: 30, y: -30 },
+      { x: 30, y: 9 },
+    ];
+    const untouched = ring.map((point) => ({ ...point }));
+    expect(sculptPush(ring, 0, 0, 10, 1)).toBeNull();
+    expect(ring).toEqual(untouched);
+  });
+
+  it("returns null when a 1e-6 px vertex move opens a positive angle gap inside the tolerance", () => {
+    // The same row ring with the vertex moved the other way, to
+    // (3.999999, 10): the exit midpoint becomes (3.9999995, 2) and the
+    // gap to the entry angle is +5e-8 rad, still inside the ruling's
+    // 1e-5, so the push is a no-op exactly as the unperturbed fifth case
+    // is. Under exact equality the gap gives count 1 and an 8-point ring.
+    const ring = [
+      { x: 7, y: 9 },
+      { x: 9, y: -1 },
+      { x: 4, y: -6 },
+      { x: 3.999999, y: 10 },
+      { x: 4, y: 30 },
+      { x: -30, y: 30 },
+      { x: -30, y: -30 },
+      { x: 30, y: -30 },
+      { x: 30, y: 9 },
+    ];
+    const untouched = ring.map((point) => ({ ...point }));
+    expect(sculptPush(ring, 0, 0, 10, 1)).toBeNull();
+    expect(ring).toEqual(untouched);
+  });
+
+  it("returns null when the equal-angle gap wraps across 0 and 2 pi", () => {
+    // The ruling measures the gap modulo 2 pi, so a gap wrapping across
+    // 0 and 2 pi counts as equal. The row's fifth case with its vertex
+    // (4, 10) moved to (4.000001, 10), rotated by minus the shared angle
+    // atan2(4, 8) about the circle centre, a rotation that is not new
+    // geometry: the circle, the press and both crossings are unchanged
+    // and the entry angle moves to 0 while the exit angle moves to
+    // -5e-8 rad, which normalises to 2 pi - 5e-8, so the two angles
+    // straddle 0 and 2 pi. A plain |a1 - a0| comparison would see a
+    // 2 pi gap and lap the circle, so this pins the modulo measurement.
+    const shared = Math.atan2(4, 8);
+    const cos = Math.cos(shared);
+    const sin = Math.sin(shared);
+    const ring = [
+      { x: 7, y: 9 },
+      { x: 9, y: -1 },
+      { x: 4, y: -6 },
+      { x: 4.000001, y: 10 },
+      { x: 4, y: 30 },
+      { x: -30, y: 30 },
+      { x: -30, y: -30 },
+      { x: 30, y: -30 },
+      { x: 30, y: 9 },
+    ].map((point) => ({
+      x: point.x * cos + point.y * sin,
+      y: -point.x * sin + point.y * cos,
+    }));
+    const untouched = ring.map((point) => ({ ...point }));
+    expect(sculptPush(ring, 0, 0, 10, 1)).toBeNull();
+    expect(ring).toEqual(untouched);
+  });
+
+  it("keeps the 1e-5 point guard on a 5e-6 px entry and exit vertex pair", () => {
+    // The pass 2 nitpick N1 pin. The row's first ring with its inside
+    // vertex (0, 5) moved to the circle's edge at (9.999998, 0), still
+    // inside, and its next vertex (20, 5) moved to (10.000003, 0), 5e-6 px
+    // past it and outside. The circle centre (0, 0) and radius 10 stay
+    // the row's, the press stays external, and the entry and exit
+    // vertices the guard compares are exactly 5e-6 px apart straddling
+    // the circle, inside the guard's 1e-5 but not equal, so the guard
+    // takes its early return and pushes no arc samples: the spike vertex
+    // is removed and the ring closes straight across it, the four kept
+    // points below. Under exact equality the guard would miss and the
+    // arc would add count 11 plus one, 12 samples.
+    const ring = [
+      { x: -20, y: 5 },
+      { x: 9.999998, y: 0 },
+      { x: 10.000003, y: 0 },
+      { x: 20, y: 30 },
+      { x: -20, y: 30 },
+    ];
+    expectRing(sculptPush(ring, 0, 0, 10, 1), [
+      [10.000003, 0],
+      [20, 30],
+      [-20, 30],
+      [-20, 5],
+    ]);
+  });
+
   it("refuses a push with no mark vertex within the radius", () => {
     // The state table's refusal row for the sculptor drag, no mark
     // within the radius, the drag does nothing and commits no entry.
