@@ -380,15 +380,39 @@ fn a_request_window_windows_the_transferred_samples_to_the_local_route_s_bytes()
 // draw, read as u8 at the same positions.
 // ---------------------------------------------------------------------------
 
+/// The device codes AC28's colour fixtures store.
+const CODES: [u8; 5] = [5, 64, 128, 192, 255];
+
 /// AC28's colour row builder. An RGB photometric instance, PS3.3 C.7.6.3:
 /// five 8-bit pixels storing the device codes 5, 64, 128, 192 and 255, one
-/// code per pixel, interleaved, no window. `icc` writes the profile bytes
-/// into `(0028,2000)` before Pixel Data, PS3.3 C.7.6.3.1.6.
+/// code per pixel in all three channels, interleaved, no window. `icc`
+/// writes the profile bytes into `(0028,2000)` before Pixel Data, PS3.3
+/// C.7.6.3.1.6.
 fn rgb_instance(icc: Option<&[u8]>) -> Vec<u8> {
-    let mut pixels = Vec::new();
-    for value in [5_u8, 64, 128, 192, 255] {
-        pixels.extend([value, value, value]);
-    }
+    let pixels: Vec<[u8; 3]> = CODES.iter().map(|value| [*value; 3]).collect();
+    rgb_instance_of(&pixels, icc)
+}
+
+/// The rotated-channel pixels of the plain RGB fixture, review pass 2 S2:
+/// pixel i stores the codes i, i + 1 and i + 2 of `CODES` in R, G and B, so
+/// no pixel is neutral and a channel swap on either route moves its bytes.
+fn rotated_pixels() -> Vec<[u8; 3]> {
+    (0..CODES.len())
+        .map(|i| {
+            let mut channels = CODES.iter().cycle().skip(i).copied();
+            [
+                channels.next().unwrap_or_default(),
+                channels.next().unwrap_or_default(),
+                channels.next().unwrap_or_default(),
+            ]
+        })
+        .collect()
+}
+
+/// An RGB photometric instance of the given interleaved pixels, PS3.3
+/// C.7.6.3, one row of five.
+fn rgb_instance_of(rgb: &[[u8; 3]], icc: Option<&[u8]>) -> Vec<u8> {
+    let mut pixels: Vec<u8> = rgb.iter().flatten().copied().collect();
     // PS3.5 6.2: an OB value pads to even length.
     pixels.push(0);
     let meta = [
@@ -446,7 +470,8 @@ fn icc_rgb_instance() -> Vec<u8> {
 
 /// The decode route's real colour draw, the review pass 1 D1 fix. The
 /// transferred samples are committed into a host-side `ocelli_wasm::Session`
-/// exactly as the decode worker commits them, over the fixture's real
+/// as the render worker's session commits them, without the page's
+/// `select_supported_color(1)` step, over the fixture's real
 /// one by five grid, and drawn by `Session::draw_committed_rgb`, the entry
 /// the page's `publishCpuColor` reaches through `stage_color`. That draw is
 /// `draw_cpu_rgb` into `CpuRaster::raster_rgb_into`, whose stage 4 runs
@@ -518,7 +543,7 @@ fn committed_colour_bytes(samples: &[u8]) -> Vec<u8> {
 /// leave one side's bytes somewhere else.
 #[test]
 fn the_two_routes_draw_one_rgb_frames_bytes() {
-    let file = rgb_instance(None);
+    let file = rgb_instance_of(&rotated_pixels(), None);
     let preview = preview_first_frame(&file)
         .unwrap_or_else(|error| unreachable!("the RGB frame was refused: {error:?}"));
     assert_eq!(preview.channels, 3, "one RGB preview");
@@ -528,11 +553,9 @@ fn the_two_routes_draw_one_rgb_frames_bytes() {
     assert_eq!(preview.window_function, "LINEAR");
     assert!(!preview.inverted, "colour not inverted");
     assert!(!preview.icc, "no profile requested");
-    // The identity window leaves the device codes, the hand bytes.
-    let hand: Vec<u8> = [5_u8, 64, 128, 192, 255]
-        .iter()
-        .flat_map(|value| [*value; 3])
-        .collect();
+    // The identity window leaves the stored codes, the hand bytes: pixel i
+    // reads the codes i, i + 1 and i + 2 in R, G and B.
+    let hand: Vec<u8> = rotated_pixels().into_iter().flatten().collect();
     assert_eq!(preview.grey, hand, "the local route draws the device codes");
 
     let route = decoded_remote_of(&file, 60);
@@ -565,8 +588,9 @@ fn the_two_routes_draw_one_rgb_frames_bytes() {
 /// u8 bytes are the hand rows of `crates/ocelli-pixel/tests/icc.rs:339` to
 /// `:343`, 38, 137, 188, 225 and 255. A colour or ICC transform applied on
 /// one route only would leave one side at the device codes 5, 64, 128,
-/// 192, 255, and a second application on either route would darken the
-/// drawn bytes against the hand rows.
+/// 192, 255, and a second application on either route would lighten the
+/// drawn bytes against the hand rows, to 108, 194, 223 and 241 for the
+/// first four.
 #[test]
 fn the_two_routes_draw_one_icc_frames_bytes() {
     let file = icc_rgb_instance();
