@@ -1198,3 +1198,20 @@ the sculptor follows its rule where the review found the plan short of it.
 - **Baseline (P4-S1).** The structural baseline is the group with the same
   tracking UID in the record list the view was last derived from, moved on
   every put, batch put, remove, refresh, undo, redo and folder reset.
+
+## Lead rulings for implementation slice A2, 2026-11-25
+
+- **The every-selection-skipped no-op is tested through a seam, not a
+  ring.** None of the five hand-computed rings in the Tests fixture row
+  leaves two selections unmerged, so a stubbed signed area alone cannot
+  reach the branch. The push exposes an internal seam in `sculpt.ts` that
+  takes the selections directly, not exported from `packages/core/src/index.ts`,
+  and the test drives two selections whose results both have negative signed
+  area through it and asserts the ring is unchanged. No new ring is derived.
+- **The fixture row is the only source of expected values.** Where a
+  computed value disagrees with the row, the case records the disagreement
+  and stops. The implementer never derives a replacement ring or arc.
+- **The reference is read for the walk.** The push follows
+  `SculptorTool.js` at the lines Scope 2 cites, read from the oracle's
+  pinned `@cornerstonejs/tools` 5.8.2 under `tools/oracle/node_modules`
+  (MIT, in bounds), with this plan's departures applied.
