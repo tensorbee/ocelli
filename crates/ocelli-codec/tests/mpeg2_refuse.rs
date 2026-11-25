@@ -2475,6 +2475,64 @@ fn the_table_8_8_backward_f_code_bounds_follow_the_level() {
     }
 }
 
+/// Table 8-8, printed p. 112: the High-1440 and High horizontal bounds are
+/// 9 themselves, the top of the range the check measures, so a forward
+/// horizontal f_code of 9 in a frame picture is admitted at both levels,
+/// observed by the decode reaching 7.6.2.2's missing forward reference, and
+/// the same picture's vertical f_code above the frame bound of 5 is still
+/// refused by name, so the horizontal arm never skips the vertical check.
+/// A decoder whose High-1440 or High horizontal arm answered with a skip
+/// would admit a vertical f_code above the level's bound behind a
+/// horizontal f_code of 9, and a decoder whose bound there was lowered
+/// below 9 would refuse the at-bound horizontal f_code the level admits.
+#[test]
+fn a_horizontal_f_code_of_9_at_the_high_levels_is_admitted_and_the_vertical_check_still_runs() {
+    for level in [Level::High1440, Level::High] {
+        let name = match level {
+            Level::High1440 => "High-1440",
+            Level::High => "High",
+            _ => unreachable!("the loop drives the High-1440 and High levels only"),
+        };
+        let frame = SequenceParams {
+            level,
+            ..slice4a_sequence()
+        };
+        // Forward horizontal at the bound, vertical in range: the f_code
+        // check passes and the decode reaches the forward reference it
+        // lacks.
+        assert!(
+            refused_as(
+                &decode_picture(
+                    &p_picture_prefix(9, 1, 15, 15, true),
+                    &frame,
+                    &mut QuantMatrices::defaults(),
+                    None,
+                    None
+                ),
+                "a P picture without a forward reference, which 7.6.2.2's frame prediction reads",
+            ),
+            "the {name} level admits a forward horizontal f_code of 9 in a frame picture"
+        );
+        // The same horizontal f_code of 9 with a vertical f_code above the
+        // frame bound of 5: the vertical check still refuses by name.
+        assert!(
+            refused_as(
+                &decode_picture(
+                    &p_picture_prefix(9, 6, 15, 15, true),
+                    &frame,
+                    &mut QuantMatrices::defaults(),
+                    None,
+                    None
+                ),
+                &format!(
+                    "a vertical f_code above 5 in a frame picture at the {name} level, which Table 8-8 forbids"
+                ),
+            ),
+            "a vertical f_code above 5 behind a horizontal f_code of 9 is refused by name at the {name} level"
+        );
+    }
+}
+
 /// 6.1.1.4.1 and 6.3.10: the second field of a coded frame has the
 /// parity opposite the first's. A second top field after a top field is
 /// refused by name, and so is a second bottom field after a bottom one.

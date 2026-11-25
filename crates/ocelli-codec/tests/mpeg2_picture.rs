@@ -1027,9 +1027,9 @@ fn an_interlaced_frame_takes_the_frame_mb_height() -> Result<(), VideoError> {
 /// Picture header bits after its start code: temporal_reference 10 zero
 /// bits, picture_coding_type 001, vbv_delay 16 zero bits, extra_bit_picture
 /// 1, the eight content_description_data() bits 00000001,
-/// extra_bit_picture 0, 39 bits and
-/// one zero bit to five bytes. A reader of 7 payload bits would take the
-/// payload's last 1 as another extra_bit_picture.
+/// extra_bit_picture 0, 39 bits and one zero bit to five bytes. A reader
+/// of 7 payload bits would take the payload's last 1 as another
+/// extra_bit_picture.
 ///
 /// The coding extension sets composite_display_flag 1 and codes v_axis 1,
 /// field_sequence 101, sub_carrier 1, burst_amplitude 1010101 and

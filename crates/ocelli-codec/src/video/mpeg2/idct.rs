@@ -8,11 +8,12 @@
 //! form clamps to -256 through 255. These are the 02/2000 definitions. The
 //! statistics are those of H.262 (02/2000) Annex A, the IEEE 1180 accuracy
 //! test, and AC5 is met against that edition. The in-force H.262 (02/2012)
-//! edition keeps these real-number and integer definitions and replaces
-//! Annex A's numbered requirements and IEEE 1180 by a reference to
-//! ISO/IEC 23002-1 and its Annexes A and B, which is a payment-only
-//! standard nobody on the project has read, so conformance to ISO/IEC
-//! 23002-1 is open evidence for that reason, never a pass. The operator
+//! edition keeps the real-number and integer definitions and drops the
+//! saturated form, and replaces Annex A's numbered requirements and
+//! IEEE 1180 by a reference to ISO/IEC 23002-1 and its Annexes A and B,
+//! which is a payment-only standard nobody on the project has read, so
+//! conformance to ISO/IEC 23002-1 is open evidence for that reason, never a
+//! pass. The operator
 //! decision in the F-242 plan, question 1, is a separable IDCT in `f64`
 //! written directly from that definition, its result rounded once after
 //! both one-dimensional passes and saturated once. A fixed-point IDCT may

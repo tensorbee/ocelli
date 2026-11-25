@@ -187,10 +187,10 @@ fn the_decoder_domain_dcs_round_then_saturate() {
 /// H.262 (02/2000) Annex A requirement 4, printed p. 120. The set F is
 /// the 4096 blocks Bi with Bi[0][0] = i - 2048, Bi[7][7] = 1 when
 /// Bi[0][0] is even and 0 when it is odd, and every other coefficient 0.
-/// For each block the output
-/// f[y][x] shall satisfy |f[y][x] - f''(x, y)| <= 1, and requirement 1
-/// bounds every value in -256 to 255. The statistic asserted against its
-/// limit is the peak error over all 4096 blocks, limit 1.
+/// For each block the output f[y][x] shall satisfy
+/// |f[y][x] - f''(x, y)| <= 1, and requirement 1 bounds every value in
+/// -256 to 255. The statistic asserted against its limit is the peak
+/// error over all 4096 blocks, limit 1.
 #[test]
 fn the_4096_dc_blocks_meet_the_peak_error_limit() {
     let mut peak = 0i64;
@@ -496,11 +496,10 @@ fn run_ieee_1180_condition(
 
 /// H.262 (02/2000) Annex A requirement 2, the IEEE Std 1180-1990
 /// conformance test. The six conditions are the three pseudo-random ranges
-/// of 10,000 blocks each and
-/// their negated forms. Every measured value is printed beside its limit and
-/// asserted against it, each limit bounding an absolute value as the
-/// standard bounds them, and the all-zero input case runs once, one input
-/// for every condition.
+/// of 10,000 blocks each and their negated forms. Every measured value is
+/// printed beside its limit and asserted against it, each limit bounding
+/// an absolute value as the standard bounds them, and the all-zero input
+/// case runs once, one input for every condition.
 #[test]
 fn the_ieee_1180_statistics_meet_their_limits() {
     let kernel = reference_kernel();

@@ -138,10 +138,13 @@ fn a_presentation_order_other_than_6_1_1_11_is_refused_by_name() {
 /// session reads from profile_and_level_indication, Table 8-3, and hands
 /// every picture, so a Main level stream, 0x48, refuses a forward
 /// horizontal f_code of 9, one above Main's bound of 8, and a Low level
-/// stream, 0x4A, one of 8, one above Low's bound of 7, each by name. The
-/// I picture before the P picture gives it the forward reference
-/// 7.6.2.2's frame prediction reads, so the f_code check is the check the
-/// refusal comes from. The picture layer's bounds against hand built
+/// stream, 0x4A, one of 8, one above Low's bound of 7, each by name, while
+/// a High level stream, 0x44, and a High-1440 level stream, 0x46, admit a
+/// horizontal f_code of 9, their bound, and the P picture decodes and
+/// copies the I picture it predicts from. The I picture before the P
+/// picture gives it the forward reference 7.6.2.2's frame prediction
+/// reads, so the f_code check is the check the refusal comes from and the
+/// decode is a real one. The picture layer's bounds against hand built
 /// `SequenceParams` are `mpeg2_refuse.rs`'s, so this test pins the
 /// threading of the level from the sequence header through the session's
 /// read of Table 8-3 to the picture's check.
@@ -151,13 +154,17 @@ fn the_level_read_from_the_sequence_header_reaches_the_f_code_check() -> Result<
         (
             0x48u8,
             9u32,
-            "a horizontal f_code above 8 at the Main level, which Table 8-8 forbids",
+            Some("a horizontal f_code above 8 at the Main level, which Table 8-8 forbids"),
         ),
         (
             0x4A,
             8,
-            "a horizontal f_code above 7 at the Low level, which Table 8-8 forbids",
+            Some("a horizontal f_code above 7 at the Low level, which Table 8-8 forbids"),
         ),
+        // The High and High-1440 bounds are 9, so a horizontal f_code of
+        // 9 is at the bound and the picture decodes.
+        (0x44, 9, None),
+        (0x46, 9, None),
     ] {
         // Main profile 100 at each level, Table 8-2 and Table 8-3, in a
         // 16 by 16 4:2:0 sequence inside every level's Table 8-11 bounds.
@@ -181,14 +188,19 @@ fn the_level_read_from_the_sequence_header_reaches_the_f_code_check() -> Result<
         .concat();
         let mut session = open(&stream)?;
         let mut out = empty_frame();
-        assert_eq!(
-            session.decode_to(1, &mut out).err(),
-            Some(VideoError::Malformed {
-                structure: "MPEG-2 video",
-                reason,
-            }),
-            "a forward horizontal f_code of {horizontal} is refused by the level's name"
-        );
+        match reason {
+            Some(reason) => assert_eq!(
+                session.decode_to(1, &mut out).err(),
+                Some(VideoError::Malformed {
+                    structure: "MPEG-2 video",
+                    reason,
+                }),
+                "a forward horizontal f_code of {horizontal} is refused by the level's name"
+            ),
+            // The level admits the horizontal f_code, so the P picture
+            // decodes and its zero vector copies the I picture's samples.
+            None => expect(&mut session, 1, (40, 128, 128))?,
+        }
     }
     Ok(())
 }

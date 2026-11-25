@@ -2410,31 +2410,30 @@ are helper-only, never post-reconstruction decoder blocks.
 ### The IEEE 1180 statistics, H.262 (02/2000) Annex A requirement 2, S49 slice C
 
 The statistics come from H.262 (02/2000), whose requirement 2 incorporates
-IEEE Std 1180-1990 by name. The statistics are those of H.262 (02/2000)
-Annex A, the IEEE 1180 accuracy test, and AC5 is met against that edition.
-The in-force H.262 (02/2012) edition keeps the IDCT definition and replaces
-Annex A's requirements by a reference to ISO/IEC 23002-1 and its Annexes A
-and B, which is a payment-only standard nobody on the project has read, so
-conformance to ISO/IEC 23002-1 is open evidence for that reason, never a
-pass, as the IDCT section above records. The limits
-and the measured values stand unchanged. The statistics are IEEE 1180's own
-conformance test, measured by
-`tests/mpeg2_idct.rs`'s `the_ieee_1180_statistics_meet_their_limits` and
-recorded here beside their limits. The six conditions are the three
-pseudo-random input ranges of 10,000 blocks each that IEEE 1180 names, (L, H)
-of (-256, 255), (-5, 5) and (-300, 300), and each range's negated form, the
-six-pass shape the standard's public-domain test harness completes. The
-blocks come from IEEE 1180's deterministic generator, `x(n) = x(n-1) *
-1103515245 + 12345` over 32-bit wrapping arithmetic seeded at 1, the bits
-under the mask `0x7ffffffe` divided by `2^31 - 1`, scaled by the range width
-and truncated, one integer uniform over the range. Each generated pixel block
+IEEE Std 1180-1990 by name. The in-force H.262 (02/2012) edition keeps the
+IDCT definition and replaces Annex A's requirements by a reference to
+ISO/IEC 23002-1 and its Annexes A and B, which is a payment-only standard
+nobody on the project has read, so conformance to ISO/IEC 23002-1 is open
+evidence for that reason, never a pass, as the IDCT section above records.
+The limits and the measured values stand unchanged. The statistics are
+IEEE 1180's own conformance test, measured by `tests/mpeg2_idct.rs`'s
+`the_ieee_1180_statistics_meet_their_limits` and recorded here beside
+their limits. The six conditions are the three pseudo-random input ranges
+of 10,000 blocks each that IEEE 1180 names, (L, H) of (-256, 255), (-5, 5)
+and (-300, 300), and each range's negated form, the six-pass shape the
+standard's public-domain test harness completes. The blocks come from IEEE
+1180's deterministic generator, `x(n) = x(n-1) * 1103515245 + 12345` over
+32-bit wrapping arithmetic seeded at 1, the bits under the mask
+`0x7ffffffe` divided by `2^31 - 1`, scaled by the range width and
+truncated, one integer uniform over the range. Each generated pixel block
 passes through a separable orthogonal FDCT in double precision whose
 coefficients are rounded to integers and clipped to 7.4.3's
 reconstructed-coefficient range of -2048 through 2047, and those clipped
-coefficients feed both the implementation under test and a double-precision
-reference IDCT whose outputs are rounded and clipped to requirement 1's -256
-through 255. The all-zero input case runs once, one input that every
-condition shares, and the test asserts all 64 of its outputs are 0.
+coefficients feed both the implementation under test and a
+double-precision reference IDCT whose outputs are rounded and clipped to
+requirement 1's -256 through 255. The all-zero input case runs once, one
+input that every condition shares, and the test asserts all 64 of its
+outputs are 0.
 
 | Condition | Peak error, limit 1 | Peak mean square error, limit 0.06 | Overall mean square error, limit 0.02 | Peak mean error, limit 0.015 | Overall mean error, limit 0.0015 |
 |---|---|---|---|---|---|
@@ -2734,9 +2733,11 @@ intra_dc_precision 8, 9 or 10 bits, and the restricted slice structure of
 The level constraints, Table 8-8 printed p. 112, for frame pictures:
 f_code[0][0] and f_code[1][0] in 1 to 7 at Low, 1 to 8 at Main and 1 to 9 at
 High-1440 and High, and f_code[0][1] and f_code[1][1] in 1 to 4 at Low and
-1 to 5 at Main, High-1440 and High, with the vertical vector range -128 to
-127.5. For field pictures the vertical f_codes are 1 to 3 at Low and 1 to 4
-at Main, High-1440 and High, and the vertical vector range -64 to 63.5.
+1 to 5 at Main, High-1440 and High, with the vertical vector range of
+6.3.10's f_code definition, -64 to 63.5 at Low and -128 to 127.5 at Main,
+High-1440 and High. For field pictures the vertical f_codes are 1 to 3 at
+Low and 1 to 4 at Main, High-1440 and High, and the vertical vector range
+-32 to 31.5 at Low and -64 to 63.5 at Main, High-1440 and High.
 frame_rate_code is 1 to 5 at Main and 1 to 8 at High. For Simple profile
 bitstreams without B-pictures the backward f_codes shall be 15. The four
 levels' f_code bounds are the transcription of H.262 (02/2012) Table 8-8

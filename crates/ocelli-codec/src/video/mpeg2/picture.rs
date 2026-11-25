@@ -731,9 +731,11 @@ fn decode(
         if horizontal > horizontal_bound && horizontal <= 9 {
             // The High-1440 and High bounds are 9 themselves, the top of
             // the range this check measures, so no f_code in 1 to 9 lies
-            // above them and no refusal of this check names them: 10 to
-            // 14 are refused where an f_code is read, 6.3.10, and 15
-            // where a vector is read, in any picture.
+            // above them and this arm is unreachable: 10 to 14 are
+            // refused where an f_code is read, 6.3.10, and 15 where a
+            // vector is read, in any picture. It stays a named refusal so
+            // that an unreachable arm fails closed instead of skipping
+            // the vertical check below.
             return Err(match sequence.level {
                 Level::Low => {
                     refusal("a horizontal f_code above 7 at the Low level, which Table 8-8 forbids")
@@ -741,7 +743,12 @@ fn decode(
                 Level::Main => refusal(
                     "a horizontal f_code above 8 at the Main level, which Table 8-8 forbids",
                 ),
-                Level::High1440 | Level::High => continue,
+                Level::High1440 => refusal(
+                    "a horizontal f_code above 9 at the High-1440 level, which Table 8-8 forbids",
+                ),
+                Level::High => refusal(
+                    "a horizontal f_code above 9 at the High level, which Table 8-8 forbids",
+                ),
             });
         }
         if vertical > vertical_bound && vertical <= 9 {

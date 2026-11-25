@@ -191,7 +191,7 @@ Synthetic clips are written by `scripts/corpus_synth.py` with ffmpeg's MPEG-2 en
 2. `ps.rs` and `pes.rs`.
 3. Headers and slices, then the macroblock layer and VLCs.
 4. Inverse quantisation and the `f64` IDCT, item 6.
-5. Prediction, frame first, then field, 16 by 8 and dual prime. Field pictures must tighten the vertical f_codes f_code[s][1] to 1 to 4, Table 8-8's field picture rows at the Main, High-1440 and High levels and 1 to 3 at Low, where frame pictures accept 1 to 5, or 1 to 4 at Low, and the horizontal f_codes f_code[s][0] are bounded at 7, 8, 9 and 9 from Low through High, each bound refused by name one above it.
+5. Prediction, frame first, then field, 16 by 8 and dual prime. Field pictures must tighten the vertical f_codes f_code[s][1] to 1 to 4, Table 8-8's field picture rows at the Main, High-1440 and High levels and 1 to 3 at Low, where frame pictures accept 1 to 5, or 1 to 4 at Low, and the horizontal f_codes f_code[s][0] are bounded at 7, 8, 9 and 9 from Low through High, each bound refused by name one above it, where above the two 9 bounds a value in 10 to 14 is refused as a reserved f_code where an f_code is read, 6.3.10.
 6. The session, display reordering and the random access rule. After any refused picture the session must reset the quantiser matrices at the next sequence header, and decode no picture before it, because a refused picture's quant matrix extension may never have been read.
 7. Registry capability, both targets' refusal replaced by playback.
 8. Synthetic clips through `scripts/corpus_synth.py`, AC9's comparison, size and speed.
