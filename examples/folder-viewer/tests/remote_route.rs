@@ -394,7 +394,8 @@ fn rgb_instance(icc: Option<&[u8]>) -> Vec<u8> {
 }
 
 /// The rotated-channel pixels of the plain RGB fixture, review pass 2 S2:
-/// pixel i stores the codes i, i + 1 and i + 2 of `CODES` in R, G and B, so
+/// pixel i stores the codes i, i + 1 and i + 2 of `CODES` in R, G and B,
+/// each index taken modulo five, so
 /// no pixel is neutral and a channel swap on either route moves its bytes.
 fn rotated_pixels() -> Vec<[u8; 3]> {
     (0..CODES.len())
@@ -410,7 +411,7 @@ fn rotated_pixels() -> Vec<[u8; 3]> {
 }
 
 /// An RGB photometric instance of the given interleaved pixels, PS3.3
-/// C.7.6.3, one row of five.
+/// C.7.6.3, one column of five, Rows 5 and Columns 1.
 fn rgb_instance_of(rgb: &[[u8; 3]], icc: Option<&[u8]>) -> Vec<u8> {
     let mut pixels: Vec<u8> = rgb.iter().flatten().copied().collect();
     // PS3.5 6.2: an OB value pads to even length.
@@ -441,8 +442,8 @@ fn rgb_instance_of(rgb: &[[u8; 3]], icc: Option<&[u8]>) -> Vec<u8> {
         text(0x20, 0x0d, "UI", STUDY),
         text(0x20, 0x0e, "UI", SERIES),
         us(2, 3),
-        us(6, 0),
         text(0x28, 4, "CS", "RGB"),
+        us(6, 0),
         text(0x28, 8, "IS", "1"),
         us(0x10, 5),
         us(0x11, 1),
@@ -470,10 +471,11 @@ fn icc_rgb_instance() -> Vec<u8> {
 
 /// The decode route's real colour draw, the review pass 1 D1 fix. The
 /// transferred samples are committed into a host-side `ocelli_wasm::Session`
-/// as the render worker's session commits them, without the page's
-/// `select_supported_color(1)` step, over the fixture's real
-/// one by five grid, and drawn by `Session::draw_committed_rgb`, the entry
-/// the page's `publishCpuColor` reaches through `stage_color`. That draw is
+/// as the render worker's session commits them, over the fixture's real one
+/// by five grid, and drawn by `Session::draw_committed_rgb`, the entry the
+/// wasm export `publishCpuColor` reaches through `stage_color`, without the
+/// `select_supported_color(1)` step that export runs for the render worker,
+/// which only returns `Ok(())`. That draw is
 /// `draw_cpu_rgb` into `CpuRaster::raster_rgb_into`, whose stage 4 runs
 /// `interleaved_native_rgb` through `raster_color_into`, so a colour or ICC
 /// transform applied render side, or a refusal anywhere on that path, is
@@ -554,7 +556,7 @@ fn the_two_routes_draw_one_rgb_frames_bytes() {
     assert!(!preview.inverted, "colour not inverted");
     assert!(!preview.icc, "no profile requested");
     // The identity window leaves the stored codes, the hand bytes: pixel i
-    // reads the codes i, i + 1 and i + 2 in R, G and B.
+    // reads the codes i, i + 1 and i + 2 in R, G and B, modulo five.
     let hand: Vec<u8> = rotated_pixels().into_iter().flatten().collect();
     assert_eq!(preview.grey, hand, "the local route draws the device codes");
 
