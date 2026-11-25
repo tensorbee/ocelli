@@ -308,7 +308,7 @@ fn the_two_routes_refuse_only_the_automatic_window_when_the_padding_is_unreadabl
 /// to 129, and stored 149 sits past the upper bound and draws 255. The
 /// remote half windows the transferred samples with the shared VOI
 /// implementation and the local route's own byte step. Running the route's
-/// CpuRaster draw is the integrated browser row's job.
+/// CpuRaster draw is the integrated browser row's job, AC36.
 #[test]
 fn a_request_window_windows_the_transferred_samples_to_the_local_route_s_bytes() {
     let file = padding_unreadable_instance();

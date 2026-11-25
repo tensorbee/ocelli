@@ -930,6 +930,39 @@ class Binaries(unittest.TestCase):
         self.assertEqual(_flag_value(command, "-e"),
                          _flag_value(L.NATIVE_TREE_COMMAND, "-e"))
 
+    def test_the_render_walk_uses_the_shipped_build_command(self) -> None:
+        # The render walk resolves the feature set the shipped render build
+        # uses, read from the build script, not from this module. The wasm
+        # arm of bin/ocelli.sh is parsed for its cargo flags and compared
+        # with the walk's, so a feature or a target the shipped render build
+        # gains that the walk does not resolve goes red here. The render
+        # build is the default build: the arm must carry no feature spelling
+        # at all and no --no-default-features, and the walk must resolve the
+        # default feature set the same way.
+        stage = (REPO / "packages/wasm/scripts/stage.mjs").read_text(
+            encoding="utf-8")
+        self.assertIn('for (const command of ["wasm", "wasm-decode"])', stage)
+        shell = (REPO / "bin/ocelli.sh").read_text(encoding="utf-8")
+        arm = _case_arm(shell, "wasm")
+        tail = _cargo_tail(arm)
+        command = L.RENDER_TREE_COMMAND
+        # wasm-pack builds for wasm32-unknown-unknown unless the cargo tail
+        # names another triple. The arm names none, so its target is that
+        # default, and the walk's --target must equal it.
+        arm_target = _flag_value(tail, "--target") or "wasm32-unknown-unknown"
+        self.assertEqual(arm_target, _flag_value(command, "--target"))
+        self.assertNotIn("--all-features", tail.split())
+        self.assertNotIn("--all-features", command)
+        self.assertEqual(_feature_set(tail), set())
+        self.assertEqual(_feature_set(command), set())
+        self.assertNotIn("--no-default-features", tail.split())
+        self.assertNotIn("--no-default-features", command)
+        # The walk keeps build edges, the same kinds the native walk keeps,
+        # so a render-only build dependency cannot leave the closure while
+        # the gates stay green.
+        self.assertEqual(_flag_value(command, "-e"),
+                         _flag_value(L.NATIVE_TREE_COMMAND, "-e"))
+
     def test_a_metadata_only_crate_stays_out_of_the_render_closure(self) -> None:
         # A dev-dependency in any workspace member unifies its features into
         # ocelli-wasm's metadata node, and cargo metadata's unified resolve
@@ -992,6 +1025,18 @@ class Binaries(unittest.TestCase):
                  if ident not in members}
         self.assertIn("sample-crate", names)
         self.assertNotIn("planted-crate", names)
+
+    def test_a_missing_record_error_names_the_module(self) -> None:
+        # The shared walk's ShippedClosureError carries the module label the
+        # caller passed, the same way _tree_pairs' own failure message does,
+        # so the reader can tell the render half from the decode half without
+        # re-running the tool.
+        for label in ("ocelli-wasm render", "ocelli-wasm decode"):
+            with patch.object(L, "_tree_pairs",
+                              return_value={("ghost-crate", "9.9.9")}), \
+                    self.assertRaises(L.ShippedClosureError) as caught:
+                L._wasm_shipped(L.RENDER_TREE_COMMAND, label, {})
+            self.assertIn(label, str(caught.exception))
 
     def test_tracked_file_matches_regeneration(self) -> None:
         self.assertEqual(L.binaries_problems(), [])

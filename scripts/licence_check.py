@@ -1334,7 +1334,7 @@ def _wasm_shipped(command: tuple[str, ...], label: str,
         ident = by_name_version.get((name, version))
         if ident is None:
             raise ShippedClosureError(
-                f"{name} v{version} is in the shipped wasm module's graph "
+                f"{name} v{version} is in the {label} module's graph "
                 f"and not in cargo metadata's package list")
         package = by_id.get(ident)
         if package is not None:
