@@ -517,7 +517,12 @@ class WasmPaths(unittest.TestCase):
         self.plant(b"\0asm", "pkg-decode", "ocelli_wasm.d.ts")
         self.plant(b"\0asm", "pkg-video", "ocelli_wasm.d.ts")
         self.plant(b"\0asm", "pkg-mpeg2", "ocelli_wasm.d.ts")
+        # F-203's pkg-volume d.ts and glue, planted empty so the volume
+        # bindings check reads files with no render-only export in them.
+        # The production volume check keeps its own tests and is never
+        # weakened here.
         self.plant(b"\0asm", "pkg-volume", "ocelli_wasm.d.ts")
+        self.plant(b"\0asm", "pkg-volume", "ocelli_wasm.js")
         # S48 review S4. pkg-video and pkg-mpeg2 are shipped modules, so a
         # present directory must carry its .wasm. The fixture builds both,
         # beside the d.ts files the export checks read. F-203's pkg-volume
@@ -942,6 +947,57 @@ class WasmPaths(unittest.TestCase):
         self.assertIn("--accept-volume", output)
         self.assertFalse(self.volume_budget.exists())
 
+    def test_volume_record_without_bytes_refuses_by_name(self):
+        # Slice C1 review N1. A record that lost its bytes key is
+        # unmeasured state, refused by name in the mpeg2 check's pattern,
+        # not a KeyError traceback out of the checker.
+        self.volume_budget.write_text('{"tolerance": 0.05}\n')
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm-volume-size.json is unmeasured", output)
+        self.assertIn("--accept-volume", output)
+
+    def test_volume_record_with_a_disagreeing_stored_ceiling_is_refused(self):
+        # Slice C1 review S4, the video check's S48 review S1 refusal
+        # carried to the volume record. The stored ceiling_bytes is a
+        # derived copy of the same computation, so one byte below the
+        # ceiling the checker itself computes is the only refusal a clean
+        # module trips, which proves the refusal reads the stored key and
+        # not the overrun.
+        record = json.loads(self.volume_budget.read_text())
+        record["ceiling_bytes"] = int(
+            record["bytes"] * (1 + record["tolerance"])) - 1
+        self.volume_budget.write_text(json.dumps(record) + "\n")
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("volume size record's ceiling_bytes", output)
+        self.assertIn("--accept-volume", output)
+
+    def test_volume_bindings_refuse_the_render_only_export_in_the_dts(self):
+        # Slice C1 review S3, coordinator ruling. The cfg arm on the
+        # cpu_resize module keeps previewCpuCanvasResize out of the
+        # volume build, so a volume pack whose emitted d.ts carries the
+        # binding means that arm was edited away. The full export list is
+        # slice C2's VOLUME_EXPORTS check and is deliberately absent here.
+        self.plant(b"export function previewCpuCanvasResize(): void;\n",
+                   "pkg-volume", "ocelli_wasm.d.ts")
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("previewCpuCanvasResize", output)
+        self.assertIn("ocelli_wasm.d.ts", output)
+
+    def test_volume_bindings_refuse_the_render_only_export_in_the_glue(self):
+        # The same refusal in the emitted glue, which the volume route
+        # ships beside the d.ts, so a binding in either file is caught.
+        self.plant(b"export function previewCpuCanvasResize() {\n"
+                   b"    wasm.previewCpuCanvasResize();\n"
+                   b"}\n",
+                   "pkg-volume", "ocelli_wasm.js")
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("previewCpuCanvasResize", output)
+        self.assertIn("ocelli_wasm.js", output)
+
     def test_present_volume_dir_requires_its_module(self):
         # F-203 joins the S48 review S4 rule: pkg-volume is served by the
         # showcase, so a present directory that carries no .wasm is
@@ -1174,6 +1230,7 @@ class WasmRemapShell(unittest.TestCase):
                     # F-203. The volume arm selects its own feature and
                     # out-dir, and no unstable-apis cfg rides it.
                     self.assertIn("volume-worker", args)
+                    self.assertIn("pkg-volume", args)
                 if arm == "gate panic":
                     self.assertIn("panic-probe", args)
                 # The video caller's WebCodecs cfg is set by the arm itself

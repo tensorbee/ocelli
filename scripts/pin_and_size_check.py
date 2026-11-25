@@ -641,6 +641,41 @@ def check_decode_size() -> list[str]:
     return problems
 
 
+# Slice C1 review S3, coordinator ruling. The cpu_resize module is compiled
+# out of the volume build by the `not(feature = "volume-worker")` cfg arm in
+# crates/ocelli-wasm/src/lib.rs, so the volume pack must never carry its
+# render-only binding. The full export list is slice C2's VOLUME_EXPORTS
+# check and is deliberately not started here.
+VOLUME_RENDER_ONLY_EXPORT = "previewCpuCanvasResize"
+
+
+def check_volume_exports(pkg: Path = VOLUME_PKG) -> list[str]:
+    """The volume pack carries none of the render-only cpu_resize surface.
+
+    The cfg arm on the cpu_resize module is the only thing keeping
+    `previewCpuCanvasResize` out of the volume build, and until slice C2's
+    export-list check exists this check refuses that one name in the two
+    emitted binding files by itself. A binding in either file means the
+    cfg arm was edited away and the volume module silently acquired the
+    render surface's resize path.
+    """
+    problems = []
+    for name in ("ocelli_wasm.d.ts", "ocelli_wasm.js"):
+        emitted = pkg / name
+        if not emitted.is_file():
+            problems.append(
+                f"{emitted.relative_to(ROOT)} is absent. The volume pack "
+                f"did not emit bindings.")
+            continue
+        if VOLUME_RENDER_ONLY_EXPORT in emitted.read_text():
+            problems.append(
+                f"volume bindings export the render-only "
+                f"{VOLUME_RENDER_ONLY_EXPORT} in {name}. The cpu_resize "
+                f"module is compiled out of the volume build and its "
+                f"binding must not reappear.")
+    return problems
+
+
 def check_volume_size() -> list[str]:
     """F-203's fifth module, the volume worker, measured, not guessed.
 
@@ -659,6 +694,14 @@ def check_volume_size() -> list[str]:
                 "--accept-volume` after `bin/ocelli.sh wasm-volume`. "
                 "Do not invent the byte count."]
     recorded = json.loads(VOLUME_BUDGET.read_text())
+    # Slice C1 review N1, the mpeg2 guard. A record that lost its bytes
+    # key is unmeasured state, refused by name, not a KeyError traceback
+    # out of the checker.
+    if recorded.get("unmeasured") or "bytes" not in recorded:
+        return ["ci/wasm-volume-size.json is unmeasured. Record the "
+                "measured volume module with `python3 "
+                "scripts/pin_and_size_check.py --accept-volume` after "
+                "`bin/ocelli.sh wasm-volume`. Do not invent the byte count."]
     baseline = recorded["bytes"]
     tolerance = recorded["tolerance"]
     if tolerance != TOLERANCE:
@@ -676,6 +719,19 @@ def check_volume_size() -> list[str]:
             f"record why in the design plan. The render budget is a "
             f"different record and is never re-baselined for a volume "
             f"overrun.")
+    # Slice C1 review S4, the video check's S48 review S1 refusal carried
+    # to the volume record. ceiling_bytes is a derived copy of this same
+    # computation, not an authority, so a record whose stored copy
+    # disagrees is refused instead of drifting silently beside the
+    # ceiling this function computes.
+    recorded_ceiling = recorded.get("ceiling_bytes")
+    if recorded_ceiling is not None and recorded_ceiling != ceiling:
+        problems.append(
+            f"volume size record's ceiling_bytes is {recorded_ceiling:,}, "
+            f"not the computed ceiling {ceiling:,} ({tolerance:.0%} above "
+            f"the {baseline:,} byte baseline). Re-record with "
+            f"--accept-volume.")
+    problems.extend(check_volume_exports(VOLUME_PKG))
     return problems
 
 

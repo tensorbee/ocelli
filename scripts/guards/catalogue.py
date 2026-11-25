@@ -1152,7 +1152,8 @@ def _widen_mpeg2_tolerance(box: Sandbox) -> None:
                    '"tolerance": 0.05', '"tolerance": 0.5')
 
 
-def _healthy_volume_package(box: Sandbox, *, volume_bytes: int = 1000) -> None:
+def _healthy_volume_package(box: Sandbox, *, volume_bytes: int = 1000,
+                            bindings: str | None = None) -> None:
     """A volume module under its recorded ceiling with its own record.
 
     F-203's fifth module is checked beside the others at `--with-size`.
@@ -1160,13 +1161,56 @@ def _healthy_volume_package(box: Sandbox, *, volume_bytes: int = 1000) -> None:
     `--accept-volume` after integration, so this helper writes its own
     measured record for the planted module, the way
     _healthy_mpeg2_package writes its own record beside the placeholder.
-    The size check in this slice reads no bindings, so no d.ts is planted.
+    Slice C1 review S3: the size check refuses the render-only
+    previewCpuCanvasResize binding in the emitted bindings, so a clean
+    package plants a d.ts and a glue file that carry none.
     """
+    import pin_and_size_check as pins
     _healthy_decode_package(box)
     box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm",
               b"\x00" * volume_bytes)
+    if bindings is None:
+        bindings = "export function ocelli_version(): string;\n"
+    box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.d.ts", bindings)
+    box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js",
+              "export function ocelli_version() {\n}\n")
     box.write("ci/wasm-volume-size.json",
               '{"bytes": 1000, "tolerance": 0.05}\n')
+
+
+def _disagree_volume_ceiling(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    # Read from the record rather than written here, the way
+    # _disagree_video_ceiling does: the tracked bytes are the measured
+    # ones and change at every re-baseline, so a hard-coded stored
+    # ceiling would stop disagreeing after the next one. One byte below
+    # the ceiling the checker itself computes makes the stored copy the
+    # only refusal in the output, because the module is far under it.
+    record = json.loads(box.read("ci/wasm-volume-size.json"))
+    ceiling = int(record["bytes"] * (1 + record["tolerance"]))
+    record["ceiling_bytes"] = ceiling - 1
+    box.write("ci/wasm-volume-size.json",
+              json.dumps(record, indent=2) + "\n")
+
+
+def _leave_volume_unmeasured(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    # The record carries a byte count beside the marker, so the refusal
+    # this probe drives is the marker check alone and not the
+    # missing-bytes check a bytes-less record would trip first.
+    box.write("ci/wasm-volume-size.json",
+              '{"bytes": 1000, "unmeasured": true, "tolerance": 0.05}\n')
+
+
+def _volume_carries_render_only_export(box: Sandbox) -> None:
+    import pin_and_size_check as pins
+    # The binding the cpu_resize module exports under the render feature,
+    # planted in both emitted files so the probe drives the refusal the
+    # check produces for either.
+    binding = (f"export function {pins.VOLUME_RENDER_ONLY_EXPORT}"
+               f"(): void;\n")
+    _healthy_volume_package(box, bindings=binding)
+    box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js", binding)
 
 
 def _oversize_volume_wasm(box: Sandbox) -> None:
@@ -10816,9 +10860,13 @@ GUARDS: tuple[Guard, ...] = (
                 "video binding file that drops a bridge export. "
                 "For F-203's fifth module: a volume module over its "
                 "recorded ceiling, a volume size record whose tolerance is "
-                "not the shared 5 percent, an absent volume record, or a "
-                "tree whose volume module was never built, on the size "
-                "path and on the accept path alike. "
+                "not the shared 5 percent, a volume size record whose "
+                "stored ceiling_bytes disagrees with its own bytes and "
+                "tolerance, a volume record in unmeasured state, an absent "
+                "volume record, a volume pack whose bindings carry the "
+                "render-only previewCpuCanvasResize binding, or a tree "
+                "whose volume module was never built, the last of these on "
+                "the size path and on the accept path alike. "
                 "For openjph-core under D-22 and D-31: a changed, absent or "
                 "unrecorded published file outside the two recorded patch "
                 "files, a changed inventory or its immutable digest, a wrong "
@@ -11157,6 +11205,35 @@ GUARDS: tuple[Guard, ...] = (
                   note="F-203. The accept path refuses the same absent "
                        "module without writing its record, so no "
                        "measurement is invented from nothing."),
+            Probe("pins.volume-ceiling-copy", _disagree_volume_ceiling,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume size record's ceiling_bytes is",
+                  note="F-203 slice C1 review S4, the video check's S48 "
+                       "review S1 refusal carried over: the stored "
+                       "ceiling_bytes is a derived copy, and a record "
+                       "whose copy disagrees with the computed ceiling is "
+                       "refused instead of drifting silently."),
+            Probe("pins.volume-budget-unmeasured", _leave_volume_unmeasured,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "wasm-volume-size.json is unmeasured",
+                  note="F-203 slice C1 review N1, the mpeg2 guard carried "
+                       "over: a record in unmeasured state is refused by "
+                       "name instead of raising a KeyError out of the "
+                       "checker."),
+            Probe("pins.volume-render-only-export",
+                  _volume_carries_render_only_export,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume bindings export the render-only "
+                  "previewCpuCanvasResize",
+                  note="F-203 slice C1 review S3, coordinator ruling. The "
+                       "cfg arm on the cpu_resize module is the only thing "
+                       "keeping previewCpuCanvasResize out of the volume "
+                       "build, so the emitted bindings carrying it is "
+                       "refused by name until slice C2's full "
+                       "VOLUME_EXPORTS check replaces it."),
             Probe("pins.decode-export-missing", _decode_drops_version,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),
@@ -11461,7 +11538,8 @@ GUARDS: tuple[Guard, ...] = (
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
                     "ocelli-volume v0.1.0\\nsome-future-decoder v1.0.0', "
-                    "0, 'ocelli-wasm v0.1.0\\nwgpu v30.0.1')\n"
+                    "0, 'ocelli-wasm v0.1.0\\nwgpu v30.0.1', 0, "
+                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
                 "the volume graph links crates outside the reviewed route: "
@@ -11475,25 +11553,67 @@ GUARDS: tuple[Guard, ...] = (
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
                     "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
-                    "wgpu v30.0.1')\n"
+                    "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
                 note="F-203. The volume walk is bounded by the render walk, "
                      "the pinned DECODE_ALLOWED set and ocelli-volume "
                      "itself, so a dependency added anywhere the volume "
-                     "build reaches turns the guard red."),
+                     "build reaches turns the guard red. The depth-1 walk "
+                     "argument is healthy here so the probe drives exactly "
+                     "the unpinned-crate refusal."),
             Probe(
-                "decode-graph.volume-graph-loss", None,
+                "decode-graph.volume-graph-indirect-crate", None,
                 python_snippet(
-                    "decode_graph_check.classify_volume_graph, loss",
+                    "decode_graph_check.classify_volume_graph, indirect volume crate",
                     "import sys\n"
                     "sys.path.insert(0, 'scripts')\n"
                     "import decode_graph_check as d\n"
-                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0', "
-                    "0, 'ocelli-wasm v0.1.0')\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-render v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-render v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0\\nwgpu v30.0.1')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
-                "the volume graph does not link",
+                "the volume build does not name ocelli-volume as a direct "
+                "dependency",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-render v0.1.0\\n"
+                    "ocelli-dicom v0.1.0\\nocelli-volume v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0\\nwgpu v30.0.1"
+                    "\\nocelli-render v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203 slice C1 review S2. The full tree still names "
+                     "ocelli-volume when the render graph links it through "
+                     "ocelli-render and ocelli-viewport, so only the "
+                     "depth-1 walk of the volume build sees a dropped "
+                     "`dep:ocelli-volume`: the direct edge is what the "
+                     "volume-worker feature adds, and this probe deletes "
+                     "it from that walk alone."),
+            Probe(
+                "decode-graph.volume-graph-direct-walk-unresolved", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, unresolved direct walk",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1', 1, '')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume build's direct walk did not resolve",
                 level=1,
                 control=python_snippet(
                     "decode_graph_check.classify_volume_graph, healthy",
@@ -11503,12 +11623,106 @@ GUARDS: tuple[Guard, ...] = (
                     "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
                     "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
                     "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
-                    "wgpu v30.0.1')\n"
+                    "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
                     "print('\\n'.join(bad))\n"
                     "sys.exit(1 if bad else 0)\n"),
-                note="F-203. A volume graph that lost the renderer, the "
-                     "parser or ocelli-volume is refused, which the "
-                     "catalogue names and this probe drives red."),
+                note="F-203 slice C1 review S2. A depth-1 walk that itself "
+                     "fails to resolve is refused by name, because an "
+                     "unreadable direct walk would otherwise assert "
+                     "nothing."),
+            Probe(
+                "decode-graph.volume-graph-loss-renderer", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, renderer loss",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-dicom v0.1.0\\nocelli-volume v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume graph does not link wgpu",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203, slice C1 review N3. One probe per loss, so "
+                     "deleting one refusal cannot leave its neighbours "
+                     "carrying it: this one loses wgpu alone and matches "
+                     "the wgpu refusal's full sentence."),
+            Probe(
+                "decode-graph.volume-graph-loss-parser", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, parser loss",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-volume v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0\\nwgpu v30.0.1', 0, "
+                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume graph does not link the parser",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203, slice C1 review N3. The parser loss alone, "
+                     "with wgpu and ocelli-volume still present so only "
+                     "the parser refusal fires."),
+            Probe(
+                "decode-graph.volume-graph-loss-volume-crate", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, volume crate loss",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0', 0, "
+                    "'ocelli-wasm v0.1.0\\nwgpu v30.0.1', 0, "
+                    "'ocelli-wasm v0.1.0\\nocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume graph does not link ocelli-volume",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1', 0, 'ocelli-wasm v0.1.0\\n"
+                    "ocelli-volume v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203, slice C1 review N3. The volume crate loss "
+                     "alone. The depth-1 walk still names it, so this "
+                     "probe drives exactly the full-tree refusal and the "
+                     "direct-edge probe beside it covers the walk's own."),
             Probe(
                 "decode-graph.decode-worker-unpinned-crate", None,
                 python_snippet(
@@ -11796,6 +12010,58 @@ GUARDS: tuple[Guard, ...] = (
                      "outside both routes, so it is refused at the "
                      "manifest. The mutated manifest is the tree's own with "
                      "one feature added, and the control is the tree's."),
+            Probe(
+                "decode-graph.extras-names-volume-worker", None,
+                python_snippet(
+                    "decode_graph_check.check_features, extras names volume-worker",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['extras'] = ['volume-worker']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "feature extras enables volume-worker from outside its route",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203 slice C1 review S1. The volume worker's feature "
+                     "re-links the codec and parser edges plus ocelli-volume "
+                     "from outside its route, so naming it is refused at the "
+                     "manifest in the nested-worker-feature probe's pattern."),
+            Probe(
+                "decode-graph.extras-names-mpeg2-worker", None,
+                python_snippet(
+                    "decode_graph_check.check_features, extras names mpeg2-worker",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['extras'] = ['mpeg2-worker']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "feature extras enables mpeg2-worker from outside its route",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-242's mpeg2-worker had the same gap from before the "
+                     "refused tuple carried every worker name: naming it "
+                     "implies video-worker and re-links the demuxer's edges "
+                     "from outside its route."),
             Probe(
                 "decode-graph.foreign-feature-codec-edge", None,
                 python_snippet(

@@ -281,9 +281,16 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
         # control carries it too. The tree has no volume record until the
         # coordinator's first --accept-volume after integration, so the
         # control writes its own measured record for the planted module,
-        # the way the mpeg2 plant above does.
+        # the way the mpeg2 plant above does. Slice C1 review S3: the
+        # check refuses the render-only previewCpuCanvasResize binding in
+        # the emitted bindings, so the control plants a d.ts and a glue
+        # file that carry none of it.
         box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm",
                   b"\x00" * 1000)
+        box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.d.ts",
+                  "export function ocelli_version(): string;\n")
+        box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js",
+                  "export function ocelli_version() {\n}\n")
         box.write("ci/wasm-volume-size.json",
                   '{"bytes": 1000, "tolerance": 0.05}\n')
     elif key == "python3 scripts/corpus_check.py":

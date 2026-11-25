@@ -255,8 +255,11 @@ ocelli-geom = { path = "../ocelli-geom", optional = true }
 # F-203. The volume assembly and reslice, volume-worker only: the module
 # constructs the `Volume` from parsed instances inside the worker, so
 # slice spacing comes from projected IPPs and Pixel Spacing is applied in
-# Rust only. The `volume-worker` feature above is its only named user,
-# and the render, video, mpeg2 and decode modules enable none of it.
+# Rust only. The `volume-worker` feature above is its only named user: no
+# other feature enables the edge. The crate itself is already in the
+# render graph, through `ocelli-render` and `ocelli-viewport`, so what
+# the volume route adds is only this direct edge from `ocelli-wasm`,
+# which `scripts/decode_graph_check.py` asserts with a depth-1 walk.
 ocelli-volume = { path = "../ocelli-volume", optional = true }
 # F-039. The first edge from this crate to the renderer. F-110 makes the edge
 # optional. The default build still takes it. `decode-worker` does not.
