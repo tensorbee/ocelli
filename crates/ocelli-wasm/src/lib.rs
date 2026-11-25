@@ -85,6 +85,20 @@ mod session;
 #[cfg(feature = "render-worker")]
 pub use session::{FrameMeta, MAX_BULK_BYTES, Session, SessionError};
 
+// F-203 slice C2a fix round 2, review D2 and S4. The codec helpers both the
+// decode worker's remote route and the volume worker's construct route
+// share, so native and encapsulated Pixel Data are read through the one
+// codec edge and pixel reading exists once. The `decode-worker` build
+// compiles it with `remote`, which uses it unconditionally. The
+// `volume-worker` build compiles it beside `volume`'s own gating, so the
+// host lib build of the volume module, which compiles neither, links no
+// dead helpers.
+#[cfg(any(
+    feature = "decode-worker",
+    all(feature = "volume-worker", any(test, target_arch = "wasm32"))
+))]
+mod decode_support;
+
 // F-202. The staged remote decode route. Pure Rust, host-testable without
 // the wasm exports, exactly like the video module's state machine.
 #[cfg(feature = "decode-worker")]

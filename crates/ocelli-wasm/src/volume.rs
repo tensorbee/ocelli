@@ -27,10 +27,12 @@
 //! formula. Pixels never leave the worker: bytes go in through the bulk
 //! channel, and no export returns pixel bytes.
 //!
-//! The decode reads native Pixel Data only in this slice: an encapsulated
-//! Pixel Data refuses [`VolumeRefusal::Encapsulated`] by name. The registry
-//! decode path lands with the corpus-backed decode fixtures, and the
-//! refusal is named so the limit is visible and never a silent wrong value.
+//! The decode reads every Pixel Data through the one codec edge in
+//! [`crate::decode_support`]: native containers through the registry's
+//! `RawDecoder`, chosen per dispatch path, and encapsulated frames through
+//! `Registry::decode`. A transfer syntax the registry does not register
+//! refuses [`VolumeRefusal::UnsupportedSyntax`] by name, so the limit is
+//! visible and never a silent wrong value.
 //!
 //! Refusals keep the last plane. Every construct refusal is answered by
 //! name in a status reply (the message layer is slice D) and lands a
@@ -38,7 +40,9 @@
 
 use std::cell::RefCell;
 
-use ocelli_cache::{KIND_REFUSED, KIND_RELEASED, RingEvent};
+use crate::decode_support;
+use ocelli_cache::{KIND_EVICTED, KIND_REFUSED, KIND_RELEASED, RingEvent};
+use ocelli_codec::{Capability, FrameDesc, FrameDescInput, PixelDataVr, Registry};
 use ocelli_core::Stored;
 use ocelli_dicom::{
     DicomwebSource, DispatchPath, MetadataSet, MetadataValue, ParsedDicom, SourceBatch,
@@ -71,8 +75,6 @@ use wasm_bindgen::prelude::wasm_bindgen;
 /// runs. The pin test holds the measured figure.
 pub const VOLUME_RESIDENCY_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Pixel Data, the one element the metadata projection keeps out.
-const PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 /// Modality LUT Sequence, PS3.3 C.11.1. Its presence refuses the series.
 const MODALITY_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
 /// Number of Frames, PS3.3 C.7.6.6. Above one the source is multiframe.
@@ -97,8 +99,10 @@ pub enum VolumeRefusal {
     Multiframe,
     /// Image pixel attributes this route cannot resolve.
     Attribute,
-    /// An encapsulated Pixel Data, which this slice's decode does not read.
-    Encapsulated,
+    /// A Pixel Data whose transfer syntax the registry does not register,
+    /// PS3.5 8.2 and PS3.6 Table A-1. A video stream syntax is one of
+    /// these: no frame of a video decodes alone.
+    UnsupportedSyntax,
     /// A slice failed to decode, convert or place.
     Decode,
     /// Every named [`VolumeError`] the crate refuses, with its own code.
@@ -111,7 +115,9 @@ impl VolumeRefusal {
     /// Code 1 was `RepeatedIndex`, retired when a stage of an index a
     /// series already holds became a replacement of that slot instead of a
     /// refusal. The later codes keep their numbers, so the page's event
-    /// vocabulary never shifts underneath a released page.
+    /// vocabulary never shifts underneath a released page. Code 6 was
+    /// `Encapsulated`, whose name widened to `UnsupportedSyntax` when the
+    /// decode grew the registry edge, and the number stayed.
     #[must_use]
     pub const fn code(self) -> u32 {
         match self {
@@ -119,7 +125,7 @@ impl VolumeRefusal {
             Self::Parse => 3,
             Self::Multiframe => 4,
             Self::Attribute => 5,
-            Self::Encapsulated => 6,
+            Self::UnsupportedSyntax => 6,
             Self::Decode => 7,
             Self::Volume(error) => match error {
                 VolumeError::TooFewSlices => 8,
@@ -184,6 +190,11 @@ struct Residency {
     /// The viewports holding this residency, one entry per viewport, so a
     /// second construct from the same viewport does not count twice.
     holds: Vec<u32>,
+    /// The assembled volume's byte size, the summed residency budget's
+    /// unit, read from the store's own allocation length.
+    bytes: u64,
+    /// The last-use stamp the least-recently-used eviction orders by.
+    last_used: u64,
 }
 
 /// The outstanding bulk slot. The ticket, not the address, is the
@@ -203,6 +214,15 @@ struct VolumeWorker {
     ring: EventRing,
     next_ticket: u32,
     next_residency_id: u32,
+    /// The summed residency budget eviction enforces, in bytes. The
+    /// production value is [`VOLUME_RESIDENCY_BYTES`], and the per-series
+    /// `ResidencyExceeded` check reads the same field, so the size refusal
+    /// and the eviction agree on what fits. A native test has no fixture
+    /// large enough to move tiny volumes near 256 MiB, so the eviction
+    /// tests shrink the field through `set_residency_budget`.
+    residency_budget: u64,
+    /// The next last-use stamp the least-recently-used eviction orders by.
+    next_use: u64,
     #[cfg(not(target_arch = "wasm32"))]
     next_address: u32,
 }
@@ -216,9 +236,29 @@ impl VolumeWorker {
             ring: EventRing::new(),
             next_ticket: 1,
             next_residency_id: 1,
+            residency_budget: VOLUME_RESIDENCY_BYTES,
+            next_use: 0,
             #[cfg(not(target_arch = "wasm32"))]
             next_address: 1,
         }
+    }
+
+    /// Point the residency budget at a test value. The production value is
+    /// the named constant the construct export reads; this seam exists so
+    /// the eviction tests can exceed the summed bytes with tiny fixtures.
+    #[cfg(test)]
+    fn set_residency_budget(&mut self, budget: u64) {
+        self.residency_budget = budget;
+    }
+
+    /// Advance and return the last-use stamp counter, never through 0.
+    fn next_use_stamp(&mut self) -> u64 {
+        self.next_use = if self.next_use == u64::MAX {
+            1
+        } else {
+            self.next_use + 1
+        };
+        self.next_use
     }
 
     fn fresh_ticket(&mut self) -> u32 {
@@ -361,11 +401,16 @@ impl VolumeWorker {
     /// resident beside the volume and the same indices can be staged
     /// again after a release or an eviction.
     fn construct(&mut self, series: u32, viewport: u32) -> Result<u32, VolumeRefusal> {
+        // A construct is a use of the series' residency, whichever path
+        // answers, so the stamp is drawn once here and the eviction reads
+        // it least-recently-used first.
+        let stamp = self.next_use_stamp();
         if let Some(residency) = self
             .residencies
             .iter_mut()
             .find(|residency| residency.series == series)
         {
+            residency.last_used = stamp;
             if !residency.holds.contains(&viewport) {
                 residency.holds.push(viewport);
             }
@@ -383,14 +428,27 @@ impl VolumeWorker {
             return Err(VolumeRefusal::NotStaged);
         };
         // Pass 1, headers only, one instance at a time: parse, project,
-        // refuse a multiframe source, refuse an encapsulated Pixel Data
-        // this slice's decode does not read, and extract the plane record.
-        // No samples exist yet, so no decode has run.
+        // refuse a multiframe source, refuse a syntax the registry does
+        // not register, and extract the plane record. No samples exist
+        // yet, so no decode has run.
         let mut records = Vec::new();
+        let mut registry: Option<Registry> = None;
         for (_, body) in &staged.instances {
             let parsed = parse_body(body)?;
             if parsed.transfer_syntax().dispatch_path() == DispatchPath::Encapsulated {
-                return Err(VolumeRefusal::Encapsulated);
+                // The coordinator ruling on D2: volume_construct decodes
+                // compressed transfer syntaxes, parsing and decoding as the
+                // plan says. The registry is built once per construct, and
+                // only when an encapsulated instance needs it, and a
+                // syntax it does not register refuses by name before any
+                // decode.
+                if registry.is_none() {
+                    registry = Some(decode_support::build_registry().map_err(map_codec_support)?);
+                }
+                let built = registry.as_ref().ok_or(VolumeRefusal::Decode)?;
+                if built.capability(parsed.transfer_syntax().uid()) != Capability::Available {
+                    return Err(VolumeRefusal::UnsupportedSyntax);
+                }
             }
             let metadata = project_metadata(&parsed).map_err(|_| VolumeRefusal::Attribute)?;
             refuse_multiframe(&metadata)?;
@@ -398,13 +456,16 @@ impl VolumeWorker {
         }
         // The header-computed size check runs here, over the plane-only
         // records, and refuses ResidencyExceeded before any decode runs.
+        // It reads the same budget field eviction enforces, so the size
+        // refusal and the eviction agree on what fits.
         let candidate =
-            group_planes(records, VOLUME_RESIDENCY_BYTES).map_err(VolumeRefusal::Volume)?;
+            group_planes(records, self.residency_budget).map_err(VolumeRefusal::Volume)?;
         let mut volume =
             Volume::assemble_planes(candidate.clone()).map_err(VolumeRefusal::Volume)?;
         // Pass 2, one slice at a time in the public order: parse again for
-        // the Pixel Data, read the native containers, unpack through the
-        // library's one reader, convert to the volume's kind, and place.
+        // the Pixel Data, decode the frame through the one codec edge,
+        // native or encapsulated, unpack through the library's one reader,
+        // convert to the volume's kind, and place.
         for (sorted, arrival) in volume.order.clone().into_iter().enumerate() {
             let body = staged
                 .instances
@@ -412,12 +473,12 @@ impl VolumeWorker {
                 .map(|entry| &entry.1)
                 .ok_or(VolumeRefusal::Decode)?;
             let parsed = parse_body(body)?;
-            let containers = pixel_containers(&parsed)?;
             let description = candidate
                 .records
                 .get(arrival)
                 .map(|record| record.description)
                 .ok_or(VolumeRefusal::Decode)?;
+            let containers = decode_slice_frame(&parsed, &description, registry.as_ref())?;
             let count = description
                 .sample_count()
                 .map_err(|_| VolumeRefusal::Attribute)?;
@@ -429,6 +490,14 @@ impl VolumeWorker {
             let index = u32::try_from(sorted).map_err(|_| VolumeRefusal::Decode)?;
             volume.place(index, &bytes).map_err(VolumeRefusal::Volume)?;
         }
+        let bytes = u64::try_from(volume.data.len()).map_err(|_| VolumeRefusal::Decode)?;
+        // The plan's residency ruling: resident volumes evict
+        // least-recently-used under the summed budget. Eviction runs only
+        // here, on a successful construct after the last slice is placed,
+        // so a construct refusal still leaves the resident state untouched
+        // and the decode never pays for a volume that a later refusal
+        // would strand.
+        self.evict_for(bytes);
         let id = u64::from(self.next_residency_id);
         self.next_residency_id = next_nonzero(self.next_residency_id);
         // The plan's ownership ruling: the series' staged slots drop after
@@ -440,6 +509,8 @@ impl VolumeWorker {
             id,
             volume,
             holds: vec![viewport],
+            bytes,
+            last_used: stamp,
         });
         Ok(u32::try_from(id).unwrap_or(0))
     }
@@ -523,6 +594,60 @@ impl VolumeWorker {
         self.ring.push_with_seq(|seq| RingEvent {
             kind: KIND_RELEASED,
             viewport,
+            seq,
+            payload,
+        });
+    }
+
+    /// Make room for `needed` bytes among the residencies, evicting the
+    /// least recently used first until the summed residency bytes plus
+    /// `needed` fit the budget.
+    ///
+    /// Each eviction drops the residency however many viewports hold it,
+    /// because the plan's residency ruling names no hold exemption, and
+    /// lands an evicted event on the ring carrying the residency id at
+    /// payload bytes 0..8. The evicted cell re-stages and re-constructs on
+    /// its next plane request. The loop always ends in room: the caller's
+    /// own series already passed the per-series `ResidencyExceeded` check
+    /// against this same budget, so an empty residency table fits it.
+    fn evict_for(&mut self, needed: u64) {
+        loop {
+            let resident = self.residencies.iter().fold(0_u64, |total, residency| {
+                total.saturating_add(residency.bytes)
+            });
+            if resident.saturating_add(needed) <= self.residency_budget {
+                return;
+            }
+            let Some(position) = self
+                .residencies
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, residency)| residency.last_used)
+                .map(|(position, _)| position)
+            else {
+                return;
+            };
+            let Some(residency) = self.residencies.get(position) else {
+                return;
+            };
+            let id = residency.id;
+            self.residencies.remove(position);
+            self.push_evicted(id);
+        }
+    }
+
+    /// An eviction lands an evicted event on the ring, with the residency
+    /// id at 0..8. The event belongs to no viewport, so the viewport field
+    /// carries `u32::MAX`, the cache event's own rule: zero is a valid
+    /// viewport id.
+    fn push_evicted(&mut self, id: u64) {
+        let mut payload = [0_u8; 32];
+        if let Some(slot) = payload.get_mut(0..8) {
+            slot.copy_from_slice(&id.to_le_bytes());
+        }
+        self.ring.push_with_seq(|seq| RingEvent {
+            kind: KIND_EVICTED,
+            viewport: u32::MAX,
             seq,
             payload,
         });
@@ -787,36 +912,105 @@ fn plane_record(metadata: &MetadataSet) -> Result<PlaneRecord, VolumeRefusal> {
     })
 }
 
-/// One frame's stored containers as canonical little-endian bytes, PS3.5
-/// 8.1.1 and 8.1.2. OB holds one byte per sample as stored, OW holds
-/// 16-bit words the parser has already byte-swapped into host order, so
-/// serializing each word little-endian gives the canonical containers the
-/// unpack reader reads.
-fn pixel_containers(parsed: &ParsedDicom) -> Result<Vec<u8>, VolumeRefusal> {
+/// Map the shared codec helpers' refusals onto this route's vocabulary.
+fn map_codec_support(error: decode_support::SharedCodecError) -> VolumeRefusal {
+    match error {
+        decode_support::SharedCodecError::Attribute => VolumeRefusal::Attribute,
+        decode_support::SharedCodecError::Decode | decode_support::SharedCodecError::TooLarge => {
+            VolumeRefusal::Decode
+        }
+    }
+}
+
+/// One codec frame description out of the stored pixel description the
+/// headers produced and the Pixel Data VR the parse kept, PS3.5 8.2.
+fn frame_desc(
+    description: &StoredPixelDescription,
+    pixel_vr: VR,
+) -> Result<FrameDesc, VolumeRefusal> {
+    let pixel_data_vr = match pixel_vr {
+        VR::OB => PixelDataVr::Ob,
+        VR::OW => PixelDataVr::Ow,
+        _ => return Err(VolumeRefusal::Attribute),
+    };
+    let representation = match description.bits.pixel_representation() {
+        PixelRepresentation::Unsigned => ocelli_codec::PixelRepresentation::Unsigned,
+        PixelRepresentation::Signed => ocelli_codec::PixelRepresentation::Signed,
+    };
+    FrameDesc::new(FrameDescInput {
+        rows: u16::try_from(description.dimensions.rows()).map_err(|_| VolumeRefusal::Attribute)?,
+        columns: u16::try_from(description.dimensions.columns())
+            .map_err(|_| VolumeRefusal::Attribute)?,
+        samples_per_pixel: u16::from(description.layout.samples_per_pixel()),
+        bits_allocated: u16::from(description.bits.bits_allocated()),
+        bits_stored: u16::from(description.bits.bits_stored()),
+        high_bit: u16::from(description.bits.high_bit()),
+        pixel_representation: representation,
+        photometric_interpretation: decode_support::photometric_name(
+            description.layout.photometric_interpretation(),
+        )
+        .to_owned(),
+        pixel_data_vr,
+    })
+    .map_err(|_| VolumeRefusal::Attribute)
+}
+
+/// Decode one slice's frame into canonical little-endian containers
+/// through the one codec edge the remote route also uses.
+///
+/// Every registry and native decoder emits canonical LE containers, so the
+/// unpack reader always reads little-endian, the rule `remote.rs` states.
+/// A native slice re-serializes the parsed value into the syntax's own
+/// word order through `decode_support::cache_native_words` and reads it
+/// through the registry's `RawDecoder`, which resolves an 8-bit OW pair's
+/// ordering, so Explicit VR Big Endian behaves as the remote route does.
+/// An encapsulated slice decodes its one frame through `Registry::decode`
+/// with the frame description the headers describe.
+fn decode_slice_frame(
+    parsed: &ParsedDicom,
+    description: &StoredPixelDescription,
+    registry: Option<&Registry>,
+) -> Result<Vec<u8>, VolumeRefusal> {
     let element = parsed
         .object()
-        .get(PIXEL_DATA)
+        .get(decode_support::PIXEL_DATA)
         .ok_or(VolumeRefusal::Attribute)?;
-    match element.vr() {
-        VR::OB => element
-            .value()
-            .to_bytes()
-            .map(|bytes| bytes.to_vec())
-            .map_err(|_| VolumeRefusal::Decode),
-        VR::OW => {
-            let words = element
-                .value()
-                .to_multi_int::<u16>()
+    let desc = frame_desc(description, element.vr())?;
+    match parsed.transfer_syntax().dispatch_path() {
+        DispatchPath::Encapsulated => {
+            let registry = registry.ok_or(VolumeRefusal::Decode)?;
+            let uid = parsed.transfer_syntax().uid();
+            let encoded = decode_support::cache_encoded_frames(parsed, 1)
+                .map_err(map_codec_support)?
+                .ok_or(VolumeRefusal::Decode)?;
+            let range = encoded.ranges.first().ok_or(VolumeRefusal::Decode)?;
+            let encoded = encoded
+                .bytes
+                .get(range.clone())
+                .ok_or(VolumeRefusal::Decode)?;
+            let mut frame = vec![0_u8; desc.output_len()];
+            registry
+                .decode(uid, encoded, &desc, &mut frame)
                 .map_err(|_| VolumeRefusal::Decode)?;
-            let mut out = Vec::new();
-            out.try_reserve(words.len() * 2)
-                .map_err(|_| VolumeRefusal::Decode)?;
-            for word in words {
-                out.extend_from_slice(&word.to_le_bytes());
-            }
-            Ok(out)
+            Ok(frame)
         }
-        _ => Err(VolumeRefusal::Attribute),
+        path => {
+            let decoder = decode_support::native_decoder(path).map_err(map_codec_support)?;
+            let native = decode_support::cache_native_words(
+                parsed,
+                decode_support::byte_order_for(path),
+                usize::try_from(VOLUME_RESIDENCY_BYTES).unwrap_or(usize::MAX),
+            )
+            .map_err(map_codec_support)?;
+            let index = decoder
+                .index_native_value(&native, 1, &desc)
+                .map_err(|_| VolumeRefusal::Decode)?;
+            let mut frame = vec![0_u8; desc.output_len()];
+            index
+                .decode_frame(0, &mut frame)
+                .map_err(|_| VolumeRefusal::Decode)?;
+            Ok(frame)
+        }
     }
 }
 
@@ -967,7 +1161,11 @@ mod tests {
     const FRAME_OF_REFERENCE: &str = "2.25.203";
     const CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
     const EXPLICIT_LE: &str = "1.2.840.10008.1.2.1";
+    const EXPLICIT_BE: &str = "1.2.840.10008.1.2.2";
     const RLE: &str = "1.2.840.10008.1.2.5";
+    /// MPEG-2 Main Profile / Main Level, PS3.6 Table A-1. A stream syntax
+    /// the registry does not register.
+    const MPEG2: &str = "1.2.840.10008.1.2.4.100";
     const BOUNDARY: &str = "ocelli-f203-volume";
     /// Rows 2 by Columns 3, one 8-bit sample per pixel, PS3.3 C.7.6.2.
     const PIXELS: usize = 6;
@@ -1003,6 +1201,38 @@ mod tests {
 
     fn us(group: u16, element: u16, value: u16) -> Vec<u8> {
         el(group, element, "US", &value.to_le_bytes())
+    }
+
+    /// Big-endian forms of the fixture writers, for the retired Explicit
+    /// VR Big Endian data set, PS3.5 7.1: tags, lengths and US values
+    /// encode big-endian while text values stay byte strings.
+    fn el_be(group: u16, element: u16, vr: &str, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(group.to_be_bytes());
+        out.extend(element.to_be_bytes());
+        out.extend(vr.as_bytes());
+        if ["OB", "OW", "SQ"].contains(&vr) {
+            out.extend([0, 0]);
+            let len = u32::try_from(value.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+            out.extend(len.to_be_bytes());
+        } else {
+            let len = u16::try_from(value.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+            out.extend(len.to_be_bytes());
+        }
+        out.extend(value);
+        out
+    }
+
+    fn text_be(group: u16, element: u16, vr: &str, value: &str) -> Vec<u8> {
+        let mut bytes = value.as_bytes().to_vec();
+        if !bytes.len().is_multiple_of(2) {
+            bytes.push(if vr == "UI" { 0 } else { b' ' });
+        }
+        el_be(group, element, vr, &bytes)
+    }
+
+    fn us_be(group: u16, element: u16, value: u16) -> Vec<u8> {
+        el_be(group, element, "US", &value.to_be_bytes())
     }
 
     /// One multipart WADO-RS instance body carrying one Part 10 part,
@@ -1099,6 +1329,33 @@ mod tests {
                 .to_le_bytes(),
         ));
         file.extend(meta);
+        // The data set follows its transfer syntax's byte order, PS3.5
+        // 7.1: the retired Explicit VR Big Endian encodes every tag,
+        // length and US value big-endian, while text values stay byte
+        // strings. File Meta Information stays little-endian, PS3.10 7.1,
+        // which the block above already wrote.
+        let be = spec.syntax == EXPLICIT_BE;
+        let el = |group: u16, element: u16, vr: &str, value: &[u8]| {
+            if be {
+                el_be(group, element, vr, value)
+            } else {
+                el(group, element, vr, value)
+            }
+        };
+        let text = |group: u16, element: u16, vr: &str, value: &str| {
+            if be {
+                text_be(group, element, vr, value)
+            } else {
+                text(group, element, vr, value)
+            }
+        };
+        let us = |group: u16, element: u16, value: u16| {
+            if be {
+                us_be(group, element, value)
+            } else {
+                us(group, element, value)
+            }
+        };
         file.extend(text(0x0008, 0x0016, "UI", CT_IMAGE_STORAGE));
         file.extend(text(0x0008, 0x0018, "UI", &instance_uid));
         file.extend(text(0x0020, 0x0032, "DS", &ipp_text));
@@ -1159,6 +1416,22 @@ mod tests {
         out.extend(0xFFFE_u16.to_le_bytes());
         out.extend(0xE0DD_u16.to_le_bytes());
         out.extend(0_u32.to_le_bytes());
+        out
+    }
+
+    /// One RLE Lossless fragment, PS3.5 Annex G: the 64-byte header of the
+    /// little-endian segment count followed by fifteen little-endian
+    /// segment offsets, then the segments. One segment starts at the
+    /// header's end, offset 64, and the fourteen unused offsets are 0 as
+    /// Annex G's unused-entry rule reads.
+    fn rle_fragment(segment: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(1_u32.to_le_bytes());
+        out.extend(64_u32.to_le_bytes());
+        for _ in 1..15 {
+            out.extend(0_u32.to_le_bytes());
+        }
+        out.extend_from_slice(segment);
         out
     }
 
@@ -2000,30 +2273,323 @@ mod tests {
     }
 
     #[test]
-    fn an_encapsulated_pixel_data_refuses_by_name() {
-        // The decode reads native Pixel Data only in this slice, so an
-        // encapsulated Pixel Data, PS3.5 8.2, refuses by name during the
-        // header pass instead of decoding or drawing a wrong value.
+    fn an_rle_lossless_series_decodes_its_hand_computed_voxels() {
+        // D2, the coordinator ruling: volume_construct decodes compressed
+        // transfer syntaxes through the registry, so an RLE Lossless
+        // series, PS3.5 Annex G, decodes instead of refusing. Each
+        // fragment is one RLE segment hand-computed against Annex G's
+        // control bytes, where a control of 0 to 127 copies that many
+        // literals plus one and 129 to 255 repeats 257 minus the control.
+        //
+        // Slice 0's segment [255, 10, 0, 11, 2, 13, 14, 15] walks two rows
+        // of three columns. Control 255 repeats 257 - 255 = 2 times the
+        // value 10, so row 0 starts 10, 10. Control 0 copies 1 literal,
+        // 11, so row 0 is 10, 10, 11. Control 2 copies 3 literals,
+        // 13, 14, 15, so row 1 is 13, 14, 15 and the frame is
+        // 10, 10, 11, 13, 14, 15.
+        //
+        // Slice 1's segment [2, 20, 21, 22, 255, 23, 0, 24] is the literal
+        // run 20, 21, 22 for row 0, then the repeat 2 of 23 and the
+        // literal 24, so row 1 is 23, 23, 24 and the frame is
+        // 20, 21, 22, 23, 23, 24.
+        reset();
+        stage_slice(
+            16,
+            0,
+            &SliceSpec {
+                ipp: [0.0, 0.0, 0.0],
+                pixel: rle_fragment(&[255, 10, 0, 11, 2, 13, 14, 15]),
+                syntax: RLE,
+                encapsulated_pixel: true,
+                ..SliceSpec::default()
+            },
+        );
+        stage_slice(
+            16,
+            1,
+            &SliceSpec {
+                instance: 1,
+                ipp: [0.0, 0.0, 10.0],
+                pixel: rle_fragment(&[2, 20, 21, 22, 255, 23, 0, 24]),
+                syntax: RLE,
+                encapsulated_pixel: true,
+                ..SliceSpec::default()
+            },
+        );
+        assert_ne!(volume_construct(16, 1), 0, "the RLE series decodes");
+        assert_eq!(
+            residency_slice(16, 0),
+            Some(vec![10, 10, 11, 13, 14, 15]),
+            "slice 0's hand-computed voxels"
+        );
+        assert_eq!(
+            residency_slice(16, 1),
+            Some(vec![20, 21, 22, 23, 23, 24]),
+            "slice 1's hand-computed voxels"
+        );
+        assert!(drained_events().is_empty());
+    }
+
+    #[test]
+    fn eight_bit_ow_under_explicit_big_endian_decodes_hand_computed_voxels() {
+        // S4: native slices read through the registry's `RawDecoder`, the
+        // same reader the remote route uses, so the pair ordering of
+        // 8-bit cells in OW under Explicit VR Big Endian is the codec
+        // frame index's answer and not a second reader's. PS3.5 8.1.1 and
+        // 8.2: the 16-bit words follow the transfer syntax's byte order,
+        // so the word holding the adjacent samples s and s + 1 stores the
+        // high byte first, which exchanges each pair, and a Value whose
+        // sample bytes are odd in count pads to the even word with one
+        // trailing 0x00 that fills the last word's first byte. One row of
+        // three columns makes each frame three sample bytes, one padded
+        // word. The canonical samples are 10, 11, 12 on slice 0 and
+        // 20, 21, 22 on slice 1, so the Value's physical bytes are
+        // 11, 10, 0, 12 and 21, 20, 0, 22, and the decoded voxels come
+        // back in the canonical order, the pad dropped with the word.
+        reset();
+        for instance in 0..2_u32 {
+            let pixel = if instance == 0 {
+                vec![11, 10, 0, 12]
+            } else {
+                vec![21, 20, 0, 22]
+            };
+            stage_slice(
+                18,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel,
+                    rows: 1,
+                    columns: 3,
+                    pixel_vr: "OW",
+                    syntax: EXPLICIT_BE,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(18, 1), 0, "the big-endian series decodes");
+        assert_eq!(
+            residency_slice(18, 0),
+            Some(vec![10, 11, 12]),
+            "slice 0's canonical sample order"
+        );
+        assert_eq!(
+            residency_slice(18, 1),
+            Some(vec![20, 21, 22]),
+            "slice 1's canonical sample order"
+        );
+        assert!(drained_events().is_empty());
+    }
+
+    #[test]
+    fn a_third_series_exceeding_the_summed_budget_evicts_the_least_recently_used() {
+        // S3, the plan's residency ruling at F-203-design.md 640-641 and
+        // the ownership row at 1065: resident volumes evict
+        // least-recently-used under the summed VOLUME_RESIDENCY_BYTES, and
+        // eviction lands an evicted event on the ring. Three 12-byte
+        // series against a 30-byte budget: two fit, the third exceeds the
+        // sum and evicts series 21, the least recently used of the two
+        // residents. The budget is shrunk through the test seam; the rule
+        // it exercises is the constant's own in production.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for series in [21_u32, 22, 23] {
+            for instance in 0..2_u32 {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+        }
+        let first = volume_construct(21, 1);
+        assert_ne!(first, 0);
+        let second = volume_construct(22, 1);
+        assert_ne!(second, 0);
+        let first_id = residency_holds(21).0;
+        assert!(drained_events().is_empty(), "no events before the pressure");
+        let third = volume_construct(23, 1);
+        assert_ne!(third, 0, "the third series fits after the eviction");
+        assert_eq!(
+            residency_holds(21),
+            (0, Vec::new()),
+            "the least recently used residency was evicted"
+        );
+        assert_ne!(residency_holds(22).0, 0, "the newer residency stays");
+        let events = drained_events();
+        assert_eq!(events.len(), 1, "one evicted event");
+        assert_eq!(event(&events, 0).0, KIND_EVICTED, "the evicted kind");
+        assert_eq!(
+            event(&events, 0).1,
+            u32::MAX,
+            "an eviction belongs to no viewport, the cache event's rule"
+        );
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            first_id.to_le_bytes(),
+            "the evicted residency id"
+        );
+        // The size refusal reads the same shrunk budget field: a series
+        // whose header-computed size exceeds it refuses ResidencyExceeded
+        // from the headers before any decode, exactly as the 256 MiB
+        // constant refuses in production.
+        for instance in 0..2_u32 {
+            stage_slice(
+                24,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    rows: u16::MAX,
+                    columns: u16::MAX,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(24, 1), 0, "over the shrunk budget");
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 22, "ResidencyExceeded");
+        // The refusal keeps the resident state untouched: the two residents
+        // stay, and the refused series' staged set stays for the retry.
+        assert_eq!(
+            with_worker(|worker| worker.residencies.len()).unwrap_or(0),
+            2
+        );
+        assert_ne!(residency_holds(22).0, 0);
+        assert_ne!(residency_holds(23).0, 0);
+        assert_eq!(staged_count(24), Some(2));
+    }
+
+    #[test]
+    fn a_held_volume_is_still_evicted_on_pressure() {
+        // S3: the plan's residency ruling names no hold exemption from
+        // eviction. Reference counting governs release, and resident
+        // volumes evict least-recently-used, so a volume a viewport still
+        // holds evicts under pressure and the evicted cell re-stages and
+        // re-constructs on its next plane request.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for series in [31_u32, 32, 33] {
+            for instance in 0..2_u32 {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+        }
+        let first = volume_construct(31, 1);
+        assert_ne!(first, 0);
+        let second = volume_construct(32, 2);
+        assert_ne!(second, 0);
+        assert_eq!(residency_holds(31).1, vec![1], "viewport 1 still holds 31");
+        let first_id = residency_holds(31).0;
+        let third = volume_construct(33, 3);
+        assert_ne!(third, 0);
+        assert_eq!(
+            residency_holds(31),
+            (0, Vec::new()),
+            "the held residency was evicted under pressure"
+        );
+        assert_eq!(volume_release(31, 1), 0, "nothing is left to release");
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event(&events, 0).0, KIND_EVICTED);
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            first_id.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn an_adopt_refreshes_the_recency_the_eviction_reads() {
+        // S3: a construct for a resident series is a use of that residency,
+        // so the adopt refreshes its recency and the next pressure evicts
+        // the other resident, not the adopted one.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for series in [41_u32, 42, 43] {
+            for instance in 0..2_u32 {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+        }
+        let first = volume_construct(41, 1);
+        assert_ne!(first, 0);
+        let second = volume_construct(42, 1);
+        assert_ne!(second, 0);
+        // The adopt from viewport 2 makes 41 the most recently used.
+        assert_eq!(volume_construct(41, 2), first);
+        assert_eq!(residency_holds(41).1, vec![1, 2]);
+        let third = volume_construct(43, 3);
+        assert_ne!(third, 0);
+        assert_ne!(residency_holds(41).0, 0, "the adopted residency stays");
+        assert_eq!(
+            residency_holds(42),
+            (0, Vec::new()),
+            "the unrefreshed residency was evicted"
+        );
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event(&events, 0).0, KIND_EVICTED);
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            u64::from(second).to_le_bytes(),
+            "the evicted residency id is the second series'"
+        );
+    }
+
+    #[test]
+    fn a_syntax_the_registry_does_not_register_refuses_by_name() {
+        // D2, the named refusal: the registry registers the image syntaxes
+        // only, so an encapsulated Pixel Data whose transfer syntax it
+        // does not register refuses by name during the header pass
+        // instead of decoding or drawing a wrong value. MPEG-2 MP@ML,
+        // PS3.6 Table A-1, is a stream syntax no frame decoder covers,
+        // PS3.5 8.2. The refusal keeps the staged set, so the retry AC16
+        // asks for can construct it unchanged.
         reset();
         for instance in 0..2_u32 {
             stage_slice(
-                15,
+                17,
                 instance,
                 &SliceSpec {
                     instance,
                     ipp: [0.0, 0.0, f64::from(instance) * 10.0],
                     pixel: vec![20, 21, 22, 23, 24, 25],
-                    syntax: RLE,
+                    syntax: MPEG2,
                     encapsulated_pixel: true,
                     ..SliceSpec::default()
                 },
             );
         }
-        assert_eq!(volume_construct(15, 1), 0);
+        assert_eq!(volume_construct(17, 1), 0);
         let events = drained_events();
         assert_eq!(events.len(), 1);
-        assert_eq!(refusal_code(&events, 0), 6, "Encapsulated");
+        assert_eq!(refusal_code(&events, 0), 6, "UnsupportedSyntax");
         assert!(with_worker(|worker| worker.residencies.is_empty()).unwrap_or(false));
+        assert_eq!(
+            staged_count(17),
+            Some(2),
+            "the refusal keeps the staged set"
+        );
     }
 
     #[test]
