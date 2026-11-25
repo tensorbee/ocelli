@@ -510,17 +510,21 @@ class WasmPaths(unittest.TestCase):
         self.decode_budget = self.budget.parent / "wasm-decode-size.json"
         self.video_budget = self.budget.parent / "wasm-video-size.json"
         self.mpeg2_budget = self.budget.parent / "wasm-mpeg2-size.json"
+        self.volume_budget = self.budget.parent / "wasm-volume-size.json"
         for record in (self.decode_budget, self.video_budget,
-                       self.mpeg2_budget):
+                       self.mpeg2_budget, self.volume_budget):
             record.write_text('{"bytes": 10000, "tolerance": 0.05}\n')
         self.plant(b"\0asm", "pkg-decode", "ocelli_wasm.d.ts")
         self.plant(b"\0asm", "pkg-video", "ocelli_wasm.d.ts")
         self.plant(b"\0asm", "pkg-mpeg2", "ocelli_wasm.d.ts")
+        self.plant(b"\0asm", "pkg-volume", "ocelli_wasm.d.ts")
         # S48 review S4. pkg-video and pkg-mpeg2 are shipped modules, so a
         # present directory must carry its .wasm. The fixture builds both,
-        # beside the d.ts files the export checks read.
+        # beside the d.ts files the export checks read. F-203's pkg-volume
+        # joins the same presence rule, so the fixture builds it too.
         self.plant(b"\0asm", "pkg-video")
         self.plant(b"\0asm", "pkg-mpeg2")
+        self.plant(b"\0asm", "pkg-volume")
 
     def scan(self):
         with mock.patch.object(pin_and_size_check, "_wasm_sysroot_src", return_value=None):
@@ -546,9 +550,9 @@ class WasmPaths(unittest.TestCase):
             # F-241's check_size keeps judging the decode and video records
             # on a clean accept, and F-242's keeps judging the mpeg2 record
             # the same way, so this path-scoped helper supplies all of
-            # those unrelated surfaces: a decode, a video and an mpeg2
-            # record, present bindings in all three packages and export
-            # constants emptied so the checks cannot read real d.ts
+            # those unrelated surfaces: a decode, a video, an mpeg2 and a
+            # volume record, present bindings in all four packages and
+            # export constants emptied so the checks cannot read real d.ts
             # content. The production decode, video and mpeg2 size and
             # export checks keep their own separate tests and are never
             # weakened here.
@@ -560,6 +564,8 @@ class WasmPaths(unittest.TestCase):
             stack.enter_context(mock.patch.object(pin_and_size_check, "MPEG2_PKG", self.wasm / "pkg-mpeg2"))
             stack.enter_context(mock.patch.object(pin_and_size_check, "MPEG2_BUDGET", self.mpeg2_budget))
             stack.enter_context(mock.patch.object(pin_and_size_check, "MPEG2_EXPORTS", ()))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "VOLUME_PKG", self.wasm / "pkg-volume"))
+            stack.enter_context(mock.patch.object(pin_and_size_check, "VOLUME_BUDGET", self.volume_budget))
             stack.enter_context(mock.patch.object(pin_and_size_check, "wasm_bytes", side_effect=lambda pkg=None: sum(p.stat().st_size for p in (pkg or self.wasm / "pkg").glob("*.wasm"))))
             stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(home), "PWD": str(self.root)}))
             output = io.StringIO()
@@ -857,6 +863,99 @@ class WasmPaths(unittest.TestCase):
         self.assertEqual(self.mpeg2_budget.read_bytes(), fixture)
         self.assertEqual(self.video_budget.read_bytes(), video_before)
 
+    def test_volume_accept_refuses_a_leaking_package_without_writing_its_record(self):
+        # F-203, in the video accept's shape: --accept-volume alone runs
+        # the scan first and never touches its budget when a package
+        # leaks. The fixture record content is the exact setUp bytes, so
+        # equality after the refusal proves the write did not happen, and
+        # the render budget beside it is untouched too.
+        self.plant(b"\0asm/Users/someone/.cargo/registry/src/x.rs", "pkg-volume")
+        render_before = self.budget.read_bytes()
+        fixture = self.volume_budget.read_bytes()
+        status, output = self.main(["--accept-volume"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm path", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.volume_budget.read_bytes(), fixture)
+        self.assertEqual(self.budget.read_bytes(), render_before)
+
+    def test_volume_accept_writes_only_its_own_record_when_clean(self):
+        # The clean positive, isolated to the fixture's own records: the
+        # volume accept writes its measured record and nothing else. The
+        # planted fixture module is 4 bytes, so the record carries the
+        # measurement, not the fixture's 10000, and no accept flag is
+        # being run against any real record here.
+        self.plant(b"\0asm", "pkg-volume")
+        render_before = self.budget.read_bytes()
+        status, output = self.main(["--accept-volume"])
+        self.assertEqual(status, 0, output)
+        self.assertIn("re-baselined", output)
+        recorded = json.loads(self.volume_budget.read_text())
+        self.assertEqual(recorded["bytes"], len(b"\0asm"))
+        self.assertEqual(recorded["tolerance"], 0.05)
+        self.assertIn("--accept-volume", recorded["note"])
+        self.assertEqual(self.budget.read_bytes(), render_before)
+
+    def test_combined_volume_accept_and_size_refuse_before_the_write(self):
+        # The combined flags, in the mpeg2 shape: the write is skipped
+        # rather than happening before the failing scan, so the volume
+        # record survives byte for byte and the output never claims a
+        # re-baseline.
+        self.plant(b"\0asm/Users/someone/src/lib.rs", "pkg-volume")
+        video_before = self.video_budget.read_bytes()
+        fixture = self.volume_budget.read_bytes()
+        status, output = self.main(["--accept-volume", "--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm path", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.volume_budget.read_bytes(), fixture)
+        self.assertEqual(self.video_budget.read_bytes(), video_before)
+
+    def test_volume_record_is_judged_on_a_render_accept_too(self):
+        # N4's rule for the fifth module: the first baseline and the
+        # render re-baseline still judge the volume record beside the
+        # decode, video and mpeg2 records.
+        self.plant(b"\0asm")
+        status, output = self.main(["--accept-size"])
+        self.assertEqual(status, 0, output)
+        self.assertIn("volume wasm size", output)
+
+    def test_volume_overrun_is_refused_by_name(self):
+        # The not-accept join of check_size: --with-size judges the
+        # volume module against its own record, and an overrun names the
+        # volume module and its own --accept-volume, never the render
+        # budget.
+        self.volume_budget.write_text('{"bytes": 1, "tolerance": 0.05}\n')
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("volume wasm module", output)
+        self.assertIn("--accept-volume", output)
+
+    def test_volume_missing_record_refuses_without_inventing_bytes(self):
+        # A missing record is a failure, not an invitation to write one.
+        # The refusal names the accept command and the build command, and
+        # no record file appears.
+        self.volume_budget.unlink()
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm-volume-size.json is absent", output)
+        self.assertIn("--accept-volume", output)
+        self.assertFalse(self.volume_budget.exists())
+
+    def test_present_volume_dir_requires_its_module(self):
+        # F-203 joins the S48 review S4 rule: pkg-volume is served by the
+        # showcase, so a present directory that carries no .wasm is
+        # refused by name, and the refusal clears once the module is
+        # built. An absent directory is not required.
+        (self.wasm / "pkg-volume" / "ocelli_wasm_bg.wasm").unlink()
+        problems = self.scan()
+        self.assertTrue(any("pkg-volume" in p and "wasm-volume" in p
+                            for p in problems), problems)
+        self.plant(b"\0asm", "pkg-volume")
+        self.assertEqual(self.scan(), [])
+        shutil.rmtree(self.wasm / "pkg-volume")
+        self.assertEqual(self.scan(), [])
+
     def test_logical_and_physical_home_spellings_are_both_scanned(self):
         homes = tempfile.TemporaryDirectory(prefix="f281-homes-")
         self.addCleanup(homes.cleanup)
@@ -1057,6 +1156,7 @@ class WasmRemapShell(unittest.TestCase):
                          ("wasm-decode", "--cfg extra_target"),
                          ("wasm-video", "--cfg web_sys_unstable_apis"),
                          ("wasm-mpeg2", "--cfg web_sys_unstable_apis"),
+                         ("wasm-volume", "--cfg extra_target"),
                          ("gate panic", "--cfg extra_target")):
             with self.subTest(arm=arm):
                 done = self.run_arm(arm, CARGO_BUILD_RUSTFLAGS="--cfg unrelated", CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg extra_target")
@@ -1070,6 +1170,10 @@ class WasmRemapShell(unittest.TestCase):
                 self.assertTrue(flags[-1].endswith("=/rustc/" + "1" * 40), flags)
                 if arm == "wasm-decode":
                     self.assertIn("decode-worker", args)
+                if arm == "wasm-volume":
+                    # F-203. The volume arm selects its own feature and
+                    # out-dir, and no unstable-apis cfg rides it.
+                    self.assertIn("volume-worker", args)
                 if arm == "gate panic":
                     self.assertIn("panic-probe", args)
                 # The video caller's WebCodecs cfg is set by the arm itself

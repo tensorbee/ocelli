@@ -237,10 +237,12 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
     elif key == "bin/ocelli.sh compare":
         box.write("tools/oracle/out/run.json", "{}\n")
     elif key in ("python3 scripts/pin_and_size_check.py --with-size",
-                 "python3 scripts/pin_and_size_check.py --accept-mpeg2"):
+                 "python3 scripts/pin_and_size_check.py --accept-mpeg2",
+                 "python3 scripts/pin_and_size_check.py --accept-volume"):
         # F-242. The mpeg2 accept shares this control: the path scan needs
         # every pack the pins name, and the accept overwrites the record
         # the with-size branch plants, so one preparation serves both.
+        # F-203. The volume accept joins them for the same reason.
         box.write("crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm", b"\x00" * 1000)
         for name in ("LICENSE-MIT", "LICENSE-APACHE"):
             box.write(f"crates/ocelli-wasm/pkg/{name}",
@@ -274,6 +276,15 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
         box.write("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm_bg.wasm",
                   b"\x00" * 1000)
         box.write("ci/wasm-mpeg2-size.json",
+                  '{"bytes": 1000, "tolerance": 0.05}\n')
+        # F-203. The volume module is checked by the same run, so a healthy
+        # control carries it too. The tree has no volume record until the
+        # coordinator's first --accept-volume after integration, so the
+        # control writes its own measured record for the planted module,
+        # the way the mpeg2 plant above does.
+        box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm",
+                  b"\x00" * 1000)
+        box.write("ci/wasm-volume-size.json",
                   '{"bytes": 1000, "tolerance": 0.05}\n')
     elif key == "python3 scripts/corpus_check.py":
         # A healthy corpus is present and matches. The real one is not in git

@@ -1152,6 +1152,43 @@ def _widen_mpeg2_tolerance(box: Sandbox) -> None:
                    '"tolerance": 0.05', '"tolerance": 0.5')
 
 
+def _healthy_volume_package(box: Sandbox, *, volume_bytes: int = 1000) -> None:
+    """A volume module under its recorded ceiling with its own record.
+
+    F-203's fifth module is checked beside the others at `--with-size`.
+    The record does not exist in the tree until the coordinator's first
+    `--accept-volume` after integration, so this helper writes its own
+    measured record for the planted module, the way
+    _healthy_mpeg2_package writes its own record beside the placeholder.
+    The size check in this slice reads no bindings, so no d.ts is planted.
+    """
+    _healthy_decode_package(box)
+    box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm",
+              b"\x00" * volume_bytes)
+    box.write("ci/wasm-volume-size.json",
+              '{"bytes": 1000, "tolerance": 0.05}\n')
+
+
+def _oversize_volume_wasm(box: Sandbox) -> None:
+    _healthy_volume_package(box, volume_bytes=100_000_000)
+
+
+def _drop_volume_budget(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    box.delete("ci/wasm-volume-size.json")
+
+
+def _widen_volume_tolerance(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    box.substitute("ci/wasm-volume-size.json",
+                   '"tolerance": 0.05', '"tolerance": 0.5')
+
+
+def _drop_volume_wasm(box: Sandbox) -> None:
+    _healthy_volume_package(box)
+    box.delete("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm")
+
+
 def _drop_decode_wasm(box: Sandbox) -> None:
     _healthy_decode_package(box)
     box.delete("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm")
@@ -10777,6 +10814,11 @@ GUARDS: tuple[Guard, ...] = (
                 "stored ceiling_bytes disagrees with its own bytes and "
                 "tolerance, an absent video record, or a "
                 "video binding file that drops a bridge export. "
+                "For F-203's fifth module: a volume module over its "
+                "recorded ceiling, a volume size record whose tolerance is "
+                "not the shared 5 percent, an absent volume record, or a "
+                "tree whose volume module was never built, on the size "
+                "path and on the accept path alike. "
                 "For openjph-core under D-22 and D-31: a changed, absent or "
                 "unrecorded published file outside the two recorded patch "
                 "files, a changed inventory or its immutable digest, a wrong "
@@ -11080,6 +11122,41 @@ GUARDS: tuple[Guard, ...] = (
                        "5 percent like the other three records, so a "
                        "widened mpeg2 tolerance alone is a failure and not "
                        "a quiet raise of one budget."),
+            Probe("pins.volume-size-ceiling", _oversize_volume_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume wasm module is",
+                  note="F-203. The volume worker's own recorded ceiling, "
+                       "beside the render, decode, video and mpeg2 ones."),
+            Probe("pins.volume-budget-absent", _drop_volume_budget,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "wasm-volume-size.json is absent",
+                  note="F-203. A missing volume record is a failure. The "
+                       "check does not write one, and the coordinator's "
+                       "--accept-volume at integration is the only writer."),
+            Probe("pins.volume-tolerance", _widen_volume_tolerance,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume size tolerance is 0.5",
+                  note="F-203. The volume record's tolerance is the shared "
+                       "5 percent like the other four records, so a "
+                       "widened volume tolerance alone is a failure and "
+                       "not a quiet raise of one budget."),
+            Probe("pins.volume-module-absent", _drop_volume_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "no .wasm found under crates/ocelli-wasm/pkg-volume",
+                  note="F-203. The size check refuses a tree whose volume "
+                       "module was never built, and names the build "
+                       "command that produces it."),
+            Probe("pins.volume-accept-module-absent", _drop_volume_wasm,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-volume"),
+                  "no .wasm found under crates/ocelli-wasm/pkg-volume",
+                  note="F-203. The accept path refuses the same absent "
+                       "module without writing its record, so no "
+                       "measurement is invented from nothing."),
             Probe("pins.decode-export-missing", _decode_drops_version,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),
@@ -11215,7 +11292,13 @@ GUARDS: tuple[Guard, ...] = (
                 "ocelli-dicom in any direct, strong or weak form, a video "
                 "graph that loses the renderer or the demuxer or names a "
                 "package outside the render graph and the pinned parser "
-                "additions, a wasm32 wgpu feature set other than the D-27 "
+                "additions, a volume-worker feature set that is not "
+                "exactly render-worker, ocelli-volume, ocelli-dicom, "
+                "ocelli-codec, ocelli-pixel and ocelli-codec/image, a "
+                "volume graph that loses the renderer, the parser or "
+                "ocelli-volume or names a package outside the render "
+                "graph, the pinned decode additions and ocelli-volume, a "
+                "wasm32 wgpu feature set other than the D-27 "
                 "set, a native table that drops a default backend, a shipped "
                 "native table on ocelli-render or ocelli-compute that drops "
                 "a backend the shipped set keeps, a manifest whose `metal` "
@@ -11312,6 +11395,120 @@ GUARDS: tuple[Guard, ...] = (
                      "unit test: a manifest that loses the mpeg2-worker "
                      "feature entirely is refused by name here, beside the "
                      "widened set the sibling probe drives."),
+            Probe(
+                "decode-graph.volume-worker-exact-set", None,
+                python_snippet(
+                    "decode_graph_check.check_features, volume set without ocelli-volume",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "manifest['features']['volume-worker'] = [\n"
+                    "    f for f in manifest['features']['volume-worker']\n"
+                    "    if f != 'dep:ocelli-volume']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "volume-worker must enable exactly the F-203 volume edges "
+                "render-worker, ocelli-volume, ocelli-dicom, ocelli-codec, "
+                "ocelli-pixel and ocelli-codec/image, and nothing else",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203. The mutation copies the real manifest and "
+                     "removes only the volume edge, so the refusal it "
+                     "drives red is exactly the missing ocelli-volume "
+                     "requirement. The control is the manifest in the "
+                     "tree."),
+            Probe(
+                "decode-graph.volume-worker-absent", None,
+                python_snippet(
+                    "decode_graph_check.check_features, volume feature deleted",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "manifest = d.load(d.WASM_CRATE)\n"
+                    "del manifest['features']['volume-worker']\n"
+                    "bad = d.check_features(manifest)\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "volume-worker is not a feature",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.check_features, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.check_features(d.load(d.WASM_CRATE))\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203. A manifest that loses the volume-worker "
+                     "feature entirely is refused by name, in the "
+                     "mpeg2-feature-absent probe's pattern."),
+            Probe(
+                "decode-graph.volume-graph-unpinned-crate", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, unpinned crate",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0\\nsome-future-decoder v1.0.0', "
+                    "0, 'ocelli-wasm v0.1.0\\nwgpu v30.0.1')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume graph links crates outside the reviewed route: "
+                "some-future-decoder",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203. The volume walk is bounded by the render walk, "
+                     "the pinned DECODE_ALLOWED set and ocelli-volume "
+                     "itself, so a dependency added anywhere the volume "
+                     "build reaches turns the guard red."),
+            Probe(
+                "decode-graph.volume-graph-loss", None,
+                python_snippet(
+                    "decode_graph_check.classify_volume_graph, loss",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0', "
+                    "0, 'ocelli-wasm v0.1.0')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                "the volume graph does not link",
+                level=1,
+                control=python_snippet(
+                    "decode_graph_check.classify_volume_graph, healthy",
+                    "import sys\n"
+                    "sys.path.insert(0, 'scripts')\n"
+                    "import decode_graph_check as d\n"
+                    "bad = d.classify_volume_graph(0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1\\nocelli-dicom v0.1.0\\n"
+                    "ocelli-volume v0.1.0', 0, 'ocelli-wasm v0.1.0\\n"
+                    "wgpu v30.0.1')\n"
+                    "print('\\n'.join(bad))\n"
+                    "sys.exit(1 if bad else 0)\n"),
+                note="F-203. A volume graph that lost the renderer, the "
+                     "parser or ocelli-volume is refused, which the "
+                     "catalogue names and this probe drives red."),
             Probe(
                 "decode-graph.decode-worker-unpinned-crate", None,
                 python_snippet(

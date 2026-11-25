@@ -161,6 +161,30 @@ decode-worker = [
   "dep:ocelli-pixel",
   "ocelli-codec/image",
 ]
+# F-203. The volume worker is the fifth module, loaded only when a cell
+# enters an MPR mode and built by `bin/ocelli.sh wasm-volume` into
+# `pkg-volume`. The named user satisfies the no-flag-without-a-named-user
+# rule above. Like `video-worker`, the feature implies `render-worker`, so
+# the module is the render surface beside the decoder. Its edges are the
+# `decode-worker` set plus the volume surface: the parser, the pixel
+# pipeline and the shared codec edge with its `image` forward, plus
+# `ocelli-volume` for the volume assembly and reslice. Nothing else. No
+# `dep:ocelli-cache` edge exists and none is named here: `ocelli-cache` is
+# a non-optional dependency of this crate, so `dep:` naming it would be a
+# manifest error, and the volume worker reaches it without a feature. The
+# shared `ocelli-codec` declaration below stays `default-features = false`
+# with `video` and is not duplicated, so the volume module also links the
+# demuxer the `video` feature carries, and its size budget records that
+# cost. `scripts/decode_graph_check.py` pins the exact set and the volume
+# build's resolved graph.
+volume-worker = [
+  "render-worker",
+  "dep:ocelli-volume",
+  "dep:ocelli-dicom",
+  "dep:ocelli-pixel",
+  "dep:ocelli-codec",
+  "ocelli-codec/image",
+]
 # HLD section 23's panic behaviour cannot be observed from a native test:
 # wasm32-unknown-unknown is `panic = "abort"` in every profile, so nothing
 # catches, and the only way to see what a trap leaves behind is to trap a real
@@ -228,6 +252,12 @@ serde_json = { workspace = true, optional = true }
 # decode graphs name neither this crate nor anything it brings. It brings
 # no external package: glam is already in the workspace graph.
 ocelli-geom = { path = "../ocelli-geom", optional = true }
+# F-203. The volume assembly and reslice, volume-worker only: the module
+# constructs the `Volume` from parsed instances inside the worker, so
+# slice spacing comes from projected IPPs and Pixel Spacing is applied in
+# Rust only. The `volume-worker` feature above is its only named user,
+# and the render, video, mpeg2 and decode modules enable none of it.
+ocelli-volume = { path = "../ocelli-volume", optional = true }
 # F-039. The first edge from this crate to the renderer. F-110 makes the edge
 # optional. The default build still takes it. `decode-worker` does not.
 ocelli-render = { path = "../ocelli-render", optional = true }

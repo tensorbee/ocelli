@@ -92,6 +92,12 @@ BUDGET = ROOT / "ci" / "wasm-size-budget.json"
 PKG = ROOT / "crates" / "ocelli-wasm" / "pkg"
 DECODE_BUDGET = ROOT / "ci" / "wasm-decode-size.json"
 DECODE_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-decode"
+# F-203. The volume worker's pack and its record, beside the decode ones.
+# The record is written only by --accept-volume after
+# `bin/ocelli.sh wasm-volume` has built pkg-volume, and is never edited
+# by hand.
+VOLUME_BUDGET = ROOT / "ci" / "wasm-volume-size.json"
+VOLUME_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-volume"
 # The decode bindings. Canvas exports belong to the render worker. F-249
 # adds the Headers sheet's three: the walk over the staged instance, the row
 # JSON's address and its release after the worker's copy out.
@@ -635,6 +641,44 @@ def check_decode_size() -> list[str]:
     return problems
 
 
+def check_volume_size() -> list[str]:
+    """F-203's fifth module, the volume worker, measured, not guessed.
+
+    The render budget stays the shipping module. This record is the
+    volume artefact's own. A missing record is a failure, not an
+    invitation to write one: the coordinator runs --accept-volume once
+    at integration, after `bin/ocelli.sh wasm-volume`.
+    """
+    size = wasm_bytes(VOLUME_PKG)
+    if size is None:
+        return [f"no .wasm found under {VOLUME_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-volume` first."]
+    if not VOLUME_BUDGET.exists():
+        return ["ci/wasm-volume-size.json is absent. Record the measured "
+                "volume module with `python3 scripts/pin_and_size_check.py "
+                "--accept-volume` after `bin/ocelli.sh wasm-volume`. "
+                "Do not invent the byte count."]
+    recorded = json.loads(VOLUME_BUDGET.read_text())
+    baseline = recorded["bytes"]
+    tolerance = recorded["tolerance"]
+    if tolerance != TOLERANCE:
+        return [f"volume size tolerance is {tolerance}, not {TOLERANCE}."]
+    ceiling = int(baseline * (1 + tolerance))
+    print(f"  volume wasm size {size:,} bytes, baseline {baseline:,}, "
+          f"ceiling {ceiling:,}")
+    problems = []
+    if size > ceiling:
+        problems.append(
+            f"volume wasm module is {size:,} bytes, over the "
+            f"{ceiling:,} byte ceiling ({tolerance:.0%} above the "
+            f"{baseline:,} byte baseline). Either reduce it or "
+            f"re-baseline the volume module with --accept-volume and "
+            f"record why in the design plan. The render budget is a "
+            f"different record and is never re-baselined for a volume "
+            f"overrun.")
+    return problems
+
+
 def check_package_licences(pkg: Path = PKG,
                            source_root: Path = ROOT) -> list[str]:
     """Require both generated grants to match the repository originals."""
@@ -731,8 +775,11 @@ def check_wasm_paths(*, wasm_dir: Path | None = None,
     # present directory must carry its module. The release stage builds
     # only the render and decode packs and the size jobs build what their
     # step names, so the requirement rides presence rather than the tree.
+    # F-203's pkg-volume joins the same rule: the showcase serves it, so
+    # a present directory that carries no .wasm is refused by name.
     for name, command in (("pkg-video", "wasm-video"),
-                          ("pkg-mpeg2", "wasm-mpeg2")):
+                          ("pkg-mpeg2", "wasm-mpeg2"),
+                          ("pkg-volume", "wasm-volume")):
         required = wasm_dir / name
         if required.is_dir() and required not in packages:
             problems.append(f"no .wasm found under {_pkg_label(required)}. "
@@ -798,9 +845,10 @@ def check_size(accept: bool) -> list[str]:
         print(f"  wasm size {verb} at {size:,} bytes "
               f"({size / 1_048_576:.2f} MiB)")
         # The first baseline and the render re-baseline both still judge the
-        # decode, video and mpeg2 modules against their own unedited
-        # records, N4.
-        return check_decode_size() + check_video_size() + check_mpeg2_size()
+        # decode, video, mpeg2 and volume modules against their own
+        # unedited records, N4.
+        return (check_decode_size() + check_video_size()
+                + check_mpeg2_size() + check_volume_size())
 
     baseline = json.loads(BUDGET.read_text())["bytes"]
     ceiling = int(baseline * (1 + TOLERANCE))
@@ -817,6 +865,7 @@ def check_size(accept: bool) -> list[str]:
         problems.extend(check_decode_size())
         problems.extend(check_video_size())
         problems.extend(check_mpeg2_size())
+        problems.extend(check_volume_size())
     return problems
 
 
@@ -972,6 +1021,64 @@ def accept_video_budget() -> list[str]:
         record["previous_record"] = previous
     VIDEO_BUDGET.write_text(json.dumps(record, indent=2) + "\n")
     print(f"  video wasm re-baselined at {size:,} bytes "
+          f"({size / 1_048_576:.2f} MiB)")
+    return []
+
+
+def accept_volume_budget() -> list[str]:
+    """Re-baseline the volume module from its own measured artefact.
+
+    D7's accept path, in the video accept's shape: the volume record is
+    written from `pkg-volume` and nothing else is touched. The render,
+    decode, video and mpeg2 budgets are different records and are never
+    written here. The prior record is carried into `previous_record` in
+    full, only `measured_history` joins the new record beside the new
+    measurement, and `artifact_sha256` is the digest of the new module,
+    so every top-level key describes the new artefact.
+    `ceiling_bytes` is recomputed from the new measurement so it cannot
+    disagree with the ceiling `check_volume_size` computes.
+    """
+    size = wasm_bytes(VOLUME_PKG)
+    if size is None:
+        return [f"no .wasm found under {VOLUME_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-volume` first."]
+    # The digest is taken from the same module `wasm_bytes` measured: the
+    # largest .wasm in the package, so a stray second module cannot make
+    # the record's hash and its byte count disagree.
+    modules = sorted(VOLUME_PKG.glob("*.wasm"))
+    module = max(modules, key=lambda m: m.stat().st_size)
+    history: list = []
+    previous = None
+    if VOLUME_BUDGET.exists():
+        previous = json.loads(VOLUME_BUDGET.read_text())
+        history = list(previous.get("measured_history", []))
+        if "bytes" in previous:
+            outgoing: dict = {"bytes": previous["bytes"]}
+            if "artifact_sha256" in previous:
+                outgoing["sha256"] = previous["artifact_sha256"]
+            # The append is skipped when the last entry already holds the
+            # outgoing bytes and sha256, so the current measurement is
+            # not listed twice.
+            last = history[-1] if history else None
+            if (last is None
+                    or last.get("bytes") != outgoing["bytes"]
+                    or last.get("sha256") != outgoing.get("sha256")):
+                history.append(outgoing)
+    VOLUME_BUDGET.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "bytes": size,
+        "tolerance": TOLERANCE,
+        "ceiling_bytes": int(size * (1 + TOLERANCE)),
+        "note": "Recorded measurement, not a guess. Re-baselined with "
+                "--accept-volume, which writes this file and nothing else.",
+        "artifact_sha256": file_sha256(module),
+    }
+    if history:
+        record["measured_history"] = history
+    if previous is not None:
+        record["previous_record"] = previous
+    VOLUME_BUDGET.write_text(json.dumps(record, indent=2) + "\n")
+    print(f"  volume wasm re-baselined at {size:,} bytes "
           f"({size / 1_048_576:.2f} MiB)")
     return []
 
@@ -1195,6 +1302,11 @@ def main(argv: list[str] | None = None) -> int:
              "ci/wasm-mpeg2-size.json and nothing else. The render, "
              "decode and video budgets are never touched.")
     parser.add_argument(
+        "--accept-volume", action="store_true",
+        help="re-baseline the volume module from pkg-volume, writing "
+             "ci/wasm-volume-size.json and nothing else. The render, "
+             "decode, video and mpeg2 budgets are never touched.")
+    parser.add_argument(
         "--require-redistribution", action="store_true",
         help="refuse a vendored package whose licence notice is absent. "
              "/release passes this. No development profile does.")
@@ -1214,22 +1326,24 @@ def main(argv: list[str] | None = None) -> int:
     problems.extend(check_openjph_vendor())
     if args.require_redistribution:
         problems.extend(check_openjph_redistribution())
-    # F-281's pre-write refusal guards every budget write, the video and
-    # mpeg2 accept paths included. One scan runs before any write:
-    # --accept-video or --accept-mpeg2 alone proves the packages clean
-    # before it touches its record, and an accept flag combined with
-    # --with-size skips the write instead of writing first and failing
-    # after. --scan-wasm-paths above stays the read-only early exit and
-    # never writes a budget.
+    # F-281's pre-write refusal guards every budget write, the video,
+    # mpeg2 and volume accept paths included. One scan runs before any
+    # write: --accept-video, --accept-mpeg2 or --accept-volume alone
+    # proves the packages clean before it touches its record, and an
+    # accept flag combined with --with-size skips the write instead of
+    # writing first and failing after. --scan-wasm-paths above stays the
+    # read-only early exit and never writes a budget.
     path_problems: list[str] | None = None
-    if (args.accept_video or args.accept_mpeg2 or args.with_size
-            or args.accept_size):
+    if (args.accept_video or args.accept_mpeg2 or args.accept_volume
+            or args.with_size or args.accept_size):
         path_problems = check_wasm_paths()
         problems.extend(path_problems)
     if args.accept_video and not path_problems:
         problems += accept_video_budget()
     if args.accept_mpeg2 and not path_problems:
         problems += accept_mpeg2_budget()
+    if args.accept_volume and not path_problems:
+        problems += accept_volume_budget()
     if args.with_size or args.accept_size:
         if not (args.accept_size and path_problems):
             problems += check_size(args.accept_size)

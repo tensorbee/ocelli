@@ -4,7 +4,9 @@
 F-202 gives it the Part 10 parser and the image codecs, pinned by name.
 
 The render build still does. F-241's video worker links the renderer beside
-the demuxer and is measured by its own budget. wasm-opt stays a flag list.
+the demuxer and is measured by its own budget. F-203's volume worker links
+the renderer beside the parser, the image codecs and `ocelli-volume` and is
+measured by its own budget. wasm-opt stays a flag list.
 On wasm32 the wgpu feature set is the one D-27 records.
 """
 
@@ -47,6 +49,20 @@ DECODE_FEATURES = {
     "dep:ocelli-dicom", "dep:ocelli-codec", "dep:ocelli-pixel",
     "ocelli-codec/image",
 }
+# F-203. The volume worker is the render surface beside the decoder, so it
+# implies `render-worker` and names the decode route's exact codec and
+# parser edges plus `ocelli-volume`, the volume assembly the worker
+# constructs the `Volume` with. The set is pinned like the decode one:
+# nothing else.
+VOLUME_FEATURES = {
+    "render-worker", "dep:ocelli-volume", "dep:ocelli-dicom",
+    "dep:ocelli-codec", "dep:ocelli-pixel", "ocelli-codec/image",
+}
+# F-203. The volume graph is the render graph plus the decode route's
+# pinned packages plus the volume crate itself. `DECODE_ALLOWED` bounds
+# the decode half, the render walk bounds the renderer's half, and the
+# volume crate is the one name this route adds.
+VOLUME_ALLOWED = {"ocelli-volume"}
 # F-202, operator ruling of 2026-11-20. Every package the decode graph
 # names, measured with `cargo tree -p ocelli-wasm --target
 # wasm32-unknown-unknown --no-default-features --features decode-worker -e
@@ -152,6 +168,13 @@ def check_features(manifest: dict) -> list[str]:
             "decode-worker must enable exactly the F-202 decode edges "
             "ocelli-dicom, ocelli-codec, ocelli-pixel and ocelli-codec/image, "
             "and nothing else")
+    if "volume-worker" not in features:
+        problems.append("volume-worker is not a feature")
+    elif set(features["volume-worker"] or []) != VOLUME_FEATURES:
+        problems.append(
+            "volume-worker must enable exactly the F-203 volume edges "
+            "render-worker, ocelli-volume, ocelli-dicom, ocelli-codec, "
+            "ocelli-pixel and ocelli-codec/image, and nothing else")
     render = features.get("render-worker")
     if not isinstance(render, list):
         problems.append("render-worker is not a feature list")
@@ -236,8 +259,13 @@ def check_features(manifest: dict) -> list[str]:
         # video route's second name beside video-worker, so a future
         # `extras` feature still cannot re-link the demuxer. The
         # exact-set assertion above keeps mpeg2-worker itself from
-        # enabling anything of its own.
-        if name in ("video-worker", "decode-worker", "mpeg2-worker"):
+        # enabling anything of its own. F-203's volume-worker is the
+        # fourth accepted name beside those three: its exact set carries
+        # the same codec and parser edges plus ocelli-volume, and the
+        # exact-set assertion above keeps it from enabling anything
+        # beyond that.
+        if name in ("video-worker", "decode-worker", "mpeg2-worker",
+                    "volume-worker"):
             continue
         for entry in enabled or []:
             # A feature that names a worker feature enables that worker's
@@ -432,10 +460,17 @@ def graphs() -> list[str]:
     video_code, video = cargo_tree([
         "--no-default-features", "--features", "video-worker",
     ])
+    volume_code, volume = cargo_tree([
+        "--no-default-features", "--features", "volume-worker",
+    ])
     return classify_graph(decode_code, decode, render_code, render) + [
         f"video graph: {problem}"
         for problem in classify_video_graph(video_code, video,
                                             render_code, render)
+    ] + [
+        f"volume graph: {problem}"
+        for problem in classify_volume_graph(volume_code, volume,
+                                             render_code, render)
     ]
 
 
@@ -464,6 +499,36 @@ def classify_video_graph(video_code: int, video: str,
             problems.append(
                 "the video graph links crates outside the reviewed route: "
                 + ", ".join(extra))
+    return problems
+
+
+def classify_volume_graph(volume_code: int, volume: str,
+                          render_code: int, render: str) -> list[str]:
+    """F-203's fifth module links the renderer beside the volume surface.
+
+    The volume build is the render build plus the decode route's pinned
+    packages plus `ocelli-volume` itself. `DECODE_ALLOWED` bounds the
+    decode half by name, the render walk bounds the renderer's half, and
+    a dependency added anywhere the volume build reaches names a package
+    outside both and is refused by name.
+    """
+    problems = []
+    if volume_code != 0:
+        problems.append("volume-worker graph did not resolve")
+        return problems
+    if "wgpu v" not in volume:
+        problems.append("the volume graph does not link wgpu")
+    if "ocelli-dicom v" not in volume:
+        problems.append("the volume graph does not link the parser")
+    if "ocelli-volume v" not in volume:
+        problems.append("the volume graph does not link ocelli-volume")
+    if render_code == 0:
+        extra = sorted(_package_names(volume) - _package_names(render)
+                       - DECODE_ALLOWED - VOLUME_ALLOWED)
+        if extra:
+            problems.append(
+                "the volume graph links crates outside the reviewed "
+                "route: " + ", ".join(extra))
     return problems
 
 

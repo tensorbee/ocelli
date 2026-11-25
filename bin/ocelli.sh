@@ -57,7 +57,7 @@ USAGE
 GATES=(
   "fmt|no|cargo fmt --all --check"
   "clippy|no|cargo clippy --workspace --all-targets -- -D warnings"
-  "test|no|cargo test --workspace, beside it the video-worker and mpeg2-worker suites of ocelli-wasm (F-242)"
+  "test|no|cargo test --workspace, beside it the video-worker, mpeg2-worker and volume-worker suites and the volume-worker host lint of ocelli-wasm (F-242, F-203)"
   "vendor-tests|no|both vendored crates' library tests, offline and locked (F-239, D-31)"
   "bindgen|no|wasm-bindgen confined to ocelli-wasm (HLD 15.3, decision D2)"
   "unsafe|no|no unsafe outside the two permitted files (HLD 27.2 R5)"
@@ -78,7 +78,7 @@ GATES=(
   "skills|no|Codex and OpenCode adapters match canonical sources and marked examples run"
   "lint|no|eslint, including the cached-wasm-view ban (HLD 17.2)"
   "types|no|tsc --build across the TypeScript workspaces"
-  "wasm|no|wasm-pack build, the decode split, the video and mpeg2 modules and their wasm32 lints, and the size budget (E1.2, F-110, F-241, F-242)"
+  "wasm|no|wasm-pack build, the decode split, the video, mpeg2 and volume modules and their wasm32 lints, and the size budget (E1.2, F-110, F-241, F-242, F-203)"
   "native|no|the cross-target build proof and per-target features (E1.7, HLD 4)"
   "device|no|only ocelli-render creates a GPU device (E1.8, HLD 31)"
   "packages|no|npm tarball contents, exports, a consumer install (E1.3), and the viewer build with the wasm pkg absent and with a stand-in pkg"
@@ -184,6 +184,11 @@ run_gate() {
                  # and the shell UID list tests declare.
                  cargo test -p ocelli-wasm --no-default-features --features video-worker &&
                  cargo test -p ocelli-wasm --no-default-features --features mpeg2-worker &&
+                 # F-203. The volume worker's module compiles under no
+                 # default run, so its own suite and its host lint run
+                 # here beside the video-worker and mpeg2-worker lines.
+                 cargo test -p ocelli-wasm --no-default-features --features volume-worker &&
+                 cargo clippy -p ocelli-wasm --no-default-features --features volume-worker --all-targets -- -D warnings &&
                  cargo clippy -p ocelli-pixel --features icc-instrument --all-targets -- -D warnings &&
                  cargo test -p ocelli-pixel --features icc-instrument &&
                  cargo test -p ocelli-pixel --features icc-instrument --example verify_icc_inverse ;;
@@ -326,10 +331,12 @@ run_gate() {
                    return 1
                  fi
                  # These normal-worker consumers use the current tree's Core
-                 # leaf modules and both release WASM builds. A missing asset
-                 # is an error, never an optional browser skip.
+                 # leaf modules and the release WASM builds, the render and
+                 # volume packs included. A missing asset is an error,
+                 # never an optional browser skip.
                  "$0" wasm &&
                  "$0" wasm-decode &&
+                 "$0" wasm-volume &&
                  npm run build --workspace @ocelli/core &&
                  node examples/folder-viewer/tests/browser/aspect.mjs &&
                  node examples/folder-viewer/tests/browser/readout.mjs &&
@@ -450,6 +457,7 @@ run_gate() {
                  "$0" wasm-decode &&
                  "$0" wasm-video &&
                  "$0" wasm-mpeg2 &&
+                 "$0" wasm-volume &&
                  CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg web_sys_unstable_apis" \
                    cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
                    --no-default-features --features video-worker --no-deps \
@@ -457,6 +465,12 @@ run_gate() {
                  CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg web_sys_unstable_apis" \
                    cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
                    --no-default-features --features mpeg2-worker --no-deps \
+                   -- -D warnings &&
+                 # F-203. The volume module ships its own build, so the
+                 # gate lints it the same way. No unstable-apis cfg rides
+                 # volume-worker: the feature names no web-sys binding.
+                 cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
+                   --no-default-features --features volume-worker --no-deps \
                    -- -D warnings &&
                  python3 scripts/pin_and_size_check.py --with-size &&
                  python3 -B -m unittest discover -s scripts/tests \
@@ -880,6 +894,30 @@ case "$command" in
     CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg web_sys_unstable_apis" \
       wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-mpeg2 -- \
       --no-default-features --features mpeg2-worker --config "$WASM_REMAP"
+    ;;
+
+  wasm-volume)
+    command -v wasm-pack >/dev/null || {
+      echo "wasm-pack is not installed. See docs/DEVELOPER_SETUP.md" >&2
+      exit 1
+    }
+    # F-203. The volume worker is the fifth module, loaded only when a
+    # cell enters an MPR mode. The feature implies render-worker, so the
+    # module is the render surface beside the volume assembly, and its
+    # edges are the decode-worker set plus ocelli-volume: the shared
+    # ocelli-codec declaration's `video` feature carries the demuxer
+    # into this build too, and the size budget records that cost. Its
+    # size budget is the recorded measurement in
+    # ci/wasm-volume-size.json, re-baselined only by --accept-volume.
+    # Release, same profile.
+    #
+    # No WebCodecs binding rides this feature, so unlike the video and
+    # mpeg2 callers no unstable-apis cfg is set here: the same shared
+    # remap composition the render and decode callers use, and nothing
+    # else.
+    wasm_remap_config || exit 1
+    wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-volume -- \
+      --no-default-features --features volume-worker --config "$WASM_REMAP"
     ;;
 
   native)

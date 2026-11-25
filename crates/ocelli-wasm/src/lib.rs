@@ -44,9 +44,13 @@ mod canvas;
 
 // F-265. Pure future-extent preview belongs only to the render module.
 // The separate video/decode modules do not acquire this export or record.
+// F-203. The volume module does not either: `volume-worker` implies
+// `render-worker` and not `video-worker`, so without this arm the cfg
+// would silently acquire the F-265 export into the volume module.
 #[cfg(all(
     feature = "render-worker",
     not(feature = "video-worker"),
+    not(feature = "volume-worker"),
     any(test, target_arch = "wasm32")
 ))]
 mod cpu_resize;
