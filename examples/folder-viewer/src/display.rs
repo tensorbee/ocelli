@@ -293,7 +293,7 @@ struct MonoCorner<'a> {
 /// [`PreviewError`] when the corner's stored sample cannot be read or its
 /// display float is not a byte, the same refusals the source-size draw gives.
 fn mono_corner_byte(corner: &MonoCorner<'_>, column: u32, row: u32) -> Result<u8, PreviewError> {
-    if let Some(value) = mono_mask_value(corner.held, corner.mask, corner.grid, column, row) {
+    if let Some(value) = mono_mask_value(corner.held, corner.mask, corner.grid, column, row)? {
         return Ok(u8::try_from(display_index(value, 255)).unwrap_or(0));
     }
     let stored = crate::value::stored_at(corner.held, column, row)?;
@@ -317,8 +317,15 @@ fn mono_corner_float(
     row: u32,
     failed: &mut Option<PreviewError>,
 ) -> Option<f32> {
-    if let Some(value) = mono_mask_value(corner.held, corner.mask, corner.grid, column, row) {
-        return Some(value);
+    match mono_mask_value(corner.held, corner.mask, corner.grid, column, row) {
+        Ok(Some(value)) => return Some(value),
+        Ok(None) => {}
+        Err(error) => {
+            if failed.is_none() {
+                *failed = Some(error);
+            }
+            return None;
+        }
     }
     match crate::value::stored_at(corner.held, column, row) {
         Ok(stored) => {
@@ -339,18 +346,43 @@ fn mono_corner_float(
 }
 
 /// The grey mask display value of one source texel, when the mask draws it.
+///
+/// A mask hit always has display bytes: `display_mask` stores
+/// `overlay: Some` for the only mask a hit can come from, an `Ok(Some)`
+/// `held.mask`, and a shutter hit falls back to those bytes, so the empty
+/// case cannot occur. The source-size post-pass refuses it `decode`
+/// nonetheless, and this display draw refuses the same name rather than
+/// falling through to the stored sample, so the monochrome draw agrees with
+/// the post-pass and with the colour corner.
 fn mono_mask_value(
     held: &HeldFrame,
     mask: Option<&DisplayMask>,
     grid: &DisplayGrid,
     column: u32,
     row: u32,
-) -> Option<f32> {
-    let mask = mask?;
-    let index = grid.pixel_index(column, row)?;
-    let pixel = u32::try_from(index).ok()?;
-    let hit = held.mask.as_ref().ok()?.as_ref()?.hit(pixel)?;
-    mask.grey_value(hit)
+) -> Result<Option<f32>, PreviewError> {
+    let Some(mask) = mask else {
+        return Ok(None);
+    };
+    let Some(index) = grid.pixel_index(column, row) else {
+        return Ok(None);
+    };
+    let Ok(pixel) = u32::try_from(index) else {
+        return Ok(None);
+    };
+    let Some(resolved) = held.mask.as_ref().ok() else {
+        return Ok(None);
+    };
+    let Some(mask_frame) = resolved.as_ref() else {
+        return Ok(None);
+    };
+    let Some(hit) = mask_frame.hit(pixel) else {
+        return Ok(None);
+    };
+    match mask.grey_value(hit) {
+        Some(value) => Ok(Some(value)),
+        None => Err(PreviewError::Decode),
+    }
 }
 
 /// Draw one posted body at a display request's target extent, F-246 slice A.
@@ -389,11 +421,14 @@ pub fn preview_display_frame(
 ///
 /// The window resolves once through [`colour::colour_window`], the same
 /// resolution the source-size colour draw makes. The two colour admission
-/// checks the source-size draw makes run here too, so the two replies cannot
-/// disagree about availability: [`RasterColor::supported`] resolves once
-/// before the pixel loop, and the display-byte predicate runs on every mapped
-/// row in [`ColourRows::ensure_row`]. Bounded one-row bands map through
-/// [`colour::map_band`], so stage 4 runs once per needed source row, the
+/// checks the source-size draw makes run here too, on the terms each route
+/// reaches them: [`RasterColor::supported`] resolves once before the window
+/// here, where the source-size draw runs it after [`colour::colour_window`],
+/// so a frame both checks refuse can answer a different name on each route.
+/// The display-byte predicate runs in [`ColourRows::ensure_row`], on the
+/// rows this draw reads, where the source-size draw checks every band it
+/// unpacks. Bounded one-row bands map through [`colour::map_band`], so
+/// stage 4 runs once per needed source row, the
 /// channel window runs once per mapped row, and the display channels blend
 /// through [`blend_points`] per channel before one quantization per channel.
 /// Mask values substitute before the blend as final display bytes and are
@@ -586,7 +621,13 @@ fn colour_corner(
             .map(|resolved| resolved.as_ref().and_then(|mask| mask.hit(pixel)))
     {
         let Some(bytes) = mask.bytes(hit) else {
-            return Ok(None);
+            // A mask hit always has display bytes, the invariant
+            // `display_mask` states: `overlay: Some` for the only mask a hit
+            // can come from, and a shutter hit falls back to those bytes.
+            // The source-size post-pass refuses the impossible empty case
+            // `decode`, so this display draw refuses the same name instead
+            // of drawing black.
+            return Err(PreviewError::Decode);
         };
         return Ok(Some(Rgb {
             r: f32::from(bytes[0]),
@@ -717,6 +758,34 @@ mod tests {
         .map_err(|error| format!("the frame was refused: {}", error.code()))?;
         if let HeldPixels::Packed(packed) = &mut held.pixels {
             packed.samples.truncate(7);
+        }
+        Ok(held)
+    }
+
+    /// A decoded 2x2 RGB frame whose stored samples no longer cover the
+    /// extent C.7.6.3 declares, the colour twin of [`short_source`]. Native
+    /// RGB stores three packed samples per pixel, so 12 bytes cover 2x2,
+    /// truncated to 11. Row 0's six bytes still read and row 1's read fails
+    /// one byte short.
+    fn short_colour_source() -> Result<HeldFrame, String> {
+        let mut native = Vec::new();
+        let mut samples = Vec::new();
+        let mut held = decode_held(
+            &part10(colour_body(
+                2,
+                2,
+                &[0, 100, 200, 50, 150, 250, 10, 110, 210, 60, 160, 250],
+                None,
+            )),
+            0,
+            &mut native,
+            &mut samples,
+            &mut |_| {},
+            &mut |_, _| Vec::new(),
+        )
+        .map_err(|error| format!("the frame was refused: {}", error.code()))?;
+        if let HeldPixels::Packed(packed) = &mut held.pixels {
+            packed.samples.truncate(11);
         }
         Ok(held)
     }
@@ -1166,14 +1235,19 @@ mod tests {
         Ok(())
     }
 
-    /// AC12's invert control, PS3.3 C.11.2.1.3.2, with the window values the
-    /// coordinator fixture correction of 2026-11-24 defines, section
-    /// "Coordinator fixture correction, 2026-11-24, slice A review pass 1" in
-    /// `.claude/plans/F-246-design.md`. That correction replaces AC12's
-    /// centre 64 row, whose exact rational no binary32 evaluation of this
-    /// window reaches, with this stored 0 control that both modes draw as
-    /// 192, and carries the replaced value to F-247's AC21. The correction
-    /// changes no tolerance or feature policy.
+    /// AC12's original invert control, PS3.3 C.11.2.1.3.2, the centre 64
+    /// row. The coordinator fixture correction of 2026-11-24, section
+    /// "Coordinator fixture correction, 2026-11-24, slice A review pass 1"
+    /// in `.claude/plans/F-246-design.md`, replaces AC12's control with the
+    /// stored 100 row at LINEAR_EXACT centre 100 width 255 that the next
+    /// test pins, because no binary32 evaluation of this window reaches the
+    /// centre 64 row's exact rational 63.5. This row stays as a pinned
+    /// value, not a discriminator: LINEAR_EXACT centre 64 width 255 maps
+    /// stored 0 to 63.499996 in binary32, Legacy Nearest draws
+    /// floor(63.999996) = 63 and inverts to 192, and Linear inverts the
+    /// float first and draws 192 too, so both declared orders agree here.
+    /// F-247's AC21 is unchanged. The correction changes no tolerance or
+    /// feature policy.
     #[test]
     fn the_linear_invert_applies_to_the_unmasked_float() -> Result<(), String> {
         let file = mono_stored(1, 1, &[0]);
@@ -1419,8 +1493,9 @@ mod tests {
     /// `2\0\16` per channel and entries 0 and 65535 per channel. The declared
     /// 16-bit depth shifts each entry right by 8, F-239's truncating scale,
     /// so the palette's two entries are the display colours black and white.
-    /// The initial colour window, centre 128 width 256, maps 0 to 0 and 255
-    /// to 255 exactly by C.11.2.1.2's ymin and ymax branches. A 1x1 target's
+    /// The initial colour window, centre 128 width 256 with no invert, is
+    /// the identity window `ColourWindow::new` returns and skips entirely,
+    /// so the palette bytes reach the blend unchanged. A 1x1 target's
     /// centre-origin point is (0.5, 0.0), so the weights are 0.5 on texels
     /// (0, 0) and (1, 0). The correct order looks each stored index up in the
     /// discrete table first, C.7.6.3.1.5's one entry per input, and blends
@@ -1471,8 +1546,9 @@ mod tests {
     /// exchanged. It maps [255, 0, 0] to [0, 255, 0] and [0, 255, 0] to
     /// [255, 0, 0], the F-240 AC rows that Little CMS checked, and the
     /// endpoints are exact because 0 and 255 are the fixed points of any
-    /// monotone display encode. The initial colour window maps 0 and 255 to
-    /// themselves by C.11.2.1.2's ymin and ymax branches, so a 2x1 target
+    /// monotone display encode. The initial colour window, centre 128 width
+    /// 256 with no invert, is the identity window `ColourWindow::new`
+    /// returns and skips entirely, so a 2x1 target
     /// reads one texel per pixel and draws the single-pass swap, [0, 255, 0]
     /// then [255, 0, 0]. A second application of the same profile returns
     /// the stored bytes unchanged, [255, 0, 0] and [0, 255, 0], the other
@@ -1483,9 +1559,12 @@ mod tests {
     /// window as 255 - y per channel, so the window and invert together send
     /// 0 to 255 and 255 to 0, and neither is a fixed point. Pixel 0 draws
     /// ICC [0, 255, 0], windowed and inverted [255, 0, 255]. A second window
-    /// pass on those bytes draws [0, 255, 0], and a second ICC pass maps the
-    /// stored texel back to [255, 0, 0], which windowed and inverted draws
-    /// [0, 255, 255]. Both wrong orders draw bytes this row refuses.
+    /// and invert pass on those bytes draws [0, 255, 0], and a second ICC
+    /// pass maps the stored texel back to [255, 0, 0], which windowed and
+    /// inverted draws [0, 255, 255]. A second window pass alone is idempotent
+    /// at 0 and 255 and draws the correct bytes, so the wrong passes this
+    /// row names are the second ICC pass and the second window and invert
+    /// pass. Both draw bytes this row refuses.
     ///
     /// The gamma 1.0 profile maps encoded 64 to the display byte 137 through
     /// the initial window, the F-240 AC1 row, here through the display
@@ -1716,6 +1795,66 @@ mod tests {
         let held = short_source()?;
         let mut workspace = Workspace::default();
         let window_request = request(127.5, 255.0, VoiFunction::LinearExact, false);
+        let source = render_held(
+            &held,
+            window_request,
+            &mut workspace.scratch,
+            &mut workspace.colour,
+            &mut workspace.grey,
+        );
+        match source {
+            Ok(preview) => {
+                return Err(format!("the source-size preview drew {:?}", preview.grey));
+            }
+            Err(error) if error.code() == "decode" => {}
+            Err(error) => {
+                return Err(format!(
+                    "the source-size preview refused {}, wanted decode",
+                    error.code()
+                ));
+            }
+        }
+        for mode in [Interpolation::Nearest, Interpolation::Linear] {
+            let display = display_request(mode, 1, 1)
+                .map_err(|_| "the display request was not valid".to_owned())?;
+            let mut fresh = Workspace::default();
+            let drawn = render_display_held(&held, window_request, display, &mut fresh);
+            match drawn {
+                Ok(preview) => {
+                    return Err(format!(
+                        "the {mode:?} display draw answered 200 with {:?}",
+                        preview.preview.grey
+                    ));
+                }
+                Err(error) if error.code() == "decode" => {}
+                Err(error) => {
+                    return Err(format!(
+                        "the {mode:?} display draw refused {}, wanted decode",
+                        error.code()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The colour twin of
+    /// [`a_corner_read_failure_refuses_the_display_draw_by_name`], the same
+    /// refusal by name on a truncated RGB frame. PS3.3 C.7.6.3 declares
+    /// Rows, Columns and Bits Allocated as the frame's own extent, and
+    /// C.11.2.1 gives no invented value for a texel the frame does not
+    /// store, so a frame whose stored samples no longer cover that extent
+    /// has nothing to draw at the failed texel. The source-size draw refuses
+    /// it `decode`, so the display draw on the same frame must refuse
+    /// `decode` too and never answer a black image at status 200. The RGB
+    /// source truncated one byte short makes row 1 fail while row 0 still
+    /// reads, so both display modes reach the failure: Nearest's 1x1 target
+    /// reads texel (1, 1) and Linear's footprint covers rows 0 and 1.
+    #[test]
+    fn a_colour_corner_read_failure_refuses_the_display_draw_by_name() -> Result<(), String> {
+        let held = short_colour_source()?;
+        let mut workspace = Workspace::default();
+        let window_request = request(128.0, 100.0, VoiFunction::Linear, false);
         let source = render_held(
             &held,
             window_request,
