@@ -775,8 +775,14 @@ function pairSelections(
  * aeAlt, an internal push the increasing arc, the plan's both arc
  * branches. The samples run from a0 to ae in count + 1 steps of at most
  * ARC_STEP_RAD, both ends included, on the cursor circle. Returns false
- * when the entry and exit angles are equal, count 0, where the
- * reference's step division is 0 / 0 and this plan's push is a no-op.
+ * when the entry and exit angles are equal under the gap guard below,
+ * where the reference's step division is 0 / 0 and this plan's push is
+ * a no-op. The guard decides the no-op before ae is chosen, and after
+ * it the step count cannot be zero: the guard leaves the gap above
+ * 1e-5 and below 2 pi minus 1e-5, the internal arc walks the gap
+ * itself and the external arc walks 2 pi minus the gap, so either span
+ * exceeds 1e-5 rad and the ceil over ARC_STEP_RAD is at least 1, which
+ * is why the reference's count 0 branch has no counterpart here.
  * The lead ruling for review pass 2 departs from the reference, which
  * compares the angles exactly and has no angle guard: angles whose gap
  * measured modulo 2 pi is at most 1e-5 rad, isEqual's tolerance, are
@@ -822,9 +828,9 @@ function pushArcSamples(
     ae = aeAlt;
   }
   const count = Math.ceil(Math.abs(a0 - ae) / ARC_STEP_RAD);
-  if (count === 0) {
-    return false;
-  }
+  // No count 0 branch: the gap guard above leaves both arc spans above
+  // 1e-5 rad, so the count is at least 1 and the branch the reference
+  // reaches through its exact isEqual is unreachable here.
   for (let i = 0; i <= count; i += 1) {
     const a = (a0 * (count - i) + i * ae) / count;
     dest.push({ x: x + Math.cos(a) * radius, y: y + Math.sin(a) * radius });
@@ -926,7 +932,12 @@ export function dropBelowSpacing(
  * nothing changed and no history entry is committed, which covers the
  * refusals, a push whose ring never crosses the cursor circle, with no
  * vertex within the radius or with every vertex within it, the
- * equal-angle no-op and the every-selection-skipped no-op.
+ * equal-angle no-op, an entry and exit angle whose gap, measured
+ * modulo 2 pi, is at most 1e-5 rad, isEqual's tolerance, which is a
+ * departure, the reference comparing the angles exactly, the
+ * every-selection-skipped no-op, and a push whose result would keep
+ * fewer than three points, the lead ruling for review pass 3, a stated
+ * departure, the reference returning such a ring.
  *
  * Before the walk the ring is normalised clockwise by its signed area,
  * this plan's departure, and the result is reversed back to the note's
@@ -976,5 +987,18 @@ export function sculptPush(
     return null;
   }
   const spaced = dropBelowSpacing(pushed, minSpacing);
+  // The lead ruling for review pass 3: a push whose result would keep
+  // fewer than three points returns null, a stated departure, the
+  // reference returning such a ring. A closed contour of fewer than
+  // three points has no area and the page could not remeasure it, so
+  // the push is refused, the ring is unchanged and no entry is
+  // committed, the same outcome as the other null cases. The guard sits
+  // after the drop because the drop is the last thing that can take the
+  // count below three, the pushed ring arriving there with fewer than
+  // three when the point guard removed a spike vertex and pushed no
+  // samples.
+  if (spaced.length < 3) {
+    return null;
+  }
   return reversed ? spaced.slice().reverse() : spaced;
 }

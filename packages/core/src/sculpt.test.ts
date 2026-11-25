@@ -1193,12 +1193,14 @@ describe("sculptor push, F-284 slice A2b", () => {
     ]);
   });
 
-  it("returns the ring unchanged when the entry and exit angles are equal", () => {
+  it("returns null when the entry and exit angles are equal, leaving the ring unchanged", () => {
     // The row's fifth case. Ring (7, 9), (9, -1), (4, -6), (4, 10),
     // (4, 30), (-30, 30), (-30, -30), (30, -30), (30, 9), circle centre
     // (0, 0) and radius 10, press inside. The crossing midpoints (8, 4)
-    // and (4, 2) both sit at angle 0.463648, count is 0, and the push
-    // returns the ring unchanged and commits nothing.
+    // and (4, 2) both sit at angle 0.463648, so the gap guard decides
+    // the equal-angle no-op and the push returns null and commits
+    // nothing. The ring unchanged is the input not mutated, asserted
+    // below, not a returned ring.
     const ring = [
       { x: 7, y: 9 },
       { x: 9, y: -1 },
@@ -1294,6 +1296,66 @@ describe("sculptor push, F-284 slice A2b", () => {
     expect(ring).toEqual(untouched);
   });
 
+  it("commits a push whose equal-angle gap sits just outside the tolerance, negative side", () => {
+    // The pass 3 defect D1 pin, the upper bound of the pass 2 ruling's
+    // 1e-5 rad tolerance. The row's fifth case with its vertex (4, 10)
+    // moved to (4.00022, 10): the exit midpoint becomes (4.00011, 2),
+    // whose angle is atan2(2, 4.00011), and the gap to the entry angle
+    // atan2(4, 8) is about -1.1e-5 rad, measured -1.0999758e-5 with the
+    // review's pin.mjs, just past the tolerance's 1e-5 bound, so the
+    // angles are not equal and the push commits. The press stays
+    // inside, the internal arc runs the increasing long way round,
+    // count 26, and the pushed ring has the 34 points the review
+    // measured against the literal reference, which this port agrees
+    // with. Under a tolerance of 1e-4 the gap would count as equal and
+    // the push would be a silent no-op, which is the failure D1 names.
+    // The row's ring, one vertex moved, no new geometry.
+    const ring = [
+      { x: 7, y: 9 },
+      { x: 9, y: -1 },
+      { x: 4, y: -6 },
+      { x: 4.00022, y: 10 },
+      { x: 4, y: 30 },
+      { x: -30, y: 30 },
+      { x: -30, y: -30 },
+      { x: 30, y: -30 },
+      { x: 30, y: 9 },
+    ];
+    const untouched = ring.map((point) => ({ ...point }));
+    const pushed = sculptPush(ring, 0, 0, 10, 1);
+    expect(pushed).not.toBeNull();
+    expect(pushed).toHaveLength(34);
+    expect(ring).toEqual(untouched);
+  });
+
+  it("commits a push whose equal-angle gap sits just outside the tolerance, positive side", () => {
+    // The same bound pinned the other way. The row's fifth case with
+    // its vertex (4, 10) moved to (3.99978, 10): the exit midpoint
+    // becomes (3.99989, 2) and the gap to the entry angle is about
+    // +1.1e-5 rad, measured +1.1000242e-5 with the review's pin.mjs,
+    // just past the tolerance's 1e-5 bound, so the push commits. The
+    // internal arc takes the short way, count 1, and the pushed ring
+    // has the 8 points the review measured against the literal
+    // reference, which this port agrees with. The row's ring, one
+    // vertex moved, no new geometry.
+    const ring = [
+      { x: 7, y: 9 },
+      { x: 9, y: -1 },
+      { x: 4, y: -6 },
+      { x: 3.99978, y: 10 },
+      { x: 4, y: 30 },
+      { x: -30, y: 30 },
+      { x: -30, y: -30 },
+      { x: 30, y: -30 },
+      { x: 30, y: 9 },
+    ];
+    const untouched = ring.map((point) => ({ ...point }));
+    const pushed = sculptPush(ring, 0, 0, 10, 1);
+    expect(pushed).not.toBeNull();
+    expect(pushed).toHaveLength(8);
+    expect(ring).toEqual(untouched);
+  });
+
   it("keeps the 1e-5 point guard on a 5e-6 px entry and exit vertex pair", () => {
     // The pass 2 nitpick N1 pin. The row's first ring with its inside
     // vertex (0, 5) moved to the circle's edge at (9.999998, 0), still
@@ -1319,6 +1381,39 @@ describe("sculptor push, F-284 slice A2b", () => {
       [-20, 30],
       [-20, 5],
     ]);
+  });
+
+  it("returns null when the pushed ring would keep fewer than three points", () => {
+    // The pass 3 lead ruling and its nitpick N1: a push whose result
+    // would have fewer than three points returns null, because a closed
+    // contour of fewer than three points has no area and the page could
+    // not remeasure it, a stated departure, the reference returning such
+    // a ring. The review's three-point ring, the row's first ring with
+    // its inside vertex (0, 5) moved to the circle's edge at
+    // (9.999998, 0) and its next vertex (20, 5) moved to (10.000003, 0),
+    // 5e-6 px past it and outside: the point guard's 1e-5 takes its
+    // early return, the push adds no arc samples and the result would
+    // keep two points, so the push is refused and commits nothing.
+    const ring = [
+      { x: -20, y: 5 },
+      { x: 9.999998, y: 0 },
+      { x: 10.000003, y: 0 },
+    ];
+    const untouched = ring.map((point) => ({ ...point }));
+    expect(sculptPush(ring, 0, 0, 10, 1)).toBeNull();
+    expect(ring).toEqual(untouched);
+  });
+
+  it("returns null when the minSpacing drop would leave fewer than three points", () => {
+    // The same ruling's other path into the guard. The row's first ring
+    // pushes 14 points, and a minSpacing far larger than the ring's
+    // diameter keeps only the pushed ring's first point, (20, 5), the
+    // point the splice starts from at the last exit's relIndex, so the
+    // result would keep one point and the push is refused and commits
+    // nothing, where the reference returns that one-point ring.
+    const untouched = externalRing.map((point) => ({ ...point }));
+    expect(sculptPush(externalRing, 0, 0, 10, 1000)).toBeNull();
+    expect(externalRing).toEqual(untouched);
   });
 
   it("refuses a push with no mark vertex within the radius", () => {
