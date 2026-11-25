@@ -1269,6 +1269,7 @@ dependencies = [
  "ocelli-pixel",
  "ocelli-render",
  "ocelli-viewport",
+ "ocelli-wasm",
  "serde_json",
  "sha2",
  "thiserror",

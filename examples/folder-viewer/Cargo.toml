@@ -33,3 +33,9 @@ mimalloc = { workspace = true }
 
 [dev-dependencies]
 flate2 = { workspace = true }
+# F-202 slice R1. The padding row's cross-route case decodes the same
+# synthetic instance through the decode worker's remote route beside the
+# local preview route. The named user is tests/remote_route.rs.
+ocelli-wasm = { path = "../../crates/ocelli-wasm", default-features = false, features = [
+  "decode-worker",
+] }
