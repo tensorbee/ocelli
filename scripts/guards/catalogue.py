@@ -1287,6 +1287,32 @@ def _accept_missing_video_bindings(box: Sandbox) -> None:
     box.delete("crates/ocelli-wasm/pkg-video/ocelli_wasm.d.ts")
 
 
+def _leaking_volume_bindings_without_module(box: Sandbox) -> None:
+    # Slice C1 review pass 4 N1. The no-.wasm return joins the bindings
+    # problems too, so a pack that never built still names its leaking
+    # bindings instead of answering with the build sentence alone.
+    _volume_carries_render_only_export(box)
+    box.delete("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm")
+
+
+def _missing_video_bindings_without_module(box: Sandbox) -> None:
+    # Slice C1 review pass 4 N1, the video check's same ordering: the
+    # dropped d.ts is named beside the absent module instead of the build
+    # sentence alone.
+    _healthy_decode_package(box)
+    _healthy_video_package(box)
+    box.delete("crates/ocelli-wasm/pkg-video/ocelli_wasm.d.ts")
+    box.delete("crates/ocelli-wasm/pkg-video/ocelli_wasm_bg.wasm")
+
+
+def _accept_missing_mpeg2_bindings(box: Sandbox) -> None:
+    # Slice C1 review pass 4, the mpeg2 accept: the dropped bindings are
+    # refused before the record write, in the shape the video and volume
+    # accepts already use.
+    _healthy_mpeg2_package(box)
+    box.delete("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm.d.ts")
+
+
 def _drop_decode_wasm(box: Sandbox) -> None:
     _healthy_decode_package(box)
     box.delete("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm")
@@ -11353,6 +11379,33 @@ GUARDS: tuple[Guard, ...] = (
                   note="F-203 slice C1 review D2, the video accept path: "
                        "the write is skipped when the bindings check "
                        "refuses, in the shape the path scan already uses."),
+            Probe("pins.volume-module-absent-bindings",
+                  _leaking_volume_bindings_without_module,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume bindings export the render-only "
+                  "previewCpuCanvasResize",
+                  note="F-203 slice C1 review pass 4 N1. The no-.wasm "
+                       "return joins the bindings problems, so a pack "
+                       "that never built names its leaking bindings "
+                       "instead of the build sentence alone."),
+            Probe("pins.video-module-absent-bindings",
+                  _missing_video_bindings_without_module,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "video pack did not emit bindings",
+                  note="F-203 slice C1 review pass 4 N1, the video "
+                       "check's same ordering: the missing bindings are "
+                       "named beside the absent module."),
+            Probe("pins.mpeg2-accept-bindings",
+                  _accept_missing_mpeg2_bindings,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-mpeg2"),
+                  "mpeg2 pack did not emit bindings",
+                  note="F-203 slice C1 review pass 4, the mpeg2 accept "
+                       "runs the bindings check before its write, the "
+                       "pass 3 D2 shape on F-242's module, so a leaking "
+                       "pack is refused and no record is written."),
             Probe("pins.decode-export-missing", _decode_drops_version,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),

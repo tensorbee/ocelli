@@ -73,6 +73,12 @@ use wasm_bindgen::prelude::wasm_bindgen;
 /// the staged copy beside the assembled volume inside one wasm worker's
 /// linear memory, and refuses a series that cannot fit before any decode
 /// runs. The pin test holds the measured figure.
+///
+/// The budget bounds the resident set, not the worker's peak. The
+/// coordinator ruling on slice C2a review N3: eviction runs after the new
+/// volume decodes, so one construct can hold the resident set, its staged
+/// bytes and the new volume beside each other, a peak of about twice this
+/// budget. No sentence claims a peak equal to the budget.
 pub const VOLUME_RESIDENCY_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Modality LUT Sequence, PS3.3 C.11.1. Its presence refuses the series.
@@ -491,13 +497,16 @@ impl VolumeWorker {
             volume.place(index, &bytes).map_err(VolumeRefusal::Volume)?;
         }
         let bytes = u64::try_from(volume.data.len()).map_err(|_| VolumeRefusal::Decode)?;
-        // The plan's residency ruling: resident volumes evict
-        // least-recently-used under the summed budget. Eviction runs only
-        // here, on a successful construct after the last slice is placed,
-        // so a construct refusal still leaves the resident state untouched
-        // and the decode never pays for a volume that a later refusal
-        // would strand.
-        self.evict_for(bytes);
+        // The coordinator ruling on slice C2a review D1: eviction runs
+        // only here, on a successful construct after the last slice is
+        // placed, so a construct refusal still leaves the resident state
+        // untouched and the decode never pays for a volume that a later
+        // refusal would strand. The ruling's own refusal: when the only
+        // evictable residencies free too little, the construct refuses
+        // ResidencyExceeded by name and evicts nothing, keeping the
+        // staged set for the retry.
+        self.evict_for(bytes, viewport)
+            .map_err(VolumeRefusal::Volume)?;
         let id = u64::from(self.next_residency_id);
         self.next_residency_id = next_nonzero(self.next_residency_id);
         // The plan's ownership ruling: the series' staged slots drop after
@@ -603,34 +612,40 @@ impl VolumeWorker {
     /// least recently used first until the summed residency bytes plus
     /// `needed` fit the budget.
     ///
-    /// Each eviction drops the residency however many viewports hold it,
-    /// because the plan's residency ruling names no hold exemption, and
-    /// lands an evicted event on the ring carrying the residency id at
-    /// payload bytes 0..8. The evicted cell re-stages and re-constructs on
-    /// its next plane request. The loop always ends in room: the caller's
-    /// own series already passed the per-series `ResidencyExceeded` check
-    /// against this same budget, so an empty residency table fits it.
-    fn evict_for(&mut self, needed: u64) {
+    /// The coordinator ruling on slice C2a review D1: eviction is a cost
+    /// the asking cell pays and never one it imposes on another cell, so
+    /// the only evictable residencies are the ones no viewport holds and
+    /// the ones only the constructing viewport holds. Each eviction drops
+    /// the residency and lands an evicted event on the ring carrying the
+    /// residency id at payload bytes 0..8. When no evictable residency
+    /// frees enough, the construct refuses `ResidencyExceeded` against
+    /// the summed budget instead: the refused event lands from the
+    /// construct's own refusal path, the cell keeps drawing its last
+    /// plane, and the resident state is untouched.
+    fn evict_for(&mut self, needed: u64, viewport: u32) -> Result<(), VolumeError> {
         loop {
             let resident = self.residencies.iter().fold(0_u64, |total, residency| {
                 total.saturating_add(residency.bytes)
             });
             if resident.saturating_add(needed) <= self.residency_budget {
-                return;
+                return Ok(());
             }
-            let Some(position) = self
+            let candidate = self
                 .residencies
                 .iter()
                 .enumerate()
+                // `all` over an empty `holds` is true, so a residency no
+                // viewport holds is a candidate beside one only the
+                // constructing viewport holds.
+                .filter(|(_, residency)| residency.holds.iter().all(|held| *held == viewport))
                 .min_by_key(|(_, residency)| residency.last_used)
-                .map(|(position, _)| position)
-            else {
-                return;
+                .map(|(position, residency)| (position, residency.id));
+            let Some((position, id)) = candidate else {
+                return Err(VolumeError::ResidencyExceeded {
+                    bytes: resident.saturating_add(needed),
+                    budget: self.residency_budget,
+                });
             };
-            let Some(residency) = self.residencies.get(position) else {
-                return;
-            };
-            let id = residency.id;
             self.residencies.remove(position);
             self.push_evicted(id);
         }
@@ -1435,6 +1450,25 @@ mod tests {
         out
     }
 
+    /// Two RLE segments in one fragment, PS3.5 Annex G: the 64-byte header
+    /// declares two segments, the first at offset 64 and the second directly
+    /// after it, and the thirteen unused offsets are 0. The offsets and both
+    /// segment lengths stay even, which Annex G's padding rule and the
+    /// codec's own header check require.
+    fn rle_two_segment_fragment(first: &[u8], second: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(2_u32.to_le_bytes());
+        out.extend(64_u32.to_le_bytes());
+        let second_offset = 64_u32 + u32::try_from(first.len()).unwrap_or(u32::MAX);
+        out.extend(second_offset.to_le_bytes());
+        for _ in 2..15 {
+            out.extend(0_u32.to_le_bytes());
+        }
+        out.extend_from_slice(first);
+        out.extend_from_slice(second);
+        out
+    }
+
     /// Stage one instance's bytes through the exported surface, the way
     /// the page's bulk channel does: one `volume_alloc`, the bytes written
     /// at the returned address, one ticketed `volume_stage`.
@@ -1961,7 +1995,7 @@ mod tests {
         //   32768 = 0x8000 -> bytes 0, 128
         //   1000  = 0x03E8 -> bytes 232, 3
         // A conversion that shifted the unsigned range down by 32768 would
-        // turn 64, 156 into 0, 28 and this test would see it.
+        // turn 64, 156 into 64, 28 and this test would see it.
         reset();
         let pixels: Vec<u8> = [64_u8, 156, 255, 255, 0, 0, 1, 0, 0, 128, 232, 3].to_vec();
         for instance in 0..2_u32 {
@@ -2331,6 +2365,83 @@ mod tests {
     }
 
     #[test]
+    fn a_sixteen_bit_rle_series_decodes_its_two_byte_planes_most_significant_first() {
+        // Slice C2a review N1, PS3.5 Annex G.2: a 16-bit RLE frame carries
+        // two byte planes per sample, the most significant byte plane in
+        // the first segment and the least significant in the second, so
+        // the volume route exercises the plane order that the 8-bit
+        // fixture's one segment cannot. The header is G.5's, two segments
+        // with the first at offset 64 and the second directly after it.
+        // Each row is PackBits encoded separately, G.3.1, where a control
+        // of 0 to 127 copies that many literals plus one and 129 to 255
+        // repeats 257 minus the control.
+        //
+        // Slice 0's segments, hand-computed:
+        //   high plane [2, 1, 3, 5, 254, 9]: control 2 copies the three
+        //     literals 1, 3, 5 for row 0, then control 254 repeats 9,
+        //     257 - 254 = 3 times, for row 1.
+        //   low plane  [2, 2, 4, 6, 254, 10]: row 0 is the literals 2, 4,
+        //     6 and row 1 is 10 repeated three times.
+        //   The voxels are high plane shifted over low plane: row 0 is
+        //   (1<<8)|2 = 258, (3<<8)|4 = 772 and (5<<8)|6 = 1286, and row 1
+        //   is (9<<8)|10 = 2314 three times.
+        //
+        // Slice 1's segments [2, 16, 32, 127, 2, 128, 0, 255] and
+        // [2, 0, 0, 255, 2, 0, 1, 255] give row 0 as (16<<8)|0 = 4096,
+        // (32<<8)|0 = 8192 and (127<<8)|255 = 32767, and row 1 as
+        // (128<<8)|0 = 32768, (0<<8)|1 = 1 and (255<<8)|255 = 65535, the
+        // values above 255 and past 32767 that a swapped plane order
+        // would answer wrongly.
+        reset();
+        stage_slice(
+            44,
+            0,
+            &SliceSpec {
+                ipp: [0.0, 0.0, 0.0],
+                pixel: rle_two_segment_fragment(&[2, 1, 3, 5, 254, 9], &[2, 2, 4, 6, 254, 10]),
+                bits_allocated: 16,
+                bits_stored: 16,
+                high_bit: 15,
+                pixel_vr: "OW",
+                syntax: RLE,
+                encapsulated_pixel: true,
+                ..SliceSpec::default()
+            },
+        );
+        stage_slice(
+            44,
+            1,
+            &SliceSpec {
+                instance: 1,
+                ipp: [0.0, 0.0, 10.0],
+                pixel: rle_two_segment_fragment(
+                    &[2, 16, 32, 127, 2, 128, 0, 255],
+                    &[2, 0, 0, 255, 2, 0, 1, 255],
+                ),
+                bits_allocated: 16,
+                bits_stored: 16,
+                high_bit: 15,
+                pixel_vr: "OW",
+                syntax: RLE,
+                encapsulated_pixel: true,
+                ..SliceSpec::default()
+            },
+        );
+        assert_ne!(volume_construct(44, 1), 0, "the 16-bit RLE series decodes");
+        assert_eq!(
+            residency_slice(44, 0),
+            Some(vec![2, 1, 4, 3, 6, 5, 10, 9, 10, 9, 10, 9]),
+            "slice 0's hand-computed voxels as little-endian u16 bytes"
+        );
+        assert_eq!(
+            residency_slice(44, 1),
+            Some(vec![0, 16, 0, 32, 255, 127, 0, 128, 1, 0, 255, 255]),
+            "slice 1's hand-computed voxels as little-endian u16 bytes"
+        );
+        assert!(drained_events().is_empty());
+    }
+
+    #[test]
     fn eight_bit_ow_under_explicit_big_endian_decodes_hand_computed_voxels() {
         // S4: native slices read through the registry's `RawDecoder`, the
         // same reader the remote route uses, so the pair ordering of
@@ -2467,15 +2578,80 @@ mod tests {
     }
 
     #[test]
-    fn a_held_volume_is_still_evicted_on_pressure() {
-        // S3: the plan's residency ruling names no hold exemption from
-        // eviction. Reference counting governs release, and resident
-        // volumes evict least-recently-used, so a volume a viewport still
-        // holds evicts under pressure and the evicted cell re-stages and
-        // re-constructs on its next plane request.
+    fn a_volume_other_cells_hold_survives_a_refused_over_budget_construct() {
+        // Slice C2a review D1, the coordinator ruling: eviction is a cost
+        // the asking cell pays and never one it imposes on another cell,
+        // so a construct that needs room evicts only residencies no
+        // viewport holds or only the constructing viewport holds. Three
+        // cells hold series A and cell 1 constructs series B over the
+        // summed budget: A's every hold is another cell's, so A is not
+        // evictable and the construct refuses ResidencyExceeded by name
+        // instead, landing the refused event, keeping every holder's
+        // residency and evicting nothing.
         reset();
         with_worker(|worker| worker.set_residency_budget(30));
-        for series in [31_u32, 32, 33] {
+        for instance in 0..2_u32 {
+            stage_slice(
+                51,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        for instance in 0..2_u32 {
+            stage_slice(
+                52,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+                    rows: 3,
+                    columns: 4,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(51, 1), 0);
+        assert_ne!(volume_construct(51, 2), 0);
+        assert_ne!(volume_construct(51, 3), 0);
+        assert_eq!(residency_holds(51).1, vec![1, 2, 3], "three cells hold A");
+        assert!(drained_events().is_empty(), "no events before the pressure");
+        // B's 24 bytes plus A's 12 exceed the 30-byte budget, and no
+        // residency is evictable by the constructing viewport 1.
+        assert_eq!(volume_construct(52, 1), 0, "over the summed budget");
+        let events = drained_events();
+        assert_eq!(events.len(), 1, "one refused event, no evicted event");
+        assert_eq!(event(&events, 0).0, KIND_REFUSED, "the refused kind");
+        assert_eq!(event(&events, 0).1, 1, "the asking viewport");
+        assert_eq!(refusal_code(&events, 0), 22, "ResidencyExceeded");
+        // Every holder keeps its residency, so each cell keeps its last
+        // plane, and the refused series' staged set stays for the retry.
+        let (id, holds) = residency_holds(51);
+        assert_ne!(id, 0, "series A stays resident");
+        assert_eq!(holds, vec![1, 2, 3], "every holder keeps it");
+        assert_eq!(
+            with_worker(|worker| worker.residencies.len()).unwrap_or(0),
+            1
+        );
+        assert_eq!(staged_count(52), Some(2));
+    }
+
+    #[test]
+    fn a_volume_only_the_constructing_viewport_holds_is_evicted_for_its_own_construct() {
+        // Slice C2a review D1, the ruling's replace case: a residency only
+        // the constructing viewport holds is the volume that viewport is
+        // about to stop drawing, so its own construct evicts it least
+        // recently used first. Series 60 is stamped earlier than series
+        // 61 but held by viewport 2, so the unfiltered least-recently-used
+        // sweep this ruling replaces would evict 60 out from under
+        // viewport 2 and this test would see it.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for series in [60_u32, 61] {
             for instance in 0..2_u32 {
                 stage_slice(
                     series,
@@ -2488,26 +2664,120 @@ mod tests {
                 );
             }
         }
-        let first = volume_construct(31, 1);
-        assert_ne!(first, 0);
-        let second = volume_construct(32, 2);
-        assert_ne!(second, 0);
-        assert_eq!(residency_holds(31).1, vec![1], "viewport 1 still holds 31");
-        let first_id = residency_holds(31).0;
-        let third = volume_construct(33, 3);
-        assert_ne!(third, 0);
-        assert_eq!(
-            residency_holds(31),
-            (0, Vec::new()),
-            "the held residency was evicted under pressure"
+        assert_ne!(volume_construct(60, 2), 0);
+        assert_ne!(volume_construct(61, 1), 0);
+        assert_eq!(residency_holds(60).1, vec![2], "viewport 2 holds 60");
+        assert_eq!(residency_holds(61).1, vec![1], "viewport 1 holds 61 alone");
+        let evicted_id = residency_holds(61).0;
+        for instance in 0..2_u32 {
+            stage_slice(
+                62,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        // B's 12 bytes plus the 24 resident exceed the 30-byte budget, and
+        // the constructing viewport's own residency is the only candidate:
+        // evicting it frees exactly the room the construct needs, while
+        // viewport 2's 12 bytes stay beyond reach.
+        assert_ne!(
+            volume_construct(62, 1),
+            0,
+            "the construct evicts its own residency and fits"
         );
-        assert_eq!(volume_release(31, 1), 0, "nothing is left to release");
+        let (kept_id, kept_holds) = residency_holds(60);
+        assert_ne!(kept_id, 0, "the other cell's volume stays resident");
+        assert_eq!(kept_holds, vec![2]);
+        assert_eq!(
+            residency_holds(61),
+            (0, Vec::new()),
+            "the constructing viewport's own residency was evicted"
+        );
+        assert_eq!(residency_holds(62).1, vec![1]);
         let events = drained_events();
         assert_eq!(events.len(), 1);
         assert_eq!(event(&events, 0).0, KIND_EVICTED);
         assert_eq!(
             payload_bytes::<8>(&event(&events, 0).2, 0),
-            first_id.to_le_bytes()
+            evicted_id.to_le_bytes(),
+            "the evicted residency id is the constructing viewport's own"
+        );
+    }
+
+    #[test]
+    fn a_residency_held_by_nobody_is_evicted_first() {
+        // Slice C2a review D1, the ruling's first arm: a residency no
+        // viewport holds is evictable, least recently used first. No
+        // public surface leaves one in the table, the last release drops
+        // the residency outright, so this test plants the state the
+        // ruling names through the same seam the budget uses and pins
+        // the arm against a reading that would evict only the
+        // constructing viewport's own volume.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for series in [71_u32, 72] {
+            for instance in 0..2_u32 {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+        }
+        assert_ne!(volume_construct(71, 1), 0);
+        assert_ne!(volume_construct(72, 1), 0);
+        let kept_id = residency_holds(71).0;
+        let evicted_id = residency_holds(72).0;
+        // The planted hold-free residency is stamped below every construct
+        // stamp, so it is the least recently used candidate too.
+        with_worker(|worker| {
+            if let Some(residency) = worker
+                .residencies
+                .iter_mut()
+                .find(|residency| residency.series == 72)
+            {
+                residency.holds.clear();
+                residency.last_used = 0;
+            }
+        });
+        for instance in 0..2_u32 {
+            stage_slice(
+                73,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(
+            volume_construct(73, 1),
+            0,
+            "the hold-free residency made room"
+        );
+        assert_eq!(
+            residency_holds(72),
+            (0, Vec::new()),
+            "the residency held by nobody was evicted first"
+        );
+        assert_eq!(residency_holds(71).0, kept_id, "the held residency stays");
+        assert_eq!(residency_holds(73).1, vec![1]);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event(&events, 0).0, KIND_EVICTED);
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            evicted_id.to_le_bytes(),
+            "the evicted residency id is the hold-free one"
         );
     }
 
@@ -2515,7 +2785,10 @@ mod tests {
     fn an_adopt_refreshes_the_recency_the_eviction_reads() {
         // S3: a construct for a resident series is a use of that residency,
         // so the adopt refreshes its recency and the next pressure evicts
-        // the other resident, not the adopted one.
+        // the other resident, not the adopted one. The ruling's filter
+        // holds alongside it: the constructing viewport holds both
+        // residents alone, so both are evictable and the refreshed
+        // recency is what decides between them.
         reset();
         with_worker(|worker| worker.set_residency_budget(30));
         for series in [41_u32, 42, 43] {
@@ -2535,12 +2808,13 @@ mod tests {
         assert_ne!(first, 0);
         let second = volume_construct(42, 1);
         assert_ne!(second, 0);
-        // The adopt from viewport 2 makes 41 the most recently used.
-        assert_eq!(volume_construct(41, 2), first);
-        assert_eq!(residency_holds(41).1, vec![1, 2]);
-        let third = volume_construct(43, 3);
+        assert_eq!(residency_holds(41).1, vec![1]);
+        assert_eq!(residency_holds(42).1, vec![1]);
+        // The adopt from the holding viewport itself refreshes 41's stamp.
+        assert_eq!(volume_construct(41, 1), first);
+        let third = volume_construct(43, 1);
         assert_ne!(third, 0);
-        assert_ne!(residency_holds(41).0, 0, "the adopted residency stays");
+        assert_ne!(residency_holds(41).0, 0, "the refreshed residency stays");
         assert_eq!(
             residency_holds(42),
             (0, Vec::new()),

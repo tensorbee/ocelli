@@ -684,17 +684,20 @@ def check_volume_size() -> list[str]:
     invitation to write one: the coordinator runs --accept-volume once
     at integration, after `bin/ocelli.sh wasm-volume`.
     """
-    size = wasm_bytes(VOLUME_PKG)
-    if size is None:
-        return [f"no .wasm found under {VOLUME_PKG.relative_to(ROOT)}. "
-                f"Run `bin/ocelli.sh wasm-volume` first."]
-    # Slice C1 review N1. The bindings refusal runs before every record
-    # check and joins each early return in one expression, so a missing,
-    # unmeasured or mistoleranced record cannot hide a leaking module.
+    # Slice C1 review pass 4 N1. The bindings refusal runs before the
+    # no-.wasm return too, so a pack that never built still names its
+    # leaking bindings instead of answering with the build sentence alone.
+    # The bindings refusal runs before every record check and joins each
+    # early return in one expression, so a missing, unmeasured or
+    # mistoleranced record cannot hide a leaking module.
     # Slice C1 review D2: main() runs this same bindings check before an
     # --accept-volume write, so the accept path is never the only answer a
     # leaking pack gets either.
     bindings = check_volume_exports(VOLUME_PKG)
+    size = wasm_bytes(VOLUME_PKG)
+    if size is None:
+        return [f"no .wasm found under {VOLUME_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-volume` first."] + bindings
     if not VOLUME_BUDGET.exists():
         return ["ci/wasm-volume-size.json is absent. Record the measured "
                 "volume module with `python3 scripts/pin_and_size_check.py "
@@ -978,15 +981,17 @@ def check_video_size() -> list[str]:
     The budget is the recorded measurement in ci/wasm-video-size.json,
     re-baselined only by --accept-video.
     """
+    # Slice C1 review pass 4 N1, the volume check's ordering carried one
+    # return further: the bindings refusal runs before the no-.wasm return
+    # too, so a pack that never built still names its missing bindings.
+    # The bindings refusal runs before every record check and joins each
+    # early return, so a missing record cannot hide a pack whose bindings
+    # were never emitted.
+    bindings = check_video_exports(VIDEO_PKG)
     size = wasm_bytes(VIDEO_PKG)
     if size is None:
         return [f"no .wasm found under {VIDEO_PKG.relative_to(ROOT)}. "
-                f"Run `bin/ocelli.sh wasm-video` first."]
-    # Slice C1 review N1, the volume check's ordering carried to the video
-    # check, which had the same shape: the bindings refusal runs before
-    # every record check and joins each early return, so a missing record
-    # cannot hide a pack whose bindings were never emitted.
-    bindings = check_video_exports(VIDEO_PKG)
+                f"Run `bin/ocelli.sh wasm-video` first."] + bindings
     if not VIDEO_BUDGET.exists():
         return ["ci/wasm-video-size.json is absent. Record the measured "
                 "video module with `python3 scripts/pin_and_size_check.py "
@@ -1407,23 +1412,27 @@ def main(argv: list[str] | None = None) -> int:
     # Slice C1 review D2: the bindings check runs beside that scan and
     # before the video and volume accept writes, so a pack whose bindings
     # leak or were never emitted is refused before its record certifies
-    # the leaking module's bytes.
+    # the leaking module's bytes. Slice C1 review pass 4, the mpeg2
+    # accept joins them: it is F-242's module and the pass 3 D2 shape.
     path_problems: list[str] | None = None
     if (args.accept_video or args.accept_mpeg2 or args.accept_volume
             or args.with_size or args.accept_size):
         path_problems = check_wasm_paths()
         problems.extend(path_problems)
     export_problems: list[str] | None = None
-    if args.accept_video or args.accept_volume:
+    if args.accept_video or args.accept_volume or args.accept_mpeg2:
         export_problems = []
         if args.accept_video:
             export_problems.extend(check_video_exports(VIDEO_PKG))
         if args.accept_volume:
             export_problems.extend(check_volume_exports(VOLUME_PKG))
+        if args.accept_mpeg2:
+            export_problems.extend(
+                check_video_exports(MPEG2_PKG, "mpeg2", MPEG2_EXPORTS))
         problems.extend(export_problems)
     if args.accept_video and not path_problems and not export_problems:
         problems += accept_video_budget()
-    if args.accept_mpeg2 and not path_problems:
+    if args.accept_mpeg2 and not path_problems and not export_problems:
         problems += accept_mpeg2_budget()
     if (args.accept_volume and not path_problems and not export_problems):
         problems += accept_volume_budget()
@@ -1431,6 +1440,13 @@ def main(argv: list[str] | None = None) -> int:
         if not (args.accept_size and path_problems):
             problems += check_size(args.accept_size)
         problems += check_package_licences()
+
+    # Slice C1 review pass 4 N2. --accept-volume --with-size reads the
+    # same emitted bindings twice, once for the accept's export check and
+    # once for the size check's join, and the same sentence printed twice
+    # read as two findings. The gate still fails on any problem, so the
+    # de-duplication only stops one finding being counted twice.
+    problems = list(dict.fromkeys(problems))
 
     if problems:
         print("FAIL: pin or size gate")

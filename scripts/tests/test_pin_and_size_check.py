@@ -1092,6 +1092,37 @@ class WasmPaths(unittest.TestCase):
         self.assertNotIn("re-baselined", output)
         self.assertEqual(self.video_budget.read_bytes(), fixture)
 
+    def test_mpeg2_accept_refuses_missing_bindings_without_writing_its_record(self):
+        # Slice C1 review pass 4, the mpeg2 accept path: the bindings
+        # check runs before the record write, in the shape the video and
+        # volume accepts already use, so a leaking mpeg2 pack is refused
+        # by name and its record never certifies the leaking module's
+        # bytes.
+        (self.wasm / "pkg-mpeg2" / "ocelli_wasm.d.ts").unlink()
+        fixture = self.mpeg2_budget.read_bytes()
+        status, output = self.main(["--accept-mpeg2"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("The mpeg2 pack did not emit bindings", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.mpeg2_budget.read_bytes(), fixture)
+
+    def test_volume_accept_names_a_leak_once_with_size(self):
+        # Slice C1 review pass 4 N2. --accept-volume --with-size runs the
+        # export check and the size check, and both read the same emitted
+        # bindings, so the leak sentence printed twice read as two
+        # findings. De-duplicating the printed problems names it once,
+        # and the run still exits 1.
+        self.plant(b"export function previewCpuCanvasResize(): void;\n",
+                   "pkg-volume", "ocelli_wasm.d.ts")
+        fixture = self.volume_budget.read_bytes()
+        status, output = self.main(["--accept-volume", "--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertEqual(
+            output.count("volume bindings export the render-only "
+                         "previewCpuCanvasResize"), 1, output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.volume_budget.read_bytes(), fixture)
+
     def test_video_bindings_refusal_survives_a_missing_record(self):
         # Slice C1 review pass 2 N1, the same ordering applied to the video
         # check, which had the same shape: a pack whose bindings were never
