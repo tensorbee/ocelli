@@ -1240,6 +1240,53 @@ def _drop_volume_bindings(box: Sandbox) -> None:
     box.delete("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js")
 
 
+def _leaking_volume_bindings_with_unmeasured_record(box: Sandbox) -> None:
+    # Slice C1 review D1. The unmeasured return joins the bindings
+    # problems in one expression, so the expected sentence is the bindings
+    # one, which the unmeasured record state cannot hide. The plant alone
+    # and the record alone each have their own probe, so this one only
+    # proves the join.
+    _volume_carries_render_only_export(box)
+    box.write("ci/wasm-volume-size.json",
+              '{"bytes": 1000, "unmeasured": true, "tolerance": 0.05}\n')
+
+
+def _leaking_volume_bindings_with_wrong_tolerance(box: Sandbox) -> None:
+    # Slice C1 review D1, the tolerance return. The widened tolerance
+    # record alone has its own probe, the bindings plant alone has its
+    # own, and this one proves the join the fix added.
+    _volume_carries_render_only_export(box)
+    box.substitute("ci/wasm-volume-size.json",
+                   '"tolerance": 0.05', '"tolerance": 0.5')
+
+
+def _missing_video_bindings_with_wrong_tolerance(box: Sandbox) -> None:
+    # Slice C1 review D1, the video tolerance return, which had the same
+    # single-sentence shape. The dropped d.ts is the only video bindings
+    # refusal a sandbox can produce, and the widened tolerance alone has
+    # its own probe, so the expected sentence proves the join.
+    _healthy_decode_package(box)
+    _healthy_video_package(box)
+    box.delete("crates/ocelli-wasm/pkg-video/ocelli_wasm.d.ts")
+    box.substitute("ci/wasm-video-size.json",
+                   '"tolerance": 0.05', '"tolerance": 0.5')
+
+
+def _accept_leaking_volume_bindings(box: Sandbox) -> None:
+    # Slice C1 review D2. The same leaking pack the render-only probe
+    # plants, but the invoke is the accept path: the record write must be
+    # refused, so the record never certifies the leaking module's bytes.
+    _volume_carries_render_only_export(box)
+
+
+def _accept_missing_video_bindings(box: Sandbox) -> None:
+    # Slice C1 review D2, the video accept path: the dropped bindings are
+    # refused before the record write, not after it.
+    _healthy_decode_package(box)
+    _healthy_video_package(box)
+    box.delete("crates/ocelli-wasm/pkg-video/ocelli_wasm.d.ts")
+
+
 def _drop_decode_wasm(box: Sandbox) -> None:
     _healthy_decode_package(box)
     box.delete("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm")
@@ -10872,7 +10919,10 @@ GUARDS: tuple[Guard, ...] = (
                 "tolerance, a volume record in unmeasured state, an absent "
                 "volume record, a volume pack whose bindings carry the "
                 "render-only previewCpuCanvasResize binding, a volume pack "
-                "that never emitted its bindings, or a tree "
+                "that never emitted its bindings, a bindings refusal that "
+                "joins every volume and video record refusal, an accept "
+                "path that refuses before its record write when the "
+                "bindings leak or are absent, or a tree "
                 "whose volume module was never built, the last of these on "
                 "the size path and on the accept path alike. "
                 "For openjph-core under D-22 and D-31: a changed, absent or "
@@ -11255,6 +11305,54 @@ GUARDS: tuple[Guard, ...] = (
                        "were dropped. The match is the volume sentence "
                        "alone, not the shared substring the video and "
                        "mpeg2 checks also emit."),
+            Probe("pins.volume-unmeasured-bindings",
+                  _leaking_volume_bindings_with_unmeasured_record,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume bindings export the render-only "
+                  "previewCpuCanvasResize",
+                  note="F-203 slice C1 review D1. The unmeasured return "
+                       "joins the bindings problems in one expression, so "
+                       "the unmeasured record cannot hide a leaking "
+                       "module. The dead statement after the return left "
+                       "the leak out of the answer entirely."),
+            Probe("pins.volume-tolerance-bindings",
+                  _leaking_volume_bindings_with_wrong_tolerance,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume bindings export the render-only "
+                  "previewCpuCanvasResize",
+                  note="F-203 slice C1 review D1. The tolerance return "
+                       "joins the bindings problems too, so a "
+                       "mistoleranced record cannot hide a leaking "
+                       "module either."),
+            Probe("pins.video-tolerance-bindings",
+                  _missing_video_bindings_with_wrong_tolerance,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "video pack did not emit bindings",
+                  note="F-203 slice C1 review D1, the video tolerance "
+                       "return, which had the same single-sentence shape: "
+                       "a pack whose bindings were never emitted is named "
+                       "beside the tolerance refusal."),
+            Probe("pins.volume-accept-bindings",
+                  _accept_leaking_volume_bindings,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-volume"),
+                  "volume bindings export the render-only "
+                  "previewCpuCanvasResize",
+                  note="F-203 slice C1 review D2. The accept path runs the "
+                       "bindings check before its write, so the record's "
+                       "artifact_sha256 never certifies a module whose "
+                       "bindings carry the render-only export."),
+            Probe("pins.video-accept-bindings",
+                  _accept_missing_video_bindings,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--accept-video"),
+                  "video pack did not emit bindings",
+                  note="F-203 slice C1 review D2, the video accept path: "
+                       "the write is skipped when the bindings check "
+                       "refuses, in the shape the path scan already uses."),
             Probe("pins.decode-export-missing", _decode_drops_version,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--with-size"),

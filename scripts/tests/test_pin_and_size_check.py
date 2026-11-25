@@ -1023,6 +1023,75 @@ class WasmPaths(unittest.TestCase):
         self.assertIn("previewCpuCanvasResize", output)
         self.assertIn("wasm-volume-size.json is absent", output)
 
+    def test_volume_bindings_refusal_survives_an_unmeasured_record(self):
+        # Slice C1 review D1. The unmeasured return joins the bindings
+        # problems in one expression, so a leaking pack is named beside the
+        # unmeasured refusal and the unmeasured record cannot hide it. The
+        # dead `+ bindings` statement this return carried before the fix
+        # left the leak out of the answer entirely.
+        self.plant(b"export function previewCpuCanvasResize(): void;\n",
+                   "pkg-volume", "ocelli_wasm.d.ts")
+        self.volume_budget.write_text(
+            '{"bytes": 1000, "unmeasured": true, "tolerance": 0.05}\n')
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("wasm-volume-size.json is unmeasured", output)
+        self.assertIn("volume bindings export the render-only "
+                      "previewCpuCanvasResize", output)
+
+    def test_volume_bindings_refusal_survives_a_wrong_tolerance(self):
+        # Slice C1 review D1, the tolerance return. A record whose
+        # tolerance is not the shared 5 percent still names the leaking
+        # pack beside it.
+        self.plant(b"export function previewCpuCanvasResize(): void;\n",
+                   "pkg-volume", "ocelli_wasm.d.ts")
+        self.volume_budget.write_text(
+            '{"bytes": 1000, "tolerance": 0.10}\n')
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("volume size tolerance is 0.1", output)
+        self.assertIn("volume bindings export the render-only "
+                      "previewCpuCanvasResize", output)
+
+    def test_video_bindings_refusal_survives_a_wrong_tolerance(self):
+        # Slice C1 review D1, the video tolerance return, which had the
+        # same single-sentence shape: a pack whose bindings were never
+        # emitted is named beside the tolerance refusal, so neither can
+        # hide the other.
+        (self.wasm / "pkg-video" / "ocelli_wasm.d.ts").unlink()
+        self.video_budget.write_text('{"bytes": 10000, "tolerance": 0.10}\n')
+        status, output = self.main(["--with-size"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("video size tolerance is 0.1", output)
+        self.assertIn("The video pack did not emit bindings", output)
+
+    def test_volume_accept_refuses_leaking_bindings_without_writing_its_record(self):
+        # Slice C1 review D2. The accept path runs the bindings check
+        # before its write, so --accept-volume on a pack carrying the
+        # render-only binding exits nonzero and the record's
+        # artifact_sha256 never certifies the leaking module's bytes.
+        self.plant(b"export function previewCpuCanvasResize(): void;\n",
+                   "pkg-volume", "ocelli_wasm.d.ts")
+        fixture = self.volume_budget.read_bytes()
+        status, output = self.main(["--accept-volume"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("volume bindings export the render-only "
+                      "previewCpuCanvasResize", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.volume_budget.read_bytes(), fixture)
+
+    def test_video_accept_refuses_missing_bindings_without_writing_its_record(self):
+        # Slice C1 review D2, the video accept path: a pack whose bindings
+        # were never emitted is refused before the record is written, so
+        # the accept never certifies a module the gate cannot check.
+        (self.wasm / "pkg-video" / "ocelli_wasm.d.ts").unlink()
+        fixture = self.video_budget.read_bytes()
+        status, output = self.main(["--accept-video"])
+        self.assertEqual(status, 1, output)
+        self.assertIn("The video pack did not emit bindings", output)
+        self.assertNotIn("re-baselined", output)
+        self.assertEqual(self.video_budget.read_bytes(), fixture)
+
     def test_video_bindings_refusal_survives_a_missing_record(self):
         # Slice C1 review pass 2 N1, the same ordering applied to the video
         # check, which had the same shape: a pack whose bindings were never

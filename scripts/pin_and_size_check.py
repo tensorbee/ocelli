@@ -689,28 +689,32 @@ def check_volume_size() -> list[str]:
         return [f"no .wasm found under {VOLUME_PKG.relative_to(ROOT)}. "
                 f"Run `bin/ocelli.sh wasm-volume` first."]
     # Slice C1 review N1. The bindings refusal runs before every record
-    # check and joins each early return, so a missing or unmeasured record
-    # cannot hide a leaking module, and --accept-volume's record checks
-    # are never the only answer a leaking pack gets.
+    # check and joins each early return in one expression, so a missing,
+    # unmeasured or mistoleranced record cannot hide a leaking module.
+    # Slice C1 review D2: main() runs this same bindings check before an
+    # --accept-volume write, so the accept path is never the only answer a
+    # leaking pack gets either.
     bindings = check_volume_exports(VOLUME_PKG)
     if not VOLUME_BUDGET.exists():
         return ["ci/wasm-volume-size.json is absent. Record the measured "
                 "volume module with `python3 scripts/pin_and_size_check.py "
                 "--accept-volume` after `bin/ocelli.sh wasm-volume`. "
                 "Do not invent the byte count."] + bindings
-    recorded = json.loads(VOLUME_BUDGET.read_text())    # Slice C1 review N1, the mpeg2 guard. A record that lost its bytes
+    # Slice C1 review N1, the mpeg2 guard. A record that lost its bytes
     # key is unmeasured state, refused by name, not a KeyError traceback
     # out of the checker.
+    recorded = json.loads(VOLUME_BUDGET.read_text())
     if recorded.get("unmeasured") or "bytes" not in recorded:
         return ["ci/wasm-volume-size.json is unmeasured. Record the "
                 "measured volume module with `python3 "
                 "scripts/pin_and_size_check.py --accept-volume` after "
-                "`bin/ocelli.sh wasm-volume`. Do not invent the byte count."]
-        + bindings
+                "`bin/ocelli.sh wasm-volume`. Do not invent the byte "
+                "count."] + bindings
     baseline = recorded["bytes"]
     tolerance = recorded["tolerance"]
     if tolerance != TOLERANCE:
-        return [f"volume size tolerance is {tolerance}, not {TOLERANCE}."]
+        return [f"volume size tolerance is {tolerance}, not {TOLERANCE}."] \
+            + bindings
     ceiling = int(baseline * (1 + tolerance))
     print(f"  volume wasm size {size:,} bytes, baseline {baseline:,}, "
           f"ceiling {ceiling:,}")
@@ -992,7 +996,8 @@ def check_video_size() -> list[str]:
     baseline = recorded["bytes"]
     tolerance = recorded["tolerance"]
     if tolerance != TOLERANCE:
-        return [f"video size tolerance is {tolerance}, not {TOLERANCE}."]
+        return [f"video size tolerance is {tolerance}, not {TOLERANCE}."] \
+            + bindings
     ceiling = int(baseline * (1 + tolerance))
     print(f"  video wasm size {size:,} bytes, baseline {baseline:,}, "
           f"ceiling {ceiling:,}")
@@ -1399,16 +1404,28 @@ def main(argv: list[str] | None = None) -> int:
     # accept flag combined with --with-size skips the write instead of
     # writing first and failing after. --scan-wasm-paths above stays the
     # read-only early exit and never writes a budget.
+    # Slice C1 review D2: the bindings check runs beside that scan and
+    # before the video and volume accept writes, so a pack whose bindings
+    # leak or were never emitted is refused before its record certifies
+    # the leaking module's bytes.
     path_problems: list[str] | None = None
     if (args.accept_video or args.accept_mpeg2 or args.accept_volume
             or args.with_size or args.accept_size):
         path_problems = check_wasm_paths()
         problems.extend(path_problems)
-    if args.accept_video and not path_problems:
+    export_problems: list[str] | None = None
+    if args.accept_video or args.accept_volume:
+        export_problems = []
+        if args.accept_video:
+            export_problems.extend(check_video_exports(VIDEO_PKG))
+        if args.accept_volume:
+            export_problems.extend(check_volume_exports(VOLUME_PKG))
+        problems.extend(export_problems)
+    if args.accept_video and not path_problems and not export_problems:
         problems += accept_video_budget()
     if args.accept_mpeg2 and not path_problems:
         problems += accept_mpeg2_budget()
-    if args.accept_volume and not path_problems:
+    if (args.accept_volume and not path_problems and not export_problems):
         problems += accept_volume_budget()
     if args.with_size or args.accept_size:
         if not (args.accept_size and path_problems):

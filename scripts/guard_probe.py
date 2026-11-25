@@ -238,11 +238,15 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
         box.write("tools/oracle/out/run.json", "{}\n")
     elif key in ("python3 scripts/pin_and_size_check.py --with-size",
                  "python3 scripts/pin_and_size_check.py --accept-mpeg2",
+                 "python3 scripts/pin_and_size_check.py --accept-video",
                  "python3 scripts/pin_and_size_check.py --accept-volume"):
         # F-242. The mpeg2 accept shares this control: the path scan needs
         # every pack the pins name, and the accept overwrites the record
         # the with-size branch plants, so one preparation serves both.
-        # F-203. The volume accept joins them for the same reason.
+        # F-203. The volume accept joins them for the same reason, and
+        # slice C1 review D2's video accept joins too: the export checks
+        # run before either write, so the healthy control carries every
+        # pack's emitted bindings as well.
         box.write("crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm", b"\x00" * 1000)
         for name in ("LICENSE-MIT", "LICENSE-APACHE"):
             box.write(f"crates/ocelli-wasm/pkg/{name}",

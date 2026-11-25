@@ -88,10 +88,6 @@ const NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
 /// refusal before any volume exists.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VolumeRefusal {
-    /// The construct request names one staged instance index twice. Refused
-    /// before any parse runs, so the staged set stays duplicate-free by
-    /// construction.
-    RepeatedIndex,
     /// No staged set exists for the series key yet.
     NotStaged,
     /// A staged body is not a readable Part 10 instance response, raw or
@@ -111,10 +107,14 @@ pub enum VolumeRefusal {
 
 impl VolumeRefusal {
     /// The refusal code the refused ring event carries at bytes 8..12.
+    ///
+    /// Code 1 was `RepeatedIndex`, retired when a stage of an index a
+    /// series already holds became a replacement of that slot instead of a
+    /// refusal. The later codes keep their numbers, so the page's event
+    /// vocabulary never shifts underneath a released page.
     #[must_use]
     pub const fn code(self) -> u32 {
         match self {
-            Self::RepeatedIndex => 1,
             Self::NotStaged => 2,
             Self::Parse => 3,
             Self::Multiframe => 4,
@@ -140,9 +140,19 @@ impl VolumeRefusal {
                 VolumeError::FrameAttributes(_) => 23,
                 VolumeError::MissingFrameOfReference => 24,
                 VolumeError::DescriptionMismatch { .. } => 25,
-                // The level, brick and slab refusals cannot arise on the
-                // construct path, which assembles and places level 0 only.
-                _ => 26,
+                // The level, brick, slab and plane-sampling refusals cannot
+                // arise on the construct path, which assembles and places
+                // level 0 only. Named here so a new variant asks for its
+                // own code instead of inheriting 26 silently.
+                VolumeError::LevelAbsent { .. }
+                | VolumeError::LevelShape
+                | VolumeError::BrickNotReady { .. }
+                | VolumeError::SliceNotPresent { .. }
+                | VolumeError::BrickCut { .. }
+                | VolumeError::SlabThickness
+                | VolumeError::SlabNormal
+                | VolumeError::ObliquePlane
+                | VolumeError::PlaneOutOfRange { .. } => 26,
             },
         }
     }
@@ -280,8 +290,10 @@ impl VolumeWorker {
     /// `kind` is 0 for raw local file bytes and 1 for a multipart WADO-RS
     /// instance body, whose boundary is required. The slot is consumed on
     /// success and left in place on every refusal, the foreign-ticket rule
-    /// the session's release export states. A repeated instance index is
-    /// accepted here and refused by name at construct, before any parse.
+    /// the session's release export states. A later stage of the same index
+    /// replaces that slot, the legitimate-replacement rule of decode's
+    /// stage, so a series' staged set never holds a repeated index and the
+    /// set cannot refuse one at construct.
     fn stage(
         &mut self,
         ticket: u32,
@@ -315,7 +327,14 @@ impl VolumeWorker {
             boundary: boundary.to_owned(),
         };
         match self.staged.iter_mut().find(|set| set.series == series) {
-            Some(set) => set.instances.push((instance, body)),
+            Some(set) => match set
+                .instances
+                .iter_mut()
+                .find(|(index, _)| *index == instance)
+            {
+                Some(slot) => *slot = (instance, body),
+                None => set.instances.push((instance, body)),
+            },
             None => self.staged.push(StagedSeries {
                 series,
                 instances: vec![(instance, body)],
@@ -331,11 +350,16 @@ impl VolumeWorker {
     /// from the same viewport not counting twice, because three cells
     /// asking for one series key serialize in the single-threaded worker
     /// and one construction runs. Otherwise the staged set is parsed,
-    /// decoded, converted, grouped and constructed: the duplicate-index
-    /// check runs before any parse, the header-only grouping runs the size
-    /// check over the plane records before any decode, the volume is
-    /// assembled, and slices decode one at a time and are placed in the
-    /// public order, so the decoded series is never held whole.
+    /// decoded, converted, grouped and constructed: the header-only
+    /// grouping runs the size check over the plane records before any
+    /// decode, the volume is assembled, and slices decode one at a time
+    /// and are placed in the public order, so the decoded series is never
+    /// held whole. A refusal keeps the staged set, so the retry AC16 asks
+    /// for can construct it unchanged. A successful construct drops the
+    /// series' staged slots, the plan's ownership ruling, on the build
+    /// path and on the adopt path alike, so the bytes are not held
+    /// resident beside the volume and the same indices can be staged
+    /// again after a release or an eviction.
     fn construct(&mut self, series: u32, viewport: u32) -> Result<u32, VolumeRefusal> {
         if let Some(residency) = self
             .residencies
@@ -345,6 +369,11 @@ impl VolumeWorker {
             if !residency.holds.contains(&viewport) {
                 residency.holds.push(viewport);
             }
+            // An adopt is a successful construct of the series, so its
+            // staged slots drop here too. A residency exists only after a
+            // construct already consumed a staged set, so anything staged
+            // since is superseded and never held beside the volume.
+            self.staged.retain(|set| set.series != series);
             return Ok(u32::try_from(residency.id).unwrap_or(0));
         }
         let Some(position) = self.staged.iter().position(|set| set.series == series) else {
@@ -353,14 +382,6 @@ impl VolumeWorker {
         let Some(staged) = self.staged.get(position) else {
             return Err(VolumeRefusal::NotStaged);
         };
-        let mut indices: Vec<u32> = staged.instances.iter().map(|(index, _)| *index).collect();
-        indices.sort_unstable();
-        if indices
-            .windows(2)
-            .any(|pair| matches!(pair, [first, second] if first == second))
-        {
-            return Err(VolumeRefusal::RepeatedIndex);
-        }
         // Pass 1, headers only, one instance at a time: parse, project,
         // refuse a multiframe source, refuse an encapsulated Pixel Data
         // this slice's decode does not read, and extract the plane record.
@@ -410,6 +431,10 @@ impl VolumeWorker {
         }
         let id = u64::from(self.next_residency_id);
         self.next_residency_id = next_nonzero(self.next_residency_id);
+        // The plan's ownership ruling: the series' staged slots drop after
+        // its successful construct. A refusal above returned early and kept
+        // them for the retry.
+        self.staged.remove(position);
         self.residencies.push(Residency {
             series,
             id,
@@ -436,7 +461,12 @@ impl VolumeWorker {
     /// A release from a viewport that holds nothing changes nothing. The
     /// residency drops only when the last holding viewport releases, so
     /// replacing the series in one preset cell never pulls the volume out
-    /// from under the other two.
+    /// from under the other two. Every hold release lands a released event
+    /// on the ring, not only the last one: the plan's ruling is that
+    /// residency is reference-counted per viewport and released per
+    /// viewport, so kind 7 names one viewport's hold release and never
+    /// means the volume is gone. The payload's residency id is what ties
+    /// the event to the volume that may still be resident.
     fn release(&mut self, series: u32, viewport: u32) -> bool {
         let Some(position) = self
             .residencies
@@ -706,8 +736,9 @@ fn plane_record(metadata: &MetadataSet) -> Result<PlaneRecord, VolumeRefusal> {
     let description = StoredPixelDescription::new(dimensions, layout, bits);
     // PS3.3 C.7.6.2.1-1: Image Position (Patient), then Image Orientation
     // (Patient) as the row cosine triplet then the column cosine triplet,
-    // and PixelSpacing as row millimetres then column millimetres,
-    // Table C.7-10, the order `frame_plane` keeps.
+    // and PixelSpacing as Table C.7-10 words it, the spacing between
+    // adjacent rows, then the spacing between adjacent columns, the order
+    // `frame_plane` keeps.
     let position = fixed_decimals::<3>(
         metadata,
         Tag(0x0020, 0x0032),
@@ -995,8 +1026,9 @@ mod tests {
     }
 
     /// One synthetic axial slice, PS3.3 C.7.6.2.1-1 geometry: IOP
-    /// `1\0\0\0\1\0`, PixelSpacing `0.8\1.6`, so row millimetres 0.8 and
-    /// column millimetres 1.6, Table C.7-10's row-then-column order.
+    /// `1\0\0\0\1\0`, PixelSpacing `0.8\1.6`, so the spacing between
+    /// adjacent rows is 0.8 and between adjacent columns is 1.6,
+    /// Table C.7-10's row-then-column order.
     struct SliceSpec {
         instance: u32,
         ipp: [f64; 3],
@@ -1012,6 +1044,9 @@ mod tests {
         encapsulated_pixel: bool,
         spacing_between_slices: Option<&'static str>,
         slope: &'static str,
+        intercept: &'static str,
+        number_of_frames: Option<&'static str>,
+        frame_of_reference: &'static str,
         modality_lut_sequence: bool,
         drop_frame_of_reference: bool,
     }
@@ -1033,6 +1068,9 @@ mod tests {
                 encapsulated_pixel: false,
                 spacing_between_slices: None,
                 slope: "1",
+                intercept: "0",
+                number_of_frames: None,
+                frame_of_reference: FRAME_OF_REFERENCE,
                 modality_lut_sequence: false,
                 drop_frame_of_reference: false,
             }
@@ -1066,10 +1104,14 @@ mod tests {
         file.extend(text(0x0020, 0x0032, "DS", &ipp_text));
         file.extend(text(0x0020, 0x0037, "DS", "1\\0\\0\\0\\1\\0"));
         if !spec.drop_frame_of_reference {
-            file.extend(text(0x0020, 0x0052, "UI", FRAME_OF_REFERENCE));
+            file.extend(text(0x0020, 0x0052, "UI", spec.frame_of_reference));
         }
         file.extend(us(0x0028, 0x0002, 1));
         file.extend(text(0x0028, 0x0004, "CS", "MONOCHROME2"));
+        if let Some(frames) = spec.number_of_frames {
+            // Number of Frames, PS3.3 C.7.6.6, VR IS.
+            file.extend(text(0x0028, 0x0008, "IS", frames));
+        }
         file.extend(us(0x0028, 0x0010, spec.rows));
         file.extend(us(0x0028, 0x0011, spec.columns));
         file.extend(text(0x0028, 0x0030, "DS", "0.8\\1.6"));
@@ -1080,7 +1122,7 @@ mod tests {
         file.extend(us(0x0028, 0x0101, spec.bits_stored));
         file.extend(us(0x0028, 0x0102, spec.high_bit));
         file.extend(us(0x0028, 0x0103, u16::from(spec.signed)));
-        file.extend(text(0x0028, 0x1052, "DS", "0"));
+        file.extend(text(0x0028, 0x1052, "DS", spec.intercept));
         file.extend(text(0x0028, 0x1053, "DS", spec.slope));
         if spec.modality_lut_sequence {
             file.extend(el(0x0028, 0x3010, "SQ", &[]));
@@ -1231,6 +1273,41 @@ mod tests {
         .unwrap_or(([0; 3], [0.0; 3], [0.0; 3]))
     }
 
+    /// One residency's slice bytes by series key and sorted slice index, or
+    /// None the assertions refuse. The reads go through `iter().find()`,
+    /// the workspace denying `indexing_slicing`.
+    fn residency_slice(series: u32, index: usize) -> Option<Vec<u8>> {
+        with_worker(|worker| {
+            worker
+                .residencies
+                .iter()
+                .find(|residency| residency.series == series)
+                .and_then(|residency| {
+                    let index = u32::try_from(index).ok()?;
+                    residency
+                        .volume
+                        .data
+                        .slice(index)
+                        .map(|slice| slice.to_vec())
+                })
+        })
+        .unwrap_or(None)
+    }
+
+    /// One series' staged instance count, or None when nothing is staged.
+    /// The reads go through `iter().find()`, the workspace denying
+    /// `indexing_slicing`.
+    fn staged_count(series: u32) -> Option<usize> {
+        with_worker(|worker| {
+            worker
+                .staged
+                .iter()
+                .find(|set| set.series == series)
+                .map(|set| set.instances.len())
+        })
+        .unwrap_or(None)
+    }
+
     #[test]
     fn the_residency_budget_is_pinned_and_holds_the_largest_corpus_series() {
         // The plan's residency ruling: the value is chosen by the
@@ -1299,7 +1376,12 @@ mod tests {
     }
 
     #[test]
-    fn construct_refuses_a_repeated_instance_index_before_any_parse() {
+    fn restaging_an_index_replaces_its_slot() {
+        // The plan's ownership row: a later stage of the same index
+        // replaces the slot, the legitimate-replacement rule of decode's
+        // stage, so the constructed volume holds the second bytes. A
+        // refusal that kept both copies would answer RepeatedIndex, and a
+        // replacement that kept the first bytes would fail the assertion.
         reset();
         stage_slice(
             3,
@@ -1309,14 +1391,95 @@ mod tests {
                 ..SliceSpec::default()
             },
         );
-        // The second stage of index 0 carries bytes that are not DICOM at
-        // all. A construct that parsed before the duplicate check would
-        // answer Parse, code 3, and this test would see it.
-        stage(3, 0, b"not dicom", 0, "");
-        assert_eq!(volume_construct(3, 1), 0);
-        let events = drained_events();
-        assert_eq!(events.len(), 1);
-        assert_eq!(refusal_code(&events, 0), 1, "RepeatedIndex");
+        stage_slice(
+            3,
+            1,
+            &SliceSpec {
+                instance: 1,
+                ipp: [0.0, 0.0, 10.0],
+                pixel: vec![20, 21, 22, 23, 24, 25],
+                ..SliceSpec::default()
+            },
+        );
+        // The second stage of index 0 replaces the first: same geometry,
+        // different bytes.
+        stage_slice(
+            3,
+            0,
+            &SliceSpec {
+                ipp: [0.0, 0.0, 0.0],
+                pixel: vec![50, 51, 52, 53, 54, 55],
+                ..SliceSpec::default()
+            },
+        );
+        assert_ne!(volume_construct(3, 1), 0);
+        // Sorted position 0 is the z = 0 slice, arrival index 0, the
+        // replaced slot.
+        assert_eq!(
+            residency_slice(3, 0),
+            Some(vec![50, 51, 52, 53, 54, 55]),
+            "the replaced bytes"
+        );
+    }
+
+    #[test]
+    fn staged_slots_drop_after_each_successful_construct() {
+        // The plan's ownership row: the series' staged slots drop after its
+        // successful construct, so the evicted cell that re-stages and
+        // re-constructs, the retry after a transient refusal and the
+        // re-entry after the last release can all stage the same indices
+        // again. A construct that kept the set would answer RepeatedIndex
+        // on the second pass, and a refusal must keep the set for that
+        // retry.
+        reset();
+        for instance in 0..2_u32 {
+            stage_slice(
+                16,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(staged_count(16), Some(2));
+        assert_ne!(volume_construct(16, 1), 0);
+        assert_eq!(staged_count(16), None, "the staged set dropped");
+        // Release the only hold, re-stage the same indices, construct
+        // again.
+        assert_eq!(volume_release(16, 1), 1);
+        for instance in 0..2_u32 {
+            stage_slice(
+                16,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(staged_count(16), Some(2));
+        assert_ne!(volume_construct(16, 1), 0);
+        assert_eq!(staged_count(16), None);
+        // A construct that adopts the still-resident residency is a
+        // successful construct of the series too, so staging before it
+        // drops the staged slots at the adopt as well.
+        for instance in 0..2_u32 {
+            stage_slice(
+                16,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(staged_count(16), Some(2));
+        assert_ne!(volume_construct(16, 1), 0);
+        assert_eq!(staged_count(16), None);
     }
 
     #[test]
@@ -1422,6 +1585,248 @@ mod tests {
         let events = drained_events();
         assert_eq!(events.len(), 1);
         assert_eq!(refusal_code(&events, 0), 20, "ModalityDisagreement");
+    }
+
+    #[test]
+    fn signed_sixteen_bit_samples_convert_with_their_stored_sign() {
+        // PS3.3 C.7.6.3.1: Pixel Data is interpreted through Bits
+        // Allocated, Bits Stored, High Bit and Pixel Representation. With
+        // Bits Stored 16 and High Bit 15 every bit is a stored bit, so
+        // each little-endian word is its own two's-complement signed
+        // value. The stored slice-0 values, hand-computed:
+        //   -1000  = 0xFC18 -> bytes 24, 252
+        //   1000   = 0x03E8 -> bytes 232, 3
+        //   -1     = 0xFFFF -> bytes 255, 255
+        //   0      = 0x0000 -> bytes 0, 0
+        //   32767  = 0x7FFF -> bytes 255, 127
+        //   -32768 = 0x8000 -> bytes 0, 128
+        // The OW containers carry those same little-endian words, and the
+        // volume's I16 bytes are the same values re-emitted. A conversion
+        // that clamped negatives to zero would turn 24, 252 into 0, 0 and
+        // this test would see it.
+        reset();
+        let pixels: Vec<u8> = [24_u8, 252, 232, 3, 255, 255, 0, 0, 255, 127, 0, 128].to_vec();
+        for instance in 0..2_u32 {
+            stage_slice(
+                17,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: pixels.clone(),
+                    bits_allocated: 16,
+                    bits_stored: 16,
+                    high_bit: 15,
+                    signed: true,
+                    pixel_vr: "OW",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(17, 1), 0);
+        assert_eq!(
+            residency_slice(17, 0),
+            Some(vec![24, 252, 232, 3, 255, 255, 0, 0, 255, 127, 0, 128]),
+            "the signed bytes as stored"
+        );
+    }
+
+    #[test]
+    fn signed_twelve_bit_samples_sign_extend_from_bit_eleven() {
+        // PS3.3 C.7.6.3.1: with Bits Stored 12 and High Bit 11 the stored
+        // value is the twelve bits ending at High Bit, so a signed sample
+        // with bit 11 set is negative and the bits above 11 are not part
+        // of the value. The stored slice-0 words, hand-computed with the
+        // mask to 12 bits and the sign extension from bit 11:
+        //   0x0FFF  twelve set bits, bit 11 set  -> -1    -> 255, 255
+        //   0x0800  only bit 11 set              -> -2048 -> 0, 248
+        //   0xF7FF  garbage 0xF000 above bit 11, masked to 0x07FF
+        //                                         -> 2047  -> 255, 7
+        //   0x0001  bit 11 clear                 -> 1     -> 1, 0
+        //   0x1000  garbage bit 12, masked to 0x0000
+        //                                         -> 0     -> 0, 0
+        //   0x07FF  bit 11 clear                 -> 2047  -> 255, 7
+        // A conversion that read the whole word, or that shifted the sign
+        // from bit 15, would answer 4095, -2048, -2049, 1, 4096, 2047 and
+        // this test would see it.
+        reset();
+        let pixels: Vec<u8> = [255_u8, 15, 0, 8, 255, 247, 1, 0, 0, 16, 255, 7].to_vec();
+        for instance in 0..2_u32 {
+            stage_slice(
+                18,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: pixels.clone(),
+                    bits_allocated: 16,
+                    bits_stored: 12,
+                    high_bit: 11,
+                    signed: true,
+                    pixel_vr: "OW",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(18, 1), 0);
+        assert_eq!(
+            residency_slice(18, 0),
+            Some(vec![255, 255, 0, 248, 255, 7, 1, 0, 0, 0, 255, 7]),
+            "masked to 12 bits, sign-extended from bit 11"
+        );
+    }
+
+    #[test]
+    fn unsigned_sixteen_bit_samples_above_32767_keep_their_stored_value() {
+        // PS3.3 C.7.6.3.1: Pixel Representation 0 is unsigned, so a sample
+        // above 32767 is its own large value and never a negative
+        // two's-complement one. The stored slice-0 values, hand-computed:
+        //   40000 = 0x9C40 -> bytes 64, 156
+        //   65535 = 0xFFFF -> bytes 255, 255
+        //   0     = 0x0000 -> bytes 0, 0
+        //   1     = 0x0001 -> bytes 1, 0
+        //   32768 = 0x8000 -> bytes 0, 128
+        //   1000  = 0x03E8 -> bytes 232, 3
+        // A conversion that shifted the unsigned range down by 32768 would
+        // turn 64, 156 into 0, 28 and this test would see it.
+        reset();
+        let pixels: Vec<u8> = [64_u8, 156, 255, 255, 0, 0, 1, 0, 0, 128, 232, 3].to_vec();
+        for instance in 0..2_u32 {
+            stage_slice(
+                19,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: pixels.clone(),
+                    bits_allocated: 16,
+                    bits_stored: 16,
+                    high_bit: 15,
+                    signed: false,
+                    pixel_vr: "OW",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(19, 1), 0);
+        assert_eq!(
+            residency_slice(19, 0),
+            Some(vec![64, 156, 255, 255, 0, 0, 1, 0, 0, 128, 232, 3]),
+            "the unsigned bytes as stored"
+        );
+    }
+
+    #[test]
+    fn the_volume_holds_stored_values_and_not_the_rescaled_ones() {
+        // AC7, PS3.3 C.11.1. The volume holds stored values and the worker
+        // applies no modality transform: C2b's LutChain applies the series
+        // transform once at draw time, so an application here would be the
+        // double application AC7 names. Rescale Slope 2 and Intercept
+        // -1024 turn the stored 10 into 2 * 10 - 1024 = -1004, so bytes
+        // converted from rescaled values would not be 10, 11, 12, 13, 14,
+        // 15 and this test would see it.
+        reset();
+        for instance in 0..2_u32 {
+            stage_slice(
+                20,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    slope: "2",
+                    intercept: "-1024",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(20, 1), 0);
+        assert_eq!(
+            residency_slice(20, 0),
+            Some(vec![10, 11, 12, 13, 14, 15]),
+            "the stored bytes, not the rescaled ones"
+        );
+    }
+
+    #[test]
+    fn a_multiframe_source_refuses_by_name() {
+        // PS3.3 C.7.6.6: NumberOfFrames above one is an enhanced multiframe
+        // source, refused by name in this story.
+        reset();
+        for instance in 0..2_u32 {
+            stage_slice(
+                21,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    number_of_frames: Some("2"),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(21, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 4, "Multiframe");
+        assert!(with_worker(|worker| worker.residencies.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn a_missing_frame_of_reference_refuses_by_name() {
+        // PS3.3 C.7.6.2.1-1: a slice without its Frame of Reference UID
+        // cannot be grouped into a patient-space volume, so the construct
+        // refuses by name.
+        reset();
+        for instance in 0..2_u32 {
+            stage_slice(
+                22,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    drop_frame_of_reference: true,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(22, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 24, "MissingFrameOfReference");
+        assert!(with_worker(|worker| worker.residencies.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn two_frame_of_reference_uids_refuse_not_one_volume() {
+        // PS3.3 C.7.6.2.1-1: two slices under two Frame of Reference UIDs
+        // are two volumes' evidence, so the grouping refuses by name
+        // instead of assembling one volume out of both.
+        reset();
+        stage_slice(
+            23,
+            0,
+            &SliceSpec {
+                instance: 0,
+                ipp: [0.0, 0.0, 0.0],
+                frame_of_reference: "2.25.203",
+                ..SliceSpec::default()
+            },
+        );
+        stage_slice(
+            23,
+            1,
+            &SliceSpec {
+                instance: 1,
+                ipp: [0.0, 0.0, 10.0],
+                frame_of_reference: "2.25.777",
+                ..SliceSpec::default()
+            },
+        );
+        assert_eq!(volume_construct(23, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 14, "NotOneVolume");
+        assert!(with_worker(|worker| worker.residencies.is_empty()).unwrap_or(false));
     }
 
     #[test]
@@ -1647,9 +2052,23 @@ mod tests {
         assert_eq!(volume_construct(13, 1), first);
         assert_eq!(residency_holds(13).1, vec![1, 2]);
 
-        // Releasing a holding viewport leaves the residency for the other.
+        // Releasing a holding viewport leaves the residency for the other,
+        // and the release still lands its released event: kind 7 is a
+        // per-viewport hold release, the plan's released-per-viewport
+        // ruling, never a statement that the volume is gone.
         assert_eq!(volume_release(13, 1), 1);
         assert_eq!(residency_holds(13).1, vec![2]);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event(&events, 0).0, 7, "the released kind");
+        assert_eq!(event(&events, 0).1, 1, "the releasing viewport");
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            u64::from(first).to_le_bytes(),
+            "the still-resident residency id"
+        );
+        // The residency survives the non-last release.
+        assert_ne!(residency_holds(13).0, 0);
         // Releasing a viewport that holds nothing changes nothing.
         assert_eq!(volume_release(13, 1), 0);
         // The last hold frees the volume.
