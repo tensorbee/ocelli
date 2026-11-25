@@ -2734,7 +2734,7 @@ The level constraints, Table 8-8 printed p. 112, for frame pictures:
 f_code[0][0] and f_code[1][0] in 1 to 7 at Low, 1 to 8 at Main and 1 to 9 at
 High-1440 and High, and f_code[0][1] and f_code[1][1] in 1 to 4 at Low and
 1 to 5 at Main, High-1440 and High, with the vertical vector range of
-6.3.10's f_code definition, -64 to 63.5 at Low and -128 to 127.5 at Main,
+7.6.3.1 and Table 7-8, -64 to 63.5 at Low and -128 to 127.5 at Main,
 High-1440 and High. For field pictures the vertical f_codes are 1 to 3 at
 Low and 1 to 4 at Main, High-1440 and High, and the vertical vector range
 -32 to 31.5 at Low and -64 to 63.5 at Main, High-1440 and High.

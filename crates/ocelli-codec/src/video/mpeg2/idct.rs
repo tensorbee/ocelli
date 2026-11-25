@@ -13,12 +13,11 @@
 //! IEEE 1180 by a reference to ISO/IEC 23002-1 and its Annexes A and B,
 //! which is a payment-only standard nobody on the project has read, so
 //! conformance to ISO/IEC 23002-1 is open evidence for that reason, never a
-//! pass. The operator
-//! decision in the F-242 plan, question 1, is a separable IDCT in `f64`
-//! written directly from that definition, its result rounded once after
-//! both one-dimensional passes and saturated once. A fixed-point IDCT may
-//! replace it only after passing the same Annex A accuracy test,
-//! `tests/mpeg2_idct.rs`.
+//! pass. The operator decision in the F-242 plan, question 1, is a
+//! separable IDCT in `f64` written directly from that definition, its
+//! result rounded once after both one-dimensional passes and saturated
+//! once. A fixed-point IDCT may replace it only after passing the same
+//! Annex A accuracy test, `tests/mpeg2_idct.rs`.
 
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
