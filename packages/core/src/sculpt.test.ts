@@ -137,12 +137,25 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     // near, as is the point (40, -4) on the top edge.
     expect(markNearGeometry(text, "text", 2, -4, 1)).toBe(true);
     expect(markNearGeometry(text, "text", 40, -4, 1)).toBe(true);
+    // The click (78, 10) is on the right edge and the click (40, 18)
+    // on the bottom edge, both outside the anchor radius,
+    // hypot(78, 10) about 78.6 and hypot(40, 18) about 43.9, so an
+    // exclusive edge comparison would refuse a click on the drawn box.
+    // One px past either edge is outside the box and the radius.
+    expect(markNearGeometry(text, "text", 78, 10, 1)).toBe(true);
+    expect(markNearGeometry(text, "text", 40, 18, 1)).toBe(true);
+    expect(markNearGeometry(text, "text", 79, 10, 1)).toBe(false);
+    expect(markNearGeometry(text, "text", 40, 19, 1)).toBe(false);
     // Outside the box, and hypot(90, 10), about 90.55, from the anchor.
     expect(markNearGeometry(text, "text", 90, 10, 5)).toBe(false);
     // The anchor rule reaches outside the box: (0, -8) is 8 from the
     // anchor and above the box's top edge.
     expect(markNearGeometry(text, "text", 0, -8, 10)).toBe(true);
     expect(markNearGeometry(text, "text", 0, -20, 10)).toBe(false);
+    // The click (0, -10) sits exactly at the radius, 10 from the
+    // anchor and above the box's top edge, so an equal distance is
+    // near and a strict comparison would refuse it.
+    expect(markNearGeometry(text, "text", 0, -10, 10)).toBe(true);
     // A text mark without its box refuses.
     expect(markNearGeometry([{ x: 0, y: 0 }], "text", 0, 0, 10)).toBeNull();
     expect(
@@ -212,6 +225,13 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     // would refuse it.
     expect(markNearGeometry(bracket, "height", 55, 50, 5)).toBe(true);
     expect(markNearGeometry(bracket, "height", 55, 50, 4)).toBe(false);
+    // The click (90, 100) sits on the last leg, 0 away, and 40 from
+    // the mid column's end, so a rule that dropped the last leg would
+    // refuse a click on the drawn ink. The click (90, 105) is 5 off
+    // the last leg and hypot(40, 5), about 40.3, from the mid column.
+    expect(markNearGeometry(bracket, "height", 90, 100, 10)).toBe(true);
+    expect(markNearGeometry(bracket, "height", 90, 105, 5)).toBe(true);
+    expect(markNearGeometry(bracket, "height", 90, 105, 4)).toBe(false);
     // The click (25, 25) sits on the undrawn diagonal, 25 from the
     // first leg and 25 from the mid column, and on no drawn ink.
     expect(markNearGeometry(bracket, "height", 25, 25, 10)).toBe(false);
@@ -255,8 +275,8 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     expect(markNearGeometry(angle, "angle", 6, 1, 1)).toBe(false);
     // The click (0.8, 3.1) sits 2 from the undrawn closing side a
     // closed chain would add between (4, 3) and (0, 0), since
-    // abs(3 x 0.8 - 4 x 3.1) / 5 = 2, while it is 3 from the first arm
-    // and hypot(3.2, 0.1), about 3.2, from the second, so a closed
+    // abs(3 x 0.8 - 4 x 3.1) / 5 = 2, while it is 3.1 from the first
+    // arm and hypot(3.2, 0.1), about 3.2, from the second, so a closed
     // chain would erase a click on no ink.
     expect(markNearGeometry(angle, "angle", 0.8, 3.1, 3)).toBe(false);
     expect(markNearGeometry(angle, "angle", 0.8, 3.1, 4)).toBe(true);
@@ -570,6 +590,26 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     expect(markNearGeometry(wide, "ellipse", 134, 8, 10)).toBe(true);
     expect(markNearGeometry(wide, "ellipse", 134, 8, 3)).toBe(true);
     expect(markNearGeometry(wide, "ellipse", 134, 8, 2)).toBe(false);
+    // A third ellipse with integer endpoints, the review's D1 row,
+    // PS3.3 C.18.6.1.2 ELLIPSE. The major (0, 0) to (40, 30) gives the
+    // centre (20, 15), semi-axis 25 on the 3-4-5 direction (4/5, 3/5),
+    // and the minor (14, 23) to (26, 7) gives semi-axis 10. The
+    // evolute limit is (25^2 - 10^2) / 25 = 21. The click (8, 6) is 15
+    // along the major axis from the centre, inside the limit, so the
+    // nearest outline point is the off-axis normal foot at
+    // cos t = 15 x 25 / 525 = 5/7, and the distance is
+    // hypot(15 - 125/7, 10 x sqrt(24/49)) = 20 / sqrt(7), about
+    // 7.5593. The frame rotation's rounding leaves the click a residue
+    // off the axis, the near-exact case the bisection loses.
+    const tilted = [
+      { x: 0, y: 0 },
+      { x: 40, y: 30 },
+      { x: 14, y: 23 },
+      { x: 26, y: 7 },
+    ];
+    expect(markNearGeometry(tilted, "ellipse", 8, 6, 10)).toBe(true);
+    expect(markNearGeometry(tilted, "ellipse", 8, 6, 7.56)).toBe(true);
+    expect(markNearGeometry(tilted, "ellipse", 8, 6, 7.55)).toBe(false);
   });
 
   it("measures the true distance to an eccentric ellipse's outline", () => {
@@ -624,9 +664,11 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     // from the centre, inside the evolute limit, so the nearest
     // outline point is the off-axis normal foot at
     // cos t = 15 x 20 / 336 = 25/28, and the distance is
-    // sqrt(1036) / 7, about 4.5981, confirmed by sampling.
-    expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 5)).toBe(true);
-    expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 4)).toBe(false);
+    // sqrt(1036) / 7, about 4.5981, confirmed by sampling. The radii
+    // straddle the worked value to 1e-4, so a wrong distance like the
+    // 4.9156 the bisection returned before the axis snap cannot pass.
+    expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 4.6)).toBe(true);
+    expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 4.59)).toBe(false);
   });
 
   it("refuses non-finite input, a non-positive radius and an unknown shape", () => {
