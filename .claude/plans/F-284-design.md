@@ -1274,3 +1274,11 @@ geometry disagree the drawn geometry wins.
   unchanged.
 - **Scope 2's `!containsPoint` wording** is superseded by pass 1's
   containment ruling, which counts the closing edge.
+
+## Lead ruling for the sculptor push, slice A2b review pass 3, 2026-11-25
+
+- **A push that would leave fewer than three points returns null.** A closed
+  contour of fewer than three points has no area, so the page could not
+  remeasure it. The reference returns such a ring, so this is a stated
+  departure: the push is refused, the ring is unchanged and no entry is
+  committed, the same outcome as the other null cases.
