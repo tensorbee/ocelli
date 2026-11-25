@@ -634,7 +634,7 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
       expect(markNearGeometry(wide, "ellipse", 15, residue, 7.5592)).toBe(false);
     }
     // a = 1000, b = 400, x = 500: limit 840, distance
-    // 400 sqrt(1 - 250000 / 840000), about 335.232682.
+    // 400 sqrt(1 - 250000 / 840000), about 335.232684.
     const large = [
       { x: -1000, y: 0 },
       { x: 1000, y: 0 },
@@ -698,7 +698,7 @@ describe("markNearGeometry, the eraser's per-kind near test", () => {
     // outline point is the off-axis normal foot at
     // cos t = 15 x 20 / 336 = 25/28, and the distance is
     // sqrt(1036) / 7, about 4.598136, confirmed by sampling. The radii
-    // straddle the worked value to 1e-4, so a wrong distance like the
+    // straddle the worked value on the 1e-4 grid, so a wrong distance like the
     // 4.9156 the bisection returned before the axis snap cannot pass.
     expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 4.5982)).toBe(true);
     expect(markNearGeometry(rotated, "ellipse", 15 * cosine, 15 * sine, 4.5980)).toBe(false);
