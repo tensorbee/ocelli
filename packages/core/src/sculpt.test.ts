@@ -1416,6 +1416,43 @@ describe("sculptor push, F-284 slice A2b", () => {
     expect(externalRing).toEqual(untouched);
   });
 
+  it("commits a push whose result is exactly three points", () => {
+    // Review pass 4 D1: the fewer-than-three guard is pinned from above
+    // too, since a pushed ring of exactly three points is a valid closed
+    // contour the guard must commit. The input is an exact integer ring
+    // of 13 points with the cursor centre (-2.0352718234062195,
+    // -4.847538471221924), radius 12.641392469406128 and minSpacing 1,
+    // copied from the review's selfIntInt sweep, chosen so the push's
+    // result is exactly three points. The expected ring is printed from
+    // the reference transcription, rev-284p4/refpush.mjs, the literal
+    // SculptorTool.js 97-309 walk with closed = true, never from the
+    // port, and the transcription is the cited source, the sculptor
+    // push being a UI interaction rule with no PS3.3 object behind it.
+    const ring = [
+      { x: 9, y: 18 },
+      { x: 20, y: 3 },
+      { x: -26, y: -18 },
+      { x: 30, y: 0 },
+      { x: -14, y: 9 },
+      { x: -22, y: -13 },
+      { x: 8, y: 22 },
+      { x: 8, y: -8 },
+      { x: 19, y: 28 },
+      { x: -7, y: -15 },
+      { x: 1, y: -29 },
+      { x: -26, y: -6 },
+      { x: -1, y: -22 },
+    ];
+    expectRing(
+      sculptPush(ring, -2.0352718234062195, -4.847538471221924, 12.641392469406128, 1),
+      [
+        [19, 28],
+        [5.270117505338077, 5.469248350314466],
+        [7.10353707426647, 3.886703081275721],
+      ],
+    );
+  });
+
   it("refuses a push with no mark vertex within the radius", () => {
     // The state table's refusal row for the sculptor drag, no mark
     // within the radius, the drag does nothing and commits no entry.
