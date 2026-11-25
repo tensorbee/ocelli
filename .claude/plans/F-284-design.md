@@ -1215,3 +1215,24 @@ the sculptor follows its rule where the review found the plan short of it.
   `SculptorTool.js` at the lines Scope 2 cites, read from the oracle's
   pinned `@cornerstonejs/tools` 5.8.2 under `tools/oracle/node_modules`
   (MIT, in bounds), with this plan's departures applied.
+
+## Lead rulings for the eraser, slice A2a review pass 1, 2026-11-25
+
+Cornerstone 5.8.2 is the floor, so where Scope 1 reads narrower than the
+reference the reference wins, and where the reference and the drawn
+geometry disagree the drawn geometry wins.
+
+- **Ellipse.** Near is the analytic distance from the click to the drawn
+  outline, the closest point on the ellipse, within the eraser radius. The
+  gap along the ray from the centre is not that distance and is refused.
+- **Circle.** The circle takes the ellipse rule with its drawn semi-axes in
+  client px, so a circle drawn as an ellipse before the reply lands, or under
+  a display aspect that differs from the spacing ratio, is judged by what is
+  drawn.
+- **Height.** Near is measured to the three drawn bracket segments the page
+  draws, not to the undrawn segment between the two points.
+- **ETDRS.** Near is within the eraser radius of any drawn ring or spoke, or
+  within 10 px of the grid's centre, the reference's rule.
+- **Text.** Near is the anchor or inside the label's drawn bounding box,
+  which the page measures and passes in, because `packages/core` cannot
+  measure text.
