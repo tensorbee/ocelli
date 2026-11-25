@@ -1236,3 +1236,26 @@ geometry disagree the drawn geometry wins.
 - **Text.** Near is the anchor or inside the label's drawn bounding box,
   which the page measures and passes in, because `packages/core` cannot
   measure text.
+
+## Lead rulings for the sculptor push, slice A2b review pass 1, 2026-11-25
+
+- **The wrap crossing keeps the reference's index.** A crossing found at the
+  ring's wrap records `index: i`, as `SculptorTool.js` does, not `i % length`.
+  This plan states no departure there, and the reviewer measured the modulo
+  form changing 378 of 200 000 star-ring pushes into different rings.
+- **Containment counts the closing edge, a stated departure.** The reference's
+  `containsPoint(..., {closed: true})` never tests the closing edge, so it
+  calls the Tests row's third ring's press external and pushes over the far
+  side. This plan counts the closing edge, which is the correct containment
+  of a closed ring and the reading the third fixture case requires. It is a
+  departure because it is measurably better: the reference's answer moves
+  the boundary away from the cursor on a press inside the region.
+- **Equality follows the reference.** Angle and point equality use the
+  reference's `isEqual` tolerance of 1e-5, not exact equality.
+- **The minSpacing drop's closing pair follows the reference.** Whether the
+  last point is compared with the first is whatever `SculptorTool.js` does,
+  read from the pinned 5.8.2 source and stated in the comment.
+- **`sculptPush` is public surface in this slice.** It is exported from
+  `packages/core/src/index.ts`, entered in `index.test.ts`'s census and
+  documented in `docs/lld/public-api.md`, as `markNearGeometry` was. Its
+  internal seams stay out of `index.ts`.
