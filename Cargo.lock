@@ -1389,6 +1389,7 @@ dependencies = [
  "ocelli-render",
  "ocelli-viewport",
  "ocelli-volume",
+ "pollster",
  "serde",
  "serde_json",
  "wasm-bindgen",

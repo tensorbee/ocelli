@@ -10,9 +10,8 @@ use std::cell::RefCell;
 use js_sys::Reflect;
 use js_sys::Uint8ClampedArray;
 use ocelli_render::{
-    BlendMode, DeviceState, GpuContext, Pass, RasterResult, Recovered, RenderGraph,
-    ResolvedAdapter, StackPass, StoredRoute, TierRequest, ViewportId, VoiParams, device_extent,
-    resolve, resolve_adapter,
+    DeviceState, GpuContext, RasterResult, Recovered, RenderGraph, ResolvedAdapter, TierRequest,
+    ViewportId, device_extent, resolve, resolve_adapter,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -320,15 +319,18 @@ pub(crate) fn volume_install_recovered(recovered: &Recovered) -> Result<(), Stri
 
 /// Re-attach one GPU cell's canvas after a recovery, the driver's call per
 /// GPU cell before its re-show, review D3. The surface is created from the
-/// cell's own retained canvas, bound at the cell's extent, and the
-/// viewport's GPU slot is recreated from the pass the registry still
-/// holds, because `install_recovered` dropped that too and a later
-/// `show_ortho` would refuse `NotRebound` against it.
+/// cell's own retained canvas, then configured at the cell's extent before
+/// the graph binds it, `bind_surface`'s documented contract, D2's ruling,
+/// because the first re-show's tick acquires from every re-attached
+/// surface, the GPU cell that holds no plane included. The viewport's GPU
+/// slot is recreated through `rebind_stored`, D1's ruling, because
+/// `install_recovered` dropped it and a later `show_ortho` would refuse
+/// `NotRebound` against it.
 ///
 /// # Errors
 ///
 /// The table is busy, no device is open, the viewport has no row, or the
-/// surface, bind or rebind refused.
+/// surface, configure, bind or rebind refused.
 #[cfg(feature = "volume-worker")]
 pub(crate) fn volume_rebind_surface(
     viewport: u32,
@@ -341,12 +343,15 @@ pub(crate) fn volume_rebind_surface(
         };
         let Table {
             context,
+            adapter,
             graph,
             rows,
             ..
         } = &mut *table;
         let index = row_index(viewport)?;
-        let (Some(context), Some(graph)) = (context.as_ref(), graph.as_mut()) else {
+        let (Some(context), Some(adapter), Some(graph)) =
+            (context.as_ref(), adapter.as_ref(), graph.as_mut())
+        else {
             return Err("no device is open".to_owned());
         };
         let id = rows
@@ -357,13 +362,27 @@ pub(crate) fn volume_rebind_surface(
         let surface = context
             .attach_target(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
             .map_err(|error| error.to_string())?;
+        // D2, the lead ruling after slice C2b review pass 2: the surface
+        // configures before the graph binds it, `bind_surface`'s documented
+        // contract, on every path that binds one, this one included. The
+        // first re-show's tick acquires from every re-attached surface, so
+        // a GPU cell that holds no plane, which no re-show reconfigures, is
+        // configured here or never.
+        let format = context
+            .configure_viewport(&surface, adapter, extent)
+            .map_err(|error| error.to_string())?;
+        if format != graph.color_format() {
+            return Err(
+                "the surface format is not the format the graph was compiled for".to_owned(),
+            );
+        }
         graph
             .bind_surface(id, surface, extent)
             .map_err(|error| error.to_string())?;
-        let (target, source) = placeholder_views(context.device(), graph.color_format());
-        graph
-            .rebind(context, id, target, source)
-            .map_err(|error| error.to_string())
+        // D1's ruling: the row owns a stored extent, so the rebind goes
+        // through `rebind_stored`, and the caller uploads again through
+        // `reshow_gpu`'s `show_ortho`.
+        crate::volume::rebind_volume_row(graph, context, adapter, id)
     })
 }
 
@@ -479,19 +498,20 @@ fn attach_with_context(
     let id = if let Some(id) = existing {
         id
     } else {
-        let (target, source) = placeholder_views(context.device(), format);
         let Some(graph) = table.graph.as_mut() else {
             return Err("the render graph was not created".to_owned());
         };
-        match graph.register(
-            context,
-            target,
-            source,
-            stack_pass(),
-            StoredRoute::PreApplied,
-        ) {
+        let Some(adapter) = table.adapter.as_ref() else {
+            return Err("tier C opens no device, so no surface was attached".to_owned());
+        };
+        // D1, the lead ruling after slice C2b review pass 2: the row
+        // registers as a stored texture at the cell's extent, so
+        // `show_ortho`'s upload finds a stored extent and the volume plane
+        // draws, and the recovery's `rebind_stored` finds the row it
+        // recreates.
+        match crate::volume::register_volume_row(graph, context, adapter, extent) {
             Ok(id) => id,
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(error),
         }
     };
     let Some(graph) = table.graph.as_mut() else {
@@ -507,60 +527,6 @@ fn attach_with_context(
         *slot = Some(ViewportRow { id });
     }
     Ok(())
-}
-
-fn placeholder_views(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-) -> (wgpu::TextureView, wgpu::TextureView) {
-    let source = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("ocelli canvas source"),
-        size: wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("ocelli canvas placeholder"),
-        size: wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    (
-        target.create_view(&wgpu::TextureViewDescriptor::default()),
-        source.create_view(&wgpu::TextureViewDescriptor::default()),
-    )
-}
-
-fn stack_pass() -> Pass {
-    Pass::Stack(StackPass {
-        voi: VoiParams {
-            center: 0.0,
-            width: 1.0,
-            slope: 1.0,
-            intercept: 0.0,
-            ymin: 0.0,
-            ymax: 255.0,
-            fn_kind: 0,
-            invert: 0,
-        },
-        blend: BlendMode::Composite,
-    })
 }
 
 fn browser_clock() -> impl FnMut() -> u64 {

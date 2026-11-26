@@ -205,6 +205,9 @@ tier-b-probe = ["render-worker"]
 
 [dev-dependencies]
 ocelli-pixel = { path = "../ocelli-pixel" }
+# The volume module's GPU rows run on a real adapter, the render tests' own
+# session shape. pollster drives the one async open, the workspace pin.
+pollster = { workspace = true }
 
 # The native diagnostic drives the render session, so the decode-worker
 # build, which links neither ocelli-render nor ocelli-viewport, does not
