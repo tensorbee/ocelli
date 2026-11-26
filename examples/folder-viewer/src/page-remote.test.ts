@@ -39,6 +39,7 @@ const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWavef
   "remoteShutdownOwner", "remotePairPoisoned", "remotePairDisposeAll", "remoteDecodeReply",
   "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey",
   "assignText", "assignEdge", "paintOverlays", "presentationNotice", "paintScale", "paintEdges", "renderInk", "clearLine",
+  "clearImageLines", "syncRefLayer", "hideLineNodes", "mprCell", "countLinkSources", "clearLinkCapSentence",
   "chooseWindow", "remoteChooseWindow", "honourOwedDraw"];
 
 interface FakeNode {
@@ -852,9 +853,10 @@ describe("local writer isolation while a remote frame owns the cell", () => {
 
   it("refuses local navigation and propagation for an owned cell", async () => {
     const layoutViewport = vi.fn();
-    const { h, vp } = ownedHarness(["remoteOwns", "showIndex", "copyWindow", "copyZoom", "linkRequest"], {
+    const { h, vp } = ownedHarness(["remoteOwns", "showIndex", "copyWindow", "copyZoom", "linkRequest", "mprCell", "countLinkSources", "clearLinkCapSentence", "syncRefLayer", "hideLineNodes"], {
+      status: { dataset: {}, textContent: "" },
       links: { window: true, zoom: true }, layoutViewport, currentImage: () => ({ file: {}, info: { colour: false } }),
-      shownViewports: () => [vp], FRAME_LIST_CAP: 100, fitScale: () => 1, currentWindowText: () => ""
+      shownViewports: () => [vp], FRAME_LIST_CAP: 100, LINK_SOURCES: 100, fitScale: () => 1, currentWindowText: () => ""
     });
     expect(await h.call<Promise<boolean>>("showIndex", vp, 1)).toBe(false);
     h.call("copyWindow", vp);
@@ -865,10 +867,11 @@ describe("local writer isolation while a remote frame owns the cell", () => {
     const layoutViewport2 = vi.fn();
     const source = fixtureViewport({ imageWidth: 10, imageHeight: 10, scale: 1 });
     const target = fixtureViewport({ cell: 1, remoteDisplayed: true });
-    const h2 = page(["remoteOwns", "linkRequest", "copyZoom"], {
+    const h2 = page(["remoteOwns", "linkRequest", "copyZoom", "mprCell", "countLinkSources", "clearLinkCapSentence", "syncRefLayer", "hideLineNodes"], {
+      status: { dataset: {}, textContent: "" },
       viewports: [source, target], activeViewport: () => source, activeCell: 0,
       links: { window: true, zoom: true }, shownViewports: () => [source, target],
-      FRAME_LIST_CAP: 100, frameUid: () => "uid", planeToken: () => "plane",
+      FRAME_LIST_CAP: 100, LINK_SOURCES: 100, frameUid: () => "uid", planeToken: () => "plane",
       seriesByKey: new Map([["s", { images: [{}] }]]), linkList: () => "", fitScale: () => 1,
       currentImage: () => ({ file: {}, info: { colour: false } }), layoutViewport: layoutViewport2
     });
@@ -907,7 +910,7 @@ describe("local writer isolation while a remote frame owns the cell", () => {
     const dom = vp.dom as Record<string, never> & { remoteWrap: FakeNode };
     dom.remoteWrap.hidden = false;
     dom.remoteWrap.children = [dom.canvas];
-    const h = page(["resetViewports", "remoteOwns"], {
+    const h = page(["resetViewports", "remoteOwns", "clearImageLines", "syncRefLayer", "hideLineNodes"], {
       viewports: [vp],
       resetValue: vi.fn(), cancelDraft: vi.fn(), cancelNote: vi.fn(),
       linkState: { ticket: 0, want: false }, releaseVideoCell: vi.fn(),
@@ -3199,5 +3202,57 @@ describe("remote ECG unsent resize source retirement",()=>{
     expect(run.pair.render.kinds().filter(k=>k==="resize")).toEqual([]);
     expect(run.pair).toMatchObject({boundWidth:400,boundHeight:300,boundDpr:1});
     expect(run.h.context.remoteOwner).toBeNull();expect(run.vp.remoteDisplayed).toBe(false);
+  });
+});
+
+// F-283 N1. The actual LINK_REASON_WORDS and linkReasonWords, so a deleted
+// key or a changed sentence turns red. The reply tokens are the refused
+// literals link.rs writes (frame-of-reference, no-plane, degenerate) and
+// the words reason_of maps LinkError to (not-coplanar, parallel,
+// degenerate), plus the page's own remote and mpr exclusion reasons. The
+// sentences are written here, not read back from the page, so the test
+// derives from what link.rs refuses and not from the implementation's
+// output. An unmapped token names itself in the note, and the Rust pin
+// the_page_sentences_every_reason_token_the_link_process_emits holds the
+// same inventory against link.rs itself, so a new token there without a
+// page sentence goes red before a reply could carry it.
+describe("F-283 N1 the actual link reason sentences",()=>{
+  const mapStatement=parsed.statements.find((node):node is ts.VariableStatement=>
+    ts.isVariableStatement(node)&&node.declarationList.declarations.some(d=>d.name.getText(parsed)==="LINK_REASON_WORDS"));
+  const context=createContext({Map});
+  runInContext(mapStatement?.getText(parsed)??"",context);
+  runInContext(functions.get("linkReasonWords")!,context);
+  const words=(cell:number,reason:string):string=>
+    runInContext(`linkReasonWords(${cell}, ${JSON.stringify(reason)})`,context) as string;
+  // not-coplanar cannot reach a note today: link.rs gives it only on a ref
+  // answer (closest_coplanar runs only for the ref purpose) and applyLink
+  // records reasons only from cut and grid answers. Its sentence is
+  // asserted anyway, worded as the orientation link.rs tests, so the map
+  // keeps describing every token the reply can carry.
+  const REPLY_REASONS:Array<[string,string]>=[
+    ["frame-of-reference","the two series do not share a frame of reference"],
+    ["no-plane","an image of the pair carries no plane"],
+    ["degenerate","the drawn image's geometry is degenerate, so no line is computed"],
+    ["parallel","the planes are parallel"],
+    ["not-coplanar","the shown image's plane is not aligned with the source's"],
+  ];
+  const PAGE_REASONS:Array<[string,string]>=[
+    ["remote","a remote frame owns it, so no local geometry is computed from it"],
+    ["mpr","an MPR mode draws its plane in the volume worker, so no local geometry is computed from it"],
+  ];
+  it.each(REPLY_REASONS)("answers the reply token %s with its sentence",(token,sentence)=>{
+    expect(words(2,token)).toBe("Cell 2 draws no line: "+sentence+".");
+  });
+  it.each(PAGE_REASONS)("answers the page's own %s exclusion with its sentence",(token,sentence)=>{
+    expect(words(4,token)).toBe("Cell 4 draws no line: "+sentence+".");
+  });
+  it("names an unmapped token in the note",()=>{
+    expect(words(3,"some-future-reason")).toBe("Cell 3 draws no line: some-future-reason.");
+  });
+  it("carries a sentence for exactly the reply tokens and the page's own two",()=>{
+    // A top-level const is a global lexical binding, not a context
+    // property, so the map is read in the context, not off it.
+    const keys=runInContext("Object.keys(LINK_REASON_WORDS)",context) as string[];
+    expect(keys.sort()).toEqual(["degenerate","frame-of-reference","mpr","no-plane","not-coplanar","parallel","remote"]);
   });
 });

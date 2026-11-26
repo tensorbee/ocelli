@@ -399,6 +399,42 @@ as a token of thirteen numbers written by the local process and rebuilds it
 through the `ocelli-pixel` constructors, and the page draws the returned line
 in image pixel units, one half pixel from index space.
 
+The body grew from one `source` line to one or more
+`source <cell> <purpose> <uid> <token>` lines followed by the
+`target <cell> <shown> <scroll> (<uid> <token>)*` lines as they were. The
+purpose is `ref` for the outlined viewport's displayed image, the one pair the
+page draws the reference line from and the only pair whose answer moves a
+target, `cut` for the displayed image of a viewport that cuts a toggled one,
+and `grid` for an overlay-grid source image. A body carries at most one `ref`
+source line and at most `LINK_SOURCES`, 65536, source lines. A target whose
+cell equals a source's is not refused: the self pair is skipped, so the
+outlined cell can be a target when it holds a toggle. The reply is
+`{"sources":[{"cell":..,"purpose":"..","uid":"..","targets":[..]}]}` with one
+entry per source line in body order, each target entry carrying the cell,
+index, line and reason the one-source reply carried. The process builds each
+target's plane stack and its single Frame of Reference once per body and
+checks each source against that one UID, and `answer` computes an index only
+when the target's scroll field holds and the source's purpose is `ref`, so a
+`cut` or `grid` entry always answers a null index. A body over
+`LINK_BODY_CAP`, `LINK_SOURCES * 385 + 9 * 23724049` bytes, is refused from
+its declared length before any of it is read.
+
+On the page the two toggles are per-viewport state outside `TOOLS`. Slice
+intersection sends one `cut`-marked source line per shown viewport, each
+cutting viewport once however many viewports hold the toggle, a viewport that
+is the only one holding the toggle is not a source, and the page draws a `cut`
+entry only on a target whose toggle holds. The overlay grid sends one
+`grid`-marked source line per image of the other shown viewports' series and
+refuses its lines past `LINK_SOURCES` with the count named, while the `ref`
+and `cut` sources of the same body still send. A `ref` entry draws only while
+the reference lines hold and the target does not hold slice intersection, so
+no entry draws in a viewport that did not ask for its kind. The cut and grid
+nodes are new pairs on the `.ref-lines` layer each cell already owns, and
+`drawLine` and `clearLine` set the display of the reference pair only, the
+layer's own display holding while any cut, grid or reference node in it is
+visible. A cell in an MPR mode and a remote-owned cell are excluded as
+sources, both refusing the toggles by name.
+
 ## What this file does not own
 
 The TypeScript names are F-100. This crate does not depend on wgpu.

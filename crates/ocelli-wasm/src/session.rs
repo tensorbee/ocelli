@@ -1003,6 +1003,28 @@ impl Session {
         Ok(generation)
     }
 
+    /// Select the CPU raster's interpolation mode, F-246.
+    ///
+    /// `0` is nearest and `1` is linear. The choice is a trial: it changes the
+    /// next draw and marks the frame dirty only when the mode actually
+    /// changes, so an identical repeat invalidates nothing and the next
+    /// publication draws nothing. An invalid mode is refused before anything
+    /// changes, so a refusal preserves the mode and every drawn byte. The
+    /// reservation a linear draw needs precedes the draw itself, and the
+    /// monochrome path samples per corner through the chain, so turning
+    /// Linear on reserves no source plane.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::Canvas`] when [`Self::bind_cpu`] has not been called.
+    /// [`RasterError::Unavailable`] when `mode` is not 0 or 1.
+    pub fn set_interpolation(&mut self, mode: u32) -> Result<(), RasterError> {
+        let Some(raster) = self.cpu.as_mut() else {
+            return Err(RasterError::Canvas);
+        };
+        raster.set_interpolation(mode)
+    }
+
     /// Draw one monochrome CPU frame into the session buffer.
     ///
     /// The presentation is borrowed. Kind 6 is not written here. The canvas
@@ -1061,7 +1083,7 @@ impl Session {
 
     /// Draw stored RGB through the raster's interleaved native resolution.
     ///
-    /// The source length is accepted before [`CpuRaster::reserve_source`].
+    /// The source length is accepted before the RGB-only reservation, F-246.
     /// The resolution itself is built inside that draw, before the pixel loop.
     /// Kind 6 is not written here.
     ///
@@ -1089,7 +1111,7 @@ impl Session {
                 return Err(RasterError::Canvas);
             };
             CpuRaster::accept_rgb_source(stored, source)?;
-            raster.reserve_source(source[0], source[1])?;
+            raster.reserve_rgb_source(source[0], source[1])?;
             let Some(slot) = cpu_rgba.get_mut(..needed) else {
                 return Err(RasterError::Extent);
             };
@@ -1429,8 +1451,10 @@ impl Session {
             .ok_or(RasterError::Canvas)
     }
 
-    #[cfg(test)]
-    fn cpu_allocations(&self) -> u32 {
+    /// The CPU raster's allocation counter, the reservation tests' observation
+    /// point. Reading it calls nothing and moves nothing.
+    #[must_use]
+    pub fn cpu_allocations(&self) -> u32 {
         self.cpu.as_ref().map(CpuRaster::allocations).unwrap_or(0)
     }
 
