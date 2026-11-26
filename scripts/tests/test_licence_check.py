@@ -41,6 +41,57 @@ def load():
 L = load()
 
 
+def _case_arm(shell: str, name: str) -> str:
+    """The body of one case arm in bin/ocelli.sh, label line to `;;`."""
+    lines = shell.splitlines()
+    begin = next(index for index, line in enumerate(lines)
+                 if line.strip() == f"{name})")
+    end = next(index for index, line in enumerate(lines[begin:], begin)
+               if index > begin and line.strip() == ";;")
+    return "\n".join(lines[begin:end])
+
+
+def _cargo_tail(arm: str) -> str:
+    """The cargo arguments of a wasm-pack build line, after the separator.
+
+    The separator is the standalone `--` token, so a `--config` flag past
+    it is not mistaken for one.
+    """
+    items = arm.split()
+    separator = len(items) - 1 - items[::-1].index("--")
+    return " ".join(items[separator + 1:])
+
+
+def _flag_value(tokens, flag: str) -> str | None:
+    """The value after `flag` in a shell line or a command tuple, or None."""
+    items = tokens.split() if isinstance(tokens, str) else list(tokens)
+    return items[items.index(flag) + 1] if flag in items else None
+
+
+def _feature_set(tokens) -> set[str]:
+    """Every feature the cargo arguments activate, from any spelling.
+
+    Collects repeated `--features value`, `--features=value`, `-F value`
+    and `-Fvalue` tokens and splits each comma list. `--all-features` is
+    refused by the caller, because it is not a set of feature names.
+    """
+    items = tokens.split() if isinstance(tokens, str) else list(tokens)
+    features: set[str] = set()
+    index = 0
+    while index < len(items):
+        item = items[index]
+        if item in ("--features", "-F") and index + 1 < len(items):
+            features.update(items[index + 1].split(","))
+            index += 2
+            continue
+        for prefix in ("--features=", "-F"):
+            if item.startswith(prefix) and item != "-F":
+                features.update(item[len(prefix):].split(","))
+                break
+        index += 1
+    return features
+
+
 class Spdx(unittest.TestCase):
     def test_and_binds_before_or(self) -> None:
         node = L.parse_expression("MIT OR Apache-2.0 AND GPL-3.0-only")
@@ -794,7 +845,14 @@ class Binaries(unittest.TestCase):
         records, members = L._rust_shipped()
         third = [package for ident, package in records.items()
                  if ident not in members]
-        self.assertEqual(len(third), 105)
+        # Measured on this tree with the tool's own walk: 159. The render
+        # half is a cargo tree walk at the shipped render build's own
+        # feature set and target, the way the decode half already walks, so
+        # a dev-dependency's feature unification in cargo metadata's resolve
+        # cannot add a crate that is not built. The previous literal 161
+        # counted zlib-rs 0.6.7 and termcolor 1.4.1, which the metadata
+        # walk's unified resolve named but no shipped graph compiles.
+        self.assertEqual(len(third), 159)
         blob = L.generate_third_party_licenses()
         text = blob.decode("utf-8")
         names = []
@@ -812,7 +870,7 @@ class Binaries(unittest.TestCase):
         self.assertNotIn("proptest", names)
         self.assertNotIn("Tensorbee", text)
         # cargo metadata lists every workspace member. The closure record map
-        # holds only the crates the two entry points reach.
+        # holds only the crates the shipped entry points reach.
         workspace = {
             str(records[ident]["name"])
             for ident in members if ident in records
@@ -825,6 +883,160 @@ class Binaries(unittest.TestCase):
         self.assertNotIn(b"/home/", blob)
         self.assertNotIn(b".cargo/registry", blob)
         self.assertNotIn(b"\r", blob)
+
+    def test_the_closure_includes_the_decode_module(self) -> None:
+        # packages/wasm/scripts/stage.mjs ships two wasm modules: the render
+        # module and the decode module. The decode module is built by
+        # bin/ocelli.sh wasm-decode with --no-default-features --features
+        # decode-worker, so the crates only that feature activates are in the
+        # shipped closure too. jxl-oxide and alloc-stdlib ride the decode
+        # graph and no shipped graph before F-202 slice L.
+        records, members = L._rust_shipped()
+        names = {str(package["name"]) for ident, package in records.items()
+                 if ident not in members}
+        self.assertIn("jxl-oxide", names)
+        self.assertIn("alloc-stdlib", names)
+
+    def test_the_decode_walk_uses_the_shipped_build_command(self) -> None:
+        # The decode walk resolves the feature set the shipped build uses,
+        # read from the two build scripts, not from this module. The
+        # wasm-decode arm of bin/ocelli.sh is parsed for its cargo flags and
+        # compared with the walk's, so a feature or a target the shipped
+        # build gains that the walk does not resolve goes red here. The
+        # feature set is collected from every cargo spelling, so a second
+        # --features, the -F short form or --all-features goes red too. A
+        # substring match cannot do that.
+        stage = (REPO / "packages/wasm/scripts/stage.mjs").read_text(
+            encoding="utf-8")
+        self.assertIn('for (const command of ["wasm", "wasm-decode"])', stage)
+        shell = (REPO / "bin/ocelli.sh").read_text(encoding="utf-8")
+        arm = _case_arm(shell, "wasm-decode")
+        tail = _cargo_tail(arm)
+        command = L.DECODE_TREE_COMMAND
+        # wasm-pack builds for wasm32-unknown-unknown unless the cargo tail
+        # names another triple. The arm names none, so its target is that
+        # default, and the walk's --target must equal it.
+        arm_target = _flag_value(tail, "--target") or "wasm32-unknown-unknown"
+        self.assertEqual(arm_target, _flag_value(command, "--target"))
+        self.assertNotIn("--all-features", tail.split())
+        self.assertNotIn("--all-features", command)
+        self.assertEqual(_feature_set(tail), _feature_set(command))
+        self.assertEqual(_feature_set(tail), {"decode-worker"})
+        self.assertIn("--no-default-features", tail.split())
+        self.assertIn("--no-default-features", command)
+        # The walk keeps build edges, the same kinds the native walk keeps,
+        # so a decode-only build dependency cannot leave the closure while
+        # the gates stay green.
+        self.assertEqual(_flag_value(command, "-e"),
+                         _flag_value(L.NATIVE_TREE_COMMAND, "-e"))
+
+    def test_the_render_walk_uses_the_shipped_build_command(self) -> None:
+        # The render walk resolves the feature set the shipped render build
+        # uses, read from the build script, not from this module. The wasm
+        # arm of bin/ocelli.sh is parsed for its cargo flags and compared
+        # with the walk's, so a feature or a target the shipped render build
+        # gains that the walk does not resolve goes red here. The render
+        # build is the default build: the arm must carry no feature spelling
+        # at all and no --no-default-features, and the walk must resolve the
+        # default feature set the same way.
+        stage = (REPO / "packages/wasm/scripts/stage.mjs").read_text(
+            encoding="utf-8")
+        self.assertIn('for (const command of ["wasm", "wasm-decode"])', stage)
+        shell = (REPO / "bin/ocelli.sh").read_text(encoding="utf-8")
+        arm = _case_arm(shell, "wasm")
+        tail = _cargo_tail(arm)
+        command = L.RENDER_TREE_COMMAND
+        # wasm-pack builds for wasm32-unknown-unknown unless the cargo tail
+        # names another triple. The arm names none, so its target is that
+        # default, and the walk's --target must equal it.
+        arm_target = _flag_value(tail, "--target") or "wasm32-unknown-unknown"
+        self.assertEqual(arm_target, _flag_value(command, "--target"))
+        self.assertNotIn("--all-features", tail.split())
+        self.assertNotIn("--all-features", command)
+        self.assertEqual(_feature_set(tail), set())
+        self.assertEqual(_feature_set(command), set())
+        self.assertNotIn("--no-default-features", tail.split())
+        self.assertNotIn("--no-default-features", command)
+        # The walk keeps build edges, the same kinds the native walk keeps,
+        # so a render-only build dependency cannot leave the closure while
+        # the gates stay green.
+        self.assertEqual(_flag_value(command, "-e"),
+                         _flag_value(L.NATIVE_TREE_COMMAND, "-e"))
+
+    def test_a_metadata_only_crate_stays_out_of_the_render_closure(self) -> None:
+        # A dev-dependency in any workspace member unifies its features into
+        # ocelli-wasm's metadata node, and cargo metadata's unified resolve
+        # can then name a crate no shipped graph compiles. The render half of
+        # the closure therefore reads the shipped graph from cargo tree, the
+        # way the decode and native halves already do, so a crate the unified
+        # resolve knows but the tree walk does not name stays out of the
+        # closure. The fixture plants such a crate: it is reachable from
+        # ocelli-wasm's own node on a normal edge in the resolve, and the
+        # faked tree walk does not list it.
+        def package(ident: str, name: str, version: str) -> dict:
+            return {"id": ident, "name": name, "version": version,
+                    "source": None,
+                    "manifest_path": f"/scratch/{name}/Cargo.toml"}
+
+        wasm_id = "path+file:///scratch/ocelli-wasm#0.1.0"
+        core_id = "path+file:///scratch/ocelli-core#0.1.0"
+        sample_id = "registry+https://example.com#sample-crate@1.0.0"
+        planted_id = "registry+https://example.com#planted-crate@9.9.9"
+        normal = {"kind": None, "target": None}
+        document = {
+            "packages": [
+                package(wasm_id, "ocelli-wasm", "0.1.0"),
+                package(core_id, "ocelli-core", "0.1.0"),
+                package(sample_id, "sample-crate", "1.0.0"),
+                package(planted_id, "planted-crate", "9.9.9"),
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": wasm_id, "deps": [
+                        {"pkg": core_id, "dep_kinds": [normal]},
+                        {"pkg": sample_id, "dep_kinds": [normal]},
+                        {"pkg": planted_id, "dep_kinds": [normal]},
+                    ]},
+                    {"id": core_id, "deps": []},
+                    {"id": sample_id, "deps": []},
+                    {"id": planted_id, "deps": []},
+                ],
+            },
+            "workspace_members": [wasm_id],
+        }
+
+        def fake_tree_pairs(command, label: str) -> set[tuple[str, str]]:
+            render = getattr(L, "RENDER_TREE_COMMAND", None)
+            if render is not None and command == render:
+                return {("ocelli-wasm", "0.1.0"),
+                        ("sample-crate", "1.0.0")}
+            return set()
+
+        with patch.object(L, "_cargo_metadata", return_value=document), \
+                patch.object(L, "_tree_pairs", fake_tree_pairs):
+            records, members = L._rust_shipped()
+        # The fixture is honest: the planted crate sits in the unified
+        # resolve, reachable from ocelli-wasm's own node.
+        nodes = {node["id"]: node for node in document["resolve"]["nodes"]}
+        self.assertIn(
+            planted_id,
+            [dep["pkg"] for dep in nodes[wasm_id]["deps"]])
+        names = {str(record["name"]) for ident, record in records.items()
+                 if ident not in members}
+        self.assertIn("sample-crate", names)
+        self.assertNotIn("planted-crate", names)
+
+    def test_a_missing_record_error_names_the_module(self) -> None:
+        # The shared walk's ShippedClosureError carries the module label the
+        # caller passed, the same way _tree_pairs' own failure message does,
+        # so the reader can tell the render half from the decode half without
+        # re-running the tool.
+        for label in ("ocelli-wasm render", "ocelli-wasm decode"):
+            with patch.object(L, "_tree_pairs",
+                              return_value={("ghost-crate", "9.9.9")}), \
+                    self.assertRaises(L.ShippedClosureError) as caught:
+                L._wasm_shipped(L.RENDER_TREE_COMMAND, label, {})
+            self.assertIn(label, str(caught.exception))
 
     def test_tracked_file_matches_regeneration(self) -> None:
         self.assertEqual(L.binaries_problems(), [])
@@ -1094,6 +1306,797 @@ class Binaries(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("differs from the published commit absent", problems[0])
 
+    def test_a_tag_pin_is_accepted_when_unreachable_is_recorded(self) -> None:
+        # The narrow tag rule. A pin URL may name a release tag instead of
+        # the published commit only when the row records the published
+        # commit as unreachable and its URL names that tag in the ref
+        # position. The real case is the five dicom-* 0.10.0 crates, whose
+        # published commits are unreachable upstream and which correspond
+        # to the v0.10.0 tag. The rule reads the published commit to
+        # require one, and never compares the tag URL with it.
+        rows = [{
+            "name": "widget",
+            "version": "1.0.0",
+            "url": "https://raw.githubusercontent.com/acme/widget/v1.0.0/LICENSE",
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+        }]
+
+        def published(_name, _version):
+            return "a" * 40
+
+        def repository(_name, _version):
+            return "https://github.com/acme/widget"
+
+        self.assertEqual(
+            L.published_commit_problems(
+                rows, sha1_of=published, repository_of=repository), [])
+        # The ruling allows the tag to be the bare version too.
+        bare = [dict(rows[0], tag="1.0.0",
+                     url="https://raw.githubusercontent.com/acme/widget/"
+                         "1.0.0/LICENSE")]
+        self.assertEqual(
+            L.published_commit_problems(
+                bare, sha1_of=published, repository_of=repository), [])
+
+    def test_a_tag_pin_without_the_unreachable_record_is_refused(self) -> None:
+        # The refused case. A tag named while the published commit is
+        # reachable, which is every tag row that does not record the
+        # published commit as unreachable.
+        rows = [{
+            "name": "widget",
+            "version": "1.0.0",
+            "url": "https://raw.githubusercontent.com/acme/widget/v1.0.0/LICENSE",
+            "tag": "v1.0.0",
+        }]
+        problems = L.published_commit_problems(
+            rows, sha1_of=lambda _name, _version: "a" * 40)
+        self.assertEqual(problems, [
+            "widget 1.0.0 pin URL names tag v1.0.0 but does not record "
+            "the published commit as unreachable"])
+
+    def test_a_tag_pin_whose_url_names_another_tag_is_refused(self) -> None:
+        rows = [{
+            "name": "widget",
+            "version": "1.0.0",
+            "url": "https://raw.githubusercontent.com/acme/widget/v0.9.0/LICENSE",
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+        }]
+        self.assertEqual(L.published_commit_problems(rows), [
+            "widget 1.0.0 pin URL does not name the recorded tag v1.0.0"])
+
+    def _tag_row(self, url: str, tag: str, version: str = "1.0.0") -> dict:
+        return {
+            "name": "widget",
+            "version": version,
+            "url": url,
+            "tag": tag,
+            "published_commit_unreachable": True,
+        }
+
+    def test_a_tag_pin_whose_ref_is_a_branch_is_refused(self) -> None:
+        # D1, probe P4's trigger. The ref segment is a branch, so the
+        # pinned bytes are whatever the branch serves now. A tag naming
+        # the branch is refused, and so is a tag recorded for the branch
+        # under its own name.
+        rows = [self._tag_row(
+            "https://raw.githubusercontent.com/acme/widget/master/LICENSE",
+            "v1.0.0")]
+        self.assertEqual(L.published_commit_problems(rows), [
+            "widget 1.0.0 pin URL does not name the recorded tag v1.0.0"])
+        rows = [self._tag_row(
+            "https://raw.githubusercontent.com/acme/widget/master/LICENSE",
+            "master")]
+        self.assertEqual(L.published_commit_problems(rows), [
+            "widget 1.0.0 pin URL names tag master which does not name "
+            "the crate version 1.0.0"])
+
+    def test_a_tag_in_a_path_segment_does_not_name_the_tag(self) -> None:
+        # D1, probe P5. The tag sits in the path, the ref is a branch.
+        rows = [self._tag_row(
+            "https://raw.githubusercontent.com/acme/widget/master/"
+            "v1.0.0/LICENSE", "v1.0.0")]
+        self.assertEqual(L.published_commit_problems(rows), [
+            "widget 1.0.0 pin URL does not name the recorded tag v1.0.0"])
+
+    def test_a_tag_pin_on_another_host_is_refused(self) -> None:
+        # D1, probe P6. The commit rule requires raw.githubusercontent.com,
+        # so a tag rule on another host is no exception to it.
+        rows = [self._tag_row(
+            "https://example.com/v1.0.0/LICENSE", "v1.0.0")]
+        self.assertEqual(L.published_commit_problems(rows), [
+            "widget 1.0.0 pin URL does not name the recorded tag v1.0.0"])
+
+    def test_a_tag_for_another_version_is_refused(self) -> None:
+        # D1, probe P11. The tag must name the crate's version, so the
+        # v0.9.0 tag is no release tag of a 0.10.0 crate.
+        rows = [self._tag_row(
+            "https://raw.githubusercontent.com/acme/widget/v0.9.0/LICENSE",
+            "v0.9.0", version="0.10.0")]
+        self.assertEqual(L.published_commit_problems(rows), [
+            "widget 0.10.0 pin URL names tag v0.9.0 which does not name "
+            "the crate version 0.10.0"])
+
+    def test_a_tag_must_name_the_version_exactly(self) -> None:
+        # D1, probes N1, N2, N3, N5 and N8. The check is equality, never
+        # a substring, so a tag that merely contains the version is a
+        # refusal, and so is a branch-shaped name.
+        repository = "https://github.com/acme/widget"
+        for tag, version in (
+                ("v10.10.0", "0.10.0"),
+                ("0.10.0-dev", "0.10.0"),
+                ("v0.10.0.1", "0.10.0"),
+                ("dicom-ul-v0.10.0", "0.10.0"),
+                ("v1.0.1", "1.0")):
+            rows = [self._tag_row(
+                "https://raw.githubusercontent.com/acme/widget/"
+                f"{tag}/LICENSE", tag, version=version)]
+            self.assertEqual(L.published_commit_problems(
+                rows, sha1_of=lambda _name, _version: "a" * 40,
+                repository_of=lambda _name, _version: repository), [
+                f"widget {version} pin URL names tag {tag} which does not "
+                f"name the crate version {version}"], tag)
+
+    def test_a_tag_pin_must_sit_in_the_crate_repository(self) -> None:
+        # D2, probe N7. The tag URL's owner and repo must equal the
+        # repository field of the crate's registry Cargo.toml, so the
+        # unreachability record is asked of the crate's own upstream and
+        # a fork cannot answer for it.
+        rows = [self._tag_row(
+            "https://raw.githubusercontent.com/evil/fork/v1.0.0/LICENSE",
+            "v1.0.0")]
+        self.assertEqual(L.published_commit_problems(
+            rows, sha1_of=lambda _name, _version: "a" * 40,
+            repository_of=lambda _name, _version:
+                "https://github.com/acme/widget"), [
+            "widget 1.0.0 pin URL names tag v1.0.0 in evil/fork but the "
+            "crate repository is acme/widget"])
+        # A registry repository that is not a GitHub owner and repo
+        # cannot bind the URL, so the exception is refused too.
+        self.assertEqual(L.published_commit_problems(
+            rows, sha1_of=lambda _name, _version: "a" * 40,
+            repository_of=lambda _name, _version:
+                "git@gitlab.com:acme/widget.git"), [
+            "widget 1.0.0 pin URL names tag v1.0.0 but the crate "
+            "repository is not a GitHub owner and repo"])
+
+    def test_a_tag_pin_with_a_string_unreachable_flag_is_refused(self) -> None:
+        # Probe P10. The record is the boolean true, not a string.
+        rows = [self._tag_row(
+            "https://raw.githubusercontent.com/acme/widget/v1.0.0/LICENSE",
+            "v1.0.0")]
+        rows[0]["published_commit_unreachable"] = "true"
+        self.assertEqual(L.published_commit_problems(
+            rows, sha1_of=lambda _name, _version: "a" * 40,
+            repository_of=lambda _name, _version:
+                "https://github.com/acme/widget"), [
+            "widget 1.0.0 pin URL names tag v1.0.0 but does not record "
+            "the published commit as unreachable"])
+
+    def test_a_tag_row_without_a_published_commit_is_refused(self) -> None:
+        # S1, probe P8. A crate with no published commit at all cannot
+        # record one as unreachable, so the tag exception does not reach
+        # it, offline and on the network.
+        rows = [self._tag_row(
+            "https://raw.githubusercontent.com/acme/widget/v1.0.0/LICENSE",
+            "v1.0.0")]
+        with patch.object(L, "published_sha1", return_value=None):
+            self.assertEqual(L.published_commit_problems(
+                rows, repository_of=lambda _name, _version:
+                    "https://github.com/acme/widget"), [
+                "widget 1.0.0 pin URL names tag v1.0.0 but no published "
+                "commit is recorded for it"])
+            self.assertEqual(L._unreachable_commit_problems(
+                lambda _url: None, rows=rows), [
+                "widget 1.0.0 pin URL names tag v1.0.0 but no published "
+                "commit is recorded for it"])
+
+    def test_verify_upstream_refuses_a_reachable_published_commit(self) -> None:
+        # S1, probe P1, and D4. A crate whose published commit is
+        # reachable must pin that commit. verify-upstream asks the GitHub
+        # commits endpoint for the published commit object and refuses
+        # when the endpoint answers. The probe runs inside
+        # verify_upstream_problems, so removing that call turns this
+        # test red.
+        row = self._tag_row(
+            "https://raw.githubusercontent.com/acme/widget/v1.0.0/LICENSE",
+            "v1.0.0")
+        published = "a" * 40
+        commit_url = (f"https://api.github.com/repos/acme/widget/"
+                      f"commits/{published}")
+        asked: list[str] = []
+
+        def fetch(url: str) -> bytes | None:
+            asked.append(url)
+            return b"reachable\n" if url == commit_url else None
+
+        with patch.object(L, "published_sha1", return_value=published), \
+                patch.object(L, "published_repository",
+                             return_value="https://github.com/acme/widget"), \
+                patch.object(L, "crate_pin_rows", return_value=[row]), \
+                patch.object(L, "upstream_pin_rows", return_value=([], [])):
+            problems = L.verify_upstream_problems(blob_at=fetch)
+        self.assertEqual(asked, [commit_url])
+        self.assertEqual(problems, [
+            f"widget 1.0.0 published commit {published} is reachable, so "
+            f"the pin must name the commit, not tag v1.0.0"])
+
+    def test_the_network_half_probes_the_commit_object_not_a_file(self) -> None:
+        # S1, probe N9. A reachable published commit that lacks the
+        # pinned path is still reachable, so the network half asks the
+        # commits endpoint for the commit object, never a file path. A
+        # commit the endpoint cannot find is accepted, whatever a file
+        # path at it would answer.
+        row = self._tag_row(
+            "https://raw.githubusercontent.com/acme/widget/v1.0.0/LICENSE",
+            "v1.0.0")
+        published = "a" * 40
+        commit_url = (f"https://api.github.com/repos/acme/widget/"
+                      f"commits/{published}")
+
+        def absent_commit_present_file(url: str) -> bytes | None:
+            return None if url == commit_url else b"file\n"
+
+        with patch.object(L, "published_sha1", return_value=published), \
+                patch.object(L, "published_repository",
+                             return_value="https://github.com/acme/widget"), \
+                patch.object(L, "crate_pin_rows", return_value=[row]):
+            self.assertEqual(
+                L._unreachable_commit_problems(absent_commit_present_file),
+                [])
+
+        def present_commit(_url: str) -> bytes | None:
+            return b"commit object\n"
+
+        with patch.object(L, "published_sha1", return_value=published), \
+                patch.object(L, "published_repository",
+                             return_value="https://github.com/acme/widget"), \
+                patch.object(L, "crate_pin_rows", return_value=[row]):
+            self.assertEqual(L._unreachable_commit_problems(present_commit), [
+                f"widget 1.0.0 published commit {published} is reachable, "
+                f"so the pin must name the commit, not tag v1.0.0"])
+
+    def test_fetch_raw_pin_reads_404_and_422_as_absent(self) -> None:
+        # The commits endpoint answers 404 for an unknown sha and 422
+        # for a sha that names no commit object. Both mean the commit
+        # is absent, so both are read as absent and not as an error.
+        for code, url in (
+                (404, "https://api.github.com/repos/acme/widget/commits/"
+                      + ("a" * 40)),
+                (422, "https://api.github.com/repos/acme/widget/commits/"
+                      + ("b" * 40))):
+            error = L.urllib.error.HTTPError(url, code, "refused", None,
+                                             None)
+            with patch.object(L.urllib.request, "urlopen",
+                              side_effect=error):
+                self.assertIsNone(L.fetch_raw_pin(url), code)
+            error.close()
+
+    def test_a_raw_pin_path_cannot_climb_out_of_its_ref(self) -> None:
+        # D5, probe N6. A path with a .. segment resolves outside the
+        # ref the URL names, so the pinned bytes are not fixed by the
+        # URL. An empty segment and a percent escape are refused the
+        # same way, for tag and commit URLs alike.
+        repository = "https://github.com/acme/widget"
+        for path in ("v1.0.0/../master/LICENSE", "v1.0.0//LICENSE",
+                     "v1.0.0/%2e%2e/master/LICENSE"):
+            rows = [self._tag_row(
+                f"https://raw.githubusercontent.com/acme/widget/{path}",
+                "v1.0.0")]
+            problems = L.published_commit_problems(
+                rows, sha1_of=lambda _name, _version: "a" * 40,
+                repository_of=lambda _name, _version: repository)
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn("pin URL path", problems[0])
+        # A commit URL is refused through the commit rule, because a
+        # path that climbs out names no commit at all.
+        rows = [{
+            "name": "widget",
+            "version": "1.0.0",
+            "url": "https://raw.githubusercontent.com/acme/widget/"
+                   + ("a" * 40) + "/../master/LICENSE",
+        }]
+        self.assertEqual(L.published_commit_problems(
+            rows, sha1_of=lambda _name, _version: "a" * 40), [
+            "widget 1.0.0 pin URL commit none differs from the published "
+            "commit absent"])
+
+    def test_an_earlier_tag_row_with_a_commit_url_is_compared(self) -> None:
+        # D2, probe E1. On an earlier row a tag never bypasses the
+        # claimed-commit comparison when the URL names a commit. The tag
+        # exception is only for URLs that name no commit.
+        claimed = "a" * 40
+        other = "c" * 40
+        row = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": "https://raw.githubusercontent.com/acme/widget/"
+                   + other + "/v1/LICENSE.txt",
+            "sha256": "ab" * 32,
+            "commit": claimed,
+            "tag": "v1",
+            "published_commit_unreachable": True,
+        }
+        problems = L.earlier_commit_problems(
+            [row], blob_at=lambda _url: (_ for _ in ()).throw(
+                AssertionError("fetched a commit the row does not claim")))
+        self.assertEqual(problems, [
+            "widget 1.0.0 earlier pin URL commit "
+            f"{other} differs from the commit the row claims {claimed}"])
+
+    def test_an_earlier_row_never_takes_the_tag_exception(self) -> None:
+        # D3, probes E2, E3 and E4. The tag exception is only for
+        # [[crate]] rows. An [[earlier]] row records no published
+        # commit, so a tag URL is a refusal whatever the row claims,
+        # and the shipped sentence cannot name a tag either.
+        claimed = "a" * 40
+        base = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": "https://raw.githubusercontent.com/acme/widget/"
+                   "v1.0.0/LICENSE.txt",
+            "sha256": "ab" * 32,
+            "commit": claimed,
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+        }
+        problems = L.earlier_commit_problems(
+            [dict(base)], blob_at=lambda _url: (_ for _ in ()).throw(
+                AssertionError("fetched a tag URL on an earlier row")))
+        self.assertEqual(problems, [
+            "widget 1.0.0 earlier pin URL commit none differs from the "
+            f"commit the row claims {claimed}"])
+        problems = L.earlier_commit_problems(
+            [dict(base, version="", tag="master",
+                  url="https://raw.githubusercontent.com/acme/widget/"
+                      "master/LICENSE.txt")])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("differs from the commit the row claims", problems[0])
+        problems = L.earlier_commit_problems([dict(base, commit="")])
+        self.assertEqual(len(problems), 1)
+        self.assertIn(
+            "differs from the commit the row claims absent", problems[0])
+        with self.assertRaises(L.BinariesError):
+            L.pin_repository_and_commit(dict(base, commit=""))
+
+    def test_an_earlier_row_cannot_write_the_crate_marker(self) -> None:
+        # D1, probe A1, through the gate path. TOML admits _crate_pin
+        # as a bare key, so an [[earlier]] row could once grant itself
+        # the tag exception by writing the marker the code was meant
+        # to set alone. The gate reads the table through _table_rows,
+        # which refuses any row key that starts with _, and crate
+        # origin travels out of band, so the forged marker is refused.
+        forged = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": "https://raw.githubusercontent.com/acme/widget/"
+                   "v1.0.0/LICENSE.txt",
+            "sha256": "ab" * 32,
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+            "_crate_pin": True,
+        }
+        with patch.object(L, "_load_sources",
+                          return_value={"earlier": [forged]}):
+            with self.assertRaises(L.BinariesError) as caught:
+                L.earlier_commit_problems()
+        self.assertIn("starts with _", str(caught.exception))
+
+    def test_an_earlier_row_with_a_claim_cannot_write_it_either(self) -> None:
+        # D1, probe A1b, through the gate path. The same forgery with
+        # a claimed commit beside the marker is refused the same way.
+        forged = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": "https://raw.githubusercontent.com/acme/widget/"
+                   "v1.0.0/LICENSE.txt",
+            "sha256": "ab" * 32,
+            "commit": "a" * 40,
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+            "_crate_pin": True,
+        }
+        with patch.object(L, "_load_sources",
+                          return_value={"earlier": [forged]}):
+            with self.assertRaises(L.BinariesError) as caught:
+                L.earlier_commit_problems()
+        self.assertIn("starts with _", str(caught.exception))
+
+    def test_the_binaries_gate_names_an_unreadable_table(self) -> None:
+        # D1, mutation ME5 at the gate. A table the checker cannot
+        # read, the `_` key refusal among them, is a refusal the gate
+        # reports, not a crash. The refusal reaches the problem list
+        # the same way a render refusal does.
+        with patch.object(L, "_load_sources", return_value={}):
+            problems = L.binaries_problems()
+        self.assertEqual(problems, [
+            "shipped binary notices: ci/notices/sources.toml has no "
+            "file rows"])
+
+    def test_a_crate_marker_inside_a_row_grants_nothing(self) -> None:
+        # D1. Crate origin travels with the call, never in the row. A
+        # row dict that carries _crate_pin is an [[earlier]] row as
+        # far as this check is concerned, and its tag URL is refused
+        # for the claimed commit it does not have, marker or not.
+        forged = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": "https://raw.githubusercontent.com/acme/widget/"
+                   "v1.0.0/LICENSE.txt",
+            "sha256": "ab" * 32,
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+            "_crate_pin": True,
+        }
+        self.assertEqual(L.earlier_commit_problems([dict(forged)]), [
+            "widget 1.0.0 earlier pin URL commit none differs from the "
+            "commit the row claims absent"])
+        self.assertEqual(
+            L.earlier_commit_problems([dict(forged, commit="a" * 40)]), [
+                "widget 1.0.0 earlier pin URL commit none differs from "
+                "the commit the row claims " + "a" * 40])
+
+    def test_a_tag_pin_url_is_taken_exactly(self) -> None:
+        # N1, probes A2 and A2b. The ruling says the URL equals the
+        # template exactly, so the check must not strip surrounding
+        # whitespace before matching. A padded URL is not that string
+        # and is refused, leading spaces, a trailing newline and a
+        # trailing space alike.
+        repository = "https://github.com/acme/widget"
+        base = ("https://raw.githubusercontent.com/acme/widget/"
+                "v1.0.0/LICENSE")
+        for url in (base + "\n", "  " + base, base + " "):
+            rows = [self._tag_row(url, "v1.0.0")]
+            problems = L.published_commit_problems(
+                rows, sha1_of=lambda _name, _version: "a" * 40,
+                repository_of=lambda _name, _version: repository)
+            self.assertEqual(problems, [
+                "widget 1.0.0 pin URL carries surrounding whitespace, "
+                "so it is not the template"], repr(url))
+
+    def test_a_tag_pin_path_holds_only_plain_characters(self) -> None:
+        # N1, probes A3, A4 and A4b. Each path segment may hold only
+        # A-Za-z0-9._- characters. A backslash can carry a climbing
+        # segment past the dot check, and a query or a fragment can
+        # change what the raw host serves, so each is refused.
+        repository = "https://github.com/acme/widget"
+        for path in ("v1.0.0/..\\master/LICENSE",
+                     "v1.0.0/LICENSE?ref=master",
+                     "v1.0.0/LICENSE#x"):
+            rows = [self._tag_row(
+                f"https://raw.githubusercontent.com/acme/widget/{path}",
+                "v1.0.0")]
+            problems = L.published_commit_problems(
+                rows, sha1_of=lambda _name, _version: "a" * 40,
+                repository_of=lambda _name, _version: repository)
+            self.assertEqual(len(problems), 1, (path, problems))
+            self.assertIn("character outside A-Za-z0-9._-", problems[0])
+        # The segment rule is anchored at the true end of the string,
+        # so a trailing newline inside a segment is not plain either.
+        self.assertIn("character outside A-Za-z0-9._-",
+                      L._raw_path_problem("LICENSE\n") or "")
+
+    def test_the_pass_three_probes_are_refused(self) -> None:
+        # Every probe from the pass 3 review, as a unit test. Each
+        # defect probe must be refused. The two controls are accepted
+        # by the ruling itself, as the review's verdict table records.
+        raw = "https://raw.githubusercontent.com"
+        dicom = raw + "/Enet4/dicom-rs"
+        sha = "5" * 40
+
+        def crate(url, tag, version="0.10.0", flag=True, name="dicom-core"):
+            row = {"name": name, "version": version, "url": url, "tag": tag}
+            if flag is not None:
+                row["published_commit_unreachable"] = flag
+            return row
+
+        def pc(rows, published=sha):
+            return L.published_commit_problems(
+                rows, sha1_of=lambda _name, _version: published)
+
+        earlier = {
+            "name": "block2", "version": "0.6.2",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": raw + "/madsmtm/objc2/" + "c" * 40 + "/v1/LICENSE.txt",
+            "sha256": "ab" * 32, "commit": "a" * 40, "tag": "v1",
+            "published_commit_unreachable": True,
+        }
+        tag_earlier = dict(
+            earlier, url=raw + "/madsmtm/objc2/v0.6.2/LICENSE.txt",
+            tag="v0.6.2")
+        branch_earlier = dict(
+            tag_earlier, url=raw + "/madsmtm/objc2/master/LICENSE.txt",
+            tag="master")
+        del branch_earlier["version"]
+        fork_alloc = crate(
+            raw + "/evil/fork/v0.2.4/LICENSE", "v0.2.4", version="0.2.4",
+            name="alloc-stdlib")
+        alloc = crate(
+            raw + "/dropbox/rust-alloc-no-stdlib/v0.2.4/LICENSE", "v0.2.4",
+            version="0.2.4", name="alloc-stdlib")
+        published = L.published_sha1("alloc-stdlib", "0.2.4")
+        api = L._commit_object_url(
+            L.published_repository("alloc-stdlib", "0.2.4"), published)
+        probes = [
+            ("P2", pc([crate(dicom + "/master/LICENSE-MIT", "Enet4")]),
+             "does not name the recorded tag Enet4"),
+            ("P3", pc([crate(dicom + "/master/LICENSE-MIT", "dicom-rs")]),
+             "does not name the recorded tag dicom-rs"),
+            ("P4", pc([crate(dicom + "/master/LICENSE-MIT", "master")]),
+             "names tag master which does not name the crate version "
+             "0.10.0"),
+            ("P5", pc([crate(dicom + "/master/v0.10.0/LICENSE-MIT",
+                             "v0.10.0")]),
+             "does not name the recorded tag v0.10.0"),
+            ("P6", pc([crate("https://example.com/v0.10.0/LICENSE-MIT",
+                             "v0.10.0")]),
+             "does not name the recorded tag v0.10.0"),
+            ("P6b", pc([crate("https://gitlab.com/Enet4/dicom-rs/"
+                              "v0.10.0/LICENSE-MIT", "v0.10.0")]),
+             "does not name the recorded tag v0.10.0"),
+            ("P11", pc([crate(dicom + "/v0.9.0/LICENSE-MIT", "v0.9.0")]),
+             "names tag v0.9.0 which does not name the crate version "
+             "0.10.0"),
+            ("P8", pc([crate(dicom + "/v0.10.0/LICENSE-MIT", "v0.10.0")],
+                      published=None),
+             "names tag v0.10.0 but no published commit is recorded for it"),
+            ("P9", pc([crate(dicom + "/v0.10.0/LICENSE-MIT", "v0.10.0",
+                             flag=None)]),
+             "does not record the published commit as unreachable"),
+            ("P10", pc([crate(dicom + "/v0.10.0/LICENSE-MIT", "v0.10.0",
+                              flag="true")]),
+             "does not record the published commit as unreachable"),
+            ("N1", pc([crate(dicom + "/v10.10.0/LICENSE-MIT", "v10.10.0")]),
+             "names tag v10.10.0 which does not name the crate version "
+             "0.10.0"),
+            ("N2", pc([crate(dicom + "/0.10.0-dev/LICENSE-MIT",
+                             "0.10.0-dev")]),
+             "names tag 0.10.0-dev which does not name the crate version "
+             "0.10.0"),
+            ("N3", pc([crate(dicom + "/v0.10.0.1/LICENSE-MIT",
+                             "v0.10.0.1")]),
+             "names tag v0.10.0.1 which does not name the crate version "
+             "0.10.0"),
+            ("N4", pc([crate(dicom + "/v0.10.0-rc.1/LICENSE-MIT",
+                             "v0.10.0-rc.1")]),
+             "names tag v0.10.0-rc.1 which does not name the crate "
+             "version 0.10.0"),
+            ("N5", pc([crate(dicom + "/dicom-ul-v0.10.0/LICENSE-MIT",
+                             "dicom-ul-v0.10.0")]),
+             "names tag dicom-ul-v0.10.0 which does not name the crate "
+             "version 0.10.0"),
+            ("N6", pc([crate(dicom + "/v0.10.0/../master/LICENSE-MIT",
+                             "v0.10.0")]),
+             "pin URL path ../master/LICENSE-MIT has an empty, . or .. "
+             "segment"),
+            ("N7", pc([crate(raw + "/evil/fork/v0.10.0/LICENSE-MIT",
+                             "v0.10.0")]),
+             "names tag v0.10.0 in evil/fork but the crate repository is "
+             "Enet4/dicom-rs"),
+            ("N8", pc([crate(raw + "/a/b/v1.0.1/LICENSE", "v1.0.1",
+                             version="1.0")]),
+             "names tag v1.0.1 which does not name the crate version 1.0"),
+            ("E1", L.earlier_commit_problems([earlier]),
+             "differs from the commit the row claims " + "a" * 40),
+            ("E2", L.earlier_commit_problems([tag_earlier]),
+             "commit none differs from the commit the row claims "
+             + "a" * 40),
+            ("E3", L.earlier_commit_problems([branch_earlier]),
+             "differs from the commit the row claims " + "a" * 40),
+            ("E4", L.earlier_commit_problems(
+                [dict(tag_earlier, commit="")]),
+             "differs from the commit the row claims absent"),
+            ("N7+P1 fork offline", L.published_commit_problems([fork_alloc]),
+             "names tag v0.2.4 in evil/fork but the crate repository is "
+             "dropbox/rust-alloc-no-stdlib"),
+            ("N7+P1 fork network",
+             L._unreachable_commit_problems(lambda _url: b"x",
+                                            rows=[fork_alloc]),
+             "names tag v0.2.4 in evil/fork but the crate repository is "
+             "dropbox/rust-alloc-no-stdlib"),
+            ("P1 network",
+             L._unreachable_commit_problems(lambda _url: b"x", rows=[alloc]),
+             f"published commit {published} is reachable, so the pin "
+             f"must name the commit, not tag v0.2.4"),
+            ("N9",
+             L._unreachable_commit_problems(
+                 lambda url: b"x" if url == api else None, rows=[alloc]),
+             f"published commit {published} is reachable, so the pin "
+             f"must name the commit, not tag v0.2.4"),
+            ("P6 network",
+             L._unreachable_commit_problems(
+                 lambda _url: b"x",
+                 rows=[crate("https://example.com/v0.10.0/LICENSE-MIT",
+                             "v0.10.0")]),
+             "names tag v0.10.0 but its URL names no GitHub repository"),
+        ]
+        for name, problems, expected in probes:
+            self.assertEqual(len(problems), 1, (name, problems))
+            self.assertIn(expected, problems[0], name)
+        # The shipped sentence cannot name a tag either.
+        with self.assertRaises(L.BinariesError):
+            L.pin_repository_and_commit(dict(tag_earlier, commit=""))
+        # Controls, accepted by the ruling.
+        self.assertEqual(
+            pc([crate(dicom + "/v0.10.0/LICENSE-MIT", "v0.10.0")]), [])
+        self.assertEqual(L.published_commit_problems([alloc]), [])
+
+    def test_verify_upstream_checks_a_crate_tag_pin_at_its_tag(self) -> None:
+        # verify-upstream re-fetches a crate tag pin from its recorded
+        # URL and compares bytes, the same check a commit pin gets,
+        # without a claimed commit. Crate origin reaches the check out
+        # of band, as the split upstream_pin_rows returns. The same
+        # shape on an [[earlier]] row, outside that split, is refused
+        # instead, because the tag exception is only for [[crate]]
+        # rows.
+        pinned = (REPO / "ci/notices/crates/objc2-earlier/LICENSE.txt"
+                  ).read_bytes()
+        digest = hashlib.sha256(pinned).hexdigest()
+        row = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": "https://raw.githubusercontent.com/acme/widget/v1.0.0/LICENSE.txt",
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+            "sha256": digest,
+        }
+        with patch.object(L, "crate_pin_rows", return_value=[row]), \
+                patch.object(L, "published_repository",
+                             return_value="https://github.com/acme/widget"):
+            crate_copies, earlier_rows = L.upstream_pin_rows()
+
+        def local(url: str) -> bytes | None:
+            for candidate in crate_copies + earlier_rows:
+                if str(candidate.get("url") or "") == url:
+                    return (REPO / str(candidate["path"])).read_bytes()
+            raise AssertionError(f"no pin for {url}")
+
+        self.assertEqual(L.earlier_commit_problems(
+            crate_copies, blob_at=local, crate_origin=True,
+            repository_of=lambda _name, _version:
+                "https://github.com/acme/widget"), [])
+        problems = L.earlier_commit_problems(
+            [dict(row)], blob_at=local,
+            repository_of=lambda _name, _version:
+                "https://github.com/acme/widget")
+        self.assertEqual(problems, [
+            "widget 1.0.0 earlier pin URL commit none differs from the "
+            "commit the row claims absent"])
+
+    def test_verify_upstream_refuses_an_earlier_tag_row(self) -> None:
+        # S1, review pass 5. Crate origin reaches
+        # earlier_commit_problems out of band, through the split
+        # upstream_pin_rows returns. No test drove
+        # verify_upstream_problems with an [[earlier]] tag row in the
+        # split's second half, so an edit that passes crate_origin for
+        # the earlier rows too, or folds the two calls back into one,
+        # would accept the row with no red test. published_repository
+        # is stubbed so the row satisfies every tag-exception check
+        # under that edit, which is what turns this test red there.
+        pinned = (REPO / "ci/notices/crates/objc2-earlier/LICENSE.txt"
+                  ).read_bytes()
+        digest = hashlib.sha256(pinned).hexdigest()
+        row = {
+            "name": "widget",
+            "version": "1.0.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": ("https://raw.githubusercontent.com/acme/widget/"
+                    "v1.0.0/LICENSE.txt"),
+            "tag": "v1.0.0",
+            "published_commit_unreachable": True,
+            "sha256": digest,
+        }
+
+        def fetch(url: str) -> bytes | None:
+            return pinned if url == row["url"] else None
+
+        with patch.object(L, "upstream_pin_rows",
+                          return_value=([], [dict(row)])), \
+                patch.object(L, "crate_pin_rows", return_value=[]), \
+                patch.object(L, "published_repository",
+                             return_value="https://github.com/acme/widget"):
+            problems = L.verify_upstream_problems(blob_at=fetch)
+        self.assertEqual(problems, [
+            "widget 1.0.0 earlier pin URL commit none differs from the "
+            "commit the row claims absent"])
+
+    def plant_dicom_core_registry(self) -> Path:
+        """A registry root planting dicom-core 0.10.0's folder, N1 pass 6.
+
+        Both binding tests patch `_registry_roots` to this root, so
+        neither reads the host's cargo registry cache and both keep their
+        power over the binding with `CARGO_HOME` pointing anywhere. The
+        folder's Cargo.toml binds dicom-core 0.10.0 exactly, the shape
+        the binding must keep.
+        """
+        temp = tempfile.TemporaryDirectory(prefix="f202-registry-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name) / "index"
+        folder = root / "dicom-core-0.10.0"
+        folder.mkdir(parents=True)
+        (folder / "Cargo.toml").write_text(
+            "[package]\n"
+            "name = \"dicom-core\"\n"
+            "version = \"0.10.0\"\n"
+            "repository = \"https://github.com/Enet4/dicom-rs\"\n",
+            encoding="utf-8")
+        (folder / ".cargo_vcs_info.json").write_text(
+            json.dumps({"git": {"sha1": "e" * 40}}), encoding="utf-8")
+        return root
+
+    def test_the_registry_folder_binds_only_an_exact_name_and_version(
+            self) -> None:
+        # N1, review pass 5. The registry folder name joins the crate
+        # name and version with no separator, so a row naming `dicom`
+        # at version `core-0.10.0` lands in `dicom-core-0.10.0`, and
+        # through that folder the row inherited dicom-core's published
+        # commit and repository. The folder binds only when the
+        # Cargo.toml inside records that exact package name and
+        # version.
+        root = self.plant_dicom_core_registry()
+        published = "e" * 40
+        with patch.object(L, "_registry_roots", return_value=[root]):
+            self.assertEqual(
+                L.published_sha1("dicom-core", "0.10.0"), published)
+            self.assertEqual(
+                L.published_repository("dicom-core", "0.10.0"),
+                "https://github.com/Enet4/dicom-rs")
+            self.assertIsNone(L.published_sha1("dicom", "core-0.10.0"))
+            self.assertEqual(
+                L.published_repository("dicom", "core-0.10.0"), "")
+
+    def test_verify_upstream_refuses_a_row_bound_through_another_crate(
+            self) -> None:
+        # N1, review pass 5, probe B3. A [[crate]] tag row whose name
+        # and version resolve only through another crate's registry
+        # folder ships nothing and binds no shipped crate. The exact
+        # name and version bind the published commit and the
+        # repository, so verify-upstream refuses the row at both, the
+        # repository in the tag exception and the published commit in
+        # the unreachability record.
+        pinned = (REPO / "ci/notices/crates/objc2-earlier/LICENSE.txt"
+                  ).read_bytes()
+        row = {
+            "name": "dicom",
+            "version": "core-0.10.0",
+            "path": "ci/notices/crates/objc2-earlier/LICENSE.txt",
+            "url": ("https://raw.githubusercontent.com/Enet4/dicom-rs/"
+                    "core-0.10.0/LICENSE-MIT"),
+            "tag": "core-0.10.0",
+            "published_commit_unreachable": True,
+            "sha256": hashlib.sha256(pinned).hexdigest(),
+        }
+
+        def fetch(url: str) -> bytes | None:
+            return pinned if url == row["url"] else None
+
+        # N1, review pass 6. The row's binding power must not depend on
+        # dicom-core 0.10.0 sitting in the host's cargo registry cache.
+        # The planted registry patches `_registry_roots`, so the folder
+        # is here under every `CARGO_HOME`, and removing the name and
+        # version binding in `_registry_package` makes the row inherit
+        # dicom-core's repository and published commit, which turns this
+        # test red instead of leaving it green on an absent folder.
+        with patch.object(L, "_registry_roots",
+                          return_value=[self.plant_dicom_core_registry()]), \
+                patch.object(L, "upstream_pin_rows",
+                             return_value=([dict(row)], [])), \
+                patch.object(L, "crate_pin_rows", return_value=[dict(row)]):
+            problems = L.verify_upstream_problems(blob_at=fetch)
+        self.assertEqual(problems, [
+            "dicom core-0.10.0 pin URL names tag core-0.10.0 but the "
+            "crate repository is not a GitHub owner and repo",
+            "dicom core-0.10.0 pin URL names tag core-0.10.0 but no "
+            "published commit is recorded for it",
+        ])
+
     def test_binaries_gate_reads_the_published_commit(self) -> None:
         message = (
             "widget 1.0.0 pin URL commit " + ("b" * 40)
@@ -1187,7 +2190,23 @@ class Binaries(unittest.TestCase):
             self.assertEqual(L.binaries_problems(), [])
 
     def test_verify_upstream_refuses_a_mismatched_pin(self) -> None:
-        def local(url: str) -> bytes:
+        absent: set[str] = set()
+        for row in L.crate_pin_rows():
+            if row.get("published_commit_unreachable") is not True:
+                continue
+            published = L.published_sha1(
+                str(row["name"]), str(row["version"]))
+            if published:
+                repository = L.published_repository(
+                    str(row["name"]), str(row["version"]))
+                absent.add(L._commit_object_url(repository, published))
+
+        def local(url: str) -> bytes | None:
+            if url in absent:
+                # The unreachability half asks the commits endpoint for
+                # the published commit object and expects it to be
+                # absent.
+                return None
             tables = list(L.crate_pin_rows())
             tables.extend(L._table_rows(
                 L._load_sources(), "earlier", required=False))
@@ -1200,6 +2219,8 @@ class Binaries(unittest.TestCase):
             self.assertEqual(L.verify_upstream_problems(), [])
 
         def mismatched(url: str):
+            if url in absent:
+                return None
             if url.endswith("/LICENSE.txt"):
                 return None
             return b"not-the-pin\n"
@@ -1220,7 +2241,8 @@ class Binaries(unittest.TestCase):
         data = tomllib.loads(rewritten)
         self.assertNotIn("identifier", data)
         idents = [row["identifier"] for row in data["file"]]
-        self.assertEqual(idents, ["MIT", "Apache-2.0", "Zlib", "rust-std"])
+        self.assertEqual(
+            idents, ["MIT", "Apache-2.0", "Zlib", "CC0-1.0", "rust-std"])
         self.assertEqual(data["file"][-1]["toolchain"], "1.93.0")
         self.assertEqual(data["file"][-1]["sha256"], "ab" * 32)
         before = tomllib.loads(original)
@@ -1267,12 +2289,18 @@ class Binaries(unittest.TestCase):
             self.assertNotIn("identifier", data)
             self.assertEqual(
                 [row["identifier"] for row in data["file"]],
-                ["MIT", "Apache-2.0", "Zlib", "rust-std"])
+                ["MIT", "Apache-2.0", "Zlib", "CC0-1.0", "rust-std"])
             self.assertEqual(data["file"][-1]["toolchain"], "1.93.0")
             self.assertEqual(
                 data["file"][-1]["sha256"],
                 hashlib.sha256(html.read_bytes()).hexdigest())
-            self.assertEqual(len(data["crate"]), 16)
+            self.assertEqual(len(data["crate"]), 22)
+            # The five dicom tag rows ride the round trip with their
+            # tag and unreachability records intact.
+            dicom = next(row for row in data["crate"]
+                         if row["name"] == "dicom-core")
+            self.assertEqual(dicom["tag"], "v0.10.0")
+            self.assertTrue(dicom["published_commit_unreachable"])
             checked = _run_licence(dest, ["binaries"], env)
             self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
 

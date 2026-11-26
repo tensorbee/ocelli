@@ -540,12 +540,18 @@ function encode(item: ContentItem, relationship: string | null): RecordValue {
   } else if (item.valueType === "TEXT") {
     record.TextValue = item.text;
   } else if (item.valueType === "NUM") {
+    const units: RecordValue = {
+      CodeValue: item.unit,
+      CodingSchemeDesignator: "UCUM",
+      CodeMeaning: item.unitMeaning ?? item.unit,
+    };
+    if (item.unitVersion !== undefined) {
+      units.CodingSchemeVersion = item.unitVersion;
+    }
     record.MeasuredValueSequence = [
       {
         NumericValue: item.number,
-        MeasurementUnitsCodeSequence: [
-          { CodeValue: item.unit, CodingSchemeDesignator: "UCUM", CodeMeaning: item.unitMeaning ?? item.unit },
-        ],
+        MeasurementUnitsCodeSequence: [units],
       },
     ];
   } else if (item.valueType === "CODE") {
@@ -982,12 +988,18 @@ function decode(record: RecordValue, root: boolean, strings: Strings): ContentIt
     const units = measured === undefined ? undefined : records(measured.MeasurementUnitsCodeSequence)[0];
     const unit = units === undefined ? null : textIn(units.CodeValue, strings);
     const meaning = units === undefined ? null : textIn(units.CodeMeaning, strings);
+    const version = units === undefined ? null : textIn(units.CodingSchemeVersion, strings);
     if (number === null || unit === null) {
       return null;
     }
-    return meaning === null || meaning === unit
-      ? { ...base, valueType, number, unit }
-      : { ...base, valueType, number, unit, unitMeaning: meaning };
+    const num: ContentItem =
+      meaning === null || meaning === unit
+        ? { ...base, valueType, number, unit }
+        : { ...base, valueType, number, unit, unitMeaning: meaning };
+    if (version === null) {
+      return num;
+    }
+    return { ...num, unitVersion: version };
   }
   if (valueType === "CODE") {
     const code = conceptIn(record.ConceptCodeSequence, strings);

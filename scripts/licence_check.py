@@ -135,11 +135,27 @@ _COPYRIGHT_MARKER = "Copyright (c) <copyright-holder>"
 _APACHE_BOILERPLATE = "Copyright [yyyy] [name of copyright owner]"
 _RAW_COMMIT = re.compile(
     r"^https://raw\.githubusercontent\.com/[^/]+/[^/]+/"
-    r"([0-9a-fA-F]{7,40})(?:/|$)")
+    r"([0-9a-fA-F]{7,40})(?:/(?P<path>.+))?$")
 _RAW_PIN = re.compile(
     r"^https://raw\.githubusercontent\.com/"
     r"(?P<owner>[^/]+)/(?P<repo>[^/]+)/"
     r"(?P<commit>[0-9a-fA-F]{7,40})/(?P<path>.+)$")
+# The same shape without the commit constraint, for tag pins. The ref
+# segment is the tag, so a tag in a path segment, a branch, or another
+# host does not match in the ref position. The anchors are \A and \Z,
+# not ^ and $, because $ also matches just before a trailing newline
+# and the URL must equal the template exactly, padding and all.
+_RAW_TAG = re.compile(
+    r"\Ahttps://raw\.githubusercontent\.com/"
+    r"(?P<owner>[^/]+)/(?P<repo>[^/]+)/"
+    r"(?P<ref>[^/]+)/(?P<path>.+)\Z")
+# A URL path segment that carries nothing but plain characters. The
+# raw host reads the path verbatim, so anything else, a query, a
+# fragment, a backslash, a space or an escape among them, can change
+# what the URL serves or hide a climbing segment. The anchors are \A
+# and \Z, because $ also matches just before a trailing newline and a
+# newline is not a plain character.
+_PLAIN_SEGMENT = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 _COPYRIGHT_LINE = re.compile(r"(?i)^\s*(?:copyright\b|\(c\)\b|©)")
 _EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.\w+")
 # Placeholders this generator must not leave in its own output. The Apache
@@ -1178,36 +1194,6 @@ def _cargo_metadata(extra: list[str]) -> dict:
     return json.loads(completed.stdout)
 
 
-def _walk_closure(data: dict, root_name: str) -> dict[str, dict]:
-    """Package id to package record, following normal and build edges."""
-    packages = {item["id"]: item for item in data.get("packages", [])}
-    nodes = {item["id"]: item for item in data.get("resolve", {}).get("nodes", [])}
-    roots = [item["id"] for item in data.get("packages", [])
-             if item.get("name") == root_name]
-    found: dict[str, dict] = {}
-    stack = list(roots)
-    seen: set[str] = set()
-    while stack:
-        ident = stack.pop()
-        if ident in seen:
-            continue
-        seen.add(ident)
-        package = packages.get(ident)
-        if package and package.get("name"):
-            found[ident] = package
-        node = nodes.get(ident) or {}
-        for dep in node.get("deps", []):
-            kinds = dep.get("dep_kinds") or []
-            keep = False
-            for kind in kinds:
-                value = kind.get("kind") if isinstance(kind, dict) else None
-                if value in (None, "build"):
-                    keep = True
-            if keep and dep.get("pkg"):
-                stack.append(dep["pkg"])
-    return found
-
-
 # The platforms the native archive ships. F-238. The native half of the
 # closure is the union of these targets' shipped graphs, and each graph is
 # read with `cargo tree -p ocelli-native --no-default-features`, the exact
@@ -1227,9 +1213,9 @@ NATIVE_ARCHIVE_TARGETS = (
 
 # Path dependencies print with a ` (/path)` suffix and repeated subtrees with
 # a trailing ` (*)`. The name anchor ends at the space before `v`, so neither
-# suffix can reach the name. Normal plus build edges, matching
-# `_walk_closure`'s kinds, because a build-dependency crate and a proc-macro
-# crate stay in the list.
+# suffix can reach the name. Normal plus build edges, matching the wasm tree
+# walks' kinds (`-e normal,build`), because a build-dependency crate and a
+# proc-macro crate stay in the list.
 NATIVE_TREE_COMMAND = (
     "cargo", "tree", "--locked", "--offline", "-p", "ocelli-native",
     "--no-default-features", "-e", "normal,build", "--prefix", "none",
@@ -1239,11 +1225,11 @@ NATIVE_TREE_COMMAND = (
 NATIVE_PACKAGE = re.compile(r"^(?P<name>[A-Za-z0-9_-]+) v(?P<version>\S+)")
 
 
-def _native_tree_pairs(target: str) -> set[tuple[str, str]]:
-    """One shipped target's (name, version) pairs."""
+def _tree_pairs(command: tuple[str, ...], label: str) -> set[tuple[str, str]]:
+    """One shipped graph's (name, version) pairs. `command` includes its
+    `--target`."""
     completed = subprocess.run(
-        [*NATIVE_TREE_COMMAND, "--target", target], cwd=ROOT,
-        capture_output=True, text=True, check=False)
+        command, cwd=ROOT, capture_output=True, text=True, check=False)
     if completed.returncode != 0:
         detail = ""
         for line in (completed.stderr or completed.stdout or "").splitlines():
@@ -1251,7 +1237,7 @@ def _native_tree_pairs(target: str) -> set[tuple[str, str]]:
                 detail = line.strip()
                 break
         raise ShippedClosureError(
-            f"cargo tree --locked --offline failed for {target}. "
+            f"cargo tree --locked --offline failed for {label}. "
             f"Run `cargo fetch --locked` and retry. {detail}")
     pairs: set[tuple[str, str]] = set()
     for raw in completed.stdout.splitlines():
@@ -1259,6 +1245,22 @@ def _native_tree_pairs(target: str) -> set[tuple[str, str]]:
         if match is not None:
             pairs.add((match.group("name"), match.group("version")))
     return pairs
+
+
+def _native_tree_pairs(target: str) -> set[tuple[str, str]]:
+    """One shipped target's (name, version) pairs."""
+    return _tree_pairs([*NATIVE_TREE_COMMAND, "--target", target], target)
+
+
+def _records_by_key(data: dict) -> tuple[dict[tuple[str, str], str], dict[str, dict]]:
+    """The metadata package list indexed by (name, version) and by id."""
+    by_name_version: dict[tuple[str, str], str] = {}
+    by_id: dict[str, dict] = {}
+    for item in data.get("packages", []):
+        key = (str(item.get("name")), str(item.get("version")))
+        by_name_version.setdefault(key, str(item.get("id")))
+        by_id[str(item.get("id"))] = item
+    return by_name_version, by_id
 
 
 def _native_shipped(data: dict) -> dict[str, dict]:
@@ -1269,12 +1271,7 @@ def _native_shipped(data: dict) -> dict[str, dict]:
     cannot resolve one member's feature set alone, which is why the reach
     half is a tree walk and only the records are metadata.
     """
-    by_name_version: dict[tuple[str, str], str] = {}
-    by_id: dict[str, dict] = {}
-    for item in data.get("packages", []):
-        key = (str(item.get("name")), str(item.get("version")))
-        by_name_version.setdefault(key, str(item.get("id")))
-        by_id[str(item.get("id"))] = item
+    by_name_version, by_id = _records_by_key(data)
     found: dict[str, dict] = {}
     for target in NATIVE_ARCHIVE_TARGETS:
         for name, version in _native_tree_pairs(target):
@@ -1289,30 +1286,83 @@ def _native_shipped(data: dict) -> dict[str, dict]:
     return found
 
 
-def _rust_shipped() -> tuple[dict[str, dict], set[str]]:
-    """Records reachable from the two entry points, and the workspace ids.
+# F-202 slice L, closure tool corrected in slice R1 pass 2. The shipped wasm
+# modules. `packages/wasm/scripts/stage.mjs` ships exactly two wasm modules:
+# the render module (the default build) and the decode module. The video and
+# mpeg2 modules are built by `bin/ocelli.sh` but stage.mjs does not ship them
+# today, so their graphs stay out of the closure. cargo metadata cannot
+# resolve one member's feature set alone (see `_native_shipped`), and its
+# resolve unifies features across every workspace member and dependency kind,
+# so a dev-dependency anywhere in the workspace can turn a feature on for
+# ocelli-wasm's metadata node and name a crate no shipped module compiles.
+# Neither wasm reach half is therefore a metadata walk. Both are `cargo tree`
+# walks on the same target, each at the feature set its shipped build uses,
+# and only the records are metadata.
+WASM_TREE_TARGET = "wasm32-unknown-unknown"
 
-    The wasm entry point is filtered to wasm32-unknown-unknown. The native
-    entry point is the union of `NATIVE_ARCHIVE_TARGETS`' shipped graphs,
-    read from the feature set `bin/ocelli.sh native` steps 5 and 6 check and
-    link, so the result is the same on every host. Workspace members stay in
-    the record map. Callers that want the third-party set drop those ids.
-    Dev edges are not followed.
+RENDER_TREE_COMMAND = (
+    "cargo", "tree", "--locked", "--offline", "-p", "ocelli-wasm",
+    "-e", "normal,build", "--prefix", "none", "--format", "{p}",
+    "--target", WASM_TREE_TARGET,
+)
+
+# The decode build command is `bin/ocelli.sh wasm-decode`: --no-default-features
+# --features decode-worker. A default-feature resolve cannot serve here,
+# because the decode graph names crates only the `decode-worker` feature
+# activates (ocelli-codec's image codecs and ocelli-dicom's parser).
+DECODE_TREE_COMMAND = (
+    "cargo", "tree", "--locked", "--offline", "-p", "ocelli-wasm",
+    "--no-default-features", "--features", "decode-worker",
+    "-e", "normal,build", "--prefix", "none", "--format", "{p}",
+    "--target", WASM_TREE_TARGET,
+)
+
+
+def _wasm_shipped(command: tuple[str, ...], label: str,
+                  data: dict) -> dict[str, dict]:
+    """One shipped wasm module's graph, as id to record.
+
+    `command` is the module's `cargo tree` walk at its shipped feature set,
+    and `data` is an unfiltered metadata document, the same record source the
+    native walk reads. The tree walk, not the metadata resolve, decides what
+    ships, so workspace feature unification from a dev-dependency can never
+    add a crate that is not built.
     """
-    queries = (
-        ("ocelli-wasm", ["--filter-platform", "wasm32-unknown-unknown"]),
-    )
+    by_name_version, by_id = _records_by_key(data)
     found: dict[str, dict] = {}
-    members: set[str] = set()
-    for root_name, extra in queries:
-        data = _cargo_metadata(extra)
-        found.update(_walk_closure(data, root_name))
-        for ident in data.get("workspace_members", []):
-            members.add(str(ident))
-    # The native half. An unfiltered document lists every package in the
-    # lock, so it is both the record source and the workspace member list.
+    for name, version in _tree_pairs(command, label):
+        ident = by_name_version.get((name, version))
+        if ident is None:
+            raise ShippedClosureError(
+                f"{name} v{version} is in the {label} module's graph "
+                f"and not in cargo metadata's package list")
+        package = by_id.get(ident)
+        if package is not None:
+            found[ident] = package
+    return found
+
+
+def _rust_shipped() -> tuple[dict[str, dict], set[str]]:
+    """Records reachable from the shipped entry points, and the workspace ids.
+
+    Both wasm modules are `cargo tree` walks at the feature set each shipped
+    build uses, on the target the wasm modules build for. The native entry
+    point is the union of `NATIVE_ARCHIVE_TARGETS`' shipped graphs, read from
+    the feature set `bin/ocelli.sh native` steps 5 and 6 check and link, so
+    the result is the same on every host. Workspace members stay in the
+    record map. Callers that want the third-party set drop those ids. Dev
+    edges are not followed.
+    """
+    # An unfiltered document lists every package in the lock, so it is both
+    # the record source and the workspace member list.
     data = _cargo_metadata([])
+    found: dict[str, dict] = {}
+    found.update(_wasm_shipped(RENDER_TREE_COMMAND, "ocelli-wasm render", data))
+    # The decode module, stage.mjs's second shipped wasm module, at the
+    # feature set wasm-decode builds with.
+    found.update(_wasm_shipped(DECODE_TREE_COMMAND, "ocelli-wasm decode", data))
     found.update(_native_shipped(data))
+    members: set[str] = set()
     for ident in data.get("workspace_members", []):
         members.add(str(ident))
     return found, members
@@ -1618,6 +1668,12 @@ def _table_rows(data: dict, key: str, required: bool) -> list[dict]:
         return []
     if not isinstance(rows, list):
         raise BinariesError(f"ci/notices/sources.toml {key} rows are not a list")
+    for row in rows:
+        if isinstance(row, dict) and any(
+                str(name).startswith("_") for name in row):
+            raise BinariesError(
+                f"ci/notices/sources.toml {key} rows carry a key that "
+                f"starts with _")
     return [row for row in rows if isinstance(row, dict)]
 
 
@@ -1815,9 +1871,17 @@ def earlier_files(name: str, version: str) -> list[tuple[str, bytes]]:
 
 
 def url_commit(url: str) -> str | None:
-    """The commit named by a raw.githubusercontent.com URL, or None."""
+    """The commit named by a raw.githubusercontent.com URL, or None.
+
+    The path must be plain. An empty, . or .. segment, or a percent
+    escape, resolves outside the commit the URL names, so such a URL
+    names no commit at all.
+    """
     match = _RAW_COMMIT.match(url.strip())
     if match is None:
+        return None
+    path = match.group("path")
+    if path is not None and _raw_path_problem(path) is not None:
         return None
     return match.group(1).lower()
 
@@ -1830,11 +1894,41 @@ def _registry_roots() -> list[Path]:
     return sorted(path for path in src.iterdir() if path.is_dir())
 
 
+def _registry_package(root: Path, name: str, version: str) -> dict | None:
+    """The `[package]` table of the registry folder `f"{name}-{version}"`.
+
+    The folder name joins the crate name and version with no
+    separator, so the join is ambiguous: a row naming `dicom` at
+    version `core-0.10.0` lands in `dicom-core-0.10.0`, dicom-core's
+    folder. The folder binds only when the Cargo.toml inside records
+    that exact package name and version, so a pin row can never bind
+    a neighbouring crate through its folder name.
+    """
+    path = root / f"{name}-{version}" / "Cargo.toml"
+    if not path.is_file():
+        return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    package = data.get("package")
+    if not isinstance(package, dict):
+        return None
+    if package.get("name") != name or package.get("version") != version:
+        return None
+    return package
+
+
 def published_sha1(name: str, version: str) -> str | None:
-    """The git sha1 in the package's .cargo_vcs_info.json, read offline."""
-    folder = f"{name}-{version}"
+    """The git sha1 in the package's .cargo_vcs_info.json, read offline.
+
+    The registry folder binds only an exact crate name and version,
+    see _registry_package.
+    """
     for root in _registry_roots():
-        path = root / folder / ".cargo_vcs_info.json"
+        if _registry_package(root, name, version) is None:
+            continue
+        path = root / f"{name}-{version}" / ".cargo_vcs_info.json"
         if not path.is_file():
             continue
         try:
@@ -1857,18 +1951,163 @@ def _same_commit(url_sha: str, published: str) -> bool:
     return len(url_sha) >= 7 and published.startswith(url_sha)
 
 
+def published_repository(name: str, version: str) -> str:
+    """The repository field of the crate's registry Cargo.toml, or ''.
+
+    Read offline from the registry cache, the way published_sha1 reads
+    the published commit. The registry folder binds only an exact
+    crate name and version, see _registry_package. This is the
+    upstream repository the tag rule binds a pin URL to, so the
+    unreachability record can only be asked of the crate's own
+    upstream and never of a fork.
+    """
+    for root in _registry_roots():
+        package = _registry_package(root, name, version)
+        if package is None:
+            continue
+        repository = package.get("repository")
+        if isinstance(repository, str):
+            return repository
+        return ""
+    return ""
+
+
+def _github_owner_repo(repository: str) -> str | None:
+    """`owner/repo` from a GitHub repository URL, or None when it is not one.
+
+    Accepts the https GitHub URL form the registry ships, with an
+    optional git+ prefix and an optional .git suffix. Anything else,
+    a bare owner and repo among them, binds nothing.
+    """
+    text = repository.strip()
+    if text.startswith("git+"):
+        text = text[len("git+"):]
+    prefix = "https://github.com/"
+    if not text.startswith(prefix):
+        return None
+    segments = [segment for segment in text[len(prefix):].split("/")
+                if segment != ""]
+    if len(segments) != 2:
+        return None
+    owner, repo = segments
+    if repo.endswith(".git"):
+        repo = repo[:-len(".git")]
+    if not repo or "%" in owner or "%" in repo:
+        return None
+    return f"{owner}/{repo}"
+
+
+def _raw_path_problem(path: str) -> str | None:
+    """Why a raw URL path is refused, or None when every segment is plain.
+
+    An empty, . or .. segment resolves outside the ref the URL names,
+    so the pinned bytes are not fixed by the URL. Every other segment
+    may hold only A-Za-z0-9._- characters, which refuses a percent
+    escape, a query, a fragment, a backslash and whitespace, because
+    any of them can change what the raw host serves or hide a
+    climbing segment.
+    """
+    if "%" in path:
+        return f"path {path} carries a percent escape"
+    for segment in path.split("/"):
+        if segment in ("", ".", ".."):
+            return f"path {path} has an empty, . or .. segment"
+        if _PLAIN_SEGMENT.match(segment) is None:
+            return (f"path {path} has a segment with a character "
+                    f"outside A-Za-z0-9._-")
+    return None
+
+
+def _tag_pin(row: dict, url: str) -> tuple[str, bool]:
+    """`(tag, URL names that tag)` when a pin row names a release tag.
+
+    Naming the tag means the URL is a raw.githubusercontent.com URL whose
+    ref segment equals the recorded tag exactly. The URL is matched as
+    the row records it, without stripping, so a URL with surrounding
+    whitespace does not name the tag. A branch in the ref position,
+    another host, or the tag in a path segment does not name it either,
+    because then the pinned bytes are not fixed by the URL.
+    """
+    tag = str(row.get("tag") or "").strip()
+    if not tag:
+        return "", False
+    match = _RAW_TAG.match(url)
+    names = match is not None and match.group("ref") == tag
+    return tag, names
+
+
+def _tag_pin_problem(
+        row: dict, url: str, label: str, repository_of) -> str | None:
+    """The refusal for a pin row that names a release tag, or None.
+
+    The tag exception is narrow, and every part of it is an equality,
+    never a substring. A pin URL may name a release tag instead of the
+    published commit only when the row records the published commit as
+    unreachable and its URL is exactly
+    https://raw.githubusercontent.com/{owner}/{repo}/{tag}/{path},
+    matched as the row records it, with no surrounding whitespace,
+    where {owner}/{repo} is the repository field of the crate's
+    registry Cargo.toml, {tag} is v{version} or {version} exactly, and
+    {path} has no empty, . or .. segment and only A-Za-z0-9._-
+    characters in each segment. A tag recorded for another version, a
+    branch, another repository, a path that climbs out of the tag, or
+    a URL that is not that string, is refused. The exception is a
+    crate row's alone. No other rule changes, and a URL that names a
+    commit never reaches this check.
+    """
+    tag = str(row.get("tag") or "").strip()
+    if not tag:
+        return None
+    unreachable = row.get("published_commit_unreachable") is True
+    if not unreachable:
+        return (f"{label} pin URL names tag {tag} but does not record "
+                f"the published commit as unreachable")
+    if url.strip() != url:
+        return (f"{label} pin URL carries surrounding whitespace, so it "
+                f"is not the template")
+    match = _RAW_TAG.match(url)
+    if match is None or match.group("ref") != tag:
+        return f"{label} pin URL does not name the recorded tag {tag}"
+    version = str(row.get("version") or "").strip()
+    if version == "":
+        return (f"{label} pin URL names tag {tag} but the row records "
+                f"no version")
+    if tag not in (f"v{version}", version):
+        return (f"{label} pin URL names tag {tag} which does not name "
+                f"the crate version {version}")
+    repository = str(repository_of(str(row.get("name") or ""), version) or "")
+    owner_repo = _github_owner_repo(repository)
+    if owner_repo is None:
+        return (f"{label} pin URL names tag {tag} but the crate "
+                f"repository is not a GitHub owner and repo")
+    url_repo = f"{match.group('owner')}/{match.group('repo')}"
+    if url_repo != owner_repo:
+        return (f"{label} pin URL names tag {tag} in {url_repo} but the "
+                f"crate repository is {owner_repo}")
+    problem = _raw_path_problem(match.group("path"))
+    if problem is not None:
+        return f"{label} pin URL {problem}"
+    return None
+
+
 def published_commit_problems(
         rows: list[dict] | None = None,
-        sha1_of=None) -> list[str]:
+        sha1_of=None,
+        repository_of=None) -> list[str]:
     """Refuse a crate pin whose URL names a commit other than the published one.
 
     The published commit is read from .cargo_vcs_info.json in the registry
     cache. sha1_of, when given, maps a name and version to that sha1 and
-    the cache is not read. The check does not use the network.
+    the cache is not read. repository_of, when given, maps a name and
+    version to the repository field of the crate's registry Cargo.toml,
+    which binds a tag URL to the crate's own upstream. The check does
+    not use the network.
     """
     problems: list[str] = []
     chosen = crate_pin_rows() if rows is None else rows
     lookup = published_sha1 if sha1_of is None else sha1_of
+    repo_lookup = (published_repository if repository_of is None
+                   else repository_of)
     for row in chosen:
         name = str(row.get("name") or "")
         version = str(row.get("version") or "")
@@ -1878,8 +2117,24 @@ def published_commit_problems(
         published = lookup(name, version) if found is not None else None
         shown_url = found if found is not None else "none"
         shown_published = published if published else "absent"
-        if (found is None or not published
-                or not _same_commit(found, published)):
+        if found is None:
+            tag, _names = _tag_pin(row, url)
+            if tag:
+                problem = _tag_pin_problem(row, url, label, repo_lookup)
+                if problem is None:
+                    published = lookup(name, version)
+                    if not published:
+                        problem = (
+                            f"{label} pin URL names tag {tag} but no "
+                            f"published commit is recorded for it")
+                if problem is not None:
+                    problems.append(problem)
+                continue
+            problems.append(
+                f"{label} pin URL commit {shown_url} differs from the "
+                f"published commit {shown_published}")
+            continue
+        if not published or not _same_commit(found, published):
             problems.append(
                 f"{label} pin URL commit {shown_url} differs from the "
                 f"published commit {shown_published}")
@@ -1887,9 +2142,16 @@ def published_commit_problems(
 
 
 def raw_pin(url: str) -> tuple[str, str, str] | None:
-    """`(https://github.com/owner/repo, commit, path)` from a raw pin URL."""
+    """`(https://github.com/owner/repo, commit, path)` from a raw pin URL.
+
+    The path must be plain. An empty, . or .. segment, or a percent
+    escape, resolves outside the commit the URL names, so such a URL
+    names no commit at all and every caller refuses it.
+    """
     match = _RAW_PIN.match(url.strip())
     if match is None:
+        return None
+    if _raw_path_problem(match.group("path")) is not None:
         return None
     owner = match.group("owner")
     repo = match.group("repo")
@@ -1945,11 +2207,14 @@ def attribution_problems(blob: bytes) -> list[str]:
 
 
 def fetch_raw_pin(url: str) -> bytes | None:
-    """Bytes at a raw pin URL, or None when that path is absent at the commit.
+    """Bytes at a raw pin URL, or None when the URL reports absent.
 
-    A transport failure raises BinariesError. Failing to read the commit
-    is a refusal, not a skip. The result is cached for this process.
-    verify-upstream is the caller. The binaries gate does not call this.
+    A transport failure raises BinariesError. An HTTP 404 is an absent
+    path at the commit. An HTTP 422 is a sha that names no commit
+    object, the commits endpoint's second refusal for the unreachability
+    half, and is read as absent too. Any other HTTP error is a refusal,
+    not a skip. The result is cached for this process. verify-upstream
+    is the caller. The binaries gate does not call this.
     """
     cached = _RAW_PIN_CACHE.get(url)
     if cached is not None or url in _RAW_PIN_CACHE:
@@ -1960,7 +2225,7 @@ def fetch_raw_pin(url: str) -> bytes | None:
         with urllib.request.urlopen(request, timeout=60) as response:
             blob = response.read()
     except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+        if exc.code in (404, 422):
             _RAW_PIN_CACHE[url] = None
             return None
         raise BinariesError(
@@ -1977,21 +2242,33 @@ def fetch_raw_pin(url: str) -> bytes | None:
 
 def earlier_commit_problems(
         rows: list[dict] | None = None,
-        blob_at=None) -> list[str]:
+        blob_at=None,
+        repository_of=None,
+        crate_origin: bool = False) -> list[str]:
     """Refuse an earlier pin whose URL is not the commit the row claims.
 
     The pinned file must exist locally and its digest must be the row's
-    sha256. The gate calls this with no blob_at and does not fetch. The
-    recorded commit is what the shipped sentence names. blob_at, when
-    given, maps a URL to the bytes at that commit, or to None when the
-    path is absent. A missing path is a refusal, not a match.
-    verify-upstream passes the network read as blob_at.
+    sha256. A URL that names a commit is always compared with the commit
+    the row claims, even when the row also records a tag. The gate calls
+    this with no blob_at and does not fetch. The recorded commit is what
+    the shipped sentence names. blob_at, when given, maps a URL to the
+    bytes at that commit, or to None when the path is absent. A missing
+    path is a refusal, not a match. verify-upstream passes the network
+    read as blob_at.
+
+    The tag exception is a crate row's alone. crate_origin marks the
+    rows as [[crate]] rows and is passed by the caller, out of band,
+    never read from a row, so no table row can grant itself the
+    exception. An [[earlier]] row never takes it, because it records
+    no published commit for the record to speak about.
     """
     problems: list[str] = []
     if rows is None:
         chosen = _table_rows(_load_sources(), "earlier", required=False)
     else:
         chosen = rows
+    repo_lookup = (published_repository if repository_of is None
+                   else repository_of)
     seen: dict[str, bytes | None] = {}
     for row in chosen:
         name = str(row.get("name") or "")
@@ -2009,25 +2286,37 @@ def earlier_commit_problems(
         claimed = str(row.get("commit") or "").strip().lower()
         shown_url = found if found is not None else "none"
         shown_claimed = claimed if claimed else "absent"
-        if (found is None or claimed == ""
+        tag, _names = _tag_pin(row, url)
+        if tag and found is None and crate_origin:
+            # A URL that names a commit never reaches the tag exception,
+            # not even when the row also records a tag. The claimed
+            # commit is what the shipped sentence names. Only rows the
+            # caller marks as [[crate]] rows may take the exception, so
+            # an [[earlier]] row never does.
+            problem = _tag_pin_problem(row, url, label, repo_lookup)
+            if problem is not None:
+                problems.append(problem)
+                continue
+        elif (found is None or claimed == ""
                 or not _same_commit(found, claimed)):
             problems.append(
                 f"{label} earlier pin URL commit {shown_url} differs from "
                 f"the commit the row claims {shown_claimed}")
             continue
         filename = parsed[2] if parsed is not None else Path(relative).name
+        where = f"commit {claimed}" if claimed else f"tag {tag}"
         if blob_at is not None:
             if url not in seen:
                 seen[url] = blob_at(url)
             blob = seen[url]
             if blob is None:
                 problems.append(
-                    f"{label} {filename} is absent at commit {claimed}")
+                    f"{label} {filename} is absent at {where}")
                 continue
             found_digest = hashlib.sha256(blob).hexdigest()
             if found_digest != expected:
                 problems.append(
-                    f"{label} {filename} at commit {claimed} sha256 is "
+                    f"{label} {filename} at {where} sha256 is "
                     f"{found_digest}, expected {expected}")
                 continue
         path = ROOT / relative
@@ -2041,38 +2330,122 @@ def earlier_commit_problems(
     return problems
 
 
-def upstream_pin_rows() -> list[dict]:
-    """Crate pins and earlier pins, each carrying the commit its URL names.
+def upstream_pin_rows() -> tuple[list[dict], list[dict]]:
+    """(crate pins, earlier pins), each carrying the commit its URL names.
 
-    A crate row records that commit in the URL. An earlier row records it
-    in the commit field. The copy is shallow, so the loaded table stays as
-    it was read.
+    A crate row records that commit in the URL. An earlier row records
+    it in the commit field. The copy is shallow, so the loaded table
+    stays as it was read. The split itself carries crate origin out of
+    band: the first list came from [[crate]] and alone may take the
+    tag exception, and no row key can grant it.
     """
-    rows: list[dict] = []
+    crate_copies: list[dict] = []
     for row in crate_pin_rows():
         copied = dict(row)
         if str(copied.get("commit") or "").strip() == "":
             parsed = raw_pin(str(copied.get("url") or ""))
             if parsed is not None:
                 copied["commit"] = parsed[1]
-        rows.append(copied)
-    rows.extend(_table_rows(_load_sources(), "earlier", required=False))
-    return rows
+        crate_copies.append(copied)
+    return crate_copies, _table_rows(
+        _load_sources(), "earlier", required=False)
+
+
+def _commit_object_url(repository: str, published: str) -> str | None:
+    """The GitHub commits endpoint URL for the published commit, or None.
+
+    The owner and repo come from the crate's registry repository field,
+    the same binding the tag rule uses, so the unreachability record is
+    asked of the crate's own upstream. The endpoint answers for the
+    commit object itself, not for a file path.
+    """
+    owner_repo = _github_owner_repo(repository)
+    if owner_repo is None:
+        return None
+    return f"https://api.github.com/repos/{owner_repo}/commits/{published}"
+
+
+def _unreachable_commit_problems(
+        fetch, rows: list[dict] | None = None,
+        repository_of=None) -> list[str]:
+    """The network half of the unreachability record for crate tag rows.
+
+    A tag row records the published commit as unreachable upstream. This
+    reads the published commit from the package's .cargo_vcs_info.json
+    and asks the GitHub commits endpoint of the crate's repository for
+    that commit object. An answer means the commit is reachable, which
+    contradicts the record, and a crate with no published commit cannot
+    record one as unreachable. The endpoint answers 404 for an unknown
+    sha and 422 for a sha that names no commit object, and both are read
+    as absent. A file path is never probed, because a reachable commit
+    can lack the pinned path. The offline gate cannot run this, because
+    it does not fetch. verify-upstream is the caller.
+    """
+    problems: list[str] = []
+    chosen = crate_pin_rows() if rows is None else rows
+    repo_lookup = (published_repository if repository_of is None
+                   else repository_of)
+    for row in chosen:
+        url = str(row.get("url") or "")
+        tag, _names = _tag_pin(row, url)
+        if not tag or row.get("published_commit_unreachable") is not True:
+            continue
+        name = str(row.get("name") or "")
+        version = str(row.get("version") or "").strip()
+        label = f"{name} {version}".strip() or "crate pin"
+        published = published_sha1(name, version)
+        if not published:
+            problems.append(
+                f"{label} pin URL names tag {tag} but no published "
+                f"commit is recorded for it")
+            continue
+        repository = str(repo_lookup(name, version) or "")
+        owner_repo = _github_owner_repo(repository)
+        if owner_repo is None:
+            problems.append(
+                f"{label} pin URL names tag {tag} but the crate "
+                f"repository is not a GitHub owner and repo")
+            continue
+        match = _RAW_TAG.match(url)
+        if match is None:
+            problems.append(
+                f"{label} pin URL names tag {tag} but its URL names no "
+                f"GitHub repository")
+            continue
+        url_repo = f"{match.group('owner')}/{match.group('repo')}"
+        if url_repo != owner_repo:
+            problems.append(
+                f"{label} pin URL names tag {tag} in {url_repo} but the "
+                f"crate repository is {owner_repo}")
+            continue
+        commit_url = _commit_object_url(repository, published)
+        if commit_url is not None and fetch(commit_url) is not None:
+            problems.append(
+                f"{label} published commit {published} is reachable, so "
+                f"the pin must name the commit, not tag {tag}")
+    return problems
 
 
 def verify_upstream_problems(blob_at=None) -> list[str]:
     """Re-fetch every crate pin and every earlier pin, and compare bytes.
 
-    The comparison is against the pinned file's recorded sha256. blob_at,
-    when given, stands in for the network and returns None when the path
-    is absent at that commit. A difference is a refusal, and so is a
-    missing file. The floor gate does not call this.
+    The comparison is against the pinned file's recorded sha256. Every
+    crate tag row also has its published commit asked of the GitHub
+    commits endpoint, and the commit object must be absent. blob_at,
+    when given, stands in for the network and returns None when the
+    commit or the path is absent. A difference is a refusal, and so is
+    a missing file. The floor gate does not call this.
     """
     fetch = fetch_raw_pin if blob_at is None else blob_at
     try:
-        return earlier_commit_problems(upstream_pin_rows(), blob_at=fetch)
+        crate_copies, earlier_rows = upstream_pin_rows()
+        problems = earlier_commit_problems(earlier_rows, blob_at=fetch)
+        problems.extend(earlier_commit_problems(
+            crate_copies, blob_at=fetch, crate_origin=True))
+        problems.extend(_unreachable_commit_problems(fetch))
     except BinariesError as exc:
         return [str(exc)]
+    return problems
 
 
 def _text_chunk(raw: bytes) -> bytes:
@@ -2227,9 +2600,10 @@ def render_notices(
         "in rust-toolchain.toml.\n"
         f"{_CC_BY_ATTRIBUTION}\n"
         "Closure: third-party crates reachable on a normal or build edge from "
-        "the wasm entry point for wasm32-unknown-unknown, and the union of "
-        "the shipped native graphs of the archive targets recorded in "
-        "scripts/licence_check.py.\n"
+        "the wasm entry point for wasm32-unknown-unknown, the decode module "
+        "at the feature set bin/ocelli.sh wasm-decode builds with, and the "
+        "union of the shipped native graphs of the archive targets recorded "
+        "in scripts/licence_check.py.\n"
         "Workspace members are excluded.\n"
         "A build-dependency crate and a proc-macro crate stay in the list, "
         "because this is the closure the licence gate checks.\n"
@@ -2402,8 +2776,13 @@ def generate_third_party_licenses() -> bytes:
 
 
 def binaries_problems() -> list[str]:
-    problems = pinned_digest_problems()
-    problems.extend(toolchain_problems())
+    try:
+        problems = pinned_digest_problems()
+        problems.extend(toolchain_problems())
+    except BinariesError as exc:
+        # A table that cannot be read, a `_` key among them, is a
+        # refusal, not a crash. The same shape render_closure reports.
+        return [f"shipped binary notices: {exc}"]
     if problems:
         return problems
     try:

@@ -702,8 +702,9 @@ pub fn combine_predictions(
 
 /// 7.6.8's final add: `d[y][x] = f[y][x] + p[y][x]`, saturated to 0 to
 /// 255. An uncoded block or a skipped macroblock has `f[y][x]` zero, so
-/// the decoded samples are the prediction, and the saturation is what
-/// removes a negative prediction in an intra macroblock.
+/// the decoded samples are the prediction. An intra macroblock forms no
+/// prediction, 7.6, so `p` is zero there, and the saturation is what
+/// removes out-of-range values of `f`.
 pub fn add_residual(
     prediction: &[u8],
     residual: &[i32],

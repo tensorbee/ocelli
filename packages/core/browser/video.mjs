@@ -2584,6 +2584,12 @@ async function main() {
       const source = await loadVideo({
         canvas,
         moduleUrl: "/wasm/ocelli_wasm.js",
+        // A distinct mpeg2ModuleUrl makes this source's module fact plain,
+        // so D2's MPEG-2 replacement refuses at the shell by lead ruling
+        // S4. A load with no mpeg2ModuleUrl leaves the fact unknown and
+        // posts the open for the worker's code 3 (S48 review S1), which
+        // video.test.ts pins.
+        mpeg2ModuleUrl: "/mpeg2/ocelli_wasm.js",
         stream: { uid: "${STREAM_UID}", bitsStored: 8, bytes: stream },
         worker: () => (window.__videoWorker = new Worker("/d2.mjs", { type: "module" })),
       });
@@ -3016,9 +3022,10 @@ const readCodeSource = (elementId) => `(() => {
         }
         return { refusedAt, refused, samples: source.samples, stillShown: source.shownIndex };
       })()`);
-      // Lead ruling S4: an MPEG-2 stream on a source the plain worker runs
-      // refuses at the shell, before the post, as a VideoControlRefused
-      // naming mpeg2ModuleUrl, not as the worker's own code 3.
+      // Lead ruling S4: an MPEG-2 stream on a source known to run the plain
+      // module, the load above, refuses at the shell before the post as a
+      // VideoControlRefused naming mpeg2ModuleUrl, not as the worker's own
+      // code 3.
       assert.equal(outcome.refused?.name, "VideoControlRefused", `the replacement refused: ${JSON.stringify(outcome)}`);
       assert.equal(outcome.refused?.control, "mpeg2ModuleUrl", `the replacement's control: ${JSON.stringify(outcome)}`);
       assert.equal(

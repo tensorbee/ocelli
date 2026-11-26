@@ -236,16 +236,27 @@ export {
 
 export { cropDrag, cropPlanes } from "./crop.js";
 
-export { eraseNearest, mipIndex, sculptVertex } from "./sculpt.js";
+export {
+  eraseNearest,
+  markNearGeometry,
+  mipIndex,
+  sculptPush,
+  sculptVertex,
+} from "./sculpt.js";
+export type { MarkNearKind } from "./sculpt.js";
 
 export { contentTree, provenanceItems } from "./sr.js";
 export type { Concept, ContentItem, GraphicType, Relationship } from "./sr.js";
 
 export {
+  ANNOTATION_HISTORY_CAP,
   annotationsForFrame,
   createAnnotationState,
   putAnnotation,
+  putAnnotations,
   redoAnnotation,
+  refreshAnnotations,
+  removeAnnotation,
   undoAnnotation,
 } from "./annotation-state.js";
 

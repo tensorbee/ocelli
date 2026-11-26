@@ -13,6 +13,8 @@ mod colour;
 mod compare;
 mod corners;
 mod dicomweb;
+#[cfg(not(target_arch = "wasm32"))]
+mod display;
 mod link;
 mod measure;
 mod preview;
@@ -41,7 +43,7 @@ pub use corners::{
     age_text, dicom_date_text, dicom_time_text, exposure_mas, fd_text, patient_orientation_letters,
     person_name_text,
 };
-pub use link::plane_from_token;
+pub use link::{LINK_SOURCES, plane_from_token};
 pub use measure::{
     FREEFORM_POINT_CAP, HistogramRefusal, LivewireBody, LivewireFunction, LivewireRefusal,
     MeasureShape, RegionExtent, SplineBody, histogram_frame, histogram_region_frame,
@@ -57,6 +59,8 @@ pub use preview::{
 pub use synthetic::{SLICES, slice};
 pub use value::{ImagePoint, value_frame};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use display::{DisplayPreview, DisplayRequest, DisplayRequestError, preview_display_frame};
 #[cfg(not(target_arch = "wasm32"))]
 pub use held::{Viewer, ViewerConfig};
 #[cfg(not(target_arch = "wasm32"))]

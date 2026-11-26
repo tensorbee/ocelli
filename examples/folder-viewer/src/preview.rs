@@ -80,6 +80,10 @@ const IMAGER_PIXEL_SPACING: Tag = Tag(0x0018, 0x1164);
 /// Estimated Radiographic Magnification Factor, PS3.3 C.8.7.5.
 const MAGNIFICATION_FACTOR: Tag = Tag(0x0018, 0x1114);
 const IMAGE_ORIENTATION: Tag = Tag(0x0020, 0x0037);
+/// Image Laterality (0020,0062), PS3.3 C.7.6.1.
+const IMAGE_LATERALITY: Tag = Tag(0x0020, 0x0062);
+/// Laterality (0020,0060), PS3.3 C.7.3.1.
+const LATERALITY: Tag = Tag(0x0020, 0x0060);
 const PIXEL_MEASURES_SEQUENCE: Tag = Tag(0x0028, 0x9110);
 const PLANE_ORIENTATION_SEQUENCE: Tag = Tag(0x0020, 0x9116);
 const SERIES_UID: Tag = Tag(0x0020, 0x000E);
@@ -377,10 +381,12 @@ impl PreviewError {
             Self::ColourUnavailable(_) => "colour-unavailable",
             Self::ColourNotApplicable => "colour-not-applicable",
             Self::TooLarge => "too-large",
+            Self::InterpolationSource => "interpolation-source",
             Self::Decode => "decode",
             Self::Window => "window",
             Self::Frame => "frame",
             Self::Point => "point",
+            Self::DisplayExtent => "interpolation",
             Self::Calibration => "calibration",
             Self::SelfIntersecting => "self-intersecting",
             Self::Degenerate => "degenerate",
@@ -414,6 +420,17 @@ pub enum PreviewError {
     /// The frame is larger than the preview will allocate.
     #[error("the frame is larger than this preview will draw")]
     TooLarge,
+    /// A display interpolation was requested on a frame this display does
+    /// not offer, F-246. Only drawable image frames offer Nearest and
+    /// Linear.
+    #[error("this display interpolation does not apply to this frame")]
+    InterpolationSource,
+    /// A display request's target extent is empty, F-246.
+    /// `DisplayRequest::new` refuses a zero axis first, so only a request
+    /// another path built can reach this. It carries the route's own
+    /// display-request token, `interpolation`.
+    #[error("the display target extent is empty")]
+    DisplayExtent,
     /// The codec registry or the frame decode refused the pixels.
     #[error("the frame could not be decoded")]
     Decode,
@@ -1741,6 +1758,36 @@ pub(crate) fn render_held(
             );
         }
     };
+    let (chain, window, chain_us) = monochrome_chain(held, recipe, request)?;
+    // PS3.3 C.11.2.1.2 and C.11.2.1.3. The table is `LutChain::apply` once per
+    // stored integer. `display_index` quantises those entries, then each
+    // sample selects one byte. Wider stored widths keep the per-sample loop.
+    let table_started = profiling().then(Instant::now);
+    let table = chain.stored_sample_table(held.packed()?.description.bits);
+    let table_us = table_started.map(|started| started.elapsed().as_micros());
+    if let Some(table) = table {
+        grey_from_table(held, &table, request.invert, grey, chain_us, table_us)?;
+    } else {
+        grey_from_samples(held, &chain, request.invert, scratch, grey, chain_us)?;
+    }
+    finish_preview(held, request, std::mem::take(grey), window, 1, false, false)
+}
+
+/// The monochrome window and chain one draw uses, resolved once.
+///
+/// F-246 slice A. The display provider resolves the same selection the
+/// source-size preview resolves, so a display draw and its preview can never
+/// disagree about which window drew. The profiling note records the same
+/// chain microseconds the source-size path records.
+///
+/// # Errors
+///
+/// Returns [`PreviewError`] when the window selection or the chain refuses.
+pub(crate) fn monochrome_chain(
+    held: &HeldFrame,
+    recipe: &MonochromeRecipe,
+    request: FrameRequest,
+) -> Result<(LutChain, RenderedWindow, Option<u128>), PreviewError> {
     let window = select_window(held, recipe, request)?;
     let evidence = recipe.evidence?;
     let chain_started = profiling().then(Instant::now);
@@ -1761,21 +1808,8 @@ pub(crate) fn render_held(
     let chain = LutChain::new(recipe.modality.clone(), voi, recipe.photometric, evidence)
         .map_err(|_| PreviewError::Window)?;
     let chain_us = chain_started.map(|started| started.elapsed().as_micros());
-    // PS3.3 C.11.2.1.2 and C.11.2.1.3. The table is `LutChain::apply` once per
-    // stored integer. `display_index` quantises those entries, then each
-    // sample selects one byte. Wider stored widths keep the per-sample loop.
-    let table_started = profiling().then(Instant::now);
-    let table = chain.stored_sample_table(held.packed()?.description.bits);
-    let table_us = table_started.map(|started| started.elapsed().as_micros());
-    if let Some(table) = table {
-        grey_from_table(held, &table, request.invert, grey, chain_us, table_us)?;
-    } else {
-        grey_from_samples(held, &chain, request.invert, scratch, grey, chain_us)?;
-    }
-    finish_preview(
-        held,
-        request,
-        std::mem::take(grey),
+    Ok((
+        chain,
         RenderedWindow {
             center,
             width,
@@ -1784,19 +1818,21 @@ pub(crate) fn render_held(
             index: window.index,
             count: window_count(recipe),
         },
-        1,
-        false,
-        false,
-    )
+        chain_us,
+    ))
 }
 
-struct RenderedWindow {
-    center: f32,
-    width: f32,
-    function: VoiFunction,
-    auto: AutoSource,
-    index: Option<u32>,
-    count: u32,
+/// One drawn window's reply metadata, shared by the source-size route and
+/// the display provider.
+pub(crate) struct RenderedWindow {
+    pub(crate) center: f32,
+    pub(crate) width: f32,
+    pub(crate) function: VoiFunction,
+    pub(crate) auto: AutoSource,
+    /// The file window pair drawn, or `None` for a preset, a numeric window
+    /// or an automatic window.
+    pub(crate) index: Option<u32>,
+    pub(crate) count: u32,
 }
 
 fn finish_preview(
@@ -1807,6 +1843,49 @@ fn finish_preview(
     channels: u8,
     palette_fallback: bool,
     icc: bool,
+) -> Result<Preview, PreviewError> {
+    // F-247. The local route's mask post-pass, on the drawn bytes at source
+    // extent, after the chain and the inversion, for both channel counts.
+    // A baked mask follows every zoom, pan, rotate, flip and device pixel
+    // ratio the page applies, and the readout never reads it.
+    let (overlay_bits, shutter_state) = if request.hide_presentation_mask {
+        (0, ShutterState::None)
+    } else {
+        apply_mask_post_pass(held, &mut grey, channels)?
+    };
+    finish_preview_with(
+        held,
+        request,
+        grey,
+        window,
+        channels,
+        palette_fallback,
+        icc,
+        [held.width, held.height],
+        (overlay_bits, shutter_state),
+    )
+}
+
+/// Assemble one [`Preview`] from drawn bytes and the resolved metadata.
+///
+/// F-246 slice A. The source-size route and the display provider share this
+/// assembly, so a display reply's facts, calibration and window labels are
+/// the ones the source-size reply would carry. `extent` is the drawn
+/// extent, which the display provider sets to its target and every
+/// source-size caller leaves at the held extent. `mask` is the drawn
+/// outcome, which the display provider resolves per corner before blending
+/// and the source-size route counts in [`apply_mask_post_pass`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_preview_with(
+    held: &HeldFrame,
+    request: FrameRequest,
+    mut grey: Vec<u8>,
+    window: RenderedWindow,
+    channels: u8,
+    palette_fallback: bool,
+    icc: bool,
+    extent: [u32; 2],
+    mask: (u32, ShutterState),
 ) -> Result<Preview, PreviewError> {
     let facts = held.facts.clone()?;
     // F-211's choice, the one `/measure` makes for this frame, so the scale
@@ -1820,21 +1899,13 @@ fn finish_preview(
     let calibration_mm = chosen
         .and_then(|spacing| spacing.mm)
         .map(|mm| (mm.row, mm.column));
-    // F-247. The local route's mask post-pass, on the drawn bytes at source
-    // extent, after the chain and the inversion, for both channel counts.
-    // A baked mask follows every zoom, pan, rotate, flip and device pixel
-    // ratio the page applies, and the readout never reads it.
-    let (overlay_bits, shutter_state) = if request.hide_presentation_mask {
-        (0, ShutterState::None)
-    } else {
-        apply_mask_post_pass(held, &mut grey, channels)?
-    };
+    let (overlay_bits, shutter_state) = mask;
     Ok(Preview {
-        width: held.width,
-        height: held.height,
+        width: extent[0],
+        height: extent[1],
         frames: held.frames,
         auto: window.auto,
-        grey,
+        grey: std::mem::take(&mut grey),
         channels,
         palette_fallback,
         icc,
@@ -1853,6 +1924,78 @@ fn finish_preview(
     })
 }
 
+/// The display mask one display draw substitutes, resolved once, F-247.
+///
+/// The mask display resolves once per accepted mask, before the pixel loop,
+/// exactly as [`apply_mask_post_pass`] resolves it. A display draw never
+/// re-derives the shutter-wins precedence per pixel, so a display reply's
+/// mask outcome and its substituted values cannot disagree with the
+/// source-size reply's.
+pub(crate) struct DisplayMask {
+    /// The overlay display bytes, PS3.3 C.9.2, or `None` when the mask was
+    /// refused or no mask is present.
+    overlay: Option<[u8; 3]>,
+    /// The shutter display bytes, PS3.3 C.7.6.11, when a shutter display
+    /// resolved. A shutter pixel with no resolved display falls back to the
+    /// overlay bytes, the same rule the post-pass applies.
+    shutter: Option<[u8; 3]>,
+    /// Set overlay bits the drawn frame's mask carried, counted at decode.
+    pub(crate) bits: u32,
+    /// The drawn shutter outcome for the reply headers.
+    pub(crate) state: ShutterState,
+}
+
+impl DisplayMask {
+    /// The display bytes one masked source pixel draws, or `None` when the
+    /// pixel draws as computed. Mask values are final display bytes: a
+    /// display draw never inverts, windows or colormaps them again.
+    pub(crate) fn bytes(&self, hit: MaskHit) -> Option<[u8; 3]> {
+        match hit {
+            MaskHit::Shutter => Some(self.shutter.unwrap_or(self.overlay?)),
+            MaskHit::Overlay => self.overlay,
+        }
+    }
+
+    /// The display value one masked source pixel contributes to a grey
+    /// channel, PS3.3 C.9.2 and C.7.6.11.
+    pub(crate) fn grey_value(&self, hit: MaskHit) -> Option<f32> {
+        self.bytes(hit).map(|bytes| f32::from(bytes[0]))
+    }
+}
+
+/// Resolve [`DisplayMask`] once for one display draw.
+pub(crate) fn display_mask(held: &HeldFrame) -> DisplayMask {
+    match &held.mask {
+        Err(reason) => DisplayMask {
+            overlay: None,
+            shutter: None,
+            bits: 0,
+            state: ShutterState::Refused(reason.token()),
+        },
+        Ok(None) => DisplayMask {
+            overlay: None,
+            shutter: None,
+            bits: 0,
+            state: ShutterState::None,
+        },
+        Ok(Some(mask)) => {
+            let state = if mask.shutter_display().is_some() {
+                ShutterState::Applied
+            } else if held.shutter_absent_value {
+                ShutterState::AbsentValue
+            } else {
+                ShutterState::None
+            };
+            DisplayMask {
+                overlay: Some(mask_display_bytes(mask.overlay_display())),
+                shutter: mask.shutter_display().map(mask_display_bytes),
+                bits: held.overlay_bits,
+                state,
+            }
+        }
+    }
+}
+
 /// The local route's mask post-pass, F-247.
 ///
 /// The drawn bytes are final: the chain, the inversion and the preset table
@@ -1868,10 +2011,10 @@ fn apply_mask_post_pass(
     grey: &mut [u8],
     channels: u8,
 ) -> Result<(u32, ShutterState), PreviewError> {
+    let resolved = display_mask(held);
     let mask = match &held.mask {
-        Err(reason) => return Ok((0, ShutterState::Refused(reason.token()))),
-        Ok(None) => return Ok((0, ShutterState::None)),
         Ok(Some(mask)) => mask,
+        Ok(None) | Err(_) => return Ok((resolved.bits, resolved.state)),
     };
     let columns = usize::try_from(held.width).map_err(|_| PreviewError::Decode)?;
     let rows = usize::try_from(held.height).map_err(|_| PreviewError::Decode)?;
@@ -1883,31 +2026,21 @@ fn apply_mask_post_pass(
     {
         return Err(PreviewError::Decode);
     }
-    let shutter = mask.shutter_display().map(mask_display_bytes);
-    let overlay = mask_display_bytes(mask.overlay_display());
     let stride = usize::from(channels);
     for (index, slot) in grey.chunks_exact_mut(stride).take(count).enumerate() {
         let pixel = u32::try_from(index).unwrap_or(u32::MAX);
         let Some(hit) = mask.hit(pixel) else {
             continue;
         };
-        let bytes = match hit {
-            MaskHit::Shutter => shutter.unwrap_or(overlay),
-            MaskHit::Overlay => overlay,
+        let Some(bytes) = resolved.bytes(hit) else {
+            return Err(PreviewError::Decode);
         };
         let Some(drawn) = bytes.get(..stride) else {
             return Err(PreviewError::Decode);
         };
         slot.copy_from_slice(drawn);
     }
-    let state = if mask.shutter_display().is_some() {
-        ShutterState::Applied
-    } else if held.shutter_absent_value {
-        ShutterState::AbsentValue
-    } else {
-        ShutterState::None
-    };
-    Ok((held.overlay_bits, state))
+    Ok((resolved.bits, resolved.state))
 }
 
 /// The pairs the file gives this frame, or 0 when it gives none or its
@@ -2016,7 +2149,7 @@ fn grey_from_samples(
 }
 
 /// Grow `buf` to `len` bytes without a doubled spare capacity.
-fn fit_exact(buf: &mut Vec<u8>, len: usize) -> Result<(), PreviewError> {
+pub(crate) fn fit_exact(buf: &mut Vec<u8>, len: usize) -> Result<(), PreviewError> {
     if buf.capacity() < len {
         let extra = len.checked_sub(buf.len()).ok_or(PreviewError::Decode)?;
         buf.reserve_exact(extra);
@@ -2026,12 +2159,12 @@ fn fit_exact(buf: &mut Vec<u8>, len: usize) -> Result<(), PreviewError> {
 }
 
 /// `display_index` into the 8-bit preview. PS3.3 C.11.2.1.2's output byte.
-fn display_byte(display: f32) -> Result<u8, PreviewError> {
+pub(crate) fn display_byte(display: f32) -> Result<u8, PreviewError> {
     u8::try_from(display_index(display, 255)).map_err(|_| PreviewError::Window)
 }
 
 /// The window lists one request draws, and which pair of them.
-struct ChosenWindow {
+pub(crate) struct ChosenWindow {
     /// Every Window Center the request offers `VoiTransform::new`.
     centers: Vec<f32>,
     /// Every Window Width, paired with [`Self::centers`] by position.
@@ -3643,8 +3776,8 @@ pub(crate) struct KeptReplies {
 struct Shared {
     /// Up to and including `monochrome`.
     head: String,
-    /// `frameOfReferenceUid`, the corner fields, `presets`, `cine` and
-    /// `frameTimeMs`.
+    /// `frameOfReferenceUid`, `laterality`, the corner fields, `presets`,
+    /// `cine` and `frameTimeMs`.
     middle: String,
     /// `windowsPerFrame` and `planes`, to the closing brace.
     tail: String,
@@ -4021,6 +4154,7 @@ impl InspectParts {
             &sendable_uid(optional_text(object, FRAME_OF_REFERENCE).ok().flatten()),
             false,
         );
+        push_field(&mut middle, "laterality", &laterality_of(object), false);
         push_corner_fields(&mut middle, object);
         push_presets(&mut middle, object);
         push_cine(&mut middle, metadata.as_ref());
@@ -4056,6 +4190,21 @@ impl InspectParts {
             metadata,
         })
     }
+}
+
+/// The image's lateral side: Image Laterality (0020,0062) first, then
+/// Laterality (0020,0060) when (0020,0062) is absent, PS3.3 C.7.6.1 and
+/// C.7.3.1. An empty or all-space (0020,0062) reads as absent. Empty when
+/// neither is present. An element that cannot be read is absent, as the
+/// neighbouring fields read. Frame Laterality (0020,9072), which C.7.3.1
+/// names beside Image Laterality, is not read, so a multi-frame object that
+/// carries only it names no side.
+fn laterality_of(object: &DefaultDicomObject) -> String {
+    let image = text_or_empty(object, IMAGE_LATERALITY).unwrap_or_default();
+    if !image.is_empty() {
+        return image;
+    }
+    text_or_empty(object, LATERALITY).unwrap_or_default()
 }
 
 /// `cine` and `frameTimeMs` of one object, from [`cine_timing`].

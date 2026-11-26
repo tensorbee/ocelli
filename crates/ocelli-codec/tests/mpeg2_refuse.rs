@@ -660,10 +660,15 @@ fn a_field_wider_than_24_bits_is_refused_by_name() -> Result<(), VideoError> {
 // name and each leaving the references untouched.
 
 use ocelli_codec::video::mpeg2::motion::ChromaFormat;
-use ocelli_codec::video::mpeg2::picture::{Frame, QuantMatrices, SequenceParams, decode_picture};
+use ocelli_codec::video::mpeg2::picture::{
+    Frame, Level, QuantMatrices, SequenceParams, decode_picture,
+};
 
 /// The sequence parameters of the slice 4a refusals: 4:2:0, progressive,
-/// 16 by 16 samples, the default matrices of 6.3.11.
+/// 16 by 16 samples, the default matrices of 6.3.11. The level is High,
+/// whose Table 8-8 f_code bounds 1 to 9 horizontal and 1 to 5 vertical in
+/// a frame picture are the loosest this slice admits, so a refusal here is
+/// the picture layer's and not the level's.
 fn slice4a_sequence() -> SequenceParams {
     SequenceParams {
         horizontal_size: 16,
@@ -671,6 +676,7 @@ fn slice4a_sequence() -> SequenceParams {
         chroma_format: ChromaFormat::Chroma420,
         progressive: true,
         scalable: false,
+        level: Level::High,
     }
 }
 
@@ -1838,15 +1844,18 @@ fn a_forward_reference_of_another_size_is_refused_by_name() {
 }
 
 /// Table 8-8, printed p. 112: in a frame picture f_code[s][1], the
-/// vertical f_code, is 1 to 5 at the Main, High-1440 and High levels. 6
-/// to 9 are refused by name, the bound checked before any reference is
-/// read, and 15 stays accepted as 6.3.10's "not used". A decoder that
-/// took 6 would reconstruct vertical vectors outside Table 8-8's
-/// [-128 : 127.5]. The bound holds in an I picture too, whose
-/// concealment vectors use the forward f_codes, 6.3.10.
+/// vertical f_code, is 1 to 5 at the High level, the level of
+/// `slice4a_sequence`, whose bounds Table 8-8 keeps the loosest of the
+/// four levels this slice admits. 6 to 9 are refused by name, the bound
+/// checked before any reference is read, and 15 stays accepted as
+/// 6.3.10's "not used". A decoder that took 6 would reconstruct vertical
+/// vectors outside Table 8-8's [-128 : 127.5]. The bound holds in an I
+/// picture too, whose concealment vectors use the forward f_codes,
+/// 6.3.10.
 #[test]
 fn a_vertical_f_code_above_5_is_refused_by_name() {
-    const REASON: &str = "a vertical f_code above 5 in a frame picture, which Table 8-8 forbids at the Main, High-1440 and High levels";
+    const REASON: &str =
+        "a vertical f_code above 5 in a frame picture at the High level, which Table 8-8 forbids";
     // An I picture header, 6.2.3: picture_coding_type 001, then the
     // coding extension, 6.2.3.1: identifier 1000, f_code[0][0] 0001,
     // f_code[0][1] 0110 = 6, both backward f_codes 1111, intra_dc_precision
@@ -1968,6 +1977,10 @@ fn field_sequence(width: u32) -> SequenceParams {
         chroma_format: ChromaFormat::Chroma420,
         progressive: false,
         scalable: false,
+        // The High level, whose Table 8-8 field picture bound of 4 is the
+        // loosest this slice admits, so a refusal here is the picture
+        // layer's and not the level's.
+        level: Level::High,
     }
 }
 
@@ -2154,14 +2167,16 @@ fn frame_pred_frame_dct_in_a_field_picture_is_refused_by_name() {
 }
 
 /// Table 8-8, printed p. 112: in a field picture the vertical f_codes
-/// are 1 to 4 at the Main, High-1440 and High levels, against 1 to 5 in a
-/// frame picture, so the vertical vector stays in [-64 : 63.5]. f_code 5
-/// is refused by name, in either direction, while 4 passes to the next
-/// check, the missing forward reference. A decoder that kept the frame
-/// picture bound would admit vectors twice the level's range.
+/// are 1 to 4 at the High level, the level of `field_sequence`, against
+/// 1 to 5 in a frame picture, so the vertical vector stays in
+/// [-64 : 63.5]. f_code 5 is refused by name, in either direction, while
+/// 4 passes to the next check, the missing forward reference. A decoder
+/// that kept the frame picture bound would admit vectors twice the
+/// level's range.
 #[test]
 fn a_vertical_f_code_above_4_in_a_field_picture_is_refused_by_name() {
-    const REASON: &str = "a vertical f_code above 4 in a field picture, which Table 8-8 forbids at the Main, High-1440 and High levels";
+    const REASON: &str =
+        "a vertical f_code above 4 in a field picture at the High level, which Table 8-8 forbids";
     let decode = |header: &[u8], f_code: [[u32; 2]; 2]| {
         decode_field_picture(
             &field_picture(header, f_code, "01", "00001 0 1 001 01 0 1 1"),
@@ -2189,6 +2204,333 @@ fn a_vertical_f_code_above_4_in_a_field_picture_is_refused_by_name() {
         ),
         "a horizontal f_code of 9 and a vertical f_code of 4 are accepted"
     );
+}
+
+/// Table 8-8, printed p. 112: the f_code bounds follow the level of
+/// Table 8-3, which the session reads from profile_and_level_indication
+/// and hands every picture. The Low level bounds the horizontal f_codes
+/// at 7 and the vertical f_codes at 4 in a frame picture and 3 in a field
+/// picture, the Main level at 8, 5 and 4, and the High-1440 and High
+/// levels at 9, 5 and 4. One f_code exactly at each bound passes this
+/// check and one above it is refused by name, so a decoder that applied
+/// the High bounds to every level would admit vectors outside the level's
+/// range. Above a horizontal bound of 9 there is no f_code in 1 to 9:
+/// 10 to 14 are refused where an f_code is read, 6.3.10.
+#[test]
+fn the_table_8_8_f_code_bounds_follow_the_level() {
+    for (level, horizontal, frame_vertical, field_vertical) in [
+        (Level::Low, 7, 4, 3),
+        (Level::Main, 8, 5, 4),
+        (Level::High1440, 9, 5, 4),
+        (Level::High, 9, 5, 4),
+    ] {
+        let name = match level {
+            Level::Low => "Low",
+            Level::Main => "Main",
+            Level::High1440 => "High-1440",
+            Level::High => "High",
+        };
+        let frame = SequenceParams {
+            level,
+            ..slice4a_sequence()
+        };
+        let field = SequenceParams {
+            level,
+            ..field_sequence(16)
+        };
+        let horizontal_above = match level {
+            Level::High1440 | Level::High => None,
+            Level::Low | Level::Main => Some(horizontal + 1),
+        };
+        // In a frame picture, f_codes exactly at the bounds pass this
+        // check and are refused by the next one, the missing forward
+        // reference.
+        let at_bound = p_picture_prefix(horizontal, frame_vertical, 15, 15, true);
+        assert!(
+            refused_as(
+                &decode_picture(
+                    &at_bound,
+                    &frame,
+                    &mut QuantMatrices::defaults(),
+                    None,
+                    None
+                ),
+                "a P picture without a forward reference, which 7.6.2.2's frame prediction reads",
+            ),
+            "the {name} level admits f_codes {horizontal} and {frame_vertical} in a frame picture"
+        );
+        // One above the horizontal bound is refused by name. At the
+        // High-1440 and High levels the bound is 9, so the first value
+        // above it is a reserved f_code, refused where it is read.
+        if let Some(above) = horizontal_above {
+            let picture = p_picture_prefix(above, 1, 15, 15, true);
+            assert!(
+                refused_as(
+                    &decode_picture(&picture, &frame, &mut QuantMatrices::defaults(), None, None),
+                    &format!(
+                        "a horizontal f_code above {horizontal} at the {name} level, which Table 8-8 forbids"
+                    ),
+                ),
+                "a horizontal f_code of {above} at the {name} level is refused by name"
+            );
+        } else {
+            let picture = p_picture_prefix(10, 1, 15, 15, true);
+            assert!(
+                refused_as(
+                    &decode_picture(&picture, &frame, &mut QuantMatrices::defaults(), None, None),
+                    "a reserved f_code",
+                ),
+                "a horizontal f_code of 10 at the {name} level is refused where it is read"
+            );
+        }
+        // One above the frame vertical bound is refused by name.
+        let picture = p_picture_prefix(1, frame_vertical + 1, 15, 15, true);
+        assert!(
+            refused_as(
+                &decode_picture(&picture, &frame, &mut QuantMatrices::defaults(), None, None),
+                &format!(
+                    "a vertical f_code above {frame_vertical} in a frame picture at the {name} level, which Table 8-8 forbids"
+                ),
+            ),
+            "a vertical f_code of {} in a frame picture at the {name} level is refused by name",
+            frame_vertical + 1
+        );
+        // In a field picture the same, against the field bounds.
+        let decode_field = |f_code: [[u32; 2]; 2]| {
+            decode_field_picture(
+                &field_picture(&P_HEADER, f_code, "01", "00001 0 1 001 01 0 1 1"),
+                &field,
+                &mut QuantMatrices::defaults(),
+                None,
+                None,
+                None,
+            )
+        };
+        assert!(
+            refused_as(
+                &decode_field([[horizontal, field_vertical], [15, 15]]),
+                "a P field picture without a forward reference, which 7.6.2.1's field prediction reads",
+            ),
+            "the {name} level admits f_codes {horizontal} and {field_vertical} in a field picture"
+        );
+        if let Some(above) = horizontal_above {
+            assert!(
+                refused_as(
+                    &decode_field([[above, 1], [15, 15]]),
+                    &format!(
+                        "a horizontal f_code above {horizontal} at the {name} level, which Table 8-8 forbids"
+                    ),
+                ),
+                "a horizontal f_code of {above} in a field picture at the {name} level is refused by name"
+            );
+        } else {
+            assert!(
+                refused_as(&decode_field([[10, 1], [15, 15]]), "a reserved f_code",),
+                "a horizontal f_code of 10 in a field picture at the {name} level is refused where it is read"
+            );
+        }
+        assert!(
+            refused_as(
+                &decode_field([[1, field_vertical + 1], [15, 15]]),
+                &format!(
+                    "a vertical f_code above {field_vertical} in a field picture at the {name} level, which Table 8-8 forbids"
+                ),
+            ),
+            "a vertical f_code of {} in a field picture at the {name} level is refused by name",
+            field_vertical + 1
+        );
+    }
+}
+
+/// Table 8-8, printed p. 112: a B picture codes vectors in both
+/// directions, 6.3.10, so its backward f_codes f_code[1][0] and
+/// f_code[1][1] meet the same per-level bounds as the forward ones. Each
+/// backward f_code is driven at its bound, where it passes this check and
+/// the refusal is the missing backward reference of 7.6.2, and one above
+/// it, where it is refused by name, in frame and field pictures at every
+/// level the session admits. A decoder that ran the horizontal check on
+/// the forward pair alone would admit a backward horizontal f_code
+/// outside the level's range.
+#[test]
+fn the_table_8_8_backward_f_code_bounds_follow_the_level() {
+    for (level, horizontal, frame_vertical, field_vertical) in [
+        (Level::Low, 7, 4, 3),
+        (Level::Main, 8, 5, 4),
+        (Level::High1440, 9, 5, 4),
+        (Level::High, 9, 5, 4),
+    ] {
+        let name = match level {
+            Level::Low => "Low",
+            Level::Main => "Main",
+            Level::High1440 => "High-1440",
+            Level::High => "High",
+        };
+        let frame = SequenceParams {
+            level,
+            ..slice4a_sequence()
+        };
+        let field = SequenceParams {
+            level,
+            ..field_sequence(16)
+        };
+        // The frame picture's refusal once the f_codes pass this check:
+        // 7.6.2.2's prediction from the two most recent reference frames.
+        const FRAME_EDGE: &str = "a B picture without a backward reference, which 7.6.2.2's prediction from the two most recent reference frames reads";
+        const FIELD_EDGE: &str = "a B field picture without a backward reference, which 7.6.2.1's prediction from the two most recent reference frames reads";
+        let decode_frame = |f_code: [[u32; 2]; 2]| {
+            decode_picture(
+                &b_picture_prefix(f_code, true),
+                &frame,
+                &mut QuantMatrices::defaults(),
+                None,
+                None,
+            )
+        };
+        let decode_field = |f_code: [[u32; 2]; 2]| {
+            decode_field_picture(
+                &field_picture(&B_HEADER, f_code, "01", "00001 0"),
+                &field,
+                &mut QuantMatrices::defaults(),
+                None,
+                None,
+                None,
+            )
+        };
+        // Backward horizontal, f_code[1][0], in a frame picture.
+        assert!(
+            refused_as(&decode_frame([[1, 1], [horizontal, 1]]), FRAME_EDGE),
+            "the {name} level admits a backward horizontal f_code of {horizontal} in a frame picture"
+        );
+        // One above it. At the High-1440 and High levels the bound is 9,
+        // so the first value above is a reserved f_code, refused where an
+        // f_code is read, 6.3.10.
+        let above_horizontal = format!(
+            "a horizontal f_code above {horizontal} at the {name} level, which Table 8-8 forbids"
+        );
+        if horizontal == 9 {
+            assert!(
+                refused_as(&decode_frame([[1, 1], [10, 1]]), "a reserved f_code"),
+                "a backward horizontal f_code of 10 at the {name} level is refused where it is read"
+            );
+        } else {
+            assert!(
+                refused_as(
+                    &decode_frame([[1, 1], [horizontal + 1, 1]]),
+                    &above_horizontal
+                ),
+                "a backward horizontal f_code of {} at the {name} level is refused by name",
+                horizontal + 1
+            );
+        }
+        // Backward vertical, f_code[1][1], in a frame picture.
+        assert!(
+            refused_as(&decode_frame([[1, 1], [1, frame_vertical]]), FRAME_EDGE),
+            "the {name} level admits a backward vertical f_code of {frame_vertical} in a frame picture"
+        );
+        assert!(
+            refused_as(
+                &decode_frame([[1, 1], [1, frame_vertical + 1]]),
+                &format!(
+                    "a vertical f_code above {frame_vertical} in a frame picture at the {name} level, which Table 8-8 forbids"
+                ),
+            ),
+            "a backward vertical f_code of {} in a frame picture at the {name} level is refused by name",
+            frame_vertical + 1
+        );
+        // The same two backward f_codes in a field picture, against the
+        // field's vertical bound.
+        assert!(
+            refused_as(&decode_field([[1, 1], [horizontal, 1]]), FIELD_EDGE),
+            "the {name} level admits a backward horizontal f_code of {horizontal} in a field picture"
+        );
+        if horizontal == 9 {
+            assert!(
+                refused_as(&decode_field([[1, 1], [10, 1]]), "a reserved f_code"),
+                "a backward horizontal f_code of 10 in a field picture at the {name} level is refused where it is read"
+            );
+        } else {
+            assert!(
+                refused_as(
+                    &decode_field([[1, 1], [horizontal + 1, 1]]),
+                    &above_horizontal
+                ),
+                "a backward horizontal f_code of {} in a field picture at the {name} level is refused by name",
+                horizontal + 1
+            );
+        }
+        assert!(
+            refused_as(&decode_field([[1, 1], [1, field_vertical]]), FIELD_EDGE),
+            "the {name} level admits a backward vertical f_code of {field_vertical} in a field picture"
+        );
+        assert!(
+            refused_as(
+                &decode_field([[1, 1], [1, field_vertical + 1]]),
+                &format!(
+                    "a vertical f_code above {field_vertical} in a field picture at the {name} level, which Table 8-8 forbids"
+                ),
+            ),
+            "a backward vertical f_code of {} in a field picture at the {name} level is refused by name",
+            field_vertical + 1
+        );
+    }
+}
+
+/// Table 8-8, printed p. 112: the High-1440 and High horizontal bounds are
+/// 9 themselves, the top of the range the check measures, so a forward
+/// horizontal f_code of 9 in a frame picture is admitted at both levels,
+/// observed by the decode reaching 7.6.2.2's missing forward reference, and
+/// the same picture's vertical f_code above the frame bound of 5 is still
+/// refused by name, so the horizontal arm never skips the vertical check.
+/// A decoder whose High-1440 or High horizontal arm answered with a skip
+/// would admit a vertical f_code above the level's bound behind a
+/// horizontal f_code of 9, and a decoder whose bound there was lowered
+/// below 9 would refuse the at-bound horizontal f_code the level admits.
+#[test]
+fn a_horizontal_f_code_of_9_at_the_high_levels_is_admitted_and_the_vertical_check_still_runs() {
+    for level in [Level::High1440, Level::High] {
+        let name = match level {
+            Level::High1440 => "High-1440",
+            Level::High => "High",
+            _ => unreachable!("the loop drives the High-1440 and High levels only"),
+        };
+        let frame = SequenceParams {
+            level,
+            ..slice4a_sequence()
+        };
+        // Forward horizontal at the bound, vertical in range: the f_code
+        // check passes and the decode reaches the forward reference it
+        // lacks.
+        assert!(
+            refused_as(
+                &decode_picture(
+                    &p_picture_prefix(9, 1, 15, 15, true),
+                    &frame,
+                    &mut QuantMatrices::defaults(),
+                    None,
+                    None
+                ),
+                "a P picture without a forward reference, which 7.6.2.2's frame prediction reads",
+            ),
+            "the {name} level admits a forward horizontal f_code of 9 in a frame picture"
+        );
+        // The same horizontal f_code of 9 with a vertical f_code above the
+        // frame bound of 5: the vertical check still refuses by name.
+        assert!(
+            refused_as(
+                &decode_picture(
+                    &p_picture_prefix(9, 6, 15, 15, true),
+                    &frame,
+                    &mut QuantMatrices::defaults(),
+                    None,
+                    None
+                ),
+                &format!(
+                    "a vertical f_code above 5 in a frame picture at the {name} level, which Table 8-8 forbids"
+                ),
+            ),
+            "a vertical f_code above 5 behind a horizontal f_code of 9 is refused by name at the {name} level"
+        );
+    }
 }
 
 /// 6.1.1.4.1 and 6.3.10: the second field of a coded frame has the

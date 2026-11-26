@@ -1,6 +1,13 @@
 //! AC5 of the F-242 plan: IDCT accuracy, Rec. ITU-T H.262 (02/2000) 7.5 and
 //! Annex A, printed pp. 119 to 120.
 //!
+//! The numbered requirements below are H.262 (02/2000) Annex A's. The
+//! in-force H.262 (02/2012) edition replaced that Annex A by a requirement
+//! of conformance to ISO/IEC 23002-1 and its Annexes A and B, a
+//! payment-only ISO standard nobody on the project has read, so conformance
+//! to ISO/IEC 23002-1 is open evidence and these tests stand as the 02/2000
+//! accuracy evidence.
+//!
 //! The reference here is the saturated mathematical integer-number IDCT
 //! f''(x, y) that Annex A defines, computed in this file straight from the
 //! double sum of the definition and never from the implementation under
@@ -177,12 +184,13 @@ fn the_decoder_domain_dcs_round_then_saturate() {
     assert!(out.iter().all(|value| *value == -256), "{out:?}");
 }
 
-/// Annex A requirement 4, printed p. 120. The set F is the 4096 blocks
-/// Bi with Bi[0][0] = i - 2048, Bi[7][7] = 1 when Bi[0][0] is even and 0
-/// when it is odd, and every other coefficient 0. For each block the output
-/// f[y][x] shall satisfy |f[y][x] - f''(x, y)| <= 1, and requirement 1
-/// bounds every value in -256 to 255. The statistic asserted against its
-/// limit is the peak error over all 4096 blocks, limit 1.
+/// H.262 (02/2000) Annex A requirement 4, printed p. 120. The set F is
+/// the 4096 blocks Bi with Bi[0][0] = i - 2048, Bi[7][7] = 1 when
+/// Bi[0][0] is even and 0 when it is odd, and every other coefficient 0.
+/// For each block the output f[y][x] shall satisfy
+/// |f[y][x] - f''(x, y)| <= 1, and requirement 1 bounds every value in
+/// -256 to 255. The statistic asserted against its limit is the peak
+/// error over all 4096 blocks, limit 1.
 #[test]
 fn the_4096_dc_blocks_meet_the_peak_error_limit() {
     let mut peak = 0i64;
@@ -207,12 +215,13 @@ fn the_4096_dc_blocks_meet_the_peak_error_limit() {
     assert!(peak <= 1, "requirement 4: peak error {peak} over set F");
 }
 
-/// Annex A requirement 3, printed p. 119, the bounded-input rule. It applies
-/// when every value of f'(x, y) lies in -384 to 383: f'[x, y] above 256 must
-/// come out as 255, f' below -257 as -256, and for f' inside -257 to 256 the
-/// absolute difference between f[y][x] and f''(x, y) shall not exceed 2. The
-/// DC-only inputs here are raw transform-helper inputs, so the outer arms
-/// are reachable, which no decoder-domain block reaches.
+/// H.262 (02/2000) Annex A requirement 3, printed p. 119, the bounded-input
+/// rule. It applies when every value of f'(x, y) lies in -384 to 383:
+/// f'[x, y] above 256 must come out as 255, f' below -257 as -256, and for
+/// f' inside -257 to 256 the absolute difference between f[y][x] and
+/// f''(x, y) shall not exceed 2. The DC-only inputs here are raw
+/// transform-helper inputs, so the outer arms are reachable, which no
+/// decoder-domain block reaches.
 #[test]
 fn the_bounded_input_rule_holds() {
     // f' = DC / 8 for a DC-only block, so DC 2600 gives f' 325, above 256
@@ -254,8 +263,9 @@ fn the_bounded_input_rule_holds() {
     }
 }
 
-/// Annex A requirement 1 over the groundwork's whole fixture set: every
-/// output value of every block tested here lies in -256 to 255. The ranges
+/// H.262 (02/2000) Annex A requirement 1 over the groundwork's whole
+/// fixture set: every output value of every block tested here lies in
+/// -256 to 255. The ranges
 /// asserted row by row above make the same claim for their inputs.
 #[test]
 fn every_output_stays_inside_the_annex_a_range() {
@@ -276,16 +286,23 @@ fn every_output_stays_inside_the_annex_a_range() {
     }
 }
 
-// IEEE Std 1180-1990, which Annex A requirement 2 incorporates by name. The
-// requirement text recorded in `docs/lld/codecs.md` says a decoder's output
-// "shall conform to IEEE Std 1180-1990", so the statistics below are IEEE
-// 1180's own conformance test, not a local invention: peak error, peak mean
-// square error, overall mean square error, peak mean error and overall mean
-// error, each over pseudo-random input data sets of 10,000 blocks for the
-// ranges (L, H) of (-256, 255), (-5, 5) and (-300, 300), plus the all-zero
-// input case. The limits are IEEE 1180's: peak error at most 1, peak mean
-// square error at most 0.06, overall mean square error at most 0.02, peak
-// mean error at most 0.015 and overall mean error at most 0.0015.
+// IEEE Std 1180-1990, which H.262 (02/2000) Annex A requirement 2
+// incorporates by name. The statistics are those of H.262 (02/2000) Annex
+// A, the IEEE 1180 accuracy test, and AC5 is met against that edition. The
+// in-force 02/2012 edition keeps the IDCT definition and replaces Annex A's
+// requirements by a reference to ISO/IEC 23002-1 and its Annexes A and B,
+// which is a payment-only standard nobody on the project has read, so
+// conformance to ISO/IEC 23002-1 is open evidence for that reason, never a
+// pass. The requirement text recorded in `docs/lld/codecs.md` says a
+// decoder's output "shall conform to IEEE Std 1180-1990", so the statistics
+// below are IEEE 1180's own conformance test, not a local invention: peak
+// error, peak mean square error, overall mean square error, peak mean error
+// and overall mean error, each over pseudo-random input data sets of 10,000
+// blocks for the ranges (L, H) of (-256, 255), (-5, 5) and (-300, 300),
+// plus the all-zero input case. The limits are IEEE 1180's: peak error at
+// most 1, peak mean square error at most 0.06, overall mean square error at
+// most 0.02, peak mean error at most 0.015 and overall mean error at most
+// 0.0015.
 //
 // The procedure follows the standard's own: pseudo-random integers uniform
 // over each range, arranged 8 per row into 8x8 blocks, carried through a
@@ -477,12 +494,12 @@ fn run_ieee_1180_condition(
     (ppe, pmse, omse, pme, ome)
 }
 
-/// Annex A requirement 2, the IEEE Std 1180-1990 conformance test. The six
-/// conditions are the three pseudo-random ranges of 10,000 blocks each and
-/// their negated forms. Every measured value is printed beside its limit and
-/// asserted against it, each limit bounding an absolute value as the
-/// standard bounds them, and the all-zero input case runs once, one input
-/// for every condition.
+/// H.262 (02/2000) Annex A requirement 2, the IEEE Std 1180-1990
+/// conformance test. The six conditions are the three pseudo-random ranges
+/// of 10,000 blocks each and their negated forms. Every measured value is
+/// printed beside its limit and asserted against it, each limit bounding
+/// an absolute value as the standard bounds them, and the all-zero input
+/// case runs once, one input for every condition.
 #[test]
 fn the_ieee_1180_statistics_meet_their_limits() {
     let kernel = reference_kernel();

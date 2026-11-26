@@ -86,7 +86,8 @@ wasm-bindgen-futures = "=0.4.77"
 wgpu = { workspace = true, optional = true, default-features = false, features = ["std", "parking_lot", "wgsl", "webgpu", "webgl"] }
 
 [features]
-# F-110. The shipping module is the render worker. `decode-worker` is the
+# F-110. The shipping modules are the render worker and the decode worker,
+# which stage.mjs ships as @ocelli/wasm/decode. `decode-worker` is the
 # split build: no renderer, so no wgpu and no Naga. The named user is
 # `bin/ocelli.sh wasm-decode`. It is not the default. F-202 gives it the
 # remote route's parser and image codecs, the exact set pinned below.

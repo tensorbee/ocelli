@@ -8,8 +8,9 @@
 use ocelli_core::{Canvas, Pt, Stored};
 use ocelli_pixel::{
     ColorTransform, ColourWindow, DecodedLayout, DecodedPhotometric, LutChain, LutDescriptor,
-    ModalityTransform, PaletteColorLut, PhotometricInterpretation, PixelDataEncoding,
-    PlanarConfiguration, PresentationLutEvidence, SampleLayout, VoiFunction, VoiTransform,
+    MaskDisplay, ModalityTransform, PaletteColorLut, PhotometricInterpretation, PixelDataEncoding,
+    PlanarConfiguration, PresentationLutEvidence, PresentationMask, SampleLayout, VoiFunction,
+    VoiTransform,
 };
 use ocelli_render::{
     CpuRaster, Interpolation, RasterColor, RasterError, RasterGrid, RasterQuality,
@@ -449,43 +450,66 @@ fn linear_texel_centres_match_the_nearest_texel() {
 }
 
 #[test]
-fn linear_without_a_reserve_refuses_and_does_not_allocate() {
-    let mut raster = require_raster(1.0, 1.0, 1.0);
+fn the_rgb_only_reservation_never_allocates_the_display_plane() {
+    // F-246's remote ownership. The RGB draw's reservation admits the
+    // source's colour scratch alone, so selecting Linear never allocates the
+    // full three-plane display buffer the blended colour draw no longer
+    // reads, and a reservation that grows keeps the same rule.
+    let mut raster = require_raster(2.0, 2.0, 1.0);
     assert!(raster.set_interpolation(1).is_ok());
-    let before = raster.allocations();
-    let mut out = [4_u8; 4];
-    let drawn = raster.raster_into(
+    assert!(raster.reserve_rgb_source(2, 2).is_ok());
+    assert_eq!(raster.allocations(), 1);
+    assert!(raster.reserve_rgb_source(2, 2).is_ok());
+    assert_eq!(raster.allocations(), 1);
+    assert!(raster.reserve_rgb_source(4, 4).is_ok());
+    assert_eq!(raster.allocations(), 2);
+    // An empty grid reserves nothing, the rule `reserve_source` itself keeps.
+    assert!(raster.reserve_rgb_source(0, 2).is_ok());
+    assert_eq!(raster.allocations(), 2);
+    // The linear colour draw completes over that reservation alone.
+    let rgb = require_color(PhotometricInterpretation::Rgb, None);
+    let samples = stored(&[
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+    ]);
+    let mut out = [3_u8; 16];
+    let drawn = raster.raster_color_into(
         &View::new(),
-        &passthrough(),
-        &stored(&[50.0]),
+        accepted(&rgb),
+        &samples,
         RasterGrid {
-            source: [1, 1],
-            target: [1, 1],
+            source: [2, 2],
+            target: [2, 2],
         },
         RasterQuality::Settled {
             generation: raster.generation(),
         },
         &mut out,
     );
-    assert!(matches!(drawn, Err(RasterError::Extent)));
-    assert_eq!(out, [4, 4, 4, 4]);
-    assert_eq!(raster.allocations(), before);
+    assert!(matches!(drawn, Ok(result) if result.wrote));
+    assert_eq!(raster.allocations(), 2);
 }
 
 #[test]
-fn nearest_colour_reserve_leaves_the_display_plane_empty() {
+fn linear_colour_draws_from_the_prepared_scratch_without_a_display_plane() {
+    // F-246's remote ownership. The blended colour draw reads the prepared
+    // colour scratch per corner, so a Linear colour draw needs only the
+    // colour reservation and never the three-plane display buffer the old
+    // plane path read. The public reserve_source grows the masked Stops
+    // draw's one display plane under Linear, and it changes no byte.
     let mut raster = require_raster(1.0, 1.0, 1.0);
-    assert!(raster.reserve_source(2, 2).is_ok());
+    let rgb = require_color(PhotometricInterpretation::Rgb, None);
+    let samples = stored(&[1.0, 2.0, 3.0]);
+    assert!(raster.reserve_source(1, 1).is_ok());
     assert_eq!(raster.allocations(), 1);
     assert!(raster.set_interpolation(1).is_ok());
     assert_eq!(raster.interpolation(), Interpolation::Linear);
     assert_eq!(raster.allocations(), 1);
-    let rgb = require_color(PhotometricInterpretation::Rgb, None);
+    let before = raster.allocations();
     let mut out = [8_u8; 4];
     let drawn = raster.raster_color_into(
         &View::new(),
         accepted(&rgb),
-        &stored(&[1.0, 2.0, 3.0]),
+        &samples,
         RasterGrid {
             source: [1, 1],
             target: [1, 1],
@@ -495,11 +519,396 @@ fn nearest_colour_reserve_leaves_the_display_plane_empty() {
         },
         &mut out,
     );
-    assert!(matches!(drawn, Err(RasterError::Extent)));
-    assert_eq!(out, [8, 8, 8, 8]);
-    assert_eq!(raster.allocations(), 1);
+    assert!(matches!(drawn, Ok(result) if result.wrote));
+    assert_eq!(raster.allocations(), before);
     assert!(raster.reserve_source(1, 1).is_ok());
-    assert_eq!(raster.allocations(), 2);
+    assert_eq!(raster.allocations(), before + 1);
+
+    // The same draw over the grown reservation keeps the same bytes: the
+    // display plane is never read.
+    let mut reserved = require_raster(1.0, 1.0, 1.0);
+    assert!(reserved.set_interpolation(1).is_ok());
+    assert!(reserved.reserve_source(1, 1).is_ok());
+    let mut again = [0_u8; 4];
+    let redrawn = reserved.raster_color_into(
+        &View::new(),
+        accepted(&rgb),
+        &samples,
+        RasterGrid {
+            source: [1, 1],
+            target: [1, 1],
+        },
+        RasterQuality::Settled {
+            generation: reserved.generation(),
+        },
+        &mut again,
+    );
+    assert!(matches!(redrawn, Ok(result) if result.wrote));
+    assert_eq!(again, out);
+}
+
+#[test]
+fn linear_mono_draws_per_corner_without_a_source_reservation() {
+    // F-246's remote ownership: the monochrome linear draw reads each
+    // corner's chain display float at blend time, the per-corner reading
+    // `display_at` already performs, so no full display plane is
+    // materialized and the draw needs no source reservation. The bytes are
+    // AC1's identity fixture: PS3.3 C.11.2.1.3.2, LINEAR_EXACT centre 127.5
+    // width 255 maps stored 0, 100, 200 and 255 to themselves, and the
+    // centre of a 2x2 source drawn at 1x1 blends a quarter of each corner,
+    // 138.75, which quantizes once to grey 139 on both consumers.
+    let mut raster = require_raster(1.0, 1.0, 1.0);
+    assert!(raster.set_interpolation(1).is_ok());
+    let before = raster.allocations();
+    let mut view = View::new();
+    view.fit(1.0, 1.0, 2, 2);
+    let frame = draw(
+        &mut raster,
+        &view,
+        &passthrough(),
+        &stored(&[0.0, 100.0, 200.0, 255.0]),
+        [2, 2],
+    );
+    assert_eq!(raster.allocations(), before);
+    assert_eq!(rgba_at(&frame, 0), [139, 139, 139, 255]);
+}
+
+#[test]
+fn the_display_identity_fixture_keeps_the_nearest_corner_at_the_centre() {
+    // AC1's Nearest row through the same raster. The one geometric centre
+    // samples the corner-origin coordinate 1.0, whose floor `texel_of`
+    // selects texel (1, 1), the stored 255. PS3.3 C.11.2.1.3.2.
+    let mut raster = require_raster(1.0, 1.0, 1.0);
+    let mut view = View::new();
+    view.fit(1.0, 1.0, 2, 2);
+    let frame = draw(
+        &mut raster,
+        &view,
+        &passthrough(),
+        &stored(&[0.0, 100.0, 200.0, 255.0]),
+        [2, 2],
+    );
+    assert_eq!(rgba_at(&frame, 0), [255, 255, 255, 255]);
+}
+
+#[test]
+fn the_ac2_weights_blend_in_the_pinned_axis_order() {
+    // AC2. PS3.3 C.11.2.1.3.2's identity window again. Target 4x4 pixel
+    // (1, 2) samples the centre-origin coordinate (0.25, 0.75), the AC2
+    // weights (.1875, .0625, .5625, .1875) over stored 0, 100, 200 and 255:
+    // 166.5625, which quantizes to 167 on both consumers. Pixel (2, 1)
+    // samples (0.75, 0.25), the axes swapped: 116.5625, grey 117. A blend
+    // whose weight order is swapped on either axis fails one of the two.
+    let mut raster = require_raster(4.0, 4.0, 1.0);
+    assert!(raster.set_interpolation(1).is_ok());
+    let mut view = View::new();
+    view.fit(4.0, 4.0, 2, 2);
+    let frame = draw(
+        &mut raster,
+        &view,
+        &passthrough(),
+        &stored(&[0.0, 100.0, 200.0, 255.0]),
+        [2, 2],
+    );
+    assert_eq!(rgba_at(&frame, 2 * 4 + 1), [167, 167, 167, 255]);
+    assert_eq!(rgba_at(&frame, 4 + 2), [117, 117, 117, 255]);
+}
+
+#[test]
+fn the_replaced_display_fixture_blends_chain_floats_once() {
+    // The lead amendment's replaced fixture, 2026-11-20. PS3.3 C.11.2.1.2's
+    // LINEAR re-definition turns centre 2.75 width 4 into c' = 2.25 and
+    // w' = 3, so stored 0, 3, 2 and 4 read 0, 191.25, 106.25 and 255. At
+    // target 4x4 pixel (1, 2) the AC2 weights blend the chain floats once:
+    // 3825/32 = 119.53125. The remote ramp consumer reads coordinate
+    // 0.46875, bin 480, byte round of 119.648 = 120, and the native
+    // single-round consumer reads floor(120.03125) = 120: the same byte.
+    // Blending the corners rounded to bytes first gives 119.375, byte 119 on
+    // both consumers, and blending the stored values first gives 111.5625,
+    // byte 112, so the row rejects both wrong orders on exactly the consumer
+    // the ramp applies to.
+    let mut raster = require_raster(4.0, 4.0, 1.0);
+    let presentation = presentation_with(
+        1.0,
+        0.0,
+        VoiSpec {
+            center: 2.75,
+            width: 4.0,
+            function: VoiFunction::Linear,
+        },
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+        Colormap::Grey,
+    );
+    assert!(raster.set_interpolation(1).is_ok());
+    let mut view = View::new();
+    view.fit(4.0, 4.0, 2, 2);
+    let frame = draw(
+        &mut raster,
+        &view,
+        &presentation,
+        &stored(&[0.0, 3.0, 2.0, 4.0]),
+        [2, 2],
+    );
+    assert_eq!(rgba_at(&frame, 2 * 4 + 1), [120, 120, 120, 255]);
+}
+
+#[test]
+fn the_replaced_display_fixture_keeps_nearest_on_the_stored_grid() {
+    // The amendment's Nearest row. The same centre-origin coordinate is one
+    // corner-origin point, and its floor reads the single stored 2, whose
+    // display value 106.25 quantizes to 106 on both consumers.
+    let mut raster = require_raster(4.0, 4.0, 1.0);
+    let presentation = presentation_with(
+        1.0,
+        0.0,
+        VoiSpec {
+            center: 2.75,
+            width: 4.0,
+            function: VoiFunction::Linear,
+        },
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+        Colormap::Grey,
+    );
+    let mut view = View::new();
+    view.fit(4.0, 4.0, 2, 2);
+    let frame = draw(
+        &mut raster,
+        &view,
+        &presentation,
+        &stored(&[0.0, 3.0, 2.0, 4.0]),
+        [2, 2],
+    );
+    assert_eq!(rgba_at(&frame, 2 * 4 + 1), [106, 106, 106, 255]);
+}
+
+#[test]
+fn the_identity_fixture_substitutes_the_mask_before_the_grey_blend() {
+    // AC12's identity fixture, the mask half. PS3.3 C.11.2.1.3.2's identity
+    // window over stored 0 and 128, the first texel hidden by an overlay
+    // mask whose display value is 255. The mask substitutes in the chain's
+    // own output space before the blend, so the centre-origin coordinate 0.5
+    // blends (255 + 128) / 2 = 191.5, which both consumers read as grey 192:
+    // the ramp's bin 769 rounds 191.6862 up and the single round floors
+    // 192.0. The mask value is never colormapped and never user-inverted.
+    let mut raster = require_raster(1.0, 1.0, 1.0);
+    let mask = PresentationMask::new(
+        2,
+        1,
+        Some(vec![0b01].into_boxed_slice()),
+        None,
+        // C.7.6.11's P-value is 16-bit, so the raw 65535 resolves to the
+        // display byte 255 the fixture names.
+        MaskDisplay::PValue(65_535),
+        None,
+    )
+    .unwrap_or_else(|_| unreachable!("a two pixel overlay mask builds"));
+    raster.set_mask(Some(&mask));
+    assert!(raster.set_interpolation(1).is_ok());
+    let mut view = View::new();
+    view.fit(1.0, 1.0, 2, 1);
+    let frame = draw(
+        &mut raster,
+        &view,
+        &passthrough(),
+        &stored(&[0.0, 128.0]),
+        [2, 1],
+    );
+    assert_eq!(rgba_at(&frame, 0), [192, 192, 192, 255]);
+}
+
+#[test]
+fn the_linear_rgb_blend_reads_each_channel_and_the_mask_bytes_per_plane() {
+    // PS3.3 C.7.6.3.1 puts the integer index on the pixel centre, so a 2x2
+    // interleaved RGB source fitted into 4x4 css pixels maps target pixel
+    // (1, 2)'s centre, css (1.5, 2.5), to the centre-origin index
+    // (0.25, 0.75): the AC2 corner weights are w00 0.1875, w10 0.0625,
+    // w01 0.5625 and w11 0.1875. The converted-channel window is the
+    // identity bypass, so the stored channels are the display channels.
+    // The four texels carry three distinct channels each,
+    // (0, 64, 160), (192, 32, 96), (128, 240, 16) and (48, 176, 208), so
+    // pixel (1, 2) reads r (3*0 + 192 + 9*128 + 3*48) / 16 = 93,
+    // g (3*64 + 32 + 9*240 + 3*176) / 16 = 182 and
+    // b (3*160 + 96 + 9*16 + 3*208) / 16 = 84, all exact in binary32.
+    // Swapping the green read for the blue one, or reading one scratch
+    // channel for all three planes, fails a byte.
+    let mut raster = require_raster(4.0, 4.0, 1.0);
+    assert!(raster.set_interpolation(1).is_ok());
+    assert!(raster.reserve_rgb_source(2, 2).is_ok());
+    let mut view = View::new();
+    view.fit(4.0, 4.0, 2, 2);
+    let rgb = require_color(PhotometricInterpretation::Rgb, None);
+    let samples = stored(&[
+        0.0, 64.0, 160.0, 192.0, 32.0, 96.0, 128.0, 240.0, 16.0, 48.0, 176.0, 208.0,
+    ]);
+    let mut out = [7_u8; 64];
+    let drawn = raster.raster_color_into(
+        &view,
+        accepted(&rgb),
+        &samples,
+        RasterGrid {
+            source: [2, 2],
+            target: [4, 4],
+        },
+        RasterQuality::Settled {
+            generation: raster.generation(),
+        },
+        &mut out,
+    );
+    assert!(drawn.is_ok());
+    assert_eq!(rgba_at(&out, 2 * 4 + 1), [93, 182, 84, 255]);
+
+    // The mask half, PS3.3 C.9.2's overlay display. One chosen sRGB triple
+    // serves the whole plane, and its linear channels (0.0, 1.0, 0.5) encode
+    // through the landed IEC 61966-2-1 encode: 12.92 * linear below the
+    // 0.0031308 knee and 1.055 * linear^(1/2.4) - 0.055 above it, then the
+    // scale by 255 and the round. Red 0.0 gives 0, green 1.0 gives 255, and
+    // blue 0.5^(1/2.4) = 0.749154, so 0.749154 * 1.055 - 0.055 = 0.735357
+    // and 0.735357 * 255 = 187.516, which rounds to 188. Every texel is
+    // masked, so each corner reads the same triple and the weights, which
+    // sum to one, cancel exactly: 255 * (0.1875 + 0.0625 + 0.5625 +
+    // 0.1875) = 255 and 188 * 1 = 188, both exact in binary32. A mask
+    // substitution that answers channel 0 for every plane, or the red byte
+    // for all three, fails the green or the blue byte.
+    let mask = PresentationMask::new(
+        2,
+        2,
+        Some(vec![0b1111].into_boxed_slice()),
+        None,
+        MaskDisplay::LinearRgb([0.0, 1.0, 0.5]),
+        None,
+    )
+    .unwrap_or_else(|_| unreachable!("a four pixel overlay mask builds"));
+    raster.set_mask(Some(&mask));
+    let mut masked = [7_u8; 64];
+    let masked_draw = raster.raster_color_into(
+        &view,
+        accepted(&rgb),
+        &samples,
+        RasterGrid {
+            source: [2, 2],
+            target: [4, 4],
+        },
+        RasterQuality::Settled {
+            generation: raster.generation(),
+        },
+        &mut masked,
+    );
+    assert!(masked_draw.is_ok());
+    assert_eq!(rgba_at(&masked, 2 * 4 + 1), [0, 255, 188, 255]);
+}
+
+#[test]
+fn the_masked_stops_linear_path_blends_the_mask_bytes_after_the_colormap() {
+    // The masked Stops linear tail's own row. PS3.3 C.11.2.1.3.2's LINEAR_EXACT
+    // identity window, centre 127.5 width 255, maps each stored sample to its
+    // own display value, and the Stops preset table addresses that display
+    // value, so texel 0 draws the entry at 0, black, texel 2 the entry at
+    // 128, red 255, 0, 0, and texel 3 the entry at 255, white. PS3.4 N.2's
+    // order note keeps the shutter a display value: the masked texel
+    // contributes its own display bytes, grey 128 from P-value 0x8000, at
+    // blend time, after the colormap, and its value never passes through the
+    // preset table.
+    //
+    // PS3.3 C.7.6.3.1 puts the integer index on the pixel centre, so a 4x1
+    // source fitted into 2x1 css pixels puts target pixel x's centre at the
+    // centre-origin index 2x + 0.5, and each pixel blends its two
+    // neighbouring texels at half weight, w00 0.5 and w10 0.5, exact in
+    // binary32.
+    //
+    // Pixel 0 mixes the visible black texel 0 with the masked texel 1:
+    // r = g = b = 0.5 * 0 + 0.5 * 128 = 64. Pixel 1 mixes the red entry at
+    // 128 with the white entry at 255: r = 0.5 * 255 + 0.5 * 255 = 255 and
+    // g = b = 0.5 * 0 + 0.5 * 255 = 127.5, which the one byte sink rounds
+    // ties even to 128. If the mask value were colormapped before the
+    // blend, texel 1 would carry the red entry at 128 and pixel 0 would read
+    // 0.5 * 0 + 0.5 * 255 = 127.5, 0, 0, and the display-float substitution
+    // would draw both pixels from pre-colormap grey values. Either
+    // substitution fails a byte here.
+    let mut raster = require_raster(2.0, 1.0, 1.0);
+    let stops = presentation_with(
+        1.0,
+        0.0,
+        VoiSpec {
+            center: 127.5,
+            width: 255.0,
+            function: VoiFunction::LinearExact,
+        },
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+        Colormap::Stops,
+    );
+    let mask = PresentationMask::new(
+        4,
+        1,
+        None,
+        Some(vec![0b0000_0010].into_boxed_slice()),
+        MaskDisplay::PValue(255),
+        Some(MaskDisplay::PValue(0x8000)),
+    )
+    .unwrap_or_else(|_| unreachable!("a four pixel shutter mask builds"));
+    raster.set_mask(Some(&mask));
+    assert!(raster.set_interpolation(1).is_ok());
+    assert!(raster.reserve_source(4, 1).is_ok());
+    let mut view = View::new();
+    view.fit(2.0, 1.0, 4, 1);
+    let frame = draw(
+        &mut raster,
+        &view,
+        &stops,
+        &stored(&[0.0, 128.0, 128.0, 255.0]),
+        [4, 1],
+    );
+    assert_eq!(rgba_at(&frame, 0), [64, 64, 64, 255]);
+    assert_eq!(rgba_at(&frame, 1), [255, 128, 128, 255]);
+}
+
+#[test]
+fn the_corrected_invert_control_rounds_through_one_table() {
+    // The coordinator correction of 2026-11-24. PS3.3 C.11.2.1.3.2,
+    // LINEAR_EXACT centre 100 width 255, stored 100: (100 - 100) / 255 + 0.5
+    // = 0.5 and 0.5 * 255 = 127.5, both exact in binary32. The user invert
+    // is the chain's own presentation stage, so the remote ramp complements
+    // the table entry: the rising entry at coordinate 0.5 is bin 512,
+    // 512 * 255 / 1023 = 127.6246, which rounds to 128, and the inverted
+    // entry reads 1 - 512/1023, which rounds to 127. Both remote modes draw
+    // through that one table, so the 128-then-invert against invert-then-
+    // round order discriminator the correction names is the native preview's.
+    let mut plain = require_raster(1.0, 1.0, 1.0);
+    let upright = presentation_with(
+        1.0,
+        0.0,
+        VoiSpec {
+            center: 100.0,
+            width: 255.0,
+            function: VoiFunction::LinearExact,
+        },
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+        Colormap::Grey,
+    );
+    let frame = draw(
+        &mut plain,
+        &View::new(),
+        &upright,
+        &stored(&[100.0]),
+        [1, 1],
+    );
+    assert_eq!(rgba_at(&frame, 0), [128, 128, 128, 255]);
+
+    let mut raster = require_raster(1.0, 1.0, 1.0);
+    let mut inverted = upright;
+    assert!(inverted.set_invert(true).is_ok());
+    assert!(raster.set_interpolation(1).is_ok());
+    let frame = draw(
+        &mut raster,
+        &View::new(),
+        &inverted,
+        &stored(&[100.0]),
+        [1, 1],
+    );
+    assert_eq!(rgba_at(&frame, 0), [127, 127, 127, 255]);
 }
 
 fn assert_same_display(
@@ -1480,7 +1889,12 @@ fn converted_draw_requires_explicit_source_reservation_without_allocating() {
 }
 
 #[test]
-fn converted_idle_still_refuses_unreserved_growth_and_linear_scratch() {
+fn converted_idle_still_refuses_unreserved_growth_and_draws_linear_from_the_colour_scratch() {
+    // The coordinator ruling on F-246 slice B, pass 2: the converted route
+    // reads no display plane, so the Linear scratch this row pins is the
+    // colour scratch alone, and `reserve_source` grows the masked Stops
+    // draw's one display plane, `pixels` floats, where it used to grow
+    // three.
     let view = View::new();
     let mut raster = require_raster(1.0, 1.0, 1.0);
     let window = ColourWindow::initial();
@@ -1519,6 +1933,10 @@ fn converted_idle_still_refuses_unreserved_growth_and_linear_scratch() {
     assert_eq!(raster.refining(), refining);
     assert_eq!(raster.allocations(), allocations);
     assert!(raster.set_interpolation(1).is_ok());
+    // The Linear converted draw reads the colour scratch alone: the
+    // reserved single-pixel source draws the same bytes with no further
+    // allocation, where the removed three-plane display requirement used to
+    // refuse until a display plane existed.
     let result = raster.raster_converted_rgb_into(
         &view,
         &window,
@@ -1530,10 +1948,27 @@ fn converted_idle_still_refuses_unreserved_growth_and_linear_scratch() {
         quality,
         &mut output,
     );
+    assert!(matches!(result, Ok(ref drawn) if drawn.wrote), "{result:?}");
+    assert_eq!(output, before);
+    assert_eq!(raster.allocations(), allocations);
+    // A larger source still refuses unreserved growth under Linear.
+    let result = raster.raster_converted_rgb_into(
+        &view,
+        &window,
+        &larger,
+        RasterGrid {
+            source: [2, 1],
+            target: [1, 1],
+        },
+        quality,
+        &mut output,
+    );
     assert!(matches!(result, Err(RasterError::Extent)), "{result:?}");
     assert_eq!(output, before);
     assert_eq!(raster.allocations(), allocations);
+    // The reservation grows the masked Stops draw's one display plane.
     assert!(raster.reserve_source(1, 1).is_ok());
+    assert_eq!(raster.allocations(), allocations + 1);
     let allocations = raster.allocations();
     assert!(
         raster

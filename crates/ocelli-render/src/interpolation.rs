@@ -211,7 +211,22 @@ fn linear(
 /// next texel, so the centre of the last texel stays that texel. A non-zero
 /// fraction whose next texel is outside the image is
 /// [`InterpolationError::Outside`].
-pub(crate) fn blend_points(
+///
+/// This is the one in-plane blend kernel, F-194. The stack sampler and the
+/// local and remote display providers all pass their corner samples through
+/// it, so the weights and the operation order exist once. `sample` receives
+/// each needed texel at most once, and a corner whose weight is zero is
+/// never read. The weights are evaluated in the order `w00`, `w10`, `w01`,
+/// `w11` and summed in that order, which pins the binary32 operation order
+/// every display fixture is computed against.
+///
+/// # Errors
+///
+/// [`InterpolationError::Outside`] when the coordinate is not finite, when a
+/// fraction cannot be reduced below its limit, or when a corner with a
+/// non-zero weight cannot be read. `sample` returning `None` for a corner
+/// with a non-zero weight is the same refusal.
+pub fn blend_points(
     width: u32,
     height: u32,
     x: f32,

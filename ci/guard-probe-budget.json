@@ -175,6 +175,11 @@
       "guard": "pins",
       "tunable": false
     },
+    "scripts/pin_and_size_check.py:GZIP_LEVEL": {
+      "digest": "19581e27de7ced00",
+      "guard": "pins",
+      "tunable": true
+    },
     "scripts/pin_and_size_check.py:OPENJPH_LICENCE_SHA256": {
       "digest": "b99f5f2bc38f1b12",
       "guard": "pins",
@@ -286,7 +291,7 @@
       "tunable": false
     }
   },
-  "constants_count": 57,
+  "constants_count": 58,
   "entry_sites": {
     "advisories": 13,
     "backlog": 10,
@@ -338,7 +343,7 @@
     "hooks.commit-msg": 3,
     "hooks.pre-commit": 1,
     "hooks.pre-push": 1,
-    "licences": 123,
+    "licences": 134,
     "lint-policy": 32,
     "nostd": 8,
     "oracle.comparison-page": 9,
@@ -360,7 +365,7 @@
     "oracle.volume": 31,
     "packages": 51,
     "panic-probe": 1,
-    "pins": 122,
+    "pins": 126,
     "populate-corpus": 10,
     "probe-runner": 21,
     "prose": 5,

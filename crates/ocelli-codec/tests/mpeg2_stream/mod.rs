@@ -205,10 +205,34 @@ pub fn picture(
     structure: Structure,
     q_scale_type: bool,
 ) -> Vec<u8> {
-    let (code, vectors, f_codes) = match kind {
-        Kind::I => ("001", "", "1111 1111 1111 1111"),
-        Kind::P => ("010", " 0 111", "0001 0001 1111 1111"),
-        Kind::B => ("011", " 0 111 0 111", "0001 0001 0001 0001"),
+    let f_codes = match kind {
+        // Every f_code 15 for an I picture without concealment vectors,
+        // forward 1 and backward 15 for a P picture, all 1 for a B
+        // picture, 6.3.10.
+        Kind::I => [15, 15, 15, 15],
+        Kind::P => [1, 1, 15, 15],
+        Kind::B => [1, 1, 1, 1],
+    };
+    picture_with_f_codes(temporal_reference, kind, structure, q_scale_type, f_codes)
+}
+
+/// picture_header() and picture_coding_extension() with the four f_codes
+/// given, 6.2.3 and 6.2.3.1, for the tests that need an f_code other than
+/// the defaults `picture` writes. The order is f_code[0][0], f_code[0][1],
+/// f_code[1][0], f_code[1][1], and the header and every other extension
+/// field are as `picture` builds them.
+pub fn picture_with_f_codes(
+    temporal_reference: u32,
+    kind: Kind,
+    structure: Structure,
+    q_scale_type: bool,
+    f_codes: [u32; 4],
+) -> Vec<u8> {
+    let [f00, f01, f10, f11] = f_codes;
+    let (code, vectors) = match kind {
+        Kind::I => ("001", ""),
+        Kind::P => ("010", " 0 111"),
+        Kind::B => ("011", " 0 111 0 111"),
     };
     let header = format!("{temporal_reference:010b} {code} {:016b}{vectors} 0", 0);
     let (structure_bits, frame) = match structure {
@@ -217,7 +241,7 @@ pub fn picture(
         Structure::Bottom => ("10", "0"),
     };
     let extension = format!(
-        "1000 {f_codes} 00 {structure_bits} 0 {frame} 0 {} 0 0 0 {frame} {frame} 0",
+        "1000 {f00:04b} {f01:04b} {f10:04b} {f11:04b} 00 {structure_bits} 0 {frame} 0 {} 0 0 0 {frame} {frame} 0",
         u8::from(q_scale_type)
     );
     [unit(0x00, &header), unit(0xB5, &extension)].concat()

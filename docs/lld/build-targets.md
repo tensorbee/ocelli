@@ -1151,6 +1151,54 @@ surface it implies. The 104714 byte delta that took the branch is this set
 plus the link-order and descriptor cost of carrying it inside the render
 module, which the shipping profile does not name.
 
+**AC21, the new edge, recorded S49.** `cargo tree -p ocelli-wasm -e normal
+--target wasm32-unknown-unknown --prefix none --depth 1 --locked` lists the
+render module's direct edges as js-sys, ocelli-cache, ocelli-core,
+ocelli-render, ocelli-viewport, wasm-bindgen, wasm-bindgen-futures, web-sys
+and wgpu, with no `ocelli-codec` edge, so the bridge and the demuxer are
+not in the render module. The same command with `--no-default-features
+--features video-worker` adds ocelli-codec, ocelli-dicom, ocelli-geom,
+ocelli-pixel, serde and serde_json over the render module's set, and `-e
+features` shows the `ocelli-codec` edge carrying its `video` feature only.
+That is the measure-first branch above: the edge AC21 names went to the
+video module, not the render module. The decode module's `ocelli-codec`
+edge carries the same `video` feature through the one shared declaration
+in `crates/ocelli-wasm/Cargo.toml`, which its comment records and
+`scripts/decode_graph_check.py` pins.
+
+**AC27, no software H.264 or HEVC decoder in a shipped graph, recorded
+S49.** Each command is `cargo tree ... -e normal --prefix none --locked`,
+and every one exited 0. The counts are distinct crate names.
+
+| Graph | Arguments | Crates |
+|---|---|---|
+| render module | `-p ocelli-wasm --target wasm32-unknown-unknown` | 76 |
+| decode module | the above with `--no-default-features --features decode-worker` | 95 |
+| video module | the above with `--no-default-features --features video-worker` | 112 |
+| mpeg2 module | the above with `--no-default-features --features mpeg2-worker` | 112 |
+| every feature | the above with `--all-features` | 134 |
+| native, default | `-p ocelli-native` | 72 |
+| native, shipped | `-p ocelli-native --no-default-features` | 61 |
+| folder viewer | `-p ocelli-folder-viewer` | 131 |
+| union of the eight | | 159 |
+
+No `openh264`, `h264`, `rust_h265`, `hevc`, `ffmpeg`, `libav` or
+`gstreamer` crate appears in any graph. Every crate's `cargo metadata`
+description was read, and the ones whose names say codec, media or
+decoder were checked by purpose: `ocelli-codec` hands H.264 and HEVC to
+WebCodecs and holds the Rust MPEG-2 decoder the source policy permits,
+`oxideav-core` holds format, packet, frame and registry types,
+`oxideav-mjpeg` is JPEG only, `ritk-codecs`, `openjph-core`,
+`jpeg-decoder` and the `jxl` crates are still-image decoders, and
+`web-sys` carries the `VideoDecoder` bindings, which call the browser's
+decoder and contain none. `npm ls --omit=dev --all -w @ocelli/core
+--package-lock-only` exits 0 and lists 13 packages, `@ocelli/core`,
+`@ocelli/wasm` and `dcmjs` with dcmjs's ten dependencies, and none decodes
+video. The lock-resolved form is the one recorded because a worktree whose
+`node_modules` is linked from another checkout makes the plain form read
+that other install. The volume module's graph is not listed: it is F-203's
+and enters with that story.
+
 ## The F-245 npm dev launcher, and the viewer browser suite
 
 F-245 adds `bin/folder-viewer-dev.mjs`. The root `npm run dev` runs it. It

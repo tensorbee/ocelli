@@ -1071,8 +1071,10 @@ fn ybr_partial_420_spreads_the_swing_across_the_block() {
 /// ```
 ///
 /// Every pixel of the block carries the one chroma sample, so all four reply
-/// alike. Reading the chroma at a 4:2:2 index hands the second row the next
-/// block's chroma instead, which a second block beside this one exposes.
+/// alike. Reading the chroma at a 4:2:2 index sends the second row past the
+/// one chroma sample this fixture holds. AC8's 4 by 4 frame, whose second
+/// block carries different chroma, is the row that reads the next block's
+/// chroma under that mistake.
 #[test]
 fn ybr_partial_420_converts_one_block_by_hand() {
     let transform = require_ok!(video_transform());

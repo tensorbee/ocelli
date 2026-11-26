@@ -69,12 +69,15 @@ first measurement would be either meaningless or immediately wrong.
 Usage:
   python3 scripts/pin_and_size_check.py                 # pin only
   python3 scripts/pin_and_size_check.py --with-size     # pin + size
-  python3 scripts/pin_and_size_check.py --accept-size   # re-baseline
+  python3 scripts/pin_and_size_check.py --accept-size   # re-baseline render
+  python3 scripts/pin_and_size_check.py --accept-decode-size --cause "..."
+                                                        # re-baseline decode
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -276,6 +279,14 @@ EXACT_PINNED = {
 # Growth tolerated before the gate fails, as a fraction of the baseline.
 # A binary that grows 5% in one story is a story that should say why.
 TOLERANCE = 0.05
+
+# AC11, D9. The decode record's gzip figure is measured at this
+# compression level, and its ceiling is the recorded gzip times
+# 1 + TOLERANCE, the same rule as the raw bytes. A figure measured at a
+# lower level is larger, so a ceiling computed from it would license
+# growth the level 9 figure never measured: the level is part of the
+# measurement, not a detail.
+GZIP_LEVEL = 9
 
 # An exact pin: `=`, optional whitespace Cargo allows after the operator, then
 # all three of major, minor and patch, then the optional pre-release and build
@@ -583,13 +594,31 @@ def check_dicom_object_vendor(
     return problems
 
 
-def wasm_bytes(pkg: Path = PKG) -> int | None:
+def wasm_module(pkg: Path = PKG) -> Path | None:
+    """The largest .wasm in a built package, or None without a build.
+
+    Raw bytes and gzip are both measured from this one module, so a stray
+    second module cannot make a record's byte count and its gzip figure
+    describe different artefacts.
+    """
     if not pkg.is_dir():
         return None
     modules = sorted(pkg.glob("*.wasm"))
     if not modules:
         return None
-    return max(m.stat().st_size for m in modules)
+    return max(modules, key=lambda m: m.stat().st_size)
+
+
+def wasm_bytes(pkg: Path = PKG) -> int | None:
+    module = wasm_module(pkg)
+    if module is None:
+        return None
+    return module.stat().st_size
+
+
+def gzip_size(module: Path) -> int:
+    """The module's gzip size at GZIP_LEVEL. AC11's D9 measurement."""
+    return len(gzip.compress(module.read_bytes(), GZIP_LEVEL))
 
 
 def check_decode_exports(pkg: Path) -> list[str]:
@@ -615,9 +644,14 @@ def check_decode_size() -> list[str]:
 
     The render budget stays the shipping module. This file is the other
     artefact. A missing record is a failure, not an invitation to write one.
+
+    AC11: the gate applies two ceilings and nothing else, raw and gzip,
+    each the recorded figure times 1 + TOLERANCE (D9). A stale record, the
+    recorded raw bytes no longer equal to the built module's size, is
+    refused only at accept time, never here.
     """
-    size = wasm_bytes(DECODE_PKG)
-    if size is None:
+    module = wasm_module(DECODE_PKG)
+    if module is None:
         return [f"no .wasm found under {DECODE_PKG.relative_to(ROOT)}. "
                 f"Run `bin/ocelli.sh wasm-decode` first."]
     if not DECODE_BUDGET.exists():
@@ -628,6 +662,7 @@ def check_decode_size() -> list[str]:
     tolerance = recorded["tolerance"]
     if tolerance != TOLERANCE:
         return [f"decode size tolerance is {tolerance}, not {TOLERANCE}."]
+    size = module.stat().st_size
     ceiling = int(baseline * (1 + tolerance))
     print(f"  decode wasm size {size:,} bytes, baseline {baseline:,}, "
           f"ceiling {ceiling:,}")
@@ -636,7 +671,43 @@ def check_decode_size() -> list[str]:
         problems.append(
             f"decode wasm module is {size:,} bytes, over the "
             f"{ceiling:,} byte ceiling ({tolerance:.0%} above the "
-            f"{baseline:,} byte baseline).")
+            f"{baseline:,} byte baseline). Either reduce it or "
+            f"re-baseline the decode module with --accept-decode-size "
+            f"and record why in the design plan. The render budget is a "
+            f"different record and a decode overrun never writes it.")
+    # D9. The gzip ceiling is the recorded gzip times 1 + TOLERANCE, the
+    # same rule as the raw bytes, so a rebuild whose gzip exceeds that
+    # ceiling fails and a smaller one passes. A record without a gzip
+    # figure, or with one not measured at GZIP_LEVEL, is refused rather
+    # than judged against a figure that was never taken.
+    gzip_recorded = recorded.get("gzip_bytes")
+    gzip_recorded_level = recorded.get("gzip_level")
+    if gzip_recorded is None:
+        problems.append(
+            "decode size record carries no gzip figure. The gate applies "
+            "a gzip ceiling beside the raw one, and an unmeasured figure "
+            "is never invented. Re-record the measured decode module "
+            "with --accept-decode-size.")
+    elif gzip_recorded_level != GZIP_LEVEL:
+        problems.append(
+            f"decode size record's gzip level is {gzip_recorded_level}, "
+            f"not {GZIP_LEVEL}. A figure measured below level "
+            f"{GZIP_LEVEL} overstates the ceiling it licenses. Re-record "
+            f"the measured decode module with --accept-decode-size.")
+    else:
+        built_gzip = gzip_size(module)
+        gzip_ceiling = int(gzip_recorded * (1 + tolerance))
+        print(f"  decode wasm gzip {built_gzip:,} bytes at level "
+              f"{GZIP_LEVEL}, recorded {gzip_recorded:,}, ceiling "
+              f"{gzip_ceiling:,}")
+        if built_gzip > gzip_ceiling:
+            problems.append(
+                f"decode wasm module is {built_gzip:,} bytes gzip at "
+                f"level {GZIP_LEVEL}, over the {gzip_ceiling:,} byte "
+                f"gzip ceiling ({tolerance:.0%} above the "
+                f"{gzip_recorded:,} byte recorded figure). Either reduce "
+                f"it or re-baseline the decode module with "
+                f"--accept-decode-size and record why.")
     problems.extend(check_decode_exports(DECODE_PKG))
     return problems
 
@@ -853,6 +924,112 @@ def check_volume_size() -> list[str]:
             f"--accept-volume.")
     problems.extend(bindings)
     return problems
+
+
+def accept_decode_size(cause: str) -> list[str]:
+    """AC11's explicit decode accept path, in the shape of --accept-video.
+
+    The only writer of ci/wasm-decode-size.json. It measures the built
+    pkg-decode module raw and gzip at compression level 9 (D9), records
+    the cause the operator passes with --cause, and keeps the
+    rebaselined-history chain: the newest re-baseline sits under
+    `rebaselined` with from, to, delta, delta_fraction and cause. On the
+    first accept over an existing record the whole outgoing record nests
+    under the entry's `previous`. On a later accept only the outgoing
+    record's own `rebaselined` entry nests, so the chain keeps entries
+    rather than whole records. That is close to the chain
+    ci/wasm-size-budget.json keeps but not the same shape: the render
+    entries also carry a `story` name, and this path has no flag a story
+    name could arrive on.
+
+    The path refuses a missing build, refuses a module whose bindings do
+    not declare the decode surface, because a decode module built with
+    the render feature set exports the canvas name, and refuses the
+    no-op where the built raw bytes still equal the recorded ones and
+    the record already carries its gzip figure measured at GZIP_LEVEL.
+    A record without that figure is incomplete rather than unmoved, so
+    an accept whose raw bytes equal the recorded ones completes it: the
+    raw bytes are kept, the measured figure and its level are written,
+    and the history entry names the completion beside the operator's
+    cause. Staleness is what makes an accept legitimate, so it is never
+    refused here, and the gate never refuses it either.
+
+    Nothing else is written. The render, video and mpeg2 budgets are
+    different records and are never touched.
+    """
+    module = wasm_module(DECODE_PKG)
+    if module is None:
+        return [f"no .wasm found under {DECODE_PKG.relative_to(ROOT)}. "
+                f"Run `bin/ocelli.sh wasm-decode` first."]
+    export_problems = check_decode_exports(DECODE_PKG)
+    if export_problems:
+        return export_problems
+    size = module.stat().st_size
+    previous = None
+    incomplete = False
+    if DECODE_BUDGET.exists():
+        previous = json.loads(DECODE_BUDGET.read_text())
+        # The coordinator ruling on H1. A record that carries no gzip
+        # figure measured at GZIP_LEVEL is incomplete, not unmoved: the
+        # gate refuses it for the missing figure, so the accept that
+        # should clear it completes it rather than refusing a no-op. The
+        # no-op refusal is for a record that is complete and unmoved.
+        incomplete = (previous.get("gzip_bytes") is None
+                      or previous.get("gzip_level") != GZIP_LEVEL)
+        if previous.get("bytes") == size and not incomplete:
+            return [f"decode wasm module is {size:,} bytes, the recorded "
+                    f"bytes. Nothing moved to re-baseline, so the accept "
+                    f"refuses the no-op. Rebuild with `bin/ocelli.sh "
+                    f"wasm-decode` and measure the module the record is "
+                    f"for."]
+    measured_gzip = gzip_size(module)
+    # The cause is recorded verbatim, so a cause that already ends in a
+    # full stop is not given a second one beside it.
+    cause_text = cause.rstrip()
+    cause_stop = "" if cause_text.endswith((".", "!", "?")) else "."
+    record = {
+        "bytes": size,
+        "gzip_bytes": measured_gzip,
+        "gzip_level": GZIP_LEVEL,
+        "tolerance": TOLERANCE,
+        "note": "Recorded measurement, not a guess. Re-baselined with "
+                "--accept-decode-size, which writes this file and nothing "
+                "else. Cause: " + cause_text + cause_stop + " The gzip "
+                "figure is measured "
+                f"at compression level {GZIP_LEVEL} and both ceilings are "
+                "the recorded figure times 1 + tolerance. The record is "
+                "stale when a rebuilt pkg-decode module's raw bytes no "
+                "longer equal the recorded bytes. The gate never refuses "
+                "a stale record, and this accept path is the record's "
+                "only writer.",
+        "artifact_sha256": file_sha256(module),
+    }
+    if previous is not None and "bytes" in previous:
+        old = previous["bytes"]
+        delta = size - old
+        entry = {
+            "from": old,
+            "to": size,
+            "delta": delta,
+            "delta_fraction": round(delta / old, 4) if old else 0.0,
+            "cause": cause,
+        }
+        if incomplete:
+            entry["completion"] = (
+                "the outgoing record carried no gzip figure measured at "
+                f"compression level {GZIP_LEVEL}, so this accept completed "
+                "it: the measured figure and its level are recorded beside "
+                "the raw bytes")
+        if "rebaselined" in previous:
+            entry["previous"] = previous["rebaselined"]
+        else:
+            entry["previous"] = previous
+        record["rebaselined"] = entry
+    DECODE_BUDGET.parent.mkdir(parents=True, exist_ok=True)
+    DECODE_BUDGET.write_text(json.dumps(record, indent=2) + "\n")
+    print(f"  decode wasm re-baselined at {size:,} bytes (gzip "
+          f"{measured_gzip:,} at compression level {GZIP_LEVEL})")
+    return []
 
 
 def check_package_licences(pkg: Path = PKG,
@@ -1504,10 +1681,27 @@ def main(argv: list[str] | None = None) -> int:
              "ci/wasm-volume-size.json and nothing else. The render, "
              "decode, video and mpeg2 budgets are never touched.")
     parser.add_argument(
+        "--accept-decode-size", action="store_true",
+        help="re-baseline the decode module from pkg-decode, measuring "
+             "raw and gzip at compression level 9 and writing "
+             "ci/wasm-decode-size.json and nothing else. Requires "
+             "--cause. The render budget is never touched.")
+    parser.add_argument(
+        "--cause", action="store",
+        help="the recorded cause of a --accept-decode-size re-baseline")
+    parser.add_argument(
         "--require-redistribution", action="store_true",
         help="refuse a vendored package whose licence notice is absent. "
              "/release passes this. No development profile does.")
     args = parser.parse_args(argv)
+
+    # AC11. The accept records the cause beside the measurement, so a
+    # cause-less accept is refused before anything is scanned or written.
+    if args.accept_decode_size and not args.cause:
+        print("FAIL: pin or size gate")
+        print("  --accept-decode-size requires --cause: the accept records "
+              "the cause of the re-baseline beside the measurement.")
+        return 1
 
     if args.scan_wasm_paths:
         problems = check_wasm_paths()
@@ -1524,12 +1718,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_redistribution:
         problems.extend(check_openjph_redistribution())
     # F-281's pre-write refusal guards every budget write, the video,
-    # mpeg2 and volume accept paths included. One scan runs before any
-    # write: --accept-video, --accept-mpeg2 or --accept-volume alone
-    # proves the packages clean before it touches its record, and an
-    # accept flag combined with --with-size skips the write instead of
-    # writing first and failing after. --scan-wasm-paths above stays the
-    # read-only early exit and never writes a budget.
+    # mpeg2, volume and decode accept paths included. One scan runs before
+    # any write: an accept flag alone proves the packages clean before it
+    # touches its record, and an accept flag combined with --with-size
+    # skips the write instead of writing first and failing after.
+    # --scan-wasm-paths above stays the read-only early exit and never
+    # writes a budget.
     # Slice C1 review D2: the bindings check runs beside that scan and
     # before the video and volume accept writes, so a pack whose bindings
     # leak or were never emitted is refused before its record certifies
@@ -1537,7 +1731,7 @@ def main(argv: list[str] | None = None) -> int:
     # accept joins them: it is F-242's module and the pass 3 D2 shape.
     path_problems: list[str] | None = None
     if (args.accept_video or args.accept_mpeg2 or args.accept_volume
-            or args.with_size or args.accept_size):
+            or args.with_size or args.accept_size or args.accept_decode_size):
         path_problems = check_wasm_paths()
         problems.extend(path_problems)
     export_problems: list[str] | None = None
@@ -1557,6 +1751,8 @@ def main(argv: list[str] | None = None) -> int:
         problems += accept_mpeg2_budget()
     if (args.accept_volume and not path_problems and not export_problems):
         problems += accept_volume_budget()
+    if args.accept_decode_size and not path_problems:
+        problems += accept_decode_size(args.cause)
     if args.with_size or args.accept_size:
         if not (args.accept_size and path_problems):
             problems += check_size(args.accept_size)

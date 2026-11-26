@@ -12,15 +12,22 @@
 //! and fields separated by one space:
 //!
 //! ```text
-//! source <uid> <plane>
+//! source <cell> <purpose> <uid> <plane>
 //! target <cell> <shown> <scroll> <uid> <plane> <uid> <plane> ...
 //! ```
 //!
+//! One or more `source` lines come first, then the target lines as they are
+//! below. `<purpose>` is `ref` for the outlined viewport's displayed image,
+//! the one pair the page draws the reference line from and the only pair
+//! whose answer moves a target, `cut` for the displayed image of a viewport
+//! that cuts a toggled one, and `grid` for an overlay-grid source image.
 //! `<uid>` is a UID or `-`, `<plane>` a token from `plane_token` or `-`,
-//! `<cell>` the zero-based viewport, each at most once, `<shown>` the index
-//! the target shows into its own list, and `<scroll>` `1` when linked scroll
-//! is on and `0` otherwise. The page sends only text this process wrote, so
-//! anything else is refused whole.
+//! `<cell>` the zero-based viewport, each at most once per line kind,
+//! `<shown>` the index the target shows into its own list, and `<scroll>` `1`
+//! when linked scroll is on and `0` otherwise. A target whose `<cell>`
+//! equals a source's is not refused: the self pair is skipped, so the
+//! outlined cell can be a target when it holds a toggle. The page sends only
+//! text this process wrote, so anything else is refused whole.
 
 use ocelli_pixel::{
     ImageDimensions, ImageOrientationPatient, ImagePlane, ImagePositionPatient, PixelSpacing,
@@ -31,6 +38,11 @@ use ocelli_viewport::link::{
 
 use crate::preview::{FRAME_LIST_CAP, UID_MAX_CHARS};
 use crate::value::ImagePoint;
+
+/// The most `source` lines one body may carry, the same bound a target
+/// line's image list already takes. The page counts its own source lines
+/// against this and the body cap below grows from it.
+pub const LINK_SOURCES: usize = FRAME_LIST_CAP;
 
 /// The longest `f64` field `plane_token` writes. `{:e}` writes at most 17
 /// significant digits, so a sign, a digit, a point, 16 digits and `e-308`
@@ -98,10 +110,47 @@ pub fn plane_from_token(text: &str) -> Option<ImagePlane> {
     .ok()
 }
 
+/// Why a source line names its image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// The outlined viewport's displayed image, the one pair whose answer
+    /// moves a target.
+    Ref,
+    /// The displayed image of a viewport that cuts a toggled one.
+    Cut,
+    /// An overlay-grid source image.
+    Grid,
+}
+
+impl Purpose {
+    fn word(self) -> &'static str {
+        match self {
+            Purpose::Ref => "ref",
+            Purpose::Cut => "cut",
+            Purpose::Grid => "grid",
+        }
+    }
+}
+
+fn purpose_of(text: &str) -> Option<Purpose> {
+    match text {
+        "ref" => Some(Purpose::Ref),
+        "cut" => Some(Purpose::Cut),
+        "grid" => Some(Purpose::Grid),
+        _ => None,
+    }
+}
+
 /// One listed image: its frame of reference and its plane, either absent.
 struct Listed {
     uid: Option<FrameOfReferenceUid>,
     plane: Option<ImagePlane>,
+}
+
+struct SourceLine {
+    cell: usize,
+    purpose: Purpose,
+    listed: Listed,
 }
 
 struct Target {
@@ -109,6 +158,15 @@ struct Target {
     shown: usize,
     scroll: bool,
     images: Vec<Listed>,
+}
+
+/// One target's per-body work. The plane stack is collected once and the one
+/// Frame of Reference every listed image must share is read once, instead of
+/// per pair over every listed image.
+struct Stack {
+    target: Target,
+    frame: Option<FrameOfReferenceUid>,
+    planes: Option<Vec<ImagePlane>>,
 }
 
 /// What one target is told.
@@ -125,67 +183,109 @@ struct Answer {
 ///
 /// [`LinkRefused`] for a body that does not follow the grammar above, a
 /// UID that is not digits and `.` within 64 characters, a token the
-/// constructors refuse, a `<cell>` past 8 or repeated, a target listing no
-/// image or more than `FRAME_LIST_CAP`, or a `<shown>` outside its list.
+/// constructors refuse, a purpose outside `ref`, `cut` and `grid`, a
+/// `<cell>` past 8, more than one `ref` source line, more than
+/// [`LINK_SOURCES`] source lines, a repeated target `<cell>`, a target
+/// listing no image or more than `FRAME_LIST_CAP`, or a `<shown>` outside
+/// its list.
 pub(crate) fn link_json(body: &[u8]) -> Result<String, LinkRefused> {
-    let (source, targets) = parse(body).ok_or(LinkRefused)?;
-    let mut out = String::from("{\"targets\":[");
-    for (at, target) in targets.iter().enumerate() {
+    let (sources, targets) = parse(body).ok_or(LinkRefused)?;
+    let stacks = targets
+        .into_iter()
+        .map(|target| Stack {
+            frame: common_frame(&target.images),
+            planes: target.images.iter().map(|image| image.plane).collect(),
+            target,
+        })
+        .collect::<Vec<Stack>>();
+    let mut out = String::from("{\"sources\":[");
+    for (at, source) in sources.iter().enumerate() {
         if at > 0 {
             out.push(',');
         }
-        push_answer(&mut out, &answer(&source, target));
+        out.push_str("{\"cell\":");
+        out.push_str(&source.cell.to_string());
+        out.push_str(",\"purpose\":\"");
+        out.push_str(source.purpose.word());
+        out.push_str("\",\"uid\":\"");
+        out.push_str(match source.listed.uid {
+            Some(ref uid) => uid.0.as_str(),
+            None => "-",
+        });
+        out.push_str("\",\"targets\":[");
+        let mut answers = 0;
+        for stack in &stacks {
+            // The self pair is skipped, not refused: the outlined cell can
+            // be a target when it holds a toggle.
+            if stack.target.cell == source.cell {
+                continue;
+            }
+            if answers > 0 {
+                out.push(',');
+            }
+            answers += 1;
+            push_answer(&mut out, &answer(source, stack));
+        }
+        out.push_str("]}");
     }
     out.push_str("]}");
     Ok(out)
 }
 
-/// The library's answer for one target.
+/// The one Frame of Reference every listed image carries, or none when any
+/// is missing or differs. A missing UID identifies none, PS3.3
+/// C.7.4.1.1.1, so it links nothing, not even to another missing one.
+fn common_frame(images: &[Listed]) -> Option<FrameOfReferenceUid> {
+    let mut frame: Option<&FrameOfReferenceUid> = None;
+    for image in images {
+        match (frame, image.uid.as_ref()) {
+            (None, Some(uid)) => frame = Some(uid),
+            (Some(seen), Some(uid)) if seen == uid => {}
+            _ => return None,
+        }
+    }
+    frame.cloned()
+}
+
+/// The library's answer for one target against one source.
 ///
 /// The target links only when the source UID and every listed image's UID
 /// are one frame. Every listed image and the source then need a plane.
-/// With scroll on, the target moves to `closest_coplanar` when that differs
-/// from what it shows. The line is `reference_segment` against the plane
-/// the target will show. A scroll refusal names the reason before a line
+/// With scroll on, and only from the `ref` source, the target moves to
+/// `closest_coplanar` when that differs from what it shows, so a `cut` or
+/// `grid` entry always answers a null index and draws against the plane the
+/// target shows. The line is `reference_segment` against the plane the
+/// target will show. A scroll refusal names the reason before a line
 /// refusal, and neither undoes the other half.
-fn answer(source: &Listed, target: &Target) -> Answer {
+fn answer(source: &SourceLine, stack: &Stack) -> Answer {
     let refused = |reason| Answer {
-        cell: target.cell,
+        cell: stack.target.cell,
         index: None,
         line: None,
         reason,
     };
-    let one_frame = target
-        .images
-        .iter()
-        .all(|image| same_frame_of_reference(source.uid.as_ref(), image.uid.as_ref()));
-    if !one_frame {
+    if !same_frame_of_reference(source.listed.uid.as_ref(), stack.frame.as_ref()) {
         return refused("frame-of-reference");
     }
-    let Some(source_plane) = source.plane else {
+    let Some(source_plane) = source.listed.plane else {
         return refused("no-plane");
     };
-    let Some(stack) = target
-        .images
-        .iter()
-        .map(|image| image.plane)
-        .collect::<Option<Vec<ImagePlane>>>()
-    else {
+    let Some(planes) = &stack.planes else {
         return refused("no-plane");
     };
-    let Some(shown) = stack.get(target.shown) else {
+    let Some(shown) = planes.get(stack.target.shown) else {
         return refused("degenerate");
     };
     let mut index = None;
     let mut reason = "";
-    if target.scroll {
-        match closest_coplanar(&source_plane, shown, &stack) {
-            Ok(nearest) if nearest != target.shown => index = Some(nearest),
+    if stack.target.scroll && source.purpose == Purpose::Ref {
+        match closest_coplanar(&source_plane, shown, planes) {
+            Ok(nearest) if nearest != stack.target.shown => index = Some(nearest),
             Ok(_) => {}
             Err(error) => reason = reason_of(error),
         }
     }
-    let drawn = index.and_then(|at| stack.get(at)).unwrap_or(shown);
+    let drawn = index.and_then(|at| planes.get(at)).unwrap_or(shown);
     let line = match reference_segment(&source_plane, drawn) {
         Ok((start, end)) => Some([ImagePoint::from_index(start), ImagePoint::from_index(end)]),
         Err(error) => {
@@ -196,7 +296,7 @@ fn answer(source: &Listed, target: &Target) -> Answer {
         }
     };
     Answer {
-        cell: target.cell,
+        cell: stack.target.cell,
         index,
         line,
         reason,
@@ -231,29 +331,68 @@ fn push_answer(out: &mut String, answer: &Answer) {
     out.push_str("\"}");
 }
 
-fn parse(body: &[u8]) -> Option<(Listed, Vec<Target>)> {
+fn parse(body: &[u8]) -> Option<(Vec<SourceLine>, Vec<Target>)> {
     let text = std::str::from_utf8(body)
         .ok()
         .filter(|text| text.is_ascii())?;
     let text = text.strip_suffix('\n').unwrap_or(text);
-    let mut lines = text.split('\n');
-    let mut fields = lines.next()?.split(' ');
+    let mut sources: Vec<SourceLine> = Vec::new();
+    let mut targets: Vec<Target> = Vec::new();
+    for line in text.split('\n') {
+        // A line whose first field is the source word is a source line while
+        // no target line has been read, so the grammar's one or more source
+        // lines come first and a source word after a target line is refused
+        // as a bad target.
+        if targets.is_empty() && line.split(' ').next() == Some(SOURCE_WORD) {
+            if sources.len() >= LINK_SOURCES {
+                return None;
+            }
+            let source = source_line(line)?;
+            // One body carries at most one ref pair: the outlined viewport's
+            // displayed image is one image, and a second ref line has no
+            // pair it could name.
+            if source.purpose == Purpose::Ref
+                && sources.iter().any(|seen| seen.purpose == Purpose::Ref)
+            {
+                return None;
+            }
+            sources.push(source);
+        } else {
+            let target = target_line(line)?;
+            if targets.iter().any(|seen| seen.cell == target.cell) {
+                return None;
+            }
+            targets.push(target);
+        }
+    }
+    if sources.is_empty() {
+        return None;
+    }
+    Some((sources, targets))
+}
+
+/// One `source <cell> <purpose> <uid> <token>` line. The one-source form
+/// without a cell and a purpose is refused: a UID is not a count field and
+/// a plane token is not a purpose word.
+fn source_line(line: &str) -> Option<SourceLine> {
+    let mut fields = line.split(' ');
     if fields.next()? != SOURCE_WORD {
         return None;
     }
-    let source = listed(fields.next()?, fields.next()?)?;
+    let cell = small_number(fields.next()?)?;
+    if cell >= CELLS {
+        return None;
+    }
+    let purpose = purpose_of(fields.next()?)?;
+    let listed = listed(fields.next()?, fields.next()?)?;
     if fields.next().is_some() {
         return None;
     }
-    let mut targets: Vec<Target> = Vec::new();
-    for line in lines {
-        let target = target_line(line)?;
-        if targets.iter().any(|seen| seen.cell == target.cell) {
-            return None;
-        }
-        targets.push(target);
-    }
-    Some((source, targets))
+    Some(SourceLine {
+        cell,
+        purpose,
+        listed,
+    })
 }
 
 fn target_line(line: &str) -> Option<Target> {

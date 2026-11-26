@@ -206,6 +206,13 @@ interface GlueConfig {
   withProbeTrigger?: boolean;
   probeTraps?: boolean;
   stateful?: boolean;
+  /** The 1-based ordinal of the publish call that throws `publishError`. */
+  failPublishAt?: number;
+  publishError?: string;
+  /** Per-publish-call failure by ordinal: the error string to throw, or
+   * undefined to let the call succeed. Runs after `failPublishAt`. */
+  failPublishWhen?: (publishCalls: number) => string | undefined;
+  setterError?: string;
 }
 
 interface GlueFixture {
@@ -295,6 +302,13 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
   let nextTicket = 0;
   let selected = 0;
   let stackConfigured = false;
+  let publishCalls = 0;
+  const publishFailure = (): string | undefined => {
+    if (config.failPublishAt !== undefined && publishCalls === config.failPublishAt) {
+      return config.publishError ?? "canvas blit failed";
+    }
+    return config.failPublishWhen?.(publishCalls);
+  };
   const write = (ptr: number, bytes: Uint8Array) => {
     new Uint8Array(backing, ptr, bytes.byteLength).set(bytes);
   };
@@ -467,16 +481,39 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
     publishCpuCanvas: () => {
       calls.push("publishCpuCanvas");
       trapIf("publishCpuCanvas");
+      publishCalls += 1;
+      const failure = publishFailure();
+      if (failure !== undefined) {
+        throw failure;
+      }
       return undefined;
     },
     publishCpuColor: (photometric: number) => {
       calls.push(`publishCpuColor:${photometric}`);
       trapIf("publishCpuColor");
+      publishCalls += 1;
+      const failure = publishFailure();
+      if (failure !== undefined) {
+        throw failure;
+      }
       return undefined;
     },
     publishCpuInteraction: () => {
       calls.push("publishCpuInteraction");
       trapIf("publishCpuInteraction");
+      publishCalls += 1;
+      const failure = publishFailure();
+      if (failure !== undefined) {
+        throw failure;
+      }
+      return undefined;
+    },
+    setCpuInterpolation: (mode: number) => {
+      calls.push(`setCpuInterpolation:${mode}`);
+      trapIf("setCpuInterpolation");
+      if (config.setterError !== undefined) {
+        throw config.setterError;
+      }
       return undefined;
     },
   };
@@ -2845,5 +2882,357 @@ describe("future extent geometry admission",()=>{
     expect(await waitReply(5,"resize")).toMatchObject({ok:false,deviceWidth:800,deviceHeight:600,view:tiny});
     expect(native.assignments).toEqual([]);expect(h.fixture.calls.some(c=>c.startsWith("resizeCpuCanvas:"))).toBe(false);expect(h.drawing.fills.mock.calls.length).toBe(fills);
     send(h.realm,resizeBatch(6,h.relay));expect(await waitReply(6,"resize")).toMatchObject({ok:true,deviceWidth:1000,deviceHeight:700});
+  });
+});
+
+describe("the render worker's interpolation trial", () => {
+  it("applies a mode-only batch through the setter and publishes once", async () => {
+    const fixture = makeGlue();
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverFrame(realm, port, 2, 0, generation);
+    await armFrame(realm, relay, 3, 0);
+    send(realm, { kind: "settle", id: 4, frame: 0, intent: relay.intent });
+    expect(await waitReply(4, "status")).toMatchObject({ ok: true, published: 0 });
+    // The settle published the kind-0 frame through the mono export.
+    expect(fixture.calls.filter((x) => x.startsWith("publishCpu"))).toEqual([
+      "publishCpuCanvas",
+    ]);
+    // The mode-only batch carries the empty command buffer the packer
+    // accepts, with both fields present beside it.
+    send(realm, {
+      kind: "commands",
+      id: 5,
+      generation,
+      intent: relay.intent,
+      interpolation: 1,
+      interpolationGeneration: 7,
+      buffer: packedBuffer(),
+    });
+    expect(await waitReply(5, "status")).toMatchObject({ ok: true });
+    expect(fixture.calls).toContain("setCpuInterpolation:1");
+    // The kind-0 frame publishes through the mono export, never the colour
+    // one: the route the publication's facts kind selects, pinned by name.
+    expect(fixture.calls.filter((x) => x.startsWith("publishCpu"))).toEqual([
+      "publishCpuCanvas",
+      "publishCpuCanvas",
+    ]);
+  });
+
+  it("publishes a colour source's trial through publishCpuColor(1) by name", async () => {
+    const fixture = makeGlue();
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverFrame(
+      realm,
+      port,
+      2,
+      0,
+      generation,
+      { ...FACTS, kind: 1, sampleLen: 48 },
+      1,
+      colourSampleBytes(),
+    );
+    await armFrame(realm, relay, 3, 0);
+    send(realm, { kind: "settle", id: 4, frame: 0, intent: relay.intent });
+    expect(await waitReply(4, "status")).toMatchObject({ ok: true, published: 0 });
+    // The settle published the kind-1 frame through the colour export.
+    expect(fixture.calls.filter((x) => x.startsWith("publishCpu"))).toEqual([
+      "publishCpuColor:1",
+    ]);
+    send(realm, {
+      kind: "commands",
+      id: 5,
+      generation,
+      intent: relay.intent,
+      interpolation: 1,
+      interpolationGeneration: 7,
+      buffer: packedBuffer(),
+    });
+    expect(await waitReply(5, "status")).toMatchObject({ ok: true });
+    expect(fixture.calls).toContain("setCpuInterpolation:1");
+    // The kind-1 trial's publish routes through the colour export too,
+    // pinned by name: a trial that blitted the owned canvas through
+    // publishCpuCanvas would show that name here instead.
+    expect(fixture.calls.filter((x) => x.startsWith("publishCpu"))).toEqual([
+      "publishCpuColor:1",
+      "publishCpuColor:1",
+    ]);
+  });
+
+  it("commits a mode-only trial before any publication without publishing", async () => {
+    const fixture = makeGlue();
+    const { realm, generation, intent } = await bootReady(fixture);
+    send(realm, {
+      kind: "commands",
+      id: 2,
+      generation,
+      intent,
+      interpolation: 1,
+      interpolationGeneration: 3,
+      buffer: packedBuffer(),
+    });
+    expect(await waitReply(2, "status")).toMatchObject({ ok: true });
+    expect(fixture.calls).toContain("setCpuInterpolation:1");
+    expect(fixture.calls.some((x) => x.startsWith("publishCpu"))).toBe(false);
+  });
+
+  it("refuses interpolation fields that are incomplete or out of range before any export", async () => {
+    const fixture = makeGlue();
+    const { realm, generation, intent } = await bootReady(fixture);
+    const before = fixture.calls.length;
+    send(realm, {
+      kind: "commands", id: 2, generation, intent, interpolation: 1, buffer: packedBuffer(),
+    });
+    expect(await waitRefusal("InvalidValue", 2)).toMatchObject({ id: 2 });
+    send(realm, {
+      kind: "commands", id: 3, generation, intent, interpolationGeneration: 7, buffer: packedBuffer(),
+    });
+    expect(await waitRefusal("InvalidValue", 3)).toMatchObject({ id: 3 });
+    send(realm, {
+      kind: "commands", id: 4, generation, intent, interpolation: 2, interpolationGeneration: 7,
+      buffer: packedBuffer(),
+    });
+    expect(await waitRefusal("InvalidValue", 4)).toMatchObject({ id: 4 });
+    send(realm, {
+      kind: "commands", id: 5, generation, intent, interpolation: 1, interpolationGeneration: 1.5,
+      buffer: packedBuffer(),
+    });
+    expect(await waitRefusal("InvalidValue", 5)).toMatchObject({ id: 5 });
+    send(realm, {
+      kind: "commands", id: 6, generation, intent, interpolation: 1, interpolationGeneration: -1,
+      buffer: packedBuffer(),
+    });
+    expect(await waitRefusal("InvalidValue", 6)).toMatchObject({ id: 6 });
+    expect(fixture.calls.slice(before)).toEqual([]);
+  });
+
+  it("keeps a blit-failed trial unsettled and names no previous mode", async () => {
+    const fixture = makeGlue({ failPublishAt: 2, publishError: "canvas blit failed" });
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverFrame(realm, port, 2, 0, generation);
+    await armFrame(realm, relay, 3, 0);
+    // The settle is the first publish and succeeds.
+    send(realm, { kind: "settle", id: 4, frame: 0, intent: relay.intent });
+    expect(await waitReply(4, "status")).toMatchObject({ ok: true, published: 0 });
+    // The mode batch's publish is the second and fails the blit.
+    send(realm, {
+      kind: "commands",
+      id: 5,
+      generation,
+      intent: relay.intent,
+      interpolation: 1,
+      interpolationGeneration: 7,
+      buffer: packedBuffer(),
+    });
+    const refusal = await waitRefusal("decode", 5);
+    expect(refusal).toMatchObject({ interpolationGeneration: 7, generation });
+    expect(refusal.previousInterpolation).toBeUndefined();
+    // The trial stays unsettled: no restore call ever ran.
+    expect(fixture.calls).toContain("setCpuInterpolation:1");
+    expect(fixture.calls).not.toContain("setCpuInterpolation:0");
+    // The retry of the same trial succeeds and commits it.
+    send(realm, {
+      kind: "commands",
+      id: 6,
+      generation,
+      intent: relay.intent,
+      interpolation: 1,
+      interpolationGeneration: 7,
+      buffer: packedBuffer(),
+    });
+    expect(await waitReply(6, "status")).toMatchObject({ ok: true });
+    expect(fixture.calls.filter((x) => x === "setCpuInterpolation:1")).toHaveLength(2);
+  });
+
+  it("commits a pending trial when an ordinary settle publishes, and the later terminal refusal names it", async () => {
+    // Publish call ordinals: the settle is 1, the trial's publish is 2, the
+    // re-armed settle is 3, the next trial's publish is 4.
+    const fixture = makeGlue({
+      failPublishWhen: (call) =>
+        call === 2
+          ? "canvas blit failed"
+          : call === 4
+            ? "cpu raster extent is outside the pre-sized canvas"
+            : undefined,
+    });
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverFrame(realm, port, 2, 0, generation);
+    await armFrame(realm, relay, 3, 0);
+    send(realm, { kind: "settle", id: 4, frame: 0, intent: relay.intent });
+    expect(await waitReply(4, "status")).toMatchObject({ ok: true, published: 0 });
+    // The mode batch's publish is the second and fails the blit, leaving
+    // the trial pending with the raster holding Linear.
+    send(realm, {
+      kind: "commands",
+      id: 5,
+      generation: 1,
+      intent: relay.intent,
+      interpolation: 1,
+      interpolationGeneration: 7,
+      buffer: packedBuffer(),
+    });
+    const refusal = await waitRefusal("decode", 5);
+    expect(refusal).toMatchObject({ interpolationGeneration: 7, generation });
+    expect(refusal.previousInterpolation).toBeUndefined();
+    // The next successful publish is an ordinary settle, not a resent mode
+    // batch. It draws the raster's trial mode, so it commits the trial as
+    // the published record.
+    await armFrame(realm, relay, 6, 0);
+    send(realm, { kind: "settle", id: 7, frame: 0, intent: relay.intent });
+    expect(await waitReply(7, "status")).toMatchObject({ ok: true, published: 0 });
+    // The next trial's terminal refusal restores and reports the committed
+    // mode, the one the canvas actually shows, never the pre-trial Nearest.
+    send(realm, {
+      kind: "commands",
+      id: 8,
+      generation: 1,
+      intent: relay.intent,
+      interpolation: 0,
+      interpolationGeneration: 9,
+      buffer: packedBuffer(),
+    });
+    const terminal = await waitRefusal("decode", 8);
+    expect(terminal).toMatchObject({
+      interpolationGeneration: 9,
+      generation,
+      previousInterpolation: 1,
+    });
+    // The restore went to the committed trial mode: the setter ran with 1
+    // for the first trial and again for the restore.
+    expect(fixture.calls.filter((x) => x === "setCpuInterpolation:1")).toHaveLength(2);
+  });
+
+  it("cancels a raster-refused trial, restores the published mode and names it", async () => {
+    const fixture = makeGlue({ failPublishAt: 2, publishError: "cpu raster generation is stale" });
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverFrame(realm, port, 2, 0, generation);
+    await armFrame(realm, relay, 3, 0);
+    send(realm, { kind: "settle", id: 4, frame: 0, intent: relay.intent });
+    expect(await waitReply(4, "status")).toMatchObject({ ok: true, published: 0 });
+    send(realm, {
+      kind: "commands",
+      id: 5,
+      generation,
+      intent: relay.intent,
+      interpolation: 1,
+      interpolationGeneration: 7,
+      buffer: packedBuffer(),
+    });
+    const refusal = await waitRefusal("decode", 5);
+    expect(refusal).toMatchObject({
+      interpolationGeneration: 7,
+      generation,
+      previousInterpolation: 0,
+    });
+    // The terminal trial is cancelled: the raster is restored to the
+    // published mode and the trial is never retried.
+    expect(fixture.calls).toContain("setCpuInterpolation:0");
+    // A mode-only batch revokes the publication's eligibility, the existing
+    // rule, so the repaint re-arms it through a frame-scoped batch first.
+    await armFrame(realm, relay, 6, 0);
+    send(realm, { kind: "settle", id: 7, frame: 0, intent: relay.intent });
+    expect(await waitReply(7, "status")).toMatchObject({ ok: true, published: 0 });
+    expect(fixture.calls.filter((x) => x === "setCpuInterpolation:1")).toHaveLength(1);
+  });
+
+  it("restores the published record's mode, not the failed trial's, when an older trial fails after a newer commit", async () => {
+    const fixture = makeGlue({ failPublishAt: 3, publishError: "cpu raster extent is outside the pre-sized canvas" });
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverFrame(realm, port, 2, 0, generation);
+    await armFrame(realm, relay, 3, 0);
+    send(realm, { kind: "settle", id: 4, frame: 0, intent: relay.intent });
+    expect(await waitReply(4, "status")).toMatchObject({ ok: true });
+    // The newer intent commits first.
+    send(realm, {
+      kind: "commands",
+      id: 5,
+      generation,
+      intent: relay.intent,
+      interpolation: 0,
+      interpolationGeneration: 8,
+      buffer: packedBuffer(),
+    });
+    expect(await waitReply(5, "status")).toMatchObject({ ok: true });
+    // The older trial then fails terminally.
+    send(realm, {
+      kind: "commands",
+      id: 6,
+      generation,
+      intent: relay.intent,
+      interpolation: 1,
+      interpolationGeneration: 7,
+      buffer: packedBuffer(),
+    });
+    const refusal = await waitRefusal("decode", 6);
+    expect(refusal).toMatchObject({
+      interpolationGeneration: 7,
+      generation,
+      previousInterpolation: 0,
+    });
+    // The restore went to the published mode, never to the failed trial's.
+    expect(fixture.calls).toContain("setCpuInterpolation:0");
+    expect(fixture.calls.filter((x) => x === "setCpuInterpolation:1")).toHaveLength(1);
+  });
+
+  it("returns the raster to Nearest when a source is replaced, before the next source's first draw", async () => {
+    const fixture = makeGlue();
+    const { realm, port } = await bootReady(fixture);
+    const relay = await deliverFrame(realm, port, 2, 0, 1);
+    await armFrame(realm, relay, 3, 0);
+    send(realm, { kind: "settle", id: 4, frame: 0, intent: relay.intent });
+    expect(await waitReply(4, "status")).toMatchObject({ ok: true, published: 0 });
+    // Series A publishes Linear and draws with it.
+    send(realm, {
+      kind: "commands",
+      id: 5,
+      generation: 1,
+      intent: relay.intent,
+      interpolation: 1,
+      interpolationGeneration: 7,
+      buffer: packedBuffer(),
+    });
+    expect(await waitReply(5, "status")).toMatchObject({ ok: true });
+    expect(fixture.calls).toContain("setCpuInterpolation:1");
+    // Series B replaces A. The plan's state table starts a new source at
+    // Nearest, and the canvas binds once per spawn, so the replacement
+    // itself must return the persistent raster to Nearest.
+    const beforeStage = fixture.calls.length;
+    send(realm, { kind: "stage", id: 6, decode: 2, sourceKind: 0 });
+    expect(await waitReply(6, "status")).toMatchObject({ ok: true, generation: 2 });
+    expect(fixture.calls.lastIndexOf("setCpuInterpolation:0"))
+      .toBeGreaterThan(fixture.calls.lastIndexOf("setCpuInterpolation:1"));
+    // Series B's first draw runs after the reset, with no Linear call
+    // between the reset and it.
+    const relayB = await deliverFrame(realm, port, 7, 0, 2, { ...FACTS }, 2);
+    await armFrame(realm, relayB, 8, 0);
+    send(realm, { kind: "settle", id: 9, frame: 0, intent: relayB.intent });
+    expect(await waitReply(9, "status")).toMatchObject({ ok: true, published: 0 });
+    const firstPublishOfB = fixture.calls.findIndex(
+      (call, index) => index >= beforeStage && call.startsWith("publishCpu"),
+    );
+    expect(firstPublishOfB).toBeGreaterThan(fixture.calls.lastIndexOf("setCpuInterpolation:0"));
+  });
+
+  it("returns the raster to Nearest on release, so the next stage starts Nearest", async () => {
+    const fixture = makeGlue();
+    const { realm, port } = await bootReady(fixture);
+    const relay = await deliverFrame(realm, port, 2, 0, 1);
+    await armFrame(realm, relay, 3, 0);
+    send(realm, { kind: "settle", id: 4, frame: 0, intent: relay.intent });
+    expect(await waitReply(4, "status")).toMatchObject({ ok: true, published: 0 });
+    send(realm, {
+      kind: "commands",
+      id: 5,
+      generation: 1,
+      intent: relay.intent,
+      interpolation: 1,
+      interpolationGeneration: 7,
+      buffer: packedBuffer(),
+    });
+    expect(await waitReply(5, "status")).toMatchObject({ ok: true });
+    expect(fixture.calls).toContain("setCpuInterpolation:1");
+    send(realm, { kind: "release", id: 6, generation: 1 });
+    expect(await waitReply(6, "status")).toMatchObject({ ok: true, staged: false });
+    expect(fixture.calls.lastIndexOf("setCpuInterpolation:0"))
+      .toBeGreaterThan(fixture.calls.lastIndexOf("setCpuInterpolation:1"));
   });
 });

@@ -17,9 +17,7 @@ use ocelli_viewport::view::{CoordinateError, INDEX_TO_IMAGE_CENTRE, View};
 use crate::caps::Tier;
 use crate::colour::{ColourLut, ColourLutError, PresetId};
 use crate::extent::{css_from_device, device_extent};
-use crate::interpolation::{
-    Interpolation, InterpolationError, available, blend_display, blend_points,
-};
+use crate::interpolation::{Interpolation, InterpolationError, available, blend_points};
 
 // PS3.3 C.7.6.2.1.1 puts the integer index on the pixel centre. Image space
 // stores the corner, so the centre is `index + 0.5`. `INDEX_TO_IMAGE_CENTRE`
@@ -315,27 +313,47 @@ impl CpuRaster {
     /// Reserve colour scratch for one source grid.
     ///
     /// The draw does not call this. A source larger than the last reservation
-    /// is refused until the caller reserves it again. The linear display plane
-    /// grows only when the selected mode is linear, and only inside this call.
-    /// Nearest draws do not read that plane. A linear draw made after a nearest
-    /// reserve still returns [`RasterError::Extent`] until the caller reserves
-    /// again while linear is selected.
+    /// is refused until the caller reserves it again. This grows the colour
+    /// scratch in either mode, and under Linear the one display plane the
+    /// masked Stops monochrome draw reads, `pixels` floats: the coordinator ruling on
+    /// F-246 slice B removed the three-plane buffer the old plane path
+    /// reserved, and every other linear draw samples per corner through the
+    /// chain or the prepared colour scratch and reads no plane at all,
+    /// F-246. The remote RGB draw reserves through
+    /// [`Self::reserve_rgb_source`], which grows no plane.
     ///
     /// # Errors
     ///
     /// [`RasterError::Extent`] when the grid is empty or the count overflows.
     pub fn reserve_source(&mut self, columns: u32, rows: u32) -> Result<(), RasterError> {
-        let pixels = pixel_count([columns, rows])?;
-        if self.rgb_scratch.len() < pixels {
-            self.rgb_scratch = vec![Rgb::BLACK; pixels];
-            self.allocations = self.allocations.saturating_add(1);
-        }
+        self.reserve_rgb_source(columns, rows)?;
         if self.interpolation != Interpolation::Linear {
             return Ok(());
         }
-        let display_len = pixels.checked_mul(3).ok_or(RasterError::Extent)?;
-        if self.display_scratch.len() < display_len {
-            self.display_scratch = vec![0.0; display_len];
+        let pixels = pixel_count([columns, rows])?;
+        if self.display_scratch.len() < pixels {
+            self.display_scratch = vec![0.0; pixels];
+            self.allocations = self.allocations.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Reserve the colour scratch for one source grid without the display
+    /// plane, F-246.
+    ///
+    /// The remote RGB draw's reservation. Selecting Linear must not allocate
+    /// a display buffer, because the blended colour draw reads the prepared
+    /// colour scratch per corner and never fills a plane. The public
+    /// [`Self::reserve_source`] additionally grows the one display plane the
+    /// masked Stops draw reads.
+    ///
+    /// # Errors
+    ///
+    /// [`RasterError::Extent`] when the grid is empty or the count overflows.
+    pub fn reserve_rgb_source(&mut self, columns: u32, rows: u32) -> Result<(), RasterError> {
+        let pixels = pixel_count([columns, rows])?;
+        if self.rgb_scratch.len() < pixels {
+            self.rgb_scratch = vec![Rgb::BLACK; pixels];
             self.allocations = self.allocations.saturating_add(1);
         }
         Ok(())
@@ -479,8 +497,8 @@ impl CpuRaster {
     /// # Errors
     ///
     /// [`RasterError::Extent`] for an empty or overflowing grid, a target
-    /// outside the canvas or a settled target unequal to its extent, or source
-    /// scratch not reserved for the selected interpolation.
+    /// outside the canvas or a settled target unequal to its extent, or colour
+    /// scratch not reserved for the source.
     /// [`RasterError::OutputLength`] when `out` is not exactly four bytes per target pixel.
     /// [`RasterError::Stale`] when the settled generation is stale.
     /// [`RasterError::Length`] when `stored` is not three samples per source pixel.
@@ -498,11 +516,7 @@ impl CpuRaster {
         let gated = self.gate(target, quality, out)?;
         Self::accept_converted_source(stored, source)?;
         let pixels = pixel_count(source)?;
-        let display_len = pixels.checked_mul(3).ok_or(RasterError::Extent)?;
-        if self.rgb_scratch.len() < pixels
-            || (self.interpolation == Interpolation::Linear
-                && self.display_scratch.len() < display_len)
-        {
+        if self.rgb_scratch.len() < pixels {
             return Err(RasterError::Extent);
         }
         if let Some(done) = gated {
@@ -846,22 +860,28 @@ impl CpuRaster {
                 out,
             );
         }
-        self.fill_display(presentation, stored)?;
-        // F-247. The masked Grey linear path substitutes into the chain's
-        // own output space before the blend, so AC21's hand-computed edge
-        // addresses the substituted value through the preset table after
-        // the blend. The masked Stops path below never reads the masked
-        // floats and skips this substitution.
-        self.substitute_mask_display(stored.len());
+        // F-246. The corners are read per target pixel through the chain, the
+        // per-corner reading `display_at` already performs, so no full display
+        // plane is materialized and the draw needs no source reservation. The
+        // Grey mask substitution moved into that corner read: a masked texel
+        // contributes its own display byte in the chain's output space, the
+        // post-inversion P-value, so the preset table after the blend
+        // addresses the substituted value the way AC21's edge pins.
         let ramp = crate::colour::linear_byte_ramp(presentation.chain());
-        let count = stored.len();
         let mut y = 0_u32;
         while y < target[1] {
             let css_y = css_of(y, target[1], self.device[1], self.dpr)?;
             let mut x = 0_u32;
             while x < target[0] {
                 let css_x = css_of(x, target[0], self.device[0], self.dpr)?;
-                let rgba = match self.blended_display(source[0], 0, count, map, css_x, css_y)? {
+                let rgba = match self.blended_display_per_corner(
+                    presentation,
+                    stored,
+                    source,
+                    map,
+                    css_x,
+                    css_y,
+                )? {
                     None => OPAQUE_BLACK,
                     Some(display) => {
                         let table = match presentation.colormap() {
@@ -893,20 +913,89 @@ impl CpuRaster {
         out: &mut [u8],
     ) -> Result<(), RasterError> {
         let pixels = pixel_count(source)?;
-        self.fill_rgb_planes(pixels)?;
-        self.write_blended_planes(source, target, map, out)
+        if self.rgb_scratch.len() < pixels {
+            return Err(RasterError::Extent);
+        }
+        // F-246. The channels blend per corner straight from the prepared
+        // colour scratch. A masked texel substitutes its own final display
+        // RGB at blend time, so the mask value is never colormapped and
+        // never user-inverted.
+        let scratch = &self.rgb_scratch;
+        let mask = self.mask.as_ref();
+        let shutter = mask
+            .and_then(|mask| mask.shutter_display())
+            .map(crate::colour::mask_display_bytes);
+        let overlay = mask.map(|mask| crate::colour::mask_display_bytes(mask.overlay_display()));
+        let dpr = self.dpr;
+        let device = self.device;
+        let mut y = 0_u32;
+        while y < target[1] {
+            let css_y = css_of(y, target[1], device[1], dpr)?;
+            let mut x = 0_u32;
+            while x < target[0] {
+                let css_x = css_of(x, target[0], device[0], dpr)?;
+                let (sample_x, sample_y) = centre_sample(map, css_x, css_y);
+                let channel = |plane: usize, column: u32, row: u32| -> Option<f32> {
+                    let texel = pixel_index(column, row, source[0]).ok()?;
+                    let pixel = u32::try_from(texel).unwrap_or(u32::MAX);
+                    if let Some(hit) = mask.and_then(|mask| mask.hit(pixel)) {
+                        // A hit names a present mask, so both triples exist.
+                        let bytes = match hit {
+                            MaskHit::Shutter => shutter.unwrap_or(overlay.unwrap_or([0, 0, 0])),
+                            MaskHit::Overlay => overlay.unwrap_or([0, 0, 0]),
+                        };
+                        return Some(bytes.get(plane).map_or(0.0, |byte| f32::from(*byte)));
+                    }
+                    let rgb = scratch.get(texel).copied()?;
+                    Some(match plane {
+                        0 => rgb.r,
+                        1 => rgb.g,
+                        _ => rgb.b,
+                    })
+                };
+                let blended = |plane: usize| -> Result<Option<f32>, RasterError> {
+                    match blend_points(source[0], source[1], sample_x, sample_y, |column, row| {
+                        channel(plane, column, row)
+                    }) {
+                        Ok(value) => Ok(Some(value)),
+                        Err(InterpolationError::Outside) => Ok(None),
+                        Err(InterpolationError::Unavailable) => Err(RasterError::Unavailable),
+                    }
+                };
+                let red = blended(0)?;
+                let green = blended(1)?;
+                let blue = blended(2)?;
+                let rgba = match (red, green, blue) {
+                    (Some(r), Some(g), Some(b)) => rgba_from_rgb(Rgb { r, g, b }),
+                    _ => OPAQUE_BLACK,
+                };
+                write_pixel(out, pixel_index(x, y, target[0])?, rgba)?;
+                x = x.saturating_add(1);
+            }
+            y = y.saturating_add(1);
+        }
+        Ok(())
     }
 
     /// The masked Stops linear draw, F-247.
     ///
-    /// Visible texels are colormapped to RGB first, each masked texel's own
-    /// final display RGB is substituted in [`Self::fill_rgb_planes`], the
-    /// one substitution pass, then the channels blend, matching the colour
-    /// route's substitution order. The display floats the chain produced
+    /// Visible texels are colormapped to RGB first, then the channels
+    /// blend per corner through [`Self::write_color_linear`], the same
+    /// path the colour route uses, matching the colour route's
+    /// substitution order. The display floats the chain produced
     /// are read for the visible texels only, so [`Self::fill_display`]'s
     /// own mask substitution does not run here, and the pipeline's own
     /// rounding is the only rounding an image texel keeps. The preset table
     /// runs once per visible texel and never on a mask value.
+    ///
+    /// The draw reads one display plane, the `pixels` floats
+    /// [`Self::fill_display`] fills. Where the plane-based tail this
+    /// function replaced refused [`RasterError::Extent`] until `3 * pixels`
+    /// display floats were reserved, this draw needs `pixels`, so it now
+    /// draws where the old tail refused with one to three pixel counts of
+    /// display scratch. The drawn pixels are the ones the old tail would
+    /// have drawn, so the pixels are unchanged and only the `Extent` refusal
+    /// is narrower.
     fn write_mono_linear_colour_domain(
         &mut self,
         presentation: &Presentation,
@@ -930,10 +1019,10 @@ impl CpuRaster {
             let scratch = &mut self.rgb_scratch;
             for (index, slot) in scratch.iter_mut().take(pixels).enumerate() {
                 let pixel = u32::try_from(index).unwrap_or(u32::MAX);
-                // The masked texel's RGB comes from `fill_rgb_planes`' one
-                // substitution, so the stale scratch byte it leaves here is
-                // never read and the preset table never runs on a mask
-                // value.
+                // The masked texel's RGB is substituted at blend time in
+                // [`Self::write_color_linear`], so the stale scratch byte
+                // left here is never read and the preset table never runs
+                // on a mask value.
                 if mask.and_then(|mask| mask.hit(pixel)).is_some() {
                     continue;
                 }
@@ -948,49 +1037,12 @@ impl CpuRaster {
                 *slot = rgb;
             }
         }
-        self.fill_rgb_planes(pixels)?;
-        self.write_blended_planes(source, target, map, out)
-    }
-
-    /// The three-plane channel blend both linear colour draws share.
-    ///
-    /// The planes are the per-corner final display values, already
-    /// post-palette or post-substitution, so the blend happens in the
-    /// colour domain and the byte sink is the only clip.
-    fn write_blended_planes(
-        &self,
-        source: [u32; 2],
-        target: [u32; 2],
-        map: &Transform<Canvas, Index>,
-        out: &mut [u8],
-    ) -> Result<(), RasterError> {
-        let pixels = pixel_count(source)?;
-        let mut y = 0_u32;
-        while y < target[1] {
-            let css_y = css_of(y, target[1], self.device[1], self.dpr)?;
-            let mut x = 0_u32;
-            while x < target[0] {
-                let css_x = css_of(x, target[0], self.device[0], self.dpr)?;
-                let red = self.blended_display(source[0], 0, pixels, map, css_x, css_y)?;
-                let green = self.blended_display(source[0], pixels, pixels, map, css_x, css_y)?;
-                let blue = self.blended_display(
-                    source[0],
-                    pixels.saturating_mul(2),
-                    pixels,
-                    map,
-                    css_x,
-                    css_y,
-                )?;
-                let rgba = match (red, green, blue) {
-                    (Some(r), Some(g), Some(b)) => rgba_from_rgb(Rgb { r, g, b }),
-                    _ => OPAQUE_BLACK,
-                };
-                write_pixel(out, pixel_index(x, y, target[0])?, rgba)?;
-                x = x.saturating_add(1);
-            }
-            y = y.saturating_add(1);
-        }
-        Ok(())
+        // The same per-corner colour blend the RGB route uses. A masked
+        // texel substitutes its own final display RGB inside
+        // [`Self::write_color_linear`], so the substitution the plane path
+        // performed in `fill_rgb_planes` happens at blend time here, and
+        // the second and third display planes are never needed.
+        self.write_color_linear(source, target, map, out)
     }
 
     fn display_linear(
@@ -1019,6 +1071,51 @@ impl CpuRaster {
         }
     }
 
+    /// One target pixel's blended Grey display value, sampled per corner.
+    ///
+    /// F-246's remote monochrome path. The four corner values are the chain's
+    /// own display floats read through [`display_of`] at blend time, the same
+    /// per-corner reading [`Self::display_linear`] performs, so no full
+    /// display plane is materialized. A masked Grey texel substitutes its own
+    /// mask display byte in the chain's output space, the post-inversion
+    /// P-value the plane-based draw used to write before its blend, so the
+    /// mask value never passes through the preset table. The weights and
+    /// their evaluation order are [`blend_points`]' alone.
+    fn blended_display_per_corner(
+        &self,
+        presentation: &Presentation,
+        stored: &[Stored],
+        source: [u32; 2],
+        map: &Transform<Canvas, Index>,
+        css_x: f64,
+        css_y: f64,
+    ) -> Result<Option<f32>, RasterError> {
+        let (x, y) = centre_sample(map, css_x, css_y);
+        let mask = self.mask.as_ref();
+        let shutter = mask
+            .and_then(|mask| mask.shutter_display())
+            .map(crate::colour::mask_display_bytes);
+        let overlay = mask.map(|mask| crate::colour::mask_display_bytes(mask.overlay_display()));
+        let blended = blend_points(source[0], source[1], x, y, |column, row| {
+            let texel = pixel_index(column, row, source[0]).ok()?;
+            let pixel = u32::try_from(texel).unwrap_or(u32::MAX);
+            if let Some(hit) = mask.and_then(|mask| mask.hit(pixel)) {
+                // A hit names a present mask, so both byte triples exist.
+                let bytes = match hit {
+                    MaskHit::Shutter => shutter.unwrap_or(overlay.unwrap_or([0, 0, 0])),
+                    MaskHit::Overlay => overlay.unwrap_or([0, 0, 0]),
+                };
+                return Some(f32::from(bytes[0]));
+            }
+            display_of(presentation, stored, texel).ok()
+        });
+        match blended {
+            Ok(value) => Ok(Some(value)),
+            Err(InterpolationError::Outside) => Ok(None),
+            Err(InterpolationError::Unavailable) => Err(RasterError::Unavailable),
+        }
+    }
+
     fn fill_display(
         &mut self,
         presentation: &Presentation,
@@ -1035,118 +1132,6 @@ impl CpuRaster {
             *slot = chain.apply(sample).0;
         }
         Ok(())
-    }
-
-    /// The masked Grey linear path's substitution, F-247.
-    ///
-    /// A masked texel's display value substitutes into the chain's own
-    /// output space, the post-inversion P-values, before the blend. Its
-    /// image value never enters the blend, so nothing leaks, and the preset
-    /// table after the blend addresses the substituted value the way
-    /// AC21's hand-computed edge pins. The mask answers with
-    /// `MaskHit`, the one decision, and the two byte triples resolve once.
-    /// A `LinearRgb` display value rides a colour frame and no builder
-    /// emits one for a monochrome frame, so the single blend channel takes
-    /// the red channel of the resolved triple.
-    fn substitute_mask_display(&mut self, pixels: usize) {
-        let Some(mask) = self.mask.as_ref() else {
-            return;
-        };
-        let shutter = mask
-            .shutter_display()
-            .map(crate::colour::mask_display_bytes);
-        let overlay = crate::colour::mask_display_bytes(mask.overlay_display());
-        for (index, slot) in self.display_scratch.iter_mut().take(pixels).enumerate() {
-            let pixel = u32::try_from(index).unwrap_or(u32::MAX);
-            let Some(hit) = mask.hit(pixel) else {
-                continue;
-            };
-            let bytes = match hit {
-                MaskHit::Shutter => shutter.unwrap_or(overlay),
-                MaskHit::Overlay => overlay,
-            };
-            *slot = f32::from(bytes[0]);
-        }
-    }
-
-    fn fill_rgb_planes(&mut self, pixels: usize) -> Result<(), RasterError> {
-        let needed = pixels.checked_mul(3).ok_or(RasterError::Extent)?;
-        if self.display_scratch.len() < needed {
-            return Err(RasterError::Extent);
-        }
-        // F-247. A masked texel substitutes its own final display RGB in
-        // the post-palette domain before the channel blend, so its image
-        // value never enters the blend and the palette never tints it. The
-        // mask answers with `MaskHit`, the one decision, and the two byte
-        // triples resolve once.
-        let mask = self.mask.as_ref();
-        let shutter = mask
-            .and_then(|mask| mask.shutter_display())
-            .map(crate::colour::mask_display_bytes);
-        let overlay = mask.map(|mask| crate::colour::mask_display_bytes(mask.overlay_display()));
-        for index in 0..pixels {
-            let pixel = u32::try_from(index).unwrap_or(u32::MAX);
-            let rgb = match mask.and_then(|mask| mask.hit(pixel)) {
-                Some(MaskHit::Shutter) => {
-                    let bytes = shutter.unwrap_or([0, 0, 0]);
-                    Rgb {
-                        r: f32::from(bytes[0]),
-                        g: f32::from(bytes[1]),
-                        b: f32::from(bytes[2]),
-                    }
-                }
-                Some(MaskHit::Overlay) => {
-                    let bytes = overlay.unwrap_or([0, 0, 0]);
-                    Rgb {
-                        r: f32::from(bytes[0]),
-                        g: f32::from(bytes[1]),
-                        b: f32::from(bytes[2]),
-                    }
-                }
-                None => self
-                    .rgb_scratch
-                    .get(index)
-                    .copied()
-                    .ok_or(RasterError::Length)?,
-            };
-            let Some(red) = self.display_scratch.get_mut(index) else {
-                return Err(RasterError::Length);
-            };
-            *red = rgb.r;
-            let green_at = index.saturating_add(pixels);
-            let Some(green) = self.display_scratch.get_mut(green_at) else {
-                return Err(RasterError::Length);
-            };
-            *green = rgb.g;
-            let blue_at = index.saturating_add(pixels.saturating_mul(2));
-            let Some(blue) = self.display_scratch.get_mut(blue_at) else {
-                return Err(RasterError::Length);
-            };
-            *blue = rgb.b;
-        }
-        Ok(())
-    }
-
-    fn blended_display(
-        &self,
-        width: u32,
-        offset: usize,
-        count: usize,
-        map: &Transform<Canvas, Index>,
-        css_x: f64,
-        css_y: f64,
-    ) -> Result<Option<f32>, RasterError> {
-        let end = offset.checked_add(count).ok_or(RasterError::Length)?;
-        let samples = self
-            .display_scratch
-            .get(offset..end)
-            .ok_or(RasterError::Length)?;
-        let (x, y) = centre_sample(map, css_x, css_y);
-        match blend_display(width, samples, x, y, Interpolation::Linear) {
-            Ok(value) => Ok(Some(value)),
-            Err(InterpolationError::Outside) => Ok(None),
-            Err(InterpolationError::Unavailable) => Err(RasterError::Unavailable),
-        }
     }
 
     fn shade(
@@ -1486,7 +1471,12 @@ fn rgb_bytes(rgb: Rgb) -> [u8; 3] {
 /// is the value stage 4 reads, so a 12-bit sample of 4095 is accepted as 255
 /// and an unscaled 4095 is refused. A palette was checked when it was
 /// accepted, and its stored value is an index rather than a sample.
-fn stored_colour_is_a_display_byte(transform: &ColorTransform, stored: &[Stored]) -> bool {
+///
+/// Public so the folder viewer's display draw runs the same admission the
+/// source-size colour draw runs, beside [`byte_from_channel`], the one byte
+/// sink both paths share.
+#[must_use]
+pub fn stored_colour_is_a_display_byte(transform: &ColorTransform, stored: &[Stored]) -> bool {
     if transform.palette().is_some() {
         return true;
     }
@@ -1523,7 +1513,16 @@ fn css_of(pixel: u32, target: u32, device: u32, dpr: f64) -> Result<f64, RasterE
     css_from_device(device_center, dpr).map_err(|_| RasterError::Canvas)
 }
 
-pub(crate) fn texel_of(image: f64, limit: u32) -> Option<u32> {
+/// The texel one corner-origin image coordinate reads, F-194.
+///
+/// `image` is a corner-origin coordinate: `0` is the left (or top) edge of
+/// texel `0`, not its centre. The answer is the texel whose extent contains
+/// the coordinate, so a coordinate at or past `limit` reads nothing. A
+/// negative or non-finite coordinate reads nothing too. The stack sampler
+/// and the Nearest display provider both select their texel through this
+/// one rule, so the corner-origin floor exists once.
+#[must_use]
+pub fn texel_of(image: f64, limit: u32) -> Option<u32> {
     if !image.is_finite() || image < 0.0 {
         return None;
     }
@@ -1591,7 +1590,11 @@ fn write_pixel(out: &mut [u8], index: usize, rgba: [u8; 4]) -> Result<(), Raster
 /// is exactly representable and lies in 0 through 255. The shared exact-integer
 /// reader and checked conversion therefore preserve that integer unchanged.
 /// This final store does not change the separate monochrome table address.
-fn byte_from_channel(value: f32) -> u8 {
+///
+/// F-246 slice A exposes it as the one colour display quantizer, so the
+/// display provider quantizes a blended channel through the same rule the
+/// band sink uses and never re-derives a rounding rule.
+pub fn byte_from_channel(value: f32) -> u8 {
     if !value.is_finite() || value <= 0.0 {
         return 0;
     }

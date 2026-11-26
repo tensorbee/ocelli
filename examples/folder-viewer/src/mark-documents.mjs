@@ -451,12 +451,12 @@ export function markToGroup(mark, image) {
   }
   const angle = cobbNumber(mark);
   if (mark.type === "cobb" && angle !== null) {
-    // dcmjs's Cobb writer, 22070 to 22088: the angle in degrees with the
-    // UCUM deg unit. The CodingSchemeVersion 1.4 the reference writes
-    // rides the MeasurementUnitsCodeSequence version, a field the
-    // content tree's NUM item does not carry and `sr.ts` is outside this
-    // write set, so it is a named gap and P1-AC8 stays open.
-    children.push({ relationship: "CONTAINS", valueType: "NUM", concept: COBB_ANGLE, number: angle, unit: "deg", unitMeaning: "°", children: [] });
+    // dcmjs 0.52.2's Cobb writer, `CobbAngle$1` at 22147 to 22188 of
+    // `build/dcmjs.es.js`, the version at 22180: the angle in degrees with the
+    // UCUM deg unit and the CodingSchemeVersion 1.4 the reference writes
+    // on the Measurement Units Code Sequence item. The version rides the
+    // NUM item's optional `unitVersion`, so no other mark's output changes.
+    children.push({ relationship: "CONTAINS", valueType: "NUM", concept: COBB_ANGLE, number: angle, unit: "deg", unitMeaning: "°", unitVersion: "1.4", children: [] });
   }
   if (mark.type === "text" || mark.type === "arrow") {
     children.push({ relationship: "CONTAINS", valueType: "TEXT", concept: COMMENT, text: String(mark.text || ""), children: [] });

@@ -50,6 +50,7 @@ something about the deep set.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import subprocess
@@ -260,6 +261,16 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
         box.write("crates/ocelli-wasm/pkg-decode/ocelli_wasm.d.ts", bindings)
         box.write("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm",
                   b"\x00" * 1000)
+        # AC11. The decode gate applies a gzip ceiling beside the raw one,
+        # so a healthy control's record carries a measured gzip figure at
+        # the recorded level, the way the mpeg2 record below is measured
+        # for the planted module rather than copied from the tree.
+        box.write("ci/wasm-decode-size.json", json.dumps({
+            "bytes": 1000,
+            "tolerance": 0.05,
+            "gzip_bytes": len(gzip.compress(b"\x00" * 1000, pins.GZIP_LEVEL)),
+            "gzip_level": pins.GZIP_LEVEL,
+        }) + "\n")
         # F-241. The video module is checked by the same run, so a healthy
         # control carries it too, under its own recorded ceiling with the
         # bridge exports.
@@ -301,6 +312,32 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
                   "export function ocelli_version() {\n}\n")
         box.write("ci/wasm-volume-size.json",
                   '{"bytes": 1000, "tolerance": 0.05}\n')
+    elif key == ("python3 scripts/pin_and_size_check.py "
+                 "--accept-decode-size --cause a probe cause"):
+        # AC11. The accept path's control is a LEGITIMATE accept: the
+        # planted module's raw bytes no longer equal the recorded ones,
+        # so staleness is what makes this accept legitimate and it
+        # writes its record. The decode-noop probe rewrites the same
+        # record to certify the planted module in full, and the same
+        # command then refuses as a no-op. The path scan before the
+        # write needs the render and decode packs, so both are planted
+        # here and no more.
+        box.write("crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm", b"\x00" * 1000)
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            box.write(f"crates/ocelli-wasm/pkg/{name}",
+                      (box.path / name).read_bytes())
+        import pin_and_size_check as pins
+        bindings = "".join(
+            f"export function {name}(): void;\n" for name in pins.DECODE_EXPORTS)
+        box.write("crates/ocelli-wasm/pkg-decode/ocelli_wasm.d.ts", bindings)
+        box.write("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm",
+                  b"\x00" * 1000)
+        box.write("ci/wasm-decode-size.json", json.dumps({
+            "bytes": 2000,
+            "tolerance": 0.05,
+            "gzip_bytes": len(gzip.compress(b"\x00" * 1000, pins.GZIP_LEVEL)),
+            "gzip_level": pins.GZIP_LEVEL,
+        }) + "\n")
     elif key == "python3 scripts/corpus_check.py":
         # A healthy corpus is present and matches. The real one is not in git
         # and is absent in CI, so the control builds the smallest one that is.

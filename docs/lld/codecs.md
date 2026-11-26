@@ -1191,22 +1191,54 @@ against the same primary sources and freshly worked arithmetic.
 
 ### Editions read
 
-Both in-force editions are payment-only at ITU, so the verification is against
-the freely served superseded editions, and the page numbers are those editions'.
-The clause numbers, which are the load-bearing part for AC14, are quoted with
-them.
+Both in-force editions are payment-only at ITU, so the verification began
+against the freely served superseded editions, and the page numbers are those
+editions'. The clause numbers, which are the load-bearing part for AC14, are
+quoted with them.
 
 | Source | Edition read | In force | URL read |
 |--------|-------------|----------|----------|
 | ITU-T H.262 | 02/2000, superseded | 02/2012 with Amd.1 (2013), payment-only | `https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.262-200002-S!!PDF-E&type=items` |
+| ITU-T H.262 | 02/2012, Amd.4 prepublished text, which carries the full consolidated third edition | 02/2012 with Amd.1 (2013), payment-only | `https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.262-201202-T!Amd4!PDF-E&type=items` |
 | ITU-T H.222.0 | 08/2023, v9, superseded | 04/25, payment-only | `https://www.itu.int/rec/dologin_pub.asp?lang=e&id=T-REC-H.222.0-202308-S!!PDF-E&type=items` |
 
-Both PDFs were downloaded 2026-11-19 and read with `pdftotext`. No implementation
+Both superseded PDFs were downloaded 2026-11-19 and read with `pdftotext`, and
+the H.262 Amd.4 (02/2012) prepublished PDF, which is served free and carries
+the consolidated in-force third edition text, was read on 2026-11-24 by
+F-242 AC14's independent reviewer, `.claude/reviews/F-242-AC14-review.md`.
+No implementation
 source was opened, and libmpeg2 and FFmpeg's decoder source stay read-blocked per
-`docs/SOURCE-POLICY.md`. Whether the 02/2012 H.262 edition renumbers anything the
-clauses below rely on is an open AC14 item for whoever obtains that PDF. In
-H.262 (02/2000) the printed page is the PDF page minus 13, in H.222.0 (08/2023)
-it is the PDF page minus 22.
+`docs/SOURCE-POLICY.md`. That review closed the 02/2012 reconciliation: no
+clause, table or figure the clauses below rely on is renumbered between the
+two H.262 editions. The content differences that touch what this decoder
+reads are five, and every verdict below stands against 02/2000 with the
+02/2012 text now checked beside it:
+
+1. Annex A. 02/2000 has the saturated integer IDCT and requirements 1 to 5,
+   requirement 2 being conformance to IEEE Std 1180-1990. 02/2012 keeps the
+   real-number and integer-number IDCT definitions, drops the saturated form
+   and requirements 1 to 5, and requires instead that the IDCT conform to
+   all requirements specified in ISO/IEC 23002-1 and its Annexes A and B.
+   Nobody on the project has read that payment-only ISO standard, so
+   conformance to it is open evidence, recorded in the IDCT section below.
+2. Table 8-3 names `0010` HighP, which 02/2000 reserved. Tables 8-8, 8-11
+   and 8-12 gain a HighP column.
+3. Tables 6-7, 6-8 and 6-9 gain code points and revised informative names,
+   Table 6-9 value 1 is now 0.2126, 0.7152, 0.0722, and value 8 is now
+   YCgCo, which 02/2000 reserved. The Y, Cb, Cr formulae gain a clamp to 0
+   to 255. The 6.3.6 sentence that an absent sequence display extension
+   leaves the matrix "implicitly defined by the application" is unchanged.
+4. The picture header loop payload is now `content_description_data()`, 8
+   bits per round with every ninth bit 1, where 02/2000 had
+   `extra_information_picture`. The bit layout is unchanged.
+5. The 7.6.3.1 sentence that the [low:high] restriction does not apply to
+   the scaled dual-prime vectors is present in both editions.
+
+The printed page numbers below are 02/2000 pages and do not hold in 02/2012.
+The one in-force component still unread is H.262 Amd.1 (03/2013), and the
+in-force H.222.0 (04/2025) was not read either, both payment-only at ITU. In
+H.262 (02/2000) the printed page is the PDF page minus 13, in H.222.0
+(08/2023) it is the PDF page minus 22.
 
 ### Clause numbering, the plan's recall against H.262 (02/2000)
 
@@ -2338,12 +2370,23 @@ Annex A is normative. The mathematical real-number IDCT is
 u and v, with C = 1/sqrt(2) at index 0 and 1 otherwise. At N = 8 the whole scale
 is one quarter, and the transform is separable. The integer form rounds to
 nearest with halves away from zero and no clamping, and the saturated form
-clamps to [-256, 255]. A decoder's `f[y][x]` may be any approximation that
-meets four requirements: output always within [-256, 255], conformance to
-IEEE Std 1180-1990, the bounded-input rule (when all rounded outputs sit in
+clamps to [-256, 255]. In H.262 (02/2000), the edition the statistics below
+come from, a decoder's `f[y][x]` may be any approximation that meets four
+requirements: output always within [-256, 255], conformance to IEEE Std
+1180-1990, the bounded-input rule (when all rounded outputs sit in
 [-384, 383], outputs above 256 become 255, below -257 become -256, and inside
 [-257, 256] the error against the saturated form stays at most 2), and the
-4096-block DC test with peak error at most 1.
+4096-block DC test with peak error at most 1. The statistics are those of
+H.262 (02/2000) Annex A, the IEEE 1180 accuracy test, and AC5 is met against
+that edition. The in-force H.262 (02/2012) edition keeps the real-number and
+integer IDCT definitions, drops the saturated form, and replaces Annex A's
+requirements by a reference to ISO/IEC 23002-1 and its Annexes A and B,
+which is a payment-only standard nobody on the project has read, so
+conformance to ISO/IEC 23002-1 is open evidence for that reason, never a
+pass. The dropped
+saturation cannot change a pixel, because 7.6.8 clamps `p + f` to 0 to 255
+with `p` in 0 to 255, so any `f` above 255 or below -256 lands on the same
+bound either way.
 
 The operator decision in the plan, an `f64` separable IDCT written from this
 definition and rounded once, rounds each output value once after both one-dimensional
@@ -2364,26 +2407,33 @@ are helper-only, never post-reconstruction decoder blocks.
 | DC only, F(0,0) = 2047 and -2048, raw transform-helper inputs within the reconstructed coefficient range, before mismatch control | 2047/8 = 255.875, rounds to 256, saturates to 255. -2048/8 = -256, stays -256 | Leaving the rounded 256 unsaturated, an output range of [-255, 255] |
 | Annex A requirement 4 | The 4096 blocks, DC = i - 2048 for i in 0..4096 and F[7][7] = 1 on even DC, peak error at most 1 against the saturated form | A peak-error limit quoted from IEEE 1180's statistics rather than this block set |
 
-### The IEEE 1180 statistics, Annex A requirement 2, S49 slice C
+### The IEEE 1180 statistics, H.262 (02/2000) Annex A requirement 2, S49 slice C
 
-Requirement 2 incorporates IEEE Std 1180-1990 by name, and the statistics
-below are that standard's own conformance test, measured by
-`tests/mpeg2_idct.rs`'s `the_ieee_1180_statistics_meet_their_limits` and
-recorded here beside their limits. The six conditions are the three
-pseudo-random input ranges of 10,000 blocks each that IEEE 1180 names, (L, H)
-of (-256, 255), (-5, 5) and (-300, 300), and each range's negated form, the
-six-pass shape the standard's public-domain test harness completes. The
-blocks come from IEEE 1180's deterministic generator, `x(n) = x(n-1) *
-1103515245 + 12345` over 32-bit wrapping arithmetic seeded at 1, the bits
-under the mask `0x7ffffffe` divided by `2^31 - 1`, scaled by the range width
-and truncated, one integer uniform over the range. Each generated pixel block
+The statistics come from H.262 (02/2000), whose requirement 2 incorporates
+IEEE Std 1180-1990 by name. The in-force H.262 (02/2012) edition keeps the
+IDCT definition and replaces Annex A's requirements by a reference to
+ISO/IEC 23002-1 and its Annexes A and B, which is a payment-only standard
+nobody on the project has read, so conformance to ISO/IEC 23002-1 is open
+evidence for that reason, never a pass, as the IDCT section above records.
+The limits and the measured values stand unchanged. The statistics are
+IEEE 1180's own conformance test, measured by `tests/mpeg2_idct.rs`'s
+`the_ieee_1180_statistics_meet_their_limits` and recorded here beside
+their limits. The six conditions are the three pseudo-random input ranges
+of 10,000 blocks each that IEEE 1180 names, (L, H) of (-256, 255), (-5, 5)
+and (-300, 300), and each range's negated form, the six-pass shape the
+standard's public-domain test harness completes. The blocks come from IEEE
+1180's deterministic generator, `x(n) = x(n-1) * 1103515245 + 12345` over
+32-bit wrapping arithmetic seeded at 1, the bits under the mask
+`0x7ffffffe` divided by `2^31 - 1`, scaled by the range width and
+truncated, one integer uniform over the range. Each generated pixel block
 passes through a separable orthogonal FDCT in double precision whose
 coefficients are rounded to integers and clipped to 7.4.3's
 reconstructed-coefficient range of -2048 through 2047, and those clipped
-coefficients feed both the implementation under test and a double-precision
-reference IDCT whose outputs are rounded and clipped to requirement 1's -256
-through 255. The all-zero input case runs once, one input that every
-condition shares, and the test asserts all 64 of its outputs are 0.
+coefficients feed both the implementation under test and a
+double-precision reference IDCT whose outputs are rounded and clipped to
+requirement 1's -256 through 255. The all-zero input case runs once, one
+input that every condition shares, and the test asserts all 64 of its
+outputs are 0.
 
 | Condition | Peak error, limit 1 | Peak mean square error, limit 0.06 | Overall mean square error, limit 0.02 | Peak mean error, limit 0.015 | Overall mean error, limit 0.0015 |
 |---|---|---|---|---|---|
@@ -2681,12 +2731,18 @@ intra_dc_precision 8, 9 or 10 bits, and the restricted slice structure of
 4:2:0, with at most two macroblocks in each horizontal row exceeding it.
 
 The level constraints, Table 8-8 printed p. 112, for frame pictures:
-f_code[0][0] and f_code[1][0] in 1 to 8 at Main and 1 to 9 at High, and
-f_code[0][1] and f_code[1][1] in 1 to 5 at both, with the vertical vector
-range -128 to 127.5. For field pictures the vertical f_codes are 1 to 4 at
-both and the vertical vector range -64 to 63.5. frame_rate_code is 1 to 5 at
-Main and 1 to 8 at High. For Simple profile bitstreams without B-pictures the
-backward f_codes shall be 15.
+f_code[0][0] and f_code[1][0] in 1 to 7 at Low, 1 to 8 at Main and 1 to 9 at
+High-1440 and High, and f_code[0][1] and f_code[1][1] in 1 to 4 at Low and
+1 to 5 at Main, High-1440 and High, with the vertical vector range of
+7.6.3.1 and Table 7-8, -64 to 63.5 at Low and -128 to 127.5 at Main,
+High-1440 and High. For field pictures the vertical f_codes are 1 to 3 at
+Low and 1 to 4 at Main, High-1440 and High, and the vertical vector range
+-32 to 31.5 at Low and -64 to 63.5 at Main, High-1440 and High.
+frame_rate_code is 1 to 5 at Main and 1 to 8 at High. For Simple profile
+bitstreams without B-pictures the backward f_codes shall be 15. The four
+levels' f_code bounds are the transcription of H.262 (02/2012) Table 8-8
+that `.claude/reviews/F-242-AC14-review.md` checked against the standard's
+text.
 
 Table 8-11, printed p. 114, bounds the sampling density: at Main level 720
 samples per line, 576 lines per frame and 30 frames per second, and at High
@@ -3329,11 +3385,14 @@ Annex A does not define one IDCT.
 
 The clause numbers above are verified against H.262 (02/2000) and H.222.0
 (08/2023). The plan's remaining AC14 items are the PS3.5, PS3.6 and PS3.3
-transcriptions, which F-241's plan already transcribes, and a page-number
-re-check against the in-force 02/2012 and 04/25 editions if they are obtained.
-The 02/2012 H.262 edition stays unreachable without an ITU account, so the
-edition reconciliation for every clause and table this section transcribes,
-the groundwork's and this slice's alike, remains open and is recorded in the
-editions table above. The fixture values above are commitments the
-implementation's tests must assert, not measurements, and none of them has been
-run anywhere.
+transcriptions, which F-241's plan already transcribes. The 02/2012 edition
+reconciliation is closed, not open: F-242 AC14's independent reviewer read
+the Amd.4 (02/2012) prepublished PDF, which carries the consolidated
+in-force third edition text, found no cited clause, table or figure
+renumbered, and recorded the five content differences in the editions table
+above. Not read, all payment-only or otherwise unobtained: H.262 Amd.1
+(03/2013), the in-force H.222.0 (04/2025), ISO/IEC 23002-1 and IEEE Std
+1180-1990. A page-number re-check against the in-force 04/2025 H.222.0
+edition, if it is obtained, stays owed. The fixture values above are
+commitments the implementation's tests must assert, not measurements, and
+none of them has been run anywhere.

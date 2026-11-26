@@ -181,6 +181,21 @@ changes no tolerance or feature policy. Independent arithmetic review is
 required before implementing either affected fixture. No native sampling,
 browser acceptance or deferred performance observation is claimed here.
 
+## Coordinator fixture correction, 2026-11-24, slice A review pass 1
+
+AC12's invert control does not discriminate. LINEAR_EXACT centre 64 width
+255 maps stored 0 to 63.5 in exact arithmetic, but `LutChain::apply`'s
+binary32 operation order, (0 - 64) / 255 + 0.5 then times 255, gives
+63.499996. Legacy Nearest then draws floor(63.999996) = 63 and inverts to
+192, which is also what Linear draws, so the row cannot tell the two orders
+apart. The control is replaced by stored 100 at LINEAR_EXACT centre 100
+width 255 (PS3.3 C.11.2.1.3.2): (100 - 100) / 255 + 0.5 = 0.5 and 0.5 * 255
+= 127.5, both exact in binary32. Legacy Nearest rounds 127.5 to the byte 128
+and inverts to 127. Linear inverts the float to 127.5 and rounds once to
+128. The mask sub-row of AC12, 160 against 159, is unchanged, and so is the
+identity fixture and F-247's AC21, which uses only the identity case. This
+correction changes no tolerance or feature policy.
+
 ## Normative source, transcribed
 
 `docs/hld/05-rendering.md`, section 7:

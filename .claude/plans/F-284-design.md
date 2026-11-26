@@ -1198,3 +1198,87 @@ the sculptor follows its rule where the review found the plan short of it.
 - **Baseline (P4-S1).** The structural baseline is the group with the same
   tracking UID in the record list the view was last derived from, moved on
   every put, batch put, remove, refresh, undo, redo and folder reset.
+
+## Lead rulings for implementation slice A2, 2026-11-25
+
+- **The every-selection-skipped no-op is tested through a seam, not a
+  ring.** None of the five hand-computed rings in the Tests fixture row
+  leaves two selections unmerged, so a stubbed signed area alone cannot
+  reach the branch. The push exposes an internal seam in `sculpt.ts` that
+  takes the selections directly, not exported from `packages/core/src/index.ts`,
+  and the test drives two selections whose results both have negative signed
+  area through it and asserts the ring is unchanged. No new ring is derived.
+- **The fixture row is the only source of expected values.** Where a
+  computed value disagrees with the row, the case records the disagreement
+  and stops. The implementer never derives a replacement ring or arc.
+- **The reference is read for the walk.** The push follows
+  `SculptorTool.js` at the lines Scope 2 cites, read from the oracle's
+  pinned `@cornerstonejs/tools` 5.8.2 under `tools/oracle/node_modules`
+  (MIT, in bounds), with this plan's departures applied.
+
+## Lead rulings for the eraser, slice A2a review pass 1, 2026-11-25
+
+Cornerstone 5.8.2 is the floor, so where Scope 1 reads narrower than the
+reference the reference wins, and where the reference and the drawn
+geometry disagree the drawn geometry wins.
+
+- **Ellipse.** Near is the analytic distance from the click to the drawn
+  outline, the closest point on the ellipse, within the eraser radius. The
+  gap along the ray from the centre is not that distance and is refused.
+- **Circle.** The circle takes the ellipse rule with its drawn semi-axes in
+  client px, so a circle drawn as an ellipse before the reply lands, or under
+  a display aspect that differs from the spacing ratio, is judged by what is
+  drawn.
+- **Height.** Near is measured to the three drawn bracket segments the page
+  draws, not to the undrawn segment between the two points.
+- **ETDRS.** Near is within the eraser radius of any drawn ring or spoke, or
+  within 10 px of the grid's centre, the reference's rule.
+- **Text.** Near is the anchor or inside the label's drawn bounding box,
+  which the page measures and passes in, because `packages/core` cannot
+  measure text.
+
+## Lead rulings for the sculptor push, slice A2b review pass 1, 2026-11-25
+
+- **The wrap crossing keeps the reference's index.** A crossing found at the
+  ring's wrap records `index: i`, as `SculptorTool.js` does, not `i % length`.
+  This plan states no departure there, and the reviewer measured the modulo
+  form changing 378 of 200 000 star-ring pushes into different rings.
+- **Containment counts the closing edge, a stated departure.** The reference's
+  `containsPoint(..., {closed: true})` never tests the closing edge, so it
+  calls the Tests row's third ring's press external and pushes over the far
+  side. This plan counts the closing edge, which is the correct containment
+  of a closed ring and the reading the third fixture case requires. It is a
+  departure because it is measurably better: the reference's answer moves
+  the boundary away from the cursor on a press inside the region.
+- **Equality follows the reference.** Angle and point equality use the
+  reference's `isEqual` tolerance of 1e-5, not exact equality.
+- **The minSpacing drop's closing pair follows the reference.** Whether the
+  last point is compared with the first is whatever `SculptorTool.js` does,
+  read from the pinned 5.8.2 source and stated in the comment.
+- **`sculptPush` is public surface in this slice.** It is exported from
+  `packages/core/src/index.ts`, entered in `index.test.ts`'s census and
+  documented in `docs/lld/public-api.md`, as `markNearGeometry` was. Its
+  internal seams stay out of `index.ts`.
+
+## Lead rulings for the sculptor push, slice A2b review pass 2, 2026-11-25
+
+- **Correction to pass 1's equality ruling.** The reference's only `isEqual`
+  call compares a point length with zero (`SculptorTool.js:217`), so point
+  equality uses 1e-5 as the reference does. The reference compares the entry
+  and exit angles exactly. This plan departs there: entry and exit angles
+  whose gap, measured modulo 2 pi so a gap wrapping across 0 and 2 pi
+  counts, is at most 1e-5 rad are equal and the push is a no-op. The
+  departure is measurably better: under exact equality, moving one vertex of
+  the Tests row's fifth ring by 1e-6 px opens a 5e-8 rad gap and the push
+  laps the whole cursor into a 34-point ring instead of returning the ring
+  unchanged.
+- **Scope 2's `!containsPoint` wording** is superseded by pass 1's
+  containment ruling, which counts the closing edge.
+
+## Lead ruling for the sculptor push, slice A2b review pass 3, 2026-11-25
+
+- **A push that would leave fewer than three points returns null.** A closed
+  contour of fewer than three points has no area, so the page could not
+  remeasure it. The reference returns such a ring, so this is a stated
+  departure: the push is refused, the ring is unchanged and no entry is
+  committed, the same outcome as the other null cases.

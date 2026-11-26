@@ -342,8 +342,30 @@
   }
   .tl { top: 8px; left: 10px; }
   .tr { top: 8px; right: 10px; text-align: right; }
-  .bl { bottom: 8px; left: 10px; }
   .br { bottom: 8px; right: 10px; text-align: right; }
+  /* The link reasons join the bottom left corner's flow: one stack places
+     the note directly above the corner's text, so however many lines the
+     corner carries, the note's box and the corner text's box cannot
+     intersect. The note wraps because a sentence names the cell and its
+     reason. */
+  .bl-stack {
+    position: absolute;
+    bottom: 8px;
+    left: 10px;
+    right: 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    pointer-events: none;
+  }
+  .bl-stack .overlay {
+    position: static;
+  }
+  .link-note {
+    max-width: 100%;
+    white-space: pre-wrap;
+  }
   .edge { font-size: 14px; font-weight: 600; }
   .edge.left { left: 10px; top: 50%; transform: translateY(-50%); }
   .edge.right { right: 10px; top: 50%; transform: translateY(-50%); }
@@ -798,6 +820,8 @@
   <symbol id="i-layout" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M9.33 4v16M14.67 4v16M4 9.33h16M4 14.67h16"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
   <symbol id="i-reference" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M3 13.5h18" stroke-dasharray="2.5 2"/></symbol>
+  <symbol id="i-sliceinter" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M4.5 19.5L19.5 4.5" stroke-dasharray="2.5 2"/></symbol>
+  <symbol id="i-overlaygrid" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M9.5 4v16M14.5 4v16" stroke-dasharray="2 2"/></symbol>
   <symbol id="i-grid-2" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M12 4v16M4 12h16"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.8L12 16.8l-5.2 2.8 1-5.8-4.3-4.1 5.9-.8z"/></symbol>
   <symbol id="i-headers" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M4.5 6h.01M4.5 12h.01M4.5 18h.01" stroke-width="2.6"/></symbol>
@@ -886,6 +910,8 @@
   <button type="button" class="icon" id="tile-mode" aria-label="Four images" data-key="Shift G"><svg class="i"><use href="#i-grid-2"/></svg><span class="sr">Four images</span></button>
   <button type="button" class="icon" id="link" aria-label="Link viewports" aria-haspopup="true" aria-expanded="false"><svg class="i"><use href="#i-link"/></svg><span class="sr">Link viewports</span></button>
   <button type="button" class="icon active" id="toggle-reference" aria-label="Reference lines" aria-pressed="true"><svg class="i"><use href="#i-reference"/></svg><span class="sr">Reference lines</span></button>
+  <button type="button" class="icon" id="toggle-sliceinter" aria-label="Slice intersection" aria-pressed="false"><svg class="i"><use href="#i-sliceinter"/></svg><span class="sr">Slice intersection</span></button>
+  <button type="button" class="icon" id="toggle-overlaygrid" aria-label="Overlay grid" aria-pressed="false"><svg class="i"><use href="#i-overlaygrid"/></svg><span class="sr">Overlay grid</span></button>
   <span class="spacer"></span>
   <button type="button" class="icon" id="key-image" aria-label="Key image" data-key="K"><svg class="i"><use href="#i-key"/></svg><span class="sr">Key image</span></button>
   <button type="button" class="icon" id="headers" aria-label="Headers" data-key="D"><svg class="i"><use href="#i-headers"/></svg><span class="sr">Headers</span><span class="badge" id="headers-badge" hidden></span></button>
@@ -930,7 +956,10 @@
     <p class="cell-empty" hidden>Drag a series here.</p>
     <div class="overlay tl"></div>
     <div class="overlay tr"></div>
-    <div class="overlay bl"></div>
+    <div class="bl-stack">
+      <p class="overlay link-note" hidden></p>
+      <div class="overlay bl"></div>
+    </div>
     <div class="overlay br"></div>
     <div class="scale" hidden><span class="scale-label"></span><div class="scale-line"></div></div>
     <div class="edge left" hidden></div>
@@ -1120,6 +1149,11 @@
 <script>
 const SVGNS = "http://www.w3.org/2000/svg";
 const FRAME_LIST_CAP = 65536;
+// The most source lines one /link body may carry. The process's own bound
+// is pinned against this value by the preview tests, so the two stay one
+// number. The overlay grid sends one source line per image of the other
+// viewports' series, which is what can reach the count.
+const LINK_SOURCES = 65536;
 const FILE_CAP = 1024 * 1024 * 1024;
 const GRID_CAP = 32 * 1024 * 1024;
 const CACHE_BYTE_BUDGET = 64 * 1024 * 1024;
@@ -1269,6 +1303,8 @@ const SENTENCE = {
   "link-window": "A window set in the outlined viewport is copied to the others when the drag ends, and on a window row, a region window or Reset. The outlined viewport's own window centre and width travel, so series whose files carry different windows show the same values. A preset is not sent to an image the local process does not offer it on, and windows are copied only between images of the same kind, monochrome or colour.",
   "link-zoom": "The other viewports take the outlined one's zoom over their own fit. Pan is not copied.",
   "toggle-reference": "A yellow line shows where the outlined viewport's image cuts this one, when both share a Frame of Reference UID. The local process computes it.",
+  "toggle-sliceinter": "The outlined viewport draws the plane cut of every other shown viewport's displayed image, when both share a Frame of Reference UID. The local process computes it. A cell in an MPR mode or owned by a remote frame gives no line.",
+  "toggle-overlaygrid": "The outlined viewport draws where each image of the other shown viewports' series cuts it, when they share a Frame of Reference UID. The local process computes it. A cell in an MPR mode or owned by a remote frame gives no line.",
   "source-synthetic": "A generated CT. It is not a patient.",
   "source-folder": "Open a folder of DICOM files. The files stay where they are.",
   "source-dicomweb": "Search the configured DICOMweb service. The open local study stays as it is.",
@@ -1410,6 +1446,8 @@ const layoutSize = document.getElementById("layout-size");
 const linkButton = document.getElementById("link");
 const linkMenu = document.getElementById("link-menu");
 const referenceButton = document.getElementById("toggle-reference");
+const sliceInterButton = document.getElementById("toggle-sliceinter");
+const overlayGridButton = document.getElementById("toggle-overlaygrid");
 const scrubber = document.getElementById("scrub");
 const counter = document.getElementById("counter");
 const tileButton = document.getElementById("tile-mode");
@@ -1946,6 +1984,10 @@ function blankViewport(cell) {
     viewIndex: 0,
     zoomMode: "fit", scale: 1, panX: 0, panY: 0,
     rotation: 0, flipH: false, flipV: false,
+    // The per-viewport link toggles, outside TOOLS. Slice intersection
+    // draws the plane cut of every other shown viewport's displayed image,
+    // the overlay grid the plane line of every image of their series.
+    sliceInter: false, overlayGrid: false,
     overrideWindow: null, draftWindow: null, activePreset: null, windowIndex: 0, invert: false,
     tileMode: false,
     imageWidth: 0, imageHeight: 0, aspectX: 1, aspectY: 1,
@@ -2218,6 +2260,12 @@ function remoteRelease() {
     paintEdges(vp);
     if (vp.cell === activeCell && currentImage(vp)) showIndex(vp, vp.viewIndex);
   }
+  // F-283 D1. The released cells are local sources again, so the link
+  // state changed: one schedule covers the whole release, and the next
+  // request redraws the pairs the remote exclusion had dropped. An
+  // inactive released cell gets no showIndex, so without this its lines
+  // would stay absent until some other schedule.
+  scheduleLink();
   const active = activeViewport();
   if (active && !remoteOwns(active)) {
     syncControls();
@@ -3929,6 +3977,13 @@ function showRemoteFrame(vp) {
     fitView(vp, { remoteActivation: true, propagate: false });
   }
   vp.remoteDisplayed = true;
+  // F-283 D1. The ownership change is a link-state change: the cell stops
+  // being a local source, so the next request must drop it and name the
+  // exclusion, and the lines the other cells drew from its local image
+  // must go. Only the activation changes ownership, so the republish and
+  // waveform paths that call this with the flag already set do not
+  // reschedule.
+  if (activating) scheduleLink();
   syncChecksBadge();
   // F-248. The remote invalidation: the generation bumps, the settle timer
   // cancels, and the clear-and-refuse step runs, so no local graph is
@@ -4304,6 +4359,8 @@ document.addEventListener("pointerdown", (event) => {
   closeLinkMenu();
 }, true);
 referenceButton.addEventListener("click", () => setReference(!showReference));
+sliceInterButton.addEventListener("click", () => setSliceInter(!activeViewport()?.sliceInter));
+overlayGridButton.addEventListener("click", () => setOverlayGrid(!activeViewport()?.overlayGrid));
 document.getElementById("key-image").addEventListener("click", toggleKey);
 for (const button of sizeRow.querySelectorAll("[data-size]")) {
   button.addEventListener("click", () => chooseSize(Number(button.dataset.size)));
@@ -5102,6 +5159,14 @@ function syncToolButtons() {
     button.classList.toggle("dim", (vp.tileMode && isDraw(name)) || button.getAttribute("aria-disabled") === "true");
   }
   tileButton.classList.toggle("active", vp.tileMode);
+  // The per-viewport link toggles read the outlined viewport's state.
+  for (const [button, held] of [
+    [document.getElementById("toggle-sliceinter"), vp.sliceInter],
+    [document.getElementById("toggle-overlaygrid"), vp.overlayGrid],
+  ]) {
+    button.classList.toggle("active", Boolean(held));
+    button.setAttribute("aria-pressed", held ? "true" : "false");
+  }
   const allowed = gridAllowed(vp) && (vp.tileMode || !isDraw(tool));
   if (tileButton.disabled !== !allowed) tileButton.disabled = !allowed;
 }
@@ -6150,7 +6215,7 @@ function drawSignal(vp, owner) {
     vp.signalDisplayed = true;
     hideFault(vp);
     dom.stage.hidden = false; dom.frame.hidden = false; dom.tiles.hidden = true; dom.empty.hidden = true;
-    paintOverlays(vp); paintEdges(vp); renderInk(vp); clearLine(vp);
+    paintOverlays(vp); paintEdges(vp); renderInk(vp); clearImageLines(vp);
     // The window list was synced for the selection before this first draw,
     // when the field was still false. Sync it once more now the waveform is
     // displayed, so its note carries the waveform sentence (AC20).
@@ -6235,11 +6300,13 @@ async function showIndex(vp, next) {
       resetValue();
       paintValue();
     }
-    // A line belongs to the image it was computed for.
-    clearLine(vp);
-    // Only the active viewport is a source, so a target moved by a reply
-    // sends nothing back.
-    if (active) scheduleLink();
+    // A line belongs to the image it was computed for, cut and grid lines
+    // with the reference pair.
+    clearImageLines(vp);
+    // Only the active viewport is a reference source, so a target moved by
+    // a reply sends nothing back, unless a toggle makes the moved cell a
+    // cut or grid source for another viewport.
+    if (active || anyToggleHeld()) scheduleLink();
   }
   vp.liveToken += 1;
   if (vp.tileMode && !gridAllowed(vp)) setTileMode(vp, false, true);
@@ -6510,8 +6577,10 @@ function adoptGrey(vp, grey, image) {
   if (noteKey(previous) !== noteKey(image)) {
     if (vp.cell === activeCell) { selected = null; cancelDraft(); }
     if (valueState.cell === vp.cell) { resetValue(); paintValue(); }
-    clearLine(vp);
-    if (vp.cell === activeCell) scheduleLink();
+    clearImageLines(vp);
+    // The moved cell is a cut or grid source for every toggled viewport, so
+    // the follow-up request carries its new token.
+    if (vp.cell === activeCell || anyToggleHeld()) scheduleLink();
   }
   if (image === currentImage(vp)) {
     commitLabels(vp);
@@ -8158,7 +8227,7 @@ function resetViewports() {
     }
     hideFault(vp);
     dom.ink.replaceChildren();
-    clearLine(vp);
+    clearImageLines(vp);
     syncStage(vp);
     paintOverlays(vp);
     paintEdges(vp);
@@ -13069,6 +13138,8 @@ function ensureViewport(cell) {
       ink: node.querySelector(".ink"),
       refs: node.querySelector(".ref-lines"),
       refLines: [],
+      cutLines: new Map(),
+      gridLines: new Map(),
       tiles: node.querySelector(".tiles"),
       empty: node.querySelector(".cell-empty"),
       fault: node.querySelector(".fault"),
@@ -13079,6 +13150,7 @@ function ensureViewport(cell) {
         bl: node.querySelector(".overlay.bl"),
         br: node.querySelector(".overlay.br")
       },
+      linkNote: node.querySelector(".link-note"),
       scale: node.querySelector(".scale"),
       scaleLabel: node.querySelector(".scale-label"),
       scaleLine: node.querySelector(".scale-line"),
@@ -13360,7 +13432,88 @@ function setReference(on) {
   referenceButton.classList.toggle("active", showReference);
   referenceButton.setAttribute("aria-pressed", showReference ? "true" : "false");
   if (showReference) scheduleLink();
-  else clearAllLines();
+  // Only the reference pair clears: cut and grid nodes belong to their
+  // toggles, which may still hold in a viewport whose reference line is off.
+  else for (const vp of viewports) clearLine(vp);
+}
+
+// The per-viewport link toggles, outside TOOLS. Each acts on the outlined
+// viewport and refuses by name where its cell cannot be a link source: a
+// remote frame owns the cell, a waveform is displayed, or the cell is in an
+// MPR mode whose plane the volume worker draws.
+function setSliceInter(on) {
+  const vp = activeViewport();
+  if (!vp) return;
+  if (remoteOwns(vp)) { remoteState("Slice intersection is not available on the remote frame."); return; }
+  if (vp.signalDisplayed) { status.textContent = "Not available on a waveform."; return; }
+  if (mprCell(vp)) { status.textContent = "Slice intersection is not available in an MPR mode, because the volume worker draws its plane."; return; }
+  vp.sliceInter = Boolean(on);
+  if (vp.sliceInter) {
+    scheduleLink();
+  } else {
+    // This cell's own cut nodes go with the toggle. When no other viewport
+    // still holds the toggle, this cell stops being a cut source for every
+    // other viewport too, and their nodes drawn from this cell go with it
+    // here, because the follow-up request may never come. When another
+    // viewport still holds it, this cell stays a cut source for that one
+    // and the follow-up reply redraws the line, so hiding it here would
+    // only blink it off for one reply.
+    const alone = !shownViewports().some((other) => other !== vp && other.sliceInter);
+    clearCutLines(vp);
+    // The other toggle may still hold in this cell: its reasons stay in
+    // the notice, and the follow-up reply writes them again. Clearing the
+    // notice now would blink the remaining toggle's reasons off for one
+    // reply.
+    if (!vp.overlayGrid) showLinkNote(vp, "");
+    if (alone) {
+      for (const other of viewports) {
+        const nodes = other.dom?.cutLines?.get(vp.cell);
+        if (nodes) hideLineNodes(nodes);
+        syncRefLayer(other);
+      }
+    }
+    scheduleLink();
+  }
+  syncToolButtons();
+}
+
+function setOverlayGrid(on) {
+  const vp = activeViewport();
+  if (!vp) return;
+  if (remoteOwns(vp)) { remoteState("The overlay grid is not available on the remote frame."); return; }
+  if (vp.signalDisplayed) { status.textContent = "Not available on a waveform."; return; }
+  if (mprCell(vp)) { status.textContent = "The overlay grid is not available in an MPR mode, because the volume worker draws its plane."; return; }
+  vp.overlayGrid = Boolean(on);
+  if (vp.overlayGrid) {
+    scheduleLink();
+  } else {
+    // This cell's own grid nodes go with the toggle. When no other viewport
+    // still holds the toggle, this cell's series stops being a grid source
+    // for every other viewport too, and their nodes drawn from its images
+    // go with it here, because the follow-up request may never come. When
+    // another viewport still holds it, those images stay grid sources for
+    // that one and the follow-up reply redraws the lines, so hiding them
+    // here would only blink them off for one reply.
+    const alone = !shownViewports().some((other) => other !== vp && other.overlayGrid);
+    clearGridLines(vp);
+    // The same hold: slice intersection may still hold in this cell, and
+    // its reasons stay until the follow-up reply rewrites them.
+    if (!vp.sliceInter) showLinkNote(vp, "");
+    if (alone) {
+      const painted = displayedImage(vp);
+      const series = painted ? seriesByKey.get(painted.seriesKey) : null;
+      const images = series ? new Set(series.images) : new Set();
+      for (const other of viewports) {
+        if (!other.dom?.gridLines) continue;
+        for (const [image, nodes] of other.dom.gridLines) {
+          if (images.has(image)) hideLineNodes(nodes);
+        }
+        syncRefLayer(other);
+      }
+    }
+    scheduleLink();
+  }
+  syncToolButtons();
 }
 
 // The token is the process's text. It is posted back and never read here.
@@ -13385,34 +13538,113 @@ function linkList(series) {
 }
 
 function linkWanted() {
-  return layout.columns * layout.rows > 1 && (links.scroll || showReference);
+  if (layout.columns * layout.rows <= 1) return false;
+  // A toggle makes its viewport ask for lines however the reference lines
+  // and linked scroll are set.
+  return links.scroll || showReference || anyToggleHeld();
+}
+
+// Any shown viewport holding slice intersection or the overlay grid. While
+// one does, a moved cell is also a cut or grid source for another viewport,
+// so the image-change sites schedule the link for a non-active cell too.
+function anyToggleHeld() {
+  return shownViewports().some((vp) => vp.sliceInter || vp.overlayGrid);
 }
 
 // Every schedule in one task is one request, sent once the task is done,
 // so a load that fills several cells asks once.
 function scheduleLink() {
-  if (!linkWanted()) return;
+  if (!linkWanted()) {
+    // No further request is built here: a layout of one cell, or the last
+    // toggle gone off with the reference lines and linked scroll off. The
+    // count sentence yields with the state that wrote it. No request also
+    // means no sweep over the kept sources, so the shown cells' cut and
+    // grid nodes keyed to sources this layout no longer names would stay
+    // drawn. The line nodes go and the notices settle, as the
+    // empty-request path in sendLink does.
+    clearLinkCapSentence();
+    clearLinkGeometry();
+    settleLinkNotes([]);
+    return;
+  }
   linkState.want = true;
   if (linkState.busy) return;
   linkState.busy = true;
   queueMicrotask(sendLink);
 }
 
-// The body names the active viewport as the source and every other shown
-// viewport with a series as a target. A series longer than the process
-// lists is not named, so it is not moved and has no line.
-function linkRequest() {
-  const source = activeViewport();
-  // A remote frame owns the outlined cell: no link geometry is computed
-  // from it and no target line is drawn from it.
-  if (source && remoteOwns(source)) return null;
-  const image = source ? displayedImage(source) : null;
-  if (!image) return null;
-  const lines = ["source " + frameUid(image) + " " + planeToken(image)];
-  const sent = [];
+// The body names source lines, then the target lines. The `ref` source is
+// the outlined viewport's displayed image, omitted only when that cell is
+// remote-owned or has no displayed image, so the cut and grid pairs survive
+// an outlined cell that cannot be a reference source. Each visible viewport
+// holding a toggle makes the others sources: one `cut`-marked line per
+// shown viewport's displayed image, or one `grid`-marked line per image of
+// their series, each cutting viewport sent once however many viewports hold
+// the toggle, and a viewport that is the only one holding the toggle is not
+// a source, because its only pair would be its own. A series longer than
+// the process lists is not named, so it is not moved and has no line.
+function linkRequest(record) {
+  const sources = [];
+  const targets = [];
+  const active = activeViewport();
+  // A remote frame owns the outlined cell and an MPR cell's plane is drawn
+  // in the volume worker: no local link geometry is computed from either.
+  const activeImage = active && !remoteOwns(active) && !mprCell(active) ? displayedImage(active) : null;
+  if (activeImage) {
+    sources.push({ cell: activeCell, purpose: "ref", image: activeImage });
+  }
+  // Each visible viewport holding a toggle makes the others sources, each
+  // cutting viewport sent once however many viewports hold the toggle, and
+  // a viewport that is the only one holding the toggle is not a source,
+  // because its only pair would be its own. A cell the request refuses to
+  // read geometry from is recorded with its reason, so the toggled
+  // viewport can name the exclusion instead of staying silent.
+  const dropped = [];
+  const cutHolders = shownViewports().filter((vp) => vp.sliceInter);
+  for (const vp of cutHolders.length ? shownViewports() : []) {
+    if (remoteOwns(vp) || mprCell(vp) || !displayedImage(vp)) {
+      if (remoteOwns(vp)) dropped.push({ cell: vp.cell, reason: "remote" });
+      else if (mprCell(vp)) dropped.push({ cell: vp.cell, reason: "mpr" });
+      continue;
+    }
+    if (cutHolders.length === 1 && vp.cell === cutHolders[0].cell) continue;
+    sources.push({ cell: vp.cell, purpose: "cut", image: displayedImage(vp) });
+  }
+  const gridHolders = shownViewports().filter((vp) => vp.overlayGrid);
+  for (const vp of gridHolders.length ? shownViewports() : []) {
+    if (remoteOwns(vp) || mprCell(vp)) {
+      if (!dropped.some((cell) => cell.cell === vp.cell)) {
+        if (remoteOwns(vp)) dropped.push({ cell: vp.cell, reason: "remote" });
+        else dropped.push({ cell: vp.cell, reason: "mpr" });
+      }
+      continue;
+    }
+    if (gridHolders.length === 1 && vp.cell === gridHolders[0].cell) continue;
+    const painted = displayedImage(vp);
+    const series = painted ? seriesByKey.get(painted.seriesKey) : null;
+    if (!series || series.images.length > FRAME_LIST_CAP) continue;
+    for (const image of series.images) {
+      // An image without a plane token carries no geometry to draw.
+      if (planeToken(image) === "-") continue;
+      sources.push({ cell: vp.cell, purpose: "grid", image });
+    }
+  }
+  // The grid sends one source line per image, so a large study can ask past
+  // the count one body carries. The refusal takes the grid lines only: the
+  // reference and cut pairs ride the same body and still send.
+  // SendLink reads the exclusions back when this request sends nothing, so
+  // their reasons are still named beside the toggled viewports' notices.
+  if (record) record.dropped = dropped;
+  const kept = countLinkSources(sources);
+  if (!kept.length) return null;
+  const lines = kept.map((source) =>
+    "source " + source.cell + " " + source.purpose + " " + frameUid(source.image) + " " + planeToken(source.image));
   for (const vp of shownViewports()) {
-    if (vp.cell === activeCell) continue;
     if (remoteOwns(vp)) continue;
+    // The outlined cell is a target only for its own toggles: a cut or grid
+    // entry draws there, and its ref pair is the self pair the process
+    // skips. Without a toggle the request is today's.
+    if (vp.cell === activeCell && !vp.sliceInter && !vp.overlayGrid) continue;
     const painted = displayedImage(vp);
     const series = painted ? seriesByKey.get(painted.seriesKey) : null;
     if (!series || series.images.length > FRAME_LIST_CAP) {
@@ -13421,10 +13653,76 @@ function linkRequest() {
     }
     const paintedIndex = series.images.indexOf(painted);
     lines.push("target " + vp.cell + " " + paintedIndex + " " + (links.scroll ? "1" : "0") + linkList(series));
-    sent.push({ vp, image: painted, loadToken: vp.loadToken, viewIndex: vp.viewIndex });
+    targets.push({ vp, image: painted, loadToken: vp.loadToken, viewIndex: vp.viewIndex });
   }
-  if (!sent.length) return null;
-  return { body: lines.join("\n"), sent };
+  if (!targets.length) return null;
+  // A cut or grid source that this body no longer names leaves no line
+  // behind: the request defines what any viewport should show. The kept
+  // keys are read once, so the sweep is linear in the nodes, not in the
+  // nodes times the kept sources.
+  const keptCuts = new Set();
+  const keptGrids = new Set();
+  for (const source of kept) {
+    if (source.purpose === "cut") keptCuts.add(source.cell);
+    else if (source.purpose === "grid") keptGrids.add(source.image);
+  }
+  for (const vp of shownViewports()) {
+    const dom = vp?.dom;
+    if (!dom) continue;
+    if (dom.cutLines) {
+      for (const [cell, nodes] of dom.cutLines) {
+        if (!keptCuts.has(cell)) {
+          hideLineNodes(nodes);
+        }
+      }
+    }
+    if (dom.gridLines) {
+      for (const [image, nodes] of dom.gridLines) {
+        if (!keptGrids.has(image)) {
+          hideLineNodes(nodes);
+        }
+      }
+    }
+    syncRefLayer(vp);
+  }
+  return { body: lines.join("\n"), sources: kept, sent: targets, dropped };
+}
+
+// The page counts its own source lines before sending and refuses past the
+// count one body carries. The refusal takes the grid lines only: the
+// reference and cut sources ride the same body beside the grid's and still
+// send, so the grid's refusal does not stop the reference lines or linked
+// scroll. The sentence names the count on the status line. The yield clears
+// it only while the line still carries the sentence, so a message written
+// since keeps its place, and every path that stops holding the sentence's
+// state clears it here, so it never outlives what wrote it.
+function clearLinkCapSentence() {
+  if (status.dataset.linkCap === "1" && status.textContent === status.dataset.linkWords) {
+    status.textContent = "";
+  }
+  delete status.dataset.linkCap;
+  delete status.dataset.linkWords;
+}
+
+function countLinkSources(sources) {
+  if (sources.length <= LINK_SOURCES) {
+    clearLinkCapSentence();
+    return sources;
+  }
+  const words = "The link request asks " + sources.length + " source lines, past the " + LINK_SOURCES + " one body carries, so the overlay grid's lines are left out.";
+  status.dataset.linkCap = "1";
+  status.dataset.linkWords = words;
+  status.textContent = words;
+  return sources.filter((source) => source.purpose !== "grid");
+}
+
+// An F-203 MPR cell draws its plane in the volume worker, which received
+// the cell's canvas on its first entry to an MPR mode, so no local link
+// geometry is computed from it and the toggles refuse it. The mode is not
+// on this branch, so the predicate reads the state that mode will set and
+// is false today.
+function mprCell(vp) {
+  return Boolean(vp && vp.mprMode);
 }
 
 async function sendLink() {
@@ -13432,11 +13730,17 @@ async function sendLink() {
     while (linkState.want) {
       linkState.want = false;
       if (!linkWanted()) break;
-      const request = linkRequest();
+      const record = {};
+      const request = linkRequest(record);
       // No source image, or no target: no line can be drawn from the
-      // outlined viewport, so none stays from an earlier source.
+      // outlined viewport, so none stays from an earlier source. The line
+      // nodes go, and the notices settle beside the corner: a request
+      // whose every candidate source is excluded still names each
+      // exclusion in the toggled viewports' notices (plan item 3, AC15),
+      // and one with no exclusion clears them, as a refused reply does.
       if (!request) {
-        clearAllLines();
+        clearLinkGeometry();
+        settleLinkNotes(record.dropped ?? []);
         continue;
       }
       const ticket = ++linkState.ticket;
@@ -13463,7 +13767,7 @@ async function sendLink() {
         clearAllLines();
         continue;
       }
-      applyLink(reply, request.sent);
+      applyLink(reply, request);
     }
   } finally {
     linkState.busy = false;
@@ -13471,33 +13775,200 @@ async function sendLink() {
 }
 
 // A target is moved and drawn only if nothing moved under it since the
-// request: its series, its image and its place as a target.
-function applyLink(reply, sent) {
-  const targets = Array.isArray(reply.targets) ? reply.targets : [];
-  for (const entry of sent) {
-    const vp = entry.vp;
-    const answer = targets.find((item) => item && item.cell === vp.cell);
-    if (!answer || !cellShown(vp) || vp.cell === activeCell) continue;
-    if (vp.loadToken !== entry.loadToken || vp.viewIndex !== entry.viewIndex || displayedImage(vp) !== entry.image) continue;
-    // A pending navigation keeps its accepted geometry. Its successor will
-    // request a new link after painting, rather than moving the old bitmap.
-    if (displayedImage(vp) !== currentImage(vp)) continue;
-    if (links.scroll && Number.isInteger(answer.index) && answer.index !== vp.viewIndex) showIndex(vp, answer.index);
-    drawLine(vp, answer.line);
+// request: its series, its image and its place as a target. The reply's
+// source entries answer the body's source lines in order, and each target
+// answer names its cell, so an entry draws only the kind its target asked
+// for: a ref entry the reference line, a cut entry only where slice
+// intersection holds, a grid entry only where the overlay grid holds. The
+// index moves a target only from the one ref entry, and the outlined cell
+// is drawn as lines only, never moved.
+//
+// A pair that draws nothing is named in the target viewport's notice
+// beside its other notices: the reply's own reason for a pair it refused,
+// and the request's recorded reason for a source cell the page never sent.
+function drawnAnswer(answer) {
+  const line = answer?.line;
+  return Array.isArray(line) && line.length === 4 && line.every(Number.isFinite);
+}
+
+function applyLink(reply, request) {
+  const replySources = Array.isArray(reply.sources) ? reply.sources : [];
+  const reasons = new Map();
+  const touched = new Set();
+  for (let at = 0; at < request.sources.length && at < replySources.length; at += 1) {
+    const source = request.sources[at];
+    const entry = replySources[at];
+    const answers = entry && Array.isArray(entry.targets) ? entry.targets : [];
+    for (const answer of answers) {
+      const target = request.sent.find((item) => item.vp.cell === answer?.cell);
+      if (!target) continue;
+      const vp = target.vp;
+      if (!cellShown(vp)) continue;
+      if (vp.loadToken !== target.loadToken || vp.viewIndex !== target.viewIndex || displayedImage(vp) !== target.image) continue;
+      // A pending navigation keeps its accepted geometry. Its successor will
+      // request a new link after painting, rather than moving the old bitmap.
+      if (displayedImage(vp) !== currentImage(vp)) continue;
+      if (source.purpose === "ref") {
+        touched.add(vp);
+        if (links.scroll && Number.isInteger(answer.index) && answer.index !== vp.viewIndex) showIndex(vp, answer.index);
+        if (showReference && !vp.sliceInter) drawLine(vp, answer.line);
+        else clearLine(vp);
+      } else if (source.purpose === "cut" && vp.sliceInter) {
+        touched.add(vp);
+        drawCut(vp, source, answer.line);
+        if (!drawnAnswer(answer)) recordLinkReason(reasons, vp, source.cell, answer?.reason);
+      } else if (source.purpose === "grid" && vp.overlayGrid) {
+        touched.add(vp);
+        drawGrid(vp, source, answer.line);
+        if (!drawnAnswer(answer)) recordLinkReason(reasons, vp, source.cell, answer?.reason);
+      }
+    }
+  }
+  // The notices and the layer's display settle once per viewport, after
+  // every entry is applied, so a reply never repaints an overlay per entry.
+  const dropped = Array.isArray(request.dropped) ? request.dropped : [];
+  for (const vp of shownViewports()) {
+    if (!cellShown(vp)) continue;
+    const sentences = [];
+    if (vp.sliceInter || vp.overlayGrid) {
+      const named = new Set(dropped.map((cell) => cell.cell));
+      const droppedSentence = droppedWords(dropped);
+      if (droppedSentence) sentences.push(droppedSentence);
+      const perCell = reasons.get(vp.cell);
+      if (perCell) {
+        for (const [cell, reason] of perCell) {
+          if (!named.has(cell)) {
+            named.add(cell);
+            sentences.push(linkReasonWords(cell, reason));
+          }
+        }
+      }
+    }
+    showLinkNote(vp, sentences.join("\n"));
+  }
+  for (const vp of touched) syncRefLayer(vp);
+}
+
+// One sentence per pair that draws nothing. A source the page never sends
+// is named for what owns it, and the process's reason word is answered
+// with the sentence for what it refused, in the page's voice, never as the
+// protocol field the reply carried. A token the map does not know names
+// itself, so a reason the page has not met still says something true
+// beside the notice. The not-coplanar word cannot reach a
+// note today: the process gives it only on a ref answer, because
+// closest_coplanar runs only for the ref purpose, and applyLink records
+// reasons only from cut and grid answers. Its sentence stays, worded as
+// the orientation the process tests, the shown image's normal against the
+// source's, so the map keeps describing every token the reply can carry.
+const LINK_REASON_WORDS = {
+  remote: "a remote frame owns it, so no local geometry is computed from it",
+  mpr: "an MPR mode draws its plane in the volume worker, so no local geometry is computed from it",
+  parallel: "the planes are parallel",
+  "frame-of-reference": "the two series do not share a frame of reference",
+  "no-plane": "an image of the pair carries no plane",
+  degenerate: "the drawn image's geometry is degenerate, so no line is computed",
+  "not-coplanar": "the shown image's plane is not aligned with the source's",
+};
+function linkReasonWords(cell, reason) {
+  const words = LINK_REASON_WORDS[reason];
+  return "Cell " + cell + " draws no line: " + (words || reason) + ".";
+}
+
+// One sentence per recorded exclusion, the first reason per source cell
+// winning, as applyLink writes them. SendLink reads this back when a
+// request sends nothing, so the exclusions are named whatever happened to
+// the body.
+function droppedWords(dropped) {
+  const sentences = [];
+  const named = new Set();
+  for (const cell of dropped) {
+    if (!named.has(cell.cell)) {
+      named.add(cell.cell);
+      sentences.push(linkReasonWords(cell.cell, cell.reason));
+    }
+  }
+  return sentences.join("\n");
+}
+
+function showLinkNote(vp, words) {
+  const note = vp?.dom?.linkNote;
+  if (!note) return;
+  if (words) {
+    if (note.hidden || note.textContent !== words) {
+      note.hidden = false;
+      note.textContent = words;
+    }
+  } else if (!note.hidden || note.textContent !== "") {
+    note.hidden = true;
+    note.textContent = "";
   }
 }
 
-// One underlay and one line per cell, made once and reused.
+// One reason per source cell, the first pair's reason winning, so a source
+// whose every image answers null is named once.
+function recordLinkReason(reasons, vp, cell, reason) {
+  if (!reason) return;
+  let perCell = reasons.get(vp.cell);
+  if (!perCell) {
+    perCell = new Map();
+    reasons.set(vp.cell, perCell);
+  }
+  if (!perCell.has(cell)) perCell.set(cell, reason);
+}
+
+// One underlay and one line per cell, made once and reused. The cut and
+// grid nodes are made on their first draw, one pair per cut source and one
+// pair per grid source image, and every node hides alone.
 function makeLineNodes(vp) {
   const refs = vp.dom.refs;
   const under = document.createElementNS(SVGNS, "line");
   const over = document.createElementNS(SVGNS, "line");
   stroke(under, "#000000", 4);
   under.setAttribute("opacity", "0.8");
+  under.style.display = "none";
   stroke(over, INKS[2], 2);
+  over.style.display = "none";
   refs.append(under, over);
   vp.dom.refLines = [under, over];
   refs.style.display = "none";
+}
+
+// A cut or grid line pair, made once per source and reused.
+function lineNodes(map, key, owner) {
+  let nodes = map.get(key);
+  if (!nodes) {
+    const under = document.createElementNS(SVGNS, "line");
+    const over = document.createElementNS(SVGNS, "line");
+    stroke(under, "#000000", 4);
+    under.setAttribute("opacity", "0.8");
+    stroke(over, INKS[2], 2);
+    under.style.display = "none";
+    over.style.display = "none";
+    owner.append(under, over);
+    nodes = [under, over];
+    map.set(key, nodes);
+  }
+  return nodes;
+}
+
+// The layer's own display holds while any cut, grid or reference node in it
+// is visible, so hiding one kind never hides the others.
+function syncRefLayer(vp) {
+  const dom = vp?.dom;
+  if (!dom?.refs?.style) return;
+  const shown = (nodes) => Boolean(nodes && nodes.some((node) => node.style.display !== "none"));
+  const mapShown = (map) => {
+    if (!map) return false;
+    for (const nodes of map.values()) {
+      if (nodes.some((node) => node.style.display !== "none")) return true;
+    }
+    return false;
+  };
+  dom.refs.style.display = shown(dom.refLines) || mapShown(dom.cutLines) || mapShown(dom.gridLines) ? "" : "none";
+}
+
+function hideLineNodes(nodes) {
+  for (const node of nodes) node.style.display = "none";
 }
 
 // The numbers are image pixel units from the process, drawn as they are.
@@ -13508,24 +13979,123 @@ function drawLine(vp, line) {
     clearLine(vp);
     return;
   }
-  for (const node of vp.dom.refLines) {
+  paintLineNodes(vp.dom.refLines, line);
+  syncRefLayer(vp);
+}
+
+// The four attributes one line pair carries, painted without touching the
+// layer's display, so a reply applies every entry before applyLink scans
+// the layer once per target.
+function paintLineNodes(nodes, line) {
+  for (const node of nodes) {
     node.setAttribute("x1", String(line[0]));
     node.setAttribute("y1", String(line[1]));
     node.setAttribute("x2", String(line[2]));
     node.setAttribute("y2", String(line[3]));
+    node.style.display = "";
   }
-  vp.dom.refs.style.display = "";
+}
+
+// A cut line from one source viewport, keyed by its cell so a later reply
+// from the same source reuses the pair. The numbers are page points from
+// the process, drawn as they are. A null answer hides a pair drawn before
+// and makes no node of its own. Only applyLink calls this, and it scans
+// the layer once per target after the reply.
+function drawCut(vp, source, line) {
+  if (remoteOwns(vp) || vp.signalDisplayed) return;
+  const held = vp.dom.cutLines.get(source.cell);
+  if (!Array.isArray(line) || line.length !== 4 || !line.every(Number.isFinite)) {
+    if (held) hideLineNodes(held);
+    return;
+  }
+  paintLineNodes(held ?? lineNodes(vp.dom.cutLines, source.cell, vp.dom.refs), line);
+}
+
+// A grid line from one source image, keyed by the image the page sent so
+// the reply entry maps back to it by body order. A null or parallel answer
+// makes no node and hides a pair drawn before, so the map holds only pairs
+// a reply drew and syncRefLayer scans only drawn nodes. Only applyLink
+// calls this, and it scans the layer once per target after the reply.
+function drawGrid(vp, source, line) {
+  if (remoteOwns(vp) || vp.signalDisplayed) return;
+  const held = vp.dom.gridLines.get(source.image);
+  if (!Array.isArray(line) || line.length !== 4 || !line.every(Number.isFinite)) {
+    if (held) hideLineNodes(held);
+    return;
+  }
+  paintLineNodes(held ?? lineNodes(vp.dom.gridLines, source.image, vp.dom.refs), line);
 }
 
 function clearLine(vp) {
   // A remote frame owns the cell: the hidden local refs are left alone.
   if (vp && vp.remoteDisplayed) return;
-  if (vp && vp.dom && vp.dom.refs.style.display !== "none") vp.dom.refs.style.display = "none";
+  const nodes = vp?.dom?.refLines;
+  if (nodes) hideLineNodes(nodes);
+  syncRefLayer(vp);
+}
+
+// A cut or grid line belongs to the image it was computed for, as the
+// reference pair does, so the image-change sites hide all three kinds this
+// cell holds.
+function clearImageLines(vp) {
+  clearLine(vp);
+  const dom = vp?.dom;
+  if (!dom || vp.remoteDisplayed) return;
+  if (dom.cutLines) for (const nodes of dom.cutLines.values()) hideLineNodes(nodes);
+  if (dom.gridLines) for (const nodes of dom.gridLines.values()) hideLineNodes(nodes);
+  // The reasons died with the image they were computed for. The follow-up
+  // reply, if one comes, writes the notice again.
+  if (dom.linkNote) {
+    dom.linkNote.hidden = true;
+    dom.linkNote.textContent = "";
+  }
+  syncRefLayer(vp);
+}
+
+// A viewport stops holding a toggle: its own cut or grid nodes go with it.
+function clearCutLines(vp) {
+  const dom = vp?.dom;
+  if (!dom || vp.remoteDisplayed) return;
+  if (dom.cutLines) for (const nodes of dom.cutLines.values()) hideLineNodes(nodes);
+  syncRefLayer(vp);
+}
+
+function clearGridLines(vp) {
+  const dom = vp?.dom;
+  if (!dom || vp.remoteDisplayed) return;
+  if (dom.gridLines) for (const nodes of dom.gridLines.values()) hideLineNodes(nodes);
+  syncRefLayer(vp);
 }
 
 function clearAllLines() {
   linkState.ticket += 1;
-  for (const vp of viewports) clearLine(vp);
+  for (const vp of viewports) clearImageLines(vp);
+}
+
+// The line nodes of every viewport go without touching the notices, so a
+// request that sends nothing can settle the notices separately. SendLink
+// calls this on its empty path, where the exclusions, if there are any,
+// are named after the clear.
+function clearLinkGeometry() {
+  linkState.ticket += 1;
+  for (const vp of viewports) {
+    clearLine(vp);
+    const dom = vp?.dom;
+    if (!dom || vp.remoteDisplayed) continue;
+    if (dom.cutLines) for (const nodes of dom.cutLines.values()) hideLineNodes(nodes);
+    if (dom.gridLines) for (const nodes of dom.gridLines.values()) hideLineNodes(nodes);
+    syncRefLayer(vp);
+  }
+}
+
+// Every viewport's notice settles: a shown viewport holding a toggle names
+// the recorded exclusions, any other viewport's notice goes with the lines.
+function settleLinkNotes(dropped) {
+  const words = droppedWords(dropped);
+  for (const vp of viewports) {
+    const notice = cellShown(vp) && (vp.sliceInter || vp.overlayGrid) ? words : "";
+    showLinkNote(vp, notice);
+  }
 }
 
 // A window committed in the outlined viewport goes to every other shown one
