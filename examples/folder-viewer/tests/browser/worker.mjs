@@ -218,8 +218,10 @@ const TRAP_BUILDS = {
   },
 };
 
-// The newest mtime under the wasm crate's sources and its Cargo.toml, the
-// inputs a probe build compiles.
+// The newest mtime under the wasm crate's sources and its Cargo.toml. It
+// does not walk the crates ocelli-wasm depends on, so a local run after an
+// edit to one of those alone keeps the older probe. The gate rebuilds both
+// probes before the suites, so the gate path is unaffected.
 function wasmSourcesMtime() {
   const crate = join(REPO, "crates/ocelli-wasm");
   let newest = statSync(join(crate, "Cargo.toml")).mtimeMs;
@@ -753,6 +755,7 @@ async function main() {
           `a plain pick fetched the instance ${pickFetches} times, not exactly once`);
         await trapPage.click("#remote-display");
         await state(trapPage, FAILED);
+        assert.equal(instanceFetches(), beforeTrap, "the trap itself fetched the instance again");
         const traps = await trapsOf(trapPage, "__f202RenderTraps");
         assert.equal(traps.length, 1, `the render trap reported ${JSON.stringify(traps)}`);
         // The same read-record evidence as the decode trap above: the
