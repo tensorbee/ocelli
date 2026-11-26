@@ -822,9 +822,12 @@ describe("the decode worker's trap path", () => {
     await waitReply(2, "facts");
     const callsBeforeArm = fixture.calls.length;
     // A replacement stage runs the armed trigger after its stage_body, on
-    // the instance that now holds the new body.
+    // the instance that now holds the new body. The reply names the
+    // location the worker read out of the record, evidence only a parsed
+    // record carries, so a reply from a worker that never read the record
+    // cannot pass.
     send(realm, stageMessage({ id: 3 }));
-    expect(await waitTrap(1)).toEqual({ kind: "trap", code: 1 });
+    expect(await waitTrap(1)).toEqual({ kind: "trap", code: 1, recorded: "probe.rs:7:5" });
     expect(fixture.calls.slice(callsBeforeArm)).toEqual([
       "release_body",
       `alloc:${BODY_BYTES}`,

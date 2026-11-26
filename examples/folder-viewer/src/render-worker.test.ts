@@ -2266,7 +2266,9 @@ describe("the render worker's trap path", () => {
     });
     const realm = await boot(fixture.glue);
     send(realm, stageMessage({ id: 1 }));
-    expect(await waitTrap(1)).toEqual({ kind: "trap", code: 1 });
+    // The reply names the location the worker read out of the record,
+    // evidence only a parsed record carries.
+    expect(await waitTrap(1)).toEqual({ kind: "trap", code: 1, recorded: "probe.rs:7:5" });
     expect(fixture.calls).toEqual([
       "install_panic_hook",
       "panic_record_ptr",

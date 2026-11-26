@@ -335,11 +335,11 @@ run_gate() {
                  # are built before the suites run, on the panic arm's
                  # pattern, so the trap cases never run on wasm older than
                  # the source and never skip. Outside this gate the suites
-                 # build on demand and fail by name when they cannot.
-                 command -v wasm-pack >/dev/null || {
-                   echo "wasm-pack is not installed. See docs/DEVELOPER_SETUP.md" >&2
-                   return 1
-                 }
+                 # build on demand and fail by name when they cannot. No
+                 # wasm-pack presence check sits here: `"$0" wasm` above
+                 # already needs wasm-pack and a failure of any earlier
+                 # chained command must be reported as itself, never as a
+                 # missing tool.
                  wasm_remap_config &&
                  wasm-pack build crates/ocelli-wasm --target web \
                    --out-dir target/decode-trap-probe \

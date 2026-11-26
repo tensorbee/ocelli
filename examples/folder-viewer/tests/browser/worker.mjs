@@ -38,8 +38,9 @@
 // F-202 AC25 and AC26 run over the real wasm traps, never a synthetic error.
 // The two panic-probe modules are built before the suites by the
 // viewer-browser arm, on the panic gate arm's pattern, and on demand here
-// when missing, the way scripts/panic_probe.mjs reports a missing probe
-// module and names its build command:
+// when missing or older than the wasm crate's sources, the way
+// scripts/panic_probe.mjs reports a missing probe module and names its
+// build command:
 //   decode: wasm-pack build crates/ocelli-wasm --target web --out-dir
 //           target/decode-trap-probe -- --no-default-features --features
 //           decode-worker,panic-probe
@@ -57,7 +58,7 @@
 /* global remoteOwner, remotePairs, remoteFlushBatch */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { createServer } from "node:net";
 import http from "node:http";
 import { join } from "node:path";
@@ -217,15 +218,38 @@ const TRAP_BUILDS = {
   },
 };
 
-// Builds one trap probe module when the viewer-browser arm has not, and
-// fails by name when it cannot, the way scripts/panic_probe.mjs reports a
-// missing probe module.
+// The newest mtime under the wasm crate's sources and its Cargo.toml, the
+// inputs a probe build compiles.
+function wasmSourcesMtime() {
+  const crate = join(REPO, "crates/ocelli-wasm");
+  let newest = statSync(join(crate, "Cargo.toml")).mtimeMs;
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else newest = Math.max(newest, statSync(path).mtimeMs);
+    }
+  };
+  walk(join(crate, "src"));
+  return newest;
+}
+
+// Builds one trap probe module when the viewer-browser arm has not, or when
+// the build on disk is older than the wasm crate's sources, and fails by
+// name when it cannot, the way scripts/panic_probe.mjs reports a missing
+// probe module. Both the glue and the binary must exist: a build that left
+// one behind is not a build. The gate path rebuilds both probes before the
+// suites, so this staleness rebuild only guards a local run against
+// trapping on a probe compiled from older sources.
 function ensureTrapProbe(which) {
   const build = TRAP_BUILDS[which];
   const wasm = join(REPO, build.dir, "ocelli_wasm_bg.wasm");
-  if (existsSync(wasm)) return null;
+  const glue = join(REPO, build.dir, "ocelli_wasm.js");
+  const stale = !existsSync(wasm) || !existsSync(glue)
+    || statSync(wasm).mtimeMs < wasmSourcesMtime();
+  if (!stale) return null;
   const built = spawnSync("wasm-pack", build.args, { cwd: REPO, stdio: "inherit" });
-  if (built.status !== 0 || !existsSync(wasm)) {
+  if (built.status !== 0 || !existsSync(wasm) || !existsSync(glue)) {
     return `the ${which} trap probe module could not be built: wasm-pack ${build.args.join(" ")}`;
   }
   return null;
@@ -241,7 +265,7 @@ async function recordTrapReplies(page, hook, sink) {
     const original = window[name];
     window[name] = (pair, data) => {
       if (data && data.kind === "trap") {
-        window[key].push({ keys: Object.keys(data), code: data.code });
+        window[key].push({ keys: Object.keys(data), code: data.code, recorded: data.recorded });
       }
       return original(pair, data);
     };
@@ -569,6 +593,16 @@ async function main() {
       assert.ok(!unarmedPage.includes("window.__ocelliTestArming=true;"), "the unarmed page carries the arming bootstrap");
       const unarmedGlue = await (await fetch(unarmedOrigin + "/lib/ocelli-wasm-decode/ocelli_wasm.js")).text();
       assert.ok(!unarmedGlue.includes("panic_probe_trigger"), "the unarmed decode glue exports the probe");
+      // The trap query flags are inert on the unarmed page, not merely
+      // unserved: the page's flag reader only runs behind the arming
+      // global, so loading the page with a trap query flag leaves both
+      // arming globals undefined.
+      const unarmedTrapPage = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+      await unarmedTrapPage.goto(unarmedOrigin + "/?ocelli-test-trap-decode");
+      assert.equal(await unarmedTrapPage.evaluate(() =>
+        window.__ocelliTestArming === undefined && window.__ocelliTestFlags === undefined), true,
+        "the unarmed page armed from the trap query flag");
+      await unarmedTrapPage.close();
       console.log("AC25, AC26: the unarmed server answers both trap routes 404 test-arming and arms nothing");
     } finally {
       await stopViewer(unarmed.child);
@@ -606,11 +640,16 @@ async function main() {
       const { chromium } = await loadPlaywright();
       armedBrowser = await chromium.launch();
 
-      // The instance fetch count the network log (the upstream's request
-      // record) keeps for the staged instance.
+      // The instance retrieval count the network log (the upstream's request
+      // record) keeps for the staged instance. Only GETs count: the
+      // provider's Accept value is not CORS-safelisted, so every retrieval
+      // is preflighted, and an OPTIONS preflight is not a fetch of the
+      // instance. Chromium caches a preflight with no Max-Age for a few
+      // seconds, so a method-blind count would make a correct recovery
+      // green or red depending on how long after the pick it lands.
       const instanceFetches = () =>
         upstream.requests.filter((request) =>
-          request.path.includes(`/instances/${QUADRANTS}`)).length;
+          request.method === "GET" && request.path.includes(`/instances/${QUADRANTS}`)).length;
 
       // AC25. The decode worker traps on the very instance holding the
       // staged body: the served decode module is the panic-probe build and
@@ -634,27 +673,44 @@ async function main() {
         const beforePick = instanceFetches();
         await trapPage.locator("#remote-list button", { hasText: QUADRANTS }).click();
         await state(trapPage, FETCHED);
+        assert.equal(await trapPage.evaluate(() => remoteProvider.readStagedInfo() !== null), true,
+          "the picked body was not staged in the page's provider before the display");
         const beforeTrap = instanceFetches();
-        // One plain pick's retrieval shape, so the recovery is compared
-        // against what a fetch records, never against an assumed count.
+        // The row's count is exact: one plain pick retrieves the instance
+        // once, and the recovery below retrieves it exactly once again.
         const pickFetches = beforeTrap - beforePick;
-        assert.ok(pickFetches >= 1, `a plain pick fetched the instance ${pickFetches} times`);
+        assert.equal(pickFetches, 1,
+          `a plain pick fetched the instance ${pickFetches} times, not exactly once`);
         await trapPage.click("#remote-display");
         await state(trapPage, FAILED);
         const traps = await trapsOf(trapPage, "__f202DecodeTraps");
         assert.equal(traps.length, 1, `the decode trap reported ${JSON.stringify(traps)}`);
-        assert.deepEqual(traps[0].keys, ["kind", "code"], "the trap reply is not the plain trap shape");
+        // The armed trap reply carries what only a read record holds: the
+        // record's own location line, which the worker posts as `recorded`.
+        // The fallback reply, posted when the worker read no record, is the
+        // same code with nothing read, so only this field proves the AC25
+        // obligation that the record is read with no export call.
+        assert.deepEqual(traps[0].keys, ["kind", "code", "recorded"],
+          "the armed trap reply is not the read-record shape");
         assert.equal(traps[0].code, 1, "the trap reply did not carry the panic record's code");
+        assert.ok(typeof traps[0].recorded === "string" && /lib\.rs:\d+:\d+$/.test(traps[0].recorded),
+          `the trap reply carries no read record's location: ${JSON.stringify(traps[0])}`);
         assert.equal(await trapPage.evaluate(() => activeViewport().remoteDisplayed), false,
           "the trap left the cell remote");
         assert.equal(instanceFetches(), beforeTrap, "the trap itself fetched the instance again");
-        // The recovery Display: one plain fetch's worth of new instance
-        // requests, both workers respawned, the body restaged and the frame
-        // displayed. No more and no fewer retrievals than the first pick.
+        // AC25 states the trap fires with the body already staged in the
+        // trapped instance and gone from the page: the Display took the
+        // staged body out of the provider exactly once, so the page holds
+        // no copy it could redisplay without the refetch the recovery
+        // below proves.
+        assert.equal(await trapPage.evaluate(() => remoteProvider.readStagedInfo()), null,
+          "the trapped instance's body is still held by the page after the trap");
+        // The recovery Display: exactly one new instance retrieval, both
+        // workers respawned, the body restaged and the frame displayed.
         await trapPage.locator("#remote-list button", { hasText: QUADRANTS }).click();
         await state(trapPage, FETCHED);
-        assert.equal(instanceFetches() - beforeTrap, pickFetches,
-          `the recovery fetched the instance ${instanceFetches() - beforeTrap} times, not the ${pickFetches} a plain fetch records`);
+        assert.equal(instanceFetches() - beforeTrap, 1,
+          `the recovery fetched the instance ${instanceFetches() - beforeTrap} times, not exactly once`);
         await trapPage.click("#remote-display");
         await state(trapPage, SHOWN);
         const spawns = await trapPage.evaluate(() => window.__f202DecodeSpawns);
@@ -693,20 +749,27 @@ async function main() {
         await state(trapPage, FETCHED);
         const beforeTrap = instanceFetches();
         const pickFetches = beforeTrap - beforePick;
+        assert.equal(pickFetches, 1,
+          `a plain pick fetched the instance ${pickFetches} times, not exactly once`);
         await trapPage.click("#remote-display");
         await state(trapPage, FAILED);
         const traps = await trapsOf(trapPage, "__f202RenderTraps");
         assert.equal(traps.length, 1, `the render trap reported ${JSON.stringify(traps)}`);
-        assert.deepEqual(traps[0].keys, ["kind", "code"], "the trap reply is not the plain trap shape");
+        // The same read-record evidence as the decode trap above: the
+        // location line only a parsed record carries.
+        assert.deepEqual(traps[0].keys, ["kind", "code", "recorded"],
+          "the armed trap reply is not the read-record shape");
         assert.equal(traps[0].code, 1, "the trap reply did not carry the panic record's code");
+        assert.ok(typeof traps[0].recorded === "string" && /lib\.rs:\d+:\d+$/.test(traps[0].recorded),
+          `the trap reply carries no read record's location: ${JSON.stringify(traps[0])}`);
         assert.equal(await trapPage.evaluate(() => activeViewport().remoteDisplayed), false,
           "the trap left the cell remote");
         assert.deepEqual(await localPixels(trapPage), localBefore,
           "the render trap took the local image with it");
         await trapPage.locator("#remote-list button", { hasText: QUADRANTS }).click();
         await state(trapPage, FETCHED);
-        assert.equal(instanceFetches() - beforeTrap, pickFetches,
-          `the recovery fetched the instance ${instanceFetches() - beforeTrap} times, not the ${pickFetches} a plain fetch records`);
+        assert.equal(instanceFetches() - beforeTrap, 1,
+          `the recovery fetched the instance ${instanceFetches() - beforeTrap} times, not exactly once`);
         await trapPage.click("#remote-display");
         await state(trapPage, SHOWN);
         const spawns = await trapPage.evaluate(() => window.__f202RenderSpawns);

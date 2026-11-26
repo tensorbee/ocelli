@@ -218,8 +218,14 @@
  *                                          hit. `intent` is the
  *                                          publication intent token the
  *                                          page echoes on settle.
- *   trap   { kind, code }                  a wasm trap, permanently
- *                                          poisoned
+ *   trap   { kind, code, recorded? }       a wasm trap, permanently
+ *                                          poisoned. `recorded` carries the
+ *                                          panic record's own location line
+ *                                          and is present only when a
+ *                                          record was read and the served
+ *                                          glue exports
+ *                                          panic_probe_trigger, the
+ *                                          test-only probe build
  *
  * Only the render worker's `facts` relay authorizes paint: the page settles
  * from it, and the worker publishes only on that settle. The decode
@@ -281,7 +287,13 @@
  * further export call, posts the plain numeric trap code, and poisons this
  * worker permanently: every later message, page or port, is answered with
  * the same trap and no export call. No release runs after a trap. Recovery
- * is owner respawn.
+ * is owner respawn. Under arming only, when the served glue exports
+ * `panic_probe_trigger` and a record was read, the reply that reports the
+ * trap also carries the record's location line as `recorded`, so a reader
+ * can tell a read record from the fallback reply, which posts the same code
+ * with nothing read. Every later answer posts the plain code alone.
+ * Production glue never exports the probe, so the production reply keeps
+ * the plain shape.
  *
  * ## The event ring
  *
@@ -548,7 +560,17 @@ function takeTrap() {
   stackSeries = null;
   stackFrames = 0;
   disarmRingTimer();
-  post({ kind: "trap", code: lastTrapCode });
+  // Under arming only, the reply carries what only a read record holds:
+  // the record's own location line. The probe build's glue exports
+  // panic_probe_trigger and production glue never does, so the production
+  // reply keeps its documented shape, and the AC25 and AC26 browser cases
+  // can tell a record the worker read from the fallback reply, which posts
+  // the same code with nothing read.
+  const reply = { kind: "trap", code: lastTrapCode };
+  if (record !== null && glue !== null && Object.hasOwn(glue, "panic_probe_trigger")) {
+    reply.recorded = record.location;
+  }
+  post(reply);
 }
 
 /**

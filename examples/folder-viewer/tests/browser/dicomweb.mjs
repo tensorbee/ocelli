@@ -161,8 +161,10 @@ async function startSyntheticDicomweb({ origin, origins, study, series, instance
   const port = typeof address === "object" && address !== null ? address.port : 0;
   const url = `http://127.0.0.1:${port}/dicom-web`;
 
-  // The close destroys the live sockets first: a node-side global fetch's
-  // keep-alive connection would otherwise make Server.close wait forever.
+  // The close destroys the live sockets first: the browser pages' keep-alive
+  // connections to this upstream would otherwise make Server.close wait
+  // forever. The suites' node-side fetches go to the viewer origins, never
+  // here.
   const sockets = new Set();
   server.on("connection", (socket) => {
     sockets.add(socket);

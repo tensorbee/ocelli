@@ -74,7 +74,14 @@
  *   metadata { kind, id, requestToken, generation, decodeGeneration,
  *              study, series, instance, parseCount, rows }
  *                                              the staged instance's rows
- *   trap   { kind, code }                       a wasm trap, permanently
+ *   trap   { kind, code, recorded? }            a wasm trap, permanently.
+ *                                              `recorded` carries the panic
+ *                                              record's own location line
+ *                                              and is present only when a
+ *                                              record was read and the
+ *                                              served glue exports
+ *                                              panic_probe_trigger, the
+ *                                              test-only probe build
  *
  * Decode worker to render worker, on the bound port:
  *
@@ -152,7 +159,13 @@
  * further export call, posts the plain numeric trap code, and poisons this
  * worker permanently: every later message is answered with the same trap
  * and no export call. No `release_body` or `release_bulk` runs after a
- * trap. Recovery is owner respawn.
+ * trap. Recovery is owner respawn. Under arming only, when the served glue
+ * exports `panic_probe_trigger` and a record was read, the reply that
+ * reports the trap also carries the record's location line as `recorded`,
+ * so a reader can tell a read record from the fallback reply, which posts
+ * the same code with nothing read. Every later answer posts the plain code
+ * alone. Production glue never exports the probe, so the production reply
+ * keeps the plain shape.
  */
 
 const BULK_URL = "/lib/ocelli-core/bulk.js";
@@ -343,7 +356,17 @@ function takeTrap() {
   nativeOwned = false;
   ticket = 0;
   clearStageMetadata();
-  post({ kind: "trap", code: lastTrapCode });
+  // Under arming only, the reply carries what only a read record holds:
+  // the record's own location line. The probe build's glue exports
+  // panic_probe_trigger and production glue never does, so the production
+  // reply keeps its documented shape, and the AC25 and AC26 browser cases
+  // can tell a record the worker read from the fallback reply, which posts
+  // the same code with nothing read.
+  const reply = { kind: "trap", code: lastTrapCode };
+  if (record !== null && glue !== null && Object.hasOwn(glue, "panic_probe_trigger")) {
+    reply.recorded = record.location;
+  }
+  post(reply);
 }
 
 /**
