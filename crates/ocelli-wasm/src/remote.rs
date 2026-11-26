@@ -138,7 +138,7 @@ const MASK_HEADER_BYTES: usize = 44;
 
 /// The mask wire's reserved maximum for one staged instance: the header
 /// plus both packed planes at `ceil(pixels / 8)` each, checked arithmetic,
-/// pre-sized once at stage time. At 8192 by 8192 that is 16,777,260 bytes.
+/// reserved at the first masked decode of the staged instance. At 8192 by 8192 that is 16,777,260 bytes.
 fn mask_wire_max(pixels: usize) -> Option<usize> {
     let plane = pixels.checked_add(7)?.checked_div(8)?;
     let planes = plane.checked_mul(2)?;
@@ -2400,8 +2400,9 @@ mod exports {
         with(|staged| staged.facts_ptr()).unwrap_or(0)
     }
 
-    /// F-247. The write address of the pre-sized mask wire buffer, or 0
-    /// when nothing is staged. The length is `mask_len`, 0 for an unmasked
+    /// F-247. The write address of the mask wire buffer, reserved at the
+    /// first masked decode of the staged instance, or 0 before any masked
+    /// decode or when nothing is staged. The length is `mask_len`, 0 for an unmasked
     /// frame, so the copy-out runs only when there are bytes to copy.
     #[cfg(not(feature = "render-worker"))]
     #[wasm_bindgen(js_name = mask_ptr)]
