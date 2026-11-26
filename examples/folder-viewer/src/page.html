@@ -1119,6 +1119,15 @@
 </div>
 <script>
 const SVGNS = "http://www.w3.org/2000/svg";
+// The test-only arming flags of AC25 and AC26. The serving process injects
+// the bootstrap line under OCELLI_TEST_ARMING only, so without it nothing
+// here runs and the query flags are inert on every code path whatever the
+// query string carries. Each flag is consumed the first time it is used.
+const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render"];
+if (window.__ocelliTestArming === true) {
+  const asked = new URLSearchParams(window.location.search);
+  window.__ocelliTestFlags = REMOTE_TEST_FLAG_NAMES.filter((name) => asked.has(name));
+}
 const FRAME_LIST_CAP = 65536;
 const FILE_CAP = 1024 * 1024 * 1024;
 const GRID_CAP = 32 * 1024 * 1024;
@@ -2257,6 +2266,21 @@ function remoteState(text) {
   document.getElementById("remote-state").textContent = text;
 }
 
+// Consumes one one-shot arming flag into the stage message's trap field, or
+// returns undefined when the page is not armed. The armed page always states
+// its decision: the flag's first use arms the spawn's trap point, and after
+// it is consumed every later stage disarms, which is what lets the respawned
+// pair run the same served trap module without trapping. The unarmed page
+// omits the field, so the served message is byte-identical to today.
+function remoteTestTrapArm(name) {
+  if (window.__ocelliTestArming !== true) return undefined;
+  const flags = Array.isArray(window.__ocelliTestFlags) ? window.__ocelliTestFlags : [];
+  const at = flags.indexOf(name);
+  if (at < 0) return false;
+  flags.splice(at, 1);
+  return true;
+}
+
 function remoteError(error) {
   if (error && error.code === "Aborted") return;
   if (!remoteProvider) {
@@ -2723,6 +2747,9 @@ async function remoteDisplay(target) {
       series: identity.seriesUid,
       instance: identity.instanceUid
     };
+    // The test-only trap arm of AC25, stated only on the armed page.
+    const trapArm = remoteTestTrapArm("ocelli-test-trap-decode");
+    if (trapArm !== undefined) message.testTrap = trapArm;
     const transfer = [body];
     if (first) {
       message.port = pair.channel.port1;
@@ -2857,6 +2884,11 @@ function remoteStageRender(pair, owner) {
   }
   pair.pending.set(id, { worker: "render", kind: "stageRender", owner, handle: (reply) => remoteRenderStageReply(pair, owner, reply) });
   const message = { kind: "stage", id, decode: owner.decodeGeneration, sourceKind: owner.sourceKind };
+  // The test-only trap arm of AC26, stated only on the armed page. The
+  // render worker's arming point runs on the canvas-carrying stage, which
+  // is this spawn's first activating stage, where the flag is consumed.
+  const trapArm = remoteTestTrapArm("ocelli-test-trap-render");
+  if (trapArm !== undefined) message.testTrap = trapArm;
   let transfer = [];
   if (!pair.renderBound) {
     pair.renderBound = true;

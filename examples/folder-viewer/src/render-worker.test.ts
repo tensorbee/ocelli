@@ -2276,6 +2276,26 @@ describe("the render worker's trap path", () => {
       "panic_probe_trigger",
     ]);
   });
+
+  it("skips the arming point when the page's consumed flag disarms the stage", async () => {
+    // The page's one-shot arming flag is consumed by the first spawn, so
+    // every later spawn's activating stage states testTrap false. The
+    // served module still exports the probe and the disarmed bind calls
+    // none of it, which is what lets the respawned pair rebind and show.
+    const fixture = makeGlue({ withProbeTrigger: true });
+    const realm = await boot(fixture.glue);
+    send(realm, stageMessage({ id: 1, testTrap: false }));
+    expect(await waitReply(1, "status")).toMatchObject({ ok: true, bound: true });
+    expect(fixture.calls.some((call) => call === "panic_probe_trigger")).toBe(false);
+  });
+
+  it("refuses a stage testTrap that is not a boolean", async () => {
+    const fixture = makeGlue({ withProbeTrigger: true });
+    const realm = await boot(fixture.glue);
+    send(realm, stageMessage({ id: 1, testTrap: "yes" }));
+    expect(await waitRefusal("InvalidValue", 1)).toMatchObject({ id: 1 });
+    expect(fixture.calls.some((call) => call === "bindCpuCanvas")).toBe(false);
+  });
 });
 
 

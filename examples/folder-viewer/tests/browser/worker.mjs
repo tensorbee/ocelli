@@ -31,16 +31,38 @@
 // = 228.92, so the display bytes are 0, 55, 113 and 229, and the two
 // choices name distinguishable frames.
 //
-// This script acquires no performance, security or trap evidence. Synthetic
-// files remain in memory on the DICOMweb upstream.
+// This script acquires the F-202 AC25 and AC26 trap evidence and no
+// performance or security evidence. Synthetic files remain in memory on the
+// DICOMweb upstream.
+//
+// F-202 AC25 and AC26 run over the real wasm traps, never a synthetic error.
+// The two panic-probe modules are built before the suites by the
+// viewer-browser arm, on the panic gate arm's pattern, and on demand here
+// when missing, the way scripts/panic_probe.mjs reports a missing probe
+// module and names its build command:
+//   decode: wasm-pack build crates/ocelli-wasm --target web --out-dir
+//           target/decode-trap-probe -- --no-default-features --features
+//           decode-worker,panic-probe
+//   render: wasm-pack build crates/ocelli-wasm --target web --out-dir
+//           target/render-trap-probe -- --features panic-probe
+// The arming setting OCELLI_TEST_ARMING makes serve.rs inject the page's
+// arming bootstrap and serve both trap builds at the module URLs the workers
+// already import, so a worker's own instance is the probe build. The page's
+// one-shot query flags ocelli-test-trap-decode and ocelli-test-trap-render
+// arm one spawn's trap point each. Without the arming setting the trap
+// routes answer 404 with X-Ocelli-Error: test-arming, which the unarmed
+// checks below assert.
 //
 // Browser globals inside page.evaluate callbacks.
 /* global remoteOwner, remotePairs, remoteFlushBatch */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { existsSync } from "node:fs";
 import { createServer } from "node:net";
 import http from "node:http";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { spawnSync } from "node:child_process";
 
 import { longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
@@ -52,6 +74,7 @@ const QUADRANTS = "2.25.203003";
 const JXL = "2.25.203004";
 const FETCHED = "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.";
 const SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
+const FAILED = "The remote workers failed. Fetch the instance and display it again.";
 
 function text(value, nul = false) {
   // PS3.5 6.2. CS, DS and the other string VRs pad with a space, which the
@@ -148,7 +171,9 @@ async function freePort() {
 
 // A test-only relay passes every byte through unchanged. It exists so the
 // page and the upstream share one origin shape with the other remote
-// suites, and so the control owns no upstream bytes of its own.
+// suites, and so the control owns no upstream bytes of its own. Its close
+// destroys the live sockets first: node's global fetch holds keep-alive
+// connections that would otherwise make Server.close wait forever.
 function relay(port, nativePort) {
   const server = http.createServer((req, res) => {
     const request = http.request({ hostname: "127.0.0.1", port: nativePort,
@@ -158,14 +183,89 @@ function relay(port, nativePort) {
     request.on("error", () => { res.writeHead(502); res.end(); });
     req.pipe(request);
   });
+  const sockets = new Set();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
   return new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(port, "127.0.0.1", () => resolve(server));
+    server.listen(port, "127.0.0.1", () => resolve({
+      close: () => new Promise((done) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => done());
+      }),
+    }));
   });
 }
 
 async function state(page, expected) {
   await page.waitForFunction((value) => document.querySelector("#remote-state")?.textContent === value, expected);
+}
+
+const REPO = fileURLToPath(new URL("../../../../", import.meta.url));
+const TRAP_BUILDS = {
+  decode: {
+    dir: "crates/ocelli-wasm/target/decode-trap-probe",
+    args: ["build", "crates/ocelli-wasm", "--target", "web", "--out-dir", "target/decode-trap-probe",
+      "--", "--no-default-features", "--features", "decode-worker,panic-probe"],
+  },
+  render: {
+    dir: "crates/ocelli-wasm/target/render-trap-probe",
+    args: ["build", "crates/ocelli-wasm", "--target", "web", "--out-dir", "target/render-trap-probe",
+      "--", "--features", "panic-probe"],
+  },
+};
+
+// Builds one trap probe module when the viewer-browser arm has not, and
+// fails by name when it cannot, the way scripts/panic_probe.mjs reports a
+// missing probe module.
+function ensureTrapProbe(which) {
+  const build = TRAP_BUILDS[which];
+  const wasm = join(REPO, build.dir, "ocelli_wasm_bg.wasm");
+  if (existsSync(wasm)) return null;
+  const built = spawnSync("wasm-pack", build.args, { cwd: REPO, stdio: "inherit" });
+  if (built.status !== 0 || !existsSync(wasm)) {
+    return `the ${which} trap probe module could not be built: wasm-pack ${build.args.join(" ")}`;
+  }
+  return null;
+}
+
+// The trap reply the page records is the RuntimeError-shape evidence: the
+// worker's export guard reads the panic record and posts the plain trap only
+// on `instanceof WebAssembly.RuntimeError`, so a synthetic Error would
+// surface as a stage or view refusal and never as this reply.
+async function recordTrapReplies(page, hook, sink) {
+  await page.evaluate(([name, key]) => {
+    window[key] = [];
+    const original = window[name];
+    window[name] = (pair, data) => {
+      if (data && data.kind === "trap") {
+        window[key].push({ keys: Object.keys(data), code: data.code });
+      }
+      return original(pair, data);
+    };
+  }, [hook, sink]);
+}
+
+async function trapsOf(page, sink) {
+  return page.evaluate((key) => window[key] ?? [], sink);
+}
+
+// Records each distinct pair spawn the page creates, in order, so a
+// recovery Display's respawn is observable as a second, different spawn.
+async function recordSpawns(page, sink) {
+  await page.evaluate((key) => {
+    window[key] = [];
+    const original = window.remotePairEnsure;
+    window.remotePairEnsure = () => {
+      const pair = original();
+      if (pair && pair.spawn != null && window[key][window[key].length - 1] !== pair.spawn) {
+        window[key].push(pair.spawn);
+      }
+      return pair;
+    };
+  }, sink);
 }
 
 // The decode worker puts its refusal code in the stage reply the page
@@ -202,6 +302,23 @@ async function remotePixels(page) {
   });
 }
 
+// The active cell's local view canvas, read the same test-only way the
+// remote canvas is. The render worker's trap must never take this image
+// with it: the local route is the page's own native instance.
+async function localPixels(page) {
+  return page.evaluate(() => {
+    const canvas = document.querySelector(".cell.active canvas.view");
+    if (!canvas) return null;
+    const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+    const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+    const side = Math.min(canvas.width, canvas.height);
+    const left = (canvas.width - side) / 2, top = (canvas.height - side) / 2;
+    const values = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]].map(([x, y]) =>
+      ctx.getImageData(Math.floor(left + side * x), Math.floor(top + side * y), 1, 1).data[0]);
+    return values;
+  });
+}
+
 async function dragPoint(page) {
   // The cell template carries the hidden local stage's view canvas, four
   // tile canvases and the remote wrapper's canvas, so the bare canvas
@@ -226,7 +343,10 @@ async function main() {
   const binary = process.env.F202_VIEWER_BINARY;
   if (!binary) throw new Error("F202_VIEWER_BINARY must name the separately built normal viewer");
   const port = await freePort(), origin = `http://127.0.0.1:${port}`;
-  const upstream = await startSyntheticDicomweb({ origin, study: STUDY, series: SERIES,
+  // The armed server's page origin is allocated before the upstream, whose
+  // CORS answers both relay origins.
+  const armedRelayPort = await freePort(), armedOrigin = `http://127.0.0.1:${armedRelayPort}`;
+  const upstream = await startSyntheticDicomweb({ origin, origins: [origin, armedOrigin], study: STUDY, series: SERIES,
     instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }, { uid: JXL, part10: jpegXlImage(JXL) }] });
   const nativePort = await freePort();
   const proxy = await relay(port, nativePort);
@@ -422,12 +542,195 @@ async function main() {
       "the workers stay usable before any draw: the valid instance displays");
     assert.deepEqual(firstErrors, []);
     console.log("AC8: the JPEG XL stage refusal names no fallback draw and the valid instance displays before and after a settled draw:", JSON.stringify(refusal));
+
+    // ---------------------------------------------------------------
+    // F-202 AC25 and AC26, the real wasm traps. The trap modules are the
+    // panic-probe builds; a missing build fails the suite by name above.
+    const decodeProblem = ensureTrapProbe("decode");
+    const renderProblem = ensureTrapProbe("render");
+    if (decodeProblem || renderProblem) throw new Error(decodeProblem ?? renderProblem);
+
+    // The unarmed checks first: a release viewer started without
+    // OCELLI_TEST_ARMING serves the trap routes 404 with the test-arming
+    // error, its page carries no bootstrap, and its decode glue exports no
+    // probe, so nothing arms.
+    const unarmedNativePort = await freePort();
+    const unarmed = await startViewer(binary, { OCELLI_PORT: String(unarmedNativePort),
+      OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
+    try {
+      const unarmedOrigin = `http://127.0.0.1:${unarmedNativePort}`;
+      for (const path of ["/lib/decode-trap-probe/ocelli_wasm.js", "/lib/decode-trap-probe/ocelli_wasm_bg.wasm",
+        "/lib/render-trap-probe/ocelli_wasm.js", "/lib/render-trap-probe/ocelli_wasm_bg.wasm"]) {
+        const reply = await fetch(unarmedOrigin + path);
+        assert.equal(reply.status, 404, `${path} answered ${reply.status} on the unarmed server`);
+        assert.equal(reply.headers.get("x-ocelli-error"), "test-arming", `${path} named no test-arming error`);
+      }
+      const unarmedPage = await (await fetch(unarmedOrigin + "/")).text();
+      assert.ok(!unarmedPage.includes("window.__ocelliTestArming=true;"), "the unarmed page carries the arming bootstrap");
+      const unarmedGlue = await (await fetch(unarmedOrigin + "/lib/ocelli-wasm-decode/ocelli_wasm.js")).text();
+      assert.ok(!unarmedGlue.includes("panic_probe_trigger"), "the unarmed decode glue exports the probe");
+      console.log("AC25, AC26: the unarmed server answers both trap routes 404 test-arming and arms nothing");
+    } finally {
+      await stopViewer(unarmed.child);
+    }
+
+    // The armed server: the same release binary with the arming setting, on
+    // its own relay so its page origin has one shape.
+    const armedNativePort = await freePort();
+    const armedViewer = await startViewer(binary, { OCELLI_PORT: String(armedNativePort),
+      OCELLI_TEST_ARMING: "1",
+      OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
+    const armedProxy = await relay(armedRelayPort, armedNativePort);
+    let armedBrowser;
+    try {
+      // The armed serving, read straight over HTTP before any browser runs.
+      const armedPage = await (await fetch(armedOrigin + "/")).text();
+      assert.ok(armedPage.includes("window.__ocelliTestArming=true;"), "the armed page carries no arming bootstrap");
+      for (const [path, mime] of [
+        ["/lib/decode-trap-probe/ocelli_wasm.js", "text/javascript; charset=utf-8"],
+        ["/lib/decode-trap-probe/ocelli_wasm_bg.wasm", "application/wasm"],
+        ["/lib/render-trap-probe/ocelli_wasm.js", "text/javascript; charset=utf-8"],
+        ["/lib/render-trap-probe/ocelli_wasm_bg.wasm", "application/wasm"],
+      ]) {
+        const reply = await fetch(armedOrigin + path);
+        assert.equal(reply.status, 200, `${path} answered ${reply.status} on the armed server`);
+        assert.equal(reply.headers.get("content-type"), mime, `${path} served ${reply.headers.get("content-type")}`);
+      }
+      const armedDecodeGlue = await (await fetch(armedOrigin + "/lib/ocelli-wasm-decode/ocelli_wasm.js")).text();
+      assert.ok(armedDecodeGlue.includes("panic_probe_trigger"),
+        "the armed decode route did not serve the probe build at the URL the worker imports");
+      const armedRenderGlue = await (await fetch(armedOrigin + "/lib/ocelli-wasm/ocelli_wasm.js")).text();
+      assert.ok(armedRenderGlue.includes("panic_probe_trigger"),
+        "the armed render route did not serve the probe build at the URL the worker imports");
+
+      const { chromium } = await loadPlaywright();
+      armedBrowser = await chromium.launch();
+
+      // The instance fetch count the network log (the upstream's request
+      // record) keeps for the staged instance.
+      const instanceFetches = () =>
+        upstream.requests.filter((request) =>
+          request.path.includes(`/instances/${QUADRANTS}`)).length;
+
+      // AC25. The decode worker traps on the very instance holding the
+      // staged body: the served decode module is the panic-probe build and
+      // the one-shot page flag arms the trap point after stage_body
+      // succeeds. The page shows the refetch sentence, and the next Display
+      // respawns both workers, records exactly one new instance fetch,
+      // restages and displays.
+      {
+        const trapPage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+        trapPage.setDefaultTimeout(30000);
+        const trapErrors = [];
+        trapPage.on("pageerror", (error) => trapErrors.push(error.message));
+        await trapPage.goto(armedOrigin + "/?ocelli-test-trap-decode");
+        assert.equal(await trapPage.evaluate(() => window.__ocelliTestArming === true), true,
+          "the armed page's flag reader never ran");
+        await recordTrapReplies(trapPage, "remoteDecodeReply", "__f202DecodeTraps");
+        await recordSpawns(trapPage, "__f202DecodeSpawns");
+        await trapPage.click("#source-dicomweb");
+        await trapPage.locator("#remote-list button", { hasText: STUDY }).click();
+        await trapPage.locator("#remote-list button", { hasText: SERIES }).click();
+        const beforePick = instanceFetches();
+        await trapPage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+        await state(trapPage, FETCHED);
+        const beforeTrap = instanceFetches();
+        // One plain pick's retrieval shape, so the recovery is compared
+        // against what a fetch records, never against an assumed count.
+        const pickFetches = beforeTrap - beforePick;
+        assert.ok(pickFetches >= 1, `a plain pick fetched the instance ${pickFetches} times`);
+        await trapPage.click("#remote-display");
+        await state(trapPage, FAILED);
+        const traps = await trapsOf(trapPage, "__f202DecodeTraps");
+        assert.equal(traps.length, 1, `the decode trap reported ${JSON.stringify(traps)}`);
+        assert.deepEqual(traps[0].keys, ["kind", "code"], "the trap reply is not the plain trap shape");
+        assert.equal(traps[0].code, 1, "the trap reply did not carry the panic record's code");
+        assert.equal(await trapPage.evaluate(() => activeViewport().remoteDisplayed), false,
+          "the trap left the cell remote");
+        assert.equal(instanceFetches(), beforeTrap, "the trap itself fetched the instance again");
+        // The recovery Display: one plain fetch's worth of new instance
+        // requests, both workers respawned, the body restaged and the frame
+        // displayed. No more and no fewer retrievals than the first pick.
+        await trapPage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+        await state(trapPage, FETCHED);
+        assert.equal(instanceFetches() - beforeTrap, pickFetches,
+          `the recovery fetched the instance ${instanceFetches() - beforeTrap} times, not the ${pickFetches} a plain fetch records`);
+        await trapPage.click("#remote-display");
+        await state(trapPage, SHOWN);
+        const spawns = await trapPage.evaluate(() => window.__f202DecodeSpawns);
+        assert.equal(spawns.length, 2, `the trap respawned ${spawns.length} pairs, not both workers once`);
+        assert.notEqual(spawns[0], spawns[1], "the Display after the trap reused the poisoned pair");
+        assert.deepEqual(await remotePixels(trapPage), [0, 64, 128, 255],
+          "the recovery did not restage and display the refetched instance");
+        assert.deepEqual(trapErrors, [], "the armed decode trap surfaced a page error");
+        await trapPage.close();
+        console.log("AC25: the decode worker's real wasm trap shows the refetch sentence and the next Display respawns, refetches once, restages and displays");
+      }
+
+      // AC26. The render worker traps the same way, on its own instance,
+      // after the bind. The local image is unaffected because the local
+      // route is the page's own native instance, and the next Display
+      // respawns both workers and rebinds the remote canvas.
+      {
+        const trapPage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+        trapPage.setDefaultTimeout(30000);
+        const trapErrors = [];
+        trapPage.on("pageerror", (error) => trapErrors.push(error.message));
+        await trapPage.goto(armedOrigin + "/?ocelli-test-trap-render");
+        // The local image first, so unaffectedness has something to name.
+        await trapPage.click("#source-synthetic");
+        await trapPage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+        const localBefore = await localPixels(trapPage);
+        assert.ok(Array.isArray(localBefore) && localBefore.length === 4,
+          "the local image had no readable pixels before the trap");
+        await recordTrapReplies(trapPage, "remoteRenderReply", "__f202RenderTraps");
+        await recordSpawns(trapPage, "__f202RenderSpawns");
+        await trapPage.click("#source-dicomweb");
+        await trapPage.locator("#remote-list button", { hasText: STUDY }).click();
+        await trapPage.locator("#remote-list button", { hasText: SERIES }).click();
+        const beforePick = instanceFetches();
+        await trapPage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+        await state(trapPage, FETCHED);
+        const beforeTrap = instanceFetches();
+        const pickFetches = beforeTrap - beforePick;
+        await trapPage.click("#remote-display");
+        await state(trapPage, FAILED);
+        const traps = await trapsOf(trapPage, "__f202RenderTraps");
+        assert.equal(traps.length, 1, `the render trap reported ${JSON.stringify(traps)}`);
+        assert.deepEqual(traps[0].keys, ["kind", "code"], "the trap reply is not the plain trap shape");
+        assert.equal(traps[0].code, 1, "the trap reply did not carry the panic record's code");
+        assert.equal(await trapPage.evaluate(() => activeViewport().remoteDisplayed), false,
+          "the trap left the cell remote");
+        assert.deepEqual(await localPixels(trapPage), localBefore,
+          "the render trap took the local image with it");
+        await trapPage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+        await state(trapPage, FETCHED);
+        assert.equal(instanceFetches() - beforeTrap, pickFetches,
+          `the recovery fetched the instance ${instanceFetches() - beforeTrap} times, not the ${pickFetches} a plain fetch records`);
+        await trapPage.click("#remote-display");
+        await state(trapPage, SHOWN);
+        const spawns = await trapPage.evaluate(() => window.__f202RenderSpawns);
+        assert.equal(spawns.length, 2, `the trap respawned ${spawns.length} pairs, not both workers once`);
+        assert.notEqual(spawns[0], spawns[1], "the Display after the trap reused the poisoned pair");
+        assert.deepEqual(await remotePixels(trapPage), [0, 64, 128, 255],
+          "the respawned remote canvas was not rebound and did not display");
+        assert.deepEqual(trapErrors, [], "the armed render trap surfaced a page error");
+        await trapPage.close();
+        console.log("AC26: the render worker's real wasm trap leaves the local image untouched and the next Display respawns and rebinds the remote canvas");
+      }
+    } finally {
+      try { if (armedBrowser) await armedBrowser.close(); }
+      finally {
+        try { await stopViewer(armedViewer.child); }
+        finally { await armedProxy.close(); }
+      }
+    }
   } finally {
     try { if (browser) await browser.close(); }
     finally {
       try { if (viewer) await stopViewer(viewer.child); }
       finally {
-        try { await new Promise((resolve) => proxy.close(resolve)); }
+        try { await proxy.close(); }
         finally { await upstream.close(); }
       }
     }

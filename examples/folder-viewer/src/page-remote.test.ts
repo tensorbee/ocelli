@@ -29,7 +29,7 @@ const FACTS = {
 
 // The lifecycle functions plus the painters showRemoteFrame and
 // remoteRelease reach for, all extracted as the page's actual source.
-const LIFECYCLE = ["remoteWaveformView", "remoteLayoutWaveform", "remoteSendWaveformResize", "remoteCanvasFault", "remoteWaveformRefusalCode", "remoteWaveformInput", "remoteWaveformPoint", "remoteClearWaveformPoints", "remoteClearWaveformInput", "remoteQueueWaveform", "remoteWaveformResult", "remoteWaveformText", "remoteWaveformScale", "remoteWaveformWheel", "remoteWaveformReadout", "remoteWaveformDown", "remoteWaveformMove", "remoteWaveformUp","pixelDelta","remoteWaveformKeys", "remoteWaveformMetadata", "remoteWaveformRelay", "remoteWaveformRefused", "remoteSendWaveformView","positionRemotePanel", "remoteOwns", "remoteLocalAction", "remotePrepareActivation", "remoteSyncViewportChrome", "remoteDeferred", "remoteNextRpcId", "remoteSyncActions",
+const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWaveform", "remoteSendWaveformResize", "remoteCanvasFault", "remoteWaveformRefusalCode", "remoteWaveformInput", "remoteWaveformPoint", "remoteClearWaveformPoints", "remoteClearWaveformInput", "remoteQueueWaveform", "remoteWaveformResult", "remoteWaveformText", "remoteWaveformScale", "remoteWaveformWheel", "remoteWaveformReadout", "remoteWaveformDown", "remoteWaveformMove", "remoteWaveformUp","pixelDelta","remoteWaveformKeys", "remoteWaveformMetadata", "remoteWaveformRelay", "remoteWaveformRefused", "remoteSendWaveformView","positionRemotePanel", "remoteOwns", "remoteLocalAction", "remotePrepareActivation", "remoteSyncViewportChrome", "remoteDeferred", "remoteNextRpcId", "remoteSyncActions",
   "remotePairEnsure", "remotePost", "remotePairWire", "remoteStillOwner", "remoteFailOwner", "remoteDisplay",
   "remoteParsePresets", "remoteCatalogue", "remoteSyncPresets", "remoteChoosePreset", "remoteNormalizeWindow", "remoteWindowCandidate", "chooseRow", "typingTarget", "oneToOneView", "togglePlay", "remoteStageReply", "remoteStageRender", "remoteRenderStageReply", "remoteSelectFrame", "remoteStepFrame", "remoteScheduleBatch", "remoteFrameCurrent", "remoteRecoverIntent", "remoteShowFrame", "remoteShowReply",
   "remoteDecodeRefusal", "remoteFactsRelay", "remoteWindowFromFacts", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
@@ -430,6 +430,25 @@ async function published(overrides: Record<string, unknown> = {}) {
   expect(vp.remoteDisplayed).toBe(true);
   return { h, vp, provider, pair, showId, settleId, oddId };
 }
+
+describe("the one-shot test arming flags", () => {
+  it("arms once, then disarms every later stage, and stays absent on an unarmed page", () => {
+    const armed = page(["remoteTestTrapArm"], {
+      window: { devicePixelRatio: 1, innerHeight: 800,
+        __ocelliTestArming: true, __ocelliTestFlags: ["ocelli-test-trap-decode", "ocelli-test-trap-render"] },
+    });
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-decode")).toBe(true);
+    // The flag is consumed: the next stage of the same page disarms.
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-decode")).toBe(false);
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-render")).toBe(true);
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-render")).toBe(false);
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-render")).toBe(false);
+    // A name the query never carried disarms without consuming anything.
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-probe-adapter")).toBe(false);
+    const unarmed = page(["remoteTestTrapArm"], { window: { devicePixelRatio: 1, innerHeight: 800 } });
+    expect(unarmed.call("remoteTestTrapArm", "ocelli-test-trap-decode")).toBeUndefined();
+  });
+});
 
 describe("the normal remote page lifecycle's staging and ownership", () => {
   it("takes the staged body exactly once and stages it with one port per spawn", async () => {

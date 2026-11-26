@@ -22,7 +22,7 @@
  * correlatable reply.
  *
  *   stage    { kind, id, canvas?, width?, height?, dpr?, port?,
- *              probeAdapter?, decode? }
+ *              probeAdapter?, decode?, testTrap? }
  *   commands { kind, id, generation, intent, buffer }
  *   show     { kind, id, generation, frame }
  *   settle   { kind, id, frame, intent, refine? }
@@ -365,7 +365,7 @@ const { EVENT_HEADER_BYTES, EVENT_RING_DROPPED_OFFSET } = generatedModule;
 
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
-  stage: ["kind", "id", "canvas", "width", "height", "dpr", "port", "probeAdapter", "decode", "sourceKind"],
+  stage: ["kind", "id", "canvas", "width", "height", "dpr", "port", "probeAdapter", "decode", "sourceKind", "testTrap"],
   commands: ["kind", "id", "generation", "intent", "frame", "buffer"],
   show: ["kind", "id", "generation", "frame"],
   settle: ["kind", "id", "frame", "intent", "refine"],
@@ -1016,6 +1016,9 @@ function validateRequest(data) {
     if (data.probeAdapter !== undefined && typeof data.probeAdapter !== "boolean") {
       throw invalid("InvalidValue", "stage probeAdapter is not a boolean");
     }
+    if (data.testTrap !== undefined && typeof data.testTrap !== "boolean") {
+      throw invalid("InvalidValue", "stage testTrap is not a boolean");
+    }
     if (data.sourceKind !== undefined && data.sourceKind !== 0 && data.sourceKind !== 1) {
       throw invalid("InvalidValue", "stage source kind is not a native disposition");
     }
@@ -1029,6 +1032,7 @@ function validateRequest(data) {
     request.dpr = data.dpr;
     request.port = data.port;
     request.probeAdapter = data.probeAdapter;
+    request.testTrap = data.testTrap;
     if (data.decode !== undefined) {
       request.decode = u32IndexOf(data.decode, "stage decode generation");
     }
@@ -1310,7 +1314,13 @@ async function runStage(request) {
     // not export panic_probe_trigger, the panic-probe build does, and the
     // call happens after the bind succeeds, on the instance that now owns
     // the canvas. A trap here poisons the worker before any ok reply.
-    if (Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
+    // The page's one-shot arming flag states its decision on the armed
+    // page: the flag's first use sends true, and after it is consumed every
+    // later spawn sends false, which is what lets the respawned pair bind
+    // and display. Every production and shimmed message omits the field,
+    // which keeps the export-presence arming the S48 suites shim.
+    if (request.testTrap !== false &&
+      Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
       guarded("panic_probe_trigger")();
     }
   }

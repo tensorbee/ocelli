@@ -216,7 +216,7 @@ const WAVEFORM_ERROR_CODES = new Set([
 
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
-  stage: ["kind", "id", "body", "boundary", "study", "series", "instance", "port"],
+  stage: ["kind", "id", "body", "boundary", "study", "series", "instance", "port", "testTrap"],
   decode: ["kind", "id", "generation", "frame", "study", "series", "instance"],
   facts: ["kind", "id", "frame"],
   status: ["kind", "id"],
@@ -458,12 +458,16 @@ function validateRequest(data) {
     ) {
       throw invalid("InvalidValue", "stage port is not a MessagePort");
     }
+    if (data.testTrap !== undefined && typeof data.testTrap !== "boolean") {
+      throw invalid("InvalidValue", "stage testTrap is not a boolean");
+    }
     request.body = data.body;
     request.boundary = data.boundary;
     request.study = data.study;
     request.series = data.series;
     request.instance = data.instance;
     request.port = data.port;
+    request.testTrap = data.testTrap;
   } else if (data.kind === "decode") {
     if (!Number.isSafeInteger(data.generation) || data.generation < 0 || data.generation > U32_MAX) {
       throw invalid("InvalidValue", "decode generation is not a u32");
@@ -812,7 +816,14 @@ async function runStage(request) {
   // not export panic_probe_trigger, the panic-probe build does, and the
   // call happens after stage_body succeeds, on the instance that now holds
   // the staged body. A trap here poisons the worker before any ok reply.
-  if (Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
+  // The page's one-shot arming flag states its decision on the armed page:
+  // the flag's first use sends true, and after it is consumed every later
+  // stage of the respawned pair sends false, which is what lets the
+  // recovery display run the same served module without trapping. Every
+  // production and shimmed message omits the field, which keeps the
+  // export-presence arming the S48 suites shim.
+  if (request.testTrap !== false &&
+    Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
     guarded("panic_probe_trigger")();
   }
   replyStatus(request);

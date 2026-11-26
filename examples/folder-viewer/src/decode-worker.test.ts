@@ -844,6 +844,30 @@ describe("the decode worker's trap path", () => {
     expect(await waitReply(2, "status")).toMatchObject({ ok: true });
     expect(fixture.calls.some((call) => call === "panic_probe_trigger")).toBe(false);
   });
+
+  it("skips the arming point when the page's consumed flag disarms the stage", async () => {
+    // The page's one-shot arming flag is consumed by the first stage, so
+    // every later stage of the respawned pair states testTrap false. The
+    // served module still exports the probe, and the disarmed stage calls
+    // none of it, which is what lets the recovery display show.
+    const fixture = makeGlue({ withProbeTrigger: true, probeTraps: true });
+    const { realm } = await bootStaged(fixture);
+    const callsAfterBoot = fixture.calls.length;
+    send(realm, stageMessage({ id: 2, testTrap: false }));
+    expect(await waitReply(2, "status")).toMatchObject({ ok: true });
+    expect(fixture.calls.slice(callsAfterBoot).some((call) => call === "panic_probe_trigger")).toBe(false);
+    // An armed stage on the same probe build still traps after stage_body.
+    send(realm, stageMessage({ id: 3, testTrap: true }));
+    expect(await waitTrap(1)).toEqual({ kind: "trap", code: 1 });
+  });
+
+  it("refuses a stage testTrap that is not a boolean", async () => {
+    const fixture = makeGlue({ withProbeTrigger: true });
+    const realm = await boot(fixture.glue);
+    send(realm, stageMessage({ id: 1, testTrap: "yes" }));
+    expect(await waitRefusal("InvalidValue", 1)).toMatchObject({ id: 1 });
+    expect(fixture.calls).toEqual([]);
+  });
 });
 
 describe("the decode worker's release bridge", () => {

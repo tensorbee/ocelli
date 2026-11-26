@@ -517,6 +517,9 @@ jobs:
         working-directory: tools/bench
       - run: npx playwright install --with-deps chromium
         working-directory: tools/bench
+      # F-202 AC25 and AC26. The two panic-probe trap builds are built by
+      # this step's gate invocation, inside the viewer-browser arm, before
+      # any suite runs.
       - run: bin/ocelli.sh gate viewer-browser
 
 # The `guards-deep` JOB used to sit here, gated to push-to-main and
