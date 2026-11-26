@@ -33,11 +33,14 @@
 //! in [`ShapeRejection`], because section 20's rule is that a caller's
 //! buffer is not thrown away.
 
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use bytemuck::{Pod, Zeroable};
 use ocelli_core::Stored;
-use ocelli_pixel::{ImageDimensions, ImagePlane, PixelError, StoredPixelDescription};
+use ocelli_pixel::{
+    ImageDimensions, ImagePlane, PixelError, PresentationMask, StoredPixelDescription,
+};
 
 use crate::lru::{Budgeted, Lru};
 use crate::tier::{CacheTier, Pressure};
@@ -396,20 +399,34 @@ impl Budgeted for DecodedFrame {
 /// [`DecodedFrame`] would mean fabricating a geometry, so this value carries
 /// what the commit itself carried and nothing more. There is no `PartialEq`,
 /// because the samples are `Stored` and that type compares by nothing.
+///
+/// F-247. A committed frame also carries its presentation mask when the
+/// session accepted one for it, PS3.3 C.9.2 and C.7.6.11. The mask is part
+/// of the cached value: a resident hit restores it with the samples, and
+/// [`Budgeted::bytes`] charges it, so the budget sees the mask's own bytes
+/// beside the samples it belongs to.
 #[derive(Clone, Debug)]
 pub struct CommittedFrame {
     columns: u32,
     rows: u32,
     samples: Vec<Stored>,
+    /// The mask held by reference count: the one accepted mask the session
+    /// and the raster also hold, F-247's review pass 1 ruling. The charge
+    /// below is that one holding.
+    mask: Option<Rc<PresentationMask>>,
 }
 
 impl CommittedFrame {
     /// Assemble one committed frame from its extent and its samples.
+    ///
+    /// The commit carries no mask: one arrives only through
+    /// [`Self::set_mask`], after the session validates it.
     pub fn new(columns: u32, rows: u32, samples: Vec<Stored>) -> Self {
         Self {
             columns,
             rows,
             samples,
+            mask: None,
         }
     }
 
@@ -429,17 +446,55 @@ impl CommittedFrame {
     pub fn samples(&self) -> &[Stored] {
         &self.samples
     }
+
+    /// Attach or clear the frame's presentation mask, F-247.
+    ///
+    /// The session calls this on the owned value it removed from the cache,
+    /// so the private sample vector is preserved and the entry reinserts
+    /// under the same key. The mask's extent is the caller's to validate
+    /// against the committed frame before the call. The handle is the one
+    /// accepted mask's own, shared by reference with the session and the
+    /// raster, F-247's review pass 1 ruling.
+    pub fn set_mask(&mut self, mask: Option<Rc<PresentationMask>>) {
+        self.mask = mask;
+    }
+
+    /// The frame's presentation mask, or `None` when it draws unmasked.
+    #[must_use]
+    pub fn mask(&self) -> Option<&PresentationMask> {
+        self.mask.as_deref()
+    }
+
+    /// The frame's mask by its shared handle, the cheap reference-count
+    /// bump the session's resident restore takes, F-247.
+    #[must_use]
+    pub fn mask_shared(&self) -> Option<Rc<PresentationMask>> {
+        self.mask.clone()
+    }
 }
 
 impl Budgeted for CommittedFrame {
-    /// The size of the sample vector, `size_of::<Stored>()` per sample.
+    /// The size of the sample vector, `size_of::<Stored>()` per sample, plus
+    /// the attached mask's own charge, F-247: the bit-plane capacities
+    /// `PresentationMask::heap_bytes` counts, plus the mask descriptor's
+    /// actual size, the extent and the two display slots the wire carries.
+    /// The mask is one holding shared by reference across the session, the
+    /// raster and this entry, so the charge is that one holding's own bytes
+    /// and never a per-handle copy, F-247's review pass 1 ruling. The
+    /// holding is one `Rc` allocation: the pointed-to descriptor plus its
+    /// own strong and weak counters, `2 * size_of::<usize>()` beside the
+    /// descriptor, review pass 2, N3.
     ///
-    /// The product saturates at `usize::MAX`, so a sample count no buffer
+    /// The products saturate at `usize::MAX`, so a sample count no buffer
     /// could hold is a value rather than a panic.
     fn bytes(&self) -> usize {
+        let mask = self.mask.as_deref().map_or(0, |mask| {
+            mask.heap_bytes() + size_of::<PresentationMask>() + 2 * size_of::<usize>()
+        });
         self.samples
             .len()
             .saturating_mul(core::mem::size_of::<Stored>())
+            .saturating_add(mask)
     }
 }
 

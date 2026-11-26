@@ -17,6 +17,7 @@ use ocelli_render::{
 };
 use ocelli_viewport::presentation::{Colormap, Presentation};
 use ocelli_viewport::view::{Radians, View, Zoom};
+use std::rc::Rc;
 
 const TOLERANCE: f32 = 0.001;
 
@@ -704,7 +705,7 @@ fn the_identity_fixture_substitutes_the_mask_before_the_grey_blend() {
         None,
     )
     .unwrap_or_else(|_| unreachable!("a two pixel overlay mask builds"));
-    raster.set_mask(Some(&mask));
+    raster.set_mask(Some(Rc::new(mask)));
     assert!(raster.set_interpolation(1).is_ok());
     let mut view = View::new();
     view.fit(1.0, 1.0, 2, 1);
@@ -780,7 +781,7 @@ fn the_linear_rgb_blend_reads_each_channel_and_the_mask_bytes_per_plane() {
         None,
     )
     .unwrap_or_else(|_| unreachable!("a four pixel overlay mask builds"));
-    raster.set_mask(Some(&mask));
+    raster.set_mask(Some(Rc::new(mask)));
     let mut masked = [7_u8; 64];
     let masked_draw = raster.raster_color_into(
         &view,
@@ -848,7 +849,7 @@ fn the_masked_stops_linear_path_blends_the_mask_bytes_after_the_colormap() {
         Some(MaskDisplay::PValue(0x8000)),
     )
     .unwrap_or_else(|_| unreachable!("a four pixel shutter mask builds"));
-    raster.set_mask(Some(&mask));
+    raster.set_mask(Some(Rc::new(mask)));
     assert!(raster.set_interpolation(1).is_ok());
     assert!(raster.reserve_source(4, 1).is_ok());
     let mut view = View::new();

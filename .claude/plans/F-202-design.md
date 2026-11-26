@@ -1217,7 +1217,14 @@ unaligned access.
 68  u32 parse_count   bounded parses run for this staged instance,
                         1 from the stage-time parse; a higher number
                         after a frame step is a re-parse
-72  u32 reserved      zero
+72  u32 reserved      F-247's closed presentation notice code, 0 when
+                         nothing is wrong, which keeps F-202's original
+                         zero rule as the no-notice code (amended by the
+                         F-247 lead ruling of 2026-11-25: the reserved
+                         word carries one closed code of the shutter-state
+                         notice the page's sentences consume, not the
+                         overlay bit count and shutter state, and the
+                         record's length is unchanged)
 ```
 
 The window fields carry the frame's own window: its position-paired slot
@@ -3055,7 +3062,7 @@ The concrete existing providers and consumers are:
 - `examples/folder-viewer/src/preview.rs:2410`, `frame_facts`, and :2580, `spacing_pair`: Pixel Measures Sequence (0028,9110)/Pixel Spacing (0028,0030), then top-level Imager Pixel Spacing (0018,1164) only when Pixel Spacing is absent. A present unusable Pixel Spacing does not fall through. `page.html`'s `greyAspect` uses positive row/column values for display and otherwise square fallback. This path does not currently consume Pixel Aspect Ratio.
 - `crates/ocelli-dicom/src/frame_geometry.rs:243`, `FrameGeometry::derive`: the same resolver plus `PixelSpacing::new`, but also requires position/orientation and creates patient-plane calibration evidence. Do not require or invent those extra patient-plane attributes for 2D display.
 - `crates/ocelli-wasm/src/remote.rs:539`, `stage_body`: already parses once, projects metadata and constructs MultiframeMetadata. Its `PresentationCache` at :274 and `cache_presentations` at :320 hold one common record plus records backed by actual per-frame items. The staged ParsedDicom remains live. This is the efficient place to resolve additional small display metadata, rather than parsing bytes or projecting the whole object again per decode.
-- `remote.rs:1475`, `write_facts`, and decode-worker's `parseFactsRecord` preserve the fixed76-byte record, including RESERVED0. No spacing exists there.
+- `remote.rs:1475`, `write_facts`, and decode-worker's `parseFactsRecord` preserve the fixed76-byte record, including RESERVED0. No spacing exists there. (F-247 lead amendment of 2026-11-25: the reserved word now carries the closed presentation notice code, nonzero when the frame's notice is due, so RESERVED0 is no longer always zero. See the amended record table above, under "1. The decode route in `ocelli-wasm`".)
 - `render-worker.js` `commitHeld` installs stack keys, commits samples and keeps facts by frame. `runShow` restores cached samples and relays that frame's kept facts. Neither route supplies spacing.
 - `crates/ocelli-wasm/src/session.rs` `commit_cached_frame`, `show_resident` and selected stack epoch/content/extent checks are the concrete native admission seams. `crates/ocelli-viewport/src/view.rs:164` supplies spacing to View, and :184 Fit uses it for rotated physical bounds. `placement.rs:57` is an existing patient-plane caller of set_spacing, not a remote caller. Do not fabricate ImagePlane values or index shifts to invoke it.
 
@@ -3087,7 +3094,7 @@ Extend the existing common/per-frame presentation cache into a clearly named cac
 
 Before reserving, checked-multiply the actual item count by the combined metadata record size, enforce the existing MAX_STAGED_BYTES limit as an upper bound on this combined metadata allocation, use fallible reservation, and verify actual capacity charges. This does not raise a source/sample ceiling or assert an RSS bound. Use the existing TooLarge refusal on capacity failure. The type remains fixed-size, with no retained arbitrary strings or additional full metadata projection. Release/replacement drops the cache with the source. Failed staging publishes no cache. Decoding reads one cached result without per-frame source parsing or new proportional allocation.
 
-Expose a private decode-build `frame_display_aspect(frame)` metadata reader through the existing staged owner. It refuses unstaged/out-of-range access and returns one bounded static-shape result, not a source-wide table. The worker reads it for the exact successfully decoded frame in its serialized decode operation. The76-byte native facts record remains byte-identical, its reserved field remains0 and no appended tail is accepted.
+Expose a private decode-build `frame_display_aspect(frame)` metadata reader through the existing staged owner. It refuses unstaged/out-of-range access and returns one bounded static-shape result, not a source-wide table. The worker reads it for the exact successfully decoded frame in its serialized decode operation. The76-byte native facts record remains byte-identical, its reserved field remains0 and no appended tail is accepted. (F-247 lead amendment of 2026-11-25: the record's length is unchanged, but the reserved word now carries the closed presentation notice code, nonzero when the frame's notice is due, so it is no longer always 0. See the amended record table above, under "1. The decode route in `ocelli-wasm`".)
 
 ## Worker transport and resident metadata
 
@@ -3190,6 +3197,11 @@ failure, replacement and release invalidate the ready flag, so the pointer
 export returns0 until another successful getter. Preallocate this small owner
 once with the existing facts owner, not during decode. Fixed76facts and its
 RESERVED0 bytes remain unchanged. No appended facts tail is accepted.
+(F-247 lead amendment of 2026-11-25: the record's length is unchanged, but
+the reserved word now carries the closed presentation notice code, nonzero
+when the frame's notice is due, so the RESERVED0 bytes are no longer always
+zero. See the amended record table above, under "1. The decode route in
+`ocelli-wasm`".)
 
 Little-endian layout:
 

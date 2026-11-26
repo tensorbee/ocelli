@@ -270,6 +270,38 @@ fn decoded_remote(file: &[u8]) -> StagedDecode {
     decoded_remote_of(file, 600)
 }
 
+/// The review pass 1 ruling behind D5: the mask wire is reserved only when
+/// a masked frame is decoded, so an unmasked instance retains no mask
+/// buffer, at stage or at decode. The write address answers 0, the length
+/// 0 and the slice empty through both, where the pre-sized wire used to
+/// answer a real address from the stage-time reservation alone.
+#[test]
+fn an_unmasked_instance_allocates_no_mask_wire() {
+    let body = multipart(&padded_instance());
+    let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+    let mut route = StagedDecode::new();
+    let address = route.alloc(len);
+    assert_ne!(address, 0, "admit a small synthetic body before any write");
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted slot"))
+        .copy_from_slice(&body);
+    assert_eq!(
+        route.stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE),
+        Ok(1)
+    );
+    // At stage time, before any decode, no mask wire exists.
+    assert_eq!(route.mask_ptr(), 0, "an unmasked stage reserves no wire");
+    assert_eq!(route.mask_len(), 0);
+    assert!(route.mask().is_empty());
+    // And the first unmasked decode reserves nothing either.
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    assert_eq!(route.mask_ptr(), 0, "an unmasked decode reserves no wire");
+    assert_eq!(route.mask_len(), 0);
+    assert!(route.mask().is_empty());
+}
+
 /// Both routes refuse only the image's own automatic window when the
 /// padding attributes cannot be read, PS3.3 C.7.5.1.1.2. The local route
 /// refuses with its window error and keeps the frame, F-227's padding
@@ -578,6 +610,291 @@ fn the_two_routes_draw_one_rgb_frames_bytes() {
         drawn, hand,
         "the device codes through the decode route's real draw"
     );
+    assert_eq!(route.parse_count(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// F-247, AC12. The local route and the remote route draw one masked frame's
+// Grey bytes the same way, through the real session draw and the real
+// accepted mask.
+// ---------------------------------------------------------------------------
+
+/// A `us` element in an arbitrary group, for the overlay group `6000`.
+fn us_in(group: u16, element: u16, value: u16) -> Vec<u8> {
+    el(group, element, "US", value.to_le_bytes().to_vec())
+}
+
+/// One synthetic masked instance, PS3.3 C.9.2 and C.11.2.1.2. A 4 by 4
+/// MONOCHROME2 frame of stored 40 everywhere, rescale 1 and 0, window centre
+/// 40, width 400, LINEAR, so every pixel draws 128, and overlay group `6000`
+/// rows 2, columns 2, origin `1\1`, Overlay Data OB bytes 0x02,0x00 (one
+/// meaningful byte plus the even-length pad), so overlay pixel (1,2) is set,
+/// which maps to image (1,2) by `image = overlay + origin - 1`, the frame's
+/// row-major index 1. The bit sits off the diagonal and off index 0, so a
+/// route that indexed its mask transposed or column-major would draw its
+/// 255 at index 4 instead of 1 and go red. The mask changes exactly one
+/// drawn byte, image pixel (1,2), from 128 to the viewer's chosen overlay
+/// maximum 255. It contains no patient attributes.
+fn masked_instance() -> Vec<u8> {
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny meta"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    let mut origin = Vec::new();
+    origin.extend_from_slice(&1_i16.to_le_bytes());
+    origin.extend_from_slice(&1_i16.to_le_bytes());
+    file.extend(
+        [
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 4),
+            us(0x11, 4),
+            us(0x100, 8),
+            us(0x101, 8),
+            us(0x102, 7),
+            us(0x103, 0),
+            text(0x28, 0x1050, "DS", "40"),
+            text(0x28, 0x1051, "DS", "400"),
+            text(0x28, 0x1056, "CS", "LINEAR"),
+            us_in(0x6000, 0x0010, 2),
+            us_in(0x6000, 0x0011, 2),
+            text(0x6000, 0x0040, "CS", "G"),
+            el(0x6000, 0x0050, "SS", origin),
+            us_in(0x6000, 0x0100, 1),
+            us_in(0x6000, 0x0102, 0),
+            el(0x6000, 0x3000, "OB", vec![0x02, 0x00]),
+            el(0x7fe0, 0x10, "OB", vec![40_u8; 16]),
+        ]
+        .concat(),
+    );
+    file
+}
+
+/// The two quantizers the AC12 comparison crosses, pinned for the fixture's
+/// two drawn values, so a value where they diverge cannot masquerade as a
+/// route divergence. The chain's own float for stored 40 through LINEAR
+/// centre 40 width 400 is 127.819 (HLD 18.3's row). The local route's
+/// quantizer is `display_index(127.819, 255)`: round half to even of
+/// 127.819 is 128. The remote route's Grey preset quantizer is
+/// `reference_ramp_index(127.819, false)`: 127.819 / 255 = 0.501251, times
+/// the 1024-wide ramp floor(513.281) = 513, 513 / 1023 * 255 = 127.874,
+/// round half to even 128. The overlay maximum: the mask display slot names
+/// the raw P-value `0xFFFF`, whose consumer scale `65535 * 255 / 65535` is
+/// exactly 255.0 on both routes, and the ramp returns 255 for any input at
+/// or above 255.0 directly. The two quantizers agree on 128 and 255.
+/// AC21's agreeing value 191.5 is outside this fixture's two-value set.
+///
+/// The device extent equals the source extent, 4 by 4, so the drawn RGBA
+/// device pixels read one grey byte per source pixel at the same positions
+/// the local route's `Preview.grey` carries.
+fn committed_masked_grey_bytes(mask_wire: &[u8], samples: &[u8]) -> Vec<u8> {
+    use ocelli_cache::{FrameKey, SeriesId};
+    use ocelli_viewport::boundary::{
+        COLORMAP_GREY, KIND_SET_COLORMAP, KIND_SET_WINDOW, VOI_FUNCTION_LINEAR,
+    };
+    use ocelli_viewport::commands::StackViewport;
+    use ocelli_wasm::{FrameMeta, Session};
+
+    /// One packed command envelope: kind, the viewport id, the payload
+    /// length, the payload.
+    fn command(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&7_u16.to_le_bytes());
+        let len = u32::try_from(payload.len()).unwrap_or_else(|_| unreachable!("tiny payload"));
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn fill(session: &mut Session, bytes: &[u8]) -> u32 {
+        let len = u32::try_from(bytes.len()).unwrap_or_else(|_| unreachable!("tiny bytes"));
+        let address = session.alloc(len);
+        assert_ne!(address, 0, "the slot admits the bytes");
+        let ticket = session.bulk_ticket();
+        session
+            .bulk_mut(address)
+            .unwrap_or_else(|| unreachable!("the admitted slot"))
+            .copy_from_slice(bytes);
+        ticket
+    }
+
+    let mut session = Session::new(
+        StackViewport::try_identity(7)
+            .unwrap_or_else(|error| unreachable!("the fixture viewport: {error:?}")),
+    );
+    assert_eq!(
+        session
+            .bind_cpu(4.0, 4.0, 1.0)
+            .unwrap_or_else(|error| unreachable!("the four by four grid binds: {error:?}")),
+        [4, 4],
+        "device extent equals source extent"
+    );
+    // The Grey preset, kind 10, payload one byte 0.
+    let colormap = command(KIND_SET_COLORMAP, &[COLORMAP_GREY]);
+    let colormap_ticket = fill(&mut session, &colormap);
+    assert_ne!(
+        session.apply_commands(
+            colormap_ticket,
+            u32::try_from(colormap.len()).unwrap_or_else(|_| unreachable!("tiny command")),
+        ),
+        0
+    );
+    // The file's own window, kind 7, payload 17: centre f64, width f64, the
+    // LINEAR function byte.
+    let mut window_payload = Vec::new();
+    window_payload.extend_from_slice(&40.0_f64.to_le_bytes());
+    window_payload.extend_from_slice(&400.0_f64.to_le_bytes());
+    window_payload.push(VOI_FUNCTION_LINEAR);
+    let window = command(KIND_SET_WINDOW, &window_payload);
+    let window_ticket = fill(&mut session, &window);
+    assert_ne!(
+        session.apply_commands(
+            window_ticket,
+            u32::try_from(window.len()).unwrap_or_else(|_| unreachable!("tiny command")),
+        ),
+        0
+    );
+    // The stack install, the cached commit and the mask accept, the identity
+    // triple the render worker's own commit and accept carry.
+    let key = FrameKey::new(SeriesId(1), 0, 0);
+    let mut keys = Vec::new();
+    keys.extend_from_slice(&key.series.0.to_le_bytes());
+    keys.extend_from_slice(&key.instance.to_le_bytes());
+    keys.extend_from_slice(&key.frame.to_le_bytes());
+    let keys_ticket = fill(&mut session, &keys);
+    let epoch = session
+        .configure_stack(
+            keys_ticket,
+            u32::try_from(keys.len()).unwrap_or_else(|_| unreachable!("tiny stack")),
+        )
+        .unwrap_or_else(|error| unreachable!("the one key stack installs: {error:?}"));
+    assert_ne!(epoch, 0);
+    let content: u64 = 0x2468_0000_0001;
+    let samples_ticket = fill(&mut session, samples);
+    assert_eq!(
+        session.commit_cached_frame(
+            samples_ticket,
+            u32::try_from(samples.len()).unwrap_or_else(|_| unreachable!("tiny samples")),
+            FrameMeta {
+                viewport: 7,
+                columns: 4,
+                rows: 4,
+                generation: 3,
+            },
+            0,
+            epoch,
+            content,
+        ),
+        Ok(())
+    );
+    let mask_ticket = fill(&mut session, mask_wire);
+    assert_eq!(
+        session.accept_presentation_mask(
+            mask_ticket,
+            u32::try_from(mask_wire.len()).unwrap_or_else(|_| unreachable!("tiny mask")),
+            true,
+            0,
+            epoch,
+            content,
+        ),
+        Ok(1),
+        "the route's own mask wire is accepted"
+    );
+    let drawn = session
+        .draw_committed_mono()
+        .unwrap_or_else(|error| unreachable!("the decode route's real draw: {error:?}"));
+    assert!(drawn.wrote, "the draw wrote the frame");
+    assert_eq!(drawn.extent, [4, 4], "the full grid drew");
+    let frame = session.presented_frame();
+    assert_eq!(frame.len(), 64, "sixteen RGBA device pixels");
+    frame
+        .chunks_exact(4)
+        .map(|pixel| {
+            *pixel
+                .first()
+                .unwrap_or_else(|| unreachable!("an RGBA pixel"))
+        })
+        .collect()
+}
+
+/// AC12. The local route and the remote route draw the same mask the same
+/// way, pinned to the Grey colormap. The local preview's grey bytes and the
+/// remote raster's output at the same source positions agree, at device
+/// extent equal to source extent. The remote half runs the decode route's
+/// own mask wire, built from the kept parse by the shared builder both
+/// routes call, through the session's real accept and the real committed
+/// draw, so a mask applied in one route only, or a drifted second copy of
+/// the decision, is red. The mask changes the compared byte at image pixel
+/// (1,2), row-major index 1, off the diagonal and off index 0, so a route
+/// that drops the mask draws 128 there and a route that indexes its mask
+/// transposed or column-major draws its 255 somewhere else and fails.
+#[test]
+fn the_two_routes_draw_one_masked_frames_grey_bytes() {
+    let file = masked_instance();
+    let preview = preview_first_frame(&file)
+        .unwrap_or_else(|error| unreachable!("the masked frame was refused: {error:?}"));
+    assert_eq!(preview.channels, 1, "one grey preview");
+    assert_eq!(preview.window_center.to_bits(), 0x4220_0000, "centre 40");
+    assert_eq!(preview.window_width.to_bits(), 0x43C8_0000, "width 400");
+    assert_eq!(preview.window_function, "LINEAR");
+    assert!(!preview.inverted, "MONOCHROME2 not inverted");
+    // The hand bytes: stored 40 everywhere draws 128, and the overlay's
+    // image pixel (1,2), one-based, is the frame's row-major index 1, which
+    // draws the chosen overlay maximum 255. Every other byte is the chain's
+    // own 128. The set bit sits off the diagonal and off index 0, so a
+    // transposed or column-major mask index cannot agree with it.
+    let mut hand = vec![128_u8; 16];
+    *hand
+        .get_mut(1)
+        .unwrap_or_else(|| unreachable!("sixteen bytes")) = 255;
+    assert_eq!(preview.grey, hand, "the local route draws the masked bytes");
+
+    let route = decoded_remote_of(&file, 64);
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    // The mask exists and names no problem: the record's presentation notice
+    // code at offset 72 is 0, the closed vocabulary's no-notice code.
+    assert_eq!(u32_at(facts, 72), 0, "the mask applied with no notice");
+    // The decode route's own wire: a 44-byte header, columns 4, rows 4,
+    // flags bit 0 only, then the one overlay plane of ceil(16/8) = 2 bytes
+    // with image pixel (1,2), bit 1 of the first byte, set.
+    let wire = route.mask();
+    assert_eq!(wire.len(), 46, "44-byte header plus the two-byte plane");
+    assert_eq!(u32_at(wire, 0), 4, "columns");
+    assert_eq!(u32_at(wire, 4), 4, "rows");
+    assert_eq!(u32_at(wire, 8), 1, "overlay present, shutter absent");
+    assert_eq!(
+        wire.get(44),
+        Some(&0x02),
+        "overlay pixel (1,2) is bit 1 of byte 0"
+    );
+    assert_eq!(wire.get(45), Some(&0), "the plane's pad byte");
+    assert_eq!(route.samples().len(), 64, "sixteen f32 modality values");
+
+    let drawn = committed_masked_grey_bytes(wire, route.samples());
+    assert_eq!(drawn, hand, "the same bytes at the same positions");
     assert_eq!(route.parse_count(), 1);
 }
 

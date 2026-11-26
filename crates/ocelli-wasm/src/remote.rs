@@ -74,19 +74,20 @@ use ocelli_core::Stored;
 use ocelli_dicom::{
     DefaultDicomObject, DicomwebSource, DispatchPath, DisplayAspectSource, DisplayAspectStatus,
     EncapsulatedFrameIndex, ExpectedInstanceIdentity, FrameDisplayAspect, FrameIndexError,
-    FramePresentationError, FunctionalGroupSource, MetadataSet, MetadataValue, MultiframeMetadata,
-    ParsedDicom, PixelDataEdit, PixelValueLengths, RecordedPixel, SourceBatch, SourceError,
-    SourceResponseKind, SourceResponseLimits, Tag, VR, first_usable_window_index,
-    frame_display_aspect, frame_has_modality_lut_sequence, frame_rescale, frame_voi_function,
-    frame_window_slots, group_has, has_icc_profile, icc_profile,
-    metadata_rows_json_parsed_with_pixel_lengths, palette_color_lut, project_metadata,
-    read_padding, requested_instance_identity,
+    FrameMaskOutcome, FramePresentationError, FunctionalGroupSource, MetadataSet, MetadataValue,
+    MultiframeMetadata, OverlayReason, ParsedDicom, PixelDataEdit, PixelValueLengths,
+    RecordedPixel, SourceBatch, SourceError, SourceResponseKind, SourceResponseLimits, Tag, VR,
+    first_usable_window_index, frame_display_aspect, frame_has_modality_lut_sequence,
+    frame_presentation_mask, frame_rescale, frame_voi_function, frame_window_slots, group_has,
+    has_icc_profile, icc_profile, metadata_rows_json_parsed_with_pixel_lengths, palette_color_lut,
+    project_metadata, read_padding, requested_instance_identity,
 };
 use ocelli_pixel::{
     ByteOrder, ColorTransform, DecodedLayout, DecodedPhotometric, DisplayScale, IccError,
     IccProfile, IccTransform, ImageDimensions, ModalityTransform, PhotometricInterpretation,
-    PixelDataEncoding, PixelRepresentation, PlanarConfiguration, Rgb, SampleLayout, StoredBits,
-    StoredPixelDescription, StoredRange, VoiFunction, WindowPreset, auto_window,
+    PixelDataEncoding, PixelRepresentation, PlanarConfiguration, PresentationMask, Rgb,
+    SampleLayout, StoredBits, StoredPixelDescription, StoredRange, VoiFunction, WindowPreset,
+    auto_window,
 };
 
 /// 64 MiB, the same bound the render session's bulk slot applies. A larger
@@ -106,6 +107,43 @@ pub const AUTO_WINDOW_INDEX: u32 = 0xffff_ffff;
 /// to the transferred samples. The record's centre and width then carry
 /// the no-window disposition, centre 0 and width 0.
 pub const REFUSED_AUTO_WINDOW_SOURCE: u32 = 2;
+
+/// F-247. The facts record's presentation notice code, written to the
+/// reserved u32 at offset 72. The closed vocabulary mirrors the local
+/// route's `X-Ocelli-Shutter` tokens: the decode worker maps each code to
+/// the token string the relayed facts object carries as its plain
+/// `presentation` field, and the page's notice sentences consume only the
+/// names that are problems. Nothing here is a mask byte.
+/// 0: nothing to name. The frame carries no mask, or one that applied with
+/// nothing wrong.
+pub const PRESENTATION_NONE: u32 = 0;
+/// 1: a shutter shape was present and no display value resolved,
+/// C.7.6.11's undefined case. No pixel is neutralized and an overlay still
+/// draws.
+pub const PRESENTATION_ABSENT_VALUE: u32 = 1;
+/// 2 to 7: the reader refused the frame's overlay attributes, F-193's
+/// closed reasons in `OverlayReason::token` order.
+pub const PRESENTATION_REFUSED_BASE: u32 = 2;
+/// 8: the reader refused with a reason this vocabulary does not name yet.
+/// `OverlayReason` is non exhaustive, so a future reason lands here instead
+/// of breaking the wire.
+pub const PRESENTATION_REFUSED_OTHER: u32 = 8;
+/// 9: the builder refused the pixel extent, the wire's own packing bound
+/// `u32::MAX / 8`, the local route's `mask-extent` token.
+pub const PRESENTATION_REFUSED_EXTENT: u32 = 9;
+
+/// The mask wire's header length: u32 columns, rows and flags, then two
+/// fixed 16-byte display slots.
+const MASK_HEADER_BYTES: usize = 44;
+
+/// The mask wire's reserved maximum for one staged instance: the header
+/// plus both packed planes at `ceil(pixels / 8)` each, checked arithmetic,
+/// reserved at the first masked decode of the staged instance. At 8192 by 8192 that is 16,777,260 bytes.
+fn mask_wire_max(pixels: usize) -> Option<usize> {
+    let plane = pixels.checked_add(7)?.checked_div(8)?;
+    let planes = plane.checked_mul(2)?;
+    MASK_HEADER_BYTES.checked_add(planes)
+}
 
 /// The stored-bit bound the local route applies to a declared padding range,
 /// `EXACT_STORED_BITS` in the folder viewer's value module. Above it the
@@ -497,6 +535,17 @@ struct Staged {
     encoded: Result<Option<EncodedFrames>, RemoteError>,
     /// Pre-sized facts record, written per decode.
     facts: Box<[u8; FACTS_BYTES]>,
+    /// F-247. The mask wire's buffer, reserved at this instance's first
+    /// masked decode to the checked maximum 44 + 2*ceil(pixels/8) and
+    /// written per decode, the review pass 1 ruling: an unmasked instance
+    /// retains no mask buffer. The length is the written wire's, 0 when the
+    /// frame has no mask, so an unmasked frame costs one probe and no
+    /// buffer write.
+    mask_wire: Vec<u8>,
+    /// The mask buffer's write address, fixed when the buffer is reserved.
+    mask_address: u32,
+    /// The last decode's mask wire length, 0 when the frame has no mask.
+    mask_len: u32,
     /// Private fixed wire, allocated once with this source.
     aspect_wire: Box<[u8; 32]>,
     aspect_address: u32,
@@ -765,6 +814,9 @@ impl StagedDecode {
             native_words,
             encoded,
             facts: Box::new([0; FACTS_BYTES]),
+            mask_wire: Vec::new(),
+            mask_address: 0,
+            mask_len: 0,
             aspect_wire: Box::new([0; 32]),
             aspect_address: 0,
             aspect_ready: false,
@@ -775,6 +827,12 @@ impl StagedDecode {
         staged.samples_address = self.address_for(&staged.samples);
         staged.facts_address = self.address_for(staged.facts.as_slice());
         staged.aspect_address = self.address_for(staged.aspect_wire.as_slice());
+        // F-247, the review pass 1 ruling. An unmasked instance retains no
+        // mask buffer: the wire's maximum is reserved at the first masked
+        // decode of this instance, outside the render loop, and the address
+        // is taken then. The stage answers no mask address, so a masked
+        // 8192 by 8192 instance's 16,777,260 zeroed bytes are never paid
+        // for an unmasked one.
         self.parse_count = parse_count;
         self.staged = Some(StagedSource::Image(Box::new(staged)));
         Ok(frames)
@@ -1164,11 +1222,56 @@ impl StagedDecode {
             (0.0, 0.0, WINDOW_FN_LINEAR, 1_u32, AUTO_WINDOW_INDEX)
         };
 
-        // The record, written bytewise at the approved offsets.
+        // The record, written bytewise at the approved offsets. The
+        // reserved u32 at offset 72 carries the presentation notice code,
+        // F-247.
         let invert = u32::from(
             staged.description.layout.photometric_interpretation()
                 == PhotometricInterpretation::Monochrome1,
         );
+        // F-247. The frame's own mask, built from the kept parse with the
+        // same reader and builder the local route calls, then written into
+        // the pre-sized wire buffer. An unmasked frame leaves the length 0
+        // and costs one probe.
+        let (mask, presentation_code) = {
+            let colour_frame = kind == SampleKind::Colour;
+            build_frame_mask(&staged.parsed, frame, colour_frame)
+        };
+        let mask_len = match &mask {
+            Some(mask) => {
+                // F-247, the review pass 1 ruling. The wire's checked
+                // maximum is reserved at this instance's first masked
+                // decode and never resized, so no per-frame decode
+                // allocation belongs to it. The address is taken while the
+                // buffer is at its full length, and a decode never grows
+                // the Vec past that capacity, so the address stays the
+                // write address. An unmasked frame on the same instance
+                // after a masked one reuses the reserved buffer and never
+                // grows it.
+                if staged.mask_address == 0 {
+                    let max = mask_wire_max(pixels).ok_or(RemoteError::Attribute)?;
+                    staged.mask_wire = vec![0_u8; max];
+                    // The address is taken while the buffer is at its full
+                    // length. On wasm32 it is the allocation's own address.
+                    // On a 64-bit host the session's counter names it, and
+                    // the direct field access stays disjoint from the
+                    // staged borrow.
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        staged.mask_address = buffer_address(staged.mask_wire.as_slice());
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.next_address = next_nonzero(self.next_address);
+                        staged.mask_address = self.next_address;
+                    }
+                }
+                staged.mask_wire.clear();
+                mask.encode(&mut staged.mask_wire);
+                u32::try_from(staged.mask_wire.len()).map_err(|_| RemoteError::Attribute)?
+            }
+            None => 0_u32,
+        };
         let series_id = ContentId::of(staged.expected.series_uid.as_bytes(), &[], &[]).0;
         let columns_u32 = staged.description.dimensions.columns();
         let rows_u32 = staged.description.dimensions.rows();
@@ -1195,7 +1298,9 @@ impl StagedDecode {
             content,
             series_id,
             parse_count,
+            presentation_code,
         );
+        staged.mask_len = mask_len;
         Ok(sample_len_u32)
     }
 
@@ -1217,6 +1322,16 @@ impl StagedDecode {
         }
     }
 
+    /// The write address of the reserved mask wire buffer, 0 until a masked
+    /// decode reserves it, or when nothing is staged, F-247.
+    #[must_use]
+    pub const fn mask_ptr(&self) -> u32 {
+        match &self.staged {
+            Some(StagedSource::Image(staged)) => staged.mask_address,
+            _ => 0,
+        }
+    }
+
     /// The decoded samples of the last decode, for a native test.
     #[must_use]
     pub fn samples(&self) -> &[u8] {
@@ -1233,6 +1348,29 @@ impl StagedDecode {
             .as_ref()
             .and_then(StagedSource::image)
             .map_or(&[], |staged| staged.facts.as_slice())
+    }
+
+    /// The mask wire of the last decode, or an empty slice when the frame
+    /// has no mask, F-247, for a native test.
+    #[must_use]
+    pub fn mask(&self) -> &[u8] {
+        match self.staged.as_ref().and_then(StagedSource::image) {
+            Some(staged) if staged.mask_len > 0 => {
+                let end = usize::try_from(staged.mask_len).unwrap_or(0);
+                staged.mask_wire.get(..end).unwrap_or(&[])
+            }
+            _ => &[],
+        }
+    }
+
+    /// The mask wire's length of the last decode, 0 when the frame has no
+    /// mask, F-247, for a native test.
+    #[must_use]
+    pub const fn mask_len(&self) -> u32 {
+        match &self.staged {
+            Some(StagedSource::Image(staged)) => staged.mask_len,
+            _ => 0,
+        }
     }
 
     /// The resolved sample kind of the staged instance.
@@ -1301,11 +1439,7 @@ impl StagedDecode {
     fn address_for(&mut self, bytes: &[u8]) -> u32 {
         #[cfg(target_arch = "wasm32")]
         {
-            let addr = match bytes.first() {
-                Some(byte) => core::ptr::from_ref(byte).addr(),
-                None => 0,
-            };
-            u32::try_from(addr).unwrap_or(0)
+            buffer_address(bytes)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1314,6 +1448,20 @@ impl StagedDecode {
             self.next_address
         }
     }
+}
+
+/// The write address of an owned buffer on wasm32: the allocation's own
+/// address, taken while the buffer is at its full length. A later
+/// allocation may reuse that address. A free function, so a caller that
+/// holds a staged buffer's borrow can take a lazily reserved buffer's
+/// address without a second borrow of the route.
+#[cfg(target_arch = "wasm32")]
+fn buffer_address(bytes: &[u8]) -> u32 {
+    let addr = match bytes.first() {
+        Some(byte) => core::ptr::from_ref(byte).addr(),
+        None => 0,
+    };
+    u32::try_from(addr).unwrap_or(0)
 }
 
 impl Default for StagedDecode {
@@ -2035,6 +2183,7 @@ fn write_facts(
     content: u64,
     series: u64,
     parse_count: u32,
+    presentation: u32,
 ) {
     put_u32(facts, facts::KIND, kind.code());
     put_u32(facts, facts::COLUMNS, columns);
@@ -2056,13 +2205,55 @@ fn write_facts(
         slot.copy_from_slice(&series.to_le_bytes());
     }
     put_parse_count(facts, parse_count);
-    put_u32(facts, facts::RESERVED, 0);
+    // F-247. The reserved u32 carries the presentation notice code. The
+    // record's length is unchanged and the field is no longer always zero.
+    put_u32(facts, facts::RESERVED, presentation);
 }
 
 /// One little-endian `u32` field of the facts record, written bytewise.
 fn put_u32(facts: &mut [u8; FACTS_BYTES], at: usize, value: u32) {
     if let Some(slot) = facts.get_mut(at..at + 4) {
         slot.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// The frame's presentation mask and its notice code, built once at decode
+/// from the kept parse, F-247, PS3.3 C.9.2 and C.7.6.11.
+///
+/// The decision itself is the one shared builder
+/// `frame_presentation_mask` in `ocelli-dicom`, which the local route's
+/// `build_mask` also calls, so neither route keeps a copy of it. This
+/// wrapper maps that builder's outcome onto the record's closed notice
+/// codes. The reader's reasons are F-193's closed vocabulary in
+/// `OverlayReason::token` order, and a reason this vocabulary does not
+/// name yet lands on the other code instead of breaking the wire.
+fn build_frame_mask(
+    parsed: &ParsedDicom,
+    frame: u32,
+    colour_frame: bool,
+) -> (Option<PresentationMask>, u32) {
+    match frame_presentation_mask(parsed, frame, colour_frame) {
+        (mask, FrameMaskOutcome::None) => (mask, PRESENTATION_NONE),
+        (mask, FrameMaskOutcome::AbsentValue) => (mask, PRESENTATION_ABSENT_VALUE),
+        (None, FrameMaskOutcome::Reader(reason)) => {
+            let offset = match reason {
+                OverlayReason::Metadata => 0,
+                OverlayReason::FrameOutOfRange => 1,
+                OverlayReason::FrameOverlayUnsupported => 2,
+                OverlayReason::BitsAllocated => 3,
+                OverlayReason::Polygon => 4,
+                OverlayReason::Shutter => 5,
+                // A future reason still refuses by name instead of breaking
+                // the wire's closed vocabulary.
+                _ => return (None, PRESENTATION_REFUSED_OTHER),
+            };
+            (None, PRESENTATION_REFUSED_BASE + offset)
+        }
+        (None, FrameMaskOutcome::Extent) => (None, PRESENTATION_REFUSED_EXTENT),
+        // The builder answers a mask only beside the two applied outcomes.
+        (Some(_), FrameMaskOutcome::Reader(_) | FrameMaskOutcome::Extent) => {
+            unreachable!("the shared builder names no mask on a refusal")
+        }
     }
 }
 
@@ -2207,6 +2398,24 @@ mod exports {
     #[wasm_bindgen(js_name = facts_ptr)]
     pub fn facts_ptr() -> u32 {
         with(|staged| staged.facts_ptr()).unwrap_or(0)
+    }
+
+    /// F-247. The write address of the mask wire buffer, reserved at the
+    /// first masked decode of the staged instance, or 0 before any masked
+    /// decode or when nothing is staged. The length is `mask_len`, 0 for an unmasked
+    /// frame, so the copy-out runs only when there are bytes to copy.
+    #[cfg(not(feature = "render-worker"))]
+    #[wasm_bindgen(js_name = mask_ptr)]
+    pub fn mask_ptr() -> u32 {
+        with(|staged| staged.mask_ptr()).unwrap_or(0)
+    }
+
+    /// F-247. The last decode's mask wire length, 0 when the frame has no
+    /// mask.
+    #[cfg(not(feature = "render-worker"))]
+    #[wasm_bindgen(js_name = mask_len)]
+    pub fn mask_len() -> u32 {
+        with(|staged| staged.mask_len()).unwrap_or(0)
     }
 
     #[wasm_bindgen(js_name = metadata)]

@@ -2931,7 +2931,12 @@ function remoteStageRender(pair, owner) {
     return;
   }
   pair.pending.set(id, { worker: "render", kind: "stageRender", owner, handle: (reply) => remoteRenderStageReply(pair, owner, reply) });
-  const message = { kind: "stage", id, decode: owner.decodeGeneration, sourceKind: owner.sourceKind };
+  // F-247, review pass 2 D1. The stage carries the page's own flag, so a
+  // session whose owner pressed the toggle before Display starts with the
+  // page's record and never draws the opposite mask state from the
+  // toolbar.
+  const message = { kind: "stage", id, decode: owner.decodeGeneration, sourceKind: owner.sourceKind,
+    mask: showPresentationMask ? 1 : 0 };
   // The test-only trap arm of AC26, stated only on the armed page. The
   // render worker's arming point runs on the canvas-carrying stage, which
   // is this spawn's first activating stage, where the flag is consumed.
@@ -3151,6 +3156,9 @@ function remoteFactsRelay(pair, reply) {
     return;
   }
   owner.facts = facts;
+  // F-247. The frame's own presentation notice, from the facts' plain
+  // token, onto the remote cell's corner.
+  paintOverlays(owner.vp);
   remoteInitialPresentation(pair, owner);
 }
 
@@ -3583,7 +3591,7 @@ function remoteWindowFromFacts(facts) {
 
 // Desired camera belongs to this source. Fit's angle is separate from the
 // final angle so replay never silently refits a subsequently rotated view.
-function remoteReplayView(pair, owner, windowOverride, gesture, presetOverride) {
+function remoteReplayView(pair, owner, windowOverride, gesture, presetOverride, maskOverride) {
   const camera = owner.camera;
   const pending = pair.batch;
   const window = windowOverride !== undefined ? windowOverride
@@ -3605,7 +3613,14 @@ function remoteReplayView(pair, owner, windowOverride, gesture, presetOverride) 
     else if (window) commands.push({ kind: "SetWindow", centre: window.center, width: window.width, function: window.fn });
     commands.push({ kind: "SetInvert", invert: owner.remoteInvert ? "inverse" : "identity" });
   }
-  remoteQueueBatch(pair, owner, commands, owner.facts.kind === 0 ? window : null, gesture, preset);
+  // F-247, review pass 1 D3. A mask flag a press could not send yet rides
+  // this replay, so a press during a frame step or a dropped batch still
+  // reaches the session. Review pass 2, D1: a frame's first replay always
+  // carries the page's own flag instead, so the worker's record converges
+  // on every shown frame even when no press is pending.
+  const mask = maskOverride !== undefined ? maskOverride
+    : remoteMaskPending === null ? undefined : remoteMaskPending;
+  remoteQueueBatch(pair, owner, commands, owner.facts.kind === 0 ? window : null, gesture, preset, mask);
 }
 
 function remoteInitialPresentation(pair, owner) {
@@ -3616,7 +3631,11 @@ function remoteInitialPresentation(pair, owner) {
     zoom: 1, panX: 0, panY: 0
   };
   owner.remoteInvert = owner.facts.invert === 1;
-  remoteReplayView(pair, owner, remoteWindowFromFacts(owner.facts));
+  // F-247, review pass 2 D1. The first replay of every remote frame always
+  // carries the page's own flag, so the worker's record matches the toggle
+  // whatever press history the pair has.
+  remoteReplayView(pair, owner, remoteWindowFromFacts(owner.facts), undefined, undefined,
+    showPresentationMask ? 1 : 0);
 }
 
 function remoteViewReady(vp, owner, pair) {
@@ -3848,7 +3867,7 @@ function remoteNextChoice(owner, pair, gesture) {
 // entirely. The batch carries the entry point's windowChoice captured at
 // queue time, and the flush gate compares against it: one epoch, the entry
 // point's, superseded by nothing else (F-280, review pass 1 S1).
-function remoteQueueBatch(pair, owner, commands, remoteWindow, gesture, remotePreset) {
+function remoteQueueBatch(pair, owner, commands, remoteWindow, gesture, remotePreset, mask) {
   if (!remoteStillOwner(owner, pair) || owner.queuedFrame !== null || !owner.facts || owner.intent === null
     || !owner.core || typeof owner.core.packCommands !== "function" || commands.length > 64) return;
   const packed = owner.core.packCommands(REMOTE_VIEWPORT, commands);
@@ -3857,8 +3876,37 @@ function remoteQueueBatch(pair, owner, commands, remoteWindow, gesture, remotePr
   owner.frameFailed = false;
   pair.batch = { owner, spawn: pair.spawn, generation: owner.renderGeneration,
     intent: owner.intent, frame: owner.frame, choice, windowChoice: owner.vp.windowChoice || 0,
-    buffer: packed.buffer, remoteWindow, remotePreset };
+    buffer: packed.buffer, remoteWindow, remotePreset,
+    // F-247. The flag-only mask accept rides the envelope beside the
+    // packed commands.
+    mask };
   remoteScheduleBatch(pair);
+}
+
+// The overlay toggle's own send path (review pass 1, D3). The press is
+// never dropped and never clobbers: a pending camera replay for this owner
+// takes the flag beside its commands, a press during a frame step stays
+// pending and rides the step's own replay, and only a quiescent owner
+// queues the flag-only batch. That batch carries the owner's current
+// window candidate, so its flush keeps the window a later W/L drag reads,
+// and the flush commits it at send like any replay's.
+//
+// `remoteMaskPending` is the page's one record of the flag: non-null from
+// the press until a batch carrying exactly that flag is actually sent, so
+// a press the immediate paths cannot carry, or whose batch the flush gate
+// drops, rides the next replay instead of being lost.
+let remoteMaskPending = null;
+
+function remoteQueueMaskFlag(pair, owner, mask) {
+  remoteMaskPending = mask;
+  if (!remoteStillOwner(owner, pair) || !owner.facts || owner.intent === null) return;
+  const pending = pair.batch;
+  if (pending && pending.owner === owner && pending.kind === undefined) {
+    pending.mask = mask;
+    return;
+  }
+  if (owner.queuedFrame !== null) return;
+  remoteQueueBatch(pair, owner, [], remoteWindowCandidate(pair, owner), undefined, undefined, mask);
 }
 
 function remoteFlushBatch(pair) {
@@ -3931,10 +3979,17 @@ function remoteFlushBatch(pair) {
     remoteSettle(batch.owner, pair, batch.generation, batch.intent, batch.frame, id, batch.choice);
   } });
   if (!remotePost(pair, "render", { kind: "commands", id, generation: batch.generation,
-    intent: batch.intent, frame: batch.frame, buffer: batch.buffer }, [batch.buffer])) return;
+    intent: batch.intent, frame: batch.frame, buffer: batch.buffer,
+    ...(batch.mask !== undefined ? { mask: batch.mask } : {}) }, [batch.buffer])) return;
   // Commit the logical choice at send, without waiting for an ACK. Only
   // publication waits for the qualified command status above.
   batch.owner.remoteWindow = batch.remoteWindow;
+  // F-247, review pass 1 D3. The send is the acknowledgement of the page's
+  // mask flag: a pending press of exactly this flag is answered, and a
+  // newer press stays pending for the next batch.
+  if (batch.mask !== undefined && batch.mask !== null) {
+    if (remoteMaskPending === batch.mask) remoteMaskPending = null;
+  }
 }
 
 function remoteSettle(owner, pair, generation, intent, frame, commandId, choice) {
@@ -3978,20 +4033,31 @@ function positionRemotePanel() {
   panel.style.maxHeight = Math.max(0, window.innerHeight - top - 12) + "px";
 }
 
-// Review D1. The remote route applies neither an overlay plane nor a
-// display shutter, so every drawn remote image frame reaches the display
-// unmasked. The frame's accepted facts would say which files declare a
-// mask, but nothing on the remote route produces that field yet, so the
-// page cannot tell a masked frame from an unmasked one. Per the viewer's
-// own rule, a feature that cannot run reports unavailable and never
-// quietly gives a different result: the page names the gap on every
-// remote image frame, unconditionally, until the remote route applies
-// the mask itself. The notice lives on the cell's own corner notice, the
-// same .overlay.br element and assignText mechanism the drawn frame's
-// refused-mask corner notice uses, never in F-202's status line. A remote
-// waveform declares no image frame, so no shutter or overlay applies to
-// it and its corner stays empty.
-const REMOTE_MASK_UNAPPLIED = "This instance's shutter or overlay is not applied to the remote display.";
+// F-247. The remote route applies the file's overlay planes and display
+// shutter through the same decision the local route calls: the decode route
+// builds the frame's mask from the kept parse, the render session accepts
+// it and the CPU raster substitutes it after the colormap, under every zoom,
+// pan, rotate, flip and device pixel ratio. What the page reads is only the
+// frame's plain presentation notice token on the relayed facts, the same
+// vocabulary the local route's reply header carries, and never a mask byte.
+// Each outcome names itself (review pass 1, S4): a reader refusal or the
+// session's refused wire names its token, a shutter with no resolvable
+// display value names itself, a stale accept names `stale-mask`, a length
+// mismatch names `wrong-length` (review pass 2, N4), and a frame with
+// nothing wrong shows no notice. A remote waveform declares no
+// image frame, so no shutter or overlay applies to it and its corner stays
+// empty.
+function remotePresentationNotice() {
+  const token = remoteOwner?.facts?.presentation;
+  if (typeof token !== "string" || token.length === 0) return "";
+  if (token.startsWith("refused-")) {
+    return "The overlay and shutter could not be read: " + token.slice("refused-".length) + ".";
+  }
+  if (token === "absent-value") return "The shutter presentation value is absent.";
+  if (token === "stale-mask") return "The frame changed before its mask was accepted.";
+  if (token === "wrong-length") return "The overlay mask was not the length the session expected.";
+  return "";
+}
 
 // At first activation only, a held local one-to-one mode returns to local
 // Fit without cancelling Display or propagating zoom to another cell.
@@ -4324,13 +4390,16 @@ document.getElementById("toggle-corners").addEventListener("click", () => {
 });
 // F-247. The flag is page state, default on. It joins the grey cache key,
 // so a toggled redraw cannot serve the other state's reply, and the drawn
-// frames re-request. A waveform viewport has no image frame to redraw, and
-// a remote-owned cell draws no overlay plane and no shutter, so the press
-// restates the unapplied mask notice on that cell's own corner notice
-// instead of calling showIndex, which would return false and change
-// nothing, and sets no status line. A press whose active viewport is a
-// waveform answers with the sibling controls' sentence, while every shown
-// waveform is still skipped for the page-wide flag.
+// frames re-request. On the remote route the press sends the flag-only
+// form of the session's mask accept through the toggle's own send path,
+// review pass 1 D3: beside a pending camera replay's commands, on the
+// frame step's own replay, or as an empty command buffer with the `mask`
+// field that keeps the owner's window, so the session flips its enable
+// flag and invalidates with no bytes re-sent, and the settle publishes the
+// other mask state. A waveform viewport has no image frame to redraw, and
+// a remote waveform carries no mask, so the press answers with the sibling
+// controls' sentence while every shown waveform is still skipped for the
+// page-wide flag.
 document.getElementById("toggle-overlays").addEventListener("click", () => {
   showPresentationMask = !showPresentationMask;
   document.getElementById("toggle-overlays").classList.toggle("active", showPresentationMask);
@@ -4338,6 +4407,13 @@ document.getElementById("toggle-overlays").addEventListener("click", () => {
   for (const vp of shownViewports()) {
     if (vp.signalDisplayed && !remoteOwns(vp)) continue;
     if (remoteOwns(vp)) {
+      const owner = remoteOwner;
+      const pair = owner ? remotePairs.get(owner.spawn) : null;
+      // F-247, review pass 1 D3. The press goes through the toggle's own
+      // send path: it folds into a pending camera replay, waits out a
+      // frame step on that step's replay, or queues the flag-only batch
+      // with the owner's window kept.
+      if (pair) remoteQueueMaskFlag(pair, owner, showPresentationMask ? 1 : 0);
       paintOverlays(vp);
       continue;
     }
@@ -7994,15 +8070,16 @@ function paintOverlays(vp) {
     assignText(corners.tl, "");
     assignText(corners.tr, "");
     assignText(corners.bl, "");
-    // F-247. A remote image frame names the unapplied mask on the cell's
-    // own corner notice, the same .overlay.br element and assignText
-    // mechanism the drawn frame's refused-mask notice uses, whatever the
-    // corners toggle does. A remote waveform declares no image frame, so
-    // its corner stays empty. The local branch below rewrites this corner
-    // on the return to local.
+    // F-247. A remote image frame's presentation notice, the same
+    // .overlay.br element and assignText mechanism the local drawn frame's
+    // refused-mask notice uses, whatever the corners toggle does. It reads
+    // the relayed facts' plain token, shows nothing when nothing is wrong,
+    // and never carries a mask byte. A remote waveform declares no image
+    // frame, so its corner stays empty. The local branch below rewrites
+    // this corner on the return to local.
     if (remoteOwns(vp) && !vp.signalDisplayed) {
       corners.br.hidden = false;
-      assignText(corners.br, REMOTE_MASK_UNAPPLIED);
+      assignText(corners.br, remotePresentationNotice());
     } else {
       assignText(corners.br, "");
     }
