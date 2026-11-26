@@ -8152,6 +8152,25 @@ mod tests {
             [255, 255, 255],
             "the stored plane's samples all map to ymax under the neutral window"
         );
+        // S4 after a live-device rebind, with no recovery in between: the
+        // recreated stored texture is zero-initialised and holds no upload,
+        // so the row is unavailable again until the caller uploads, and the
+        // drawn white is never repainted from a zero texture.
+        let rebound = graph.rebind_stored(
+            &context,
+            &adapter,
+            id,
+            target.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+        assert!(
+            rebound.is_ok(),
+            "the live-device stored rebind refused: {rebound:?}"
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Unavailable { viewport: id },
+            "the rebound row was drawn before its upload"
+        );
     }
 
     #[test]

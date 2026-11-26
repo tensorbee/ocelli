@@ -1931,8 +1931,11 @@ this story, and its rotation stays centred at the volume centre.
 
 - **S4, a GPU row with no plane.** A bound row that holds no plane is never
   drawn through the LUT pass, so it never paints the neutral window over a
-  zero texture. Its cell shows the render graph's black clear, the same
-  clear every other undrawn viewport gets, until a plane is stored. That
+  zero texture. Its target is left untouched, so the cell shows the
+  page's black cell background (`.cell` in page.html), until a plane is
+  stored. Corrected after slice C2b review pass 5: no clear runs for that
+  cell, so the earlier words "the render graph's black clear" were wrong
+  about the mechanism and right about what the reader sees. That
   holds after register, after `rebind_stored` and after recovery. The test
   is the host-reachable decision that a plane-less row is not scheduled for
   the LUT pass, plus the GPU row reading black where a plane-less cell is.

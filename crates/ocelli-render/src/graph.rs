@@ -1125,8 +1125,8 @@ struct SlotState {
     /// `rebind_stored` create the texture zero-initialised, so a stored row
     /// with no upload holds no plane yet, and the tick does not schedule it
     /// for the LUT pass, the S4 lead ruling after slice C2b review pass 3:
-    /// an undrawn cell shows the render graph's black clear, never the
-    /// neutral window painted over the zero texture. A caller-view row owns
+    /// an undrawn cell's target is left untouched, never the neutral
+    /// window painted over the zero texture. A caller-view row owns
     /// no stored texture, so `stored` being `None` keeps it ready.
     stored_uploaded: bool,
     /// Whether a surface is bound through [`RenderGraph::bind_surface`]. The
@@ -5265,8 +5265,7 @@ fn viewport_encodable(
 /// texture holds an upload, S4's lead ruling after slice C2b review pass 3:
 /// a stored row with no upload holds no plane, and the tick never draws the
 /// neutral window over a zero texture, so the row is not scheduled for the
-/// LUT pass and its cell shows the render graph's black clear until a plane
-/// is stored.
+/// LUT pass and its target is left untouched until a plane is stored.
 fn gpu_binding_ready(kind: PassKind, state: &SlotState, slot: Option<&GpuSlot>) -> bool {
     match kind {
         PassKind::VolumeRaycast => slot.and_then(|slot| slot.ray.as_ref()).is_some(),
@@ -6368,8 +6367,8 @@ mod tests {
 
     /// S4, the lead ruling after slice C2b review pass 3: a bound row that
     /// holds no plane is never drawn through the LUT pass, so it never
-    /// paints the neutral window over a zero texture, and its cell shows
-    /// the render graph's black clear. The decision the tick's scheduling
+    /// paints the neutral window over a zero texture, and its target is
+    /// left untouched. The decision the tick's scheduling
     /// runs is `gpu_binding_ready`, a pure function of the registry state
     /// and the slot, so the host pins it: a caller-view row, which owns no
     /// stored texture, stays ready, and a stored row is not ready until an
