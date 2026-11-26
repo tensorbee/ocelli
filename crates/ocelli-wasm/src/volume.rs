@@ -1080,7 +1080,7 @@ impl VolumeWorker {
                         match pool.add_frame(&stored, &series_modality, padding) {
                             Ok(()) => {}
                             Err(AutoWindowError::TooManyFrames) => {
-                                return Err(VolumeRefusal::Decode);
+                                return Err(VolumeRefusal::StackPositions);
                             }
                             Err(_) => {}
                         }
@@ -7477,8 +7477,11 @@ mod tests {
             vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16],
             "series_sample(17) leaves out stack position 15"
         );
-        // N1: the volume route's own sample set, read from the residency
-        // and not recomputed, is the stack route's set.
+        // The residency's sample set is stack positions, the same
+        // `series_sample` call the stack route makes, so this equality
+        // only pins that the residency records it. The evidence that the
+        // positions name the same slices is the two windows below, whose
+        // extremes sit at slices only the stack order pools.
         assert_eq!(
             residency_sampled(u64::from(handle)),
             sampled,
@@ -7536,6 +7539,9 @@ mod tests {
         bind_cpu_cells(1, 2.0, 2.0);
         let handle = volume_construct(32, 0);
         assert_ne!(handle, 0);
+        // As in the reversed case, this equality only pins that the
+        // residency records the stack-position sample, and the windows
+        // below are the evidence.
         let sampled = series_sample(SLICES).unwrap_or_default();
         assert_eq!(
             residency_sampled(u64::from(handle)),
@@ -7845,6 +7851,15 @@ mod tests {
             rebind_volume_row(&mut graph, &context, &adapter, id),
             "the recovery rebind refused",
         );
+        // S4 after recovery: the rebound stored texture is zero-initialised
+        // and holds no upload, so the row is not scheduled for the LUT pass
+        // until the re-show uploads, and the cell never shows the neutral
+        // window's white in between.
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Unavailable { viewport: id },
+            "the rebound row was drawn before its upload"
+        );
         assert!(
             graph
                 .show_ortho(&context, &adapter, id, &plane_image(), Background::Refuse)
@@ -8054,12 +8069,12 @@ mod tests {
 
     #[test]
     #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
-    fn a_plane_less_row_is_never_drawn_and_its_cell_stays_black() {
+    fn a_plane_less_row_is_never_drawn_and_its_target_stays_untouched() {
         // S4, the lead ruling after slice C2b review pass 3: a bound row
         // that holds no plane is never drawn through the LUT pass, so it
         // never paints the neutral window over a zero texture, and its
-        // cell shows the render graph's black clear, the same clear every
-        // other undrawn viewport gets, until a plane is stored. The row is
+        // target stays untouched, so the cell shows the page's own cell
+        // background, until a plane is stored. The row is
         // registered exactly as the canvas table's attach path registers
         // one, through `volume_row_pass` and `StoredRoute::PreApplied`,
         // with the one difference that the target texture is the test's,
@@ -8107,13 +8122,13 @@ mod tests {
             FrameOutcome::Unavailable { viewport: id },
             "the plane-less row is not scheduled for the LUT pass"
         );
-        // The cell shows the render graph's black clear, the zero the
-        // device initialised the target with, never the neutral window's
-        // white.
+        // Nothing touches the target, so it keeps the zero the device
+        // initialised it with, transparent, and the page's cell background
+        // shows through, never the neutral window's white.
         assert_eq!(
             read_target_bytes(&context, &target),
             [0, 0, 0, 0],
-            "a plane-less cell shows the black clear"
+            "a plane-less cell's target is left untouched"
         );
         // A plane arrives, the upload lands, and the row draws.
         assert!(

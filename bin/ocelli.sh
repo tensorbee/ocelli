@@ -90,7 +90,7 @@ GATES=(
   "quirk-mutations|no|checker-owned quirk mutations fail at their fixed boundaries"
   "corpus-tests|no|the corpus generator and coverage suites, a skip fails it"
   "corpus|no|corpus coverage over the codec registry, then presence and digests"
-  "gpu|YES|native renderer ignored tests and tier A oracle candidate proof (D-04)"
+  "gpu|YES|native renderer ignored tests, tier A oracle candidate proof (D-04) and the volume worker GPU rows"
   "oracle|YES|the differential corpus against cornerstone3D (HLD 11, D7)"
 )
 

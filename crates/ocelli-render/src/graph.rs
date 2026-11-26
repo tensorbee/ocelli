@@ -300,7 +300,9 @@ pub enum FrameOutcome {
     Noop,
     /// The device is lost. No dirt was consumed.
     DeviceLost,
-    /// A viewport's pass has no compiled pipeline. Its dirt is retained.
+    /// A viewport could not be encoded: its pass has no compiled pipeline,
+    /// a binding it needs is missing, or it is a stored row whose texture
+    /// has no upload yet. Its dirt is retained.
     Unavailable {
         /// The first viewport that could not be encoded.
         viewport: ViewportId,
@@ -4822,8 +4824,10 @@ impl RenderGraph {
     ///
     /// Reads the device state once, encodes each dirty viewport once in
     /// registration order into one encoder, and submits exactly once. Dirt
-    /// clears only after a successful encode. A viewport whose pass has no
-    /// compiled pipeline keeps its dirt and is reported unavailable.
+    /// clears only after a successful encode. A viewport that cannot be
+    /// encoded, because its pass has no compiled pipeline, a binding it
+    /// needs is missing, or it is a stored row with no upload yet, keeps
+    /// its dirt and is reported unavailable.
     ///
     /// A viewport with a surface draws into `get_current_texture` for this
     /// tick. `present` runs after the single submit, once per acquired

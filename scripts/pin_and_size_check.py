@@ -754,6 +754,9 @@ VOLUME_EXPORTS = (
     "publishCpuCanvas",
     "publishCpuColor",
     "publishCpuInteraction",
+    # F-246's interpolation setter, which the volume worker never calls,
+    # because tier C refuses a linear raster as SecondInterpolant.
+    "setCpuInterpolation",
     # The session surface render-worker implies.
     "alloc",
     "bulk_ticket",
