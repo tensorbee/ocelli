@@ -666,7 +666,15 @@ run_gate() {
     # therefore doing inside itself what the wave plan forbids between workers.
     gpu)         cargo test -p ocelli-render -- --ignored --test-threads=1 &&
                  cargo test -p ocelli-oracle --lib gpu_candidate -- \
-                   --ignored --test-threads=1 ;;
+                   --ignored --test-threads=1 &&
+                 # F-203, S1's ruling after slice C2b review pass 3: the
+                 # volume module's three ignored GPU rows run here beside
+                 # ocelli-render's, with the same --ignored --test-threads=1
+                 # shape. The adapter is the same exclusive resource, so the
+                 # serial threads rule is the same one. --lib because the
+                 # rows are unit tests of the volume module's own GPU path.
+                 cargo test -p ocelli-wasm --no-default-features --features volume-worker \
+                   --lib -- --ignored --test-threads=1 ;;
     oracle)      "$0" oracle &&
                  python3 scripts/event_catalogue_check.py --require-cornerstone &&
                  "$0" compare ;;

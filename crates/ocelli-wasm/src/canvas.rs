@@ -10,9 +10,19 @@ use std::cell::RefCell;
 use js_sys::Reflect;
 use js_sys::Uint8ClampedArray;
 use ocelli_render::{
-    DeviceState, GpuContext, RasterResult, Recovered, RenderGraph, ResolvedAdapter, TierRequest,
-    ViewportId, device_extent, resolve, resolve_adapter,
+    GpuContext, RasterResult, RenderGraph, ResolvedAdapter, TierRequest, ViewportId, device_extent,
+    resolve, resolve_adapter,
 };
+// D1, the lead ruling after slice C2b review pass 3: these two name the
+// recovery accessors' types, which compile only beside the volume module.
+// The default, video and mpeg2 builds compile this module without them, so
+// an unguarded import is an unused-import warning there.
+#[cfg(feature = "volume-worker")]
+use ocelli_render::{DeviceState, Recovered};
+// D1: the render worker's own stack path registers through this pass and
+// these placeholder views, exactly as it did before the stored ruling.
+#[cfg(not(feature = "volume-worker"))]
+use ocelli_render::{BlendMode, Pass, StackPass, StoredRoute, VoiParams};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -207,8 +217,7 @@ pub(crate) fn with_volume_graph<R>(
                 "viewport table is busy".to_owned(),
             ));
         };
-        let index =
-            row_index(viewport).map_err(|error| crate::volume::VolumeRefusal::Graph(error))?;
+        let index = row_index(viewport).map_err(crate::volume::VolumeRefusal::Graph)?;
         let Table {
             context,
             adapter,
@@ -362,27 +371,51 @@ pub(crate) fn volume_rebind_surface(
         let surface = context
             .attach_target(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
             .map_err(|error| error.to_string())?;
-        // D2, the lead ruling after slice C2b review pass 2: the surface
-        // configures before the graph binds it, `bind_surface`'s documented
-        // contract, on every path that binds one, this one included. The
-        // first re-show's tick acquires from every re-attached surface, so
-        // a GPU cell that holds no plane, which no re-show reconfigures, is
-        // configured here or never.
-        let format = context
-            .configure_viewport(&surface, adapter, extent)
-            .map_err(|error| error.to_string())?;
-        if format != graph.color_format() {
-            return Err(
-                "the surface format is not the format the graph was compiled for".to_owned(),
-            );
+        // D2, the lead ruling after slice C2b review pass 2, consumed
+        // through N3's seam after slice C2b review pass 3: the driver runs
+        // exactly `rebind_steps`' steps in their order, the surface
+        // configures before the graph binds it, `bind_surface`'s
+        // documented contract, on every path that binds one, this one
+        // included, and the stored slot is recreated last. The first
+        // re-show's tick acquires from every re-attached surface, so a GPU
+        // cell that holds no plane, which no re-show reconfigures, is
+        // configured here or never. The surface is handed to the loop in
+        // an owned slot because `bind_surface` consumes it, and the
+        // rebind, the seam's last step, returns before the loop would.
+        let mut surface = Some(surface);
+        for step in crate::volume::rebind_steps() {
+            match step {
+                crate::volume::RebindStep::Configure => {
+                    let held = surface.as_ref().unwrap_or_else(|| {
+                        unreachable!("the surface is bound once, at the seam's bind step")
+                    });
+                    let format = context
+                        .configure_viewport(held, adapter, extent)
+                        .map_err(|error| error.to_string())?;
+                    if format != graph.color_format() {
+                        return Err(
+                            "the surface format is not the format the graph was compiled for"
+                                .to_owned(),
+                        );
+                    }
+                }
+                crate::volume::RebindStep::Bind => {
+                    let held = surface.take().unwrap_or_else(|| {
+                        unreachable!("the surface is bound once, at the seam's bind step")
+                    });
+                    graph
+                        .bind_surface(id, held, extent)
+                        .map_err(|error| error.to_string())?;
+                }
+                // D1's ruling: the row owns a stored extent, so the rebind
+                // goes through `rebind_stored`, and the caller uploads
+                // again through `reshow_gpu`'s `show_ortho`.
+                crate::volume::RebindStep::RebindStored => {
+                    return crate::volume::rebind_volume_row(graph, context, adapter, id);
+                }
+            }
         }
-        graph
-            .bind_surface(id, surface, extent)
-            .map_err(|error| error.to_string())?;
-        // D1's ruling: the row owns a stored extent, so the rebind goes
-        // through `rebind_stored`, and the caller uploads again through
-        // `reshow_gpu`'s `show_ortho`.
-        crate::volume::rebind_volume_row(graph, context, adapter, id)
+        unreachable!("rebind_steps ends with the rebind step, which returns")
     })
 }
 
@@ -498,21 +531,41 @@ fn attach_with_context(
     let id = if let Some(id) = existing {
         id
     } else {
-        let Some(graph) = table.graph.as_mut() else {
-            return Err("the render graph was not created".to_owned());
+        // D1, the lead ruling after slice C2b review pass 3: the volume
+        // build registers the row as a stored texture at the cell's extent,
+        // so `show_ortho`'s upload finds a stored extent and the volume
+        // plane draws, and the recovery's `rebind_stored` finds the row it
+        // recreates. Every other build keeps the render worker's own stack
+        // path, a caller-view registration over the placeholder views,
+        // because `mod volume` compiles only beside `volume-worker` and no
+        // stack story asked for a stored row.
+        #[cfg(feature = "volume-worker")]
+        let registered = {
+            let Some(adapter) = table.adapter.as_ref() else {
+                return Err("tier C opens no device, so no surface was attached".to_owned());
+            };
+            let Some(graph) = table.graph.as_mut() else {
+                return Err("the render graph was not created".to_owned());
+            };
+            crate::volume::register_volume_row(graph, context, adapter, extent)?
         };
-        let Some(adapter) = table.adapter.as_ref() else {
-            return Err("tier C opens no device, so no surface was attached".to_owned());
+        #[cfg(not(feature = "volume-worker"))]
+        let registered = {
+            let Some(graph) = table.graph.as_mut() else {
+                return Err("the render graph was not created".to_owned());
+            };
+            let (target, source) = placeholder_views(context.device(), format);
+            graph
+                .register(
+                    context,
+                    target,
+                    source,
+                    stack_pass(),
+                    StoredRoute::PreApplied,
+                )
+                .map_err(|error| error.to_string())?
         };
-        // D1, the lead ruling after slice C2b review pass 2: the row
-        // registers as a stored texture at the cell's extent, so
-        // `show_ortho`'s upload finds a stored extent and the volume plane
-        // draws, and the recovery's `rebind_stored` finds the row it
-        // recreates.
-        match crate::volume::register_volume_row(graph, context, adapter, extent) {
-            Ok(id) => id,
-            Err(error) => return Err(error),
-        }
+        registered
     };
     let Some(graph) = table.graph.as_mut() else {
         return Err("the render graph was not created".to_owned());
@@ -527,6 +580,66 @@ fn attach_with_context(
         *slot = Some(ViewportRow { id });
     }
     Ok(())
+}
+
+// D1, the lead ruling after slice C2b review pass 3: the render worker's
+// own stack registration, the one the shared attach path ran before the
+// stored ruling. The volume build registers through the volume module's
+// stored path instead, so these compile only where the stack path does.
+#[cfg(not(feature = "volume-worker"))]
+fn placeholder_views(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+) -> (wgpu::TextureView, wgpu::TextureView) {
+    let source = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ocelli canvas source"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ocelli canvas placeholder"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    (
+        target.create_view(&wgpu::TextureViewDescriptor::default()),
+        source.create_view(&wgpu::TextureViewDescriptor::default()),
+    )
+}
+
+#[cfg(not(feature = "volume-worker"))]
+fn stack_pass() -> Pass {
+    Pass::Stack(StackPass {
+        voi: VoiParams {
+            center: 0.0,
+            width: 1.0,
+            slope: 1.0,
+            intercept: 0.0,
+            ymin: 0.0,
+            ymax: 255.0,
+            fn_kind: 0,
+            invert: 0,
+        },
+        blend: BlendMode::Composite,
+    })
 }
 
 fn browser_clock() -> impl FnMut() -> u64 {

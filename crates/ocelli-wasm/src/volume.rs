@@ -52,7 +52,7 @@ use ocelli_dicom::{
     SourceResponseKind, SourceResponseLimits, Tag, VR, parse_part10, project_metadata,
 };
 use ocelli_pixel::{
-    AutoWindowPool, ByteOrder, ImageDimensions, LutChain, ModalityTransform,
+    AutoWindowError, AutoWindowPool, ByteOrder, ImageDimensions, LutChain, ModalityTransform,
     PhotometricInterpretation, PixelRepresentation, PlanarConfiguration, PresentationLutEvidence,
     PresentationLutShape, SampleLayout, StoredBits, StoredPixelDescription, VoiFunction,
     VoiTransform, series_sample,
@@ -170,6 +170,14 @@ pub enum VolumeRefusal {
     /// The render graph refused a call the plane or window path made, the
     /// graph's own error text carried for the status reply's detail.
     Graph(String),
+    /// The staged set's stack positions are not exactly `0..dims[2]` once
+    /// each, S3's lead ruling after slice C2b review pass 3. The positions
+    /// are the automatic window's sample set's addresses, PS3.3
+    /// C.11.2.1.3.2, so a duplicate or an out-of-range position silently
+    /// changes the pooled set: a duplicate pushes more frames than the
+    /// pool declared and an out-of-range position drops its slice. The
+    /// construct refuses before any decode runs.
+    StackPositions,
 }
 
 impl VolumeRefusal {
@@ -244,6 +252,7 @@ impl VolumeRefusal {
             Self::SecondInterpolant => 40,
             Self::TierCUnavailable => 41,
             Self::Graph(_) => 42,
+            Self::StackPositions => 43,
         }
     }
 
@@ -304,6 +313,7 @@ impl VolumeRefusal {
             Self::SecondInterpolant => "second-interpolant",
             Self::TierCUnavailable => "tier-c-unavailable",
             Self::Graph(_) => "graph-refused",
+            Self::StackPositions => "stack-positions",
         }
     }
 }
@@ -364,6 +374,14 @@ struct Residency {
     /// the pooled sampled slices' values with each slice's own padding
     /// range left out, PS3.3 C.7.5.1.1.2.
     initial_window: Option<CellWindow>,
+    /// The automatic window's sample set, the stack route's own
+    /// `series_sample` over the slice count, PS3.3 C.11.2.1.3.2, S3's lead
+    /// ruling after slice C2b review pass 2. Kept so the pooled window's
+    /// provenance is readable instead of recomputed. Compiled out of the
+    /// shipped module, which reads it nowhere: the set names no reply the
+    /// page consumes.
+    #[cfg(test)]
+    sampled: Vec<usize>,
 }
 
 /// The outstanding bulk slot. The ticket, not the address, is the
@@ -520,6 +538,75 @@ pub(crate) fn recovery_steps(
     for entry in entries {
         steps.push(RecoveryStep::Reshow(entry));
     }
+    steps
+}
+
+/// One step of the re-attach driver's order, N3's review note after slice
+/// C2b review pass 3, host-testable because none of it touches the canvas
+/// table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RebindStep {
+    /// The surface configures at the cell's extent before the graph binds
+    /// it, `bind_surface`'s documented contract, D2's ruling after slice
+    /// C2b review pass 2, and the configured format is checked against the
+    /// graph's.
+    Configure,
+    /// The graph binds the configured surface.
+    Bind,
+    /// The row's GPU slot is recreated through `rebind_stored`, D1's
+    /// ruling, because `rebind` refuses `StoredNeedsRebind` for every
+    /// viewport that owns a stored texture, and the recreated slot holds a
+    /// zero texture the caller uploads again through the re-show's
+    /// `show_ortho`.
+    RebindStored,
+}
+
+/// The re-attach driver's order, N3: the surface configures, then the
+/// graph binds it, then the stored slot is recreated. The wasm32 driver in
+/// `canvas.rs` runs exactly these steps in this order, so the order is
+/// pinned here and consumed there instead of checked by reading.
+pub(crate) fn rebind_steps() -> Vec<RebindStep> {
+    vec![
+        RebindStep::Configure,
+        RebindStep::Bind,
+        RebindStep::RebindStored,
+    ]
+}
+
+/// One step of the tier C resize driver's order, N2's review note after
+/// slice C2b review pass 3, host-testable because none of it touches the
+/// publications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TierCResizeStep {
+    /// The worker's own resize re-presents the held plane at the new
+    /// extent. The canvas clears only after this check passes, N2: a
+    /// worker refusal, `NoCell` among them, leaves the canvas as it was.
+    WorkerResize,
+    /// The canvas bitmap takes the new extent, which clears it.
+    ResizeBitmap,
+    /// The publication rebuilds at this extent before the blit reads it,
+    /// D3's ruling after slice C2b review pass 2. The step is absent when
+    /// the extent did not move, `publication_rebuild_extent`'s answer.
+    Rebuild([u32; 2]),
+    /// The blit presents the publication's bytes.
+    Blit,
+}
+
+/// The tier C resize driver's order, N2: the worker's resize check passes
+/// first, then the bitmap clears, then a moved extent rebuilds the
+/// publication at the new extent, then the blit. The wasm32 branch runs
+/// exactly these steps in this order, so removing the rebuild's `retain`
+/// call there leaves a step the branch no longer performs, and the step
+/// list itself is pinned by the host test.
+pub(crate) fn tier_c_resize_steps(
+    recorded: Option<[u32; 2]>,
+    extent: [u32; 2],
+) -> Vec<TierCResizeStep> {
+    let mut steps = vec![TierCResizeStep::WorkerResize, TierCResizeStep::ResizeBitmap];
+    if let Some(rebuild) = publication_rebuild_extent(recorded, extent) {
+        steps.push(TierCResizeStep::Rebuild(rebuild));
+    }
+    steps.push(TierCResizeStep::Blit);
     steps
 }
 
@@ -861,6 +948,28 @@ impl VolumeWorker {
             group_planes(records, self.residency_budget).map_err(VolumeRefusal::Volume)?;
         let mut volume =
             Volume::assemble_planes(candidate.clone()).map_err(VolumeRefusal::Volume)?;
+        // S3, the lead ruling after slice C2b review pass 3: the staged
+        // stack positions are the automatic window's sample set's
+        // addresses, PS3.3 C.11.2.1.3.2, so the set is refused by name
+        // unless it is exactly `0..dims[2]` once each. A duplicate pushes
+        // more frames than the pool declared and an out-of-range position
+        // drops its slice, and either changes the pooled sample set
+        // silently, which is the quietly wrong pixel. Slice D is the
+        // caller that computes the positions, so the check belongs at this
+        // boundary before any decode runs.
+        let slices = usize::try_from(volume.dims[2]).map_err(|_| VolumeRefusal::Decode)?;
+        let mut seen = vec![false; slices];
+        for instance in &staged.instances {
+            let position =
+                usize::try_from(instance.stack).map_err(|_| VolumeRefusal::StackPositions)?;
+            match seen.get_mut(position) {
+                Some(slot) if !*slot => *slot = true,
+                _ => return Err(VolumeRefusal::StackPositions),
+            }
+        }
+        if seen.iter().any(|seen| !seen) {
+            return Err(VolumeRefusal::StackPositions);
+        }
         // The series' agreed modality transform and photometric
         // interpretation, from the grouped records' first slice. The
         // grouping refuses a Modality LUT Sequence and a disagreement, so
@@ -958,7 +1067,23 @@ impl VolumeWorker {
                         u16::from(description.bits.bits_stored()),
                     );
                     if let Ok(padding) = padding {
-                        let _ = pool.add_frame(&stored, &series_modality, padding);
+                        // The pool's own contract: a refused frame leaves
+                        // the pool unchanged and is skipped, the local
+                        // route's fold rule. The declared count is the
+                        // sampled set's, and the staged positions are a
+                        // permutation of `0..dims[2]`, S3's ruling, so
+                        // `TooManyFrames` cannot name a frame the set
+                        // legitimately holds. It is refused, not skipped,
+                        // because swallowing it would pool the first
+                        // frames in spatial order and silently change the
+                        // window.
+                        match pool.add_frame(&stored, &series_modality, padding) {
+                            Ok(()) => {}
+                            Err(AutoWindowError::TooManyFrames) => {
+                                return Err(VolumeRefusal::Decode);
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
             }
@@ -1019,6 +1144,8 @@ impl VolumeWorker {
             modality: series_modality,
             photometric: series_photometric,
             initial_window,
+            #[cfg(test)]
+            sampled,
         });
         self.link_cell(viewport, id);
         Ok(u32::try_from(id).unwrap_or(0))
@@ -1992,11 +2119,14 @@ impl VolumeWorker {
             return Err(VolumeRefusal::UnknownResidency);
         };
         let index = self.cell_index(entry.viewport)?;
-        let (geometry, image, background) = {
-            let volume = &self.residencies[position].volume;
-            resolve_plane(volume, entry.base, entry.request)?
+        // The residency was found by `position` above, so the `get` always
+        // answers, but the workspace denies `indexing_slicing`, so the read
+        // goes through `get` and names the refusal it cannot reach.
+        let Some(residency) = self.residencies.get(position) else {
+            return Err(VolumeRefusal::UnknownResidency);
         };
-        let residency = &self.residencies[position];
+        let (geometry, image, background) =
+            resolve_plane(&residency.volume, entry.base, entry.request)?;
         let window = self
             .cells
             .get(index)
@@ -3129,7 +3259,8 @@ pub(crate) fn register_volume_row(
 }
 
 /// Recreate one stored row's GPU slot after `install_recovered`, the
-/// recovery re-attach's graph half, D1's ruling: the rebind goes through/// `rebind_stored`, because `rebind` refuses
+/// recovery re-attach's graph half, D1's ruling: the rebind goes through
+/// `rebind_stored`, because `rebind` refuses
 /// [`ocelli_render::GraphError::StoredNeedsRebind`] for every viewport that
 /// owns a stored texture, which is the first GPU cell that ever drew, the
 /// case recovery exists for. `rebind_stored` leaves the caller to upload
@@ -3199,8 +3330,8 @@ pub(crate) fn publication_rebuild_extent(
 mod glue {
     use super::{
         CAPACITY, CellWindow, ModalityTransform, PhotometricInterpretation, RecoveryAction,
-        RecoveryStep, VolumeRefusal, chain_of, publication_rebuild_extent, recovery_action,
-        recovery_steps, with_worker,
+        RecoveryStep, TierCResizeStep, VolumeRefusal, chain_of, recovery_action, recovery_steps,
+        tier_c_resize_steps, with_worker,
     };
     use js_sys::Uint8ClampedArray;
     use ocelli_render::{Background, DeviceState, FrameOutcome};
@@ -3312,24 +3443,35 @@ mod glue {
         if tier == "C" {
             let extent = ocelli_render::device_extent(css_width, css_height, dpr)
                 .map_err(|error| error.to_string())?;
-            canvas.set_width(extent.0);
-            canvas.set_height(extent.1);
-            worker_result(|worker| worker.resize_cell(viewport, css_width, css_height, dpr))?;
-            // D3, the lead ruling after slice C2b review pass 2: the bitmap
-            // resize cleared the 2d bitmap, and the publication still holds
-            // the attach extent's image data, so the blit answered
-            // `Raster(Length)` and the canvas stayed cleared. The
-            // publication rebuilds at the new extent before the blit,
-            // guarded by the extent the publication records, AC24's tier C
-            // row.
+            // N2, the lead ruling after slice C2b review pass 3: the
+            // branch runs exactly the seam's steps in the seam's order, so
+            // the canvas bitmap clears only after the worker's resize
+            // check passes, and a moved extent rebuilds the publication
+            // before the blit, D3's ruling. The publication extent is read
+            // before the steps, which the worker's resize does not move.
             let recorded = publication_extent(viewport);
-            if let Some(rebuild) = publication_rebuild_extent(recorded, [extent.0, extent.1]) {
-                retain(viewport, &canvas, rebuild)?;
+            for step in tier_c_resize_steps(recorded, [extent.0, extent.1]) {
+                match step {
+                    TierCResizeStep::WorkerResize => {
+                        worker_result(|worker| {
+                            worker.resize_cell(viewport, css_width, css_height, dpr)
+                        })?;
+                    }
+                    TierCResizeStep::ResizeBitmap => {
+                        canvas.set_width(extent.0);
+                        canvas.set_height(extent.1);
+                    }
+                    TierCResizeStep::Rebuild(rebuild) => {
+                        retain(viewport, &canvas, rebuild)?;
+                    }
+                    TierCResizeStep::Blit => {
+                        let bytes = with_worker(|worker| Some(worker.cpu_bytes(viewport)))
+                            .unwrap_or(None)
+                            .unwrap_or_default();
+                        blit(viewport, &bytes).map_err(refusal_string)?;
+                    }
+                }
             }
-            let bytes = with_worker(|worker| Some(worker.cpu_bytes(viewport)))
-                .unwrap_or(None)
-                .unwrap_or_default();
-            blit(viewport, &bytes).map_err(refusal_string)?;
             Ok(0)
         } else {
             // AC24's tiers A and B row, review D2: the bitmap resizes, the
@@ -4192,6 +4334,21 @@ mod tests {
                 .map(|window| (window.centre, window.width, window.function))
         })
         .unwrap_or(None)
+    }
+
+    /// One residency's own sample set, the set the construct pooled, or
+    /// empty evidence the assertions refuse. N1: the set is read from the
+    /// residency, never recomputed beside the window it explains.
+    fn residency_sampled(handle: u64) -> Vec<usize> {
+        with_worker(|worker| {
+            worker
+                .residencies
+                .iter()
+                .find(|residency| residency.id == handle)
+                .map(|residency| residency.sampled.clone())
+        })
+        .unwrap_or(None)
+        .unwrap_or_default()
     }
 
     /// One residency's volume geometry by series key, or zero evidence the
@@ -7197,14 +7354,20 @@ mod tests {
     }
 
     /// The S3 fixture's slice values: spatial slice `s` holds `s + 1`
-    /// everywhere, except the slice named by `peak`, which holds 255, the
-    /// 8-bit maximum. The automatic window's percentiles read the pooled
-    /// set's minimum and maximum, so only a sample set that moves the peak
-    /// slice moves the window, which is what makes the two orders'
-    /// windows distinguishable.
-    fn stack_slice_value(s: u32, peak: u32) -> u8 {
+    /// everywhere, except the slice named by `peak`, which holds 255, and
+    /// the slice named by `second`, which holds 254, the two 8-bit
+    /// extremes. The automatic window's percentiles read the pooled set's
+    /// minimum and maximum, so a set change moves a window only through an
+    /// extreme, which is what makes the two orders' windows
+    /// distinguishable and what pins both ends: the peak and the second
+    /// value sit on opposite sides of the two orders' difference, so
+    /// dropping either one from either route's set moves that route's
+    /// window.
+    fn stack_slice_value(s: u32, peak: u32, second: u32) -> u8 {
         if s == peak {
             255
+        } else if s == second {
+            254
         } else {
             u8::try_from(s + 1).unwrap_or_else(|_| unreachable!("17 slices stay inside u8"))
         }
@@ -7216,10 +7379,10 @@ mod tests {
     /// `(0, 0, 10s)`, PS3.3 C.7.6.2.1-1 geometry, one sample value per
     /// slice, so the pooled set's minimum and maximum name the sample set's
     /// extreme slices.
-    fn stage_stack_series(series: u32, peak: u32, stack_of: &[u32]) {
+    fn stage_stack_series(series: u32, peak: u32, second: u32, stack_of: &[u32]) {
         for (s, stack) in stack_of.iter().enumerate() {
             let s = u32::try_from(s).unwrap_or_else(|_| unreachable!("17 slices fit u32"));
-            let value = stack_slice_value(s, peak);
+            let value = stack_slice_value(s, peak, second);
             stage(
                 series,
                 s,
@@ -7238,22 +7401,33 @@ mod tests {
         }
     }
 
-    /// The stack route's own automatic window over the sampled slices'
-    /// stored values, PS3.3 C.11.2.1.3.2: `series_sample` names the
-    /// positions and the pool folds each named slice's frame. Identity
-    /// rescale, PS3.3 C.11.1. This is the computation the stack route runs,
-    /// called here over the stack order the fixture staged, never read from
-    /// the volume route's own answer.
-    fn pooled_window(values: &[Vec<u8>]) -> (f32, f32, VoiFunction) {
+    /// The stack route's own automatic window, the shape
+    /// `examples/folder-viewer/src/series_window.rs` runs and nothing
+    /// reimplemented: `series_sample` names the positions, PS3.3
+    /// C.11.2.1.3.2, `AutoWindowPool` folds each named slice's frame
+    /// through its own modality stage, PS3.3 C.11.1, and the pool finishes
+    /// once. `stack_of[s]` is spatial slice `s`'s stack position and
+    /// `values[s]` its frame, so the same fixture serves both routes: the
+    /// stack route pools the frames the staged positions name and the
+    /// spatial route is the same call over the identity stack order.
+    fn pooled_window(stack_of: &[u32], values: &[Vec<u8>]) -> (f32, f32, VoiFunction) {
+        let sampled = series_sample(values.len()).unwrap_or_default();
         let modality = match ModalityTransform::new(None, Some(1.0), Some(0.0)) {
             Ok(value) => value,
             Err(_) => unreachable!("the identity rescale is in domain"),
         };
-        let mut pool = match AutoWindowPool::new(values.len()) {
+        let mut pool = match AutoWindowPool::new(sampled.len()) {
             Ok(pool) => pool,
-            Err(_) => unreachable!("the fixture's frame count is inside the pool's bound"),
+            Err(_) => unreachable!("the fixture's sampled count is inside the pool's bound"),
         };
-        for frame in values {
+        for (s, stack) in stack_of.iter().enumerate() {
+            let position = usize::try_from(*stack).unwrap_or(usize::MAX);
+            if !sampled.contains(&position) {
+                continue;
+            }
+            let frame = values
+                .get(s)
+                .unwrap_or_else(|| unreachable!("the fixture stages one frame per spatial slice"));
             let stored: Vec<ocelli_core::Stored> = frame
                 .iter()
                 .map(|value| ocelli_core::Stored(f32::from(*value)))
@@ -7271,64 +7445,64 @@ mod tests {
 
     #[test]
     fn the_volume_route_samples_the_stack_order_when_it_reverses_the_spatial_order() {
-        // S3, the lead ruling after slice C2b review pass 2: for a series of
-        // more than 16 slices whose stack order reverses its spatial order,
-        // the volume route's automatic window samples the slices the stack
-        // route's own selection rule names over the staged stack positions,
-        // not the positions the spatial order along the slice normal gives.
-        // series_sample(17) is, by its documented rule i_k = k * (M - 1) /
-        // (K - 1) with M = 17 and K = 16, the positions 0 to 14 and 16, so
-        // position 15 is left out. The fixture's stack order reverses the
-        // spatial order, stack(s) = 16 - s, so the left-out position is
-        // spatial slice 1, the fixture's peak, and the pooled maximum is
-        // slice 16's value of 17. The spatial order's own selection would
-        // leave out spatial slice 15 and pool the peak's 255, a different
-        // window.
+        // S3, the lead ruling after slice C2b review pass 2, N1 of pass 3:
+        // for a series of more than 16 slices whose stack order reverses
+        // its spatial order, the volume route's automatic window samples
+        // the slices the stack route's own selection rule names over the
+        // staged stack positions, not the positions the spatial order
+        // along the slice normal gives. series_sample(17) is, by its
+        // documented rule i_k = k * (M - 1) / (K - 1) with M = 17 and
+        // K = 16, the positions 0 to 14 and 16, so position 15 is left
+        // out. The fixture's stack order reverses the spatial order,
+        // stack(s) = 16 - s, so the left-out position is spatial slice 1,
+        // the fixture's peak. The spatial order's own selection would
+        // leave out spatial slice 15, which holds the fixture's second
+        // extreme, so the two routes' pooled maxima differ through both
+        // ends: the stack route pools 254 and not 255, the spatial route
+        // pools 255 and not 254.
         reset();
         const SLICES: usize = 17;
         let stack_of: Vec<u32> = (0..SLICES)
             .map(|s| u32::try_from(SLICES - 1 - s).unwrap_or_else(|_| unreachable!("u32")))
             .collect();
-        stage_stack_series(31, 1, &stack_of);
+        stage_stack_series(31, 1, 15, &stack_of);
         bind_cpu_cells(1, 2.0, 2.0);
         let handle = volume_construct(31, 0);
         assert_ne!(handle, 0);
         // The stack route's sample set, hand-derived from series_sample's
         // documented rule and asserted so the rule's own output is pinned.
+        let sampled = series_sample(SLICES).unwrap_or_default();
         assert_eq!(
-            series_sample(SLICES).unwrap_or_default(),
+            sampled,
             vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16],
             "series_sample(17) leaves out stack position 15"
         );
-        // The two routes' windows. The stack route's window pools the
-        // slices the stack positions name; the spatial order's window pools
-        // the slices the same rule over the spatial positions would name.
-        let sampled = series_sample(SLICES).unwrap_or_default();
-        let stack_values: Vec<Vec<u8>> = stack_of
-            .iter()
-            .enumerate()
-            .filter(|(_, stack)| {
-                let position = usize::try_from(**stack).unwrap_or(usize::MAX);
-                sampled.contains(&position)
-            })
-            .map(|(s, _)| {
-                let s = u32::try_from(s).unwrap_or_else(|_| unreachable!("u32"));
-                vec![stack_slice_value(s, 1); 4]
-            })
-            .collect();
-        let spatial_values: Vec<Vec<u8>> = sampled
-            .iter()
-            .map(|position| {
-                let s = u32::try_from(*position).unwrap_or_else(|_| unreachable!("u32"));
-                vec![stack_slice_value(s, 1); 4]
-            })
-            .collect();
-        assert_ne!(
-            stack_values, spatial_values,
-            "the two orders name different slices, or the fixture proves nothing"
+        // N1: the volume route's own sample set, read from the residency
+        // and not recomputed, is the stack route's set.
+        assert_eq!(
+            residency_sampled(u64::from(handle)),
+            sampled,
+            "the volume route's own sample set is the stack route's"
         );
-        let expected = pooled_window(&stack_values);
-        let spatial = pooled_window(&spatial_values);
+        // The two routes' windows, both through the stack route's own
+        // window function: the stack route pools the frames the staged
+        // stack positions name, the spatial route the same call over the
+        // identity stack order.
+        let frames: Vec<Vec<u8>> = (0..SLICES)
+            .map(|s| {
+                let s = u32::try_from(s).unwrap_or_else(|_| unreachable!("u32"));
+                vec![stack_slice_value(s, 1, 15); 4]
+            })
+            .collect();
+        let expected = pooled_window(&stack_of, &frames);
+        let spatial_stack_of: Vec<u32> = (0..SLICES)
+            .map(|s| u32::try_from(s).unwrap_or_else(|_| unreachable!("u32")))
+            .collect();
+        let spatial = pooled_window(&spatial_stack_of, &frames);
+        assert_ne!(
+            expected, spatial,
+            "the two orders pool different extremes, or the fixture proves nothing"
+        );
         let window = require(
             residency_window(u64::from(handle)),
             "the residency's initial window",
@@ -7349,44 +7523,40 @@ mod tests {
         // permutation of the spatial order, stack(s) = (7s + 3) mod 17,
         // a bijection because 7 and 17 share no factor. The left-out stack
         // position 15 names spatial slice 9, the fixture's peak, so the
-        // pooled maximum is slice 16's value of 17, while the spatial
-        // order's own selection leaves out spatial slice 15 and pools the
+        // stack route's pooled maximum is slice 16's value of 17 with the
+        // second extreme's 254, while the spatial order's own selection
+        // leaves out spatial slice 15, the second extreme, and pools the
         // peak's 255.
         reset();
         const SLICES: usize = 17;
         let stack_of: Vec<u32> = (0..SLICES)
             .map(|s| u32::try_from((7 * s + 3) % SLICES).unwrap_or_else(|_| unreachable!("u32")))
             .collect();
-        stage_stack_series(32, 9, &stack_of);
+        stage_stack_series(32, 9, 15, &stack_of);
         bind_cpu_cells(1, 2.0, 2.0);
         let handle = volume_construct(32, 0);
         assert_ne!(handle, 0);
         let sampled = series_sample(SLICES).unwrap_or_default();
-        let stack_values: Vec<Vec<u8>> = stack_of
-            .iter()
-            .enumerate()
-            .filter(|(_, stack)| {
-                let position = usize::try_from(**stack).unwrap_or(usize::MAX);
-                sampled.contains(&position)
-            })
-            .map(|(s, _)| {
-                let s = u32::try_from(s).unwrap_or_else(|_| unreachable!("u32"));
-                vec![stack_slice_value(s, 9); 4]
-            })
-            .collect();
-        let spatial_values: Vec<Vec<u8>> = sampled
-            .iter()
-            .map(|position| {
-                let s = u32::try_from(*position).unwrap_or_else(|_| unreachable!("u32"));
-                vec![stack_slice_value(s, 9); 4]
-            })
-            .collect();
-        assert_ne!(
-            stack_values, spatial_values,
-            "the two orders name different slices, or the fixture proves nothing"
+        assert_eq!(
+            residency_sampled(u64::from(handle)),
+            sampled,
+            "the volume route's own sample set is the stack route's"
         );
-        let expected = pooled_window(&stack_values);
-        let spatial = pooled_window(&spatial_values);
+        let frames: Vec<Vec<u8>> = (0..SLICES)
+            .map(|s| {
+                let s = u32::try_from(s).unwrap_or_else(|_| unreachable!("u32"));
+                vec![stack_slice_value(s, 9, 15); 4]
+            })
+            .collect();
+        let expected = pooled_window(&stack_of, &frames);
+        let spatial_stack_of: Vec<u32> = (0..SLICES)
+            .map(|s| u32::try_from(s).unwrap_or_else(|_| unreachable!("u32")))
+            .collect();
+        let spatial = pooled_window(&spatial_stack_of, &frames);
+        assert_ne!(
+            expected, spatial,
+            "the two orders pool different extremes, or the fixture proves nothing"
+        );
         let window = require(
             residency_window(u64::from(handle)),
             "the residency's initial window",
@@ -7399,6 +7569,160 @@ mod tests {
             window, spatial,
             "the volume route did not sample the spatial order's slices"
         );
+    }
+
+    /// The S3 refusal fixtures' staging: `slices` 2 by 2, 8-bit, identity
+    /// rescale, no file window, IPP of slice s `(0, 0, 10s)`, PS3.3
+    /// C.7.6.2.1-1 geometry, one value per slice, each staged at the stack
+    /// position `stack_of` names.
+    fn stage_position_series(series: u32, stack_of: &[u32]) {
+        for (s, stack) in stack_of.iter().enumerate() {
+            let s = u32::try_from(s).unwrap_or_else(|_| unreachable!("3 slices fit u32"));
+            stage(
+                series,
+                s,
+                *stack,
+                &slice_file(&SliceSpec {
+                    instance: s,
+                    ipp: [0.0, 0.0, f64::from(s) * 10.0],
+                    rows: 2,
+                    columns: 2,
+                    pixel: vec![
+                        u8::try_from(s + 1)
+                            .unwrap_or_else(|_| unreachable!("3 slices stay inside u8"));
+                        4
+                    ],
+                    ..SliceSpec::default()
+                }),
+                0,
+                "",
+            );
+        }
+    }
+
+    #[test]
+    fn a_duplicate_stack_position_refuses_the_construct_by_name() {
+        // S3, the lead ruling after slice C2b review pass 3: the staged
+        // stack positions are the automatic window's sample set's
+        // addresses, PS3.3 C.11.2.1.3.2. A duplicate pushes more frames
+        // than the pool declared, the extra `add_frame` used to answer
+        // `TooManyFrames` into a discarded `let _ =`, and the first frames
+        // in spatial order won, a different pooled set with no refusal.
+        // The construct refuses by name before any decode runs, keeps the
+        // staged set for the retry, and lands one refused event carrying
+        // the new code.
+        reset();
+        stage_position_series(33, &[0, 0, 2]);
+        bind_cpu_cells(1, 2.0, 2.0);
+        assert_eq!(
+            volume_construct(33, 0),
+            0,
+            "a duplicated stack position refuses the construct"
+        );
+        let events = drained_events();
+        assert_eq!(events.len(), 1, "one refused event, nothing else");
+        assert_eq!(event(&events, 0).0, KIND_REFUSED, "the refused kind");
+        assert_eq!(event(&events, 0).1, 0, "the asking viewport");
+        assert_eq!(
+            refusal_code(&events, 0),
+            VolumeRefusal::StackPositions.code(),
+            "the refusal is StackPositions by name"
+        );
+        assert_eq!(residency_count(), 0, "no residency exists");
+        assert_eq!(
+            staged_count(33),
+            Some(3),
+            "the staged set stays for the retry"
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_stack_position_refuses_the_construct_by_name() {
+        // S3's second case: stack position 3 for a 3-slice series is out
+        // of range, so the slice it names drops from the pooled set
+        // silently, `sampled.contains` never matching it. The construct
+        // refuses by name for the same reason the duplicate does.
+        reset();
+        stage_position_series(34, &[0, 1, 3]);
+        bind_cpu_cells(1, 2.0, 2.0);
+        assert_eq!(
+            volume_construct(34, 0),
+            0,
+            "an out-of-range stack position refuses the construct"
+        );
+        let events = drained_events();
+        assert_eq!(events.len(), 1, "one refused event, nothing else");
+        assert_eq!(event(&events, 0).0, KIND_REFUSED, "the refused kind");
+        assert_eq!(
+            refusal_code(&events, 0),
+            VolumeRefusal::StackPositions.code(),
+            "the refusal is StackPositions by name"
+        );
+        assert_eq!(residency_count(), 0, "no residency exists");
+        assert_eq!(
+            staged_count(34),
+            Some(3),
+            "the staged set stays for the retry"
+        );
+    }
+
+    /// One 1 by 1 `Rgba8Unorm` target's bytes, the S4 GPU row's readback:
+    /// copy into a map-read buffer, wait for the map, and read the first
+    /// four bytes. Zero-initialised bytes are the render graph's black
+    /// clear.
+    fn read_target_bytes(context: &GpuContext, target: &wgpu::Texture) -> [u8; 4] {
+        let device = context.device();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ocelli volume plane-less cell readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ocelli volume plane-less cell readback"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        context.queue().submit(std::iter::once(encoder.finish()));
+        let slice = buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let _ = receiver.recv();
+        let Ok(data) = slice.get_mapped_range() else {
+            return [0; 4];
+        };
+        let Some(row) = data
+            .get(0..4)
+            .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+        else {
+            return [0; 4];
+        };
+        row
     }
 
     /// One real adapter and device, the render tests' own session shape.
@@ -7566,6 +7890,64 @@ mod tests {
     }
 
     #[test]
+    fn the_reattach_driver_configures_then_binds_then_rebinds_stored() {
+        // N3, the lead ruling after slice C2b review pass 3: the
+        // re-attach's order is pinned at a seam the way `recovery_steps`
+        // pins AC22's, and the wasm32 driver in `canvas.rs` consumes
+        // exactly this list in a match that must name every step, so the
+        // configure, bind and stored-rebind order is checked here instead
+        // of by reading.
+        assert_eq!(
+            rebind_steps(),
+            vec![
+                RebindStep::Configure,
+                RebindStep::Bind,
+                RebindStep::RebindStored,
+            ],
+            "the surface configures, the graph binds it, then the stored slot is recreated"
+        );
+    }
+
+    #[test]
+    fn the_tier_c_resize_checks_the_worker_before_it_clears_the_canvas() {
+        // N2, the lead ruling after slice C2b review pass 3: the tier C
+        // branch runs exactly the seam's steps in the seam's order, so the
+        // canvas bitmap clears only after the worker's resize check passes,
+        // and a moved extent rebuilds the publication before the blit,
+        // D3's ruling. A worker refusal at the first step leaves every
+        // later step unrun, the canvas as it was.
+        assert_eq!(
+            tier_c_resize_steps(Some([8, 6]), [12, 9]),
+            vec![
+                TierCResizeStep::WorkerResize,
+                TierCResizeStep::ResizeBitmap,
+                TierCResizeStep::Rebuild([12, 9]),
+                TierCResizeStep::Blit,
+            ],
+            "a moved extent rebuilds the publication between the clear and the blit"
+        );
+        assert_eq!(
+            tier_c_resize_steps(None, [12, 9]),
+            vec![
+                TierCResizeStep::WorkerResize,
+                TierCResizeStep::ResizeBitmap,
+                TierCResizeStep::Rebuild([12, 9]),
+                TierCResizeStep::Blit,
+            ],
+            "a missing publication rebuilds at the new extent"
+        );
+        assert_eq!(
+            tier_c_resize_steps(Some([12, 9]), [12, 9]),
+            vec![
+                TierCResizeStep::WorkerResize,
+                TierCResizeStep::ResizeBitmap,
+                TierCResizeStep::Blit,
+            ],
+            "an idempotent resize rebuilds nothing"
+        );
+    }
+
+    #[test]
     #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
     fn a_presented_event_follows_only_a_drawn_tick() {
         // S1, the lead ruling after slice C2b review pass 2: the presented
@@ -7611,6 +7993,149 @@ mod tests {
         assert!(
             !tick_presented(&graph, id, FrameOutcome::DeviceLost),
             "a lost device pushes no presented event"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn a_submitted_tick_that_drew_only_the_other_row_presents_nothing_here() {
+        // S2, the lead ruling after slice C2b review pass 3: the dirt half
+        // of `tick_presented` is watched by a row that keeps its dirt under
+        // a `Submitted` outcome. Two rows register, and only the second
+        // uploads a plane, so the S4 ruling leaves the first unencodable
+        // and its dirt stays. The tick submits the frame the second row
+        // drew, and the decision answers false for the row whose dirt
+        // remains: a surface that yields no texture keeps its dirt while
+        // other viewports submit, and that viewport presents nothing.
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let planeless = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the plane-less row registration was refused",
+        );
+        let drawn = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the drawn row registration was refused",
+        );
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    drawn,
+                    &plane_image(),
+                    Background::Refuse
+                )
+                .is_ok()
+        );
+        let outcome = graph.tick(&context);
+        assert_eq!(
+            outcome,
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            },
+            "only the uploaded row encodes, the S4 ruling's skip"
+        );
+        assert!(
+            !tick_presented(&graph, planeless, outcome),
+            "a submitted frame that drew only the other row presents nothing here"
+        );
+        assert!(
+            tick_presented(&graph, drawn, outcome),
+            "the row the submitted frame drew presents"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn a_plane_less_row_is_never_drawn_and_its_cell_stays_black() {
+        // S4, the lead ruling after slice C2b review pass 3: a bound row
+        // that holds no plane is never drawn through the LUT pass, so it
+        // never paints the neutral window over a zero texture, and its
+        // cell shows the render graph's black clear, the same clear every
+        // other undrawn viewport gets, until a plane is stored. The row is
+        // registered exactly as the canvas table's attach path registers
+        // one, through `volume_row_pass` and `StoredRoute::PreApplied`,
+        // with the one difference that the target texture is the test's,
+        // so the readback reads the cell's own bytes.
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let target = context.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocelli volume plane-less cell target"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let id = require_row(
+            graph
+                .register_stored(
+                    &context,
+                    &adapter,
+                    view,
+                    2,
+                    2,
+                    volume_row_pass(),
+                    StoredRoute::PreApplied,
+                )
+                .map_err(|error| error.to_string()),
+            "the plane-less row registration was refused",
+        );
+        // The row is fully dirty but holds no upload, so the tick does not
+        // schedule it: no frame submits, and the refusal names the row.
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Unavailable { viewport: id },
+            "the plane-less row is not scheduled for the LUT pass"
+        );
+        // The cell shows the render graph's black clear, the zero the
+        // device initialised the target with, never the neutral window's
+        // white.
+        assert_eq!(
+            read_target_bytes(&context, &target),
+            [0, 0, 0, 0],
+            "a plane-less cell shows the black clear"
+        );
+        // A plane arrives, the upload lands, and the row draws.
+        assert!(
+            graph
+                .show_ortho(&context, &adapter, id, &plane_image(), Background::Refuse)
+                .is_ok(),
+            "the plane upload after the S4 skip"
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            },
+            "the row draws once a plane is stored"
+        );
+        let drawn = read_target_bytes(&context, &target);
+        let [red, green, blue, _alpha] = drawn;
+        assert_eq!(
+            [red, green, blue],
+            [255, 255, 255],
+            "the stored plane's samples all map to ymax under the neutral window"
         );
     }
 

@@ -1119,6 +1119,14 @@ struct SlotState {
     interpolation: Interpolation,
     /// The stored texture is a host orthographic plane. A stack upload clears it.
     orthographic: bool,
+    /// Whether the owned stored texture holds an upload. Registration and
+    /// `rebind_stored` create the texture zero-initialised, so a stored row
+    /// with no upload holds no plane yet, and the tick does not schedule it
+    /// for the LUT pass, the S4 lead ruling after slice C2b review pass 3:
+    /// an undrawn cell shows the render graph's black clear, never the
+    /// neutral window painted over the zero texture. A caller-view row owns
+    /// no stored texture, so `stored` being `None` keeps it ready.
+    stored_uploaded: bool,
     /// Whether a surface is bound through [`RenderGraph::bind_surface`]. The
     /// viewport draws into the texture it acquires, which no other viewport
     /// renders into, so the grouping excludes it from its registered view
@@ -1438,6 +1446,7 @@ impl Registry {
                     dpr: 1.0,
                     interpolation: Interpolation::Nearest,
                     orthographic: false,
+                    stored_uploaded: false,
                     surface_bound: false,
                     opacity: OpacityTable::preset(OpacityPreset::Flat),
                     shade: ShadeWeights::unlit(),
@@ -2243,6 +2252,9 @@ impl RenderGraph {
         if let Some(state) = self.registry.state_mut(id) {
             state.stored = Some(upload);
             state.stored_format = Some(format);
+            // The texture was created here and nothing is copied yet, so
+            // the row holds no upload, S4's ruling.
+            state.stored_uploaded = false;
             if matches!(route, StoredRoute::Tabled { .. }) {
                 state.table_format = Some(format);
             }
@@ -2699,6 +2711,10 @@ impl RenderGraph {
             };
             state.content_stale = false;
             state.dirty = Dirty::full();
+            // The texture was recreated zero-initialised, so the row holds
+            // no upload again, S4's ruling: the caller uploads before the
+            // tick schedules the row.
+            state.stored_uploaded = false;
         }
         let slot = self
             .create_gpu_slot(
@@ -3268,6 +3284,9 @@ impl RenderGraph {
         if let Some(state) = self.registry.state_mut(id) {
             state.stored = Some(upload);
             state.dirty.data = true;
+            // The copy is queued, so the row now holds an upload and the
+            // tick schedules it, S4's ruling.
+            state.stored_uploaded = true;
             // A stack upload replaces a host reslice. `show_ortho` sets this
             // again after its own upload returns.
             state.orthographic = false;
@@ -4764,6 +4783,10 @@ impl RenderGraph {
             // The surfaces were dropped with the dead device and the shell
             // re-binds them, so the bound state clears with them.
             state.surface_bound = false;
+            // The stored textures were dropped with the dead device too, so
+            // a stored row holds no upload until its rebind and the caller's
+            // next upload, S4's ruling.
+            state.stored_uploaded = false;
         }
     }
 
@@ -4846,7 +4869,7 @@ impl RenderGraph {
             };
             let slot = self.gpu.get(index).and_then(Option::as_ref);
             let rebound = slot.is_some();
-            let ready = gpu_binding_ready(state.pass.kind(), slot);
+            let ready = gpu_binding_ready(state.pass.kind(), state, slot);
             if self.pipeline(&key, PipelineFamily::Fragment).is_some() && rebound && ready {
                 any_encodable = true;
             } else if first_unavailable.is_none() {
@@ -4993,18 +5016,19 @@ impl RenderGraph {
         frame_passes.fill(false);
         let mut encoded: u32 = 0;
         for index in 0..registry.states.len() {
-            let key = {
+            let (key, state) = {
                 let Some(state) = registry.states.get(index).and_then(Option::as_ref) else {
                     continue;
                 };
                 if !state.dirty.any() {
                     continue;
                 }
-                PipelineKey {
+                let key = PipelineKey {
                     pass: state.pass.kind(),
                     blend: state.pass.blend(),
                     tier,
-                }
+                };
+                (key, state)
             };
             let Some(pipeline) = pipeline_index(keys, &key, PipelineFamily::Fragment)
                 .and_then(|found| pipelines.get(found))
@@ -5014,7 +5038,7 @@ impl RenderGraph {
             let Some(slot) = gpu.get(index).and_then(Option::as_ref) else {
                 continue;
             };
-            if !gpu_binding_ready(key.pass, Some(slot)) {
+            if !gpu_binding_ready(key.pass, state, Some(slot)) {
                 continue;
             }
             // A stale viewport draws nothing: its staged bytes were computed
@@ -5225,16 +5249,26 @@ fn viewport_encodable(
         .is_some();
     let slot = gpu.get(index).and_then(Option::as_ref);
     let rebound = slot.is_some();
-    let ready = gpu_binding_ready(key.pass, slot);
+    let ready = gpu_binding_ready(key.pass, state, slot);
     compiled && rebound && ready
 }
 
-fn gpu_binding_ready(kind: PassKind, slot: Option<&GpuSlot>) -> bool {
+/// Whether this viewport's pass is ready to encode.
+///
+/// A volume ray needs its brick binding, a slab its value texture and a
+/// segmentation overlay its labelmap. A stack pass is ready when the row
+/// holds no owned stored texture, the caller-view rows, or when the owned
+/// texture holds an upload, S4's lead ruling after slice C2b review pass 3:
+/// a stored row with no upload holds no plane, and the tick never draws the
+/// neutral window over a zero texture, so the row is not scheduled for the
+/// LUT pass and its cell shows the render graph's black clear until a plane
+/// is stored.
+fn gpu_binding_ready(kind: PassKind, state: &SlotState, slot: Option<&GpuSlot>) -> bool {
     match kind {
         PassKind::VolumeRaycast => slot.and_then(|slot| slot.ray.as_ref()).is_some(),
         PassKind::Slab => slot.and_then(|slot| slot.slab.as_ref()).is_some(),
         PassKind::SegOverlay => slot.and_then(|slot| slot.labelmap.as_ref()).is_some(),
-        PassKind::Stack => true,
+        PassKind::Stack => state.stored.is_none() || state.stored_uploaded,
     }
 }
 
@@ -6071,15 +6105,16 @@ fn write_stored_samples(
 #[cfg(test)]
 mod tests {
     use super::{
-        CompiledKey, Dirty, Registry, SlotState, aligned_row_bytes, pipeline_index,
-        slab_mask_bytes, slab_value_bytes,
+        CompiledKey, Dirty, Registry, SlotState, aligned_row_bytes, gpu_binding_ready,
+        pipeline_index, slab_mask_bytes, slab_value_bytes,
     };
     use crate::caps::Tier;
     use crate::graph::{
         BlendMode, FrameOutcome, Pass, PassKind, PipelineFamily, PipelineKey, RayAxis, RenderGraph,
-        Upload, UploadError, ViewportId, VolumePass,
+        StackPass, Upload, UploadError, ViewportId, VolumePass,
     };
     use crate::voi::StoredRoute;
+    use crate::voi::VoiParams;
     use ocelli_volume::{PlaneSample, SlabImage};
 
     fn slab_of(width: u32, height: u32, depth: u32, absent_at: (u32, u32)) -> SlabImage {
@@ -6325,6 +6360,83 @@ mod tests {
             RenderGraph::request_outcome(&key, PipelineFamily::Fragment, viewport),
             FrameOutcome::Unavailable { .. }
         ));
+    }
+
+    /// S4, the lead ruling after slice C2b review pass 3: a bound row that
+    /// holds no plane is never drawn through the LUT pass, so it never
+    /// paints the neutral window over a zero texture, and its cell shows
+    /// the render graph's black clear. The decision the tick's scheduling
+    /// runs is `gpu_binding_ready`, a pure function of the registry state
+    /// and the slot, so the host pins it: a caller-view row, which owns no
+    /// stored texture, stays ready, and a stored row is not ready until an
+    /// upload lands, at registration, at `rebind_stored` and after
+    /// `install_recovered`.
+    #[test]
+    fn a_stored_row_with_no_upload_is_not_scheduled_for_the_lut_pass() {
+        let mut registry = Registry::new(2);
+        let registered = registry.register(
+            Pass::Stack(StackPass {
+                voi: VoiParams {
+                    center: 0.0,
+                    width: 1.0,
+                    slope: 1.0,
+                    intercept: 0.0,
+                    ymin: 0.0,
+                    ymax: 255.0,
+                    fn_kind: 0,
+                    invert: 0,
+                },
+                blend: BlendMode::Composite,
+            }),
+            StoredRoute::PreApplied,
+        );
+        assert!(registered.is_ok());
+        let Ok(id) = registered else {
+            return;
+        };
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        // A caller-view row owns no stored texture and stays ready.
+        let caller_ready = registry
+            .states
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|state| gpu_binding_ready(PassKind::Stack, state, None));
+        assert_eq!(
+            caller_ready,
+            Some(true),
+            "a caller-view row with no stored texture is ready"
+        );
+        // Registration gives the row a zero-initialised stored texture and
+        // no upload: not ready.
+        let upload = Upload::from_extent(2, 2, 8192)
+            .unwrap_or_else(|_| unreachable!("a 2 by 2 extent is inside the texture bound"));
+        if let Some(Some(state)) = registry.states.get_mut(index) {
+            state.stored = Some(upload);
+        }
+        let planeless_ready = registry
+            .states
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|state| gpu_binding_ready(PassKind::Stack, state, None));
+        assert_eq!(
+            planeless_ready,
+            Some(false),
+            "a stored row with no upload is not scheduled for the LUT pass"
+        );
+        // The upload lands and the row is ready again.
+        if let Some(Some(state)) = registry.states.get_mut(index) {
+            state.stored_uploaded = true;
+        }
+        let uploaded_ready = registry
+            .states
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|state| gpu_binding_ready(PassKind::Stack, state, None));
+        assert_eq!(
+            uploaded_ready,
+            Some(true),
+            "a stored row with an upload is scheduled for the LUT pass"
+        );
     }
 
     /// The load op clears the first pass into an acquired surface texture.
