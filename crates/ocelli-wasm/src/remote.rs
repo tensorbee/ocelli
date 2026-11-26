@@ -78,7 +78,7 @@ use ocelli_dicom::{
     first_usable_window_index, frame_display_aspect, frame_has_modality_lut_sequence,
     frame_rescale, frame_voi_function, frame_window_slots, group_has, has_icc_profile, icc_profile,
     metadata_rows_json_parsed_with_pixel_lengths, palette_color_lut, project_metadata,
-    read_padding, requested_instance_identity,
+    requested_instance_identity,
 };
 use ocelli_pixel::{
     ByteOrder, ColorTransform, DecodedLayout, DecodedPhotometric, DisplayScale, IccError,
@@ -104,11 +104,6 @@ pub const AUTO_WINDOW_INDEX: u32 = 0xffff_ffff;
 /// to the transferred samples. The record's centre and width then carry
 /// the no-window disposition, centre 0 and width 0.
 pub const REFUSED_AUTO_WINDOW_SOURCE: u32 = 2;
-
-/// The stored-bit bound the local route applies to a declared padding range,
-/// `EXACT_STORED_BITS` in the folder viewer's value module. Above it the
-/// padding comparison in f32 could be inexact, so the range is refused.
-const EXACT_STORED_BITS: u16 = 24;
 
 const FRAME_VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x9132);
 const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
@@ -1381,23 +1376,20 @@ fn prepare_instance(
     }
 
     // The padding range for the automatic window, PS3.3 C.7.5.1.1.2, read
-    // exactly as the local route's `stored_padding` reads it: one US or SS
-    // value and optional limit, refused when declared above 24 stored bits,
-    // where an f32 comparison could be inexact. The Result is carried onto
+    // through the shared reader both decode routes use, exactly as the
+    // local route's `stored_padding` reads it: one US or SS value and
+    // optional limit, refused when declared above 24 stored bits, where
+    // an f32 comparison could be inexact. The Result is carried onto
     // the staged instance, so the refusal reaches only the automatic
     // window, as the record's refused source, and a stored window still
     // applies.
-    let padding = read_padding(
+    let padding = decode_support::padding_stored_range(
         metadata,
         photometric,
         representation == PixelRepresentation::Signed,
+        bits_stored,
     )
-    .map_err(|_| RemoteError::Attribute)
-    .and_then(padding_stored_range);
-    let padding = match padding {
-        Ok(Some(_)) if bits_stored > EXACT_STORED_BITS => Err(RemoteError::Attribute),
-        other => other,
-    };
+    .map_err(|_| RemoteError::Attribute);
 
     let Some(pixel_element) = object.get(PIXEL_DATA) else {
         return Err(RemoteError::Attribute);
@@ -1519,35 +1511,6 @@ fn prepare_instance(
         frame_bytes,
         native_words,
     })
-}
-
-/// The padding range as stored-space `f32` bounds for the automatic window,
-/// the conversion the local route's `stored_range` makes. `read_padding`
-/// gives one US or SS value and limit, so every bound fits 16 bits and is
-/// exact in `f32`.
-fn padding_stored_range(
-    padding: Option<ocelli_dicom::PaddingRange>,
-) -> Result<Option<StoredRange>, RemoteError> {
-    let Some(range) = padding else {
-        return Ok(None);
-    };
-    let bound = |value: i32| -> Result<f32, RemoteError> {
-        if let Ok(narrow) = i16::try_from(value) {
-            return Ok(f32::from(narrow));
-        }
-        u16::try_from(value)
-            .map(f32::from)
-            .map_err(|_| RemoteError::Attribute)
-    };
-    let low = bound(range.value())?;
-    let high = match range.limit() {
-        Some(limit) => bound(limit)?,
-        None => low,
-    };
-    Ok(Some(StoredRange {
-        low: Stored(low),
-        high: Stored(high),
-    }))
 }
 
 /// The route's single bounded parse, counted.

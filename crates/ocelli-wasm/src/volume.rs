@@ -74,6 +74,9 @@ use ocelli_volume::{
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
+#[cfg(target_arch = "wasm32")]
+use web_sys::OffscreenCanvas;
+
 /// The worker's residency budget, in bytes of assembled volume.
 ///
 /// The largest volume-eligible series in the corpus measured 6,242,400
@@ -173,10 +176,13 @@ impl VolumeRefusal {
     ///
     /// Code 1 was `RepeatedIndex`, retired when a stage of an index a
     /// series already holds became a replacement of that slot instead of a
-    /// refusal. The later codes keep their numbers, so the page's event
-    /// vocabulary never shifts underneath a released page. Code 6 was
-    /// `Encapsulated`, whose name widened to `UnsupportedSyntax` when the
-    /// decode grew the registry edge, and the number stayed.
+    /// refusal. Code 6 was `Encapsulated`, whose name widened to
+    /// `UnsupportedSyntax` when the decode grew the registry edge, and the
+    /// number stayed. The plane path's own renumber, 26 and 27 named out
+    /// of the lump they shared and the level, brick and slab errors moved
+    /// from 26 to 28, happened before any page read these codes: no volume
+    /// worker script exists yet, so no page's event vocabulary could
+    /// shift underneath it.
     #[must_use]
     pub fn code(self) -> u32 {
         match self {
@@ -341,7 +347,9 @@ struct Residency {
     photometric: PhotometricInterpretation,
     /// The plane's initial window: sorted slice 0's file window with its
     /// VOI LUT Function when present, LINEAR when that element is absent,
-    /// otherwise the automatic window under LINEAR_EXACT, PS3.3 C.11.2.
+    /// otherwise the automatic window under LINEAR_EXACT, PS3.3 C.11.2,
+    /// the pooled sampled slices' values with each slice's own padding
+    /// range left out, PS3.3 C.7.5.1.1.2.
     initial_window: Option<CellWindow>,
 }
 
@@ -468,6 +476,40 @@ pub(crate) enum RecoveryAction {
     Unavailable,
 }
 
+/// One step of the recovery driver's order, AC22, host-testable because
+/// none of it touches the canvas table, review D3.
+#[derive(Clone, Debug)]
+pub(crate) enum RecoveryStep {
+    /// `install_recovered` with the rebuilt device's `Recovered`, gpu.rs
+    /// recover's contract line "The caller reinstalls the pipelines".
+    Install,
+    /// Re-attach one GPU cell's surface on the rebuilt device:
+    /// `install_recovered` dropped every surface and every GPU slot.
+    Reattach(u32),
+    /// Re-show one entry's plane from the still-resident host volume.
+    Reshow(ReshowEntry),
+}
+
+/// The recovery driver's order, AC22 and review D3: the recovered
+/// resources install first, then each GPU cell's surface re-attaches, then
+/// the re-show list's planes draw in the list's order. No re-show draw
+/// runs ahead of the install, so none meets the dead device's pipelines,
+/// and a GPU cell's surface is back before its own re-show reconfigures
+/// it. The wasm32 driver runs exactly these steps.
+pub(crate) fn recovery_steps(
+    entries: Vec<ReshowEntry>,
+    gpu_viewports: Vec<u32>,
+) -> Vec<RecoveryStep> {
+    let mut steps = vec![RecoveryStep::Install];
+    for viewport in gpu_viewports {
+        steps.push(RecoveryStep::Reattach(viewport));
+    }
+    for entry in entries {
+        steps.push(RecoveryStep::Reshow(entry));
+    }
+    steps
+}
+
 /// The volume worker's state. One worker, one wasm instance, one thread.
 struct VolumeWorker {
     bulk: Option<Bulk>,
@@ -490,6 +532,12 @@ struct VolumeWorker {
     next_use: u64,
     #[cfg(not(target_arch = "wasm32"))]
     next_address: u32,
+    /// Each GPU cell's retained canvas, one slot per viewport, AC22 and
+    /// review D3: the recovery driver re-attaches each GPU cell's surface
+    /// from it, and `attach_offscreen_canvas` consumes the canvas, so the
+    /// worker keeps its own reference. wasm32 only, because web-sys is.
+    #[cfg(target_arch = "wasm32")]
+    gpu_canvases: Vec<Option<web_sys::OffscreenCanvas>>,
 }
 
 /// One MPR cell's state: the residency it draws from, its orientation
@@ -513,8 +561,10 @@ struct Cell {
     held: Option<CellPlane>,
     /// The last plane's facts, the reply the page's aspect path consumes.
     facts: Option<PlaneFacts>,
-    /// The generation the recovery planner bumps, so a page reply sent
-    /// before the loss is stale against the re-show.
+    /// The generation the recovery planner bumps. No export returns it
+    /// and no path compares it yet: the page replies that carry it are
+    /// slice D's, so the stale-against-the-re-show rule describes nothing
+    /// a page can read today, review N5.
     generation: u32,
     /// The CSS box the cell presents at, the view's fit input.
     css_width: f64,
@@ -550,6 +600,8 @@ impl VolumeWorker {
             next_use: 0,
             #[cfg(not(target_arch = "wasm32"))]
             next_address: 1,
+            #[cfg(target_arch = "wasm32")]
+            gpu_canvases: (0..CAPACITY).map(|_| None).collect(),
         }
     }
 
@@ -834,7 +886,13 @@ impl VolumeWorker {
             // window, so the sampled slices' stored samples pool through
             // the stack route's own pool, PS3.3 C.11.2.1.3.2. The pool is
             // created at the first sampled slice and a failed frame leaves
-            // it unchanged and is skipped.
+            // it unchanged and is skipped. Each sampled slice's own
+            // padding range, PS3.3 C.7.5.1.1.2, feeds the pool through the
+            // remote route's reader shared in decode_support, so a padded
+            // series windows identically in MPR and in its stack view. A
+            // slice whose padding cannot be read is skipped, the local
+            // route's fold rule, so a malformed padding element costs that
+            // slice's samples, not the series' window.
             if sampled.contains(&sorted) && slice_zero_window.is_none() {
                 if auto_pool.is_none()
                     && let Ok(pool) = AutoWindowPool::new(sampled.len())
@@ -842,7 +900,17 @@ impl VolumeWorker {
                     auto_pool = Some(pool);
                 }
                 if let Some(pool) = auto_pool.as_mut() {
-                    let _ = pool.add_frame(&stored, &series_modality, None);
+                    let metadata =
+                        project_metadata(&parsed).map_err(|_| VolumeRefusal::Attribute)?;
+                    let padding = decode_support::padding_stored_range(
+                        &metadata,
+                        description.layout.photometric_interpretation(),
+                        description.bits.pixel_representation() == PixelRepresentation::Signed,
+                        u16::from(description.bits.bits_stored()),
+                    );
+                    if let Ok(padding) = padding {
+                        let _ = pool.add_frame(&stored, &series_modality, padding);
+                    }
                 }
             }
             let bytes = voxel_bytes(volume.voxel, &stored)?;
@@ -877,14 +945,14 @@ impl VolumeWorker {
                 invert: false,
                 function: slice_zero_function.unwrap_or(VoiFunction::Linear),
             }),
+            // A pool the finish refuses leaves the initial window None,
+            // review N2: the stderr sink on wasm32 is a no-op, so a print
+            // would name nothing, and a failed automatic window is the
+            // same no-window disposition a series without one has: every
+            // first plane draw refuses `window` by name until the page
+            // sends one.
             None => auto_pool
-                .and_then(|pool| match pool.finish() {
-                    Ok(auto) => Some(auto),
-                    Err(error) => {
-                        eprintln!("auto window failed: {error:?}");
-                        None
-                    }
-                })
+                .and_then(|pool| pool.finish().ok())
                 .map(|auto| CellWindow {
                     centre: auto.center,
                     width: auto.width,
@@ -1169,22 +1237,14 @@ impl VolumeWorker {
         Ok(())
     }
 
-    /// Bind the cell to the GPU surface, tiers A and B. The canvas itself
-    /// binds through the canvas table; this records the cell the volume
-    /// plane path draws from. A double bind refuses, the one canvas bind
-    /// per cell.
+    /// The GPU bind's own guards, run before any canvas-table change so a
+    /// refused bind, AC23's ninth cell or a double bind, replaces no
+    /// surface, review N3. The bind itself repeats them.
     ///
     /// # Errors
     ///
     /// [`VolumeRefusal::Capacity`] for the ninth cell or a double bind.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn bind_gpu_cell(
-        &mut self,
-        viewport: u32,
-        css_width: f64,
-        css_height: f64,
-        dpr: f64,
-    ) -> Result<(), VolumeRefusal> {
+    pub(crate) fn ensure_gpu_bindable(&self, viewport: u32) -> Result<(), VolumeRefusal> {
         let index = usize::try_from(viewport).map_err(|_| VolumeRefusal::Capacity)?;
         if index >= CAPACITY {
             return Err(VolumeRefusal::Capacity);
@@ -1192,6 +1252,28 @@ impl VolumeWorker {
         if self.cells.get(index).and_then(Option::as_ref).is_some() {
             return Err(VolumeRefusal::Capacity);
         }
+        Ok(())
+    }
+
+    /// Bind the cell to the GPU surface, tiers A and B. The canvas itself
+    /// binds through the canvas table; this records the cell the volume
+    /// plane path draws from. A double bind refuses, the one canvas bind
+    /// per cell. Host tests bind GPU cells to drive the worker half of the
+    /// resize and the bind guards, which never touch a canvas.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeRefusal::Capacity`] for the ninth cell or a double bind.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn bind_gpu_cell(
+        &mut self,
+        viewport: u32,
+        css_width: f64,
+        css_height: f64,
+        dpr: f64,
+    ) -> Result<(), VolumeRefusal> {
+        self.ensure_gpu_bindable(viewport)?;
+        let index = usize::try_from(viewport).map_err(|_| VolumeRefusal::Capacity)?;
         let cell = Cell {
             viewport,
             residency: 0,
@@ -1212,6 +1294,47 @@ impl VolumeWorker {
             *slot = Some(cell);
         }
         Ok(())
+    }
+
+    /// One cell's residency id, `None` for an unbound viewport. The
+    /// resize tick's presented event carries it.
+    pub(crate) fn cell_residency(&self, viewport: u32) -> Option<u64> {
+        let index = usize::try_from(viewport).ok()?;
+        self.cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|cell| cell.residency)
+    }
+
+    /// Retain one GPU cell's canvas for the recovery driver's surface
+    /// re-attach, AC22 and review D3. wasm32 only, because web-sys is.
+    #[cfg(target_arch = "wasm32")]
+    fn retain_gpu_canvas(&mut self, viewport: u32, canvas: OffscreenCanvas) {
+        if let Ok(index) = usize::try_from(viewport)
+            && index < CAPACITY
+            && let Some(slot) = self.gpu_canvases.get_mut(index)
+        {
+            *slot = Some(canvas);
+        }
+    }
+
+    /// Each GPU cell's retained canvas as `(viewport, canvas)`, the
+    /// recovery driver's re-attach list, AC22 and review D3. wasm32 only,
+    /// because web-sys is.
+    #[cfg(target_arch = "wasm32")]
+    fn gpu_surfaces(&self) -> Vec<(u32, OffscreenCanvas)> {
+        self.gpu_canvases
+            .iter()
+            .zip(self.cells.iter())
+            .filter_map(|(canvas, cell)| {
+                let cell = cell.as_ref()?;
+                if cell.cpu.is_some() {
+                    return None;
+                }
+                let canvas = canvas.as_ref()?;
+                Some((cell.viewport, canvas.clone()))
+            })
+            .collect()
     }
 
     /// Resize one cell's surface. The tier C slot resizes its raster and
@@ -1558,34 +1681,47 @@ impl VolumeWorker {
             .map_err(|refusal| (refusal, id))?;
         let modality = residency.modality.clone();
         let photometric = residency.photometric;
-        let cpu = {
+        // The window moves now, because the tier C re-present rebuilds the
+        // slot's presentation from it, and a refused present restores the
+        // previous one, review N4: a refused window never sits beside the
+        // old drawn bytes.
+        let previous = {
             let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
                 return Err((VolumeRefusal::NoCell, id));
             };
+            let previous = cell.window;
             cell.window = Some(window);
             if let Some(slot) = cell.cpu.as_mut() {
                 slot.presentation_stale = true;
             }
-            cell.cpu.is_some()
+            (previous, cell.cpu.is_some())
         };
+        let (previous, cpu) = previous;
         if cpu {
             // The tier C slot re-presents its held plane with the new
             // presentation, no re-reslice. A cell with no plane yet only
             // stores the window, so nothing is presented and no presented
             // event lands.
-            let drew = self
-                .re_present(cell_index)
-                .map_err(|refusal| (refusal, id))?;
+            let drew = match self.re_present(cell_index) {
+                Ok(drew) => drew,
+                Err(refusal) => {
+                    self.restore_cell_window(cell_index, previous);
+                    return Err((refusal, id));
+                }
+            };
             if drew {
                 self.push_presented(viewport, id);
             }
         } else {
             #[cfg(target_arch = "wasm32")]
             {
-                glue::set_window(viewport, &modality, photometric, &window)
-                    .map_err(|refusal| (refusal, id))?;
+                if let Err(refusal) = glue::set_window(viewport, &modality, photometric, &window) {
+                    self.restore_cell_window(cell_index, previous);
+                    return Err((refusal, id));
+                }
                 // The uniform updated and the tick ran, the plan's
-                // successful-tick rule, so the cell presented.
+                // successful-tick rule, so the cell presented, and the
+                // cell's window already names what it drew with.
                 self.push_presented(viewport, id);
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -1594,6 +1730,18 @@ impl VolumeWorker {
             }
         }
         Ok(())
+    }
+
+    /// Put one cell's window back after a refused present or tick, review
+    /// N4, and mark the tier C slot's presentation stale so its next
+    /// present rebuilds from the restored window.
+    fn restore_cell_window(&mut self, cell_index: usize, previous: Option<CellWindow>) {
+        if let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) {
+            cell.window = previous;
+            if let Some(slot) = cell.cpu.as_mut() {
+                slot.presentation_stale = true;
+            }
+        }
     }
 
     /// Re-present one cell's held plane into its tier C slot, the path a
@@ -1724,8 +1872,10 @@ impl VolumeWorker {
             .unwrap_or_default()
     }
 
-    /// One cell's device extent, the recovery reconfigure's input.
-    #[cfg(target_arch = "wasm32")]
+    /// One cell's device extent, the recovery reconfigure's input and the
+    /// resize's. Host tests read it to pin the extent the canvas table's
+    /// reconfigure consumes.
+    #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn gpu_extent(&self, viewport: u32) -> Option<(u32, u32)> {
         let index = usize::try_from(viewport).ok()?;
         let cell = self.cells.get(index).and_then(Option::as_ref)?;
@@ -2062,13 +2212,7 @@ fn present_cpu_slot(
         quality,
         &mut slot.bytes,
     )
-    .map_err(|error| match error {
-        OrthoError::SecondInterpolant => VolumeRefusal::SecondInterpolant,
-        OrthoError::PlaneIncomplete => VolumeRefusal::PlaneIncomplete,
-        OrthoError::Upload(_) => VolumeRefusal::OversizePlane,
-        OrthoError::Raster(error) => VolumeRefusal::Raster(error),
-        OrthoError::TierCUnavailable => VolumeRefusal::TierCUnavailable,
-    })?;
+    .map_err(map_ortho)?;
     Ok(())
 }
 
@@ -2143,6 +2287,25 @@ pub(crate) fn opposite_letter(letter: &str) -> &'static str {
     }
 }
 
+/// The ortho draw's refusal mapping, the plane draw's named codes, AC12
+/// and review D4: the oversize refusal is `ExtentUnavailable` alone, the
+/// upload error the oversize case is, and every other named ortho refusal
+/// keeps its own name and code, so the ring never carries a flattened
+/// graph-refused for a refusal the table names. Host-reachable because it
+/// is pure, so the AC12 worker-half test pins it beside the code table.
+pub(crate) fn map_ortho(error: OrthoError) -> VolumeRefusal {
+    match error {
+        OrthoError::SecondInterpolant => VolumeRefusal::SecondInterpolant,
+        OrthoError::PlaneIncomplete => VolumeRefusal::PlaneIncomplete,
+        OrthoError::Upload(error) => match error {
+            ocelli_render::UploadError::ExtentUnavailable => VolumeRefusal::OversizePlane,
+            other => VolumeRefusal::Graph(other.to_string()),
+        },
+        OrthoError::Raster(error) => VolumeRefusal::Raster(error),
+        OrthoError::TierCUnavailable => VolumeRefusal::TierCUnavailable,
+    }
+}
+
 /// The pure recovery decision over the device state, AC22. A live device
 /// needs nothing, a loss `caps::recovers_from` accepts rebuilds, and a
 /// deliberate destroy falls to [`RecoveryAction::Unavailable`].
@@ -2202,6 +2365,41 @@ impl ProbeRecord {
         for axis in self.patient {
             out.extend_from_slice(&axis.to_le_bytes());
         }
+        out
+    }
+}
+
+/// The refused probe's fixed record, the lead ruling after slice C2b
+/// review pass 1: the handle the request named as a `u64` at 0..8, the
+/// refusal's code as a `u32` at 8..12, and the refusal's name as ASCII,
+/// NUL-padded to 20 bytes, at 12..32, little-endian throughout. The
+/// 36-byte value record and this 32-byte refusal record are told apart by
+/// length, so the page can tell an absent sample, where it shows no
+/// value, from a stale residency, where it discards the reply.
+struct ProbeRefusal {
+    residency: u64,
+    refusal: VolumeRefusal,
+}
+
+impl ProbeRefusal {
+    /// The refusal record's 32 bytes. The name field is 20 bytes; the
+    /// longest name the probe can answer is `unknown-residency`, 17
+    /// bytes, and the test pins each probe-reachable name inside it.
+    fn encode(self) -> Vec<u8> {
+        // `code` and `name` both take the refusal by value, so the
+        // callers that need both read them off one clone, the refusal's
+        // own `Clone`.
+        let code = self.refusal.clone().code();
+        let name = self.refusal.name();
+        debug_assert!(
+            name.len() <= 20,
+            "the probe's refusal names fit the 20-byte field"
+        );
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(&self.residency.to_le_bytes());
+        out.extend_from_slice(&code.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.resize(32, 0);
         out
     }
 }
@@ -2752,15 +2950,23 @@ pub fn volume_window(
 /// Probe one pixel of the cell's held plane, AC8: the modality value, the
 /// series' `ModalityTransform` applied once, and the patient point of the
 /// plane pixel from the plane equation, PS3.3 C.7.6.2.1-1 and C.11.1. The
-/// reply is the fixed 36-byte record, empty on a refusal, which the
-/// message layer answers by name. One value and one patient point, never a
-/// pixel buffer.
+/// reply is the fixed 36-byte record; a refused probe answers the fixed
+/// 32-byte refusal record carrying the refusal's code, its name and the
+/// residency id the request named, the lead ruling after slice C2b review
+/// pass 1, and is empty only when the worker itself is unreachable. One
+/// value and one patient point, never a pixel buffer.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_probe))]
 #[must_use]
 pub fn volume_probe(handle: u32, viewport: u32, column: u32, row: u32) -> Vec<u8> {
-    with_worker(|worker| worker.probe(handle, viewport, column, row).ok())
-        .unwrap_or(None)
-        .unwrap_or_default()
+    match with_worker(|worker| worker.probe(handle, viewport, column, row)) {
+        Some(Ok(record)) => record,
+        Some(Err(refusal)) => ProbeRefusal {
+            residency: u64::from(handle),
+            refusal,
+        }
+        .encode(),
+        None => Vec::new(),
+    }
 }
 
 /// One cell's last plane's facts, the post-pass's own spacing from the
@@ -2786,7 +2992,7 @@ pub fn volume_facts(viewport: u32) -> Vec<u8> {
 mod glue {
     use super::{
         CAPACITY, CellWindow, ModalityTransform, PhotometricInterpretation, RecoveryAction,
-        VolumeRefusal, chain_of, recovery_action, with_worker,
+        RecoveryStep, VolumeRefusal, chain_of, recovery_action, recovery_steps, with_worker,
     };
     use js_sys::Uint8ClampedArray;
     use ocelli_render::{Background, DeviceState};
@@ -2829,8 +3035,9 @@ mod glue {
     /// Resolve the tier once at startup and bind the cell's canvas: tier C
     /// holds the canvas in the worker's own publication table and binds a
     /// CPU slot, tiers A and B attach through the canvas table and bind a
-    /// GPU cell. Returns 1 for a GPU surface and 0 for tier C, so the
-    /// message layer knows which path the cell draws on.
+    /// GPU cell, whose canvas the worker retains for the recovery driver's
+    /// re-attach, AC22. Returns 1 for a GPU surface and 0 for tier C, so
+    /// the message layer knows which path the cell draws on.
     ///
     /// # Errors
     ///
@@ -2854,17 +3061,32 @@ mod glue {
             retain(viewport, &canvas, [extent.0, extent.1])?;
             Ok(0)
         } else {
-            crate::canvas::attach_offscreen_canvas(viewport, canvas, css_width, css_height, dpr)
-                .await?;
+            // Review N3: the bind's own guards run before any canvas-table
+            // change, so a refused bind, the ninth cell or a double bind,
+            // replaces no surface.
+            worker_result(|worker| worker.ensure_gpu_bindable(viewport))?;
+            crate::canvas::attach_offscreen_canvas(
+                viewport,
+                canvas.clone(),
+                css_width,
+                css_height,
+                dpr,
+            )
+            .await?;
             bind_gpu(viewport, css_width, css_height, dpr)?;
+            // The canvas is retained for the recovery driver's re-attach,
+            // AC22 and review D3, because `attach_offscreen_canvas`
+            // consumed its own reference.
+            with_worker(|worker| worker.retain_gpu_canvas(viewport, canvas));
             Ok(1)
         }
     }
 
     /// Resize one cell's canvas: the tier C publication re-presents at the
     /// new device extent through the worker's own resize, tiers A and B
-    /// reconfigure through the canvas table. Returns 1 for a GPU surface
-    /// and 0 for tier C.
+    /// resize the bitmap through the same four numbers, reconfigure the
+    /// canvas table's surface and redraw the held plane on the tick, AC24
+    /// and review D2. Returns 1 for a GPU surface and 0 for tier C.
     ///
     /// # Errors
     ///
@@ -2879,31 +3101,51 @@ mod glue {
         dpr: f64,
     ) -> Result<u32, String> {
         let tier = crate::canvas::resolved_tier().await;
-        let cpu = tier == "C";
-        if cpu {
+        if tier == "C" {
             let extent = ocelli_render::device_extent(css_width, css_height, dpr)
                 .map_err(|error| error.to_string())?;
             canvas.set_width(extent.0);
             canvas.set_height(extent.1);
-        }
-        worker_result(|worker| worker.resize_cell(viewport, css_width, css_height, dpr))?;
-        if cpu {
+            worker_result(|worker| worker.resize_cell(viewport, css_width, css_height, dpr))?;
             let bytes = with_worker(|worker| Some(worker.cpu_bytes(viewport)))
                 .unwrap_or(None)
                 .unwrap_or_default();
             blit(viewport, &bytes).map_err(refusal_string)?;
+            Ok(0)
+        } else {
+            // AC24's tiers A and B row, review D2: the bitmap resizes, the
+            // canvas table's surface reconfigures at the new extent, and
+            // the tick redraws the held plane in it, the presented event
+            // after the successful tick. The worker half records the box
+            // the reconfigure's extent comes from.
+            crate::canvas::resize_offscreen_canvas(viewport, canvas, css_width, css_height, dpr)?;
+            worker_result(|worker| worker.resize_cell(viewport, css_width, css_height, dpr))?;
+            crate::canvas::with_volume_graph(viewport, |graph, ctx, _adapter, _id| {
+                graph.tick(ctx);
+                Ok(())
+            })
+            .map_err(refusal_string)?;
+            let id = with_worker(|worker| worker.cell_residency(viewport))
+                .unwrap_or(None)
+                .unwrap_or(0);
+            if id != 0 {
+                with_worker(|worker| worker.push_presented(viewport, id));
+            }
+            Ok(1)
         }
-        Ok(u32::from(!cpu))
     }
 
     /// The recovery driver, AC22: read the device state, decide, and on a
-    /// rebuild re-show every cell's plane from the still-resident host
-    /// volume. Returns 0 for a live device, 1 after a rebuild, and refuses
-    /// by name for a deliberate destroy.
+    /// rebuild run the driver plan's steps, review D3: the recovered
+    /// resources install, each GPU cell's surface re-attaches from the
+    /// canvas the worker retained, then the re-show list's planes draw
+    /// from the still-resident host volume. Returns 0 for a live device,
+    /// 1 after a rebuild, and refuses by name for a deliberate destroy.
     ///
     /// # Errors
     ///
-    /// The rebuild's or a re-show's own error text.
+    /// The rebuild's, an install or re-attach's, or a re-show's own error
+    /// text.
     #[wasm_bindgen(js_name = volumeRecover)]
     pub async fn volume_recover() -> Result<u32, String> {
         let state = crate::canvas::volume_device_state();
@@ -2915,31 +3157,59 @@ mod glue {
                     .to_owned(),
             ),
             RecoveryAction::Rebuild => {
-                crate::canvas::volume_recover_device().await?;
+                let recovered = crate::canvas::volume_recover_device().await?;
                 let entries = with_worker(|worker| Some(worker.reshow_entries()))
                     .unwrap_or(None)
                     .unwrap_or_default();
-                for entry in entries {
-                    let draw = with_worker(|worker| worker.reshow_draw(&entry));
-                    match draw {
-                        Some(Ok(draw)) => {
-                            if draw.cpu {
-                                let bytes =
-                                    with_worker(|worker| Some(worker.cpu_bytes(draw.viewport)))
+                let surfaces = with_worker(|worker| Some(worker.gpu_surfaces()))
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                for step in recovery_steps(
+                    entries,
+                    surfaces.iter().map(|(viewport, _)| *viewport).collect(),
+                ) {
+                    match step {
+                        RecoveryStep::Install => {
+                            crate::canvas::volume_install_recovered(&recovered)?;
+                        }
+                        RecoveryStep::Reattach(viewport) => {
+                            let canvas = surfaces
+                                .iter()
+                                .find(|(cell_viewport, _)| *cell_viewport == viewport)
+                                .map(|(_, canvas)| canvas)
+                                .ok_or_else(|| {
+                                    "the re-attach names no retained canvas".to_owned()
+                                })?;
+                            let extent = with_worker(|worker| worker.gpu_extent(viewport))
+                                .unwrap_or(None)
+                                .unwrap_or((0, 0));
+                            crate::canvas::volume_rebind_surface(viewport, canvas, extent)?;
+                        }
+                        RecoveryStep::Reshow(entry) => {
+                            let draw = with_worker(|worker| worker.reshow_draw(&entry));
+                            match draw {
+                                Some(Ok(draw)) => {
+                                    if draw.cpu {
+                                        let bytes = with_worker(|worker| {
+                                            Some(worker.cpu_bytes(draw.viewport))
+                                        })
                                         .unwrap_or(None)
                                         .unwrap_or_default();
-                                blit(draw.viewport, &bytes).map_err(refusal_string)?;
-                            } else {
-                                reshow_gpu(&draw).await?;
+                                        blit(draw.viewport, &bytes).map_err(refusal_string)?;
+                                    } else {
+                                        reshow_gpu(&draw).await.map_err(refusal_string)?;
+                                    }
+                                    with_worker(|worker| {
+                                        worker.push_presented(draw.viewport, draw.residency)
+                                    });
+                                }
+                                _ => {
+                                    return Err(
+                                        "a re-show entry refused, the cell keeps its last plane"
+                                            .to_owned(),
+                                    );
+                                }
                             }
-                            with_worker(|worker| {
-                                worker.push_presented(draw.viewport, draw.residency)
-                            });
-                        }
-                        _ => {
-                            return Err(
-                                "a re-show entry refused, the cell keeps its last plane".to_owned()
-                            );
                         }
                     }
                 }
@@ -3045,7 +3315,8 @@ mod glue {
     /// The tiers A and B plane draw: `set_voi` with the series' chain
     /// before the first `show_ortho` of a viewport and of the first one
     /// after a series replace, then `show_ortho`, then one tick, the
-    /// presented event pushed by the caller after this returns.
+    /// presented event pushed by the caller after this returns. Each named
+    /// ortho refusal keeps its own code on the ring, review D4.
     pub(crate) fn show_plane(
         viewport: u32,
         image: &OrthoImage,
@@ -3059,22 +3330,22 @@ mod glue {
         let chain = chain_of(modality, photometric, window)?;
         crate::canvas::with_volume_graph(viewport, |graph, ctx, adapter, id| {
             if needs_chain {
-                graph
-                    .set_voi(ctx, id, &chain)
-                    .map_err(|error| error.to_string())?;
+                graph.set_voi(ctx, id, &chain).map_err(graph_refusal)?;
             }
             graph
                 .show_ortho(ctx, adapter, id, image, background)
-                .map_err(|error| map_ortho(error).name().to_owned())?;
+                .map_err(super::map_ortho)?;
             graph.tick(ctx);
             Ok(())
         })
-        .map_err(VolumeRefusal::Graph)
     }
 
     /// The tiers A and B window change: the uniform updates through
     /// `set_voi` and redraws on the next tick, no re-reslice and no
-    /// rescale-pair change, `graph.rs:2825-2834`.
+    /// rescale-pair change, `graph.rs:2825-2834`. A window change during a
+    /// device loss refuses `DeviceLost` by name before any draw, review
+    /// D4, so the cell keeps its last window and its last plane and never
+    /// meets the dead device.
     pub(crate) fn set_window(
         viewport: u32,
         modality: &ModalityTransform,
@@ -3082,46 +3353,42 @@ mod glue {
         window: &CellWindow,
     ) -> Result<(), VolumeRefusal> {
         let chain = chain_of(modality, photometric, window)?;
+        if device_lost() {
+            return Err(VolumeRefusal::DeviceLost);
+        }
         crate::canvas::with_volume_graph(viewport, |graph, ctx, _adapter, id| {
-            graph
-                .set_voi(ctx, id, &chain)
-                .map_err(|error| error.to_string())?;
+            graph.set_voi(ctx, id, &chain).map_err(graph_refusal)?;
             graph.tick(ctx);
             Ok(())
         })
-        .map_err(VolumeRefusal::Graph)
     }
 
     /// The recovery driver's GPU half: reconfigure the cell's surface on
     /// the rebuilt device at the cell's extent, re-show the plane through
-    /// `show_ortho`, and tick. Open evidence on a real device, AC22.
-    async fn reshow_gpu(draw: &super::ReshowDraw) -> Result<(), String> {
+    /// `show_ortho`, and tick. The graph's recovered resources are
+    /// installed and the surface re-attached before this runs, the driver
+    /// plan's order, review D3. Open evidence on a real device, AC22.
+    async fn reshow_gpu(draw: &super::ReshowDraw) -> Result<(), VolumeRefusal> {
         let extent = with_worker(|worker| worker.gpu_extent(draw.viewport))
             .unwrap_or(None)
             .unwrap_or((0, 0));
         crate::canvas::with_volume_graph(draw.viewport, |graph, ctx, adapter, id| {
             graph
                 .reconfigure_surface(ctx, adapter, id, extent)
-                .map_err(|error| error.to_string())?;
-            graph
-                .set_voi(ctx, id, &draw.chain)
-                .map_err(|error| error.to_string())?;
+                .map_err(graph_refusal)?;
+            graph.set_voi(ctx, id, &draw.chain).map_err(graph_refusal)?;
             graph
                 .show_ortho(ctx, adapter, id, &draw.image, draw.background)
-                .map_err(|error| map_ortho(error).name().to_owned())?;
+                .map_err(super::map_ortho)?;
             graph.tick(ctx);
             Ok(())
         })
     }
 
-    fn map_ortho(error: ocelli_render::OrthoError) -> VolumeRefusal {
-        match error {
-            ocelli_render::OrthoError::SecondInterpolant => VolumeRefusal::SecondInterpolant,
-            ocelli_render::OrthoError::PlaneIncomplete => VolumeRefusal::PlaneIncomplete,
-            ocelli_render::OrthoError::Upload(_) => VolumeRefusal::OversizePlane,
-            ocelli_render::OrthoError::Raster(error) => VolumeRefusal::Raster(error),
-            ocelli_render::OrthoError::TierCUnavailable => VolumeRefusal::TierCUnavailable,
-        }
+    /// One render-graph error as the graph refusal it is, the name and
+    /// code the status reply and the ring carry, review D4's own arm.
+    fn graph_refusal<E: core::fmt::Display>(error: E) -> VolumeRefusal {
+        VolumeRefusal::Graph(error.to_string())
     }
 }
 
@@ -3272,6 +3539,12 @@ mod tests {
         window: Option<(&'static str, &'static str)>,
         /// The file's VOI LUT Function, PS3.3 C.11.2.1.3.
         voi_function: Option<&'static str>,
+        /// Pixel Padding Value, PS3.3 C.7.5.1.1.2, VR US, when the fixture
+        /// plants it.
+        padding_value: Option<u16>,
+        /// Pixel Padding Range Limit, PS3.3 C.7.5.1.1.2, VR US, when the
+        /// fixture plants it.
+        padding_limit: Option<u16>,
     }
 
     impl Default for SliceSpec {
@@ -3300,6 +3573,8 @@ mod tests {
                 spacing: "0.8\\1.6",
                 window: None,
                 voi_function: None,
+                padding_value: None,
+                padding_limit: None,
             }
         }
     }
@@ -3377,6 +3652,14 @@ mod tests {
         if let Some(function) = spec.voi_function {
             // VOI LUT Function, PS3.3 C.11.2.1.3, VR CS.
             file.extend(text(0x0028, 0x1056, "CS", function));
+        }
+        if let Some(value) = spec.padding_value {
+            // Pixel Padding Value, PS3.3 C.7.5.1.1.2, VR US.
+            file.extend(us(0x0028, 0x0120, value));
+        }
+        if let Some(limit) = spec.padding_limit {
+            // Pixel Padding Range Limit, PS3.3 C.7.5.1.1.2, VR US.
+            file.extend(us(0x0028, 0x0121, limit));
         }
         if let Some(gap) = spec.spacing_between_slices {
             file.extend(text(0x0018, 0x0088, "DS", gap));
@@ -3627,6 +3910,20 @@ mod tests {
             .unwrap_or(0)
     }
 
+    /// One residency's initial window as `(centre, width, function)`, or
+    /// `None` the assertions refuse.
+    fn residency_window(handle: u64) -> Option<(f32, f32, VoiFunction)> {
+        with_worker(|worker| {
+            worker
+                .residencies
+                .iter()
+                .find(|residency| residency.id == handle)
+                .and_then(|residency| residency.initial_window)
+                .map(|window| (window.centre, window.width, window.function))
+        })
+        .unwrap_or(None)
+    }
+
     /// One residency's volume geometry by series key, or zero evidence the
     /// assertions refuse.
     fn residency_geometry(series: u32) -> ([u32; 3], [f64; 3], [f64; 3]) {
@@ -3779,6 +4076,17 @@ mod tests {
         })
         .unwrap_or(None)
         .unwrap_or(0)
+    }
+
+    /// One cell's recorded CSS box as `(css_width, css_height, dpr)`, the
+    /// evidence the worker half of a resize leaves behind.
+    fn cell_css_box(viewport: u32) -> Option<(f64, f64, f64)> {
+        with_worker(|worker| {
+            let index = usize::try_from(viewport).ok()?;
+            let cell = worker.cells.get(index).and_then(Option::as_ref)?;
+            Some((cell.css_width, cell.css_height, cell.dpr))
+        })
+        .unwrap_or(None)
     }
 
     /// The probe record decoded: residency id, modality value, patient
@@ -5848,12 +6156,17 @@ mod tests {
         assert!((patient[0] - 2.4).abs() < 1e-6);
         assert!((patient[1] - 1.492820).abs() < 1e-6);
         assert!((patient[2] - 10.4).abs() < 1e-6);
-        // The corners read absent: the probe refuses them by name.
+        // The corners read absent: the probe refuses them by name in the
+        // 32-byte refusal record, NoSample with the handle the request
+        // named, the lead ruling after slice C2b review pass 1.
         for (column, row) in [(0_u32, 0_u32), (18, 0), (0, 16), (18, 16)] {
-            assert!(
-                volume_probe(handle, 0, column, row).is_empty(),
-                "the corner pixel ({column}, {row}) is outside the volume"
+            let record = volume_probe(handle, 0, column, row);
+            assert_eq!(
+                record.len(),
+                32,
+                "the corner pixel ({column}, {row}) refuses in the fixed record"
             );
+            assert_eq!(le_u32(&record, 8), 36, "NoSample");
         }
     }
 
@@ -5901,9 +6214,61 @@ mod tests {
         assert!((patient[0] - 3.2).abs() < 1e-9);
         assert!((patient[1] - 0.8).abs() < 1e-9);
         assert!((patient[2] - 10.0).abs() < 1e-9);
-        // A pixel outside the grid refuses the probe: the record is empty
-        // and the status reply names it.
-        assert!(volume_probe(handle, 0, 99, 99).is_empty());
+        // A pixel outside the grid refuses the probe. The record carries
+        // the refusal instead of being empty, the lead ruling after slice
+        // C2b review pass 1: the handle the request named as a u64 at
+        // 0..8, the refusal's code as a u32 at 8..12 and its name
+        // NUL-padded to 20 bytes at 12..32, so the page can tell an
+        // absent sample, where it shows no value, from a stale residency,
+        // where it discards the reply. The 36-byte value record and this
+        // 32-byte refusal record are told apart by length.
+        let refused = volume_probe(handle, 0, 99, 99);
+        assert_eq!(refused.len(), 32, "the fixed refusal record's length");
+        assert_eq!(bytes_to_u64(&refused, 0), u64::from(handle));
+        assert_eq!(le_u32(&refused, 8), 36, "NoSample");
+        let name = b"no-sample";
+        for (at, byte) in name.iter().enumerate() {
+            assert_eq!(refused.get(12 + at), Some(byte), "the refusal's name");
+        }
+        assert_eq!(
+            refused.get(12 + name.len()),
+            Some(&0),
+            "the name is NUL-padded"
+        );
+        // A stale residency answers wrong-residency and carries the
+        // handle the request named, not the cell's own: the second
+        // series' construct binds cell 0 to no residency of its own, so
+        // probing cell 0 with its handle is stale.
+        stage_ac1(16, "1", "0");
+        let stale = volume_construct(16, 1);
+        assert_ne!(stale, 0);
+        assert_ne!(stale, handle, "the second series is its own residency");
+        let record = volume_probe(stale, 0, 2, 1);
+        assert_eq!(record.len(), 32, "the stale reply is a refusal record too");
+        assert_eq!(bytes_to_u64(&record, 0), u64::from(stale));
+        assert_eq!(le_u32(&record, 8), 31, "WrongResidency");
+        let stale_name = b"wrong-residency";
+        for (at, byte) in stale_name.iter().enumerate() {
+            assert_eq!(record.get(12 + at), Some(byte), "the refusal's name");
+        }
+        assert_eq!(record.get(12 + stale_name.len()), Some(&0));
+        // A handle of 0 names no residency, the longest name the probe can
+        // answer, 17 bytes, inside the 20-byte field, and the residency id
+        // stays 0 because no residency exists to name.
+        let unknown = volume_probe(0, 0, 0, 0);
+        assert_eq!(unknown.len(), 32);
+        assert_eq!(bytes_to_u64(&unknown, 0), 0);
+        assert_eq!(le_u32(&unknown, 8), 30, "UnknownResidency");
+        let unknown_name = b"unknown-residency";
+        for (at, byte) in unknown_name.iter().enumerate() {
+            assert_eq!(unknown.get(12 + at), Some(byte), "the refusal's name");
+        }
+        assert_eq!(unknown.get(12 + unknown_name.len()), Some(&0));
+        // The value record beside them stays 36 bytes and answers the
+        // modality value, so the two shapes cannot be confused.
+        let value_record = volume_probe(handle, 0, 2, 1);
+        assert_eq!(value_record.len(), 36);
+        assert_eq!(bytes_to_u64(&value_record, 0), u64::from(handle));
     }
 
     #[test]
@@ -6353,6 +6718,137 @@ mod tests {
     }
 
     #[test]
+    fn the_volume_automatic_window_reads_the_padding_range() {
+        // D1, the lead ruling after slice C2b review pass 1: the volume
+        // route's automatic window reads Pixel Padding Value and Pixel
+        // Padding Range Limit, PS3.3 C.7.5.1.1.2, through the remote
+        // route's padding reader shared with this module, so a padded
+        // series windows identically in MPR and in its stack view. The
+        // fixture: three axial slices of 4 by 9, 16-bit stored, identity
+        // rescale, no file window. Each slice carries two padding samples
+        // of stored 4095 and the slices carry the counted stored values
+        // 1024 to 1121 with two extra 2048 samples, 100 counted values in
+        // all. The nearest-rank ranks are 100.div_ceil(100) = 1 and
+        // (99 * 100).div_ceil(100) = 99, so the percentiles are 1024 and
+        // 2048, PS3.3 C.11.2.1.3.2. The margin moves each 16 f32 units
+        // toward the other, one next_up or next_down at a time:
+        // 1024 + 16 * 2^-13 = 1024.001953125 and
+        // 2048 - 16 * 2^-13 = 2047.998046875, because the spacing below
+        // the power of two 2048 is the binade [1024, 2048)'s own 2^-13.
+        // The first width is the moved pair's difference, 1023.99609375,
+        // and the centre is low_moved + width / 2 = 1536.0, every value
+        // f32-exact, so the LINEAR_EXACT transform draws the moved pair
+        // exactly on the output minimum and maximum and the search
+        // accepts the first width. A window computed over the padding
+        // would count 106 values, whose ranks land on 1025 and 4095, so a
+        // route that ignored the padding cannot answer these values. The
+        // series has three slices, all sampled, so the projected-IPP
+        // order the volume route samples in and the page's image order
+        // the stack route samples in pick the same slices.
+        reset();
+        let counted: [Vec<u16>; 3] = [
+            (1024..=1057).collect::<Vec<_>>(),
+            (1058..=1091).collect::<Vec<_>>(),
+            (1092..=1121).chain([2048_u16, 2048]).collect::<Vec<_>>(),
+        ];
+        // Each slice is 36 samples: the counted values above plus padding
+        // samples, four on the third slice, so the grid stays square with
+        // Rows and Columns while the counted total stays 100.
+        let padding: [Vec<u16>; 3] = [
+            vec![4095_u16, 4095],
+            vec![4095_u16, 4095],
+            vec![4095_u16, 4095, 4095, 4095],
+        ];
+        for (instance, (values, padding)) in counted.iter().zip(padding.iter()).enumerate() {
+            let mut pixel = Vec::new();
+            for value in values.iter().chain(padding.iter()) {
+                pixel.extend_from_slice(&value.to_le_bytes());
+            }
+            let instance = u32::try_from(instance).unwrap_or(u32::MAX);
+            stage_slice(
+                27,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    rows: 4,
+                    columns: 9,
+                    pixel,
+                    bits_allocated: 16,
+                    bits_stored: 16,
+                    high_bit: 15,
+                    pixel_vr: "OW",
+                    padding_value: Some(4095),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        bind_cpu_cells(1, 9.0, 4.0);
+        let handle = volume_construct(27, 0);
+        assert_ne!(handle, 0);
+        // The hand-computed window, PS3.3 C.11.2.1.3.2 over the
+        // non-padding values.
+        let window = require(
+            residency_window(u64::from(handle)),
+            "the residency's initial window",
+        );
+        assert_eq!(
+            window,
+            (1536.0_f32, 1023.9961_f32, VoiFunction::LinearExact),
+            "the automatic window leaves the padding out"
+        );
+        // The window the plane drew with: the axial plane's bytes are the
+        // direct reference through the same hand-computed window, so the
+        // pair above is not a record nobody reads.
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        let modality = match ModalityTransform::new(None, Some(1.0), Some(0.0)) {
+            Ok(value) => value,
+            Err(_) => unreachable!("the identity rescale is in domain"),
+        };
+        let voi = match VoiTransform::new(
+            None,
+            &[1536.0_f32],
+            &[1023.9961_f32],
+            0,
+            VoiFunction::LinearExact,
+            0.0,
+            255.0,
+        ) {
+            Ok(value) => value,
+            Err(_) => unreachable!("the hand window is in domain"),
+        };
+        let chain = match LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        ) {
+            Ok(value) => value,
+            Err(_) => unreachable!("the monochrome chain is in domain"),
+        };
+        let presentation = Presentation::new(
+            chain,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+            Colormap::Grey,
+        );
+        let reference = direct_frame(
+            9.0,
+            4.0,
+            1.6,
+            0.8,
+            &presentation,
+            &cell_held_image(0),
+            Background::Refuse,
+        );
+        assert_eq!(
+            cell_bytes(0),
+            reference,
+            "the plane drew the padded series at the padding-aware window"
+        );
+    }
+
+    #[test]
     fn the_facts_record_layout_is_fixed() {
         // The facts reply's fixed record: the residency id as a u64 at
         // 0..8, the viewport as a u32 at 8..12, width and height as u32 at
@@ -6612,6 +7108,51 @@ mod tests {
     }
 
     #[test]
+    fn the_named_ortho_refusals_keep_their_own_codes() {
+        // D4, AC12's worker half: the oversize refusal is code 38 for
+        // `ExtentUnavailable` alone, an `Upload` error that is not the
+        // oversize case keeps its own name in the graph refusal's text,
+        // and the other named ortho refusals keep their own codes, so the
+        // ring never carries a flattened graph-refused for a refusal the
+        // table names. The seam is the mapping the tiers A and B plane
+        // draw applies to the ortho error. The status reply naming it, the
+        // refused event and the unchanged held plane on a real tier A or B
+        // cell are what only the browser row of AC12 can show, because a
+        // GPU cell binds through the wasm32-only canvas table and no host
+        // fixture can drive one.
+        assert_eq!(
+            map_ortho(OrthoError::Upload(
+                ocelli_render::UploadError::ExtentUnavailable
+            )),
+            VolumeRefusal::OversizePlane,
+            "the oversize case is ExtentUnavailable alone"
+        );
+        assert_eq!(VolumeRefusal::OversizePlane.code(), 38);
+        assert_eq!(VolumeRefusal::OversizePlane.name(), "oversize-plane");
+        let wrong = map_ortho(OrthoError::Upload(ocelli_render::UploadError::WrongLength));
+        assert!(
+            matches!(wrong, VolumeRefusal::Graph(_)),
+            "a non-oversize upload error keeps its own name"
+        );
+        assert_eq!(wrong.code(), 42);
+        assert_eq!(
+            map_ortho(OrthoError::SecondInterpolant),
+            VolumeRefusal::SecondInterpolant
+        );
+        assert_eq!(VolumeRefusal::SecondInterpolant.code(), 40);
+        assert_eq!(
+            VolumeRefusal::SecondInterpolant.name(),
+            "second-interpolant"
+        );
+        assert_eq!(
+            map_ortho(OrthoError::PlaneIncomplete),
+            VolumeRefusal::PlaneIncomplete
+        );
+        assert_eq!(VolumeRefusal::PlaneIncomplete.code(), 37);
+        assert_eq!(VolumeRefusal::PlaneIncomplete.name(), "plane-incomplete");
+    }
+
+    #[test]
     fn recovery_action_and_the_reshow_list_come_from_the_residency_table() {
         // AC22. The pure decision over a fabricated DeviceLoss: reason
         // Unknown recovers, caps::recovers_from, so the answer is Rebuild,
@@ -6690,5 +7231,106 @@ mod tests {
         ));
         assert_eq!(first.base, PlaneName::Axial);
         assert_eq!(second.base, PlaneName::Sagittal);
+    }
+
+    #[test]
+    fn a_gpu_cell_resize_records_the_box_the_surface_path_consumes() {
+        // AC24's tiers A and B row, the host-reachable half, review D2:
+        // the worker half of `resizeVolumeCanvas` records the new CSS box
+        // for a GPU cell, and the extent the canvas table's reconfigure
+        // and the recovery's reconfigure consume follows it, `device_extent`
+        // of the recorded box, and the bind's own guards refuse a double
+        // bind before any canvas-table change, review N3. The bitmap
+        // resize, the surface reconfigure and the tick's redraw at the new
+        // extent run in the wasm32 glue against a real device, which is
+        // what only the browser row of AC24 can show.
+        reset();
+        let bindable = with_worker(|worker| worker.ensure_gpu_bindable(0).is_ok()).unwrap_or(false);
+        assert!(bindable, "the first GPU bind is inside the capacity");
+        let bound =
+            with_worker(|worker| worker.bind_gpu_cell(0, 4.0, 3.0, 1.0).is_ok()).unwrap_or(false);
+        assert!(bound, "the GPU cell bind was refused");
+        let bindable = with_worker(|worker| worker.ensure_gpu_bindable(0).is_ok()).unwrap_or(false);
+        assert!(
+            !bindable,
+            "a double bind refuses before any canvas-table change"
+        );
+        assert_eq!(
+            with_worker(|worker| worker.cell_residency(0)).unwrap_or(None),
+            Some(0),
+            "the cell holds no residency before a construct links one"
+        );
+        let resized =
+            with_worker(|worker| worker.resize_cell(0, 8.0, 6.0, 2.0).is_ok()).unwrap_or(false);
+        assert!(resized, "the resize was refused");
+        let box_after = require(cell_css_box(0), "the GPU cell's recorded box");
+        assert_eq!(box_after, (8.0, 6.0, 2.0), "the resize records the new box");
+        assert_eq!(
+            with_worker(|worker| worker.gpu_extent(0)).unwrap_or(None),
+            ocelli_render::device_extent(8.0, 6.0, 2.0).ok(),
+            "the reconfigure's extent follows the recorded box"
+        );
+    }
+
+    #[test]
+    fn the_recovery_order_installs_and_reattaches_before_any_reshow() {
+        // D3, AC22's driver order, the host-reachable half: the steps the
+        // wasm32 driver runs put `install_recovered` first, then each GPU
+        // cell's surface re-attach, then the re-show list's planes in the
+        // list's order, so no re-show draw meets the dead device's
+        // pipelines, gpu.rs recover's contract line "The caller reinstalls
+        // the pipelines". The decision that a recoverable loss rebuilds is
+        // pinned in the recovery-action test beside this one. The rebuilt
+        // device, the installed pipelines and a re-shown pixel are what
+        // only the browser row of AC22 can show.
+        reset();
+        stage_ac1(26, "1", "0");
+        bind_cpu_cells(2, 8.0, 8.0);
+        let handle = volume_construct(26, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_construct(26, 1), handle, "the second cell adopts");
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        assert_eq!(volume_plane(handle, 1, 2, 2.0, 0.0, 0.0), 1);
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        assert_eq!(entries.len(), 2, "both holding cells are named");
+        let viewports: Vec<u32> = entries.iter().map(|entry| entry.viewport).collect();
+        let steps = recovery_steps(entries, vec![0_u32, 1]);
+        assert!(
+            matches!(steps.first(), Some(RecoveryStep::Install)),
+            "the install is the first step"
+        );
+        let first_reshow = steps
+            .iter()
+            .position(|step| matches!(step, RecoveryStep::Reshow(_)));
+        let last_reattach = steps
+            .iter()
+            .rposition(|step| matches!(step, RecoveryStep::Reattach(_)));
+        let (Some(first_reshow), Some(last_reattach)) = (first_reshow, last_reattach) else {
+            unreachable!("the plan carries both a re-attach and a re-show");
+        };
+        assert!(
+            last_reattach < first_reshow,
+            "every surface re-attaches before any re-show draw"
+        );
+        // The re-attaches name exactly the GPU viewports the driver holds,
+        // and the re-shows keep the list's order.
+        let reattached: Vec<u32> = steps
+            .iter()
+            .filter_map(|step| match step {
+                RecoveryStep::Reattach(viewport) => Some(*viewport),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reattached, vec![0_u32, 1]);
+        let reshown: Vec<u32> = steps
+            .iter()
+            .filter_map(|step| match step {
+                RecoveryStep::Reshow(entry) => Some(entry.viewport),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reshown, viewports, "the re-shows keep the list's order");
     }
 }

@@ -19,10 +19,12 @@ use ocelli_codec::{
     register_jpeg2000_decoders, register_jpegls_decoders, register_jpegxl_decoders,
     register_native_and_rle_decoders,
 };
+use ocelli_core::Stored;
 use ocelli_dicom::{
-    DefaultDicomObject, DispatchPath, EncapsulatedFrameIndex, ParsedDicom, Tag, VR,
+    DefaultDicomObject, DispatchPath, EncapsulatedFrameIndex, MetadataSet, PaddingRange,
+    ParsedDicom, Tag, VR,
 };
-use ocelli_pixel::{ByteOrder, PhotometricInterpretation};
+use ocelli_pixel::{ByteOrder, PhotometricInterpretation, StoredRange};
 
 /// Pixel Data, the one element the projection keeps out of the metadata.
 pub(crate) const PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
@@ -203,4 +205,64 @@ pub(crate) fn photometric_name(photometric: PhotometricInterpretation) -> &'stat
         PhotometricInterpretation::Xyb => "XYB",
         PhotometricInterpretation::YbrPartial420 => "YBR_PARTIAL_420",
     }
+}
+
+/// The stored-bit bound the local route applies to a declared padding
+/// range, the folder viewer's value module's `EXACT_STORED_BITS`. Above
+/// it a padding comparison in `f32` could be inexact, so the range is
+/// refused rather than rounded.
+const EXACT_STORED_BITS: u16 = 24;
+
+/// The padding range for the automatic window as stored-space `f32`
+/// bounds, PS3.3 C.7.5.1.1.2, read exactly as the remote route reads it
+/// at staging and the volume route reads it per sampled slice: one US or
+/// SS value and optional limit, refused when declared above
+/// [`EXACT_STORED_BITS`] stored bits. Both decode routes call this one
+/// reader, so the padding the automatic window leaves out is read once.
+///
+/// # Errors
+///
+/// [`SharedCodecError::Attribute`] for a padding element that is not one
+/// US or SS value in the pixel representation's order, a limit without a
+/// value, or a range declared above [`EXACT_STORED_BITS`] stored bits.
+pub(crate) fn padding_stored_range(
+    metadata: &MetadataSet,
+    photometric: PhotometricInterpretation,
+    signed: bool,
+    bits_stored: u16,
+) -> Result<Option<StoredRange>, SharedCodecError> {
+    let padding = ocelli_dicom::read_padding(metadata, photometric, signed)
+        .map_err(|_| SharedCodecError::Attribute)?;
+    let range = padding_bounds(padding)?;
+    if range.is_some() && bits_stored > EXACT_STORED_BITS {
+        return Err(SharedCodecError::Attribute);
+    }
+    Ok(range)
+}
+
+/// The padding range as stored-space `f32` bounds for the automatic
+/// window, the conversion the local route's `stored_range` makes.
+/// `read_padding` gives one US or SS value and limit, so every bound fits
+/// 16 bits and is exact in `f32`.
+fn padding_bounds(padding: Option<PaddingRange>) -> Result<Option<StoredRange>, SharedCodecError> {
+    let Some(range) = padding else {
+        return Ok(None);
+    };
+    let bound = |value: i32| -> Result<f32, SharedCodecError> {
+        if let Ok(narrow) = i16::try_from(value) {
+            return Ok(f32::from(narrow));
+        }
+        u16::try_from(value)
+            .map(f32::from)
+            .map_err(|_| SharedCodecError::Attribute)
+    };
+    let low = bound(range.value())?;
+    let high = match range.limit() {
+        Some(limit) => bound(limit)?,
+        None => low,
+    };
+    Ok(Some(StoredRange {
+        low: Stored(low),
+        high: Stored(high),
+    }))
 }

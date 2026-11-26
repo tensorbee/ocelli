@@ -10,9 +10,9 @@ use std::cell::RefCell;
 use js_sys::Reflect;
 use js_sys::Uint8ClampedArray;
 use ocelli_render::{
-    BlendMode, DeviceState, GpuContext, Pass, RasterResult, RenderGraph, ResolvedAdapter,
-    StackPass, StoredRoute, TierRequest, ViewportId, VoiParams, device_extent, resolve,
-    resolve_adapter,
+    BlendMode, DeviceState, GpuContext, Pass, RasterResult, Recovered, RenderGraph,
+    ResolvedAdapter, StackPass, StoredRoute, TierRequest, ViewportId, VoiParams, device_extent,
+    resolve, resolve_adapter,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -182,19 +182,34 @@ pub(crate) fn volume_device_state() -> DeviceState {
 /// of one bound row, the volume draw path's one accessor on the private
 /// table.
 ///
+/// The body answers in the volume module's own refusal vocabulary, review
+/// D4: a named ortho refusal keeps its own code on the ring instead of
+/// flattening to `Graph`, so the closure's error is the volume module's
+/// [`VolumeRefusal`] and the table's own errors become `Graph` with their
+/// text, the flattening they always were.
+///
 /// # Errors
 ///
-/// The table is busy, no device is open, or the viewport has no row.
+/// The table is busy, no device is open, or the viewport has no row, each
+/// a [`VolumeRefusal::Graph`], or the body's own refusal.
 #[cfg(feature = "volume-worker")]
 pub(crate) fn with_volume_graph<R>(
     viewport: u32,
-    body: impl FnOnce(&mut RenderGraph, &GpuContext, &ResolvedAdapter, ViewportId) -> Result<R, String>,
-) -> Result<R, String> {
+    body: impl FnOnce(
+        &mut RenderGraph,
+        &GpuContext,
+        &ResolvedAdapter,
+        ViewportId,
+    ) -> Result<R, crate::volume::VolumeRefusal>,
+) -> Result<R, crate::volume::VolumeRefusal> {
     TABLE.with(|table| {
         let Ok(mut table) = table.try_borrow_mut() else {
-            return Err("viewport table is busy".to_owned());
+            return Err(crate::volume::VolumeRefusal::Graph(
+                "viewport table is busy".to_owned(),
+            ));
         };
-        let index = row_index(viewport)?;
+        let index =
+            row_index(viewport).map_err(|error| crate::volume::VolumeRefusal::Graph(error))?;
         let Table {
             context,
             adapter,
@@ -206,11 +221,15 @@ pub(crate) fn with_volume_graph<R>(
             .get(index)
             .and_then(Option::as_ref)
             .map(|row| row.id)
-            .ok_or_else(|| "this viewport has no surface".to_owned())?;
+            .ok_or_else(|| {
+                crate::volume::VolumeRefusal::Graph("this viewport has no surface".to_owned())
+            })?;
         let (Some(context), Some(adapter), Some(graph)) =
             (context.as_ref(), adapter.as_ref(), graph.as_mut())
         else {
-            return Err("no device is open".to_owned());
+            return Err(crate::volume::VolumeRefusal::Graph(
+                "no device is open".to_owned(),
+            ));
         };
         body(graph, context, adapter, id)
     })
@@ -219,13 +238,17 @@ pub(crate) fn with_volume_graph<R>(
 /// Rebuild the device on the retained adapter, the volume recovery
 /// driver's entry, AC22. The context and the adapter are taken out of the
 /// table for the await and put back after, whichever way the rebuild ends,
-/// so no table borrow is held across it.
+/// so no table borrow is held across it. On a rebuild the answer carries
+/// the rebuilt device's [`Recovered`], whose pipelines the driver
+/// reinstalls through [`volume_install_recovered`] before any re-show
+/// draw, `gpu.rs recover`'s contract line that the caller reinstalls the
+/// pipelines, review D3.
 ///
 /// # Errors
 ///
 /// The table is busy, no device is open, or `GpuContext::recover` refused.
 #[cfg(feature = "volume-worker")]
-pub(crate) async fn volume_recover_device() -> Result<(), String> {
+pub(crate) async fn volume_recover_device() -> Result<Recovered, String> {
     let taken = TABLE.with(|table| {
         let Ok(mut table) = table.try_borrow_mut() else {
             return Err("viewport table is busy".to_owned());
@@ -249,14 +272,99 @@ pub(crate) async fn volume_recover_device() -> Result<(), String> {
     let rebuilt = context.recover(&adapter).await;
     // Either way the context and the adapter go back: the table is the
     // one owner of the device, and a caller that retries after a refusal
-    // must see the same loss it started from.
-    TABLE.with(|table| {
-        if let Ok(mut table) = table.try_borrow_mut() {
-            table.context = Some(context);
-            table.adapter = Some(adapter);
-        }
+    // must see the same loss it started from. Review N6: the put-back
+    // borrow cannot fail on one thread with no borrow held across the
+    // await, so a failure here is a named error rather than a silent
+    // drop of the device for the session.
+    let outcome = TABLE.with(|table| {
+        let Ok(mut table) = table.try_borrow_mut() else {
+            return Err("the viewport table stayed busy, so the rebuilt device is \
+                 lost for the session"
+                .to_owned());
+        };
+        table.context = Some(context);
+        table.adapter = Some(adapter);
+        Ok(())
     });
-    rebuilt.map(|_| ()).map_err(|error| error.to_string())
+    match outcome {
+        Ok(()) => {}
+        Err(message) => return Err(message),
+    }
+    rebuilt.map_err(|error| error.to_string())
+}
+
+/// Reinstall the resources a recovery rebuilt, the driver's call after
+/// `volume_recover_device` answers, review D3. `RenderGraph::
+/// install_recovered` recompiles the pipelines on the rebuilt device and
+/// drops every per-viewport object the dead device owned, the surfaces
+/// included, so the driver re-attaches each GPU cell's canvas through
+/// [`volume_rebind_surface`] before any re-show draw.
+///
+/// # Errors
+///
+/// The table is busy, no device is open, or the graph is gone.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_install_recovered(recovered: &Recovered) -> Result<(), String> {
+    TABLE.with(|table| {
+        let Ok(mut table) = table.try_borrow_mut() else {
+            return Err("viewport table is busy".to_owned());
+        };
+        let Table { context, graph, .. } = &mut *table;
+        let (Some(context), Some(graph)) = (context.as_ref(), graph.as_mut()) else {
+            return Err("no device is open".to_owned());
+        };
+        graph.install_recovered(context, recovered);
+        Ok(())
+    })
+}
+
+/// Re-attach one GPU cell's canvas after a recovery, the driver's call per
+/// GPU cell before its re-show, review D3. The surface is created from the
+/// cell's own retained canvas, bound at the cell's extent, and the
+/// viewport's GPU slot is recreated from the pass the registry still
+/// holds, because `install_recovered` dropped that too and a later
+/// `show_ortho` would refuse `NotRebound` against it.
+///
+/// # Errors
+///
+/// The table is busy, no device is open, the viewport has no row, or the
+/// surface, bind or rebind refused.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_rebind_surface(
+    viewport: u32,
+    canvas: &OffscreenCanvas,
+    extent: (u32, u32),
+) -> Result<(), String> {
+    TABLE.with(|table| {
+        let Ok(mut table) = table.try_borrow_mut() else {
+            return Err("viewport table is busy".to_owned());
+        };
+        let Table {
+            context,
+            graph,
+            rows,
+            ..
+        } = &mut *table;
+        let index = row_index(viewport)?;
+        let (Some(context), Some(graph)) = (context.as_ref(), graph.as_mut()) else {
+            return Err("no device is open".to_owned());
+        };
+        let id = rows
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|row| row.id)
+            .ok_or_else(|| "this viewport has no surface".to_owned())?;
+        let surface = context
+            .attach_target(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
+            .map_err(|error| error.to_string())?;
+        graph
+            .bind_surface(id, surface, extent)
+            .map_err(|error| error.to_string())?;
+        let (target, source) = placeholder_views(context.device(), graph.color_format());
+        graph
+            .rebind(context, id, target, source)
+            .map_err(|error| error.to_string())
+    })
 }
 
 async fn ensure_device() -> Result<(), String> {
