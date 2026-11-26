@@ -1926,3 +1926,22 @@ this story, and its rotation stays centred at the volume centre.
 - **S1, the presented event.** A presented event is pushed only when the
   tick reports that a frame was drawn. A lost device or an undrawn tick
   pushes nothing, or pushes the refusal the tick returned.
+
+## Lead rulings after slice C2b review pass 3, 2026-11-26
+
+- **S4, a GPU row with no plane.** A bound row that holds no plane is never
+  drawn through the LUT pass, so it never paints the neutral window over a
+  zero texture. Its cell shows the render graph's black clear, the same
+  clear every other undrawn viewport gets, until a plane is stored. That
+  holds after register, after `rebind_stored` and after recovery. The test
+  is the host-reachable decision that a plane-less row is not scheduled for
+  the LUT pass, plus the GPU row reading black where a plane-less cell is.
+- **S1, the ignored GPU rows.** The three ignored ocelli-wasm volume rows
+  run in `bin/ocelli.sh gate gpu` beside ocelli-render's rows, with the
+  same `--ignored --test-threads=1` shape that gate already uses. This adds
+  coverage to the gate and removes none, and `python3
+  scripts/guard_census.py` and the runbook record it.
+- **D1, the shared attach path.** The volume registration is reachable only
+  from the volume build. The render worker's stack path keeps plain
+  `register`, and the default, video and mpeg2 modules compile for wasm32
+  exactly as they did at the sprint tip.
