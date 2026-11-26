@@ -244,6 +244,9 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     showCorners: true,
     showLetters: true,
     showReference: true,
+    // F-247. The page's own default for the presentation mask flag, which
+    // remoteStageRender reads (review pass 2, D1).
+    showPresentationMask: true,
     viewports: [],
     draft: null, move: null, grip: null, drag: null,
     wheelCell: null, wheelFrame: 0, wheelAcc: 0, wheelSign: 0, wheelIdle: 0, pendingDelta: 0,
@@ -1559,6 +1562,16 @@ describe("the remote frame's presentation notice", () => {
     expect(run.h.state.textContent).toBe(SHOWN);
   });
 
+  it("names a length refusal with its own sentence", async () => {
+    // Review pass 2, N4. A length mismatch is not a stale accept, so it
+    // names its own token and its own sentence, never the stale one.
+    const run = await published({ fixtureFacts: { presentation: "wrong-length" } });
+    expect(domOf(run.vp).corners.br.textContent)
+      .toBe("The overlay mask was not the length the session accepted.");
+    expect(domOf(run.vp).corners.br.hidden).toBe(false);
+    expect(run.h.state.textContent).toBe(SHOWN);
+  });
+
   it("shows no notice when the facts carry no token at all", async () => {
     const run = await published({});
     expect(domOf(run.vp).corners.br.textContent).toBe("");
@@ -1854,6 +1867,65 @@ describe("the overlay toggle's queued batch", () => {
     expect(((posted[0] as Record<string, unknown>).buffer as ArrayBuffer).byteLength)
       .toBeGreaterThan(0);
     expect(owner.remoteWindow).toEqual(replayWindow);
+  });
+});
+
+// Review pass 2, D1. The page's flag must reach the render worker even
+// when no toggle press is pending: on the activating stage, and on every
+// remote frame's first replay. Otherwise a session whose owner pressed
+// the toggle before Display starts with the worker's default and draws
+// the opposite mask state from the toolbar.
+describe("the page's mask flag reaches the worker without a press", () => {
+  it("carries the flag on the stage message and the first replay after a local toggle-off", async () => {
+    // Toggle off locally, then Display: the fresh pair's stage and the
+    // first frame's initial presentation replay both carry mask 0, so the
+    // remote frame draws unmasked while the toolbar reads off.
+    const run = await published({ showPresentationMask: false });
+    const stage = run.pair.render.messages[0] as Record<string, unknown>;
+    expect(stage.kind).toBe("stage");
+    expect(stage.mask).toBe(0);
+    const replay = run.pair.render.messages[3] as Record<string, unknown>;
+    expect(replay.kind).toBe("commands");
+    expect(replay.frame).toBe(0);
+    expect(replay.mask).toBe(0);
+  });
+
+  it("keeps the flag through a Show local round trip on the reused pair", async () => {
+    // The remote cell shows with the flag off, Show local, then toggle on
+    // while the local study owns the cell: nothing is sent to the idle
+    // pair. Display again on the reused pair: its stage and first replay
+    // carry the page's on flag, so the remote frame draws the mask the
+    // toolbar reads.
+    const first = await published({ showPresentationMask: false });
+    first.h.call("remoteRelease");
+    click(first, "toggle-overlays");
+    expect(first.h.context.showPresentationMask).toBe(true);
+    first.h.context.remoteStagedMeta = META;
+    first.h.context.loadLibrary = async () => ({ packCommands });
+    const work = first.h.call<Promise<boolean>>("remoteDisplay");
+    await vi.waitFor(() => { if (!first.h.context.remoteOwner) throw new Error("no owner yet"); });
+    const pair = first.h.pair();
+    expect(pair).toBe(first.pair);
+    const stage = pair.decode.messages[pair.decode.messages.length - 1] as Record<string, unknown>;
+    pair.decode.deliver({ kind: "status", id: stage.id, ok: true, staged: true, sourceKind: 0, presets: [], frames: 1, poisoned: false, generation: 4 });
+    await vi.waitFor(() => expect(pair.render.kinds().filter((kind) => kind === "stage")).toHaveLength(2));
+    const renderStage = pair.render.messages[pair.render.messages.length - 1] as Record<string, unknown>;
+    expect(renderStage.kind).toBe("stage");
+    expect(renderStage.mask).toBe(1);
+    pair.render.deliver({ kind: "status", id: renderStage.id, ok: true, bound: true, staged: true, poisoned: false, generation: 8, intent: 2, dropped: 0 });
+    selectBeforeShow(first.h, pair);
+    await vi.waitFor(() => expect(pair.render.kinds().filter((kind) => kind === "show")).toHaveLength(2));
+    const show = pair.render.messages[pair.render.messages.length - 1] as Record<string, unknown>;
+    pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false, frame: 0, intent: 6, generation: 8, dropped: 0 });
+    await vi.waitFor(() => expect(pair.decode.messages.filter((m) => (m as Record<string, unknown>).kind === "decode")).toHaveLength(2));
+    const decode = pair.decode.messages[pair.decode.messages.length - 1] as Record<string, unknown>;
+    pair.render.deliver({ kind: "facts", id: show.id, frame: 0, facts: { ...FACTS }, intent: 6, generation: 8, via: "decode" });
+    void decode;
+    for (const callback of first.h.raf.splice(0)) callback();
+    const replay = lastRemoteMessage(pair.render, "commands") as Record<string, unknown>;
+    expect(replay.frame).toBe(0);
+    expect(replay.mask).toBe(1);
+    void work;
   });
 });
 

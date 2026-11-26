@@ -943,7 +943,8 @@ async function runDecode(request) {
     throw "attribute";
   }
   // F-247. The frame's own presentation mask, written by `decode_staged`
-  // into the pre-sized buffer the stage reserved. The length is 0 when the
+  // into the wire buffer reserved at the first masked decode of the
+  // staged instance, never at the stage itself. The length is 0 when the
   // frame has no mask, so an unmasked frame copies nothing and the frame
   // message omits the field whole. The buffer is the same
   // `exportDecodedFrame` copy the samples and the record use, and it

@@ -480,15 +480,17 @@ impl Budgeted for CommittedFrame {
     /// actual size, the extent and the two display slots the wire carries.
     /// The mask is one holding shared by reference across the session, the
     /// raster and this entry, so the charge is that one holding's own bytes
-    /// and never a per-handle copy, F-247's review pass 1 ruling.
+    /// and never a per-handle copy, F-247's review pass 1 ruling. The
+    /// holding is one `Rc` allocation: the pointed-to descriptor plus its
+    /// own strong and weak counters, `2 * size_of::<usize>()` beside the
+    /// descriptor, review pass 2, N3.
     ///
     /// The products saturate at `usize::MAX`, so a sample count no buffer
     /// could hold is a value rather than a panic.
     fn bytes(&self) -> usize {
-        let mask = self
-            .mask
-            .as_deref()
-            .map_or(0, |mask| mask.heap_bytes() + size_of::<PresentationMask>());
+        let mask = self.mask.as_deref().map_or(0, |mask| {
+            mask.heap_bytes() + size_of::<PresentationMask>() + 2 * size_of::<usize>()
+        });
         self.samples
             .len()
             .saturating_mul(core::mem::size_of::<Stored>())

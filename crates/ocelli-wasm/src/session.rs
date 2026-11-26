@@ -2088,10 +2088,12 @@ pub(crate) mod bind {
         .unwrap_or(0)
     }
 
-    /// F-247. 1 accepted or applied, 0 refused as stale or foreign, and 2
-    /// when the mask's wire form is refused, which leaves the just-committed
-    /// frame unmasked. The caller releases its slot ticket on any return
-    /// below 1, so a refusal never strands the outstanding allocation.
+    /// F-247. 1 accepted or applied, 0 refused as stale or foreign, 2
+    /// when the mask's wire form is refused, and 3 when the length is not
+    /// the outstanding buffer's, each outcome its own code (review pass 2,
+    /// N4). Every refusal leaves the just-committed frame unmasked. The
+    /// caller releases its slot ticket on any return below 1, so a refusal
+    /// never strands the outstanding allocation.
     ///
     /// The lead ruling after the remote half's review pass 1 keeps this
     /// export out of the video build: no video worker reaches it, and this
@@ -2117,6 +2119,7 @@ pub(crate) mod bind {
                 .map_or_else(
                     |error| match error {
                         SessionError::Mask => 2,
+                        SessionError::Length => 3,
                         _ => 0,
                     },
                     |accepted| accepted,
@@ -4379,8 +4382,11 @@ mod tests {
                 Ok(1)
             );
             // The charge is the samples plus the mask's actual owned bit-plane
-            // capacity, one byte, plus the mask descriptor's actual size.
-            let expected = 16 + mask.heap_bytes() + size_of::<PresentationMask>();
+            // capacity, one byte, plus the mask descriptor's actual size and
+            // the one `Rc` allocation's own two counters, strong and weak,
+            // `2 * size_of::<usize>()` by hand.
+            let expected =
+                16 + mask.heap_bytes() + size_of::<PresentationMask>() + 2 * size_of::<usize>();
             assert_eq!(
                 session.frame_cache_pressure().used,
                 expected,
@@ -4428,9 +4434,11 @@ mod tests {
             apply_grey_window(&mut session);
             let mask = overlay_mask(0);
             // The budget fits exactly one masked frame and both bare frames.
+            // The masked charge includes the one `Rc` allocation's two
+            // counters, `2 * size_of::<usize>()`.
             with_budget(
                 &mut session,
-                16 + mask.heap_bytes() + size_of::<PresentationMask>(),
+                16 + mask.heap_bytes() + size_of::<PresentationMask>() + 2 * size_of::<usize>(),
             );
             commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
             scroll(&mut session, 1);
@@ -4448,7 +4456,7 @@ mod tests {
             );
             assert_eq!(
                 session.frame_cache_pressure().used,
-                16 + mask.heap_bytes() + size_of::<PresentationMask>()
+                16 + mask.heap_bytes() + size_of::<PresentationMask>() + 2 * size_of::<usize>()
             );
             assert!(session.frame_resident(0, epoch, CONTENTS[0], 2, 2));
             assert!(!session.frame_resident(1, epoch, CONTENTS[1], 2, 2));
@@ -4753,7 +4761,11 @@ mod tests {
                 accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&mask)),
                 Ok(1)
             );
-            let charged = 16 + mask.heap_bytes() + size_of::<PresentationMask>();
+            // The samples plus the one holding's own bytes: the mask's heap
+            // planes, its descriptor and the `Rc` allocation's two counters,
+            // `2 * size_of::<usize>()` by hand.
+            let charged =
+                16 + mask.heap_bytes() + size_of::<PresentationMask>() + 2 * size_of::<usize>();
             assert_eq!(
                 session.frame_cache_pressure().used,
                 charged,

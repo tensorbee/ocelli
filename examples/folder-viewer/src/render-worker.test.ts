@@ -3375,6 +3375,19 @@ describe("the render worker's presentation mask flag", () => {
     expect(fresh.at(-1)).toMatchObject({ enable: false, index: 1 });
   });
 
+  it("records the stage message's mask flag for a fresh frame's accept", async () => {
+    // Review pass 2, D1: the page sends its own flag on the activating
+    // stage, so a session whose owner pressed the toggle before Display
+    // starts with the page's record. The first masked frame's own accept
+    // carries enable false with no flag-only press sent first.
+    const fixture = makeGlue();
+    const { realm, port, generation } = await bootReady(fixture, { mask: 0 });
+    await deliverMaskedFrame(realm, port, 2, 0, generation);
+    const accepts = fixture.maskAccepts.filter((call) => call.ticket !== 0);
+    expect(accepts).toHaveLength(1);
+    expect(accepts[0]).toMatchObject({ enable: false, index: 0 });
+  });
+
   it("rewrites a refused wire accept to refused-mask on the relayed facts", async () => {
     const fixture = makeGlue({ maskCode: 2 });
     const { realm, port, generation } = await bootReady(fixture);
@@ -3389,6 +3402,16 @@ describe("the render worker's presentation mask flag", () => {
     // The review's S4: a stale accept is not a mask refusal, so it names
     // its own token and the page gives it its own sentence.
     expect((relay.facts as Record<string, unknown>).presentation).toBe("stale-mask");
+  });
+
+  it("names a length refusal on the relayed facts, its own token", async () => {
+    // Review pass 2, N4: the export answers 3 when the wire's length is
+    // not the outstanding allocation's, its own code, so the page never
+    // reads a length refusal as the stale accept's sentence.
+    const fixture = makeGlue({ maskCode: 3 });
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverMaskedFrame(realm, port, 2, 0, generation);
+    expect((relay.facts as Record<string, unknown>).presentation).toBe("wrong-length");
   });
 
   it("draws the committed frame unmasked when the accept throws, and names the refusal", async () => {

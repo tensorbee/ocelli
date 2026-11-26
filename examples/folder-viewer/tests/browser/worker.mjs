@@ -738,6 +738,38 @@ async function main() {
     assert.deepEqual(await remotePixels(page), [255, 64, 128, 255],
       "the retried frame's settled draw re-applies its own mask");
 
+    // Review pass 2, S1: pass 1's D2 browser case. Toggle off, then step
+    // to a fresh non-resident frame and back: neither draw may carry the
+    // mask while the toggle reads off, so the remote mask always matches
+    // the toolbar whatever the pair's press history.
+    const toggleActive = () => page.evaluate(() =>
+      document.getElementById("toggle-overlays").classList.contains("active"));
+    await page.click("#toggle-overlays");
+    await page.waitForFunction(() => {
+      const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width; copy.height = canvas.height;
+      const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+      const side = Math.min(canvas.width, canvas.height);
+      const left = (canvas.width - side) / 2, top = (canvas.height - side) / 2;
+      return ctx.getImageData(Math.floor(left + side * 0.25), Math.floor(top + side * 0.25), 1, 1).data[0] === 0;
+    }, undefined, { timeout: 30000 });
+    assert.equal(await toggleActive(), false, "the overlay toggle reads off");
+    assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
+      "frame 0 draws unmasked with the toggle off");
+    await page.locator("#scrub").focus();
+    await page.keyboard.press("ArrowRight");
+    await page.waitForFunction(() => remoteOwner?.publishedFrame === 1
+      && remoteOwner?.publishedFacts?.parseCount === 1);
+    assert.equal(await toggleActive(), false, "the toggle still reads off on the fresh frame");
+    assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
+      "the fresh non-resident frame draws unmasked with the toggle off");
+    await page.keyboard.press("ArrowLeft");
+    await page.waitForFunction(() => remoteOwner?.publishedFrame === 0);
+    assert.equal(await toggleActive(), false, "the toggle still reads off after the return");
+    assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
+      "the resident return draws unmasked with the toggle off");
+
     // AC15. An omitted mask buffer on a new frame message leaves the new
     // frame unmasked: the re-display restages again and decodes frame 0,
     // whose mask the armed wrap omits whole.

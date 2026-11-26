@@ -380,7 +380,7 @@ const { EVENT_HEADER_BYTES, EVENT_RING_DROPPED_OFFSET } = generatedModule;
 
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
-  stage: ["kind", "id", "canvas", "width", "height", "dpr", "port", "probeAdapter", "decode", "sourceKind"],
+  stage: ["kind", "id", "canvas", "width", "height", "dpr", "port", "probeAdapter", "decode", "sourceKind", "mask"],
   // F-247. `mask` is the optional flag-only form of the presentation-mask
   // accept, independent of the `interpolation` pair: a batch may carry
   // either, both or neither. A mask-only batch carries an empty command
@@ -438,7 +438,9 @@ let maskAccept = null;
  * the default is the page's own default, on. Each applied flag-only accept
  * assigns it, so a fresh frame's own mask accept carries the flag the page
  * last set, and toggling overlays off keeps a non-resident frame unmasked
- * too (review pass 1, D2). */
+ * too (review pass 1, D2). Review pass 2, D1: the activating stage also
+ * carries the page's flag, and every remote frame's first replay repeats
+ * it, so the record matches the toggle with no press on this pair at all. */
 let maskEnabled = true;
 let waveformContext = null;
 let waveformModule = null;
@@ -702,10 +704,12 @@ function acceptPresentationMaskFlagOnly(enable, current) {
  * F-247. Copy the held mask wire into the session's bulk slot and accept it
  * for the just-committed frame, the same ticketed shape
  * `acceptTransferredFrame` commits frames by. The export answers 1 when the
- * mask was accepted or applied, 0 when the identity is stale and 2 when the
- * mask's wire form is refused, which leaves the just-committed frame
- * unmasked. The slot is released on any answer below 1, so a refusal never
- * strands the outstanding allocation.
+ * mask was accepted or applied, 0 when the identity is stale, 2 when the
+ * mask's wire form is refused and 3 when the wire's length is not the
+ * outstanding allocation's, each outcome its own code (review pass 2, N4).
+ * Every answer below 1 leaves the just-committed frame unmasked. The slot
+ * is released on any answer below 1, so a refusal never strands the
+ * outstanding allocation.
  */
 function acceptPresentationMask(buffer, enable, frame, content) {
   if (maskAccept === null) {
@@ -1109,6 +1113,15 @@ function validateRequest(data) {
     if (data.sourceKind !== undefined && data.sourceKind !== 0 && data.sourceKind !== 1) {
       throw invalid("InvalidValue", "stage source kind is not a native disposition");
     }
+    // F-247, review pass 2 D1. The page's mask flag rides the activating
+    // stage, so a session whose owner pressed the toggle before Display
+    // starts with the page's own record, never the worker's default.
+    if (Object.hasOwn(data, "mask")) {
+      if (data.mask !== 0 && data.mask !== 1) {
+        throw invalid("InvalidValue", "stage mask flag is not 0 or 1");
+      }
+      request.mask = data.mask;
+    }
     if ((data.canvas !== undefined || canvasBound) && data.sourceKind === undefined) {
       throw invalid("InvalidValue", "an activating stage requires its native source kind");
     }
@@ -1456,6 +1469,10 @@ async function runStage(request) {
       guarded("panic_probe_trigger")();
     }
   }
+  // F-247, review pass 2 D1. A successful stage that carries the page's
+  // mask flag records it, so the next fresh frame's accept holds the
+  // page's own record. A refused stage records nothing.
+  if (request.mask !== undefined) maskEnabled = request.mask === 1;
   replyStatus(request);
 }
 
@@ -1834,15 +1851,17 @@ function commitHeld(held, factsMessage, miss) {
   // mask field leaves the commit's own clear standing, so the frame draws
   // unmasked. Each outcome its own token (review pass 1, S4): code 2 is
   // the session's wire refusal, code 0 a stale accept, which is not a mask
-  // refusal, and a throw from the export after the commit is caught, so
-  // the frame still publishes, draws unmasked, and names the refusal
-  // (review pass 1, S6). The mask is never relayed to the page: the
+  // refusal, code 3 a length mismatch, its own token for its own outcome
+  // (review pass 2, N4), and a throw from the export after the commit is
+  // caught, so the frame still publishes, draws unmasked, and names the
+  // refusal (review pass 1, S6). The mask is never relayed to the page: the
   // relayed facts object carries only the plain `presentation` notice
   // field.
   if (held.mask instanceof ArrayBuffer) {
     try {
       const code = acceptPresentationMask(held.mask, maskEnabled, held.frame, facts.content);
       if (code === 2) facts.presentation = "refused-mask";
+      else if (code === 3) facts.presentation = "wrong-length";
       else if (code !== 1) facts.presentation = "stale-mask";
     } catch {
       // The accept released its own slot on the way out, so the refusal

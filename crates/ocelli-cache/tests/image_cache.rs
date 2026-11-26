@@ -984,7 +984,14 @@ fn a_committed_frame_holds_one_mask_by_reference_and_charges_it_once() {
             .is_some_and(|held| Rc::ptr_eq(&held, &mask)),
         "the entry holds the caller's own handle, not a copy"
     );
-    let expected = 4 * size_of::<Stored>() + mask.heap_bytes() + size_of::<PresentationMask>();
+    // The charge is the pointed-to mask's heap planes and descriptor plus
+    // the one `Rc` allocation's own two counters, strong and weak, by
+    // hand: `2 * size_of::<usize>()`, 16 bytes on a 64-bit host and 8 on
+    // wasm32. The holding is charged once whatever the handle count.
+    let expected = 4 * size_of::<Stored>()
+        + mask.heap_bytes()
+        + size_of::<PresentationMask>()
+        + 2 * size_of::<usize>();
     assert_eq!(frame.bytes(), expected, "the one holding is charged once");
 }
 

@@ -2904,7 +2904,12 @@ function remoteStageRender(pair, owner) {
     return;
   }
   pair.pending.set(id, { worker: "render", kind: "stageRender", owner, handle: (reply) => remoteRenderStageReply(pair, owner, reply) });
-  const message = { kind: "stage", id, decode: owner.decodeGeneration, sourceKind: owner.sourceKind };
+  // F-247, review pass 2 D1. The stage carries the page's own flag, so a
+  // session whose owner pressed the toggle before Display starts with the
+  // page's record and never draws the opposite mask state from the
+  // toolbar.
+  const message = { kind: "stage", id, decode: owner.decodeGeneration, sourceKind: owner.sourceKind,
+    mask: showPresentationMask ? 1 : 0 };
   let transfer = [];
   if (!pair.renderBound) {
     pair.renderBound = true;
@@ -3554,7 +3559,7 @@ function remoteWindowFromFacts(facts) {
 
 // Desired camera belongs to this source. Fit's angle is separate from the
 // final angle so replay never silently refits a subsequently rotated view.
-function remoteReplayView(pair, owner, windowOverride, gesture, presetOverride) {
+function remoteReplayView(pair, owner, windowOverride, gesture, presetOverride, maskOverride) {
   const camera = owner.camera;
   const pending = pair.batch;
   const window = windowOverride !== undefined ? windowOverride
@@ -3578,8 +3583,11 @@ function remoteReplayView(pair, owner, windowOverride, gesture, presetOverride) 
   }
   // F-247, review pass 1 D3. A mask flag a press could not send yet rides
   // this replay, so a press during a frame step or a dropped batch still
-  // reaches the session.
-  const mask = remoteMaskPending === null ? undefined : remoteMaskPending;
+  // reaches the session. Review pass 2, D1: a frame's first replay always
+  // carries the page's own flag instead, so the worker's record converges
+  // on every shown frame even when no press is pending.
+  const mask = maskOverride !== undefined ? maskOverride
+    : remoteMaskPending === null ? undefined : remoteMaskPending;
   remoteQueueBatch(pair, owner, commands, owner.facts.kind === 0 ? window : null, gesture, preset, mask);
 }
 
@@ -3591,7 +3599,11 @@ function remoteInitialPresentation(pair, owner) {
     zoom: 1, panX: 0, panY: 0
   };
   owner.remoteInvert = owner.facts.invert === 1;
-  remoteReplayView(pair, owner, remoteWindowFromFacts(owner.facts));
+  // F-247, review pass 2 D1. The first replay of every remote frame always
+  // carries the page's own flag, so the worker's record matches the toggle
+  // whatever press history the pair has.
+  remoteReplayView(pair, owner, remoteWindowFromFacts(owner.facts), undefined, undefined,
+    showPresentationMask ? 1 : 0);
 }
 
 function remoteViewReady(vp, owner, pair) {
@@ -3998,8 +4010,9 @@ function positionRemotePanel() {
 // vocabulary the local route's reply header carries, and never a mask byte.
 // Each outcome names itself (review pass 1, S4): a reader refusal or the
 // session's refused wire names its token, a shutter with no resolvable
-// display value names itself, a stale accept names `stale-mask`, and a
-// frame with nothing wrong shows no notice. A remote waveform declares no
+// display value names itself, a stale accept names `stale-mask`, a length
+// mismatch names `wrong-length` (review pass 2, N4), and a frame with
+// nothing wrong shows no notice. A remote waveform declares no
 // image frame, so no shutter or overlay applies to it and its corner stays
 // empty.
 function remotePresentationNotice() {
@@ -4010,6 +4023,7 @@ function remotePresentationNotice() {
   }
   if (token === "absent-value") return "The shutter presentation value is absent.";
   if (token === "stale-mask") return "The frame changed before its mask was accepted.";
+  if (token === "wrong-length") return "The overlay mask was not the length the session accepted.";
   return "";
 }
 
