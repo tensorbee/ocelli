@@ -432,9 +432,13 @@ async function main() {
         hiddenCorners: ["tl", "tr", "bl"].every(k => activeViewport().dom.corners[k].hidden),
         notice: { hidden: activeViewport().dom.corners.br.hidden, text: activeViewport().dom.corners.br.textContent } }));
       // No local label is left over a remote frame. The bottom-right corner
-      // carries only the remote display's own shutter and overlay notice.
+      // carries only the remote display's own presentation notice. F-247's
+      // remote half now applies the drawn frame's presentation mask, and
+      // these quadrant instances carry no overlay and no shutter, so the
+      // corner is the empty notice where it used to name the unapplied
+      // mask.
       assert.equal(ownership.hiddenCorners, true);
-      assert.deepEqual(ownership.notice, { hidden: false, text: "This instance's shutter or overlay is not applied to the remote display." });
+      assert.deepEqual(ownership.notice, { hidden: false, text: "" });
       if (spawn !== undefined) assert.equal(ownership.spawn, spawn, "Show local should preserve the cohort");
       spawn = ownership.spawn;
       assert.deepEqual(await localState(page), before, "Display changed committed local state");

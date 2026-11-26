@@ -13,6 +13,7 @@ use ocelli_pixel::{
 };
 use ocelli_viewport::presentation::{Colormap, Presentation};
 use ocelli_viewport::view::{CoordinateError, INDEX_TO_IMAGE_CENTRE, View};
+use std::rc::Rc;
 
 use crate::caps::Tier;
 use crate::colour::{ColourLut, ColourLutError, PresetId};
@@ -152,8 +153,10 @@ pub struct CpuRaster {
     interpolation: Interpolation,
     display_scratch: Vec<f32>,
     /// The frame's presentation mask, set at accept time, PS3.3 C.9.2 and
-    /// C.7.6.11. Applied after the colormap and never user-inverted.
-    mask: Option<PresentationMask>,
+    /// C.7.6.11. Applied after the colormap and never user-inverted. Held
+    /// by reference count beside the session's and the cache entry's
+    /// handles on the one accepted mask, F-247's review pass 1 ruling.
+    mask: Option<Rc<PresentationMask>>,
 }
 
 impl CpuRaster {
@@ -266,11 +269,12 @@ impl CpuRaster {
     /// PS3.3 C.9.2, C.7.6.11 and C.7.6.15. The mask applies after the
     /// colormap and the preset table, and the user's invert toggle never
     /// inverts it, because the substituted value is a chosen display byte
-    /// in the chain's own output space. The clone happens at accept time,
-    /// outside any draw, and the call marks the frame dirty through
+    /// in the chain's own output space. The caller's handle is the one
+    /// accepted mask's own, shared by reference with the session and the
+    /// cache entry, and the call marks the frame dirty through
     /// [`Self::invalidate`].
-    pub fn set_mask(&mut self, mask: Option<&PresentationMask>) {
-        self.mask = mask.cloned();
+    pub fn set_mask(&mut self, mask: Option<Rc<PresentationMask>>) {
+        self.mask = mask;
         self.invalidate();
     }
 

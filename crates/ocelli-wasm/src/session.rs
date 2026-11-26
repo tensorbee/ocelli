@@ -20,6 +20,7 @@ use ocelli_render::{
 use ocelli_viewport::commands::{CommandError, STATE_BYTES, StackViewport};
 use ocelli_viewport::ring::EventRing;
 use ocelli_viewport::scroll::StackSequence;
+use std::rc::Rc;
 
 /// 64 MiB. A larger `alloc` is refused and leaves any outstanding buffer.
 pub const MAX_BULK_BYTES: u32 = 64 * 1024 * 1024;
@@ -130,8 +131,10 @@ pub struct Session {
     /// The displayed frame's accepted presentation mask, F-247, PS3.3 C.9.2
     /// and C.7.6.11. Set by `accept_presentation_mask`, cleared at every
     /// frame commit and source clear, and restored from the cache on a
-    /// resident hit. `None` draws unmasked.
-    mask: Option<PresentationMask>,
+    /// resident hit. Held by reference count: the one accepted mask, shared
+    /// with the raster and the cache entry, each of which holds the same
+    /// handle, F-247's review pass 1 ruling. `None` draws unmasked.
+    mask: Option<Rc<PresentationMask>>,
     /// Whether the drawn frame applies the accepted mask. The page's toggle
     /// owns the flag; the mask itself stays stored for a re-enable, which is
     /// the flag-only accept's toggle path.
@@ -565,8 +568,10 @@ impl Session {
     /// disabled one draws unmasked and keeps the mask stored for the
     /// re-enable. No bytes move either way.
     fn apply_mask_to_raster(&mut self) {
+        // The handle is shared, not copied: the raster draws the same mask
+        // allocation the session and the cache entry hold.
         let applied = if self.mask_enabled {
-            self.mask.as_ref()
+            self.mask.clone()
         } else {
             None
         };
@@ -648,15 +653,21 @@ impl Session {
         let displayed = self
             .adopted_payload
             .unwrap_or_else(|| unreachable!("the identity was checked"));
-        let committed_pixels = u64::from(displayed.columns) * u64::from(displayed.rows);
-        if u64::from(mask.columns()) * u64::from(mask.rows()) != committed_pixels {
+        // The plan's remote bullets name the mask's extent as the committed
+        // frame's own current extent, so the comparison is per axis: a mask
+        // whose pixel count matches a transposed extent indexes different
+        // pixels and refuses.
+        if mask.columns() != displayed.columns || mask.rows() != displayed.rows {
             return Err(SessionError::Mask);
         }
         // A repeated identical accept of the same frame is a no-op: no
         // re-charge, no cache churn, no invalidate.
-        if enable == self.mask_enabled && self.mask.as_ref() == Some(&mask) {
+        if enable == self.mask_enabled && self.mask.as_deref() == Some(&mask) {
             return Ok(1);
         }
+        // One allocation: the session, the raster and the cache entry all
+        // hold this handle, and the cache charges the one holding.
+        let mask = Rc::new(mask);
         self.mask = Some(mask.clone());
         self.mask_enabled = enable;
         self.apply_mask_to_raster();
@@ -764,12 +775,23 @@ impl Session {
                 // F-247. The shown frame's cached mask restores without
                 // decode, after the previous frame's mask cleared, so a
                 // resident unmasked frame never shows the previous frame's
-                // mask. An absent kept mask draws unmasked.
-                let shown_mask = frame.mask();
-                self.mask = shown_mask.cloned();
-                if let Some(raster) = self.cpu.as_mut() {
-                    let applied = if self.mask_enabled { shown_mask } else { None };
-                    raster.set_mask(applied);
+                // mask. An absent kept mask draws unmasked. The lead ruling
+                // after the remote half's review pass 1 keeps this restore
+                // out of the video build, where no session ever holds a
+                // mask, and the video build clears instead, the same
+                // behaviour.
+                #[cfg(not(feature = "video-worker"))]
+                {
+                    let shown_mask = frame.mask_shared();
+                    self.mask = shown_mask.clone();
+                    if let Some(raster) = self.cpu.as_mut() {
+                        let applied = if self.mask_enabled { shown_mask } else { None };
+                        raster.set_mask(applied);
+                    }
+                }
+                #[cfg(feature = "video-worker")]
+                {
+                    self.clear_displayed_mask();
                 }
                 true
             }
@@ -2070,11 +2092,16 @@ pub(crate) mod bind {
     /// when the mask's wire form is refused, which leaves the just-committed
     /// frame unmasked. The caller releases its slot ticket on any return
     /// below 1, so a refusal never strands the outstanding allocation.
+    ///
+    /// The lead ruling after the remote half's review pass 1 keeps this
+    /// export out of the video build: no video worker reaches it, and this
+    /// plan says video frames carry no shutter or overlay mask.
     #[expect(
         clippy::too_many_arguments,
         reason = "a wasm-bindgen export takes the frame's identity as flat numbers, \
                   as commit_cached_frame does"
     )]
+    #[cfg(not(feature = "video-worker"))]
     #[wasm_bindgen(js_name = accept_presentation_mask)]
     pub fn accept_presentation_mask(
         ticket: u32,
@@ -4631,6 +4658,37 @@ mod tests {
         }
 
         #[test]
+        fn a_mask_extent_that_only_swaps_the_axes_refuses() {
+            // The plan's remote bullets name the mask's extent as the
+            // committed frame's own current extent, so the session compares
+            // columns and rows, never the pixel count alone: a 4 by 2 mask
+            // on a 2 by 4 frame carries the same pixel count and still
+            // refuses, because a transposed extent indexes different pixels.
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            with_budget(&mut session, 4096);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 4, &[40.0; 8]);
+            let swapped = PresentationMask::new(
+                4,
+                2,
+                Some(vec![0x03].into_boxed_slice()),
+                None,
+                MaskDisplay::PValue(0xFFFF),
+                None,
+            )
+            .unwrap_or_else(|_| unreachable!("the tiny mask builds"));
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&swapped)),
+                Err(SessionError::Mask),
+                "a same-pixel-count transposed extent is not the frame's extent"
+            );
+        }
+
+        #[test]
+        // The lead ruling after the remote half's review pass 1: the
+        // resident-show mask restore is compiled out of the video build,
+        // where no session ever holds a mask, so the test that drives it
+        // is out too.
+        #[cfg(not(feature = "video-worker"))]
         fn a_three_frame_masked_instance_steps_and_the_resident_return_draws_frame_zero_s_own_mask()
         {
             let keys: Vec<FrameKey> = (0..3).map(|instance| key(5, instance)).collect();
@@ -4669,6 +4727,53 @@ mod tests {
             assert_eq!(drawn_grey_bytes(&mut session), [128, 255, 128, 128]);
             scroll(&mut session, -1);
             assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+        }
+
+        #[test]
+        // The resident restore is compiled out of the video build, where no
+        // session ever holds a mask, so the test that drives it is out too.
+        #[cfg(not(feature = "video-worker"))]
+        fn an_accepted_mask_is_held_once_and_charged_once_across_the_restore() {
+            // F-247's review pass 1 ruling: the accepted mask is one
+            // allocation the session, the raster and the cache entry share
+            // by reference, and the cache charges that one holding. The
+            // charge after the accept is the samples plus exactly one mask,
+            // and a resident step away and back, whose restore takes the
+            // shared handle, moves the charge nowhere and draws the mask.
+            let keys: Vec<FrameKey> = (0..2).map(|instance| key(5, instance)).collect();
+            let (mut session, epoch) = cached_session(&keys);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            drain(&mut session);
+            let mask = overlay_mask(0);
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &mask_wire(&mask)),
+                Ok(1)
+            );
+            let charged = 16 + mask.heap_bytes() + size_of::<PresentationMask>();
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                charged,
+                "one mask holding is charged beside the samples"
+            );
+            // The restore through the shared handle: away to frame 1 and
+            // back. Frame 1's own samples stay cached beside frame 0, so
+            // the restore moves the charge nowhere and the mask draws.
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            drain(&mut session);
+            let with_frame_one = session.frame_cache_pressure().used;
+            assert_eq!(with_frame_one, charged + 16, "frame 1's samples alone");
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(
+                session.frame_cache_pressure().used,
+                with_frame_one,
+                "the restored entry charges the same one holding"
+            );
             assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
         }
 

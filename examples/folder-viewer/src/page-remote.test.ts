@@ -34,7 +34,7 @@ const LIFECYCLE = ["remoteWaveformView", "remoteLayoutWaveform", "remoteSendWave
   "remoteParsePresets", "remoteCatalogue", "remoteSyncPresets", "remoteChoosePreset", "remoteNormalizeWindow", "remoteWindowCandidate", "chooseRow", "typingTarget", "oneToOneView", "togglePlay", "remoteStageReply", "remoteStageRender", "remoteRenderStageReply", "remoteSelectFrame", "remoteStepFrame", "remoteScheduleBatch", "remoteFrameCurrent", "remoteRecoverIntent", "remoteShowFrame", "remoteShowReply",
   "remoteDecodeRefusal", "remoteFactsRelay", "remoteWindowFromFacts", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
   "remoteEndGesture", "remoteLostPointerCapture", "remoteVisibilityChanged", "remotePointerCurrent", "remotePointerPoint", "remoteZoomAt", "remotePointerDown", "remotePointerMove", "onPointerDown", "onPointerMove", "onPointerUp", "pointerMode", "setTool", "viewportAt", "pointReadout",
-  "remoteNextChoice", "remoteQueueBatch", "remoteFlushBatch", "remoteSettle", "remoteSettleReply", "showRemoteFrame", "fitView", "resetView", "zoomCentre",
+  "remoteNextChoice", "remoteQueueBatch", "remoteQueueMaskFlag", "remoteFlushBatch", "remoteSettle", "remoteSettleReply", "showRemoteFrame", "fitView", "resetView", "zoomCentre",
   "remoteReleaseDecodeAt", "remoteReleaseDecode", "remoteReleaseRenderAt", "remoteReleaseRender",
   "remoteShutdownOwner", "remotePairPoisoned", "remotePairDisposeAll", "remoteDecodeReply",
   "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey",
@@ -313,7 +313,7 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   runInContext(scaleSizes.getText(parsed), context);
   for (const node of parsed.statements) {
     if (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name)
-      && ["DRAW", "NAV", "TOOLS", "PROFILES"].includes(d.name.text))) runInContext(node.getText(parsed), context);
+      && ["DRAW", "NAV", "TOOLS", "PROFILES", "remoteMaskPending"].includes(d.name.text))) runInContext(node.getText(parsed), context);
   }
   for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped", ...names])) {
     const text = functions.get(name);
@@ -1540,6 +1540,25 @@ describe("the remote frame's presentation notice", () => {
     expect(run.h.state.textContent).toBe(SHOWN);
   });
 
+  it("names the reader's unnamed refusal with its own token and sentence", async () => {
+    // Review pass 1, S4. Code 8 is the reader's refusal with a reason the
+    // vocabulary does not name, its own token, never the session's refused
+    // wire token.
+    const run = await published({ fixtureFacts: { presentation: "refused-reader" } });
+    expect(domOf(run.vp).corners.br.textContent)
+      .toBe("The overlay and shutter could not be read: reader.");
+  });
+
+  it("names a stale mask accept with its own sentence", async () => {
+    // Review pass 1, S4. A stale accept is not a mask refusal, so it names
+    // its own token and its own sentence.
+    const run = await published({ fixtureFacts: { presentation: "stale-mask" } });
+    expect(domOf(run.vp).corners.br.textContent)
+      .toBe("The frame changed before its mask was accepted.");
+    expect(domOf(run.vp).corners.br.hidden).toBe(false);
+    expect(run.h.state.textContent).toBe(SHOWN);
+  });
+
   it("shows no notice when the facts carry no token at all", async () => {
     const run = await published({});
     expect(domOf(run.vp).corners.br.textContent).toBe("");
@@ -1768,6 +1787,75 @@ function click(run: Pick<Awaited<ReturnType<typeof published>>, "h">, id: string
   const document = run.h.context.document as { getElementById(id: string): FakeNode };
   document.getElementById(id).click();
 }
+
+// Review pass 1, D3. The overlay toggle's queued batch must keep the
+// owner's remote window, must not be dropped during a frame step, and must
+// not overwrite a pending camera replay.
+describe("the overlay toggle's queued batch", () => {
+  it("keeps the owner's remote window through the toggle's flush", async () => {
+    const run = await published({});
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
+    expect(owner.remoteWindow).toEqual({ center: 40, width: 400, fn: "linear" });
+    run.h.context.showPresentationMask = true;
+    click(run, "toggle-overlays");
+    for (const callback of run.h.raf.splice(0)) callback();
+    // The toggle batch is not a full replay, so its flush must write the
+    // window the drag would use, never a null that a later W/L drag
+    // refuses.
+    expect(owner.remoteWindow).toEqual({ center: 40, width: 400, fn: "linear" });
+  });
+
+  it("rides the frame step's own replay instead of being dropped", async () => {
+    const run = await published({ fixtureFrames: 3 });
+    run.h.context.showPresentationMask = true;
+    // A frame step is mid flight: the selection is queued, not yet ACKed.
+    run.h.call("remoteSelectFrame", run.vp, 1);
+    const during = run.pair.render.messages.length;
+    click(run, "toggle-overlays");
+    // A press during a frame step queues nothing of its own.
+    expect(run.pair.render.messages.length).toBe(during);
+    for (const callback of run.h.raf.splice(0)) callback();
+    const selection = lastRemoteMessage(run.pair.render, "commands");
+    expect(selection.mask).toBeUndefined();
+    run.pair.render.deliver({ kind: "status", id: selection.id, ok: true, generation: 7, intent: 5 });
+    const show = lastRemoteMessage(run.pair.render, "show");
+    run.pair.render.deliver({ kind: "status", id: show.id, ok: true, resident: false,
+      frame: 1, intent: 6, generation: 7 });
+    run.pair.render.deliver({ kind: "facts", id: show.id, frame: 1, generation: 7, intent: 6,
+      facts: { ...FACTS, frames: 3 }, via: "decode" });
+    for (const callback of run.h.raf.splice(0)) callback();
+    const replay = lastRemoteMessage(run.pair.render, "commands");
+    expect(replay.frame).toBe(1);
+    expect((replay.buffer as ArrayBuffer).byteLength).toBeGreaterThan(0);
+    // The pressed flag reaches the worker on the step's own replay, so the
+    // page and the session never disagree.
+    expect(replay.mask).toBe(0);
+  });
+
+  it("folds the flag into a pending camera replay instead of replacing it", async () => {
+    const run = await published({});
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
+    run.h.context.showPresentationMask = true;
+    run.h.call("remoteViewAction", run.vp, "rotate");
+    const replay = run.pair.batch as Record<string, unknown> | null;
+    expect(replay).not.toBeNull();
+    const replayWindow = replay!.remoteWindow;
+    click(run, "toggle-overlays");
+    // The same batch object survives, now carrying the flag beside its
+    // camera commands.
+    expect(run.pair.batch).toBe(replay);
+    expect(replay!.mask).toBe(0);
+    const before = run.pair.render.messages.length;
+    for (const callback of run.h.raf.splice(0)) callback();
+    const posted = run.pair.render.messages.slice(before)
+      .filter((m) => (m as Record<string, unknown>).kind === "commands") as Array<Record<string, unknown>>;
+    expect(posted).toHaveLength(1);
+    expect(posted[0]!.mask).toBe(0);
+    expect(((posted[0] as Record<string, unknown>).buffer as ArrayBuffer).byteLength)
+      .toBeGreaterThan(0);
+    expect(owner.remoteWindow).toEqual(replayWindow);
+  });
+});
 
 describe("desired native camera toolbar replay", () => {
   it("preserves the last Fit angle during actual toolbar/key redraw and batches five events once", async () => {

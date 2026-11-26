@@ -54,8 +54,11 @@ const SLOT_PTR = 1024;
 const SAMPLE_PTR = 4096;
 const FACTS_PTR = 8192;
 const ASPECT_PTR = 12288;
-// F-247. The mask wire's fixture address, inside the 64 KiB test memory.
-const MASK_PTR = 16384;
+// F-247. The mask wire's fixture address, inside the 64 KiB test memory
+// and clear of the panic record's 528 bytes at PANIC_PTR, so a masked
+// decode fixture never overwrites the panic record region (review pass 1,
+// N2).
+const MASK_PTR = 32768;
 const ASPECT = { rowStep: 2, columnStep: 1, source: 2, status: 0, sourceFrame: 0, duplicates: 1 };
 const PANIC_PTR = 16384;
 const MEMORY_BYTES = 65536;
@@ -556,12 +559,14 @@ describe("the decode worker's staged decode path", () => {
     const absentReply = await waitReply(2, "facts");
     expect((absentReply.facts as { presentation: string }).presentation).toBe("absent-value");
 
-    // Code 8 is a reader refusal the known tokens do not name.
+    // Code 8 is a reader refusal the known tokens do not name, its own
+    // `refused-reader` token (review pass 1, S4), never the session's
+    // refused-wire token.
     const refused = makeGlue({ factsRecord: factsRecordBytes({ reserved: 8 }) });
     const refusedRealm = await bootStaged(refused);
     send(refusedRealm.realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
     const refusedReply = await waitReply(2, "facts");
-    expect((refusedReply.facts as { presentation: string }).presentation).toBe("refused-mask");
+    expect((refusedReply.facts as { presentation: string }).presentation).toBe("refused-reader");
   });
 
   it("sends the exact section 24 frame message on the port and no buffer to the page", async () => {

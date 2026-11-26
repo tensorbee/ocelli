@@ -320,7 +320,8 @@ async function assertWorkerSourceAllowlists() {
   }
 }
 
-async function freePort() {  const server = createServer();
+async function freePort() {
+  const server = createServer();
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
   const port = server.address().port;
   await new Promise((resolve) => server.close(resolve));
@@ -707,6 +708,35 @@ async function main() {
     assert.deepEqual(await remotePixels(page), [255, 64, 128, 255],
       "the valid retry decodes the frame's own mask");
     assert.equal(await corner(), "", "the retried mask shows no notice");
+    // The lead ruling on AC15's browser retry: the retried frame's settled
+    // draw is observed too. The overlay toggle drives two settled
+    // publishes of the retried frame 0: off draws the chain bytes
+    // unmasked, on re-applies the retried mask, so the settled draw, not
+    // only the first publish, carries the frame's own mask.
+    await page.click("#toggle-overlays");
+    await page.waitForFunction(() => {
+      const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width; copy.height = canvas.height;
+      const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+      const side = Math.min(canvas.width, canvas.height);
+      const left = (canvas.width - side) / 2, top = (canvas.height - side) / 2;
+      return ctx.getImageData(Math.floor(left + side * 0.25), Math.floor(top + side * 0.25), 1, 1).data[0] === 0;
+    }, undefined, { timeout: 30000 });
+    assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
+      "the retried frame draws unmasked with the overlay toggle off");
+    await page.click("#toggle-overlays");
+    await page.waitForFunction(() => {
+      const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width; copy.height = canvas.height;
+      const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+      const side = Math.min(canvas.width, canvas.height);
+      const left = (canvas.width - side) / 2, top = (canvas.height - side) / 2;
+      return ctx.getImageData(Math.floor(left + side * 0.25), Math.floor(top + side * 0.25), 1, 1).data[0] === 255;
+    }, undefined, { timeout: 30000 });
+    assert.deepEqual(await remotePixels(page), [255, 64, 128, 255],
+      "the retried frame's settled draw re-applies its own mask");
 
     // AC15. An omitted mask buffer on a new frame message leaves the new
     // frame unmasked: the re-display restages again and decodes frame 0,

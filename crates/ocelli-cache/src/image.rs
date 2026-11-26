@@ -33,6 +33,7 @@
 //! in [`ShapeRejection`], because section 20's rule is that a caller's
 //! buffer is not thrown away.
 
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use bytemuck::{Pod, Zeroable};
@@ -409,7 +410,10 @@ pub struct CommittedFrame {
     columns: u32,
     rows: u32,
     samples: Vec<Stored>,
-    mask: Option<PresentationMask>,
+    /// The mask held by reference count: the one accepted mask the session
+    /// and the raster also hold, F-247's review pass 1 ruling. The charge
+    /// below is that one holding.
+    mask: Option<Rc<PresentationMask>>,
 }
 
 impl CommittedFrame {
@@ -448,15 +452,24 @@ impl CommittedFrame {
     /// The session calls this on the owned value it removed from the cache,
     /// so the private sample vector is preserved and the entry reinserts
     /// under the same key. The mask's extent is the caller's to validate
-    /// against the committed frame before the call.
-    pub fn set_mask(&mut self, mask: Option<PresentationMask>) {
+    /// against the committed frame before the call. The handle is the one
+    /// accepted mask's own, shared by reference with the session and the
+    /// raster, F-247's review pass 1 ruling.
+    pub fn set_mask(&mut self, mask: Option<Rc<PresentationMask>>) {
         self.mask = mask;
     }
 
     /// The frame's presentation mask, or `None` when it draws unmasked.
     #[must_use]
-    pub const fn mask(&self) -> Option<&PresentationMask> {
-        self.mask.as_ref()
+    pub fn mask(&self) -> Option<&PresentationMask> {
+        self.mask.as_deref()
+    }
+
+    /// The frame's mask by its shared handle, the cheap reference-count
+    /// bump the session's resident restore takes, F-247.
+    #[must_use]
+    pub fn mask_shared(&self) -> Option<Rc<PresentationMask>> {
+        self.mask.clone()
     }
 }
 
@@ -465,13 +478,16 @@ impl Budgeted for CommittedFrame {
     /// the attached mask's own charge, F-247: the bit-plane capacities
     /// `PresentationMask::heap_bytes` counts, plus the mask descriptor's
     /// actual size, the extent and the two display slots the wire carries.
+    /// The mask is one holding shared by reference across the session, the
+    /// raster and this entry, so the charge is that one holding's own bytes
+    /// and never a per-handle copy, F-247's review pass 1 ruling.
     ///
     /// The products saturate at `usize::MAX`, so a sample count no buffer
     /// could hold is a value rather than a panic.
     fn bytes(&self) -> usize {
         let mask = self
             .mask
-            .as_ref()
+            .as_deref()
             .map_or(0, |mask| mask.heap_bytes() + size_of::<PresentationMask>());
         self.samples
             .len()

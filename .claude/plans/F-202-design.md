@@ -1217,7 +1217,14 @@ unaligned access.
 68  u32 parse_count   bounded parses run for this staged instance,
                         1 from the stage-time parse; a higher number
                         after a frame step is a re-parse
-72  u32 reserved      zero
+72  u32 reserved      F-247's closed presentation notice code, 0 when
+                         nothing is wrong, which keeps F-202's original
+                         zero rule as the no-notice code (amended by the
+                         F-247 lead ruling of 2026-11-25: the reserved
+                         word carries one closed code of the shutter-state
+                         notice the page's sentences consume, not the
+                         overlay bit count and shutter state, and the
+                         record's length is unchanged)
 ```
 
 The window fields carry the frame's own window: its position-paired slot

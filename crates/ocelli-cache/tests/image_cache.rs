@@ -29,11 +29,13 @@ fn sample_bytes(samples: &[Stored]) -> Vec<u8> {
     out
 }
 use ocelli_pixel::{
-    ImageDimensions, ImageOrientationPatient, ImagePlane, ImagePositionPatient,
-    PhotometricInterpretation, PixelError, PixelRepresentation, PixelSpacing, SampleLayout,
-    StoredBits, StoredPixelDescription,
+    ImageDimensions, ImageOrientationPatient, ImagePlane, ImagePositionPatient, MaskDisplay,
+    PhotometricInterpretation, PixelError, PixelRepresentation, PixelSpacing, PresentationMask,
+    SampleLayout, StoredBits, StoredPixelDescription,
 };
 use proptest::prelude::*;
+use std::mem::size_of;
+use std::rc::Rc;
 
 /// Why a fixture frame or its attributes were refused, named for the failure
 /// output.
@@ -953,6 +955,37 @@ fn a_committed_frame_counts_its_samples_at_four_bytes() {
     assert_eq!(mono.samples().len(), 512 * 512);
     let rgb = CommittedFrame::new(4, 4, vec![Stored(0.0); 48]);
     assert_eq!(rgb.bytes(), 192);
+}
+
+#[test]
+fn a_committed_frame_holds_one_mask_by_reference_and_charges_it_once() {
+    // F-247's review pass 1 ruling: an accepted mask is held once, shared
+    // by reference across the session, the raster and the cache entry, and
+    // the cache charges that one holding. `set_mask` stores the caller's
+    // own handle, so the entry's mask is pointer-equal to it, and `bytes`
+    // charges the pointed-to mask's heap planes and descriptor exactly
+    // once, whatever the number of handles.
+    let mask = Rc::new(
+        PresentationMask::new(
+            2,
+            2,
+            Some(vec![0x01].into_boxed_slice()),
+            None,
+            MaskDisplay::PValue(0xFFFF),
+            None,
+        )
+        .unwrap_or_else(|_| unreachable!("a four pixel mask builds")),
+    );
+    let mut frame = CommittedFrame::new(2, 2, vec![Stored(40.0); 4]);
+    frame.set_mask(Some(mask.clone()));
+    assert!(
+        frame
+            .mask_shared()
+            .is_some_and(|held| Rc::ptr_eq(&held, &mask)),
+        "the entry holds the caller's own handle, not a copy"
+    );
+    let expected = 4 * size_of::<Stored>() + mask.heap_bytes() + size_of::<PresentationMask>();
+    assert_eq!(frame.bytes(), expected, "the one holding is charged once");
 }
 
 #[test]

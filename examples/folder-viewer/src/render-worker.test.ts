@@ -213,6 +213,12 @@ interface GlueConfig {
    * undefined to let the call succeed. Runs after `failPublishAt`. */
   failPublishWhen?: (publishCalls: number) => string | undefined;
   setterError?: string;
+  /** The code the mock `accept_presentation_mask` returns. The default is
+   * 1, accepted or applied. */
+  maskCode?: number;
+  /** A message the mock `accept_presentation_mask` throws before answering,
+   * the allocation-refusal and trap path. */
+  maskThrow?: string;
 }
 
 interface GlueFixture {
@@ -225,6 +231,15 @@ interface GlueFixture {
   backing: ArrayBuffer;
   inits: () => number;
   selected: () => number;
+  /** Every `accept_presentation_mask` call's own arguments, in order. */
+  maskAccepts: Array<{
+    ticket: number;
+    len: number;
+    enable: boolean;
+    index: number;
+    epoch: number;
+    content: bigint;
+  }>;
 }
 
 /** The 76-byte facts record is the decode worker's input, not this file's:
@@ -298,6 +313,7 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
   const frameCalls: unknown[][] = [];
   const residencies: string[] = [];
   const stackKeySnapshots: Uint8Array[] = [];
+  const maskAccepts: GlueFixture["maskAccepts"] = [];
   let inits = 0;
   let nextTicket = 0;
   let selected = 0;
@@ -516,6 +532,24 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
       }
       return undefined;
     },
+    // F-247's review pass 1: the ticketed mask accept, recorded whole so a
+    // test reads the enable flag and the identity the worker sent.
+    accept_presentation_mask: (
+      ticket: number,
+      len: number,
+      enable: boolean,
+      index: number,
+      epoch: number,
+      content: bigint,
+    ) => {
+      calls.push(`accept_presentation_mask:${ticket}:${len}:${enable}:${index}:${epoch}:${content}`);
+      maskAccepts.push({ ticket, len, enable, index, epoch, content });
+      trapIf("accept_presentation_mask");
+      if (config.maskThrow !== undefined) {
+        throw new Error(config.maskThrow);
+      }
+      return config.maskCode ?? 1;
+    },
   };
   if (config.withProbeTrigger === true) {
     glue.panic_probe_trigger = () => {
@@ -535,6 +569,7 @@ function makeGlue(config: GlueConfig = {}): GlueFixture {
     backing,
     inits: () => inits,
     selected: () => selected,
+    maskAccepts,
   };
 }
 
@@ -3234,5 +3269,142 @@ describe("the render worker's interpolation trial", () => {
     expect(await waitReply(6, "status")).toMatchObject({ ok: true, staged: false });
     expect(fixture.calls.lastIndexOf("setCpuInterpolation:0"))
       .toBeGreaterThan(fixture.calls.lastIndexOf("setCpuInterpolation:1"));
+  });
+});
+
+/**
+ * F-247's remote half, review pass 1. The commands envelope's `mask` field,
+ * the fresh frame accept's enable flag and the refused-accept notices, at
+ * the worker's own protocol level. The glue's `accept_presentation_mask`
+ * records every call, so the flag-only form, the fresh frame's enable
+ * value and the notice tokens are read from the mock's own records, never
+ * from the worker's internals.
+ */
+describe("the render worker's presentation mask flag", () => {
+  /** A 46-byte mask wire: the 44-byte header, columns 4, rows 1, flags 1,
+   * then the two-byte plane. Nothing decodes it at this level. */
+  function maskWire(): ArrayBuffer {
+    const buffer = new ArrayBuffer(46);
+    const view = new DataView(buffer);
+    view.setUint32(0, 4, true);
+    view.setUint32(4, 1, true);
+    view.setUint32(8, 1, true);
+    return buffer;
+  }
+
+  /** A port frame message carrying the mask buffer, the decode worker's
+   * masked shape. */
+  function maskedFrameMessage(frame: number): Record<string, unknown> {
+    return { ...frameMessage(frame), mask: maskWire() };
+  }
+
+  /** Publish `frame` through the decode route with its own mask buffer. */
+  async function deliverMaskedFrame(
+    realm: WorkerRealm,
+    port: PortStub,
+    showId: number,
+    frame: number,
+    generation: number,
+  ): Promise<Record<string, unknown>> {
+    const intent = await showMiss(realm, showId, frame, generation);
+    sendPort(port, maskedFrameMessage(frame));
+    sendPort(port, factsMessage(2 * intent + 1, frame));
+    return waitFacts(showId, "decode");
+  }
+
+  it("applies a mask-only batch on the current publication", async () => {
+    const fixture = makeGlue();
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverMaskedFrame(realm, port, 2, 0, generation);
+    send(realm, { kind: "commands", id: 3, generation, intent: relay.intent, frame: 0,
+      buffer: packedBuffer(), mask: 0 });
+    expect(await waitReply(3, "status")).toMatchObject({ ok: true });
+    // The flag-only form: ticket 0, no bytes, the frame the publication
+    // shows, enable false. The first record is frame 0's own commit accept.
+    expect(fixture.maskAccepts).toEqual([
+      { ticket: expect.any(Number), len: 46, enable: true, index: 0, epoch: EPOCH, content: CONTENT },
+      { ticket: 0, len: 0, enable: false, index: 0, epoch: EPOCH, content: CONTENT },
+    ]);
+  });
+
+  it("refuses a mask flag that names no frame", async () => {
+    const fixture = makeGlue();
+    const { realm, port, generation, intent } = await bootReady(fixture);
+    await deliverMaskedFrame(realm, port, 2, 0, generation);
+    send(realm, { kind: "commands", id: 3, generation, intent, buffer: packedBuffer(), mask: 1 });
+    expect(await waitRefusal("InvalidValue", 3)).toBeDefined();
+    // The frame's own commit accept ran, but the frame-less batch answered
+    // no flag-only accept.
+    expect(fixture.maskAccepts.every((call) => call.ticket !== 0)).toBe(true);
+  });
+
+  it("flips the flag first and then publishes the interpolation trial once", async () => {
+    const fixture = makeGlue();
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverMaskedFrame(realm, port, 2, 0, generation);
+    send(realm, { kind: "commands", id: 3, generation, intent: relay.intent, frame: 0,
+      buffer: packedBuffer(), mask: 0, interpolation: 1, interpolationGeneration: 7 });
+    expect(await waitReply(3, "status")).toMatchObject({ ok: true });
+    // The mask flag applies before the trial's setter and its one publish,
+    // so the published draw carries the new mask state.
+    const acceptAt = fixture.calls.findIndex((call) => call.startsWith("accept_presentation_mask"));
+    const setterAt = fixture.calls.indexOf("setCpuInterpolation:1");
+    const publishAt = fixture.calls.findIndex((call) => call.startsWith("publishCpu"));
+    expect(acceptAt).toBeGreaterThanOrEqual(0);
+    expect(setterAt).toBeGreaterThan(acceptAt);
+    expect(publishAt).toBeGreaterThan(setterAt);
+    expect(fixture.calls.filter((call) => call.startsWith("publishCpu")).length).toBe(1);
+  });
+
+  it("keeps a fresh frame's accept off after the toggle turned the flag off", async () => {
+    // The review's D2: the flag-only accept on frame 0 turns the flag off,
+    // then a fresh frame 1 commits. Its own mask must be accepted with
+    // enable false, so the non-resident frame does not redraw the mask the
+    // toggle turned off.
+    const fixture = makeGlue();
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverMaskedFrame(realm, port, 2, 0, generation);
+    send(realm, { kind: "commands", id: 3, generation, intent: relay.intent, frame: 0,
+      buffer: packedBuffer(), mask: 0 });
+    expect(await waitReply(3, "status")).toMatchObject({ ok: true });
+    await deliverMaskedFrame(realm, port, 4, 1, generation);
+    const fresh = fixture.maskAccepts.filter((call) => call.ticket !== 0);
+    expect(fresh.length).toBe(2);
+    // The fresh frame's mask carries the toggled-off flag, so the
+    // non-resident frame does not redraw the mask the toggle turned off.
+    expect(fresh.at(-1)).toMatchObject({ enable: false, index: 1 });
+  });
+
+  it("rewrites a refused wire accept to refused-mask on the relayed facts", async () => {
+    const fixture = makeGlue({ maskCode: 2 });
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverMaskedFrame(realm, port, 2, 0, generation);
+    expect((relay.facts as Record<string, unknown>).presentation).toBe("refused-mask");
+  });
+
+  it("names a stale accept on the relayed facts, its own token", async () => {
+    const fixture = makeGlue({ maskCode: 0 });
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverMaskedFrame(realm, port, 2, 0, generation);
+    // The review's S4: a stale accept is not a mask refusal, so it names
+    // its own token and the page gives it its own sentence.
+    expect((relay.facts as Record<string, unknown>).presentation).toBe("stale-mask");
+  });
+
+  it("draws the committed frame unmasked when the accept throws, and names the refusal", async () => {
+    // The review's S6: a throw from the accept after the frame commit must
+    // not fail the frame. The facts relay names the refusal, the
+    // publication proceeds, and the slot is released.
+    const fixture = makeGlue({ maskThrow: "allocation refused" });
+    const { realm, port, generation } = await bootReady(fixture);
+    const relay = await deliverMaskedFrame(realm, port, 2, 0, generation);
+    expect((relay.facts as Record<string, unknown>).presentation).toBe("refused-mask");
+    // The frame still published: the armed presentation transaction, then
+    // the settle, answer for it as any committed frame's would.
+    await armFrame(realm, relay, 3, 0);
+    send(realm, { kind: "settle", id: 4, frame: 0, intent: relay.intent });
+    expect(await waitReply(4, "status")).toMatchObject({ ok: true, published: 0 });
+    // The slot the failed accept allocated is released, never stranded.
+    expect(fixture.calls.some((call) => call.startsWith("release_bulk:"))).toBe(true);
   });
 });

@@ -270,6 +270,38 @@ fn decoded_remote(file: &[u8]) -> StagedDecode {
     decoded_remote_of(file, 600)
 }
 
+/// The review pass 1 ruling behind D5: the mask wire is reserved only when
+/// a masked frame is decoded, so an unmasked instance retains no mask
+/// buffer, at stage or at decode. The write address answers 0, the length
+/// 0 and the slice empty through both, where the pre-sized wire used to
+/// answer a real address from the stage-time reservation alone.
+#[test]
+fn an_unmasked_instance_allocates_no_mask_wire() {
+    let body = multipart(&padded_instance());
+    let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+    let mut route = StagedDecode::new();
+    let address = route.alloc(len);
+    assert_ne!(address, 0, "admit a small synthetic body before any write");
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted slot"))
+        .copy_from_slice(&body);
+    assert_eq!(
+        route.stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE),
+        Ok(1)
+    );
+    // At stage time, before any decode, no mask wire exists.
+    assert_eq!(route.mask_ptr(), 0, "an unmasked stage reserves no wire");
+    assert_eq!(route.mask_len(), 0);
+    assert!(route.mask().is_empty());
+    // And the first unmasked decode reserves nothing either.
+    assert_eq!(route.decode_staged(0, STUDY, SERIES, INSTANCE), Ok(600));
+    assert_eq!(route.mask_ptr(), 0, "an unmasked decode reserves no wire");
+    assert_eq!(route.mask_len(), 0);
+    assert!(route.mask().is_empty());
+}
+
 /// Both routes refuse only the image's own automatic window when the
 /// padding attributes cannot be read, PS3.3 C.7.5.1.1.2. The local route
 /// refuses with its window error and keeps the frame, F-227's padding
@@ -595,12 +627,14 @@ fn us_in(group: u16, element: u16, value: u16) -> Vec<u8> {
 /// One synthetic masked instance, PS3.3 C.9.2 and C.11.2.1.2. A 4 by 4
 /// MONOCHROME2 frame of stored 40 everywhere, rescale 1 and 0, window centre
 /// 40, width 400, LINEAR, so every pixel draws 128, and overlay group `6000`
-/// rows 2, columns 2, origin `1\1`, Overlay Data OB bytes 0x01,0x00 (one
-/// meaningful byte plus the even-length pad), so overlay pixel (1,1) is set,
-/// which maps to image (1,1) by `image = overlay + origin - 1`, the frame's
-/// first pixel in row-major order. The mask
-/// changes exactly one drawn byte, image pixel (1,1), from 128 to the
-/// viewer's chosen overlay maximum 255. It contains no patient attributes.
+/// rows 2, columns 2, origin `1\1`, Overlay Data OB bytes 0x02,0x00 (one
+/// meaningful byte plus the even-length pad), so overlay pixel (1,2) is set,
+/// which maps to image (1,2) by `image = overlay + origin - 1`, the frame's
+/// row-major index 1. The bit sits off the diagonal and off index 0, so a
+/// route that indexed its mask transposed or column-major would draw its
+/// 255 at index 4 instead of 1 and go red. The mask changes exactly one
+/// drawn byte, image pixel (1,2), from 128 to the viewer's chosen overlay
+/// maximum 255. It contains no patient attributes.
 fn masked_instance() -> Vec<u8> {
     let meta = [
         el(2, 1, "OB", vec![0, 1]),
@@ -649,7 +683,7 @@ fn masked_instance() -> Vec<u8> {
             el(0x6000, 0x0050, "SS", origin),
             us_in(0x6000, 0x0100, 1),
             us_in(0x6000, 0x0102, 0),
-            el(0x6000, 0x3000, "OB", vec![0x01, 0x00]),
+            el(0x6000, 0x3000, "OB", vec![0x02, 0x00]),
             el(0x7fe0, 0x10, "OB", vec![40_u8; 16]),
         ]
         .concat(),
@@ -809,11 +843,13 @@ fn committed_masked_grey_bytes(mask_wire: &[u8], samples: &[u8]) -> Vec<u8> {
 /// way, pinned to the Grey colormap. The local preview's grey bytes and the
 /// remote raster's output at the same source positions agree, at device
 /// extent equal to source extent. The remote half runs the decode route's
-/// own mask wire, built from the kept parse by the same reader and builder
-/// the local route calls, through the session's real accept and the real
-/// committed draw, so a mask applied in one route only, or a drifted second
-/// copy of the decision, is red. The mask changes the compared byte at image
-/// pixel (1,1), so a route that drops the mask draws 128 there and fails.
+/// own mask wire, built from the kept parse by the shared builder both
+/// routes call, through the session's real accept and the real committed
+/// draw, so a mask applied in one route only, or a drifted second copy of
+/// the decision, is red. The mask changes the compared byte at image pixel
+/// (1,2), row-major index 1, off the diagonal and off index 0, so a route
+/// that drops the mask draws 128 there and a route that indexes its mask
+/// transposed or column-major draws its 255 somewhere else and fails.
 #[test]
 fn the_two_routes_draw_one_masked_frames_grey_bytes() {
     let file = masked_instance();
@@ -825,12 +861,13 @@ fn the_two_routes_draw_one_masked_frames_grey_bytes() {
     assert_eq!(preview.window_function, "LINEAR");
     assert!(!preview.inverted, "MONOCHROME2 not inverted");
     // The hand bytes: stored 40 everywhere draws 128, and the overlay's
-    // image pixel (1,1), one-based, is the frame's row-major index 0, which
+    // image pixel (1,2), one-based, is the frame's row-major index 1, which
     // draws the chosen overlay maximum 255. Every other byte is the chain's
-    // own 128.
+    // own 128. The set bit sits off the diagonal and off index 0, so a
+    // transposed or column-major mask index cannot agree with it.
     let mut hand = vec![128_u8; 16];
     *hand
-        .first_mut()
+        .get_mut(1)
         .unwrap_or_else(|| unreachable!("sixteen bytes")) = 255;
     assert_eq!(preview.grey, hand, "the local route draws the masked bytes");
 
@@ -842,7 +879,7 @@ fn the_two_routes_draw_one_masked_frames_grey_bytes() {
     assert_eq!(u32_at(facts, 72), 0, "the mask applied with no notice");
     // The decode route's own wire: a 44-byte header, columns 4, rows 4,
     // flags bit 0 only, then the one overlay plane of ceil(16/8) = 2 bytes
-    // with image pixel (1,1), bit 0 of the first byte, set.
+    // with image pixel (1,2), bit 1 of the first byte, set.
     let wire = route.mask();
     assert_eq!(wire.len(), 46, "44-byte header plus the two-byte plane");
     assert_eq!(u32_at(wire, 0), 4, "columns");
@@ -850,8 +887,8 @@ fn the_two_routes_draw_one_masked_frames_grey_bytes() {
     assert_eq!(u32_at(wire, 8), 1, "overlay present, shutter absent");
     assert_eq!(
         wire.get(44),
-        Some(&0x01),
-        "overlay pixel (1,1) is bit 0 of byte 0"
+        Some(&0x02),
+        "overlay pixel (1,2) is bit 1 of byte 0"
     );
     assert_eq!(wire.get(45), Some(&0), "the plane's pad byte");
     assert_eq!(route.samples().len(), 64, "sixteen f32 modality values");

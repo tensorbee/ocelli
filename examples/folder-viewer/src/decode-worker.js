@@ -206,8 +206,11 @@ const OFFSET_RESERVED = 72;
  * vocabulary remote.rs writes to the reserved u32, mapped to the token
  * string the facts object carries. The first two are the local route's
  * `X-Ocelli-Shutter` tokens for the same outcomes, and each refusal is
- * `refused-` plus the reader reason's stable token. The page's notice
- * sentences consume only the names that are problems. */
+ * `refused-` plus the reader reason's stable token. Code 8 is the reader's
+ * refusal with a reason this vocabulary does not name yet, its own
+ * `refused-reader` token (review pass 1, S4), so the page never reads it
+ * as the session's wire refusal. The page's notice sentences consume only
+ * the names that are problems. */
 const PRESENTATION_TOKENS = [
   "none",
   "absent-value",
@@ -217,7 +220,7 @@ const PRESENTATION_TOKENS = [
   "refused-bits-allocated",
   "refused-polygon",
   "refused-shutter",
-  "refused-mask",
+  "refused-reader",
   "refused-mask-extent",
 ];
 
