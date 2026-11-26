@@ -1900,3 +1900,29 @@ this story, and its rotation stays centred at the volume centre.
   automatic-window pool exactly as the local and remote routes feed theirs,
   through the remote route's padding reader shared with the volume module,
   so a padded series windows identically in MPR and in its stack view.
+
+## Lead rulings after slice C2b review pass 2, 2026-11-26
+
+- **S3, the sample set.** The MPR automatic window and the stack route's
+  automatic window sample the same slices, so the two windows are equal by
+  construction rather than by a fixture that avoids the question. The page
+  orders a series by Instance Number, then file name, then frame, and that
+  order is the stack order. Each slice staged into the volume route carries
+  its position in that stack order, and the volume route chooses its sample
+  slices with the stack route's own selection rule over those positions, not
+  over its spatial order along the slice normal. The selection rule exists
+  once: the volume route calls the function the stack route uses, moved to a
+  crate both reach if it is not already in one. The page half of carrying the
+  position is slice D's, and this slice takes it as a staging argument. The
+  test is a series of more than 16 slices whose stack order is the reverse
+  of its spatial order, where the two routes' sample sets and windows are
+  asserted equal, and a second series whose stack order is a non-monotonic
+  permutation of the spatial order.
+- **D1 and D2, the GPU rows.** Rows register as stored textures, the recovery
+  rebinds through `rebind_stored`, and a surface is configured before it is
+  bound on every path that binds one, including a GPU cell that has no
+  plane yet. Follow each call's documented contract in `ocelli-render`
+  rather than the order the tests happen to exercise.
+- **S1, the presented event.** A presented event is pushed only when the
+  tick reports that a frame was drawn. A lost device or an undrawn tick
+  pushes nothing, or pushes the refusal the tick returned.
