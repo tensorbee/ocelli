@@ -1881,3 +1881,22 @@ this story, and its rotation stays centred at the volume centre.
   runs after the new volume decodes, so the worker's peak can reach about
   twice `VOLUME_RESIDENCY_BYTES` during one construct. The constant's doc
   says so, and no sentence claims a peak equal to the budget.
+
+## Lead rulings after slice C2b review pass 1, 2026-11-26
+
+- **The volume surface gains four exports.** `volume_facts(viewport)` copies
+  the plane's facts reply out as a fixed record, the message contract's
+  `facts` reply in the export list's shape. `attachVolumeCanvas`,
+  `resizeVolumeCanvas` and `volumeRecover` are the wasm32 submodule's canvas
+  bind, resize and recovery entry points. `VOLUME_EXPORTS` declares all four.
+- **A probe refusal lands no ring event but is named in its reply.** A
+  pointer's batched moves would flood the 256-event ring, so a refused probe
+  does not put an event on it. It answers in the probe's own record instead,
+  carrying the refusal's code, its name and the residency id, so the page
+  can tell an absent sample from a stale residency. The plan's sentence that
+  every refusal lands a ring event reads "every refusal except a probe's".
+- **The volume route's automatic window reads the padding range.** Pixel
+  Padding Value and Pixel Padding Range Limit, PS3.3 C.7.5.1.1.2, feed the
+  automatic-window pool exactly as the local and remote routes feed theirs,
+  through the remote route's padding reader shared with the volume module,
+  so a padded series windows identically in MPR and in its stack view.
