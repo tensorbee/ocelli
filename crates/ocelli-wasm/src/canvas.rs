@@ -10,8 +10,9 @@ use std::cell::RefCell;
 use js_sys::Reflect;
 use js_sys::Uint8ClampedArray;
 use ocelli_render::{
-    BlendMode, GpuContext, Pass, RasterResult, RenderGraph, ResolvedAdapter, StackPass,
-    StoredRoute, TierRequest, ViewportId, VoiParams, device_extent, resolve, resolve_adapter,
+    BlendMode, DeviceState, GpuContext, Pass, RasterResult, RenderGraph, ResolvedAdapter,
+    StackPass, StoredRoute, TierRequest, ViewportId, VoiParams, device_extent, resolve,
+    resolve_adapter,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -156,6 +157,106 @@ fn row_index(viewport: u32) -> Result<usize, String> {
     } else {
         Ok(index)
     }
+}
+
+// F-203 slice C2b. The volume module's plane draw and recovery driver read
+// the private table through these accessors and nothing else. They
+// compile only beside the volume module, so the render module gains no
+// unused surface and the canvas table stays private to its own worker.
+
+/// The device state the volume worker's recovery decision reads, AC22. A
+/// table with no device is live, because a device that was never opened
+/// has lost nothing.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_device_state() -> DeviceState {
+    TABLE.with(|table| {
+        table
+            .try_borrow()
+            .ok()
+            .and_then(|table| table.context.as_ref().map(|context| context.state()))
+            .unwrap_or(DeviceState::Live)
+    })
+}
+
+/// Run `body` with the graph, the context, the adapter and the viewport id
+/// of one bound row, the volume draw path's one accessor on the private
+/// table.
+///
+/// # Errors
+///
+/// The table is busy, no device is open, or the viewport has no row.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn with_volume_graph<R>(
+    viewport: u32,
+    body: impl FnOnce(&mut RenderGraph, &GpuContext, &ResolvedAdapter, ViewportId) -> Result<R, String>,
+) -> Result<R, String> {
+    TABLE.with(|table| {
+        let Ok(mut table) = table.try_borrow_mut() else {
+            return Err("viewport table is busy".to_owned());
+        };
+        let index = row_index(viewport)?;
+        let Table {
+            context,
+            adapter,
+            graph,
+            rows,
+            ..
+        } = &mut *table;
+        let id = rows
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|row| row.id)
+            .ok_or_else(|| "this viewport has no surface".to_owned())?;
+        let (Some(context), Some(adapter), Some(graph)) =
+            (context.as_ref(), adapter.as_ref(), graph.as_mut())
+        else {
+            return Err("no device is open".to_owned());
+        };
+        body(graph, context, adapter, id)
+    })
+}
+
+/// Rebuild the device on the retained adapter, the volume recovery
+/// driver's entry, AC22. The context and the adapter are taken out of the
+/// table for the await and put back after, whichever way the rebuild ends,
+/// so no table borrow is held across it.
+///
+/// # Errors
+///
+/// The table is busy, no device is open, or `GpuContext::recover` refused.
+#[cfg(feature = "volume-worker")]
+pub(crate) async fn volume_recover_device() -> Result<(), String> {
+    let taken = TABLE.with(|table| {
+        let Ok(mut table) = table.try_borrow_mut() else {
+            return Err("viewport table is busy".to_owned());
+        };
+        if table.context.is_none() || table.adapter.is_none() {
+            return Err("no device is open".to_owned());
+        }
+        match (table.context.take(), table.adapter.take()) {
+            (Some(context), Some(adapter)) => Ok((context, adapter)),
+            (context, adapter) => {
+                table.context = context;
+                table.adapter = adapter;
+                Err("no device is open".to_owned())
+            }
+        }
+    });
+    let (mut context, adapter) = match taken {
+        Ok(taken) => taken,
+        Err(message) => return Err(message),
+    };
+    let rebuilt = context.recover(&adapter).await;
+    // Either way the context and the adapter go back: the table is the
+    // one owner of the device, and a caller that retries after a refusal
+    // must see the same loss it started from.
+    TABLE.with(|table| {
+        if let Ok(mut table) = table.try_borrow_mut() {
+            table.context = Some(context);
+            table.adapter = Some(adapter);
+        }
+    });
+    rebuilt.map(|_| ()).map_err(|error| error.to_string())
 }
 
 async fn ensure_device() -> Result<(), String> {

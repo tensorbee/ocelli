@@ -571,6 +571,12 @@ class WasmPaths(unittest.TestCase):
             stack.enter_context(mock.patch.object(pin_and_size_check, "MPEG2_EXPORTS", ()))
             stack.enter_context(mock.patch.object(pin_and_size_check, "VOLUME_PKG", self.wasm / "pkg-volume"))
             stack.enter_context(mock.patch.object(pin_and_size_check, "VOLUME_BUDGET", self.volume_budget))
+            # Slice C2b's export check reads the declared surface; the
+            # shared fixture's pkg-volume d.ts is empty, so the surface is
+            # emptied here the same way the decode, video and mpeg2
+            # surfaces are. The dedicated export tests below call
+            # check_volume_exports directly with the real tuple.
+            stack.enter_context(mock.patch.object(pin_and_size_check, "VOLUME_EXPORTS", ()))
             stack.enter_context(mock.patch.object(pin_and_size_check, "wasm_bytes", side_effect=lambda pkg=None: sum(p.stat().st_size for p in (pkg or self.wasm / "pkg").glob("*.wasm"))))
             stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(home), "PWD": str(self.root)}))
             output = io.StringIO()
@@ -973,12 +979,71 @@ class WasmPaths(unittest.TestCase):
         self.assertIn("volume size record's ceiling_bytes", output)
         self.assertIn("--accept-volume", output)
 
+    def check_volume_bindings(self):
+        """The volume export check against the fixture's pkg-volume, with
+        the declared surface the production constant names. The package is
+        passed explicitly, because the check's default argument was bound
+        at definition time and a mock patch would not reach it."""
+        pkg = self.wasm / "pkg-volume"
+        return pin_and_size_check.check_volume_exports(pkg)
+
+    def plant_volume_bindings(self, names):
+        """Plant a pkg-volume d.ts exporting exactly `names`."""
+        lines = "".join(f"export function {name}(): void;\n" for name in names)
+        self.plant(lines.encode(), "pkg-volume", "ocelli_wasm.d.ts")
+
+    def test_volume_bindings_export_exactly_the_declared_surface(self):
+        # AC14. The declared surface, planted whole, is clean: the volume
+        # surface, the canvas binds the volume submodule adds, the canvas
+        # and CPU canvas exports render-worker implies, the session
+        # surface, the panic surface and wasm-bindgen's own initialiser.
+        self.plant_volume_bindings(pin_and_size_check.VOLUME_EXPORTS)
+        self.assertEqual(self.check_volume_bindings(), [])
+
+    def test_volume_bindings_refuse_a_missing_volume_export(self):
+        # A d.ts that lost one volume export is refused by name, so a
+        # binding the page's bulk channel or message layer needs cannot
+        # disappear quietly.
+        names = [name for name in pin_and_size_check.VOLUME_EXPORTS
+                 if name != "volume_plane"]
+        self.plant_volume_bindings(names)
+        problems = self.check_volume_bindings()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("volume bindings do not export volume_plane",
+                      problems[0])
+
+    def test_volume_bindings_refuse_an_undeclared_export(self):
+        # Any `export function` the declared tuple does not name is
+        # refused, so no readback can enter the volume module unnoticed.
+        self.plant_volume_bindings(
+            list(pin_and_size_check.VOLUME_EXPORTS) + ["sneakyReadback"])
+        problems = self.check_volume_bindings()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(
+            "volume bindings export sneakyReadback, which the volume "
+            "module does not declare", problems[0])
+
+    def test_volume_bindings_refuse_a_pixel_getter(self):
+        # AC14's own sentence: a getImageData-shaped export is refused for
+        # what it is, beside the undeclared-export refusal the exact-set
+        # check gives it. Pixels never leave the worker.
+        self.plant_volume_bindings(
+            list(pin_and_size_check.VOLUME_EXPORTS) + ["getImageData"])
+        problems = self.check_volume_bindings()
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn(
+            "volume bindings export the pixel getter getImageData",
+            " ".join(problems))
+        self.assertIn(
+            "volume bindings export getImageData, which the volume module "
+            "does not declare", " ".join(problems))
+
     def test_volume_bindings_refuse_the_render_only_export_in_the_dts(self):
         # Slice C1 review S3, coordinator ruling. The cfg arm on the
         # cpu_resize module keeps previewCpuCanvasResize out of the
         # volume build, so a volume pack whose emitted d.ts carries the
-        # binding means that arm was edited away. The full export list is
-        # slice C2's VOLUME_EXPORTS check and is deliberately absent here.
+        # binding means that arm was edited away. Slice C2b's export check
+        # scans both emitted files for it beside the exact-set check.
         self.plant(b"export function previewCpuCanvasResize(): void;\n",
                    "pkg-volume", "ocelli_wasm.d.ts")
         status, output = self.main(["--with-size"])

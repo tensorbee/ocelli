@@ -1170,12 +1170,17 @@ def _healthy_volume_package(box: Sandbox, *, volume_bytes: int = 1000,
     Slice C1 review S3: the size check refuses the render-only
     previewCpuCanvasResize binding in the emitted bindings, so a clean
     package plants a d.ts and a glue file that carry none.
+    Slice C2b: the exact-set check refuses any name outside the declared
+    surface, so a clean package plants the whole declared surface and a
+    probed one plants it beside the leak.
     """
     _healthy_decode_package(box)
     box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm",
               b"\x00" * volume_bytes)
     if bindings is None:
-        bindings = "export function ocelli_version(): string;\n"
+        import pin_and_size_check as pins
+        bindings = "".join(
+            f"export function {name}(): void;\n" for name in pins.VOLUME_EXPORTS)
     box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.d.ts", bindings)
     box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js",
               "export function ocelli_version() {\n}\n")
@@ -1216,6 +1221,13 @@ def _volume_carries_render_only_export(box: Sandbox) -> None:
                f"(): void;\n")
     _healthy_volume_package(box, bindings=binding)
     box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js", binding)
+
+
+def _volume_drops_a_volume_export(box: Sandbox) -> None:
+    # Slice C2b, AC14. The volume pack's d.ts lost the plane export, so
+    # the exact-set check refuses it by name: a binding the page's bulk
+    # channel or message layer needs cannot disappear quietly.
+    _healthy_volume_package(box, bindings="export function ocelli_version(): string;\n")
 
 
 def _oversize_volume_wasm(box: Sandbox) -> None:
@@ -11387,18 +11399,26 @@ GUARDS: tuple[Guard, ...] = (
                          "--accept-volume"),
                   "volume bindings export the render-only "
                   "previewCpuCanvasResize",
+                  expect_absent="re-baselined",
                   note="F-203 slice C1 review D2. The accept path runs the "
                        "bindings check before its write, so the record's "
                        "artifact_sha256 never certifies a module whose "
-                       "bindings carry the render-only export."),
+                       "bindings carry the render-only export. Pass 6 N1: "
+                       "the run must never print re-baselined, so a write "
+                       "gate dropped beside the refusal is red here and not "
+                       "only in the unit test."),
             Probe("pins.video-accept-bindings",
                   _accept_missing_video_bindings,
                   script("python3", "scripts/pin_and_size_check.py",
                          "--accept-video"),
                   "video pack did not emit bindings",
+                  expect_absent="re-baselined",
                   note="F-203 slice C1 review D2, the video accept path: "
                        "the write is skipped when the bindings check "
-                       "refuses, in the shape the path scan already uses."),
+                       "refuses, in the shape the path scan already uses. "
+                       "Pass 6 N1: the run must never print re-baselined, "
+                       "so a write gate dropped beside the refusal is red "
+                       "here and not only in the unit test."),
             Probe("pins.volume-module-absent-bindings",
                   _leaking_volume_bindings_without_module,
                   script("python3", "scripts/pin_and_size_check.py",
@@ -11409,6 +11429,16 @@ GUARDS: tuple[Guard, ...] = (
                        "return joins the bindings problems, so a pack "
                        "that never built names its leaking bindings "
                        "instead of the build sentence alone."),
+            Probe("pins.volume-drops-a-volume-export",
+                  _volume_drops_a_volume_export,
+                  script("python3", "scripts/pin_and_size_check.py",
+                         "--with-size"),
+                  "volume bindings do not export volume_plane",
+                  note="F-203 slice C2b, AC14. The volume bindings export "
+                       "exactly the declared surface, so a d.ts that lost "
+                       "one volume export is refused by name and no "
+                       "binding the page's bulk channel or message layer "
+                       "needs can disappear quietly."),
             Probe("pins.video-module-absent-bindings",
                   _missing_video_bindings_without_module,
                   script("python3", "scripts/pin_and_size_check.py",

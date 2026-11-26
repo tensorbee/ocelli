@@ -644,20 +644,128 @@ def check_decode_size() -> list[str]:
 # Slice C1 review S3, coordinator ruling. The cpu_resize module is compiled
 # out of the volume build by the `not(feature = "volume-worker")` cfg arm in
 # crates/ocelli-wasm/src/lib.rs, so the volume pack must never carry its
-# render-only binding. The full export list is slice C2's VOLUME_EXPORTS
-# check and is deliberately not started here.
+# render-only binding. The full export list is the VOLUME_EXPORTS check
+# below.
 VOLUME_RENDER_ONLY_EXPORT = "previewCpuCanvasResize"
+
+# The volume bindings' declared surface, AC14: the volume surface of slice
+# C2b, the canvas binds the volume submodule adds, the canvas and CPU
+# canvas exports render-worker implies, the session surface render-worker
+# compiles, and the panic surface every worker carries. The check refuses
+# any `export function` name outside this tuple, so a pixel-getter export
+# or any other readback cannot enter unnoticed.
+VOLUME_EXPORTS = (
+    # The volume surface. volume_plane, volume_window and volume_probe are
+    # slice C2b's plane path; volume_facts is the facts reply's record,
+    # which the message layer copies out beside the probe's.
+    "volume_alloc",
+    "volume_bulk_ticket",
+    "volume_release_bulk",
+    "volume_stage",
+    "volume_construct",
+    "volume_plane",
+    "volume_window",
+    "volume_probe",
+    "volume_facts",
+    "volume_release",
+    "volume_drain_events",
+    # The canvas binds the volume submodule adds: the one canvas bind per
+    # cell, resolved per tier, and the recovery driver's entry.
+    "attachVolumeCanvas",
+    "resizeVolumeCanvas",
+    "volumeRecover",
+    # The canvas exports render-worker implies.
+    "attachOffscreenCanvas",
+    "resizeOffscreenCanvas",
+    "resolvedTier",
+    "bindCpuCanvas",
+    "resizeCpuCanvas",
+    "publishCpuCanvas",
+    "publishCpuColor",
+    "publishCpuInteraction",
+    # The session surface render-worker implies.
+    "alloc",
+    "bulk_ticket",
+    "apply_commands",
+    "apply_frame_commands_with_aspect",
+    "commit_frame",
+    "release_bulk",
+    "copy_state",
+    "configure_stack",
+    "commit_selected_frame",
+    "set_frame_budget",
+    "commit_cached_frame",
+    "frame_resident",
+    "show_resident",
+    "release_series",
+    "request_frame_pressure",
+    "content_id",
+    "drain_events",
+    "ring_capacity",
+    "snapshot",
+    "snapshot_error",
+    "restore_snapshot",
+    # The panic surface every worker carries.
+    "install_panic_hook",
+    "ocelli_version",
+    "panic_record_len",
+    "panic_record_ptr",
+    # wasm-bindgen's own initialiser, emitted beside the exports in the
+    # web target's bindings.
+    "initSync",
+)
+
+# The two web readback APIs a pixel getter would mirror, AC14. The
+# exact-set check above already refuses any undeclared export; this list
+# names the refusal so a readback export is reported for what it is.
+VOLUME_PIXEL_GETTERS = ("getImageData", "readPixels")
 
 
 def check_volume_exports(pkg: Path = VOLUME_PKG) -> list[str]:
-    """The volume pack carries none of the render-only cpu_resize surface.
+    """The volume bindings export exactly the declared surface, AC14.
+
+    The d.ts must name every export VOLUME_EXPORTS declares, nothing else,
+    and no pixel getter: the volume module's bindings expose no pixel
+    readback, so a `getImageData`- or `readPixels`-shaped export, or any
+    function outside the declared tuple, is refused by name. The glue is
+    scanned beside the d.ts for the render-only cpu_resize export the
+    `not(feature = "volume-worker")` cfg arm keeps out of the build.
+    """
+    dts = pkg / "ocelli_wasm.d.ts"
+    if not dts.is_file():
+        return [f"{dts} is absent. The volume pack did not emit bindings."]
+    text = dts.read_text()
+    problems = []
+    for name in VOLUME_EXPORTS:
+        # The opening parenthesis ends the name, so `volume_alloc` is not
+        # found inside `volume_alloc`'s neighbours.
+        if f"export function {name}(" not in text:
+            problems.append(f"volume bindings do not export {name}")
+    declared = {f"export function {name}(" for name in VOLUME_EXPORTS}
+    for match in re.finditer(r"export function ([A-Za-z_0-9]+)\(", text):
+        name = match.group(1)
+        if f"export function {name}(" not in declared:
+            problems.append(
+                f"volume bindings export {name}, which the volume module "
+                f"does not declare")
+    for name in VOLUME_PIXEL_GETTERS:
+        if f"export function {name}(" in text:
+            problems.append(
+                f"volume bindings export the pixel getter {name}. The "
+                f"volume module's bindings expose no pixel readback: "
+                f"bytes go in through the bulk channel and planes go out "
+                f"onto canvases.")
+    problems.extend(_volume_render_only_in(pkg))
+    return problems
+
+
+def _volume_render_only_in(pkg: Path) -> list[str]:
+    """The render-only cpu_resize binding the volume pack must never carry.
 
     The cfg arm on the cpu_resize module is the only thing keeping
-    `previewCpuCanvasResize` out of the volume build, and until slice C2's
-    export-list check exists this check refuses that one name in the two
-    emitted binding files by itself. A binding in either file means the
-    cfg arm was edited away and the volume module silently acquired the
-    render surface's resize path.
+    `previewCpuCanvasResize` out of the volume build. A binding in either
+    emitted file means the cfg arm was edited away and the volume module
+    silently acquired the render surface's resize path.
     """
     problems = []
     for name in ("ocelli_wasm.d.ts", "ocelli_wasm.js"):
@@ -1213,7 +1321,11 @@ def check_mpeg2_size() -> list[str]:
             f"re-baseline the mpeg2 module with --accept-mpeg2 and record "
             f"why in the design plan. The video budget is a different "
             f"record and is never re-baselined for an mpeg2 overrun.")
-    problems.extend(check_video_exports(MPEG2_PKG, "mpeg2", MPEG2_EXPORTS))
+    # Slice C1 pass 6 N2. The success path joins the bindings computed at
+    # the top, as check_volume_size and check_video_size end, instead of
+    # reading the d.ts and js a second time: two copies of one answer could
+    # drift if one call's arguments changed.
+    problems.extend(bindings)
     return problems
 
 

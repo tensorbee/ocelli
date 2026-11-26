@@ -70,7 +70,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from guards import sandbox as sb  # noqa: E402
-from guards.catalogue import (DEFECTS, GUARDS, Probe,  # noqa: E402
+from guards.catalogue import (DEFECTS, GUARDS, Invoke, Probe,  # noqa: E402
                               green_comparison_document)
 from guards.census import (BUDGET, BUDGET_NOTE, ROOT,  # noqa: E402
                            load_budget)
@@ -288,11 +288,15 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
         # the way the mpeg2 plant above does. Slice C1 review S3: the
         # check refuses the render-only previewCpuCanvasResize binding in
         # the emitted bindings, so the control plants a d.ts and a glue
-        # file that carry none of it.
+        # file that carry none of it. Slice C2b: the exact-set check
+        # refuses any name outside the declared surface, so the control
+        # plants the whole declared surface.
+        volume_bindings = "".join(
+            f"export function {name}(): void;\n" for name in pins.VOLUME_EXPORTS)
         box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm",
                   b"\x00" * 1000)
         box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.d.ts",
-                  "export function ocelli_version(): string;\n")
+                  volume_bindings)
         box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js",
                   "export function ocelli_version() {\n}\n")
         box.write("ci/wasm-volume-size.json",
@@ -408,6 +412,7 @@ SELF_TEST_PROPERTIES = (
     "an unknown `--only` id refuses rather than selecting nothing",
     "a run in which zero probes executed refuses",
     "every declared defect is claimed by a probe, and the other way",
+    "a red output carrying a sentence the probe declares absent is a named failure",
 )
 
 
@@ -535,6 +540,35 @@ def self_test() -> int:
     check("defects are claimed", declared == set(DEFECTS),
           f"catalogue probes name {sorted(declared)}, DEFECTS names "
           f"{sorted(DEFECTS)}")
+
+    # 11. The expect_absent refusal is watched by the harness itself.
+    # Slice C1 pass 6 S1: run_probe's expect_absent check is the only thing
+    # standing between an accept probe and a write gate dropped beside its
+    # refusal, and no catalogue probe can watch the harness's own check. A
+    # fake guard exits 1 and prints both the expected refusal and the
+    # sentence the probe declares absent, and run_probe must answer fail.
+    # With the check disabled the same probe answers pass, so deleting the
+    # branch is red here.
+    reached.add(11)
+    with sb.sandbox() as box:
+        watching = Probe(
+            id="self-test.expect-absent",
+            mutate=None,
+            invoke=Invoke(key="self-test expect-absent", run=lambda sandbox: sandbox.run([
+                "python3", "-c",
+                "import sys; print('re-baselined'); "
+                "print('the expected refusal'); sys.exit(1)",
+            ])),
+            expect="the expected refusal",
+            expect_absent="re-baselined",
+        )
+        seen: list[str] = []
+        notes: list[str] = []
+        verdict = run_probe(box, "probe-runner", watching, seen, notes)
+        check("expect_absent is watched", verdict == "fail",
+              f"run_probe returned {verdict!r} for a red output that carries "
+              f"the sentence its probe declares absent, so the harness would "
+              f"miss an accept path that wrote beside its refusal")
 
     absent = [f"{n}. {SELF_TEST_PROPERTIES[n - 1]}"
               for n in range(1, len(SELF_TEST_PROPERTIES) + 1)
