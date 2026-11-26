@@ -1567,7 +1567,7 @@ describe("the remote frame's presentation notice", () => {
     // names its own token and its own sentence, never the stale one.
     const run = await published({ fixtureFacts: { presentation: "wrong-length" } });
     expect(domOf(run.vp).corners.br.textContent)
-      .toBe("The overlay mask was not the length the session accepted.");
+      .toBe("The overlay mask was not the length the session expected.");
     expect(domOf(run.vp).corners.br.hidden).toBe(false);
     expect(run.h.state.textContent).toBe(SHOWN);
   });

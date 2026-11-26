@@ -1874,6 +1874,23 @@ fn new_bind_session() -> Option<Session> {
     }
 }
 
+/// The presentation mask accept's wasm ABI answer table, F-247. The bind
+/// export `accept_presentation_mask` maps the session's refusal to the
+/// code the page's render worker names: 1 accepted, 0 stale or no
+/// session, 2 a refused mask wire form (`mask`), 3 a wire length that is
+/// not the outstanding buffer's (`wrong-length`). Native tests call this
+/// table directly, the same pattern as `new_bind_session`, because the
+/// bind module compiles on wasm32 only.
+#[cfg(any(test, all(target_arch = "wasm32", not(feature = "video-worker"))))]
+#[must_use]
+fn accept_answer(error: SessionError) -> u32 {
+    match error {
+        SessionError::Mask => 2,
+        SessionError::Length => 3,
+        _ => 0,
+    }
+}
+
 /// Wasm exports. Native tests call [`Session`] directly.
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod bind {
@@ -2116,14 +2133,7 @@ pub(crate) mod bind {
         with_session(|session| {
             session
                 .accept_presentation_mask(ticket, len, enable, index, epoch, content)
-                .map_or_else(
-                    |error| match error {
-                        SessionError::Mask => 2,
-                        SessionError::Length => 3,
-                        _ => 0,
-                    },
-                    |accepted| accepted,
-                )
+                .map_or_else(super::accept_answer, |accepted| accepted)
         })
         .unwrap_or(0)
     }
@@ -4853,6 +4863,92 @@ mod tests {
                 Ok(1)
             );
             assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+        }
+
+        #[test]
+        // The resident restore is compiled out of the video build, where no
+        // session ever holds a mask, so the test that drives it is out too.
+        #[cfg(not(feature = "video-worker"))]
+        fn a_resident_return_with_the_flag_disabled_restores_no_mask() {
+            // The restore's own gate, review pass 3 S1: a disabled session
+            // draws a resident frame unmasked and keeps the frame's mask
+            // stored for the re-enable, with no further accept. The
+            // flag-only accept turns the flag off while frame 0 is
+            // displayed, the step commits unmasked frame 1, and the return
+            // through show_resident finds frame 0 and its cached mask but
+            // applies neither while the flag is off.
+            let keys: Vec<FrameKey> = (0..2).map(|instance| key(5, instance)).collect();
+            let (mut session, epoch) = cached_session(&keys);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            with_budget(&mut session, 4096);
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            assert_eq!(
+                accept_mask(
+                    &mut session,
+                    0,
+                    epoch,
+                    CONTENTS[0],
+                    &mask_wire(&overlay_mask(0))
+                ),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [255, 128, 128, 128]);
+            // The toggle, ticket 0, while frame 0 is displayed: the flag is
+            // off and the same displayed frame draws unmasked.
+            assert_eq!(
+                session.accept_presentation_mask(0, 0, false, 0, epoch, CONTENTS[0]),
+                Ok(1)
+            );
+            assert_eq!(drawn_grey_bytes(&mut session), [128, 128, 128, 128]);
+            // Step to a fresh unmasked frame 1, then back. The return hits
+            // frame 0 resident with its mask cached, but the flag stays
+            // off, so the draw applies no mask without any further accept.
+            scroll(&mut session, 1);
+            commit_at(&mut session, 1, epoch, CONTENTS[1], 2, 2, &[40.0; 4]);
+            drain(&mut session);
+            scroll(&mut session, -1);
+            assert_eq!(session.show_resident(0, epoch, CONTENTS[0], 2, 2), Ok(1));
+            assert_eq!(
+                drawn_grey_bytes(&mut session),
+                [128, 128, 128, 128],
+                "the disabled session's resident return draws unmasked"
+            );
+        }
+
+        #[test]
+        fn the_mask_accept_refusals_answer_the_codes_the_page_names() {
+            // The bind export's error-to-answer table, review pass 3 N4:
+            // the wrong-length refusal answers 3 and the wrong-extent mask
+            // refusal 2, the codes the render worker names (`mask`,
+            // `wrong-length`) and the page turns into sentences. The two
+            // errors come from the session's own refusals, a mismatched
+            // wire length first and a wrong-extent mask second.
+            let (mut session, epoch) = cached_session(&[key(5, 0)]);
+            assert!(session.bind_cpu(2.0, 2.0, 1.0).is_ok());
+            apply_grey_window(&mut session);
+            commit_at(&mut session, 0, epoch, CONTENTS[0], 2, 2, &[40.0; 4]);
+            drain(&mut session);
+
+            // A len that is not the outstanding buffer's refuses by Length.
+            let wire = mask_wire(&overlay_mask(0));
+            let wire_len = u32::try_from(wire.len()).unwrap_or(0);
+            let (address, ticket) = slot(&mut session, wire_len);
+            fill(&mut session, address, &wire);
+            let refused =
+                session.accept_presentation_mask(ticket, wire_len + 1, true, 0, epoch, CONTENTS[0]);
+            assert_eq!(refused, Err(SessionError::Length));
+            assert_eq!(super::super::accept_answer(SessionError::Length), 3);
+            assert_eq!(super::super::accept_answer(SessionError::Stale), 0);
+
+            // A fresh slot whose mask's extent disagrees with the
+            // committed 2 by 2 frame refuses by Mask.
+            let wrong = mask_wire(&wrong_extent_mask());
+            assert_eq!(
+                accept_mask(&mut session, 0, epoch, CONTENTS[0], &wrong),
+                Err(SessionError::Mask)
+            );
+            assert_eq!(super::super::accept_answer(SessionError::Mask), 2);
         }
     }
 

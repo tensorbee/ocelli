@@ -98,8 +98,9 @@ DECODE_PKG = ROOT / "crates" / "ocelli-wasm" / "pkg-decode"
 # The decode bindings. Canvas exports belong to the render worker. F-249
 # adds the Headers sheet's three: the walk over the staged instance, the row
 # JSON's address and its release after the worker's copy out. F-247 adds the
-# presentation mask's two: the pre-sized wire buffer's address and the last
-# decode's wire length, 0 for an unmasked frame.
+# presentation mask's two: the wire buffer's address, reserved at the
+# first masked decode of the staged instance, and the last decode's wire
+# length, 0 for an unmasked frame.
 DECODE_EXPORTS = (
     "install_panic_hook",
     "ocelli_version",

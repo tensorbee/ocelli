@@ -769,6 +769,23 @@ async function main() {
     assert.equal(await toggleActive(), false, "the toggle still reads off after the return");
     assert.deepEqual(await remotePixels(page), [0, 64, 128, 255],
       "the resident return draws unmasked with the toggle off");
+    // The block leaves the state it found: the toggle pressed back on and
+    // read on before the AC15 arm below, so that case's re-display is a
+    // masked stage whose drawn pixels answer the armed tamper, not the
+    // toggle left off.
+    await page.click("#toggle-overlays");
+    await page.waitForFunction(() => {
+      const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width; copy.height = canvas.height;
+      const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+      const side = Math.min(canvas.width, canvas.height);
+      const left = (canvas.width - side) / 2, top = (canvas.height - side) / 2;
+      return ctx.getImageData(Math.floor(left + side * 0.25), Math.floor(top + side * 0.25), 1, 1).data[0] === 255;
+    }, undefined, { timeout: 30000 });
+    assert.equal(await toggleActive(), true, "the overlay toggle reads on again");
+    assert.deepEqual(await remotePixels(page), [255, 64, 128, 255],
+      "the resident frame's settled draw re-applies the mask with the toggle on");
 
     // AC15. An omitted mask buffer on a new frame message leaves the new
     // frame unmasked: the re-display restages again and decodes frame 0,
