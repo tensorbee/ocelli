@@ -214,6 +214,7 @@
   }
   .toolbar .sep { width: 1px; height: 20px; background: var(--edge); margin: 0 6px; flex: none; }
   .toolbar .spacer { flex: 1; min-width: 8px; }
+  #lens-factor { align-self: center; height: 28px; padding: 0 2px; border-radius: 6px; border: 1px solid var(--edge); background: var(--raised); color: var(--ink); font: inherit; font-size: 12px; }
   #ecg-controls { display: flex; flex-wrap: wrap; gap: 8px; }
   #ecg-controls input[type="number"] { width: 64px; }
   #ecg-controls output { flex-basis: 100%; }
@@ -265,6 +266,16 @@
   .view { image-rendering: pixelated; }
   .ink, .ref-lines { overflow: visible; }
   .ref-lines { pointer-events: none; }
+  /* F-283 slice B. The lens disc floats over the picture and never takes
+     the pointer itself, the press is placed by distance in onPointerDown. */
+  .lens {
+    position: absolute;
+    border-radius: 50%;
+    border: 1px solid var(--ink);
+    box-shadow: 0 0 0 1px #000000;
+    pointer-events: none;
+    z-index: 3;
+  }
   #empty {
     position: absolute;
     inset: 0;
@@ -810,6 +821,8 @@
   <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 7V5h14v2M12 5v14M9 19h6"/></symbol>
   <symbol id="i-invert" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M20 4v14a2 2 0 0 1-2 2H4z" fill="currentColor"/></symbol>
   <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4v4h-4"/></symbol>
+  <symbol id="i-rotate-planar" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.35-5.66"/><path d="M20 3v4h-4"/><path d="M12 9v6M9 12h6"/></symbol>
+  <symbol id="i-lens" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/><path d="M10.5 7.5v6M7.5 10.5h6"/></symbol>
   <symbol id="i-flip-h" viewBox="0 0 24 24"><path d="M12 3v18" stroke-dasharray="2 2.5"/><path d="M9 7L4 17h5z"/><path d="M15 7l5 10h-5z" fill="currentColor"/></symbol>
   <symbol id="i-flip-v" viewBox="0 0 24 24"><path d="M3 12h18" stroke-dasharray="2 2.5"/><path d="M7 9L17 4v5z"/><path d="M7 15l10 5v-5z" fill="currentColor"/></symbol>
   <symbol id="i-cross" viewBox="0 0 24 24"><path d="M12 3v6M12 15v6M3 12h6M15 12h6"/><circle cx="12" cy="12" r="1" fill="currentColor"/></symbol>
@@ -897,11 +910,14 @@
   <span class="sep"></span>
   <button type="button" class="icon" id="invert" aria-label="Invert" data-key="I"><svg class="i"><use href="#i-invert"/></svg><span class="sr">Invert</span></button>
   <button type="button" class="icon" id="rotate" aria-label="Rotate 90" data-key="O"><svg class="i"><use href="#i-rotate"/></svg><span class="sr">Rotate 90</span></button>
+  <button type="button" class="icon" id="tool-rotate-planar" aria-label="Rotate planar"><svg class="i"><use href="#i-rotate-planar"/></svg><span class="sr">Rotate planar</span></button>
   <button type="button" class="icon" id="flip-h" aria-label="Flip horizontal" data-key="H"><svg class="i"><use href="#i-flip-h"/></svg><span class="sr">Flip horizontal</span></button>
   <button type="button" class="icon" id="flip-v" aria-label="Flip vertical" data-key="V"><svg class="i"><use href="#i-flip-v"/></svg><span class="sr">Flip vertical</span></button>
   <span class="sep"></span>
   <button type="button" class="icon" id="toggle-cross" aria-label="Pointer cross" data-key="C"><svg class="i"><use href="#i-cross"/></svg><span class="sr">Pointer cross</span></button>
   <button type="button" class="icon" id="toggle-mag" aria-label="Magnifier" data-key="M"><svg class="i"><use href="#i-mag"/></svg><span class="sr">Magnifier</span></button>
+  <button type="button" class="icon" id="toggle-lens" aria-label="Magnify lens" aria-pressed="false"><svg class="i"><use href="#i-lens"/></svg><span class="sr">Magnify lens</span></button>
+  <select id="lens-factor" aria-label="Lens factor"><option value="1.5">1.5×</option><option value="2">2×</option><option value="2.5">2.5×</option><option value="3" selected>3×</option><option value="3.5">3.5×</option><option value="4">4×</option><option value="4.5">4.5×</option><option value="5">5×</option></select>
   <button type="button" class="icon active" id="toggle-corners" aria-label="Corners" data-key="A"><svg class="i"><use href="#i-corners"/></svg><span class="sr">Corners</span></button>
   <button type="button" class="icon active" id="toggle-overlays" aria-label="Overlays and shutter"><svg class="i"><use href="#i-overlay"/></svg><span class="sr">Overlays and shutter</span></button>
   <button type="button" class="icon active" id="toggle-letters" aria-label="Orientation letters" data-key="N"><svg class="i"><use href="#i-letters"/></svg><span class="sr">Orientation letters</span></button>
@@ -1210,7 +1226,7 @@ const HISTOGRAM_FAULT = "This image cannot be drawn, so there is no histogram.";
 // refuses a longer one with code `points`.
 const OUTLINE_CAP = 4000;
 const OUTLINE_LONG = "This outline has more than 4000 points, so it is not measured.";
-const NAV = ["scroll", "pan", "zoom", "wl", "wlregion"];
+const NAV = ["scroll", "pan", "zoom", "wl", "wlregion", "rotate-planar"];
 const TOOLS = NAV.concat(DRAW);
 // Mouse profiles. Left is always the chosen tool, so a drawing tool stays
 // reachable from the toolbar in every profile, and a profile sets the tool
@@ -1290,6 +1306,8 @@ const SENTENCE = {
   "toggle-overlays": "Draw or hide the file's overlay planes and display shutter.",
   "toggle-cross": "Two lines meet at the pointer. The numbers are the column and row under it, counted from 1, and the modality value of that pixel, which is Hounsfield units on a CT whose file states HU, or states no unit and is not multi-energy. The local process computes the value.",
   "toggle-mag": "This circle enlarges the grey pixels already drawn. It copies them and does not blend them.",
+  "toggle-lens": "Press, then click the image to place one lens that re-renders its disc from the grey bytes at any angle. Choose its factor beside the button. Press again to remove it. It is not available on a remote frame, a waveform, an MPR mode or tile mode.",
+  "tool-rotate-planar": "Press and drag to turn the picture to any angle, and the wheel turns in steps of ten degrees. The pixels are not changed and the marks turn with them. One to one needs a multiple of ninety degrees.",
   "toggle-letters": "The patient direction at each edge, read from Image Orientation (Patient), or from Patient Orientation on an image without Image Orientation (Patient). The letters are hidden while the picture is turned or flipped.",
   "key-image": "Marks this image in the series list. Save marks writes the key images as a Key Object Selection.",
   "save-marks": "Download the marks of the open study as a DICOM SR TID 1500 file per study, and the key images as a Key Object Selection file per study. Nothing is written into the opened folder.",
@@ -1448,6 +1466,7 @@ const linkMenu = document.getElementById("link-menu");
 const referenceButton = document.getElementById("toggle-reference");
 const sliceInterButton = document.getElementById("toggle-sliceinter");
 const overlayGridButton = document.getElementById("toggle-overlaygrid");
+const lensButton = document.getElementById("toggle-lens");
 const scrubber = document.getElementById("scrub");
 const counter = document.getElementById("counter");
 const tileButton = document.getElementById("tile-mode");
@@ -1988,6 +2007,10 @@ function blankViewport(cell) {
     // draws the plane cut of every other shown viewport's displayed image,
     // the overlay grid the plane line of every image of their series.
     sliceInter: false, overlayGrid: false,
+    // F-283 slice B. The lens, per-viewport state outside TOOLS: armed by
+    // its button, and at most one placed lens anchored to an image point,
+    // radius 125 canvas pixels, factor from the eight the select offers.
+    lensArmed: false, lens: null,
     overrideWindow: null, draftWindow: null, activePreset: null, windowIndex: 0, invert: false,
     tileMode: false,
     imageWidth: 0, imageHeight: 0, aspectX: 1, aspectY: 1,
@@ -4437,6 +4460,16 @@ document.addEventListener("pointerdown", (event) => {
 referenceButton.addEventListener("click", () => setReference(!showReference));
 sliceInterButton.addEventListener("click", () => setSliceInter(!activeViewport()?.sliceInter));
 overlayGridButton.addEventListener("click", () => setOverlayGrid(!activeViewport()?.overlayGrid));
+lensButton.addEventListener("click", () => setLensArmed(!(activeViewport()?.lensArmed)));
+document.getElementById("lens-factor").addEventListener("change", (event) => {
+  const factor = lensFactor(event.target.value);
+  if (factor === null) return;
+  const vp = activeViewport();
+  if (vp?.lens) {
+    vp.lens.factor = factor;
+    renderLens(vp);
+  }
+});
 document.getElementById("key-image").addEventListener("click", toggleKey);
 for (const button of sizeRow.querySelectorAll("[data-size]")) {
   button.addEventListener("click", () => chooseSize(Number(button.dataset.size)));
@@ -5239,6 +5272,7 @@ function syncToolButtons() {
   for (const [button, held] of [
     [document.getElementById("toggle-sliceinter"), vp.sliceInter],
     [document.getElementById("toggle-overlaygrid"), vp.overlayGrid],
+    [document.getElementById("toggle-lens"), vp.lensArmed],
   ]) {
     button.classList.toggle("active", Boolean(held));
     button.setAttribute("aria-pressed", held ? "true" : "false");
@@ -5832,6 +5866,15 @@ function setTileMode(vp, on, silent) {
     vp.tileAbort.abort();
   }
   if (vp.dom.tiles.hidden !== !next) vp.dom.tiles.hidden = !next;
+  // F-283 slice B, AC16. A placed lens hides when its cell enters tile
+  // mode, with the named sentence and the armed state gone, because
+  // clientToImage maps through the single-canvas transform no tile uses.
+  if (next && vp.lens) {
+    vp.lens = null;
+    vp.lensArmed = false;
+    status.textContent = "The placed lens is hidden in tile mode, because the tiles draw through their own transforms.";
+    renderLens(vp);
+  }
   if (vp.cell === activeCell) syncToolButtons();
   if (!silent && currentImage(vp)) showIndex(vp, vp.viewIndex);
   else {
@@ -7487,6 +7530,10 @@ function drawGrey(vp, grey) {
   // drag arrives here through applyGrey, and the band moves with the counts
   // unchanged while no ask rides this hook.
   histogramRepaintBand();
+  // F-283 slice B. A new grey reply is a new frame or window, an input the
+  // lens redraws from. The guard keeps a cell that never placed a lens
+  // out of the redraw entirely.
+  if (vp.dom.lens) renderLens(vp);
   return true;
 }
 
@@ -7671,15 +7718,28 @@ function sizeTile(node) {
   node.style.height = (height * fit) + "px";
 }
 
+// F-283 slice B. The rotated bounding box of a picture of the given sizes
+// at the given clockwise stage rotation, in the same units as the inputs.
+// The quadrant answers keep the exact swap, so every fitScale answer that
+// was bit-exact before the helper stays bit-exact, and a general angle
+// answers w * abs(cos a) + h * abs(sin a) by w * abs(sin a) + h * abs(cos a).
+function rotatedExtents(width, height, degrees) {
+  const turn = ((degrees % 180) + 180) % 180;
+  if (turn === 0) return { width, height };
+  if (turn === 90) return { width: height, height: width };
+  const rad = degrees * Math.PI / 180;
+  const cos = Math.abs(Math.cos(rad));
+  const sin = Math.abs(Math.sin(rad));
+  return { width: width * cos + height * sin, height: width * sin + height * cos };
+}
+
 function fitScale(vp) {
   const rect = vp.dom.cell.getBoundingClientRect();
   if (!vp.imageWidth || !vp.imageHeight || rect.width < 1 || rect.height < 1) return 1;
-  const turned = vp.rotation % 180 !== 0;
   const shownW = vp.imageWidth * vp.aspectX;
   const shownH = vp.imageHeight * vp.aspectY;
-  const width = turned ? shownH : shownW;
-  const height = turned ? shownW : shownH;
-  return Math.min(rect.width / width, rect.height / height);
+  const extents = rotatedExtents(shownW, shownH, vp.rotation);
+  return Math.min(rect.width / extents.width, rect.height / extents.height);
 }
 
 // F-204. The whole CSS pixel step whose multiples land on a whole number
@@ -7824,7 +7884,10 @@ function layoutViewport(vp) {
   if (remoteOwns(vp)) { remoteLayoutWaveform(vp); return; }
   if (vp.signal) { queueSignalDraw(vp, vp.signal); return; }
   const { imageWidth, imageHeight, aspectX, aspectY, dom } = vp;
-  if (!imageWidth || dom.stage.hidden) return;
+  if (!imageWidth || dom.stage.hidden) {
+    if (dom.lens) renderLens(vp);
+    return;
+  }
   const ratio = window.devicePixelRatio || 1;
   // F-204. The one-to-one guards re-run on every layout of a held mode, so
   // a frame change or a ratio change that leaves the stored frame smaller
@@ -7836,7 +7899,15 @@ function layoutViewport(vp) {
   // matching cornerstone3D 5.8.2, which never refuses for cell size.
   if (vp.zoomMode === "one") {
     const cellBox = dom.cell.getBoundingClientRect();
-    if (vp.imageWidth < ratio || vp.imageHeight < ratio
+    if (((vp.rotation % 90) + 90) % 90 !== 0) {
+      // F-283 slice B. A held one-to-one mode exits at a non-quadrant
+      // angle, because the resample is quadrant-only. The refusal reason is
+      // written from zoomRefusalReason so the corner's re-derivation keeps
+      // the sentence while the angle stays general, and the mode re-enters
+      // at a quadrant through the button.
+      vp.zoomRefusal = zoomRefusalReason(vp);
+      vp.zoomMode = "fit";
+    } else if (vp.imageWidth < ratio || vp.imageHeight < ratio
       || !oneToOneBox(cellBox.width, ratio) || !oneToOneBox(cellBox.height, ratio)) {
       vp.zoomMode = "fit";
     }
@@ -8011,6 +8082,7 @@ function layoutViewport(vp) {
   paintOverlays(vp);
   syncTextScale(vp);
   paintSelection(vp);
+  if (dom.lens) renderLens(vp);
   vp.layoutDirty = false;
   vp.layoutStamp = stamp;
 }
@@ -8358,6 +8430,13 @@ function fitView(vp, options = {}) {
 // line shows the reason only while it holds, so no stale reason survives.
 function zoomRefusalReason(vp) {
   if (!vp.imageWidth) return "";
+  // F-283 slice B. The one-to-one buffer is reached only at multiples of
+  // 90 degrees, because its resample is quadrant-only, so the mode refuses
+  // at a general angle with this sentence, on entry through enterOneToOne
+  // and in the corner while a held mode is laid out.
+  if (((vp.rotation % 90) + 90) % 90 !== 0) {
+    return "1:1 needs the rotation at a multiple of 90 degrees";
+  }
   const ratio = window.devicePixelRatio || 1;
   if (vp.imageWidth < ratio || vp.imageHeight < ratio) {
     return "1:1 needs a frame at least the device pixel ratio big";
@@ -9040,6 +9119,27 @@ function onWheel(event) {
   event.preventDefault();
   const dy = pixelDelta(event);
   if (!dy) return;
+  if (tool === "rotate-planar" && !vp.tileMode) {
+    // F-283 slice B. The wheel steps 10 degrees per notch, scroll down
+    // adding 10, and turns the viewport under the pointer instead of
+    // scrolling it while the tool is active. The same batched accumulator
+    // the slice scroll uses decides a notch, 40 of delta.
+    stopPlay();
+    const sign = dy > 0 ? 1 : -1;
+    const now = performance.now();
+    if (sign !== wheelSign || now - wheelIdle > 150) wheelAcc = 0;
+    wheelSign = sign;
+    wheelIdle = now;
+    wheelAcc += dy;
+    if (Math.abs(wheelAcc) >= 40) {
+      wheelAcc = 0;
+      vp.rotation = (((vp.rotation + 10 * sign) % 360) + 360) % 360;
+      layoutViewport(vp);
+      renderInk(vp);
+      paintEdges(vp);
+    }
+    return;
+  }
   if (playing) {
     stopPlay();
     wheelAcc = 0;
@@ -9155,7 +9255,20 @@ function onPointerDown(event) {
     return;
   }
   if (event.button === 1) event.preventDefault();
-  const mode = pointerMode(event);
+  let mode = pointerMode(event);
+  // F-283 slice B. A press on a placed lens moves it, and one near its rim
+  // resizes it, ahead of every tool dispatch. An armed lens consumes the
+  // primary click before the dispatch instead, so it never reaches the
+  // active tool.
+  const lensMode = event.button === 0 && !event.ctrlKey ? lensPressMode(vp, event) : "";
+  if (lensMode) mode = lensMode;
+  else if (event.button === 0 && !event.ctrlKey && vp.lensArmed) {
+    const point = clientToImage(vp, event.clientX, event.clientY);
+    if (point) {
+      placeLens(vp, point);
+      return;
+    }
+  }
   // While an angle or a Cobb angle waits for its second stage, a press on
   // an existing mark belongs to the draft.
   const waiting = Boolean(draft && draft.waiting);
@@ -9176,7 +9289,12 @@ function onPointerDown(event) {
     markId: onMark ? onMark.dataset.id : "",
     originCenter: Number(origin.center),
     originWidth: Number(origin.width) || 1,
-    originFn: knownFunction(origin.fn)
+    originFn: knownFunction(origin.fn),
+    // F-283 slice B. The absolute rotation's drag-start state: the
+    // rotation itself and the pointer's canvas angle about the cell centre,
+    // both read once here.
+    originRotation: vp.rotation,
+    originAngle: mode === "rotate-planar" ? pointerAngle(vp, event) : 0
   };
   wrap.setPointerCapture(event.pointerId);
   if (draft && draft.waiting && draft.key !== noteKey(displayedImage(vp))) cancelDraft();
@@ -9301,6 +9419,45 @@ function onPointerMove(event) {
     pointReadout(event);
     // Outside `pointerPlaces`, so a target clears its own readout.
     copyZoom(vp);
+  } else if (mode === "rotate-planar") {
+    // F-283 slice B, S3. The rotation is absolute: the drag-start rotation
+    // plus the swept canvas angle, the counter-clockwise sweep subtracted
+    // from the clockwise stage rotation. The pointer's atan2 grows
+    // clockwise on the y-down canvas, so start minus now is the
+    // counter-clockwise sweep, and a sweep of +30 degrees writes 330, the
+    // image following the pointer. The whole-degree rounding is a stated
+    // departure from the reference's continuous angle, made so the quadrant
+    // equality tests hold and a sweep past 0 lands on 270.
+    const sweep = (drag.originAngle - pointerAngle(vp, event)) * 180 / Math.PI;
+    const next = ((Math.round(drag.originRotation - sweep) % 360) + 360) % 360;
+    if (next !== vp.rotation) {
+      vp.rotation = next;
+      pointerPlaces = true;
+      try {
+        layoutViewport(vp);
+      } finally {
+        pointerPlaces = false;
+      }
+      // The same trio the quadrant rotate button writes: the layout, the
+      // marks' ink and the corner letters, which hide for any non-zero
+      // rotation.
+      renderInk(vp);
+      paintEdges(vp);
+      pointReadout(event);
+    }
+  } else if (mode === "lens-move") {
+    const point = clientToImage(vp, event.clientX, event.clientY);
+    if (point && vp.lens) {
+      vp.lens.x = point.x;
+      vp.lens.y = point.y;
+      renderLens(vp);
+    }
+  } else if (mode === "lens-resize") {
+    const origin = vp.lens ? imageToClient(vp, vp.lens) : null;
+    if (origin) {
+      vp.lens.radius = Math.max(10, Math.hypot(event.clientX - origin.x, event.clientY - origin.y));
+      renderLens(vp);
+    }
   } else if (mode === "scroll") {
     drag.moved += event.clientY - drag.y;
     drag.y = event.clientY;
@@ -10146,6 +10303,198 @@ function updateMag(vp, event, tile, point) {
   mag.hidden = false;
   mag.dataset.cell = String(vp.cell);
   if (point.x < 0 || point.y < 0 || point.x > width || point.y > height) mag.hidden = true;
+}
+
+// F-283 slice B. The lens factor list, the reference's 1.5 to 5 in 0.5
+// steps, and the named validation the <select>'s change handler and the
+// placement call. Any other value is refused with the value named on the
+// status line, the coerced number, so the sentence never echoes arbitrary
+// text.
+const LENS_FACTORS = [1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5];
+function lensFactor(value) {
+  const factor = Number(value);
+  if (!LENS_FACTORS.includes(factor)) {
+    status.textContent = "The lens factor " + factor + " is not one of the eight factors the lens offers.";
+    return null;
+  }
+  return factor;
+}
+
+// The lens's sampling rule, S10, through the page's own mapping and nothing
+// else: a lens pixel at CSS offset (dx, dy) from the lens centre divides the
+// offset by the factor and reads the image point the picture shows there,
+// which is clientToImage about the lens centre. One lens pixel shows the
+// image radius 125 / (scale * factor) stored pixels, nearest only.
+function lensSamplePoint(vp, centre, dx, dy, factor) {
+  const origin = imageToClient(vp, centre);
+  if (!origin) return null;
+  return clientToImage(vp, origin.x + dx / factor, origin.y + dy / factor);
+}
+
+// F-283 slice B. The lens's own element, created on first arming in the
+// cell and kept for the viewport's life. It never takes the pointer, the
+// press is placed by distance in onPointerDown.
+function lensNode(vp) {
+  if (vp.dom.lens) return vp.dom.lens;
+  const node = document.createElement("canvas");
+  node.className = "lens";
+  node.hidden = true;
+  vp.dom.cell.appendChild(node);
+  vp.dom.lens = node;
+  return node;
+}
+
+// The grey serial, one per grey reply object, so the lens's stamp follows
+// every accepted paint, frame and window change included, and a reused
+// cached grey for the same state redraws nothing.
+const lensGreySerials = new WeakMap();
+let lensGreyNext = 0;
+function lensGreySerial(grey) {
+  let serial = lensGreySerials.get(grey);
+  if (serial === undefined) {
+    lensGreyNext += 1;
+    serial = lensGreyNext;
+    lensGreySerials.set(grey, serial);
+  }
+  return serial;
+}
+
+// The disc's source: the viewport's own grey bytes painted once per reply
+// into this cell's offscreen canvas, never the drawn canvas the plain
+// magnifier copies.
+function lensSource(vp) {
+  if (!vp.grey) return null;
+  if (!vp.lensSource || vp.lensSourceGrey !== vp.grey) {
+    if (!vp.lensSource) vp.lensSource = document.createElement("canvas");
+    if (vp.lensSource.width !== vp.grey.width || vp.lensSource.height !== vp.grey.height) {
+      vp.lensSource.width = vp.grey.width;
+      vp.lensSource.height = vp.grey.height;
+    }
+    const context = vp.lensSource.getContext("2d");
+    if (!context) return null;
+    paintGrey(context, vp.lensSource, vp.grey);
+    vp.lensSourceGrey = vp.grey;
+  }
+  return vp.lensSource;
+}
+
+// The lens redraws only when its position, radius, factor, frame, window
+// or view changed, and a pointer move that changes none of them calls
+// nothing at all. The stamp guards the layout-driven calls.
+function renderLens(vp) {
+  const node = vp.dom.lens;
+  const lens = vp.lens;
+  if (!node || !lens || vp.tileMode || remoteOwns(vp) || vp.signalDisplayed || mprCell(vp)
+    || vp.dom.stage.hidden || !vp.grey) {
+    if (node && !node.hidden) node.hidden = true;
+    return;
+  }
+  const origin = imageToClient(vp, lens);
+  if (!origin) {
+    node.hidden = true;
+    return;
+  }
+  const rect = vp.dom.cell.getBoundingClientRect();
+  const ratio = window.devicePixelRatio || 1;
+  const radius = lens.radius;
+  const backing = Math.max(2, Math.round(radius * 2 * ratio));
+  const stamp = [lens.x, lens.y, radius, lens.factor, vp.scale, vp.panX, vp.panY, vp.rotation,
+    vp.flipH ? 1 : 0, vp.flipV ? 1 : 0, vp.aspectX, vp.aspectY, lensGreySerial(vp.grey),
+    vp.shownWindow ? vp.shownWindow.center : "", vp.shownWindow ? vp.shownWindow.widthText : "",
+    rect.width, rect.height].join("|");
+  if (!node.hidden && node.dataset.lensStamp === stamp) return;
+  const source = lensSource(vp);
+  if (!source) {
+    node.hidden = true;
+    return;
+  }
+  node.dataset.lensStamp = stamp;
+  if (node.width !== backing || node.height !== backing) {
+    node.width = backing;
+    node.height = backing;
+  }
+  const context = node.getContext("2d");
+  if (!context) return;
+  node.style.left = (origin.x - rect.left - radius) + "px";
+  node.style.top = (origin.y - rect.top - radius) + "px";
+  node.style.width = (radius * 2) + "px";
+  node.style.height = (radius * 2) + "px";
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.clearRect(0, 0, backing, backing);
+  context.imageSmoothingEnabled = false;
+  // S10 in one transform, the page's own mapping about the lens centre: a
+  // lens pixel at CSS offset d from the centre samples the image point
+  // reached by dividing d by the factor and mapping it through
+  // clientToImage's inverse rotation, flips and per-axis division. The
+  // canvas applies it backwards per destination pixel centre, whose nearest
+  // stored cell is the page's floor rule, value.rs 45-49. Nearest only, no
+  // smoothing of windowed bytes.
+  const rad = vp.rotation * Math.PI / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const fx = vp.flipH ? -1 : 1;
+  const fy = vp.flipV ? -1 : 1;
+  const ax = vp.scale * vp.aspectX * fx * lens.factor * ratio;
+  const ay = vp.scale * vp.aspectY * fy * lens.factor * ratio;
+  const centre = backing / 2;
+  context.setTransform(ax * cos, ax * sin, -ay * sin, ay * cos,
+    centre - (ax * cos * lens.x - ay * sin * lens.y),
+    centre - (ax * sin * lens.x + ay * cos * lens.y));
+  context.drawImage(source, 0, 0);
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.beginPath();
+  context.arc(centre, centre, backing / 2 - 1, 0, Math.PI * 2);
+  context.lineWidth = 2;
+  context.strokeStyle = "#dedede";
+  context.stroke();
+  node.hidden = false;
+}
+
+// A press's lens gesture, if it lands on the placed lens: move inside the
+// disc, resize within six canvas pixels of the rim.
+function lensPressMode(vp, event) {
+  if (!vp.lens) return "";
+  const origin = imageToClient(vp, vp.lens);
+  if (!origin) return "";
+  const distance = Math.hypot(event.clientX - origin.x, event.clientY - origin.y);
+  if (distance > vp.lens.radius) return "";
+  return distance >= vp.lens.radius - 6 ? "lens-resize" : "lens-move";
+}
+
+function placeLens(vp, point) {
+  const factor = lensFactor(document.getElementById("lens-factor").value);
+  vp.lens = { x: point.x, y: point.y, radius: 125, factor: factor === null ? 3 : factor };
+  lensNode(vp);
+  renderLens(vp);
+}
+
+// The lens button, per-viewport state outside TOOLS. Arming refuses by
+// name where the cell cannot hold a lens, and pressing again removes the
+// placed lens with the armed state.
+function setLensArmed(on) {
+  const vp = activeViewport();
+  if (!vp) return;
+  if (on) {
+    if (remoteOwns(vp)) { remoteState("The lens is not available on the remote frame."); return; }
+    if (vp.signalDisplayed) { status.textContent = "Not available on a waveform."; return; }
+    if (mprCell(vp)) { status.textContent = "The lens is not available in an MPR mode, because the volume worker draws its plane."; return; }
+    if (vp.tileMode) { status.textContent = "The lens is not available in tile mode, because the tiles draw through their own transforms."; return; }
+    lensNode(vp);
+  }
+  vp.lensArmed = Boolean(on);
+  if (!vp.lensArmed && vp.lens) {
+    vp.lens = null;
+    renderLens(vp);
+  }
+  syncToolButtons();
+}
+
+// The pointer's canvas angle about the cell centre, the rotate drag's
+// origin and per-move reading. atan2 grows clockwise on the y-down canvas,
+// so start minus now is the counter-clockwise sweep.
+function pointerAngle(vp, event) {
+  const rect = vp.dom.cell.getBoundingClientRect();
+  return Math.atan2(event.clientY - (rect.top + rect.height / 2), event.clientX - (rect.left + rect.width / 2));
 }
 
 function draftShape() {
