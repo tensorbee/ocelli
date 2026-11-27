@@ -1988,3 +1988,35 @@ this story, and its rotation stays centred at the volume centre.
   are staged. An image the volume route cannot stage, such as a video
   entry, is left out before positions are numbered, so construct never
   sees a gap.
+
+## Lead rulings after slice D review pass 2, 2026-11-27
+
+- **The browser suite moves into slice D.** Two fix rounds passed every
+  gate while the reviewer found the defects only by driving the release
+  viewer, because no gate exercises MPR. So `mpr.mjs`, Approach step 7,
+  is written now, in slice D, and joins the viewer-browser arm now. Each
+  slice D defect gets a browser row that reproduces it red before the fix.
+  The fixtures are built in the test, in the shape the other browser
+  suites build theirs, never corpus data in git. The remote section of
+  step 7 stays under phase 2. Bench subjects and the LLD stay in slice E.
+- **Tiers A and B are exercised.** With WebGPU enabled the reviewer's
+  canvas bind gave no answer within 20 seconds. `mpr.mjs` runs one row
+  with WebGPU enabled on this host, the way `gate gpu` resolves an
+  adapter, and asserts a drawn plane, so a bind that never answers on
+  tiers A and B is a red row and not an untested tier. A bind that cannot
+  complete refuses by its own name, never as `decode`.
+- **Series replace in an MPR cell.** Replacing the series leaves the new
+  series' remembered stack position as the reader last left it, and the
+  acquired plane opens on the volume slice that holds the new series'
+  current image, found through its staged stack positions, the D8 ruling
+  applied to the new series. The volume's slices are in spatial order, so
+  the acquired index is always mapped from the stack position to the
+  spatial slice, never sent as the stack position.
+- **The trap.** Any MPR action after a trap, a plane change included,
+  respawns the worker, and the trap's fault text clears on every cell
+  whose plane is drawn again.
+- **The three contract departures.** The `events` reply kind stands,
+  because it is how the drained ring reaches the page once per frame, and
+  the plan's contract gains it. `extents` crosses as a plain array of
+  three numbers, the contract's shape. The `file-window-index` refusal
+  carries its own nonzero code in the refusal table, never 0.
