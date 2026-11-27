@@ -57,11 +57,13 @@ const USE_PAGE: &str = include_str!("use.html");
 /// page's import map sends to `/lib/`, and is loaded only by Save marks and
 /// by a folder or file that holds a document.
 const MARK_DOCUMENTS: &str = include_str!("mark-documents.mjs");
-/// The two worker scripts, served as fixed GET routes from the checked-in
+/// The three worker scripts, served as fixed GET routes from the checked-in
 /// sources. `include_str!` makes the served bytes the tracked files
-/// themselves, never a copy that can drift.
+/// themselves, never a copy that can drift. The volume worker is F-203's,
+/// loaded only when a cell enters an MPR mode.
 const RENDER_WORKER: &str = include_str!("render-worker.js");
 const DECODE_WORKER: &str = include_str!("decode-worker.js");
+const VOLUME_WORKER: &str = include_str!("volume-worker.js");
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bytes read and discarded after a 503 so a raw client can finish the response.
@@ -835,6 +837,9 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     if request.path == "/decode-worker.js" {
         return worker_script_reply(DECODE_WORKER);
     }
+    if request.path == "/volume-worker.js" {
+        return worker_script_reply(VOLUME_WORKER);
+    }
     if request.path.starts_with("/lib/") {
         return library_reply(&library_root(), &request.path);
     }
@@ -847,11 +852,12 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     text_reply(404, None, "not found")
 }
 
-/// `GET /render-worker.js` and `GET /decode-worker.js`.
+/// `GET /render-worker.js`, `GET /decode-worker.js` and
+/// `GET /volume-worker.js`.
 ///
-/// The two fixed worker scripts, each the checked-in source itself through
-/// its `include_str!` constant, with the worker policy attached to these two
-/// responses and to no others.
+/// The three fixed worker scripts, each the checked-in source itself through
+/// its `include_str!` constant, with the worker policy attached to these
+/// three responses and to no others.
 fn worker_script_reply(source: &'static str) -> Reply {
     let mut reply = bare(
         200,
@@ -943,10 +949,12 @@ fn library_root() -> std::path::PathBuf {
 /// The first serves `packages/core/dist/<name>.js` only when `<name>` is in
 /// [`LIBRARY_FILES`], and the file read is named by the listed constant, not
 /// by the request. The second serves dcmjs's ES build, which the SR modules
-/// of `@ocelli/core` import. Four fixed build assets are also read by their
-/// literal paths: the render module from `crates/ocelli-wasm/pkg` and the
-/// decode module from `crates/ocelli-wasm/pkg-decode`, each as its
-/// `ocelli_wasm.js` glue and `ocelli_wasm_bg.wasm` binary. Any other path
+/// of `@ocelli/core` import. Six fixed build assets are also read by their
+/// literal paths: the render module from `crates/ocelli-wasm/pkg`, the
+/// decode module from `crates/ocelli-wasm/pkg-decode`, the video module
+/// from `crates/ocelli-wasm/pkg-video` and the volume module from
+/// `crates/ocelli-wasm/pkg-volume`, each as its `ocelli_wasm.js` glue and
+/// `ocelli_wasm_bg.wasm` binary. Any other path
 /// under `/lib/` is 404. A listed file that is not on disk is 404 with
 /// `X-Ocelli-Error: library`, and a missing module build with
 /// `X-Ocelli-Error: wasm`, which is how the page knows what is missing.
@@ -987,6 +995,18 @@ fn library_reply(root: &std::path::Path, path: &str) -> Reply {
             "application/wasm",
             "library",
             "the video module build is not on disk. Run bin/ocelli.sh wasm-video in the repository",
+        ),
+        "/lib/ocelli-volume/ocelli_wasm.js" => (
+            Some(root.join("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js")),
+            "text/javascript; charset=utf-8",
+            "wasm",
+            "the volume module build is not on disk. Run bin/ocelli.sh wasm-volume in the repository",
+        ),
+        "/lib/ocelli-volume/ocelli_wasm_bg.wasm" => (
+            Some(root.join("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm")),
+            "application/wasm",
+            "wasm",
+            "the volume module build is not on disk. Run bin/ocelli.sh wasm-volume in the repository",
         ),
         "/lib/dcmjs.js" => (
             Some(root.join("node_modules/dcmjs/build/dcmjs.es.js")),
@@ -6646,6 +6666,109 @@ mod tests {
             let unlisted = library_reply(&root, "/lib/other.js");
             if unlisted.status != 404 || unlisted.error.is_some() {
                 return Err(format!("an unlisted path answered {}", unlisted.status));
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    /// The volume build asset root, F-203 slice D: one `pkg-volume` directory
+    /// beside the two the F-202 helper plants, built or missing as asked.
+    fn f203_volume_worker_asset_root(name: &str, built: bool) -> Result<std::path::PathBuf, String> {
+        let root = std::env::temp_dir().join(format!(
+            "ocelli-f203-volume-assets-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        if built {
+            let volume = root.join("crates/ocelli-wasm/pkg-volume");
+            std::fs::create_dir_all(&volume).map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm.js"),
+                b"// synthetic volume glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm_bg.wasm"),
+                b"synthetic volume binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(root)
+    }
+
+    #[test]
+    fn f203_volume_worker_route_serves_the_checked_in_source_bytes() -> Result<(), String> {
+        // The volume worker's fixed route serves the checked-in script
+        // through its include_str! constant, with the worker policy
+        // attached, exactly as the two F-202 worker routes answer.
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 8 * 1024 * 1024,
+        });
+        let reply = get_reply(&viewer, &f202_worker_get_request("/volume-worker.js"));
+        if reply.status != 200
+            || reply.content_type != "text/javascript; charset=utf-8"
+            || reply.body != VOLUME_WORKER.as_bytes()
+            || !reply.worker_policy
+        {
+            return Err(format!("/volume-worker.js answered {}", reply.status));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f203_volume_worker_built_assets_serve_their_fixed_pair() -> Result<(), String> {
+        // The two fixed volume build assets are read from the pkg-volume
+        // directory by their literal paths, with the glue and binary
+        // content types, the decode pair's own shape.
+        let root = f203_volume_worker_asset_root("built", true)?;
+        let checked = (|| {
+            for (path, bytes, mime) in [
+                (
+                    "/lib/ocelli-volume/ocelli_wasm.js",
+                    b"// synthetic volume glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-volume/ocelli_wasm_bg.wasm",
+                    b"synthetic volume binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+            ] {
+                let reply = library_reply(&root, path);
+                if reply.status != 200
+                    || reply.content_type != mime
+                    || reply.body != bytes
+                    || reply.error.is_some()
+                {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn f203_volume_worker_missing_build_names_its_wasm_volume_command() -> Result<(), String> {
+        // A missing volume module build is 404 with `X-Ocelli-Error: wasm`
+        // and a message naming its actual build prerequisite, the way the
+        // render and decode missing builds answer.
+        let root = f203_volume_worker_asset_root("missing", false)?;
+        let checked = (|| {
+            for path in [
+                "/lib/ocelli-volume/ocelli_wasm.js",
+                "/lib/ocelli-volume/ocelli_wasm_bg.wasm",
+            ] {
+                let reply = library_reply(&root, path);
+                if reply.status != 404 || reply.error != Some("wasm") {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+                if !String::from_utf8_lossy(&reply.body).contains("bin/ocelli.sh wasm-volume") {
+                    return Err(format!("{path} did not name bin/ocelli.sh wasm-volume"));
+                }
             }
             Ok(())
         })();

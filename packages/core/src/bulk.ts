@@ -172,6 +172,80 @@ export function writeStack(wasm: SessionStackExports, keys: readonly StackFrameK
   } catch (error) { wasm.release_bulk(ticket); throw error; }
 }
 
+/**
+ * The volume module's staged-instance bulk channel, F-203 slice D. The same
+ * ticketed shape as [`writeStack`] over the volume session's own exports.
+ */
+export interface SessionVolumeExports extends WasmMemory {
+  volume_alloc(len: number): number;
+  volume_bulk_ticket(): number;
+  volume_release_bulk(ticket: number): number;
+  volume_stage(
+    ticket: number,
+    len: number,
+    series: number,
+    instance: number,
+    stack: number,
+    kind: number,
+    boundary: string,
+  ): number;
+}
+
+/**
+ * One instance's staging arguments. `series` is the page's series key,
+ * `instance` its index in the staged set, and `stack` the slice's position
+ * in the page's stack order, Instance Number, then file name, then frame,
+ * the order the lead ruling after slice C2b review pass 2 names. `kind` is
+ * 0 for raw local file bytes and 1 for a multipart WADO-RS instance body,
+ * which carries its `boundary`.
+ */
+export interface VolumeInstanceStaging {
+  readonly series: number;
+  readonly instance: number;
+  readonly stack: number;
+  readonly kind: 0 | 1;
+  readonly boundary?: string;
+}
+
+/**
+ * Copy one instance's encoded bytes into the volume module and stage them.
+ *
+ * The view is constructed between the allocation and the write and is
+ * unreachable afterwards, the only arrangement that is safe across a memory
+ * growth. A refused stage releases the captured ticket and throws, leaving
+ * the outstanding slot untouched, which the caller releases through
+ * `volume_release_bulk`.
+ */
+export function writeVolumeInstance(
+  wasm: SessionVolumeExports,
+  bytes: Uint8Array,
+  staging: VolumeInstanceStaging,
+): void {
+  if (bytes.byteLength < 1) {
+    throw new OcelliError("LengthMismatch", "instance is empty");
+  }
+  const series = u32(staging.series, "series");
+  const instance = u32(staging.instance, "instance");
+  const stack = u32(staging.stack, "stack");
+  if (staging.kind !== 0 && staging.kind !== 1) {
+    throw new OcelliError("InvalidValue", "kind is not 0 or 1");
+  }
+  if (staging.kind === 1 && (typeof staging.boundary !== "string" || staging.boundary === "")) {
+    throw new OcelliError("InvalidValue", "kind 1 carries no boundary");
+  }
+  const boundary = staging.kind === 1 ? staging.boundary : "";
+  const ptr = wasm.volume_alloc(bytes.byteLength);
+  if (!ptr) throw new OcelliError("AllocationRefused", "volume allocation refused");
+  const ticket = wasm.volume_bulk_ticket();
+  try {
+    new Uint8Array(wasm.memory.buffer, ptr, bytes.byteLength).set(bytes);
+    const staged = wasm.volume_stage(
+      ticket, bytes.byteLength, series, instance, stack, staging.kind, boundary ?? "",
+    );
+    if (!staged) throw new OcelliError("CommitRefused", "volume staging refused");
+  } catch (error) { wasm.volume_release_bulk(ticket); throw error; }
+}
+
 /** The Rust response parser selected for one validated HTTP response. */
 export type DicomwebResponseKind =
   | { readonly type: "qido-json" }

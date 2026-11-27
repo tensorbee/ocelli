@@ -11,6 +11,7 @@ import {
   writeFrame,
   writeCommands,
   writeStack,
+  writeVolumeInstance,
   sessionBulkSink,
   type BulkSink,
   type DicomwebResponseKind,
@@ -1578,5 +1579,119 @@ group("private native CPU resize preview adapter", () => {
     }
     new Uint8Array(memory.buffer,65528,8).set([1,0,0,0,2,0,0,0]);
     expect(previewCpuCanvasResize({memory,previewCpuCanvasResize:()=>65528},1,2,1)).toEqual({width:1,height:2});
+  });
+});
+
+/**
+ * F-203 slice D. `writeVolumeInstance` stages one instance's bytes into the
+ * volume worker's linear memory through the ticketed bulk channel, the same
+ * order HLD 17.2 states and `writeStack` runs: allocate, capture the ticket,
+ * build the view after the allocation, commit by ticket, release on refusal.
+ * The staging arguments are the volume session's own: the page's series key,
+ * the instance index, the slice's position in the page's stack order (the
+ * lead ruling after slice C2b review pass 2), and the body kind, 0 raw local
+ * file bytes and 1 a multipart WADO-RS instance body whose boundary travels
+ * with it. Export parameters are u32, per the pass 3 bulk ruling.
+ */
+group("writeVolumeInstance, F-203 slice D", () => {
+  const BYTES = new Uint8Array([7, 8, 9, 10]);
+  const AT = 4096;
+
+  function volumeFixture() {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const record = { seen: [] as number[], args: [] as unknown[], released: 0 };
+    const wasm = {
+      memory,
+      volume_alloc(len: number) {
+        if (len !== BYTES.byteLength) throw new Error("unexpected alloc length " + len);
+        return AT;
+      },
+      volume_bulk_ticket() { return 91; },
+      volume_release_bulk(ticket: number) {
+        record.released = ticket;
+        return 1;
+      },
+      volume_stage(...args: unknown[]) {
+        record.args = args;
+        record.seen = Array.from(new Uint8Array(memory.buffer, AT, BYTES.byteLength));
+        return 1;
+      },
+    };
+    return { wasm, record };
+  }
+
+  it("copies the bytes after the allocation and commits them by ticket", () => {
+    const { wasm, record } = volumeFixture();
+    writeVolumeInstance(wasm, BYTES, { series: 3, instance: 1, stack: 2, kind: 0 });
+    expect(record.args).toEqual([91, BYTES.byteLength, 3, 1, 2, 0, ""]);
+    expect(record.seen).toEqual(Array.from(BYTES));
+    expect(record.released).toBe(0);
+  });
+
+  it("sends kind 1 with its boundary for a multipart body", () => {
+    const { wasm, record } = volumeFixture();
+    writeVolumeInstance(wasm, BYTES, {
+      series: 3, instance: 1, stack: 2, kind: 1, boundary: "sep",
+    });
+    expect(record.args).toEqual([91, BYTES.byteLength, 3, 1, 2, 1, "sep"]);
+  });
+
+  it("releases the ticket when the stage refuses and names the refusal", () => {
+    const { wasm, record } = volumeFixture();
+    wasm.volume_stage = () => 0;
+    expect(() => writeVolumeInstance(wasm, BYTES, { series: 3, instance: 1, stack: 2, kind: 0 }))
+      .toThrowError(expect.objectContaining({ code: "CommitRefused" }));
+    expect(record.released).toBe(91);
+  });
+
+  it("releases the ticket when an export throws", () => {
+    const { wasm, record } = volumeFixture();
+    wasm.volume_stage = () => { throw new Error("native trap"); };
+    expect(() => writeVolumeInstance(wasm, BYTES, { series: 3, instance: 1, stack: 2, kind: 0 }))
+      .toThrow("native trap");
+    expect(record.released).toBe(91);
+  });
+
+  it("refuses an allocation with no slot and leaves no ticket behind", () => {
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    let tickets = 0;
+    const wasm = {
+      memory,
+      volume_alloc() { return 0; },
+      volume_bulk_ticket() { tickets += 1; return 5; },
+      volume_release_bulk() { return 1; },
+      volume_stage() { return 1; },
+    };
+    expect(() => writeVolumeInstance(wasm, BYTES, { series: 3, instance: 1, stack: 2, kind: 0 }))
+      .toThrowError(expect.objectContaining({ code: "AllocationRefused" }));
+    expect(tickets).toBe(0);
+  });
+
+  it("refuses a series, instance or stack position outside a u32", () => {
+    const { wasm } = volumeFixture();
+    for (const staging of [
+      { series: -1, instance: 1, stack: 2, kind: 0 },
+      { series: 3, instance: 1.5, stack: 2, kind: 0 },
+      { series: 3, instance: 1, stack: 0x1_0000_0000, kind: 0 },
+    ]) {
+      expect(() => writeVolumeInstance(wasm, BYTES, staging))
+        .toThrowError(expect.objectContaining({ code: "InvalidValue" }));
+    }
+  });
+
+  it("refuses a kind that is not 0 or 1 and a kind 1 without its boundary", () => {
+    const { wasm } = volumeFixture();
+    expect(() => writeVolumeInstance(wasm, BYTES, { series: 3, instance: 1, stack: 2, kind: 2 }))
+      .toThrowError(expect.objectContaining({ code: "InvalidValue" }));
+    expect(() => writeVolumeInstance(wasm, BYTES, { series: 3, instance: 1, stack: 2, kind: 1 }))
+      .toThrowError(expect.objectContaining({ code: "InvalidValue" }));
+    expect(() => writeVolumeInstance(wasm, BYTES, { series: 3, instance: 1, stack: 2, kind: 1, boundary: "" }))
+      .toThrowError(expect.objectContaining({ code: "InvalidValue" }));
+  });
+
+  it("refuses empty instance bytes", () => {
+    const { wasm } = volumeFixture();
+    expect(() => writeVolumeInstance(wasm, new Uint8Array(0), { series: 3, instance: 1, stack: 2, kind: 0 }))
+      .toThrowError(expect.objectContaining({ code: "LengthMismatch" }));
   });
 });
