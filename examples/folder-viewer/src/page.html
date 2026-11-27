@@ -4460,7 +4460,12 @@ document.addEventListener("pointerdown", (event) => {
 referenceButton.addEventListener("click", () => setReference(!showReference));
 sliceInterButton.addEventListener("click", () => setSliceInter(!activeViewport()?.sliceInter));
 overlayGridButton.addEventListener("click", () => setOverlayGrid(!activeViewport()?.overlayGrid));
-lensButton.addEventListener("click", () => setLensArmed(!(activeViewport()?.lensArmed)));
+// The lens button reads pressed while the arming is held or a lens is on
+// screen, so the press after a placement is the one that removes the lens.
+lensButton.addEventListener("click", () => {
+  const vp = activeViewport();
+  setLensArmed(vp && (vp.lens || vp.lensArmed) ? false : true);
+});
 document.getElementById("lens-factor").addEventListener("change", (event) => {
   const factor = lensFactor(event.target.value);
   if (factor === null) return;
@@ -5268,11 +5273,13 @@ function syncToolButtons() {
     button.classList.toggle("dim", (vp.tileMode && isDraw(name)) || button.getAttribute("aria-disabled") === "true");
   }
   tileButton.classList.toggle("active", vp.tileMode);
-  // The per-viewport link toggles read the outlined viewport's state.
+  // The per-viewport link toggles read the outlined viewport's state. The
+  // lens button reads pressed while the lens is shown, even though the
+  // placing click consumed the arming.
   for (const [button, held] of [
     [document.getElementById("toggle-sliceinter"), vp.sliceInter],
     [document.getElementById("toggle-overlaygrid"), vp.overlayGrid],
-    [document.getElementById("toggle-lens"), vp.lensArmed],
+    [document.getElementById("toggle-lens"), vp.lensArmed || Boolean(vp.lens)],
   ]) {
     button.classList.toggle("active", Boolean(held));
     button.setAttribute("aria-pressed", held ? "true" : "false");
@@ -10493,18 +10500,20 @@ function lensPressMode(vp, event) {
 function placeLens(vp, point) {
   const factor = lensFactor(document.getElementById("lens-factor").value);
   vp.lens = { x: point.x, y: point.y, radius: 125, factor: factor === null ? 3 : factor };
-  // AC2. The arming is one-shot: the placing click disarms the button, so
-  // every later primary press goes to the active tool until the button
-  // arms the lens again.
+  // AC2. The arming is one-shot: the placing click consumes it, so every
+  // later primary press goes to the active tool until the button arms the
+  // lens again. The button still reads pressed while the lens is shown, and
+  // that press is the one that removes it.
   vp.lensArmed = false;
   syncToolButtons();
   lensNode(vp);
   renderLens(vp);
 }
 
-// The lens button, per-viewport state outside TOOLS. Arming refuses by
-// name where the cell cannot hold a lens, and pressing again removes the
-// placed lens with the armed state.
+// The lens button, per-viewport state outside TOOLS. It reads pressed while
+// the arming is held or a lens is on screen. Arming refuses by name where
+// the cell cannot hold a lens, and a press while it reads pressed removes
+// the placed lens or drops the arming, whichever is held.
 function setLensArmed(on) {
   const vp = activeViewport();
   if (!vp) return;
