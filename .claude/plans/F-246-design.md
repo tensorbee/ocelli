@@ -627,3 +627,22 @@ No operator choice remains open. The design review and repairs are recorded
 in F-246-design-codex-pass-2.md. Performance and memory evidence still
 require implementation-stage execution, including the unchanged observation
 prerequisite before CPU sampling changes.
+
+## Lead rulings after slice C review pass 1, 2026-11-27
+
+- **D3, the lens under Linear.** F-283's lens samples the page's grey at
+  source coordinates, and under Linear the page holds the target raster,
+  not the source, so the lens would draw wrong pixels. Until a Rust
+  provider serves the lens region in the cell's mode, which is not this
+  story, the lens refuses in a Linear cell with F-283's named
+  linear-unavailable sentence, and a placed lens hides with that sentence
+  when its cell switches to Linear and shows again when the cell returns to
+  Nearest. It never draws from the target raster. F-283's browser trip
+  wire, which waits for an interpolation control to exist, becomes the
+  assertion of that sentence.
+- **D2, a new series.** A new series in a cell starts Nearest with no
+  trial, as the state transitions section states.
+- **D4, the size cap.** A Linear request over the capacity limit refuses
+  before any geometry changes: the zoom that would exceed it is not
+  applied, the cell keeps its last usable frame, and the named refusal is
+  shown. README, Use and More describe that behaviour.
