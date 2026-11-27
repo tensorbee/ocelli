@@ -3151,11 +3151,26 @@ function remoteFactsRelay(pair, reply) {
     || !Number.isInteger(facts.windowFn) || facts.windowFn < 0 || facts.windowFn > 2
     // Native RGB may carry the zero-width "no window applied" disposition.
     // Mono still requires its usable window, and RGB never creates one.
-    || (facts.kind === 0 && !remoteWindowFromFacts(facts))) {
+    || (facts.kind === 0 && facts.windowSource !== 2 && !remoteWindowFromFacts(facts))) {
     remoteFailOwner(owner, pair, "The remote frame facts are unusable.");
     return;
   }
   owner.facts = facts;
+  // AC36, the page half of the window_source 2 ruling. The record carries
+  // the no-window disposition, centre 0 and width 0, so only the image's
+  // own window was refused and the samples transferred. The page applies
+  // the request window the displaying cell holds, the way the local request
+  // sends its chosen override window, and without one refuses with the
+  // local route's own code for it, named in today's decode refusal
+  // sentence, which this slice keeps.
+  if (facts.kind === 0 && facts.windowSource === 2) {
+    const requested = remoteRequestWindow(owner.vp);
+    if (!requested) {
+      remoteFailOwner(owner, pair, "The remote frame could not be decoded. Code window.");
+      return;
+    }
+    owner.remoteWindow = requested;
+  }
   // F-247. The frame's own presentation notice, from the facts' plain
   // token, onto the remote cell's corner.
   paintOverlays(owner.vp);
@@ -3589,6 +3604,18 @@ function remoteWindowFromFacts(facts) {
   return { center, width, fn: functions[facts.windowFn] };
 }
 
+// AC36's request window. The displaying cell's own chosen window is the
+// local request's window, the pair requestGrey sends as its chosen
+// override, read once for a record whose own window was refused and never
+// written. The local function token lowercases into the remote window's
+// three names, and an unusable pair refuses, so no guessed window draws.
+function remoteRequestWindow(vp) {
+  const chosen = vp && vp.overrideWindow;
+  if (!chosen) return null;
+  return remoteNormalizeWindow(chosen.center, chosen.width,
+    typeof chosen.fn === "string" ? chosen.fn.toLowerCase() : "");
+}
+
 // Desired camera belongs to this source. Fit's angle is separate from the
 // final angle so replay never silently refits a subsequently rotated view.
 function remoteReplayView(pair, owner, windowOverride, gesture, presetOverride, maskOverride) {
@@ -3633,9 +3660,11 @@ function remoteInitialPresentation(pair, owner) {
   owner.remoteInvert = owner.facts.invert === 1;
   // F-247, review pass 2 D1. The first replay of every remote frame always
   // carries the page's own flag, so the worker's record matches the toggle
-  // whatever press history the pair has.
-  remoteReplayView(pair, owner, remoteWindowFromFacts(owner.facts), undefined, undefined,
-    showPresentationMask ? 1 : 0);
+  // whatever press history the pair has. A refused record window
+  // (window_source 2) leaves the override unset, so the replay falls to the
+  // request window the facts relay applied to the owner.
+  remoteReplayView(pair, owner, remoteWindowFromFacts(owner.facts) ?? undefined, undefined,
+    undefined, showPresentationMask ? 1 : 0);
 }
 
 function remoteViewReady(vp, owner, pair) {
@@ -4103,9 +4132,10 @@ function showRemoteFrame(vp) {
   remoteSyncViewportChrome(vp);
   if (owner.sourceKind === 1) syncSignalControls();
   if (owner.sourceKind === 1) remoteLayoutWaveform(vp);
-  remoteState(owner.sourceKind === 1
+  remoteState((owner.sourceKind === 1
     ? "Showing the remote waveform. ECG controls change this remote view. Show local returns the local source."
-    : "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.");
+    : "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.")
+    + remoteIccNotice(owner));
   paintOverlays(vp);
   paintEdges(vp);
   clearLine(vp);
@@ -5202,6 +5232,29 @@ function showTip(node) {
 function iccWarning(info) {
   if (!info || !info.colour || !info.icc || info.icc_applied) return "";
   return "This image's " + (info.icc_kind || "unsupported") + " ICC profile was not applied.";
+}
+
+// The remote record's icc_kind names, numbered in the folder viewer's
+// read_profile order, the same classification the decode side restates in
+// its record writer. A column outside the table reads as undefined and the
+// local sentence's own fallback names it unsupported.
+function remoteIccKindName(kind) {
+  return ["", "lookup-table", "printer", "device-link", "colour-space",
+    "abstract", "named-colour", "unsupported-class", "greyscale",
+    "unsupported-colour-space", "Lab PCS", "unsupported-PCS", "incomplete",
+    "unsupported-curve", "malformed", "oversized"][kind];
+}
+
+// D-30 on the remote route. The record's icc 2 names a profile present and
+// not applied, and the panel appends the local route's own sentence for the
+// same kind, iccWarning, keyed by the record's icc_kind column. An applied
+// or absent profile appends nothing.
+function remoteIccNotice(owner) {
+  const facts = owner && owner.facts;
+  if (!facts || facts.kind !== 1 || facts.icc !== 2) return "";
+  const warning = iccWarning({ colour: true, icc: facts.icc, icc_applied: false,
+    icc_kind: remoteIccKindName(facts.iccKind) });
+  return warning ? " " + warning : "";
 }
 
 function showSentence() {

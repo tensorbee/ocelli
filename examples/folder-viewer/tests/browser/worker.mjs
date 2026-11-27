@@ -58,7 +58,7 @@
 /* global remoteOwner, remotePairs, remoteFlushBatch, MessagePort, self */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createServer } from "node:net";
 import http from "node:http";
 import { join } from "node:path";
@@ -74,8 +74,16 @@ const SERIES = "2.25.203002";
 const QUADRANTS = "2.25.203003";
 const JXL = "2.25.203004";
 const MASKED = "2.25.203005";
+const ICC_PLAIN = "2.25.203006";
+const ICC_GAMMA = "2.25.203007";
+const ICC_LUT = "2.25.203008";
+const ICC_SPACE = "2.25.203009";
+const ICC_LAB = "2.25.203010";
+const PAD_LIMIT = "2.25.203011";
 const FETCHED = "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.";
 const SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
+const IDLE = "The DICOMweb panel is idle.";
+const WINDOW_REFUSAL = "The remote frame could not be decoded. Code window.";
 const FAILED = "The remote workers failed. Fetch the instance and display it again.";
 
 function text(value, nul = false) {
@@ -217,6 +225,105 @@ function maskedMultiFrameImage(uid) {
   ]);
 }
 
+// F-202 AC22 and AC23. A 60 by 64 native RGB Secondary Capture in five
+// vertical bands of twelve columns, band b storing the device code
+// [5, 64, 128, 192, 255][b] in all three channels, PS3.3 C.7.6.3. An
+// optional ICC profile rides (0028,2000) before Pixel Data, C.7.6.3.1.6.
+// The band centres, columns 6, 18, 30, 42 and 54, sit far from every band
+// edge, so no interpolation straddles two codes.
+function colourBandImage(uid, profile) {
+  const sop = "1.2.840.10008.5.1.4.1.1.7";
+  const codes = [5, 64, 128, 192, 255];
+  const meta = Buffer.concat([
+    longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", text(sop, true)),
+    shortEl(2, 3, "UI", text(uid, true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.1", true)),
+    shortEl(2, 0x12, "UI", text("2.25.203", true))
+  ]);
+  const groupLength = Buffer.alloc(4); groupLength.writeUInt32LE(meta.length);
+  const pixels = Buffer.alloc(60 * 64 * 3);
+  for (let y = 0; y < 64; y++) for (let x = 0; x < 60; x++) {
+    const code = codes[Math.floor(x / 12)];
+    const at = (y * 60 + x) * 3;
+    pixels[at] = code; pixels[at + 1] = code; pixels[at + 2] = code;
+  }
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
+    shortEl(8, 0x16, "UI", text(sop, true)), shortEl(8, 0x18, "UI", text(uid, true)),
+    shortEl(8, 0x60, "CS", text("OT")),
+    shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
+    shortEl(0x28, 2, "US", u16(3)), shortEl(0x28, 4, "CS", text("RGB")),
+    shortEl(0x28, 6, "US", u16(0)),
+    shortEl(0x28, 0x10, "US", u16(60)), shortEl(0x28, 0x11, "US", u16(64)),
+    shortEl(0x28, 0x100, "US", u16(8)), shortEl(0x28, 0x101, "US", u16(8)),
+    shortEl(0x28, 0x102, "US", u16(7)), shortEl(0x28, 0x103, "US", u16(0)),
+    ...(profile ? [longEl(0x28, 0x2000, "OB", profile)] : []),
+    longEl(0x7fe0, 0x10, "OB", pixels)
+  ]);
+}
+
+// F-202 AC36. A windowless MONOCHROME2 Secondary Capture of 15 rows and 10
+// columns, storing 0 to 149 row major, rescale slope 1 and intercept 0,
+// whose Pixel Padding Range Limit 149 arrives without a Pixel Padding
+// Value, PS3.3
+// C.7.5.1.1.2: a limit alone cannot name a range, so the padding attributes
+// cannot be read and the image's own automatic window is refused. The
+// decode record carries window_source 2 with the no-window disposition and
+// the samples still transfer.
+function paddingLimitImage(uid) {
+  const sop = "1.2.840.10008.5.1.4.1.1.7";
+  const meta = Buffer.concat([
+    longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", text(sop, true)),
+    shortEl(2, 3, "UI", text(uid, true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.1", true)),
+    shortEl(2, 0x12, "UI", text("2.25.203", true))
+  ]);
+  const groupLength = Buffer.alloc(4); groupLength.writeUInt32LE(meta.length);
+  const pixels = Buffer.alloc(150 * 2);
+  for (let value = 0; value < 150; value++) pixels.writeUInt16LE(value, value * 2);
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
+    shortEl(8, 0x16, "UI", text(sop, true)), shortEl(8, 0x18, "UI", text(uid, true)),
+    shortEl(8, 0x60, "CS", text("OT")),
+    shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
+    shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
+    shortEl(0x28, 8, "IS", text("1")),
+    shortEl(0x28, 0x10, "US", u16(15)), shortEl(0x28, 0x11, "US", u16(10)),
+    shortEl(0x28, 0x100, "US", u16(16)), shortEl(0x28, 0x101, "US", u16(16)),
+    shortEl(0x28, 0x102, "US", u16(15)), shortEl(0x28, 0x103, "US", u16(0)),
+    shortEl(0x28, 0x121, "US", u16(149)),
+    shortEl(0x28, 0x1052, "DS", text("0")), shortEl(0x28, 0x1053, "DS", text("1")),
+    longEl(0x7fe0, 0x10, "OW", pixels)
+  ]);
+}
+
+// The ICC fixtures. The gamma-1.0 sRGB profile and the lookup-table profile
+// are the committed F-240 fixtures the local route's own ICC tests read,
+// provenance in tests/fixtures/ICC-PROVENANCE.md. The two refused shapes
+// are assembled with the minimal-profile shape of
+// crates/ocelli-pixel/tests/icc.rs:134, the ICC.1:2022 7.2 header over an
+// empty 7.3 tag table and the size field written last: the parse reads the
+// device colour space at 16 and the PCS at 20 before any tag, so each
+// header alone is refused as its named kind and nothing else.
+function iccFixture(name) {
+  return readFileSync(new URL(`../fixtures/icc_${name}.icc`, import.meta.url));
+}
+function minimalIccProfile(space, pcs) {
+  const out = Buffer.alloc(132);
+  out.writeUInt32BE(132, 0);
+  out.set([0x04, 0x40, 0x00, 0x00], 8);
+  out.set(Buffer.from("mntr", "ascii"), 12);
+  out.set(Buffer.from(space, "ascii"), 16);
+  out.set(Buffer.from(pcs, "ascii"), 20);
+  out.set(Buffer.from("acsp", "ascii"), 36);
+  out.set(Buffer.from([0x00, 0x00, 0xf6, 0xd6, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xd3, 0x2d]), 68);
+  // 7.3.1: the tag table begins with a four-byte count, zero here.
+  out.writeUInt32BE(0, 128);
+  return out;
+}
+
 // F-247 AC24. The page-inbound observation, installed before any remote
 // display. The Worker subclass records every message the page receives with
 // a whole-payload walk for ArrayBuffers, so a relayed mask buffer is seen
@@ -249,7 +356,10 @@ async function installPageInboundWrap(page) {
             buffer: hasArrayBuffer(data, 0),
             envelopeMask: data && typeof data === "object" ? Object.hasOwn(data, "mask") : false,
             factsPresentation: typeof facts?.presentation === "string" ? facts.presentation : null,
-            factsMask: facts !== null && typeof facts === "object" ? Object.hasOwn(facts, "mask") : false
+            factsMask: facts !== null && typeof facts === "object" ? Object.hasOwn(facts, "mask") : false,
+            // F-202 AC36. The record's window source column, so the browser
+            // case reads the refused own window straight off the relay.
+            factsWindowSource: typeof facts?.windowSource === "number" ? facts.windowSource : null
           });
         });
       }
@@ -497,17 +607,67 @@ async function lastStageRefusalCode(page) {
   return page.evaluate(() => (window.__f202StageCodes || []).at(-1) ?? null);
 }
 
-async function remotePixels(page) {
+// The newest facts the page received on a worker channel, AC36's direct
+// read of the record's window source column through the inbound wrap.
+async function lastFactsWindowSource(page) {
   return page.evaluate(() => {
+    const seen = window.__f247Inbound || [];
+    for (let at = seen.length - 1; at >= 0; at -= 1) {
+      if (seen[at].factsWindowSource !== null && seen[at].factsWindowSource !== undefined) {
+        return seen[at].factsWindowSource;
+      }
+    }
+    return null;
+  });
+}
+
+async function remotePixels(page, points) {
+  return page.evaluate((at) => {
     const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
     const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
     const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
     const side = Math.min(canvas.width, canvas.height);
     const left = (canvas.width - side) / 2, top = (canvas.height - side) / 2;
-    const values = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]].map(([x, y]) =>
+    const marks = at ?? [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+    return marks.map(([x, y]) =>
       ctx.getImageData(Math.floor(left + side * x), Math.floor(top + side * y), 1, 1).data[0]);
-    return values;
-  });
+  }, points);
+}
+
+// The drawn bytes of a remote frame at named source pixels, read through
+// the same test-only canvas copy remotePixels makes. The drawn extent is
+// the fit of the frame's columns and rows into the canvas, centred, so each
+// point is a source pixel index and the read lands on its centre, where a
+// linear sample is the texel itself.
+async function remoteGridPixels(page, columns, rows, points) {
+  return page.evaluate(([columns, rows, marks]) => {
+    const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+    const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+    const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+    const scale = Math.min(canvas.width / columns, canvas.height / rows);
+    const width = columns * scale, height = rows * scale;
+    const left = (canvas.width - width) / 2, top = (canvas.height - height) / 2;
+    return marks.map(([x, y]) => ctx.getImageData(
+      Math.floor(left + (x + 0.5) * scale), Math.floor(top + (y + 0.5) * scale), 1, 1).data[0]);
+  }, [columns, rows, points]);
+}
+
+// The five band centres of the colour fixture, columns 6, 18, 30, 42 and 54
+// of the 60 by 64 grid, mid-height.
+async function remoteBandPixels(page) {
+  return remoteGridPixels(page, 60, 64, [[6, 32], [18, 32], [30, 32], [42, 32], [54, 32]]);
+}
+
+// Fetch, stage and display one instance of the synthetic upstream, waiting
+// for the panel line the page writes. The suffix is the sentence part a
+// notice appends to the shown line, empty for a frame with no notice.
+async function showRemote(page, uid, suffix = "") {
+  await page.click("#remote-local");
+  await state(page, IDLE);
+  await page.locator("#remote-list button", { hasText: uid }).click();
+  await state(page, FETCHED);
+  await page.click("#remote-display");
+  await state(page, SHOWN + suffix);
 }
 
 // The active cell's local view canvas, read the same test-only way the
@@ -556,7 +716,13 @@ async function main() {
   const armedRelayPort = await freePort(), armedOrigin = `http://127.0.0.1:${armedRelayPort}`;
   const upstream = await startSyntheticDicomweb({ origin, origins: [origin, armedOrigin], study: STUDY, series: SERIES,
     instances: [{ uid: QUADRANTS, part10: quadrantImage(QUADRANTS) }, { uid: JXL, part10: jpegXlImage(JXL) },
-      { uid: MASKED, part10: maskedMultiFrameImage(MASKED) }] });
+      { uid: MASKED, part10: maskedMultiFrameImage(MASKED) },
+      { uid: ICC_PLAIN, part10: colourBandImage(ICC_PLAIN) },
+      { uid: ICC_GAMMA, part10: colourBandImage(ICC_GAMMA, iccFixture("gamma1")) },
+      { uid: ICC_LUT, part10: colourBandImage(ICC_LUT, iccFixture("lut")) },
+      { uid: ICC_SPACE, part10: colourBandImage(ICC_SPACE, minimalIccProfile("CMYK", "XYZ ")) },
+      { uid: ICC_LAB, part10: colourBandImage(ICC_LAB, minimalIccProfile("RGB ", "Lab ")) },
+      { uid: PAD_LIMIT, part10: paddingLimitImage(PAD_LIMIT) }] });
   const nativePort = await freePort();
   const proxy = await relay(port, nativePort);
   let viewer, browser;
@@ -752,6 +918,93 @@ async function main() {
       "the workers stay usable before any draw: the valid instance displays");
     assert.deepEqual(firstErrors, []);
     console.log("AC8: the JPEG XL stage refusal names no fallback draw and the valid instance displays before and after a settled draw:", JSON.stringify(refusal));
+
+    // -----------------------------------------------------------------
+    // F-202 AC22 and AC23, the browser ICC reads. The decode side applies
+    // a profile inside the F-240 subset and refuses one outside it, and
+    // the draw reads through the canvas copy remotePixels makes.
+    // AC22 first, the applied profile against its plain twin. The gamma
+    // 1.0 sRGB profile is F-240's committed fixture, the same samples
+    // crates/ocelli-pixel/tests/icc.rs:322 to :344 prove: the device codes
+    // 5, 64, 128, 192 and 255 per channel draw 38, 137, 188, 225 and 255
+    // through the sRGB encode of IEC 61966-2-1, ICC.1:2022 Table 7's gamma
+    // 0x0100 being the identity TRC. The plain twin draws the device codes
+    // themselves, so the two reads differ by the profile's transform and a
+    // dropped profile is red.
+    await showRemote(page, ICC_PLAIN);
+    assert.deepEqual(await remoteBandPixels(page), [5, 64, 128, 192, 255],
+      "the plain twin draws the device codes");
+    await showRemote(page, ICC_GAMMA);
+    assert.deepEqual(await remoteBandPixels(page), [38, 137, 188, 225, 255],
+      "the applied profile draws the sRGB rows, icc.rs:339 to :343");
+    console.log("AC22: the applied gamma-1.0 sRGB profile draws 38, 137, 188, 225, 255 against the plain twin's device codes");
+
+    // AC23, the refused kinds. A lookup-table profile, a CMYK device space
+    // and a Lab PCS each still draw device RGB and the panel names the
+    // kind with the local route's own D-30 sentence, iccWarning, keyed by
+    // the record's icc_kind column. The kind column is read off the
+    // published facts, so a wrong kind number is red beside the sentence.
+    for (const [uid, kind, kindName] of [
+      [ICC_LUT, 1, "lookup-table"],
+      [ICC_SPACE, 9, "unsupported-colour-space"],
+      [ICC_LAB, 10, "Lab PCS"]
+    ]) {
+      await showRemote(page, uid, ` This image's ${kindName} ICC profile was not applied.`);
+      assert.deepEqual(await remoteBandPixels(page), [5, 64, 128, 192, 255],
+        `${kindName}: the frame draws device RGB`);
+      await page.waitForFunction(() => remoteOwner?.publishedFacts != null);
+      const record = await page.evaluate(() => ({
+        icc: remoteOwner.publishedFacts.icc, kind: remoteOwner.publishedFacts.iccKind }));
+      assert.deepEqual(record, { icc: 2, kind }, `${kindName}: the record's icc columns`);
+    }
+    console.log("AC23: lookup-table, unsupported-colour-space and Lab PCS draw device RGB and the panel names each kind");
+
+    // -----------------------------------------------------------------
+    // F-202 AC36, the page half of the window_source 2 ruling, over the
+    // padding-unreadable instance twice. Its record carries window_source
+    // 2 with the no-window disposition and the samples still transfer.
+    // Without a window the page refuses with the local route's own code
+    // for it, named in today's decode refusal sentence. With the request
+    // window the displaying cell holds, the page applies it to the
+    // transferred samples the way the local request sends its chosen
+    // override window, and the frame draws the local route's bytes, the
+    // ones tests/remote_route.rs proves equal on both routes through the
+    // C.11.2.1.2 LINEAR formula at centre 64 width 128: stored 0 sits on
+    // the lower bound and draws 0, stored 64 draws 128.503937, which
+    // rounds to 129, and stored 149 sits past the upper bound and draws
+    // 255. The instance declares Rows 15 and Columns 10, the same shape as
+    // remote_route.rs's padding_unreadable_instance, so stored s sits at
+    // column s % 10 of row floor(s / 10), and the read takes stored 0 at
+    // (0, 0), stored 64 at (4, 6) and stored 149 at (9, 14).
+    await page.click("#remote-local");
+    await state(page, IDLE);
+    await page.locator("#remote-list button", { hasText: PAD_LIMIT }).click();
+    await state(page, FETCHED);
+    await page.click("#remote-display");
+    await state(page, WINDOW_REFUSAL);
+    assert.equal(await page.evaluate(() => activeViewport().remoteDisplayed), false,
+      "the refused frame drew nothing");
+    assert.equal(await lastFactsWindowSource(page), 2,
+      "the refused record carried window_source 2 to the page");
+    console.log("AC36: without a window the padding-unreadable instance refuses, Code window");
+
+    // With the request window. The cell's chosen window is the local
+    // request's window, sent as the applied pair, and the frame draws at
+    // it. The block leaves the state it found: the override window is
+    // cleared afterwards, so no later display inherits it.
+    await page.evaluate(() => {
+      activeViewport().overrideWindow = { center: 64, width: 128, fn: "LINEAR" };
+    });
+    await page.locator("#remote-list button", { hasText: PAD_LIMIT }).click();
+    await state(page, FETCHED);
+    await page.click("#remote-display");
+    await state(page, SHOWN);
+    assert.equal(await page.evaluate(() => remoteOwner?.publishedFacts?.windowSource), 2,
+      "the accepted record still carries the refused own window");
+    assert.deepEqual(await remoteGridPixels(page, 10, 15, [[0, 0], [4, 6], [9, 14]]),
+      [0, 129, 255], "the request window draws the local route's bytes");
+    await page.evaluate(() => { activeViewport().overrideWindow = null; });
+    console.log("AC36: with the cell's request window the transferred samples draw 0, 129, 255, the local route's bytes");
 
     // ---------------------------------------------------------------
     // F-202 AC25 and AC26, the real wasm traps. The trap modules are the

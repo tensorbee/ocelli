@@ -1186,6 +1186,24 @@ describe("the render worker's commit path", () => {
     }
   });
 
+  it("admits the refused automatic window source in its facts check", async () => {
+    // AC36. window_source 2 is the image's own window refused, the local
+    // route's window refusal with the no-window disposition, centre 0 and
+    // width 0. The samples still transfer and the page applies a request
+    // window to them, so the check admits the code and the relay carries
+    // the record's fields whole. 3 and above stay refused.
+    const fixture = makeGlue();
+    const { realm, port } = await bootReady(fixture);
+    const intent = await showMiss(realm, 2, 0, 1);
+    const relay = await deliverDecode(port, 2, intent, 0,
+      { ...FACTS, windowSource: 2, windowCenter: 0, windowWidth: 0, windowIndex: 0xffffffff });
+    expect(relay.facts).toMatchObject({
+      windowSource: 2,
+      windowCenter: 0,
+      windowWidth: 0,
+    });
+  });
+
   it("refuses a frame whose transfer length contradicts its handoff meta before any export", async () => {
     const fixture = makeGlue();
     const { realm, port } = await bootReady(fixture);

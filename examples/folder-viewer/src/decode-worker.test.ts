@@ -550,6 +550,31 @@ describe("the decode worker's staged decode path", () => {
     expect(typeof facts.series).toBe("bigint");
   });
 
+  it("admits the refused automatic window source and relays its no-window disposition", async () => {
+    // AC36. window_source 2 is the image's own window refused, the local
+    // route's window refusal with the no-window disposition: centre 0,
+    // width 0, window_fn LINEAR and the automatic index. The samples still
+    // transfer, so the page can apply a request window to them, and the
+    // parse admits the code and relays the record's fields whole.
+    const fixture = makeGlue({
+      factsRecord: factsRecordBytes({
+        windowSource: 2,
+        windowCenter: 0,
+        windowWidth: 0,
+        windowIndex: 0xffff_ffff,
+      }),
+    });
+    const { realm } = await bootStaged(fixture);
+    send(realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
+    const reply = await waitReply(2, "facts");
+    expect(reply.facts).toMatchObject({
+      windowSource: 2,
+      windowCenter: 0,
+      windowWidth: 0,
+      windowIndex: 0xffff_ffff,
+    });
+  });
+
   it("maps the presentation notice code to the plain facts token, F-247", async () => {
     // Code 1 is the absent shutter display value, C.7.6.11's undefined
     // case, and the facts object carries it as the plain token string.
@@ -784,7 +809,9 @@ describe("the decode worker's refusals", () => {
       { windowCenter: NaN },
       { windowFn: 5 },
       { invert: 2 },
-      { windowSource: 2 },
+      // window_source 2 is admitted since AC36, so the first refused source
+      // is 3.
+      { windowSource: 3 },
       { icc: 3 },
       { icc: 2, iccKind: 0 },
       { icc: 0, iccKind: 9 },

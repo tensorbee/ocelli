@@ -1261,7 +1261,10 @@ function validateFacts(facts) {
     !Number.isFinite(facts.windowWidth) ||
     (facts.windowFn !== 0 && facts.windowFn !== 1 && facts.windowFn !== 2) ||
     (facts.invert !== 0 && facts.invert !== 1) ||
-    (facts.windowSource !== 0 && facts.windowSource !== 1) ||
+    // 2 is the image's own window refused, the local route's window refusal
+    // with the no-window disposition. The page applies a request window to
+    // the transferred samples, so the code is admitted here.
+    (facts.windowSource !== 0 && facts.windowSource !== 1 && facts.windowSource !== 2) ||
     !Number.isSafeInteger(facts.windowIndex) ||
     facts.windowIndex < 0 ||
     facts.windowIndex > U32_MAX ||

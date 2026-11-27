@@ -623,7 +623,10 @@ function parseFactsRecord(record) {
     !Number.isFinite(windowWidth) ||
     windowFn > WINDOW_FN_MAX ||
     invert > 1 ||
-    windowSource > 1 ||
+    // 2 is the image's own window refused, the local route's window refusal
+    // with the no-window disposition. The samples still transfer and the
+    // page applies a request window to them, so the code is admitted.
+    windowSource > 2 ||
     icc > 2 ||
     (icc === 2 ? iccKind < ICC_KIND_MIN || iccKind > ICC_KIND_MAX : iccKind !== 0) ||
     parseCount === 0 ||
