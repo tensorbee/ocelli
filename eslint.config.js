@@ -706,6 +706,10 @@ const config = tseslint.config(
         // F-226's forget.mjs bounds its node-side census fetches with
         // AbortSignal.timeout, so a process that stops answering fails.
         AbortSignal: "readonly",
+        // F-284's marks-history.mjs reads the page's annotation store and
+        // the remote ownership the new controls refuse under.
+        annState: "readonly",
+        remoteOwns: "readonly",
       },
     },
   },

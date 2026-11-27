@@ -475,7 +475,7 @@ describe("review closure controls", () => {
   it("deleting a mark aborts its already-reading video measurement body", async () => {
     const f = fixture(), abort = new AbortController(), note = { id: 8 }, requests = new WeakMap(), pool = new Set([abort]); requests.set(note, { abort, pool });
     const p = page([...common, "readVideoBytes", "deleteSelected", "displayedImage", "cancelVideoMeasurement"], { activeViewport: () => ({ paintedImage: f.image }), selected: 8, noteKey: () => "k", notes: new Map([["k", [note]]]),
-      videoMeasurements: requests, markStudyChanged: vi.fn(), renderInkAll: vi.fn(), paintMarks: vi.fn() });
+      videoMeasurements: requests, markStudyChanged: vi.fn(), renderInkAll: vi.fn(), paintMarks: vi.fn(), commitMarks: vi.fn() });
     const cancel = vi.fn(); const stream = new ReadableStream({ cancel });
     const work = p.call<Promise<unknown>>("readVideoBytes", new Response(stream), 4096, abort.signal);
     p.call("deleteSelected"); expect(abort.signal.aborted).toBe(true); expect(pool.size).toBe(0); expect(requests.has(note)).toBe(false);

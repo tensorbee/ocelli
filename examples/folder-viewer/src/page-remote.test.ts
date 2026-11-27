@@ -244,7 +244,8 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     showLetters: true,
     showReference: true,
     viewports: [],
-    draft: null, move: null, grip: null, drag: null,
+    draft: null, move: null, grip: null, drag: null, sculpt: null, sculptEnd: () => {},
+    MAC_PLATFORM: false,
     wheelCell: null, wheelFrame: 0, wheelAcc: 0, wheelSign: 0, wheelIdle: 0, pendingDelta: 0,
     playing: false, selected: null, noteInput: fakeNode(),
     wrap: {

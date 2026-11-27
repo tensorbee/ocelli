@@ -458,7 +458,8 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    W/L, Region window `Y`), the drawing tools (Length, Angle `Q`, Cobb `J`,
    Bidirectional `B`, Rectangle, Ellipse, Freeform, Arrow `U`, Probe `X`,
    Circle ROI, Height, Spline ROI, Livewire contour, ETDRS grid, Drag
-   probe and Text, whose six new controls have no key yet), the view (Invert,
+   probe, Eraser, Sculptor and Text, whose eight new controls have no key
+   yet), the view (Invert,
    Rotate 90, Flip horizontal, Flip vertical), the
    display (Pointer cross, Magnifier, Corners, Orientation letters), the
    layout (Layout `G`, which opens a 3 by 3 picker, Four images `Shift G`,
@@ -716,7 +717,16 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    pixels of the first anchor. The ETDRS grid needs isotropic Pixel
    Spacing or Imager Pixel Spacing, and its pointer readout names the
    region. The drag probe shows the column, row and modality value while
-   held and keeps nothing. Save marks downloads one DICOM SR TID 1500 file
+   held and keeps nothing. The eraser removes every mark on the image
+   whose drawn geometry comes within ten screen pixels of the click, in
+   one undo step, and Undo brings it back. The sculptor pushes a freehand
+   or spline mark to the edge of the cursor circle, the circle sized from
+   the view and the distance to the contour, and the mark is measured
+   again. Undo and Redo sit on buttons beside Save marks and ride
+   Ctrl+Z and Ctrl+Shift+Z, Cmd+Z and Cmd+Shift+Z on a Mac, walking the
+   mark history of the open folder fifty entries deep, and each button is
+   disabled while its stack is empty. Opening another folder clears the
+   history with the marks. Save marks downloads one DICOM SR TID 1500 file
    per study for the Freeform, Rectangle, Ellipse, Length, Text, Circle,
    Height, Cobb, Bidirectional, Arrow, Probe, Spline and Livewire marks,
    and one Key Object Selection file per study for the key images. Nothing

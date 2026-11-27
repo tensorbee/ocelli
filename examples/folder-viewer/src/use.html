@@ -974,7 +974,7 @@ const length = contentTree({
   ],
 });
 if (length === null) throw new Error("the tree was refused");</code></pre>
-    <p>Annotation state is immutable. Each call returns a new state or <code>null</code> for a refusal, and undo and redo are stacks on that state.</p>
+    <p>Annotation state is immutable. Each call returns a new state or <code>null</code> for a refusal, and undo and redo are stacks on that state. Unchanged records are shared by identity, so one put copies one record, and the history holds at most fifty entries, the oldest dropped.</p>
 <pre><code>import {
   annotationsForFrame, createAnnotationState, putAnnotation, redoAnnotation, undoAnnotation,
 } from "@ocelli/core";

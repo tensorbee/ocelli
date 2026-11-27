@@ -102,7 +102,7 @@ function signalHarness() {
     showFault: vi.fn((_vp: unknown, text: string) => { dom.fault.textContent = text; }),
     hideFault: vi.fn(() => { dom.fault.textContent = ""; }),
     paintOverlays: vi.fn(), paintEdges: vi.fn(), renderInk: vi.fn(), clearLine: vi.fn(), leavePointerFor: vi.fn(),
-    draft: null, move: null, grip: null, drag: null, cancelDraft: vi.fn(),
+    draft: null, move: null, grip: null, drag: null, sculpt: null, sculptEnd: vi.fn(), cancelDraft: vi.fn(),
     syncWindowList: vi.fn(),
     // F-248. The histogram panel the remote paths invalidate.
     histogram: { generation: 0, timer: 0, issued: null, committed: null, counts: null, span: null },

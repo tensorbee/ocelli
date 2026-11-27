@@ -156,6 +156,9 @@ async function startSyntheticDicomweb({ origin, study, series, instances }) {
   const url = `http://127.0.0.1:${port}/dicom-web`;
 
   async function close() {
+    // A fetch whose body the closing browser never drained leaves an open
+    // keep-alive socket, which server.close alone waits on forever.
+    server.closeAllConnections?.();
     await new Promise((resolve, reject) => {
       server.close((error) => {
         if (error !== undefined && error !== null) {
