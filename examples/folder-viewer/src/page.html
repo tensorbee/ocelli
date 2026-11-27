@@ -393,6 +393,24 @@
     border-top: none;
     box-shadow: 0 1px 2px #000000;
   }
+  /* F-246. The per-cell interpolation selector. It sits above the bottom
+     edge's centre line, where neither corner text nor the scale bar nor an
+     edge letter reaches, and it is the one cell control that places its own
+     pointer events. */
+  .interp {
+    position: absolute;
+    bottom: 34px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 3;
+  }
+  .interp select {
+    font: 12px/1.35 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+    color: #f0f0f0;
+    background: rgba(0, 0, 0, 0.55);
+    border: 1px solid rgba(240, 240, 240, 0.5);
+    border-radius: 3px;
+  }
   #cross-h, #cross-v {
     position: absolute;
     background: rgba(240, 240, 240, 0.75);
@@ -962,6 +980,7 @@
     </div>
     <div class="overlay br"></div>
     <div class="scale" hidden><span class="scale-label"></span><div class="scale-line"></div></div>
+    <label class="interp" hidden><span class="sr">Interpolation</span><select class="interp-select" aria-label="Interpolation" data-sentence="The interpolation this viewport draws with. Nearest shows stored texels, Linear blends the display chain's own values. The choice is per viewport and links never copy it."><option value="0">Nearest</option><option value="1">Linear</option></select></label>
     <div class="edge left" hidden></div>
     <div class="edge right" hidden></div>
     <div class="edge top" hidden></div>
@@ -1989,6 +2008,16 @@ function blankViewport(cell) {
     // the overlay grid the plane line of every image of their series.
     sliceInter: false, overlayGrid: false,
     overrideWindow: null, draftWindow: null, activePreset: null, windowIndex: 0, invert: false,
+    // F-246. The committed interpolation, 0 Nearest and 1 Linear, and the
+    // trial choice a successful current draw commits. The target raster
+    // extent and the two axis scales the placement arithmetic uses are the
+    // drawn canvas's own, separate from imageWidth/imageHeight, which stay
+    // the source frame's extent. The tile grid's cell box is measured into
+    // tileBoxW/H by the paths that lay the grid out, so the cache key never
+    // touches the DOM.
+    interpolation: 0, interpTrial: null,
+    cssScaleX: 1, cssScaleY: 1,
+    tileBoxW: 0, tileBoxH: 0,
     tileMode: false,
     imageWidth: 0, imageHeight: 0, aspectX: 1, aspectY: 1,
     shownWindow: null, shownFacts: null, zoomLabel: "100%",
@@ -2458,6 +2487,12 @@ function remotePrepareActivation(vp) {
   vp.windowChoice = (vp.windowChoice || 0) + 1;
   vp.liveDirty = false;
   vp.draftWindow = null;
+  // F-246. The remote frame is a new display source: the local trial ends
+  // and the viewport starts again at Nearest. The remote owner carries its
+  // own committed mode from here.
+  vp.interpTrial = null;
+  vp.interpolation = 0;
+  updateInterpControl(vp);
   if (draft?.cell === vp.cell) cancelDraft();
   for (const gesture of [move, grip]) {
     if (!gesture || gesture.cell !== vp.cell) continue;
@@ -2742,6 +2777,11 @@ async function remoteDisplay(target) {
       presets: [],
       presetGeneration: null,
       choice: 0,
+      // F-246. The per-owner interpolation generation, the trial waiting to
+      // ride a batch and the trial the last commands batch actually sent.
+      // A terminal worker refusal restores the selector from the failed
+      // generation alone, so a newer intent is never rolled back.
+      interpGeneration: 0, interpPending: null, interpSent: null,
       decodeGeneration: null, renderGeneration: null, intent: null,
       decodeReleased: false, renderReleased: false,
       showId: 0,
@@ -3847,7 +3887,10 @@ function remoteQueueBatch(pair, owner, commands, remoteWindow, gesture, remotePr
     buffer: packed.buffer, remoteWindow, remotePreset,
     // F-247. The flag-only mask accept rides the envelope beside the
     // packed commands.
-    mask };
+    mask,
+    // F-246. The pending interpolation trial rides the same way, committed
+    // at send like the window choice.
+    interp: owner.interpPending || undefined };
   remoteScheduleBatch(pair);
 }
 
@@ -3875,6 +3918,40 @@ function remoteQueueMaskFlag(pair, owner, mask) {
   }
   if (owner.queuedFrame !== null) return;
   remoteQueueBatch(pair, owner, [], remoteWindowCandidate(pair, owner), undefined, undefined, mask);
+}
+
+// F-246. The remote selector's trial. The mode is an intent committed at
+// successful batch dispatch, like the window controls: the trial rides the
+// batch already waiting, stays pending across a frame step and rides that
+// step's own replay, or queues a mode-only batch whose empty command buffer
+// the existing packer accepts. The worker validates, applies, redraws and
+// publishes once, and a terminal refusal names the failed trial's
+// generation and the mode it restored.
+function remoteChooseInterpolation(vp, mode) {
+  const owner = remoteOwner;
+  const pair = owner ? remotePairs.get(owner.spawn) : null;
+  if (!owner || owner.vp !== vp || !pair || pair.dead || owner.intent === null) {
+    refuseInterpolation(vp, "The remote frame is not showing.");
+    return;
+  }
+  // A waveform source refuses by name before the image facts are asked
+  // for, because a waveform owner carries no frame facts at all. A video
+  // or orthographic source never reaches a remote owner here: the display
+  // route stages drawable image frames only.
+  if (owner.sourceKind !== 0) { refuseInterpolation(vp, HISTOGRAM_WAVEFORM); return; }
+  if (!owner.facts) {
+    refuseInterpolation(vp, "The remote frame is not showing.");
+    return;
+  }
+  owner.interpGeneration += 1;
+  owner.interpPending = { mode, generation: owner.interpGeneration };
+  const pending = pair.batch;
+  if (pending && pending.owner === owner && pending.kind === undefined) {
+    pending.interp = owner.interpPending;
+    return;
+  }
+  if (owner.queuedFrame !== null) return;
+  remoteQueueBatch(pair, owner, [], remoteWindowCandidate(pair, owner), undefined, undefined, undefined);
 }
 
 function remoteFlushBatch(pair) {
@@ -3939,6 +4016,23 @@ function remoteFlushBatch(pair) {
       || batch.owner.renderGeneration !== batch.generation || batch.owner.frameFailed
       || batch.owner.choice !== batch.choice) return;
     if (!reply || reply.ok !== true || reply.generation !== batch.generation || reply.intent !== batch.intent) {
+      // F-246. A terminal interpolation refusal carries the mode the worker
+      // restored beside the failed trial's own generation, so the selector
+      // follows it only when no newer intent supersedes that trial. A
+      // retryable blit refusal names the generation alone: the worker keeps
+      // the trial and retries it, so the page keeps its intent and selector.
+      const failed = reply && reply.kind === "status"
+        && Number.isSafeInteger(reply.interpolationGeneration)
+        && batch.owner.interpSent && batch.owner.interpSent.generation === reply.interpolationGeneration;
+      if (failed) {
+        batch.owner.interpSent = null;
+        if (reply.previousInterpolation === 0 || reply.previousInterpolation === 1) {
+          batch.owner.vp.interpolation = reply.previousInterpolation;
+          updateInterpControl(batch.owner.vp);
+        } else if (batch.owner.interpPending === null) {
+          batch.owner.interpPending = { mode: batch.interp.mode, generation: reply.interpolationGeneration };
+        }
+      }
       remoteFailOwner(batch.owner, pair, "The remote presentation could not be applied.");
       return;
     }
@@ -3948,10 +4042,21 @@ function remoteFlushBatch(pair) {
   } });
   if (!remotePost(pair, "render", { kind: "commands", id, generation: batch.generation,
     intent: batch.intent, frame: batch.frame, buffer: batch.buffer,
-    ...(batch.mask !== undefined ? { mask: batch.mask } : {}) }, [batch.buffer])) return;
+    ...(batch.mask !== undefined ? { mask: batch.mask } : {}),
+    ...(batch.interp ? { interpolation: batch.interp.mode,
+      interpolationGeneration: batch.interp.generation } : {}) }, [batch.buffer])) return;
   // Commit the logical choice at send, without waiting for an ACK. Only
   // publication waits for the qualified command status above.
   batch.owner.remoteWindow = batch.remoteWindow;
+  // F-246. The send commits the interpolation trial: the selector follows
+  // the dispatched intent, and the sent record is what a terminal refusal
+  // restores from when its generation is still the newest.
+  if (batch.interp) {
+    batch.owner.interpSent = batch.interp;
+    if (batch.owner.interpPending === batch.interp) batch.owner.interpPending = null;
+    batch.owner.vp.interpolation = batch.interp.mode;
+    updateInterpControl(batch.owner.vp);
+  }
   // F-247, review pass 1 D3. The send is the acknowledgement of the page's
   // mask flag: a pending press of exactly this flag is answered, and a
   // newer press stays pending for the next batch.
@@ -4615,6 +4720,14 @@ function relayout() {
   for (const vp of shownViewports()) {
     vp.layoutDirty = true;
     layoutViewport(vp);
+    // F-246. The tile grid's box is re-measured with the layout, so a
+    // resized cell re-derives the tiles' display extents.
+    const extentCell = vp.dom.tiles.querySelector("canvas");
+    if (extentCell) {
+      const box = extentCell.parentElement.getBoundingClientRect();
+      vp.tileBoxW = Math.max(0, box.width);
+      vp.tileBoxH = Math.max(0, box.height);
+    }
     for (const node of vp.dom.tiles.querySelectorAll("canvas")) sizeTile(node);
   }
 }
@@ -6540,6 +6653,13 @@ async function pumpMain(vp) {
           syncStage(vp);
           break;
         }
+        // F-246. A failed display trial keeps the committed mode and the
+        // last usable pixels: the trial ends, the selector follows the
+        // commit, and the fault names the refusal.
+        if (vp.interpTrial) {
+          vp.interpTrial = null;
+          updateInterpControl(vp);
+        }
         showFault(vp, error instanceof Error ? error.message : "the frame could not be shown");
         faultShown(vp, image);
         break;
@@ -6579,6 +6699,79 @@ function honourOwedDraw(vp) {
   pumpMain(vp);
 }
 
+// F-246. One shared animation frame re-asks every shown viewport whose
+// laid-out raster extent the last grey does not carry: a resize, a zoom, a
+// device pixel ratio change or a new aspect commits new geometry, and the
+// draw at the old extent would be scaled a second time by the browser.
+let displaySyncFrame = 0;
+
+function scheduleDisplaySync() {
+  if (displaySyncFrame) return;
+  displaySyncFrame = requestAnimationFrame(() => {
+    displaySyncFrame = 0;
+    for (const vp of shownViewports()) syncDisplayDraw(vp);
+  });
+}
+
+function syncDisplayDraw(vp) {
+  if (!vp.grey || vp.mainBusy || vp.liveBusy || vp.tileMode) return;
+  if (remoteOwns(vp) || vp.signalDisplayed || vp.signalRequest) return;
+  const image = currentImage(vp);
+  if (!image || image.info.waveform || videoImage(image) || !drawable(image.info)) return;
+  // A draw for an image the viewport has since left is the pump's own
+  // entry-point business, not this re-ask.
+  if (vp.paintedImage !== image) return;
+  // The grey must be the raster the current state derives: a display reply
+  // at the derived extent under a selected Linear, or the source-size reply
+  // under the committed Nearest.
+  const display = displayRequestFor(image, vp);
+  const wantW = display ? display[1] : vp.imageWidth;
+  const wantH = display ? display[2] : vp.imageHeight;
+  if (vp.grey.width === wantW && vp.grey.height === wantH) return;
+  pumpMain(vp);
+}
+
+// F-246. The per-cell selector's visible state. It is offered while the
+// viewport names any series image, local or remote, because an unsupported
+// source refuses by name instead of hiding the control; it hides on an
+// empty or faulted cell. It follows the committed mode: a trial never moves
+// it, and every refusal path restores it from the commit.
+function updateInterpControl(vp) {
+  const dom = vp.dom;
+  if (!dom || !dom.interpSelect) return;
+  const remoteImage = remoteOwns(vp) && remoteOwner && remoteOwner.vp === vp
+    && remoteOwner.sourceKind === 0 && remoteOwner.facts;
+  const image = currentImage(vp);
+  const offered = Boolean(remoteImage || image);
+  if (dom.interp.hidden !== !offered) dom.interp.hidden = !offered;
+  const committed = String(vp.interpolation);
+  if (dom.interpSelect.value !== committed) dom.interpSelect.value = committed;
+}
+
+function refuseInterpolation(vp, sentence) {
+  vp.interpTrial = null;
+  updateInterpControl(vp);
+  if (vp.cell === activeCell) status.textContent = sentence;
+}
+
+// A choice is a trial. The select keeps the committed mode until a
+// successful current draw commits the trial's mode and pixels together;
+// every refusal keeps the committed mode, the old pixels and a named
+// sentence. The same mode repeats still validate: the request runs, and an
+// unchanged state idles through the cache.
+function chooseInterpolation(vp, mode) {
+  if (remoteOwns(vp)) { remoteChooseInterpolation(vp, mode); return; }
+  const image = currentImage(vp);
+  if (!image || image.info.waveform) { refuseInterpolation(vp, HISTOGRAM_WAVEFORM); return; }
+  if (videoImage(image)) { refuseInterpolation(vp, "Not available on a video frame."); return; }
+  if (!drawable(image.info)) {
+    refuseInterpolation(vp, "this image has a colour space this build cannot draw");
+    return;
+  }
+  vp.interpTrial = { mode };
+  pumpMain(vp);
+}
+
 function applyGrey(vp, grey, image) {
   if (vp.signalDisplayed || vp.signalRequest) return false;
   if (image !== currentImage(vp)) return false;
@@ -6602,8 +6795,11 @@ function adoptGrey(vp, grey, image) {
   const previous = vp.paintedImage;
   const dom = vp.dom;
   hideFault(vp);
-  vp.imageWidth = grey.width;
-  vp.imageHeight = grey.height;
+  // F-246. The source frame's own extent stays in the image dimensions and
+  // the SVG viewBox, whether the reply was drawn at a target extent or at
+  // the source size.
+  vp.imageWidth = grey.sourceWidth || grey.width;
+  vp.imageHeight = grey.sourceHeight || grey.height;
   const aspect = greyAspect(grey.facts);
   vp.aspectX = aspect.x;
   vp.aspectY = aspect.y;
@@ -6621,6 +6817,14 @@ function adoptGrey(vp, grey, image) {
   vp.overlayBits = grey.overlayBits;
   vp.shutterState = grey.shutter;
   vp.paintedImage = image;
+  // F-246. A display reply's draw commits its mode and pixels together, and
+  // the visible selector follows the committed state. A source-size reply
+  // changes no mode.
+  if (grey.interpMode != null) {
+    vp.interpolation = grey.interpMode;
+    if (vp.interpTrial && vp.interpTrial.mode === grey.interpMode) vp.interpTrial = null;
+  }
+  updateInterpControl(vp);
   // Review pass 6, D2. The key the accepted paint showed, read with the
   // same committed state the grey was asked under, so the pump's yield can
   // recognise a screen that already names its state and leave the draw
@@ -6629,7 +6833,7 @@ function adoptGrey(vp, grey, image) {
   vp.paintedFile = image.file;
   vp.paintedWindowWord = windowWord(vp, image);
   vp.videoNotice = "";
-  const viewBox = "0 0 " + grey.width + " " + grey.height;
+  const viewBox = "0 0 " + vp.imageWidth + " " + vp.imageHeight;
   if (vp.inkViewBox !== viewBox) {
     dom.ink.setAttribute("viewBox", viewBox);
     dom.refs.setAttribute("viewBox", viewBox);
@@ -6693,8 +6897,66 @@ function cacheKey(image, view) {
   const win = view.overrideWindow
     ? view.overrideWindow.center + "/" + view.overrideWindow.width + "/" + view.overrideWindow.fn
     : (view.activePreset || (image.info.colour ? "colour" : "file" + fileKeyIndex(image, view) + "/" + seriesHeader(image, view)));
+  // F-246. Cache identity adds the committed or trialled mode and the
+  // unrotated target extent the reply is drawn at. A source-size reply, a
+  // waveform, a video and a remote cell derive no display request and keep
+  // the empty tail word.
+  const display = displayRequestFor(image, view);
   return fileSerial(image.file) + "\0" + image.frame + "\0" + win + "\0" + (view.invert ? "1" : "0")
-    + "\0" + (showPresentationMask ? "1" : "0");
+    + "\0" + (showPresentationMask ? "1" : "0")
+    + "\0" + (display ? display[0] + "@" + display[1] + "x" + display[2] : "");
+}
+
+// F-246. One display request for this image in this view, or null. Only a
+// selected or trialled Linear sends one: the committed Nearest draws the
+// source-size reply the page has always drawn, so the default state keeps
+// its own behavior and no silent nearest substitution can hide behind it.
+// The extent is the unrotated target device extent the drawn canvas lays
+// out at. It follows the same picture extent the layout rounds: fit and
+// free zoom take the drawn picture extent times the device pixel ratio with
+// the height rounded from the rounded width exactly as the layout rounds
+// it, one-to-one takes the identity extents, and the tile grid takes each
+// tile's fitted device box from the measured tileBoxW/H. Pan, rotation and
+// flips are shell placement and never enter the extent. A waveform, a
+// video, an undrawable image, a remote-owned cell and any view without
+// interpolation state derive no display request.
+function displayRequestFor(image, view) {
+  if (!view || view.interpolation === undefined || !view.dom) return null;
+  const mode = view.interpTrial ? view.interpTrial.mode : view.interpolation;
+  if (mode !== 1) return null;
+  if (image.info.waveform || videoImage(image) || !drawable(image.info)) return null;
+  if (view.signalDisplayed || view.signalRequest || remoteOwns(view)) return null;
+  const columns = Number(image.info.columns) || view.imageWidth;
+  const rows = Number(image.info.rows) || view.imageHeight;
+  if (!columns || !rows) return null;
+  const ratio = window.devicePixelRatio || 1;
+  if (view.tileMode) {
+    if (!view.tileBoxW || !view.tileBoxH) return null;
+    // Each tile fits the image's displayed shape, the same rows times
+    // aspectY over aspectX shape the single view's picture extent has,
+    // into the tile cell's box, then rounds that extent to whole device
+    // pixels, the height from the rounded width exactly as the layout
+    // rounds it.
+    const perRow = view.aspectY / view.aspectX;
+    const fit = Math.min(view.tileBoxW / columns, view.tileBoxH / (rows * perRow));
+    if (!Number.isFinite(fit) || fit <= 0) return null;
+    const targetW = Math.max(1, Math.round(columns * fit * ratio));
+    const targetH = Math.max(1, Math.round(targetW * rows * perRow / columns));
+    return [view.interpTrial ? view.interpTrial.mode : view.interpolation, targetW, targetH];
+  }
+  if (view.zoomMode === "one") {
+    return [
+      view.interpTrial ? view.interpTrial.mode : view.interpolation,
+      Math.max(1, Math.round(columns * view.aspectX / view.aspectY)),
+      rows
+    ];
+  }
+  const scale = view.zoomMode === "fit" ? fitScale(view, columns, rows) : view.scale;
+  if (!scale || scale <= 0) return null;
+  const pictureW = columns * scale * view.aspectX;
+  const targetW = Math.max(1, Math.round(pictureW * ratio));
+  const targetH = Math.max(1, Math.round(targetW * rows * view.aspectY / (columns * view.aspectX)));
+  return [view.interpTrial ? view.interpTrial.mode : view.interpolation, targetW, targetH];
 }
 
 function dropCache() {
@@ -7232,6 +7494,15 @@ async function requestGrey(image, options) {
     const series = seriesHeader(image, window);
     if (series) headers["X-Ocelli-Series-Window"] = series;
   }
+  // F-246. A display request rides the same request: the three headers
+  // occur together, the mode first. A view without one sends no headers and
+  // keeps the source-size reply.
+  const display = displayRequestFor(image, view);
+  if (display) {
+    headers["X-Ocelli-Interpolation"] = String(display[0]);
+    headers["X-Ocelli-Display-Width"] = String(display[1]);
+    headers["X-Ocelli-Display-Height"] = String(display[2]);
+  }
   const baseCurrent = options.ticket || (() => !options.current || options.current());
   const transport = options.transport || (options.transport = { file: null });
   const current = () => baseCurrent() && (!videoImage(image) || transport.file === null || filePosts.get(image.file) === transport.file);
@@ -7276,6 +7547,11 @@ async function requestGrey(image, options) {
     }
     const width = Number(response.headers.get("X-Ocelli-Width"));
     const height = Number(response.headers.get("X-Ocelli-Height"));
+    // F-246. A display reply names the drawn target in Width/Height and the
+    // source frame's own extent beside it. The source extent never becomes
+    // a target pixel count and the target never becomes a stored dimension.
+    const sourceWidth = headerNumber(response, "X-Ocelli-Source-Width");
+    const sourceHeight = headerNumber(response, "X-Ocelli-Source-Height");
     const channels = Number(response.headers.get("X-Ocelli-Channels"));
     const expected = width * height * channels;
     if (videoImage(image) && (!image.video.source || width !== image.video.source.visibleSize.width ||
@@ -7299,6 +7575,12 @@ async function requestGrey(image, options) {
       width,
       height,
       channels,
+      // F-246. The requested mode and the source extent, null on a
+      // source-size reply. adoptGrey commits a display reply's mode and
+      // keeps the source extent in the viewport's image dimensions.
+      interpMode: display ? display[0] : null,
+      sourceWidth: display ? sourceWidth : null,
+      sourceHeight: display ? sourceHeight : null,
       paletteFallback: response.headers.get("X-Ocelli-Palette-Fallback") === "1",
       overlayBits: headerNumber(response, "X-Ocelli-Overlay-Bits") || 0,
       shutter: response.headers.get("X-Ocelli-Shutter") || "none",
@@ -7462,7 +7744,11 @@ function paintGrey(context, node, grey) {
     node.height = grey.height;
   }
   let buffer = canvasBuffers.get(node);
-  if (sizeChanged || !buffer) {
+  // F-246. The prepared-slot branch above can resize the node without
+  // touching the buffer, so the buffer's own extent is checked beside the
+  // node's: a display reply and a source-size reply alternate on one canvas
+  // and a stale buffer would paint a corner patch of the wrong extent.
+  if (sizeChanged || !buffer || buffer.image.width !== grey.width || buffer.image.height !== grey.height) {
     const image = context.createImageData(grey.width, grey.height);
     buffer = {
       image,
@@ -7525,6 +7811,16 @@ async function paintTiles(vp, publication) {
   let firstAccepted = false;
   const nodes = vp.dom.tiles.querySelectorAll("canvas");
   const labels = vp.dom.tiles.querySelectorAll(".tile-label");
+  // F-246. One tile cell box per grid: every tile fits its image into the
+  // same box, and the display request's target extent derives from it. The
+  // box is measured here and in relayout, so the cache key never touches
+  // the DOM.
+  const extentCell = nodes[0] ? nodes[0].parentElement : null;
+  if (extentCell) {
+    const box = extentCell.getBoundingClientRect();
+    vp.tileBoxW = Math.max(0, box.width);
+    vp.tileBoxH = Math.max(0, box.height);
+  }
   for (let index = 0; index < nodes.length; index += 1) {
     const node = nodes[index];
     const image = series && series.images[vp.viewIndex + index];
@@ -7621,7 +7917,10 @@ async function paintTiles(vp, publication) {
       const drawnAt = "WW " + grey.widthText + "  WL " + grey.center + autoWords(grey.auto);
       labels[index].textContent = "Image " + (vp.viewIndex + index + 1) + "  " + (word || drawnAt);
       const aspect = greyAspect(grey.facts);
-      node.dataset.aspect = String(aspect.y / aspect.x);
+      // F-246. A display reply's raster already carries the anisotropic
+      // shape, so the tile's CSS fit stretches nothing; a source-size reply
+      // keeps the facts' own row stretch.
+      node.dataset.aspect = grey.sourceWidth ? "1" : String(aspect.y / aspect.x);
       sizeTile(node);
       if (lastPointer && lastPointer.tile === node) refreshMag(vp);
     } catch (error) {
@@ -7671,15 +7970,17 @@ function sizeTile(node) {
   node.style.height = (height * fit) + "px";
 }
 
-function fitScale(vp) {
+function fitScale(vp, columns, rows) {
+  const width = columns || vp.imageWidth;
+  const height = rows || vp.imageHeight;
   const rect = vp.dom.cell.getBoundingClientRect();
-  if (!vp.imageWidth || !vp.imageHeight || rect.width < 1 || rect.height < 1) return 1;
+  if (!width || !height || rect.width < 1 || rect.height < 1) return 1;
   const turned = vp.rotation % 180 !== 0;
-  const shownW = vp.imageWidth * vp.aspectX;
-  const shownH = vp.imageHeight * vp.aspectY;
-  const width = turned ? shownH : shownW;
-  const height = turned ? shownW : shownH;
-  return Math.min(rect.width / width, rect.height / height);
+  const shownW = width * vp.aspectX;
+  const shownH = height * vp.aspectY;
+  const boxWidth = turned ? shownH : shownW;
+  const boxHeight = turned ? shownW : shownH;
+  return Math.min(rect.width / boxWidth, rect.height / boxHeight);
 }
 
 // F-204. The whole CSS pixel step whose multiples land on a whole number
@@ -7730,20 +8031,29 @@ function oneToOneExtents(vp) {
 
 // The stored pixel a displayed device pixel draws, nearest centre: with the
 // device count equal to the stored count this is the exact identity, and on
-// the resampled column axis it is an order-preserving nearest choice.
+// the resampled column axis it is an order-preserving nearest choice. This
+// is the source-size reply's own gather; a display reply's raster arrives
+// already resampled by the native chosen sampler and is only permuted.
 function oneToOneSource(deviceAt, storedCount, deviceCount) {
   return Math.min(storedCount - 1, Math.max(0, Math.floor((deviceAt + 0.5) * storedCount / deviceCount)));
 }
 
-// The mode's displayed buffer: the grey bytes gathered through the inverse
-// of the rotate and flip the stage used to carry, addressed in device
-// pixels. Cached against the frame and transform state, so a pan or a ratio
-// change repositions the same buffer instead of refilling it.
+// The mode's displayed buffer. A display reply is the unrotated identity
+// raster the display request returned, alongColumns by alongRows, copied at
+// integer indices with only the 90-degree permutations and flips the stage
+// used to carry, so nothing here resamples. A source-size reply, the
+// committed Nearest's own reply, is gathered through the inverse of the
+// rotate and flip with the nearest-centre column choice above. Cached
+// against the frame and transform state, so a pan or a ratio change
+// repositions the same buffer instead of refilling it.
 function oneToOneBuffer(vp, screenW, screenH) {
   const grey = vp.grey;
+  const extents = oneToOneExtents(vp);
   const key = grey.width + "x" + grey.height + ":" + screenW + "x" + screenH
     + ":" + vp.rotation + ":" + (vp.flipH ? 1 : 0) + (vp.flipV ? 1 : 0);
   if (vp.oneBuf && vp.oneBufGrey === grey && vp.oneBufKey === key) return vp.oneBuf;
+  const display = grey.sourceWidth != null;
+  if (display && (grey.width !== extents.alongColumns || grey.height !== extents.alongRows)) return null;
   const buffer = new ImageData(screenW, screenH);
   const data = buffer.data;
   const bytes = grey.bytes;
@@ -7757,9 +8067,10 @@ function oneToOneBuffer(vp, screenW, screenH) {
   const fy = vp.flipV ? -1 : 1;
   for (let dy = 0; dy < screenH; dy += 1) {
     for (let dx = 0; dx < screenW; dx += 1) {
-      // Undo the rotation to the stored axes, resample the column axis,
-      // then undo the flip. Rotate 90 degrees clockwise maps displayed
-      // (dx, dy) to stored (dy, rows - 1 - dx).
+      // Undo the rotation to the unrotated axes, then undo the flip. In the
+      // display reply the raster is the unflipped image at the identity
+      // extents, so the flip is its own index step. Rotate 90 degrees
+      // clockwise maps displayed (dx, dy) to unrotated (dy, rows - 1 - dx).
       let u;
       let v;
       if (vp.rotation === 90) {
@@ -7775,10 +8086,17 @@ function oneToOneBuffer(vp, screenW, screenH) {
         u = dx;
         v = dy;
       }
-      const su = oneToOneSource(u, storedW, bufU);
-      const sv = oneToOneSource(v, storedH, bufV);
-      const sx = fx === -1 ? storedW - 1 - su : su;
-      const sy = fy === -1 ? storedH - 1 - sv : sv;
+      let sx;
+      let sy;
+      if (display) {
+        sx = fx === -1 ? bufU - 1 - u : u;
+        sy = fy === -1 ? bufV - 1 - v : v;
+      } else {
+        const su = oneToOneSource(u, storedW, bufU);
+        const sv = oneToOneSource(v, storedH, bufV);
+        sx = fx === -1 ? storedW - 1 - su : su;
+        sy = fy === -1 ? storedH - 1 - sv : sv;
+      }
       const source = (sy * storedW + sx) * channels;
       const at = (dy * screenW + dx) * 4;
       if (channels === 3) {
@@ -7817,7 +8135,11 @@ function paintOneToOne(vp, boxW, boxH, screenW, screenH, ox, oy) {
   const context = vp.viewContext;
   if (!context || !vp.grey) return;
   context.clearRect(0, 0, backingW, backingH);
-  context.putImageData(oneToOneBuffer(vp, screenW, screenH), ox, oy);
+  // F-246. The mode paints only its own raster: a grey at another extent is
+  // a different display request's reply, and the re-ask for this extent
+  // repaints the box when it lands.
+  const buffer = oneToOneBuffer(vp, screenW, screenH);
+  if (buffer) context.putImageData(buffer, ox, oy);
 }
 
 function layoutViewport(vp) {
@@ -7849,7 +8171,11 @@ function layoutViewport(vp) {
     + ":" + vp.rotation
     + ":" + (vp.flipH ? 1 : 0)
     + ":" + (vp.flipV ? 1 : 0)
-    + ":" + window.devicePixelRatio;
+    + ":" + window.devicePixelRatio
+    // F-246. The raster extent belongs to the layout: a display reply at a
+    // new target extent relays out the canvas at its own CSS extent even
+    // when the picture extent is unchanged.
+    + ":" + (vp.grey ? vp.grey.width + "x" + vp.grey.height : "");
   if (!vp.layoutDirty && stamp === vp.layoutStamp) return;
   // Zoom, pan, fit, rotation, a flip or a new image size moves this cell's
   // picture, so a readout placed over it for the old geometry goes.
@@ -7889,6 +8215,30 @@ function layoutViewport(vp) {
   const turned = vp.rotation % 180 !== 0;
   const fx = vp.flipH ? -1 : 1;
   const fy = vp.flipV ? -1 : 1;
+  // F-246. The canvas lays out at the extent of the raster it actually
+  // holds. A display reply is a target raster, so its exact device-size CSS
+  // extent maps the backing one to one onto the device grid and the browser
+  // adds no second filter. A source-size reply keeps the picture extent the
+  // page has always laid out. The display reply's own extent is the
+  // layout's rounding of the picture extent, width first with the height
+  // rounded from it, so the drawn extent keeps the picture extent's own
+  // shape as closely as whole device pixels allow, which the displayed
+  // aspect suite F-208 pins. The two axis scales every placement reads are
+  // the drawn extent's, not the requested scale's.
+  let drawnW = pictureW;
+  let drawnH = pictureH;
+  const displayGrey = vp.grey && vp.grey.sourceWidth != null;
+  if (!one && displayGrey && !vp.oneBacking) {
+    drawnW = vp.grey.width / ratio;
+    drawnH = vp.grey.height / ratio;
+  }
+  if (one && displayGrey) {
+    vp.cssScaleX = extents.alongColumns / ratio / imageWidth;
+    vp.cssScaleY = extents.alongRows / ratio / imageHeight;
+  } else {
+    vp.cssScaleX = drawnW / imageWidth;
+    vp.cssScaleY = drawnH / imageHeight;
+  }
   let translateX = vp.panX;
   let translateY = vp.panY;
   if (one) {
@@ -7922,20 +8272,20 @@ function layoutViewport(vp) {
     dom.refs.style.width = (extents.alongColumns / ratio) + "px";
     dom.refs.style.height = (extents.alongRows / ratio) + "px";
   } else {
-    dom.frame.style.width = (turned ? pictureH : pictureW) + "px";
-    dom.frame.style.height = (turned ? pictureW : pictureH) + "px";
-    dom.stage.style.width = pictureW + "px";
-    dom.stage.style.height = pictureH + "px";
-    dom.stage.style.marginLeft = (-pictureW / 2) + "px";
-    dom.stage.style.marginTop = (-pictureH / 2) + "px";
+    dom.frame.style.width = (turned ? drawnH : drawnW) + "px";
+    dom.frame.style.height = (turned ? drawnW : drawnH) + "px";
+    dom.stage.style.width = drawnW + "px";
+    dom.stage.style.height = drawnH + "px";
+    dom.stage.style.marginLeft = (-drawnW / 2) + "px";
+    dom.stage.style.marginTop = (-drawnH / 2) + "px";
     dom.stage.style.transform = "rotate(" + vp.rotation + "deg) scale(" + fx + ", " + fy + ")";
     dom.stage.style.transformOrigin = "center center";
-    dom.canvas.style.width = pictureW + "px";
-    dom.canvas.style.height = pictureH + "px";
-    dom.ink.style.width = pictureW + "px";
-    dom.ink.style.height = pictureH + "px";
-    dom.refs.style.width = pictureW + "px";
-    dom.refs.style.height = pictureH + "px";
+    dom.canvas.style.width = drawnW + "px";
+    dom.canvas.style.height = drawnH + "px";
+    dom.ink.style.width = drawnW + "px";
+    dom.ink.style.height = drawnH + "px";
+    dom.refs.style.width = drawnW + "px";
+    dom.refs.style.height = drawnH + "px";
   }
   // F-204. The translate is written after the size writes, so the mode can
   // measure the laid-out canvas with the translate last written still
@@ -8013,6 +8363,18 @@ function layoutViewport(vp) {
   paintSelection(vp);
   vp.layoutDirty = false;
   vp.layoutStamp = stamp;
+  // F-246. A layout whose raster the last grey does not match owes a
+  // display request at the derived extent, or the source-size reply when
+  // the committed Nearest derives none. The pump's and the live drag's own
+  // layouts skip the kick, because their callers re-check the display key
+  // when their draw ends, and a tile-mode cell lays out nothing here.
+  if (!vp.mainBusy && !vp.liveBusy && vp.grey && vp.paintedImage === currentImage(vp)) {
+    const image = currentImage(vp);
+    const display = image ? displayRequestFor(image, vp) : null;
+    const wantW = display ? display[1] : vp.imageWidth;
+    const wantH = display ? display[2] : vp.imageHeight;
+    if (vp.grey.width !== wantW || vp.grey.height !== wantH) scheduleDisplaySync();
+  }
 }
 
 function turnedOrFlipped(vp) {
@@ -8025,6 +8387,7 @@ function assignText(node, text) {
 
 function paintOverlays(vp) {
   const corners = vp.dom.corners;
+  updateInterpControl(vp);
   // A remote frame owns the cell: nothing derived from the local image is
   // written over it, whatever the corners toggle does. The scale is hidden
   // by its own guarded entry.
@@ -8172,7 +8535,7 @@ function paintScale(vp) {
   const facts = vp.shownFacts;
   const column = facts ? facts.calibrationColumn : null;
   const show = showCorners && !vp.tileMode && !dom.stage.hidden && displayedImage(vp) && column > 0 && vp.scale > 0;
-  const perMm = show ? vp.scale * vp.aspectX / column : 0;
+  const perMm = show ? vp.cssScaleX / column : 0;
   const viewMm = perMm > 0 ? dom.cell.clientWidth / perMm : 0;
   const size = SCALE_SIZES.find((mm) => mm < viewMm * 0.6 && mm > viewMm * 0.2);
   if (!size) {
@@ -8654,7 +9017,16 @@ async function chooseWindow(vp, next, options = {}) {
     windowIndex: next.index || 0,
     invert: vp.invert,
     loadToken: token,
-    viewIndex: index
+    viewIndex: index,
+    // F-246. The window trial carries the viewport's own interpolation
+    // state and drawn geometry, so a committed Linear's trial request draws
+    // at the display target and no source-size reply silently substitutes
+    // the selected mode. The trial overrides the window state only.
+    interpolation: vp.interpolation, interpTrial: null,
+    dom: vp.dom, tileMode: vp.tileMode, tileBoxW: vp.tileBoxW, tileBoxH: vp.tileBoxH,
+    zoomMode: vp.zoomMode, scale: vp.scale, panX: vp.panX, panY: vp.panY,
+    aspectX: vp.aspectX, aspectY: vp.aspectY,
+    imageWidth: vp.imageWidth, imageHeight: vp.imageHeight
   };
   // F-280, round 1 ruling D1. A window choice belongs to the viewport, not
   // to one image. cornerstone3D 5.8.2 keeps VOI as a viewport property
@@ -9824,8 +10196,11 @@ function clientToImage(vp, clientX, clientY) {
   const fx = vp.flipH ? -1 : 1;
   const fy = vp.flipV ? -1 : 1;
   return {
-    x: vp.imageWidth / 2 + (rx / fx) / (vp.scale * vp.aspectX),
-    y: vp.imageHeight / 2 + (ry / fy) / (vp.scale * vp.aspectY)
+    // F-246. The mapping reads the drawn extent's actual axis scales, not
+    // the requested scale, so a rounded target canvas places source points
+    // exactly.
+    x: vp.imageWidth / 2 + (rx / fx) / vp.cssScaleX,
+    y: vp.imageHeight / 2 + (ry / fy) / vp.cssScaleY
   };
 }
 
@@ -9834,8 +10209,8 @@ function imageToClient(vp, point) {
   const rect = vp.dom.cell.getBoundingClientRect();
   const fx = vp.flipH ? -1 : 1;
   const fy = vp.flipV ? -1 : 1;
-  const rx = (point.x - vp.imageWidth / 2) * vp.scale * vp.aspectX * fx;
-  const ry = (point.y - vp.imageHeight / 2) * vp.scale * vp.aspectY * fy;
+  const rx = (point.x - vp.imageWidth / 2) * vp.cssScaleX * fx;
+  const ry = (point.y - vp.imageHeight / 2) * vp.cssScaleY * fy;
   const rad = vp.rotation * Math.PI / 180;
   const x = rx * Math.cos(rad) - ry * Math.sin(rad);
   const y = rx * Math.sin(rad) + ry * Math.cos(rad);
@@ -10085,8 +10460,6 @@ function updateMag(vp, event, tile, point) {
   context.imageSmoothingEnabled = false;
   context.fillStyle = "#000000";
   context.fillRect(0, 0, mag.width, mag.height);
-  const shownX = tile ? tile.getBoundingClientRect().width / width : vp.scale * vp.aspectX;
-  const shownY = tile ? tile.getBoundingClientRect().height / height : vp.scale * vp.aspectY;
   const power = 2 * ratio;
   context.translate(mag.width / 2, mag.height / 2);
   if (!tile && vp.zoomMode === "one") {
@@ -10132,9 +10505,24 @@ function updateMag(vp, event, tile, point) {
   if (!tile) {
     context.rotate(vp.rotation * Math.PI / 180);
     context.scale(vp.flipH ? -1 : 1, vp.flipV ? -1 : 1);
+    // F-246. The canvas holds the display raster at one device pixel per
+    // raster pixel, so the magnifier draws each raster pixel at twice its
+    // device size, from the raster position of the source point.
+    const scaleX = source.width / vp.imageWidth;
+    const scaleY = source.height / vp.imageHeight;
+    context.scale(2, 2);
+    context.drawImage(source, -point.x * scaleX, -point.y * scaleY);
+  } else {
+    // F-246. A tile canvas holds its own display raster, so the draw reads
+    // it at the raster position of the source point and keeps the tile's
+    // own CSS scale for the magnification.
+    const shownX = tile.getBoundingClientRect().width / width;
+    const shownY = tile.getBoundingClientRect().height / height;
+    const scaleX = source.width / width;
+    const scaleY = source.height / height;
+    context.scale(power * shownX, power * shownY);
+    context.drawImage(source, -point.x * scaleX, -point.y * scaleY);
   }
-  context.scale(power * shownX, power * shownY);
-  context.drawImage(source, -point.x, -point.y);
   context.setTransform(1, 0, 0, 1, 0, 0);
   const local = wrap.getBoundingClientRect();
   let left = event.clientX - local.left + 20;
@@ -10697,8 +11085,8 @@ function offsetLabel(vp, node) {
 function placeHandle(vp, node, point) {
   node.setAttribute("cx", String(point.x));
   node.setAttribute("cy", String(point.y));
-  node.setAttribute("rx", String(3.5 / (vp.scale * vp.aspectX)));
-  node.setAttribute("ry", String(3.5 / (vp.scale * vp.aspectY)));
+  node.setAttribute("rx", String(3.5 / vp.cssScaleX));
+  node.setAttribute("ry", String(3.5 / vp.cssScaleY));
 }
 
 function syncTextScale(vp) {
@@ -13231,6 +13619,8 @@ function ensureViewport(cell) {
       scale: node.querySelector(".scale"),
       scaleLabel: node.querySelector(".scale-label"),
       scaleLine: node.querySelector(".scale-line"),
+      interp: node.querySelector(".interp"),
+      interpSelect: node.querySelector(".interp-select"),
       edges: {
         left: node.querySelector(".edge.left"),
         right: node.querySelector(".edge.right"),
@@ -13239,6 +13629,14 @@ function ensureViewport(cell) {
       }
     };
     makeLineNodes(vp);
+    // F-246. The per-cell selector acts on its own viewport only. A choice
+    // is a trial: the select keeps the committed mode until a successful
+    // draw commits, and every refusal path restores it.
+    vp.dom.interpSelect.addEventListener("change", () => {
+      const mode = Number(vp.dom.interpSelect.value);
+      vp.dom.interpSelect.value = String(vp.interpolation);
+      if (mode === 0 || mode === 1) chooseInterpolation(vp, mode);
+    });
     node.addEventListener("dragover", (event) => onCellDragOver(vp, event));
     node.addEventListener("dragleave", (event) => {
       if (!node.contains(event.relatedTarget)) node.classList.remove("drop-target");

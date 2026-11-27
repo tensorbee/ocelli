@@ -110,6 +110,9 @@ function signalHarness() {
     // F-283 D1. The remote ownership change schedules the link, a
     // collaborator these transitions do not assert on.
     scheduleLink: vi.fn(),
+    // F-246. The selector state the activation resyncs, a collaborator
+    // these transitions do not assert on.
+    updateInterpControl: vi.fn(),
     // F-249. The Headers sheet's remote branch and the badge the remote paths resync.
     remoteHeaders: null, remoteHeadersSheet: null, remoteHeadersSettle: vi.fn(), remoteHeadersRelease: vi.fn(), remoteHeadersReply: vi.fn(), syncChecksBadge: vi.fn(),
     vp: undefined,

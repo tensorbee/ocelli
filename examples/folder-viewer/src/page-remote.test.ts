@@ -318,7 +318,9 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     if (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name)
       && ["DRAW", "NAV", "TOOLS", "PROFILES", "remoteMaskPending"].includes(d.name.text))) runInContext(node.getText(parsed), context);
   }
-  for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped", ...names])) {
+  for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
+    // F-246. The selector state paintOverlays and the lifecycle resync.
+    "updateInterpControl", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);

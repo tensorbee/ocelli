@@ -172,7 +172,13 @@ also offers a DICOMweb source, described under Start the local series viewer
 below. The viewer draws the file's DICOM overlay planes and display shutter
 with one toolbar toggle, described on the More page, on the local route and
 on the remote display alike, and a remote frame names a refused mask or an
-absent shutter value on screen. The Use book the viewer
+absent shutter value on screen. Each viewport draws with its own
+interpolation mode, chosen per cell in the selector under the image:
+Nearest is the default and shows stored texels, Linear blends the display
+chain's own values at the drawn size, Reset keeps the mode, and the window
+and zoom links never copy the choice. A waveform or a video frame refuses
+by name, and a target above the device pixel cap refuses before anything
+changes, each keeping the last usable frame. The Use book the viewer
 serves at `/use` and the More page at `/more`
 carry the user-facing detail.
 

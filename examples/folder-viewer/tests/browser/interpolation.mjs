@@ -1,0 +1,1240 @@
+/* global remoteOwner */
+// F-246 slice C. The per-cell interpolation selector in the folder viewer,
+// through real preview replies and the real remote canvas.
+//
+// Fixtures, all written by this script into temporary folders and removed
+// afterwards. Every expected byte is derived in this file from the DICOM
+// stored values and PS3.3's own formulas, never from the page's output.
+//
+//   RAMP A   four images, 32 by 32, 8-bit MONOCHROME2, no Pixel Spacing,
+//            stored(x, y) = (8x + 5y + 40k) mod 256 for the k-th image,
+//            Window Center 128, Window Width 256, VOI LUT Function LINEAR.
+//   RAMP B   one image, 32 by 32, stored(x, y) = (3x + 11y) mod 256, the
+//            same window identity.
+//   WAVE     one ECG waveform file, PS3.3 C.10.9.1.4.2 multiplex groups.
+//   D        one image, 128 by 96, Pixel Spacing 0.7\0.5, stored(x, y) = 2x,
+//            the same window identity, in its own folder for the one-to-one
+//            pages.
+//
+// PS3.3 C.11.2.1.2.1 and its Note 4: Window Center 2^(n-1) and Window Width
+// 2^n on n-bit unsigned stored values is the mathematical identity VOI LUT
+// transformation, so the display value at every stored sample is the stored
+// value, restored exactly by the final display byte round the same way
+// one-to-one.mjs derives it. The identity window's binary32 evaluation is
+// mirrored operation for operation below, so the blend expectations carry
+// the chain's own rounding and no tolerance is introduced.
+//
+// The display contract, F-246: at target device pixel (dx, dy) the source
+// corner-origin coordinate is ((dx + 0.5) * sourceWidth / targetWidth,
+// (dy + 0.5) * sourceHeight / targetHeight) in binary64. Nearest passes it
+// to the floor texel choice. Linear subtracts 0.5 on both axes and blends
+// the four corner display floats with blend_points' weights and operation
+// order, then one display byte round. The drawn canvas lays out at exactly
+// its raster extent over the device pixel ratio, so the page adds no second
+// filter. The target extent the layout rounds, width first with the height
+// rounded from it, is derived here from observed cell and tile boxes.
+//
+// The selector is per viewport. The committed Nearest draws the source-size
+// reply the viewer has always drawn, so the default state's assertions pin
+// the pre-existing behavior while a selected or trialled Linear drives the
+// display request with its target extent.
+//
+// Acceptance coverage. AC6, the local halves: two viewports in different
+// modes through a window drag, scroll, tiles, fit, rotation, a flip, linked
+// zoom, a viewport resize and Reset keeping the mode. AC8: the anisotropic
+// one-to-one at device pixel ratio 1 and 2, Linear and Nearest column
+// samples and the source-coordinate readout. AC9: the remote monochrome and
+// RGB frame through worker.mjs's own envelope, Linear after a settled
+// Nearest, the identical repeat that does not republish and the next
+// frame's changed pixels. AC11: the waveform's named refusal and a
+// supported image's retry. The video and orthographic refusals of AC11 are
+// the render session's own SecondInterpolant vocabulary, exercised by the
+// unchanged Rust suites, and the viewer's named surface for them is the
+// same selector refusal path this suite checks on the waveform. AC13 is
+// this suite's registration in the viewer-browser gate and the README, Use
+// and More updates.
+//
+// The script starts the release viewer with OCELLI_PORT=0, reads the one
+// URL it prints and stops it by its PID, through tools/bench's pinned
+// Playwright. The remote half uses the same binary the gate built, as
+// remote-display.mjs does.
+
+import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
+import { createServer } from "node:net";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
+import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { startSyntheticDicomweb } from "./dicomweb.mjs";
+
+const STUDY = "2.25.202001";
+const SERIES = "2.25.202002";
+const MONO_UID = "2.25.202005";
+const COLOUR_UID = "2.25.202007";
+const WAVE_UID = "2.25.202008";
+const WAVE_SHOWN = "Showing the remote waveform. ECG controls change this remote view. Show local returns the local source.";
+const FETCHED = "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.";
+const SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
+const WAVEFORM_REFUSAL = "Not available on a waveform.";
+
+const fr = Math.fround;
+
+// PS3.3 C.11.2.1.2.1's LINEAR window in binary32, operation for operation
+// the render chain's apply_window evaluates it: the adjusted centre and
+// width, the two clamps, then the scaled ramp.
+function windowByte(c, w, x) {
+  const adjustedCenter = fr(c - 0.5);
+  const adjustedWidth = fr(w - 1);
+  const lower = fr(adjustedCenter - fr(adjustedWidth / 2));
+  const upper = fr(adjustedCenter + fr(adjustedWidth / 2));
+  if (x <= lower) return 0;
+  if (x > upper) return 255;
+  return displayByte(fr(fr(fr(fr(x - adjustedCenter) / adjustedWidth) + 0.5) * 255));
+}
+
+// The final display byte, the chain's round to nearest through halves.
+function displayByte(value) {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (value >= 255) return 255;
+  const rounded = fr(value + 0.5);
+  if (rounded >= 255) return 255;
+  return Math.floor(rounded);
+}
+
+// The unrounded display float one stored sample reads, for blends.
+function windowFloat(c, w, x) {
+  const adjustedCenter = fr(c - 0.5);
+  const adjustedWidth = fr(w - 1);
+  const lower = fr(adjustedCenter - fr(adjustedWidth / 2));
+  const upper = fr(adjustedCenter + fr(adjustedWidth / 2));
+  if (x <= lower) return 0;
+  if (x > upper) return 255;
+  return fr(fr(fr(fr(x - adjustedCenter) / adjustedWidth) + 0.5) * 255);
+}
+
+// The greatest integer n with n <= value, and the fraction past it, the
+// binary32 evaluation blend_points' floor_fraction performs for in-range
+// positions. Integers up to the limits here are exact in binary32.
+function floorFraction(value) {
+  const lo = Math.floor(value);
+  return [lo, fr(value - lo)];
+}
+
+// The byte one Linear target pixel draws: the corner-origin coordinate
+// minus 0.5 on both axes, then blend_points' weights and operation order
+// over the corner display floats, then one display byte round. A corner
+// footprint that leaves the image draws opaque black and is never clamped.
+function linearByte(stored, columns, rows, sx, sy, windowPair) {
+  if (!Number.isFinite(sx) || sx < 0 || sx >= columns) return 0;
+  if (!Number.isFinite(sy) || sy < 0 || sy >= rows) return 0;
+  const x = fr(sx - 0.5);
+  const y = fr(sy - 0.5);
+  const [column, tx] = floorFraction(x);
+  const [row, ty] = floorFraction(y);
+  const at = (cx, ry) => (cx < 0 || ry < 0 || cx >= columns || ry >= rows)
+    ? null
+    : windowFloat(windowPair[0], windowPair[1], stored[ry * columns + cx]);
+  const p00 = at(column, row);
+  if (p00 === null) return 0;
+  const p10 = tx === 0 ? 0 : at(column + 1, row);
+  if (p10 === null) return 0;
+  const p01 = ty === 0 ? 0 : at(column, row + 1);
+  if (p01 === null) return 0;
+  let p11 = 0;
+  if (tx !== 0 && ty !== 0) {
+    p11 = at(column + 1, row + 1);
+    if (p11 === null) return 0;
+  }
+  const w00 = fr(fr(1 - tx) * fr(1 - ty));
+  const w10 = fr(tx * fr(1 - ty));
+  const w01 = fr(fr(1 - tx) * ty);
+  const w11 = fr(tx * ty);
+  return displayByte(fr(fr(fr(fr(w00 * p00) + fr(w10 * p10)) + fr(w01 * p01)) + fr(w11 * p11)));
+}
+
+// The drawn target extent the layout rounds for a fit view: the picture
+// extent of the observed cell, width first, with the height rounded from
+// the rounded width so the drawn extent keeps the picture's own shape.
+function fitTarget(cellBox, dpr, columns, rows) {
+  const shownW = columns;
+  const shownH = rows;
+  const scale = Math.min(cellBox[0] / shownW, cellBox[1] / shownH);
+  const pictureW = Math.max(1, columns * scale);
+  const pictureH = Math.max(1, rows * scale);
+  const targetW = Math.max(1, Math.round(pictureW * dpr));
+  const targetH = Math.max(1, Math.round(targetW * pictureH / pictureW));
+  return [targetW, targetH];
+}
+
+// The drawn target extent of one tile: the image's displayed shape, rows
+// times aspectY over aspectX, fitted into the observed tile box.
+function tileTarget(tileBox, dpr, columns, rows, aspectX, aspectY) {
+  const perRow = aspectY / aspectX;
+  const fit = Math.min(tileBox[0] / columns, tileBox[1] / (rows * perRow));
+  const targetW = Math.max(1, Math.round(columns * fit * dpr));
+  const targetH = Math.max(1, Math.round(targetW * rows * perRow / columns));
+  return [targetW, targetH];
+}
+
+// The identity one-to-one extents of the D fixture: rows are one device row
+// per stored row and the columns carry PS3.3 10.7.1.3's spacing order,
+// round(128 * 0.5 / 0.7) = 91 device columns.
+function oneToOneExtents(columns, rows, spacingRow, spacingColumn) {
+  const least = Math.min(spacingRow, spacingColumn);
+  const aspectX = spacingColumn / least;
+  const aspectY = spacingRow / least;
+  return [Math.max(1, Math.round(columns * aspectX / aspectY)), rows, aspectX, aspectY];
+}
+
+function text(value, nul = false) {
+  return Buffer.from(value.length % 2 ? value + (nul ? "\0" : " ") : value, "ascii");
+}
+
+function uid(value) {
+  const bytes = Buffer.from(value, "latin1");
+  return bytes.length % 2 ? Buffer.concat([bytes, Buffer.from([0])]) : bytes;
+}
+
+function u16(value) {
+  const bytes = Buffer.alloc(2);
+  bytes.writeUInt16LE(value);
+  return bytes;
+}
+
+function u32(value) {
+  const bytes = Buffer.alloc(4);
+  bytes.writeUInt32LE(value);
+  return bytes;
+}
+
+// One Part 10 file of the identity shape, PS3.3 C.7.6.3's image pixel
+// module with C.11.2.1.2.1's identity window.
+function part10(name, sop, series, seriesNumber, instance, columns, rows, stored, spacing) {
+  const sopClass = "1.2.840.10008.5.1.4.1.1.4";
+  const meta = Buffer.concat([
+    longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
+    shortEl(0x0002, 0x0002, "UI", uid(sopClass)),
+    shortEl(0x0002, 0x0003, "UI", uid(sop)),
+    shortEl(0x0002, 0x0010, "UI", uid("1.2.840.10008.1.2.1")),
+    shortEl(0x0002, 0x0012, "UI", uid("2.25.213")),
+  ]);
+  const pixels = Buffer.alloc(columns * rows + ((columns * rows) % 2));
+  for (let y = 0; y < rows; y += 1) {
+    for (let x = 0; x < columns; x += 1) pixels[y * columns + x] = stored(x, y);
+  }
+  return Buffer.concat([
+    Buffer.alloc(128),
+    Buffer.from("DICM"),
+    shortEl(0x0002, 0x0000, "UL", u32(meta.length)),
+    meta,
+    shortEl(0x0008, 0x0016, "UI", uid(sopClass)),
+    shortEl(0x0008, 0x0018, "UI", uid(sop)),
+    shortEl(0x0008, 0x0060, "CS", text("MR")),
+    shortEl(0x0020, 0x000e, "UI", uid(series)),
+    shortEl(0x0020, 0x0011, "IS", text(String(seriesNumber))),
+    shortEl(0x0020, 0x0013, "IS", text(String(instance))),
+    shortEl(0x0028, 0x0002, "US", u16(1)),
+    shortEl(0x0028, 0x0004, "CS", text("MONOCHROME2")),
+    shortEl(0x0028, 0x0010, "US", u16(rows)),
+    shortEl(0x0028, 0x0011, "US", u16(columns)),
+    ...(spacing ? [shortEl(0x0028, 0x0030, "DS", text(spacing))] : []),
+    shortEl(0x0028, 0x0100, "US", u16(8)),
+    shortEl(0x0028, 0x0101, "US", u16(8)),
+    shortEl(0x0028, 0x0102, "US", u16(7)),
+    shortEl(0x0028, 0x0103, "US", u16(0)),
+    shortEl(0x0028, 0x1050, "DS", text("128")),
+    shortEl(0x0028, 0x1051, "DS", text("256")),
+    shortEl(0x0028, 0x1056, "CS", text("LINEAR")),
+    longEl(0x7fe0, 0x0010, "OB", pixels),
+  ]);
+}
+
+// The ECG waveform file, PS3.3 C.10.9.1.4.2's Waveform Sequence with three
+// multiplex groups and one .5 mV plateau, the shape remote-display.mjs's
+// waveform fixture validates with.
+function waveformPart10(uidValue) {
+  const sop = "1.2.840.10008.5.1.4.1.1.9.1.2";
+  const sopClass = sop;
+  const sequence = (group, element, items) => longEl(group, element, "SQ", Buffer.concat(items.map((bytes) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt16LE(0xfffe);
+    header.writeUInt16LE(0xe000, 2);
+    header.writeUInt32LE(bytes.length, 4);
+    return Buffer.concat([header, bytes]);
+  })));
+  const channels = ["I", "II", "III"].map((label) => Buffer.concat([
+    shortEl(0x3a, 0x203, "SH", text(label)),
+    shortEl(0x3a, 0x21a, "US", u16(16)),
+    shortEl(0x3a, 0x210, "DS", text("0.001")),
+    shortEl(0x3a, 0x212, "DS", text("1")),
+    shortEl(0x3a, 0x213, "DS", text("0")),
+    shortEl(0x3a, 0x214, "DS", text("0")),
+    sequence(0x3a, 0x211, [shortEl(8, 0x100, "SH", text("mV"))]),
+  ]));
+  const samples = Buffer.alloc(501 * 3 * 2);
+  for (let index = 0; index < 501; index += 1) {
+    for (let channel = 0; channel < 3; channel += 1) {
+      samples.writeInt16LE(index === 0 ? 0 : index === 500 ? 1000 : 500, (index * 3 + channel) * 2);
+    }
+  }
+  const count = Buffer.alloc(4);
+  count.writeUInt32LE(501);
+  const multiplex = Buffer.concat([
+    shortEl(0x3a, 5, "US", u16(3)),
+    shortEl(0x3a, 0x10, "UL", count),
+    shortEl(0x3a, 0x1a, "DS", text("500")),
+    shortEl(0x3a, 0x20, "SH", text("AC27 synthetic")),
+    sequence(0x3a, 0x200, channels),
+    shortEl(0x5400, 0x1004, "US", u16(16)),
+    shortEl(0x5400, 0x1006, "CS", text("SS")),
+    longEl(0x5400, 0x1010, "OW", samples),
+  ]);
+  const meta = Buffer.concat([longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", text(sopClass, true)), shortEl(2, 3, "UI", text(uidValue, true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.1", true)), shortEl(2, 0x12, "UI", text("2.25.202", true))]);
+  const length = Buffer.alloc(4);
+  length.writeUInt32LE(meta.length);
+  return Buffer.concat([Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", length), meta,
+    shortEl(8, 0x16, "UI", text(sopClass, true)), shortEl(8, 0x18, "UI", text(uidValue, true)),
+    shortEl(8, 0x60, "CS", text("ECG")),
+    shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
+    sequence(0x5400, 0x100, [multiplex])]);
+}
+
+// The remote monochrome enhanced multiframe, two frames of different
+// quadrant interiors. The pixel module, per-frame functional groups and
+// presentation transforms are the shape remote-display.mjs's enhanced
+// fixture validates with, PS3.3 C.7.6.16, with each frame's own quadrant
+// values; the expected display bytes come from the window mirror below.
+function monoEnhanced(uidValue, frameValues) {
+  const sop = "1.2.840.10008.5.1.4.1.1.2.1";
+  const meta = Buffer.concat([
+    longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", text(sop, true)), shortEl(2, 3, "UI", text(uidValue, true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.1", true)),
+    shortEl(2, 0x12, "UI", text("2.25.202", true)),
+  ]);
+  const groupLength = Buffer.alloc(4);
+  groupLength.writeUInt32LE(meta.length);
+  const item = (bytes) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt16LE(0xfffe, 0);
+    header.writeUInt16LE(0xe000, 2);
+    header.writeUInt32LE(bytes.length, 4);
+    return Buffer.concat([header, bytes]);
+  };
+  const frame = () => item(Buffer.concat([
+    longEl(0x28, 0x9132, "SQ", item(Buffer.concat([
+      shortEl(0x28, 0x1050, "DS", text("40")),
+      shortEl(0x28, 0x1051, "DS", text("400")),
+      shortEl(0x28, 0x1056, "CS", text("LINEAR")),
+    ]))),
+    longEl(0x28, 0x9145, "SQ", item(Buffer.concat([
+      shortEl(0x28, 0x1052, "DS", text("-1024")),
+      shortEl(0x28, 0x1053, "DS", text("1")),
+      shortEl(0x28, 0x1054, "LO", text("HU")),
+    ]))),
+  ]));
+  const pixels = Buffer.alloc(frameValues.length * 64 * 64 * 2);
+  for (let f = 0; f < frameValues.length; f += 1) {
+    for (let y = 0; y < 64; y += 1) {
+      for (let x = 0; x < 64; x += 1) {
+        const value = frameValues[f][(y >= 32 ? 2 : 0) + (x >= 32 ? 1 : 0)];
+        pixels.writeUInt16LE(value, (f * 64 * 64 + y * 64 + x) * 2);
+      }
+    }
+  }
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
+    shortEl(8, 0x16, "UI", text(sop, true)), shortEl(8, 0x18, "UI", text(uidValue, true)),
+    shortEl(8, 0x60, "CS", text("CT")),
+    shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
+    shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
+    shortEl(0x28, 8, "IS", text(String(frameValues.length))),
+    shortEl(0x28, 0x10, "US", u16(64)), shortEl(0x28, 0x11, "US", u16(64)),
+    shortEl(0x28, 0x100, "US", u16(16)), shortEl(0x28, 0x101, "US", u16(16)),
+    shortEl(0x28, 0x102, "US", u16(15)), shortEl(0x28, 0x103, "US", u16(0)),
+    shortEl(0x28, 0x1052, "DS", text("-1024")), shortEl(0x28, 0x1053, "DS", text("1")),
+    longEl(0x5200, 0x9230, "SQ", Buffer.concat([frame(), frame()])),
+    longEl(0x7fe0, 0x10, "OW", pixels),
+  ]);
+}
+
+// The two frames' stored quadrant values and the display bytes the
+// presentation chain draws from them, the mirror's own evaluation.
+const QUADS_A = [864, 1063, 1163, 1263];
+const QUADS_B = [1263, 1163, 1063, 864];
+
+// The remote RGB image, PS3.3 C.7.6.3's interleaved RGB with four constant
+// quadrant interiors and no window or ICC.
+function colourPart10(uidValue) {
+  const sop = "1.2.840.10008.5.1.4.1.1.7";
+  const meta = Buffer.concat([
+    longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", text(sop, true)), shortEl(2, 3, "UI", text(uidValue, true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.1", true)),
+    shortEl(2, 0x12, "UI", text("2.25.202", true)),
+  ]);
+  const length = Buffer.alloc(4);
+  length.writeUInt32LE(meta.length);
+  const colours = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [128, 64, 32]];
+  const bytes = Buffer.alloc(64 * 64 * 3);
+  for (let y = 0; y < 64; y += 1) {
+    for (let x = 0; x < 64; x += 1) {
+      const rgb = colours[(y >= 32 ? 2 : 0) + (x >= 32 ? 1 : 0)];
+      for (let c = 0; c < 3; c += 1) bytes[(y * 64 + x) * 3 + c] = rgb[c];
+    }
+  }
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", length), meta,
+    shortEl(8, 0x16, "UI", text(sop, true)), shortEl(8, 0x18, "UI", text(uidValue, true)),
+    shortEl(8, 0x60, "CS", text("OT")),
+    shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
+    shortEl(0x28, 2, "US", u16(3)), shortEl(0x28, 4, "CS", text("RGB")), shortEl(0x28, 6, "US", u16(0)),
+    shortEl(0x28, 0x10, "US", u16(64)), shortEl(0x28, 0x11, "US", u16(64)),
+    shortEl(0x28, 0x100, "US", u16(8)), shortEl(0x28, 0x101, "US", u16(8)),
+    shortEl(0x28, 0x102, "US", u16(7)), shortEl(0x28, 0x103, "US", u16(0)),
+    longEl(0x7fe0, 0x10, "OB", bytes),
+  ]);
+}
+
+async function freePort() {
+  const server = createServer();
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  const port = server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+// The page-to-render-worker observation. Records the commands envelopes
+// that carry an interpolation trial, without replacing any message.
+function hookWorkerTrials(context) {
+  return context.addInitScript(() => {
+    window.__f246Trials = [];
+    const OriginalWorker = window.Worker;
+    window.Worker = class extends OriginalWorker {
+      constructor(url, options) {
+        super(url, options);
+        this.__f246Render = new URL(String(url), location.href).pathname === "/render-worker.js";
+      }
+      postMessage(...args) {
+        const message = args[0];
+        if (this.__f246Render && message && message.kind === "commands" && message.interpolation !== undefined) {
+          window.__f246Trials.push({ interpolation: message.interpolation, generation: message.interpolationGeneration });
+        }
+        return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
+      }
+    };
+  });
+}
+
+/** The remote controller's state wait, with the state dumped on a timeout. */
+async function remoteState(page, expected, upstream) {
+  try {
+    await page.waitForFunction((value) => document.getElementById("remote-state")?.textContent === value,
+      expected, { timeout: 20000 });
+  } catch (error) {
+    console.error("remote state:", await page.evaluate(() => ({
+      state: document.getElementById("remote-state")?.textContent,
+      owner: remoteOwner ? { sourceKind: remoteOwner.sourceKind, facts: Boolean(remoteOwner.facts),
+        decode: remoteOwner.decodeGeneration, render: remoteOwner.renderGeneration, done: remoteOwner.done } : null,
+      list: [...document.querySelectorAll("#remote-list button")].map((button) => button.textContent.slice(0, 40)),
+      fetches: window.__f246Fetches,
+    })), JSON.stringify(upstream ? upstream.requests : []));
+    throw error;
+  }
+}
+
+/** One local viewport's committed state and its canvas bytes at points. */
+function cellState(page, cell, points) {
+  return page.evaluate(({ cell, points }) => {
+    const vp = viewports[cell];
+    const canvas = vp.dom.canvas;
+    const context = canvas.getContext("2d");
+    const rect = canvas.getBoundingClientRect();
+    const cellBox = vp.dom.cell.getBoundingClientRect();
+    const pixels = points.map(([x, y]) => [...context.getImageData(x, y, 1, 1).data]);
+    const status = document.getElementById("status").textContent;
+    return {
+      select: vp.dom.interpSelect.value,
+      hidden: vp.dom.interp.hidden,
+      backing: [canvas.width, canvas.height],
+      css: [rect.width, rect.height],
+      cellBox: [cellBox.width, cellBox.height],
+      imageWidth: vp.imageWidth,
+      imageHeight: vp.imageHeight,
+      zoomMode: vp.zoomMode,
+      source: vp.grey && vp.grey.sourceWidth != null ? [vp.grey.sourceWidth, vp.grey.sourceHeight] : null,
+      status,
+      pixels,
+    };
+  }, { cell, points });
+}
+
+function tileState(page, cell, tile, points) {
+  return page.evaluate(({ cell, tile, points }) => {
+    const vp = viewports[cell];
+    const canvas = vp.dom.tiles.querySelector(`canvas[data-tile="${tile}"]`);
+    const context = canvas.getContext("2d");
+    const rect = canvas.getBoundingClientRect();
+    const box = canvas.parentElement.getBoundingClientRect();
+    const pixels = points.map(([x, y]) => [...context.getImageData(x, y, 1, 1).data]);
+    return {
+      select: vp.dom.interpSelect.value,
+      backing: [canvas.width, canvas.height],
+      css: [rect.width, rect.height],
+      box: [box.width, box.height],
+      pixels,
+    };
+  }, { cell, tile, points });
+}
+
+/** Preview request header capture that always forwards the real response. */
+function capturePreviews(page) {
+  const state = { headers: [] };
+  page.route("**/preview", async (route) => {
+    const headers = route.request().headers();
+    state.headers.push({
+      mode: headers["x-ocelli-interpolation"] || null,
+      width: headers["x-ocelli-display-width"] || null,
+      height: headers["x-ocelli-display-height"] || null,
+      center: headers["x-ocelli-window-center"] || null,
+      windowWidth: headers["x-ocelli-window-width"] || null,
+    });
+    try {
+      const response = await route.fetch();
+      await route.fulfill({ response });
+    } catch {
+      // The page went away with a request on the wire, as at teardown.
+      await route.abort().catch(() => {});
+    }
+  });
+  return state;
+}
+
+async function waitBacking(page, cell, want) {
+  await page.waitForFunction(({ cell, want }) => {
+    const canvas = viewports[cell].dom.canvas;
+    return canvas.width === want[0] && canvas.height === want[1];
+  }, { cell, want }, { timeout: 20000 });
+}
+
+/** The viewport's grey has become a display reply for the current choice. */
+async function waitDisplayReply(page, cell) {
+  await page.waitForFunction((cell) => {
+    const vp = viewports[cell];
+    return Boolean(vp.grey && vp.grey.sourceWidth != null);
+  }, cell, { timeout: 20000 });
+}
+
+/** The viewport's committed paint names the image it currently shows. */
+async function waitSettled(page, cell) {
+  await page.waitForFunction((cell) => {
+    const vp = viewports[cell];
+    return vp.paintedImage === currentImage(vp) && !vp.mainBusy && !vp.liveBusy;
+  }, cell, { timeout: 20000 });
+}
+
+async function waitTileBacking(page, cell, tile, want) {
+  await page.waitForFunction(({ cell, tile, want }) => {
+    const canvas = viewports[cell].dom.tiles.querySelector(`canvas[data-tile="${tile}"]`);
+    return canvas.width === want[0] && canvas.height === want[1];
+  }, { cell, tile, want }, { timeout: 20000 });
+}
+
+async function choose(page, cell, mode) {
+  await page.locator(`.cell[data-cell="${cell}"] .interp-select`).selectOption(String(mode));
+}
+
+async function cornerWindow(page, cell) {
+  return page.evaluate((cell) => {
+    const line = (viewports[cell].dom.corners.br.textContent || "").split("\n")[0];
+    const width = /WW ([0-9.]+)/.exec(line);
+    const center = /WL ([0-9.]+)/.exec(line);
+    return width && center ? [Number(center[1]), Number(width[1])] : null;
+  }, cell);
+}
+
+/** The stored ramp of the RAMP series, image k. */
+function rampA(x, y, k) {
+  return (8 * x + 5 * y + 40 * k) % 256;
+}
+
+function rampB(x, y) {
+  return (3 * x + 11 * y) % 256;
+}
+
+async function main() {
+  const binary = process.env.F246_VIEWER_BINARY || await ensureViewerBinary("release", true);
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f246-"));
+  const oneFolder = mkdtempSync(join(tmpdir(), "ocelli-f246-one-"));
+  const sopSeries = "2.25.246101";
+  const sopSeriesB = "2.25.246102";
+  try {
+    for (let k = 0; k < 4; k += 1) {
+      writeFileSync(join(folder, `f246-a${k + 1}.dcm`),
+        part10(`2.25.24611${k + 1}`, sopSeries, sopSeries, 1, k + 1, 32, 32, (x, y) => rampA(x, y, k)));
+    }
+    writeFileSync(join(folder, "f246-b1.dcm"),
+      part10("2.25.246121", sopSeriesB, sopSeriesB, 2, 1, 32, 32, rampB));
+    writeFileSync(join(oneFolder, "f246-d1.dcm"),
+      part10("2.25.246131", "2.25.246103", "2.25.246104", 3, 1, 128, 96, (x) => 2 * x, "0.7\\0.5"));
+
+    const { chromium } = await loadPlaywright();
+    const browser = await chromium.launch({ headless: true });
+    const observations = [];
+    try {
+      await runLocal(browser, binary, folder, oneFolder, observations);
+      await runRemote(browser, binary, observations);
+    } finally {
+      await browser.close();
+    }
+    console.log(JSON.stringify(observations, null, 1));
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+    rmSync(oneFolder, { recursive: true, force: true });
+  }
+}
+
+/** AC6, AC8 and AC11's local halves. */
+async function runLocal(browser, binary, folder, oneFolder, observations) {
+  const server = await startViewer(binary);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
+    page.setDefaultTimeout(30000);
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const previews = capturePreviews(page);
+    await page.goto(server.url);
+    await page.locator("#folder").setInputFiles(folder);
+    await page.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
+    // The two series fill the first two cells of the two by two grid.
+    await page.locator("#layout").click();
+    await page.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
+    await page.waitForFunction(() => Boolean(viewports[1] && viewports[1].imageWidth), null, { timeout: 20000 });
+    await page.waitForTimeout(300);
+    const dpr = 1;
+    const points = [[5, 9], [17, 21], [26, 3]];
+    const rampAStored = rampStored(0);
+    const rampA2Stored = rampStored(1);
+    const rampBBytes = rampBStored();
+
+    // The default state: both image viewports commit Nearest, draw the
+    // source-size reply at the picture extent and store the source extent
+    // in the viewport's image dimensions.
+    const initial0 = await cellState(page, 0, points);
+    const initial1 = await cellState(page, 1, points);
+    assert.equal(initial0.select, "0", "the selector commits Nearest by default");
+    assert.equal(initial1.select, "0", "the second viewport commits Nearest by default");
+    assert.equal(initial0.hidden, false, "the selector is offered on an image cell");
+    assert.deepEqual(initial0.imageWidth, 32, "the source width stays in imageWidth");
+    assert.deepEqual(initial0.imageHeight, 32, "the source height stays in imageHeight");
+    assert.equal(initial0.source, null, "the default reply is a source-size reply");
+    for (let index = 0; index < points.length; index += 1) {
+      const [x, y] = points[index];
+      const want = windowByte(128, 256, rampAStored[y * 32 + x]);
+      assert.deepEqual(initial0.pixels[index], [want, want, want, 255],
+        `the default draw is the stored texel at (${x}, ${y})`);
+      const other = windowByte(128, 256, rampBBytes[y * 32 + x]);
+      assert.deepEqual(initial1.pixels[index], [other, other, other, 255],
+        `the second viewport draws its own image at (${x}, ${y})`);
+    }
+    observations.push({ case: "default-nearest", cell0: initial0, cell1: initial1 });
+    console.error("case done:", "default-nearest");
+
+    // AC6, choose Linear on the first viewport only. The trial commits mode
+    // and pixels together at the display reply's draw, the canvas lays out
+    // at the target raster's exact device-size CSS extent, and the second
+    // viewport keeps its own mode, its own reply and its own bytes.
+    const before0 = await cellState(page, 0, points);
+    const fitWant = fitTarget(before0.cellBox, dpr, 32, 32);
+    await choose(page, 0, 1);
+    await waitDisplayReply(page, 0);
+    await waitBacking(page, 0, fitWant);
+    const linear0 = await cellState(page, 0, points);
+    assert.equal(linear0.select, "1", "the selector follows the committed Linear");
+    assert.deepEqual(linear0.source, [32, 32], "the display reply names the source extent");
+    assert.equal(linear0.css[0] * dpr, fitWant[0], "the CSS extent is the target's exact device extent");
+    assert.equal(linear0.css[1] * dpr, fitWant[1], "the CSS extent is the target's exact device extent");
+    const sxOf = (dx) => (dx + 0.5) * 32 / fitWant[0];
+    const syOf = (dy) => (dy + 0.5) * 32 / fitWant[1];
+    for (let index = 0; index < points.length; index += 1) {
+      const [dx, dy] = points[index];
+      const want = linearByte(rampAStored, 32, 32, sxOf(dx), syOf(dy), [128, 256]);
+      assert.deepEqual(linear0.pixels[index], [want, want, want, 255],
+        `the Linear draw blends the display floats at (${dx}, ${dy})`);
+    }
+    const linear1 = await cellState(page, 1, points);
+    assert.equal(linear1.select, "0", "the second viewport keeps its own Nearest");
+    assert.equal(linear1.source, null, "the second viewport draws no display reply");
+    assert.deepEqual(linear1.backing, initial1.backing, "the second viewport's reply is unchanged");
+    for (let index = 0; index < points.length; index += 1) {
+      assert.deepEqual(linear1.pixels[index], initial1.pixels[index],
+        `the second viewport's pixels are unchanged at (${points[index][0]}, ${points[index][1]})`);
+    }
+    observations.push({ case: "choose-linear", cell0: linear0, cell1: linear1 });
+    console.error("case done:", "choose-linear");
+
+    // AC6, the window leg. The W/L drag runs through the display request:
+    // the headers carry the mode and the target beside the dragged window,
+    // and the drawn bytes are the dragged window's own blend.
+    const requestCount = previews.headers.length;
+    await page.keyboard.press("w");
+    const canvasBox = await page.evaluate(() => {
+      const rect = viewports[0].dom.canvas.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    });
+    await page.mouse.move(canvasBox.x, canvasBox.y);
+    await page.mouse.down();
+    await page.mouse.move(canvasBox.x + 60, canvasBox.y + 40, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForFunction(() => /WW /.test(
+      document.querySelector('.cell[data-cell="0"] .overlay.br').textContent || ""), null, { timeout: 20000 });
+    const dragRequests = previews.headers.slice(requestCount);
+    assert.ok(dragRequests.length >= 1, "the window drag asked for previews");
+    const dragDisplay = dragRequests.filter((request) => request.mode === "1");
+    assert.ok(dragDisplay.length >= 1, "the dragged window's request carries the committed Linear");
+    for (const request of dragDisplay) {
+      assert.deepEqual([Number(request.width), Number(request.height)], fitWant,
+        "the display target rides the dragged request unchanged");
+    }
+    await page.waitForTimeout(400);
+    const dragged = await cellState(page, 0, points);
+    assert.equal(dragged.select, "1", "the mode survives the window drag");
+    const windowPair = await cornerWindow(page, 0);
+    assert.ok(windowPair, "the corner names the dragged window");
+    for (let index = 0; index < points.length; index += 1) {
+      const [dx, dy] = points[index];
+      const want = linearByte(rampAStored, 32, 32, sxOf(dx), syOf(dy), windowPair);
+      assert.deepEqual(dragged.pixels[index], [want, want, want, 255],
+        `the dragged window's blend draws at (${dx}, ${dy})`);
+    }
+    observations.push({ case: "window-drag", requests: dragRequests.length, windowPair });
+    console.error("case done:", "window-drag");
+
+    // Reset keeps the mode and restores the stored window, so the following
+    // legs derive their bytes at the identity window again.
+    await page.keyboard.press("Shift+r");
+    await waitBacking(page, 0, fitWant);
+    const reset0 = await cellState(page, 0, points);
+    assert.equal(reset0.select, "1", "Reset keeps the committed mode");
+    for (let index = 0; index < points.length; index += 1) {
+      const [dx, dy] = points[index];
+      const want = linearByte(rampAStored, 32, 32, sxOf(dx), syOf(dy), [128, 256]);
+      assert.deepEqual(reset0.pixels[index], [want, want, want, 255],
+        `the fit draw blends again at (${dx}, ${dy})`);
+    }
+    observations.push({ case: "reset" });
+    console.error("case done:", "reset");
+
+    // AC6, the scroll leg. The next image draws its own Linear blend.
+    await page.keyboard.press("ArrowDown");
+    await waitSettled(page, 0);
+    await waitDisplayReply(page, 0);
+    const scrolled = await cellState(page, 0, points);
+    assert.equal(scrolled.select, "1", "the mode survives the scroll");
+    for (let index = 0; index < points.length; index += 1) {
+      const [dx, dy] = points[index];
+      const want = linearByte(rampA2Stored, 32, 32, sxOf(dx), syOf(dy), [128, 256]);
+      assert.deepEqual(scrolled.pixels[index], [want, want, want, 255],
+        `the next image's Linear blend draws at (${dx}, ${dy})`);
+    }
+    observations.push({ case: "scroll" });
+    console.error("case done:", "scroll");
+
+    // AC6, the tile leg. Every tile draws its own display raster at the
+    // tile's fitted device extent, and the selector stays on the cell.
+    await page.keyboard.press("Shift+G");
+    const tileBox = await page.evaluate(() => {
+      const node = viewports[0].dom.tiles.querySelector("canvas[data-tile='0']");
+      const box = node.parentElement.getBoundingClientRect();
+      return [box.width, box.height];
+    });
+    const tileWant = tileTarget(tileBox, dpr, 32, 32, 1, 1);
+    await waitTileBacking(page, 0, 0, tileWant);
+    const tile0 = await tileState(page, 0, 0, [[4, 7]]);
+    assert.equal(tile0.select, "1", "the selector stays Linear in tile mode");
+    const tsx = (dx) => (dx + 0.5) * 32 / tileWant[0];
+    const tsy = (dy) => (dy + 0.5) * 32 / tileWant[1];
+    {
+      const want = linearByte(rampA2Stored, 32, 32, tsx(4), tsy(7), [128, 256]);
+      assert.deepEqual(tile0.pixels[0], [want, want, want, 255], "the tile draws its own Linear blend");
+    }
+    await page.keyboard.press("Shift+G");
+    await page.waitForTimeout(300);
+    observations.push({ case: "tiles", tileWant });
+    console.error("case done:", "tiles");
+
+    // AC6, the rotation and flip legs. They are shell placement of the same
+    // raster: no new request, the same backing and the committed mode.
+    const beforeRotate = (await cellState(page, 0, points)).backing.join("x");
+    const requestsBeforeRotate = previews.headers.length;
+    await page.keyboard.press("o");
+    await page.waitForTimeout(300);
+    await page.keyboard.press("h");
+    await page.waitForTimeout(300);
+    assert.equal(previews.headers.length, requestsBeforeRotate, "rotation and a flip send no request");
+    const rotated = await cellState(page, 0, points);
+    assert.equal(rotated.select, "1", "the mode survives rotation and a flip");
+    assert.equal(rotated.backing.join("x"), beforeRotate, "the raster is unchanged by shell placement");
+    observations.push({ case: "rotation-flip" });
+    console.error("case done:", "rotation-flip");
+
+    // AC6, the linked zoom leg. The zoom link moves the second viewport's
+    // view but never copies the mode: the first viewport re-derives its
+    // target and the second keeps its source-size Nearest reply.
+    await page.locator("#link").click();
+    await page.locator("#link-zoom").click();
+    await page.keyboard.press("z");
+    const zoomBefore = await cellState(page, 1, points);
+    const zoomBox = await page.evaluate(() => {
+      const rect = viewports[0].dom.canvas.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    });
+    await page.mouse.move(zoomBox.x, zoomBox.y);
+    await page.mouse.down();
+    await page.mouse.move(zoomBox.x, zoomBox.y - 120, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(700);
+    const zoomed0 = await cellState(page, 0, points);
+    const zoomed1 = await cellState(page, 1, points);
+    assert.equal(zoomed0.select, "1", "the zoomed viewport keeps Linear");
+    assert.equal(zoomed1.select, "0", "the link never copies the mode");
+    assert.equal(zoomed1.source, null, "the linked viewport draws no display reply");
+    assert.equal(zoomed1.backing.join("x"), zoomBefore.backing.join("x"), "the linked viewport's reply is unchanged");
+    const zoomRequests = previews.headers.slice(requestsBeforeRotate).filter((request) => request.mode === "1");
+    assert.ok(zoomRequests.length >= 1, "the zoomed viewport re-derives its display target");
+    await page.locator("#link").click();
+    await page.locator("#link-zoom").click();
+    await page.keyboard.press("Escape");
+    observations.push({ case: "linked-zoom", zoomRequests: zoomRequests.length });
+    console.error("case done:", "linked-zoom");
+
+    // AC6, Reset keeps the mode. The fit draw is the Linear blend again.
+    await page.keyboard.press("Shift+r");
+    await waitBacking(page, 0, fitWant);
+    const resetZoom = await cellState(page, 0, points);
+    assert.equal(resetZoom.select, "1", "Reset keeps the committed mode");
+    for (let index = 0; index < points.length; index += 1) {
+      const [dx, dy] = points[index];
+      const want = linearByte(rampA2Stored, 32, 32, sxOf(dx), syOf(dy), [128, 256]);
+      assert.deepEqual(resetZoom.pixels[index], [want, want, want, 255],
+        `the fit draw blends again at (${dx}, ${dy})`);
+    }
+    observations.push({ case: "reset" });
+    console.error("case done:", "reset");
+
+    // AC6, the resize leg. A smaller cell re-derives the target extent and
+    // the draw follows it.
+    await page.setViewportSize({ width: 900, height: 640 });
+    await page.waitForTimeout(400);
+    const smallBox = await page.evaluate(() => {
+      const box = viewports[0].dom.cell.getBoundingClientRect();
+      return [box.width, box.height];
+    });
+    const smallWant = fitTarget(smallBox, dpr, 32, 32);
+    await waitBacking(page, 0, smallWant);
+    const resized = await cellState(page, 0, points);
+    assert.equal(resized.select, "1", "the mode survives the resize");
+    const rsxOf = (dx) => (dx + 0.5) * 32 / smallWant[0];
+    const rsyOf = (dy) => (dy + 0.5) * 32 / smallWant[1];
+    for (let index = 0; index < points.length; index += 1) {
+      const [dx, dy] = points[index];
+      const want = linearByte(rampA2Stored, 32, 32, rsxOf(dx), rsyOf(dy), [128, 256]);
+      assert.deepEqual(resized.pixels[index], [want, want, want, 255],
+        `the resized draw blends at the new extent (${dx}, ${dy})`);
+    }
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    observations.push({ case: "resize", smallWant });
+    console.error("case done:", "resize");
+
+    // AC11's local half. A supported image commits through the same selector
+    // that refused nothing here; the waveform's named refusal runs in the
+    // remote half, where this environment's waveform source lives.
+    await choose(page, 1, 1);
+    await waitDisplayReply(page, 1);
+    const retry = await cellState(page, 1, points);
+    assert.equal(retry.select, "1", "a supported image retries and commits");
+    assert.ok(retry.source, "the supported retry drew a display reply");
+    observations.push({ case: "supported-retry" });
+    console.error("case done:", "supported-retry");
+
+    // AC8. The anisotropic one-to-one at device pixel ratio 1, then 2.
+    const dStored = rampD();
+    for (const dprOfPage of [1, 2]) {
+      const onePage = await browser.newPage({ viewport: { width: 1100, height: 800 }, deviceScaleFactor: dprOfPage });
+      onePage.setDefaultTimeout(30000);
+      try {
+        await onePage.goto(server.url);
+        await onePage.locator("#folder").setInputFiles(oneFolder);
+        await onePage.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
+        await onePage.waitForTimeout(300);
+        await onePage.locator("#one-to-one").click();
+        await onePage.waitForTimeout(300);
+        // The identity extents: 91 device columns over 128 stored columns
+        // and one device row per stored row, PS3.3 10.7.1.3's spacing order.
+        const extents = oneToOneExtents(128, 96, 0.7, 0.5);
+        assert.deepEqual(extents.slice(0, 2), [91, 96], "the anisotropic identity extents");
+        // The raster's device offset inside the box backing, observed from
+        // the laid-out ink overlay the placement positions over the raster.
+        const placement = await onePage.evaluate(() => {
+          const canvas = viewports[0].dom.canvas.getBoundingClientRect();
+          const ink = viewports[0].dom.ink.getBoundingClientRect();
+          return {
+            ox: Math.round((ink.left - canvas.left) * (window.devicePixelRatio || 1)),
+            oy: Math.round((ink.top - canvas.top) * (window.devicePixelRatio || 1)),
+            backing: [viewports[0].dom.canvas.width, viewports[0].dom.canvas.height],
+          };
+        });
+        const samplePoints = [[30, 20], [70, 60]];
+        const pagePoints = samplePoints.map(([dx, dy]) => [placement.ox + dx, placement.oy + dy]);
+        // The committed Nearest's own column resample is the declared
+        // nearest-centre choice, 128 stored columns onto 91 device columns.
+        const nearest = await cellState(onePage, 0, pagePoints);
+        assert.equal(nearest.select, "0", "the one-to-one page commits Nearest by default");
+        for (let index = 0; index < samplePoints.length; index += 1) {
+          const [dx, dy] = samplePoints[index];
+          const su = Math.min(127, Math.max(0, Math.floor((dx + 0.5) * 128 / extents[0])));
+          const want = windowByte(128, 256, dStored[dy * 128 + su]);
+          assert.deepEqual(nearest.pixels[index], [want, want, want, 255],
+            `the Nearest identity column choice draws at (${dx}, ${dy}) at ratio ${dprOfPage}`);
+        }
+        await choose(onePage, 0, 1);
+        await waitDisplayReply(onePage, 0);
+        const linearOne = await cellState(onePage, 0, pagePoints);
+        assert.equal(linearOne.select, "1", "the one-to-one page commits Linear");
+        assert.deepEqual(linearOne.source, [128, 96], "the one-to-one display reply names the anisotropic source");
+        assert.deepEqual(linearOne.imageWidth, 128, "the source width stays in imageWidth");
+        for (let index = 0; index < samplePoints.length; index += 1) {
+          const [dx, dy] = samplePoints[index];
+          const want = linearByte(dStored, 128, 96, (dx + 0.5) * 128 / extents[0], (dy + 0.5) * 96 / extents[1], [128, 256]);
+          assert.deepEqual(linearOne.pixels[index], [want, want, want, 255],
+            `the Linear identity column resample draws at (${dx}, ${dy}) at ratio ${dprOfPage}`);
+        }
+        // The readout keeps source coordinates at the drawn raster's centre.
+        await onePage.locator("#toggle-cross").click();
+        const centre = await onePage.evaluate(() => {
+          const ink = viewports[0].dom.ink.getBoundingClientRect();
+          return { x: (ink.left + ink.width / 2), y: (ink.top + ink.height / 2) };
+        });
+        await onePage.mouse.move(centre.x, centre.y);
+        await onePage.waitForTimeout(500);
+        const readout = await onePage.evaluate(() => document.getElementById("cross-read").textContent);
+        // The drawn raster's centre rounds to whole device pixels, so the
+        // readout names a source column and row within one of the centre's
+        // own, and the value is the centre texel's own stored value. A
+        // target-dimensions readout would name 45, the raster's half width.
+        assert.match(readout, /C 6[45]/, "the readout names a source column at the drawn centre");
+        assert.match(readout, /R 4[89]/, "the readout names a source row at the drawn centre");
+        assert.match(readout, /128/, "the readout reads the centre texel's stored value");
+        observations.push({ case: `one-to-one-dpr${dprOfPage}`, extents: extents.slice(0, 2), readout });
+        console.error("case done:", `one-to-one-dpr${dprOfPage}`);
+      } finally {
+        await onePage.close();
+      }
+    }
+    assert.deepEqual(errors, [], "the local pages raised no page errors");
+  } finally {
+    stopByPid(server.pid);
+  }
+}
+
+/** The stored ramp arrays the byte derivations read. */
+function rampStored(k) {
+  const stored = new Array(32 * 32);
+  for (let y = 0; y < 32; y += 1) {
+    for (let x = 0; x < 32; x += 1) stored[y * 32 + x] = rampA(x, y, k);
+  }
+  return stored;
+}
+
+function rampBStored() {
+  const stored = new Array(32 * 32);
+  for (let y = 0; y < 32; y += 1) {
+    for (let x = 0; x < 32; x += 1) stored[y * 32 + x] = rampB(x, y);
+  }
+  return stored;
+}
+
+function rampD() {
+  const stored = new Array(128 * 96);
+  for (let y = 0; y < 96; y += 1) {
+    for (let x = 0; x < 128; x += 1) stored[y * 128 + x] = 2 * x;
+  }
+  return stored;
+}
+
+/** The remote cell's committed selector state and the trials the page sent. */
+function remoteCell(page) {
+  return page.evaluate(() => ({
+    select: activeViewport().dom.interpSelect.value,
+    hidden: activeViewport().dom.interp.hidden,
+    interpolation: activeViewport().interpolation,
+    status: document.getElementById("status").textContent,
+    trials: window.__f246Trials.slice(),
+  }));
+}
+
+/** The remote canvas's geometry: the picture is the centred square of the
+ * bound raster, the fit of a square image, so a device point inside it maps
+ * to the source coordinate ((dx - left + 0.5) * 64 / side) per the display
+ * contract. */
+function remoteGeometry(page) {
+  return page.evaluate(() => {
+    const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+    const side = Math.min(canvas.width, canvas.height);
+    return { width: canvas.width, height: canvas.height,
+      left: (canvas.width - side) / 2, top: (canvas.height - side) / 2, side };
+  });
+}
+
+/** The remote canvas's own bytes at absolute device points. */
+function remoteBytes(page, points) {
+  return page.evaluate((points) => {
+    const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+    const copy = document.createElement("canvas");
+    copy.width = canvas.width;
+    copy.height = canvas.height;
+    const ctx = copy.getContext("2d");
+    ctx.drawImage(canvas, 0, 0);
+    return points.map(([x, y]) => [...ctx.getImageData(x, y, 1, 1).data]);
+  }, points);
+}
+
+/** A checksum of the remote canvas's whole backing, for change detection. */
+function remoteChecksum(page) {
+  return page.evaluate(() => {
+    const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+    const copy = document.createElement("canvas");
+    copy.width = canvas.width;
+    copy.height = canvas.height;
+    const ctx = copy.getContext("2d");
+    ctx.drawImage(canvas, 0, 0);
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let sum = 0;
+    for (let index = 0; index < data.length; index += 1) sum = (sum * 31 + data[index]) >>> 0;
+    return { width: canvas.width, height: canvas.height, sum };
+  });
+}
+
+/** The remote canvas's quadrant interiors have become the expected bytes. */
+async function waitRemoteQuads(page, want) {
+  await page.waitForFunction((want) => {
+    const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+    if (!canvas || !canvas.width) return false;
+    const copy = document.createElement("canvas");
+    copy.width = canvas.width;
+    copy.height = canvas.height;
+    const ctx = copy.getContext("2d");
+    ctx.drawImage(canvas, 0, 0);
+    const side = Math.min(canvas.width, canvas.height);
+    const left = (canvas.width - side) / 2;
+    const top = (canvas.height - side) / 2;
+    return [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]].every(([x, y], index) => {
+      const pixel = [...ctx.getImageData(Math.floor(left + side * x), Math.floor(top + side * y), 1, 1).data];
+      return want[index].every((value, c) => pixel[c] === value);
+    });
+  }, want, { timeout: 20000 });
+}
+
+/** The published border run is the blend ramp the Linear contract draws
+ * between two constant quadrants: grey bytes only, monotone in the run's
+ * own direction, every value strictly between the two quadrant display
+ * bytes, and more than two distinct values. A Nearest step across the same
+ * border draws only the two quadrant bytes themselves, so no monotone
+ * intermediate run can be a nearest substitution. */
+function assertBorderRamp(pixels, one, other, label) {
+  const values = pixels.map((pixel) => {
+    assert.ok(pixel[0] === pixel[1] && pixel[1] === pixel[2] && pixel[3] === 255,
+      `${label}: the border draws grey bytes`);
+    return pixel[0];
+  });
+  const low = Math.min(one, other);
+  const high = Math.max(one, other);
+  const descending = values[values.length - 1] < values[0];
+  for (let index = 1; index < values.length; index += 1) {
+    assert.ok(descending ? values[index] <= values[index - 1] : values[index] >= values[index - 1],
+      `${label}: the border blends monotonically`);
+  }
+  for (const value of values) {
+    assert.ok(value > low && value < high,
+      `${label}: the border blends strictly between the quadrant bytes at ${value}`);
+  }
+  assert.ok(new Set(values).size >= 3,
+    `${label}: the border blends at intermediate steps, not a nearest step`);
+}
+
+/** AC9's remote halves and AC11's remote refusal, through the real worker
+ * envelope and the real published canvas. */
+async function runRemote(browser, binary, observations) {
+  const nativePort = await freePort();
+  const origin = `http://127.0.0.1:${nativePort}`;
+  const upstream = await startSyntheticDicomweb({ origin, study: STUDY, series: SERIES,
+    instances: [{ uid: MONO_UID, part10: monoEnhanced(MONO_UID, [QUADS_A, QUADS_B]) },
+      { uid: COLOUR_UID, part10: colourPart10(COLOUR_UID) },
+      { uid: WAVE_UID, part10: waveformPart10(WAVE_UID) }] });
+  let viewer;
+  let context;
+  try {
+    viewer = await startViewer(binary, { OCELLI_PORT: String(nativePort),
+      OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
+    context = await browser.newContext({ viewport: { width: 1100, height: 800 } });
+    await hookWorkerTrials(context);
+    const page = await context.newPage();
+    page.setDefaultTimeout(30000);
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(origin);
+    await page.locator("#source-synthetic").click();
+    await page.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy, null, { timeout: 20000 });
+    await page.locator("#source-dicomweb").click();
+    await page.locator("#remote-list button", { hasText: STUDY }).click();
+    await page.locator("#remote-list button", { hasText: SERIES }).click();
+
+    // AC9, the monochrome frame. The settled default is the Nearest interior
+    // bytes the window mirror derives, with the selector committed at 0.
+    await page.locator("#remote-list button", { hasText: MONO_UID }).click();
+    await remoteState(page, FETCHED, upstream);
+    await page.locator("#remote-display").click();
+    await remoteState(page, SHOWN, upstream);
+    const quadsA = QUADS_A.map((value) => {
+      const byte = windowByte(40, 400, value - 1024);
+      return [byte, byte, byte, 255];
+    });
+    await waitRemoteQuads(page, quadsA);
+    const settled = await remoteCell(page);
+    assert.equal(settled.select, "0", "the remote cell commits Nearest by default");
+    assert.equal(settled.hidden, false, "the selector is offered on the remote image cell");
+    const nearestSum = await remoteChecksum(page);
+
+    // The identical Linear choice: the trial rides a commands envelope, the
+    // worker applies it, redraws and publishes once, and the interior bytes
+    // stay the constants the blend of a constant region is while the
+    // quadrant borders become the blend ramp the kernel owes. The camera's
+    // own binary32 placement decides each border column's fraction, so the
+    // run is asserted as the ramp the Linear contract draws, monotone and
+    // strictly between the two quadrant display bytes, which a Nearest step
+    // never produces: Nearest draws only the two quadrant bytes themselves.
+    await choose(page, 0, 1);
+    await page.waitForFunction(() => window.__f246Trials.length === 1
+      && window.__f246Trials[0].interpolation === 1
+      && window.__f246Trials[0].generation === 1, null, { timeout: 20000 });
+    const geometry = await remoteGeometry(page);
+    const borderY = geometry.top + Math.floor(geometry.side * 0.25);
+    const centreX = geometry.left + geometry.side / 2;
+    const borderX = [];
+    for (let k = -3; k <= 3; k += 1) borderX.push(Math.round(centreX) + k);
+    await page.waitForFunction((before) => {
+      const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width;
+      copy.height = canvas.height;
+      const ctx = copy.getContext("2d");
+      ctx.drawImage(canvas, 0, 0);
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let sum = 0;
+      for (let index = 0; index < data.length; index += 1) sum = (sum * 31 + data[index]) >>> 0;
+      return sum !== before.sum;
+    }, nearestSum, { timeout: 20000 });
+    await waitRemoteQuads(page, quadsA);
+    const borderGot = await remoteBytes(page, borderX.map((dx) => [dx, borderY]));
+    assertBorderRamp(borderGot, windowByte(40, 400, QUADS_A[0] - 1024),
+      windowByte(40, 400, QUADS_A[1] - 1024), "frame one");
+    const linear = await remoteCell(page);
+    assert.equal(linear.select, "1", "the selector follows the dispatched Linear intent");
+    const linearSum = await remoteChecksum(page);
+    observations.push({ case: "remote-linear", border: borderGot });
+    console.error("case done:", "remote-linear");
+
+    // The identical repeat commits nothing new: the trial rides, the worker
+    // marks no dirty frame and the canvas stays byte-identical.
+    await choose(page, 0, 1);
+    await page.waitForFunction(() => window.__f246Trials.length === 2
+      && window.__f246Trials[1].interpolation === 1
+      && window.__f246Trials[1].generation === 2, null, { timeout: 20000 });
+    await page.waitForTimeout(600);
+    const repeatedSum = await remoteChecksum(page);
+    assert.deepEqual(repeatedSum, linearSum, "the identical repeat republishes no pixel");
+    const repeated = await remoteCell(page);
+    assert.equal(repeated.select, "1", "the repeat keeps the committed mode");
+    observations.push({ case: "remote-repeat" });
+    console.error("case done:", "remote-repeat");
+
+    // The next frame publishes its own blend under the still committed
+    // Linear: the quadrant interiors carry frame two's own bytes and no new
+    // trial was sent.
+    await page.keyboard.press("ArrowDown");
+    const quadsB = QUADS_B.map((value) => {
+      const byte = windowByte(40, 400, value - 1024);
+      return [byte, byte, byte, 255];
+    });
+    await waitRemoteQuads(page, quadsB);
+    const framed = await remoteCell(page);
+    assert.equal(framed.select, "1", "the mode survives the frame step");
+    assert.equal(framed.trials.length, 2, "the frame step sends no interpolation trial");
+    const frameBorderGot = await remoteBytes(page, borderX.map((dx) => [dx, borderY]));
+    assertBorderRamp(frameBorderGot, windowByte(40, 400, QUADS_B[0] - 1024),
+      windowByte(40, 400, QUADS_B[1] - 1024), "frame two");
+    observations.push({ case: "remote-frame" });
+    console.error("case done:", "remote-frame");
+
+    // AC11's remote refusal. Show local first: picking another instance
+    // from the list happens from the local view, as the suite's own flow
+    // does. The waveform cell keeps the selector offered, the choice
+    // refuses by name, nothing is sent and the mode stays Nearest.
+    await page.locator("#remote-local").click();
+    await page.waitForFunction(() => remoteOwner === null, null, { timeout: 20000 });
+    await page.locator("#remote-list button", { hasText: WAVE_UID }).click();
+    await remoteState(page, FETCHED, upstream);
+    await page.locator("#remote-display").click();
+    await remoteState(page, WAVE_SHOWN, upstream);
+    const waveCell = await remoteCell(page);
+    assert.equal(waveCell.select, "0", "the new remote source starts at Nearest");
+    await choose(page, 0, 1);
+    await page.waitForFunction((sentence) => document.getElementById("status").textContent === sentence,
+      WAVEFORM_REFUSAL, { timeout: 20000 });
+    const refused = await remoteCell(page);
+    assert.equal(refused.select, "0", "the waveform refusal keeps the committed Nearest");
+    assert.equal(refused.trials.length, 2, "the refusal sends no worker trial");
+    observations.push({ case: "remote-waveform-refusal" });
+    console.error("case done:", "remote-waveform-refusal");
+
+    // AC11's supported retry, which is also AC9's RGB half. Show local,
+    // then pick the colour frame: it starts at Nearest and the choice
+    // commits and publishes.
+    await page.locator("#remote-local").click();
+    await page.waitForFunction(() => remoteOwner === null, null, { timeout: 20000 });
+    await page.locator("#remote-list button", { hasText: COLOUR_UID }).click();
+    await remoteState(page, FETCHED, upstream);
+    await page.locator("#remote-display").click();
+    await remoteState(page, SHOWN, upstream);
+    const colours = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [128, 64, 32, 255]];
+    await waitRemoteQuads(page, colours);
+    await choose(page, 0, 1);
+    await page.waitForFunction(() => window.__f246Trials.length === 3
+      && window.__f246Trials[2].interpolation === 1
+      && window.__f246Trials[2].generation === 1, null, { timeout: 20000 });
+    await waitRemoteQuads(page, colours);
+    const colourCell = await remoteCell(page);
+    assert.equal(colourCell.select, "1", "the supported image retries and commits Linear");
+    assert.deepEqual(errors, [], "the remote page raised no page errors");
+    observations.push({ case: "remote-colour" });
+    console.error("case done:", "remote-colour");
+  } finally {
+    if (context) await context.close().catch(() => {});
+    if (viewer) stopByPid(viewer.pid);
+    await upstream.close();
+  }
+}
+
+const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isMain) {
+  main().then(() => process.exit(0), (error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
