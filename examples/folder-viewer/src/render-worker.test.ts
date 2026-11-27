@@ -1163,6 +1163,9 @@ describe("the render worker's commit path", () => {
       { ...FACTS, windowFn: 3 },
       { ...FACTS, invert: 2 },
       { ...FACTS, windowSource: 7 },
+      // The boundary itself, not only a far value: the facts check admits
+      // 0, 1 and 2 and refuses 3, the first code past the admitted set.
+      { ...FACTS, windowSource: 3 },
       { ...FACTS, icc: 3 },
       { ...FACTS, icc: 2, iccKind: 0 },
       { ...FACTS, icc: 0, iccKind: 9 },
@@ -1184,6 +1187,24 @@ describe("the render worker's commit path", () => {
       const relay = await deliverDecode(port, 2, intent, 0);
       expect(relay.facts).toEqual(FACTS);
     }
+  });
+
+  it("admits the refused automatic window source in its facts check", async () => {
+    // AC36. window_source 2 is the image's own window refused, the local
+    // route's window refusal with the no-window disposition, centre 0 and
+    // width 0. The samples still transfer and the page applies a request
+    // window to them, so the check admits the code and the relay carries
+    // the record's fields whole. 3 and above stay refused.
+    const fixture = makeGlue();
+    const { realm, port } = await bootReady(fixture);
+    const intent = await showMiss(realm, 2, 0, 1);
+    const relay = await deliverDecode(port, 2, intent, 0,
+      { ...FACTS, windowSource: 2, windowCenter: 0, windowWidth: 0, windowIndex: 0xffffffff });
+    expect(relay.facts).toMatchObject({
+      windowSource: 2,
+      windowCenter: 0,
+      windowWidth: 0,
+    });
   });
 
   it("refuses a frame whose transfer length contradicts its handoff meta before any export", async () => {
@@ -2338,7 +2359,9 @@ describe("the render worker's trap path", () => {
     });
     const realm = await boot(fixture.glue);
     send(realm, stageMessage({ id: 1 }));
-    expect(await waitTrap(1)).toEqual({ kind: "trap", code: 1 });
+    // The reply names the location the worker read out of the record,
+    // evidence only a parsed record carries.
+    expect(await waitTrap(1)).toEqual({ kind: "trap", code: 1, recorded: "probe.rs:7:5" });
     expect(fixture.calls).toEqual([
       "install_panic_hook",
       "panic_record_ptr",
@@ -2347,6 +2370,26 @@ describe("the render worker's trap path", () => {
       `bindCpuCanvas:${CSS_WIDTH}:${CSS_HEIGHT}:${DPR}`,
       "panic_probe_trigger",
     ]);
+  });
+
+  it("skips the arming point when the page's consumed flag disarms the stage", async () => {
+    // The page's one-shot arming flag is consumed by the first spawn, so
+    // every later spawn's activating stage states testTrap false. The
+    // served module still exports the probe and the disarmed bind calls
+    // none of it, which is what lets the respawned pair rebind and show.
+    const fixture = makeGlue({ withProbeTrigger: true });
+    const realm = await boot(fixture.glue);
+    send(realm, stageMessage({ id: 1, testTrap: false }));
+    expect(await waitReply(1, "status")).toMatchObject({ ok: true, bound: true });
+    expect(fixture.calls.some((call) => call === "panic_probe_trigger")).toBe(false);
+  });
+
+  it("refuses a stage testTrap that is not a boolean", async () => {
+    const fixture = makeGlue({ withProbeTrigger: true });
+    const realm = await boot(fixture.glue);
+    send(realm, stageMessage({ id: 1, testTrap: "yes" }));
+    expect(await waitRefusal("InvalidValue", 1)).toMatchObject({ id: 1 });
+    expect(fixture.calls.some((call) => call === "bindCpuCanvas")).toBe(false);
   });
 });
 

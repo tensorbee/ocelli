@@ -43,7 +43,9 @@ describe("local waveform page ownership", () => {
   it("permits the ordinary image painter again after waveform ownership clears", () => {
     const image = { file: {} }, drawGrey = vi.fn(() => true), adoptGrey = vi.fn(() => true);
     const apply = page("applyGrey", { currentImage: () => image, remoteOwns: () => false, drawGrey, adoptGrey });
-    expect(apply({ signalDisplayed: false }, {}, image)).toBe(true);
+    // The adopted paint re-renders a placed lens after vp.grey is written,
+    // so the stub cell carries the dom that read touches and no lens node.
+    expect(apply({ signalDisplayed: false, dom: {} }, {}, image)).toBe(true);
     expect(drawGrey).toHaveBeenCalledOnce();
     expect(adoptGrey).toHaveBeenCalledOnce();
   });
@@ -863,7 +865,7 @@ describe("committed local waveform through remote waveform activation", () => {
       document:{getElementById:(id:string)=>id === "remote" ? {hidden:false} : null},syncControls:vi.fn(),commitLabels:vi.fn(),
       activeViewport:()=>h.vp,seriesOf:()=>({key:"waveform",images:[h.a]}),positions:new Map(),
       remoteOwns:(vp:{remoteDisplayed?:boolean})=>Boolean(vp.remoteDisplayed)});
-    installActual(h,"remotePrepareActivation","showRemoteFrame","remoteLayoutWaveform","remoteRelease","syncStage","showIndex");
+    installActual(h,"remotePrepareActivation","showRemoteFrame","remoteIccNotice","remoteIccKindName","iccWarning","remoteLayoutWaveform","remoteRelease","syncStage","showIndex");
     h.call("showRemoteFrame",h.vp);
     expect(h.vp.remoteDisplayed).toBe(true); expect(h.vp.signal).toBe(local);
     expect(local.record).toBe(record); expect(local.view).toBe(view);

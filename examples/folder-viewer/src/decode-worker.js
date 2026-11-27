@@ -74,7 +74,14 @@
  *   metadata { kind, id, requestToken, generation, decodeGeneration,
  *              study, series, instance, parseCount, rows }
  *                                              the staged instance's rows
- *   trap   { kind, code }                       a wasm trap, permanently
+ *   trap   { kind, code, recorded? }            a wasm trap, permanently.
+ *                                              `recorded` carries the panic
+ *                                              record's own location line
+ *                                              and is present only when a
+ *                                              record was read and the
+ *                                              served glue exports
+ *                                              panic_probe_trigger, the
+ *                                              test-only probe build
  *
  * Decode worker to render worker, on the bound port:
  *
@@ -168,7 +175,13 @@
  * further export call, posts the plain numeric trap code, and poisons this
  * worker permanently: every later message is answered with the same trap
  * and no export call. No `release_body` or `release_bulk` runs after a
- * trap. Recovery is owner respawn.
+ * trap. Recovery is owner respawn. Under arming only, when the served glue
+ * exports `panic_probe_trigger` and a record was read, the reply that
+ * reports the trap also carries the record's location line as `recorded`,
+ * so a reader can tell a read record from the fallback reply, which posts
+ * the same code with nothing read. Every later answer posts the plain code
+ * alone. Production glue never exports the probe, so the production reply
+ * keeps the plain shape.
  */
 
 const BULK_URL = "/lib/ocelli-core/bulk.js";
@@ -254,7 +267,7 @@ const WAVEFORM_ERROR_CODES = new Set([
 
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
-  stage: ["kind", "id", "body", "boundary", "study", "series", "instance", "port"],
+  stage: ["kind", "id", "body", "boundary", "study", "series", "instance", "port", "testTrap"],
   decode: ["kind", "id", "generation", "frame", "study", "series", "instance"],
   facts: ["kind", "id", "frame"],
   status: ["kind", "id"],
@@ -381,7 +394,17 @@ function takeTrap() {
   nativeOwned = false;
   ticket = 0;
   clearStageMetadata();
-  post({ kind: "trap", code: lastTrapCode });
+  // Under arming only, the reply carries what only a read record holds:
+  // the record's own location line. The probe build's glue exports
+  // panic_probe_trigger and production glue never does, so the production
+  // reply keeps its documented shape, and the AC25 and AC26 browser cases
+  // can tell a record the worker read from the fallback reply, which posts
+  // the same code with nothing read.
+  const reply = { kind: "trap", code: lastTrapCode };
+  if (record !== null && glue !== null && Object.hasOwn(glue, "panic_probe_trigger")) {
+    reply.recorded = record.location;
+  }
+  post(reply);
 }
 
 /**
@@ -496,12 +519,16 @@ function validateRequest(data) {
     ) {
       throw invalid("InvalidValue", "stage port is not a MessagePort");
     }
+    if (data.testTrap !== undefined && typeof data.testTrap !== "boolean") {
+      throw invalid("InvalidValue", "stage testTrap is not a boolean");
+    }
     request.body = data.body;
     request.boundary = data.boundary;
     request.study = data.study;
     request.series = data.series;
     request.instance = data.instance;
     request.port = data.port;
+    request.testTrap = data.testTrap;
   } else if (data.kind === "decode") {
     if (!Number.isSafeInteger(data.generation) || data.generation < 0 || data.generation > U32_MAX) {
       throw invalid("InvalidValue", "decode generation is not a u32");
@@ -596,7 +623,10 @@ function parseFactsRecord(record) {
     !Number.isFinite(windowWidth) ||
     windowFn > WINDOW_FN_MAX ||
     invert > 1 ||
-    windowSource > 1 ||
+    // 2 is the image's own window refused, the local route's window refusal
+    // with the no-window disposition. The samples still transfer and the
+    // page applies a request window to them, so the code is admitted.
+    windowSource > 2 ||
     icc > 2 ||
     (icc === 2 ? iccKind < ICC_KIND_MIN || iccKind > ICC_KIND_MAX : iccKind !== 0) ||
     parseCount === 0 ||
@@ -851,7 +881,14 @@ async function runStage(request) {
   // not export panic_probe_trigger, the panic-probe build does, and the
   // call happens after stage_body succeeds, on the instance that now holds
   // the staged body. A trap here poisons the worker before any ok reply.
-  if (Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
+  // The page's one-shot arming flag states its decision on the armed page:
+  // the flag's first use sends true, and after it is consumed every later
+  // stage of the respawned pair sends false, which is what lets the
+  // recovery display run the same served module without trapping. Every
+  // production and shimmed message omits the field, which keeps the
+  // export-presence arming the S48 suites shim.
+  if (request.testTrap !== false &&
+    Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
     guarded("panic_probe_trigger")();
   }
   replyStatus(request);
