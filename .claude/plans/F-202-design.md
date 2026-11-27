@@ -3379,3 +3379,30 @@ instance.
   entries in order against the Rust table in
   `crates/ocelli-pixel/src/colour.rs`, read from that source file, so a
   drift in any entry goes red.
+
+## Lead rulings after the browser slice's review pass 2, 2026-11-27
+
+- **D1, the two quantizers, correcting the pass 1 ruling.** The pass 1
+  ruling said a preset-chosen cell draws a padding-unreadable instance
+  remotely "exactly as it draws it locally". That overstated what the two
+  routes can do. The remote route draws through `ocelli-render`, whose
+  linear grey preset quantizes through the reference's 1024-wide ramp
+  (`reference_ramp_index`, `crates/ocelli-render/src/colour.rs`), so the
+  remote frame follows cornerstone3D 5.8.2. The local preview route
+  quantizes through `display_index`, nearest with ties up. The two differ
+  by one code at some values, which `tests/remote_route.rs` already names.
+  Decision D14 applies: the claim is the measured divergence, never
+  equality. So the request window is still chosen by one rule on both
+  routes, and the bytes are each route's own: the browser case asserts the
+  remote ramp's bytes and says they are the remote route's, and a Rust twin
+  in `tests/remote_route.rs` runs the local `preview_frame` with the preset
+  over every stored value of `padding_unreadable_instance` and the remote
+  route over the same transferred samples, and asserts the measured
+  maximum difference and the count of differing values, both measured by
+  the implementer and written into the test and the More row. The override
+  case's claim is corrected the same way where its points agree only by
+  coincidence. Unifying the two quantizers is not this story's scope.
+- **S1, the kind codes.** A Rust test pins every code in
+  `crates/ocelli-wasm/src/remote.rs` `icc_kinds`, 1 to 15 in order,
+  against the kind order in `examples/folder-viewer/src/colour.rs`, so a
+  swapped pair goes red.
