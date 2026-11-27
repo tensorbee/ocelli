@@ -1282,3 +1282,24 @@ geometry disagree the drawn geometry wins.
   remeasure it. The reference returns such a ring, so this is a stated
   departure: the push is refused, the ring is unchanged and no entry is
   committed, the same outcome as the other null cases.
+
+## Lead rulings after slice B review pass 1, 2026-11-27
+
+- **D4, the module await and the two suites it breaks.** The folder open
+  still awaits the library and the marks module, as this plan requires,
+  because a history that starts before its builder is loaded cannot be
+  rebuilt. The two observations that held the lazy import, the pending
+  saves row of `marks.mjs` and the aborted row of `conformance.mjs`, now
+  hold the request the new flow actually makes at the moment they observe:
+  the save's own write for the pending saves row, and the library import at
+  folder open for the aborted row. Each keeps what it proved before, a
+  pending save is visible and an abandoned open leaves no half state. Every
+  `await` in both suites that waits for a request or a page state is
+  bounded by a timeout that fails by name, so a missing request is a red
+  row and never a hang. Neither suite's expectation is weakened to pass.
+- **S7, a sculpt far from every mark.** This plan's rule stands: a drag that
+  starts with no freehand or spline within the radius does nothing.
+  cornerstone3D 5.8.2 takes the nearest mark at any distance, so a stray
+  drag across empty image reshapes a distant contour, which is the quietly
+  wrong edit this project avoids. The More row names this as a deliberate
+  difference from the reference, with that reason.
