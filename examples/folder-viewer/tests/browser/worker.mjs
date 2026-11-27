@@ -980,10 +980,10 @@ async function main() {
     // happen to agree on these three points through the C.11.2.1.2 LINEAR
     // formula: stored 0 sits on the lower bound and draws 0, stored 64
     // draws 128.503937, which rounds to 129 under both quantizers, and
-    // stored 149 sits past the upper bound and draws 255. The agreement is
-    // a coincidence of these three points, never a route equality, which
-    // the preset case below and tests/remote_route.rs's preset twin
-    // measure. The instance declares Rows 15 and Columns 10, the same
+    // stored 149 sits past the upper bound and draws 255. At this window the
+    // two quantizers agree on every stored value, which tests/remote_route.rs's
+    // override twin measures over all 150, while the preset case below
+    // differs by one code on some values. The instance declares Rows 15 and Columns 10, the same
     // shape as remote_route.rs's padding_unreadable_instance, so stored s
     // sits at column s % 10 of row floor(s / 10), and the read takes
     // stored 0 at (0, 0), stored 64 at (4, 6) and stored 149 at (9, 14).
@@ -1015,7 +1015,7 @@ async function main() {
     assert.deepEqual(await remoteGridPixels(page, 10, 15, [[0, 0], [4, 6], [9, 14]]),
       [0, 129, 255], "the request window draws the bytes both routes' quantizers agree on here");
     await page.evaluate(() => { activeViewport().overrideWindow = null; });
-    console.log("AC36: with the cell's request window the transferred samples draw 0, 129, 255, the bytes both routes' quantizers agree on at these three points");
+    console.log("AC36: with the cell's request window the transferred samples draw 0, 129, 255, the bytes both routes' quantizers agree on at this window");
 
     // With the request window a preset chose, the lead ruling after review
     // pass 2: the remote route's request window follows the same rule the

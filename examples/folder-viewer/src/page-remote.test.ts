@@ -2859,8 +2859,9 @@ describe("native RGB no-window facts admission", () => {
 // The lead ruling after the browser slice's review pass 1: the remote
 // route's request window is chosen by the same rule the local request
 // uses, so an active preset is a request window on both routes and a
-// preset-chosen cell draws a padding-unreadable instance remotely exactly
-// as it draws it locally. The catalogue rows carry the preset's own pair,
+// preset-chosen cell applies the same window on both routes. Each route
+// quantizes through its own path, the measured divergence of the ruling
+// after review pass 2. The catalogue rows carry the preset's own pair,
 // the same rows the DICOMweb panel offers.
 describe("the remote request window's preset choice", () => {
   const NO_WINDOW = { windowSource: 2, windowCenter: 0, windowWidth: 0, windowIndex: 0xffffffff };

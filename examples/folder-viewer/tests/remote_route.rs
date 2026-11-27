@@ -1416,8 +1416,9 @@ fn a_refused_profile_carries_the_kind_its_classification_arm_names() {
     ];
     for (class, name, expected) in cases {
         let profile = if *class == *b"mntr" {
-            // A lookup-table profile is named before the tags are read, so
-            // the tag table needs one in-bounds A2B0 entry and no payload.
+            // A lookup-table profile is named after the tag table is read
+            // and bounds-checked but before any tag payload is read, so the
+            // table needs one in-bounds A2B0 entry and no payload.
             icc_profile(class, b"RGB ", b"XYZ ", &[(b"A2B0", &[])])
         } else {
             icc_profile(class, b"RGB ", b"XYZ ", &[])
