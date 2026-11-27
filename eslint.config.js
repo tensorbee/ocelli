@@ -273,6 +273,7 @@ const config = tseslint.config(
       "**/*.{ts,tsx}",
       "examples/folder-viewer/src/decode-worker.js",
       "examples/folder-viewer/src/render-worker.js",
+      "examples/folder-viewer/src/volume-worker.js",
     ],
     languageOptions: {
       parserOptions: {
@@ -283,6 +284,7 @@ const config = tseslint.config(
             "examples/viewer-react/vite.config.ts",
             "examples/folder-viewer/src/decode-worker.js",
             "examples/folder-viewer/src/render-worker.js",
+            "examples/folder-viewer/src/volume-worker.js",
           ],
         },
         tsconfigRootDir: import.meta.dirname,

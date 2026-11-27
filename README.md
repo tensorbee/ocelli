@@ -462,12 +462,32 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    Rotate 90, Flip horizontal, Flip vertical), the
    display (Pointer cross, Magnifier, Corners, Orientation letters), the
    layout (Layout `G`, which opens a 3 by 3 picker, Four images `Shift G`,
-   which shows four neighbouring images in the outlined viewport, Link,
+   which shows four neighbouring images in the outlined viewport, the MPR
+   preset, which has no key, Link,
    Reference lines, Slice intersection and Overlay grid, which have no key),
    and Key image, Headers, Fit, One to one, Reset and Full screen. Key image
    flags the image, and Save marks
    writes the flags as a Key Object Selection. The view, window, Fit, Reset,
-   Key image and Headers act on the outlined viewport. The mouse profile picks
+   Key image and Headers act on the outlined viewport. The MPR preset sets
+   the 3 by 1 layout and shows the outlined cell's series as its three
+   orthogonal planes, axial, sagittal and coronal, three cells over one
+   volume the page stages with a worker. Nothing of that volume module loads
+   until a cell enters an MPR mode. Each cell that holds a series carries a
+   Plane control at its bottom edge with the choices Stack, Acquired, Axial,
+   Sagittal, Coronal and Oblique, where Oblique shows two angle inputs, and
+   choosing a mode there enters or leaves that MPR mode. In an MPR mode
+   the cell's picture is the plane the worker draws into that cell's own
+   canvas: Scroll, the scrubber, the arrow keys and the wheel move the
+   plane's still position, the W/L tool windows the plane, Invert inverts it,
+   and the pointer readout names the value and patient position under the
+   pointer from the worker's probe. The other per-frame tools refuse by
+   name and keep the plane: the drawing and measure tools, the region
+   window, the histogram, Key image and marks, the overlay planes and
+   display shutter toggle, Rotate 90 and the flips, slice intersection, the
+   overlay grid and the viewport links. Stack returns the cell to its
+   acquired-frame view, where those tools work again. A series a DICOMweb
+   frame owns refuses MPR with "MPR is not available for a DICOMweb series
+   yet.", because the remote route is not available yet. The mouse profile picks
    the tool that starts active, Scroll or W/L, and choosing a profile also
    switches the current tool to that one, from a drawing tool too. The right
    column holds the window list, the marks and the mouse and key lists. The

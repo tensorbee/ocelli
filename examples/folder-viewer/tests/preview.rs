@@ -703,11 +703,15 @@ fn the_page_has_viewport_cells() -> Result<(), String> {
             ));
         }
     }
-    // In the whole page, `setLayout(`, `openLayoutPicker(` and
-    // `toggleTileMode` each appear exactly 3 times, which is their
-    // definition and their two uses today.
+    // In the whole page, `setLayout(` and `openLayoutPicker(` appear
+    // exactly 4 and 3 times and `toggleTileMode` 3, which is each one's
+    // definition and its uses today: setLayout's uses are the layout
+    // picker, the boot's restore and the MPR preset's three by one,
+    // openLayoutPicker's are the picker button and the keyboard's G with
+    // its definition, and toggleTileMode's are the tile button and the
+    // keyboard's Shift G with its definition.
     for (token, expected) in [
-        ("setLayout(", 3),
+        ("setLayout(", 4),
         ("openLayoutPicker(", 3),
         ("toggleTileMode", 3),
     ] {
@@ -10497,11 +10501,11 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
     // hidden-cell, drag, pointer-up, layout and focus clears) are one
     // draft write each, exactly as D9 declares them.
     let expected: &[(&str, &str, usize)] = &[
-        ("chooseWindow", ".overrideWindow =", 1),
+        ("chooseWindow", ".overrideWindow =", 2),
         ("loadSeries", ".overrideWindow =", 1),
         ("showIndex", ".overrideWindow =", 1),
         ("resetView", ".overrideWindow =", 1),
-        ("chooseWindow", ".draftWindow =", 1),
+        ("chooseWindow", ".draftWindow =", 2),
         ("loadSeries", ".draftWindow =", 1),
         ("showIndex", ".draftWindow =", 1),
         ("resetView", ".draftWindow =", 1),

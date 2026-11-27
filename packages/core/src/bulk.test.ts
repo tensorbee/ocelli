@@ -18,6 +18,7 @@ import {
   type DicomwebResponseSink,
   type HandoffMeta,
   type SessionBulkExports,
+  type VolumeInstanceStaging,
   type WasmMemory,
 } from "./bulk.js";
 import { OcelliError } from "./ocelli-error.js";
@@ -1673,7 +1674,7 @@ group("writeVolumeInstance, F-203 slice D", () => {
       { series: -1, instance: 1, stack: 2, kind: 0 },
       { series: 3, instance: 1.5, stack: 2, kind: 0 },
       { series: 3, instance: 1, stack: 0x1_0000_0000, kind: 0 },
-    ]) {
+    ] as VolumeInstanceStaging[]) {
       expect(() => writeVolumeInstance(wasm, BYTES, staging))
         .toThrowError(expect.objectContaining({ code: "InvalidValue" }));
     }
@@ -1681,7 +1682,9 @@ group("writeVolumeInstance, F-203 slice D", () => {
 
   it("refuses a kind that is not 0 or 1 and a kind 1 without its boundary", () => {
     const { wasm } = volumeFixture();
-    expect(() => writeVolumeInstance(wasm, BYTES, { series: 3, instance: 1, stack: 2, kind: 2 }))
+    // The off-vocabulary kind 2 is the value under test, so it rides the
+    // parameter's own type as a deliberate lie the runtime refuses.
+    expect(() => writeVolumeInstance(wasm, BYTES, { series: 3, instance: 1, stack: 2, kind: 2 as 0 | 1 }))
       .toThrowError(expect.objectContaining({ code: "InvalidValue" }));
     expect(() => writeVolumeInstance(wasm, BYTES, { series: 3, instance: 1, stack: 2, kind: 1 }))
       .toThrowError(expect.objectContaining({ code: "InvalidValue" }));

@@ -445,6 +445,39 @@
     display: block;
     image-rendering: pixelated;
   }
+  /* F-203. The MPR cell's dedicated plane canvas and its orientation bar.
+     The wrap covers the frame like the remote wrap does but lets the
+     pointer through, so the probe and the tools read the plane the volume
+     worker drew. The canvas box is sized and centred by the page from the
+     facts reply's aspect, and it stays hidden while the cell is in stack
+     mode. */
+  .mpr-wrap {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+  }
+  .mpr-plane {
+    position: absolute;
+    display: block;
+    image-rendering: pixelated;
+  }
+  .mpr-bar {
+    position: absolute;
+    left: 50%;
+    bottom: 6px;
+    transform: translateX(-50%);
+    z-index: 3;
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    padding: 2px 6px;
+    background: var(--panel);
+    border-radius: 4px;
+    font-size: 12px;
+  }
+  .mpr-bar input {
+    width: 5em;
+  }
   .scrubber {
     grid-column: 2;
     grid-row: 4;
@@ -908,6 +941,7 @@
   <span class="sep"></span>
   <button type="button" class="icon" id="layout" aria-label="Layout" data-key="G" aria-haspopup="true" aria-expanded="false"><svg class="i"><use href="#i-layout"/></svg><span class="sr">Layout</span></button>
   <button type="button" class="icon" id="tile-mode" aria-label="Four images" data-key="Shift G"><svg class="i"><use href="#i-grid-2"/></svg><span class="sr">Four images</span></button>
+  <button type="button" class="icon" id="mpr-preset" aria-label="MPR preset"><svg class="i"><use href="#i-layout"/></svg><span class="sr">MPR</span></button>
   <button type="button" class="icon" id="link" aria-label="Link viewports" aria-haspopup="true" aria-expanded="false"><svg class="i"><use href="#i-link"/></svg><span class="sr">Link viewports</span></button>
   <button type="button" class="icon active" id="toggle-reference" aria-label="Reference lines" aria-pressed="true"><svg class="i"><use href="#i-reference"/></svg><span class="sr">Reference lines</span></button>
   <button type="button" class="icon" id="toggle-sliceinter" aria-label="Slice intersection" aria-pressed="false"><svg class="i"><use href="#i-sliceinter"/></svg><span class="sr">Slice intersection</span></button>
@@ -967,6 +1001,21 @@
     <div class="edge top" hidden></div>
     <div class="edge bottom" hidden></div>
     <p class="fault" hidden></p>
+    <div class="mpr-wrap" hidden></div>
+    <div class="mpr-bar" hidden>
+      <label>Plane
+        <select class="mpr-select">
+          <option value="stack">Stack</option>
+          <option value="acquired">Acquired</option>
+          <option value="axial">Axial</option>
+          <option value="sagittal">Sagittal</option>
+          <option value="coronal">Coronal</option>
+          <option value="oblique">Oblique</option>
+        </select>
+      </label>
+      <label class="mpr-angle" hidden>H <input class="mpr-angle-x" type="number" step="1" value="0" aria-label="Oblique horizontal angle"></label>
+      <label class="mpr-angle" hidden>V <input class="mpr-angle-y" type="number" step="1" value="0" aria-label="Oblique vertical angle"></label>
+    </div>
     <div class="remote-wrap" hidden></div>
   </div>
 </template>
@@ -1201,6 +1250,7 @@ const HISTOGRAM_TOO_LARGE_IMAGE = "This image is larger than the 4096 by 4096 sa
 const HISTOGRAM_TOO_LARGE_REGION = "This region is larger than the 4096 by 4096 sample walk limit, or above the freeform work cap, so there is no histogram.";
 const HISTOGRAM_COLOUR = "Histograms are available on monochrome images. This image is colour.";
 const HISTOGRAM_REMOTE = "Histograms are not available on the remote frame.";
+const HISTOGRAM_MPR = "Histograms are not available in an MPR mode, because the volume worker draws the plane.";
 // S48 whole-sprint review, D1. The waveform sentence is the page's existing
 // one, already carried by the readouts and the window note, named here so
 // the histogram panel writes the same words.
@@ -2047,6 +2097,25 @@ function blankViewport(cell) {
     tileAbort: new AbortController(),
     layoutDirty: true, layoutStamp: "",
     viewContext: null, inkViewBox: "",
+    // F-203 slice D. The cell's MPR state. The mode token is null in stack
+    // mode, or acquired, axial, sagittal, coronal or oblique while the
+    // volume worker draws the cell's plane. mprGeneration is the page's
+    // per-cell token, bumped on every re-stage, series replace, stack
+    // return and worker respawn, so a reply from a state the page has left
+    // is discarded before use. mprResidency is the construct reply's
+    // handle, mprFacts the last plane reply's parsed record, mprCanvas the
+    // cell's dedicated canvas element (transferred once per worker spawn
+    // and kept hidden while the cell is in stack mode), mprSpawn the spawn
+    // the canvas was made for, mprTransferred whether this spawn already
+    // took the transfer, and mprSeriesKey the series whose staged set and
+    // residency this cell's hold names. The dirty flags mark the batched
+    // request the next animation frame sends, one per cell per frame.
+    mprMode: null, mprIndex: 0, mprHorizontal: 0, mprVertical: 0,
+    mprGeneration: 0, mprResidency: 0, mprFacts: null,
+    mprCanvas: null, mprSpawn: -1, mprTransferred: false, mprSeriesKey: "",
+    mprSentWidth: 0, mprSentHeight: 0, mprSentDpr: 0,
+    mprPlaneDirty: false, mprWindowDirty: false, mprResizeDirty: false,
+    mprProbeDirty: false, mprProbeColumn: -1, mprProbeRow: -1,
     dom: null
   };
 }
@@ -2082,6 +2151,9 @@ window.addEventListener("pagehide", () => {
   for (const vp of viewports) if (vp.signal || vp.signalRequest || vp.signalDisplayed) retireSignal(vp);
   closeFolderVideo();
   remotePairDisposeAll();
+  // The volume worker's cohort dies with the page, the same rule the
+  // remote pair keeps.
+  volumeDispose();
   // F-248. The panel's settle timer dies here with the page. An ask that
   // fired after the beacon would read 410 for an id the beacon just forgot
   // and post the file again, putting back what the forget removed.
@@ -4249,6 +4321,14 @@ document.getElementById("invert").addEventListener("click", () => {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
   if (remoteOwns(vp)) { remoteViewAction(vp, "invert"); return; }
   if (!remoteLocalAction(vp)) return;
+  // An MPR cell's invert rides the window message, which updates without a
+  // re-reslice.
+  if (mprCell(vp)) {
+    vp.invert = !vp.invert;
+    document.getElementById("invert").classList.toggle("active", vp.invert);
+    volumeSendWindow(vp);
+    return;
+  }
   vp.invert = !vp.invert;
   document.getElementById("invert").classList.toggle("active", vp.invert);
   showIndex(vp, vp.viewIndex);
@@ -4258,6 +4338,7 @@ document.getElementById("rotate").addEventListener("click", () => {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
   if (remoteOwns(vp)) { remoteViewAction(vp, "rotate"); return; }
   if (!remoteLocalAction(vp)) return;
+  if (mprCell(vp)) { status.textContent = "Rotate is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   vp.rotation = (vp.rotation + 90) % 360;
   layoutViewport(vp);
   renderInk(vp);
@@ -4268,6 +4349,7 @@ document.getElementById("flip-h").addEventListener("click", () => {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
   if (remoteOwns(vp)) { remoteViewAction(vp, "flip-h"); return; }
   if (!remoteLocalAction(vp)) return;
+  if (mprCell(vp)) { status.textContent = "Flip is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   vp.flipH = !vp.flipH;
   document.getElementById("flip-h").classList.toggle("active", vp.flipH);
   layoutViewport(vp);
@@ -4279,6 +4361,7 @@ document.getElementById("flip-v").addEventListener("click", () => {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
   if (remoteOwns(vp)) { remoteViewAction(vp, "flip-v"); return; }
   if (!remoteLocalAction(vp)) return;
+  if (mprCell(vp)) { status.textContent = "Flip is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   vp.flipV = !vp.flipV;
   document.getElementById("flip-v").classList.toggle("active", vp.flipV);
   layoutViewport(vp);
@@ -4303,12 +4386,19 @@ document.getElementById("toggle-overlays").addEventListener("click", () => {
   showPresentationMask = !showPresentationMask;
   document.getElementById("toggle-overlays").classList.toggle("active", showPresentationMask);
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; }
+  // An MPR cell's plane is the volume worker's: the file's overlay planes
+  // and display shutter are not applied to it, and the press says so
+  // instead of redrawing the plane.
+  if (shownViewports().some((vp) => mprCell(vp))) {
+    status.textContent = "The overlay planes and the display shutter are not available in an MPR mode, because the volume worker draws the cell's plane.";
+  }
   for (const vp of shownViewports()) {
     if (vp.signalDisplayed && !remoteOwns(vp)) continue;
     if (remoteOwns(vp)) {
       paintOverlays(vp);
       continue;
     }
+    if (mprCell(vp)) continue;
     showIndex(vp, vp.viewIndex);
   }
 });
@@ -5138,6 +5228,13 @@ function setTool(next) {
   }
   if (!remoteLocalAction(activeViewport())) return;
   const vp = activeViewport();
+  // An MPR cell's plane is the volume worker's: the scroll tool moves the
+  // plane's still index and the W/L tool windows it, and every other tool
+  // refuses by name and keeps the plane.
+  if (mprCell(vp) && next !== "scroll" && next !== "wl") {
+    status.textContent = "The " + next + " tool is not available in an MPR mode, because the volume worker draws the cell's plane.";
+    return false;
+  }
   const leavingTiles = vp.tileMode && isDraw(next);
   tool = next;
   windowNotice = "";
@@ -6234,6 +6331,24 @@ async function showIndex(vp, next) {
   // remoteRelease clears the field, and the release itself clears it before
   // its own restore repaint.
   if (remoteOwns(vp)) return false;
+  // An MPR cell draws its plane in the volume worker: navigation moves the
+  // plane's still index, not the acquired stack, and the batched request
+  // goes out with the next animation frame. A series replace arrives the
+  // same way, because loadSeries calls showIndex after it moved seriesKey,
+  // so the staged set is replaced and the cell's generation bumps with it.
+  if (mprCell(vp)) {
+    const mprSeries = seriesOf(vp);
+    if (!mprSeries || !mprSeries.images.length) return false;
+    const mprCount = mprSeries.images.length;
+    const mprAt = ((next % mprCount) + mprCount) % mprCount;
+    vp.viewIndex = mprAt;
+    positions.set(mprSeries.key, mprAt);
+    vp.mprIndex = mprAt;
+    vp.mprPlaneDirty = true;
+    if (vp.mprSeriesKey !== vp.seriesKey) volumePrepareCell(vp);
+    volumeSchedule();
+    return true;
+  }
   const signalSeries = seriesOf(vp);
   if (signalSeries && signalSeries.images.length) {
     const at = ((next % signalSeries.images.length) + signalSeries.images.length) % signalSeries.images.length;
@@ -6366,7 +6481,7 @@ async function pumpMain(vp) {
       const token = vp.loadToken;
       const wanted = vp.viewIndex;
       const image = currentImage(vp);
-      if (!image || image.info.waveform || vp.signalDisplayed || vp.signalRequest || remoteOwns(vp) || !drawable(image.info) || !cellShown(vp)) break;
+      if (!image || image.info.waveform || vp.signalDisplayed || vp.signalRequest || remoteOwns(vp) || mprCell(vp) || !drawable(image.info) || !cellShown(vp)) break;
       if (videoImage(image) && (folderVideoClosed || changedFiles.has(image.file))) {
         if (!folderVideoClosed) retainedVideoFault(vp, image, changedError());
         break;
@@ -6509,6 +6624,9 @@ function applyGrey(vp, grey, image) {
   // A remote frame owns the cell: no local grey is adopted over it, and an
   // in-flight reply from before the activation paints nothing.
   if (remoteOwns(vp)) return false;
+  // An MPR cell's plane is the volume worker's: no acquired frame's grey
+  // is adopted over it, however late the fetch returns.
+  if (mprCell(vp)) return false;
   if (!drawGrey(vp, grey)) return false;
   return adoptGrey(vp, grey, image);
 }
@@ -7416,6 +7534,19 @@ function drawGrey(vp, grey) {
 
 function syncStage(vp) {
   const dom = vp.dom;
+  // An MPR cell shows the plane canvas the volume worker draws into, never
+  // the stack stage: the stack canvas stays hidden and the dedicated
+  // element shows once the worker holds it.
+  if (mprCell(vp)) {
+    dom.stage.hidden = true;
+    dom.frame.hidden = false;
+    dom.tiles.hidden = true;
+    dom.empty.hidden = true;
+    if (dom.mprWrap) dom.mprWrap.hidden = !vp.mprCanvas;
+    syncVolumeBar(vp);
+    return;
+  }
+  if (dom.mprWrap && !dom.mprWrap.hidden) dom.mprWrap.hidden = true;
   if (vp.signalDisplayed) { dom.stage.hidden = false; dom.frame.hidden = false; dom.tiles.hidden = true; dom.empty.hidden = true; return; }
   const single = !vp.tileMode && vp.imageWidth > 0 && !dom.fault.textContent;
   if (dom.stage.hidden !== !single) dom.stage.hidden = !single;
@@ -7423,6 +7554,7 @@ function syncStage(vp) {
   if (dom.frame.hidden !== !single) dom.frame.hidden = !single;
   const empty = !vp.seriesKey && seriesList.length > 0;
   if (dom.empty.hidden !== !empty) dom.empty.hidden = !empty;
+  syncVolumeBar(vp);
 }
 
 async function publishVideoGrid(vp, image, view, commit) {
@@ -7747,6 +7879,10 @@ function paintOneToOne(vp, boxW, boxH, screenW, screenH, ox, oy) {
 function layoutViewport(vp) {
   if (remoteOwns(vp)) { remoteLayoutWaveform(vp); return; }
   if (vp.signal) { queueSignalDraw(vp, vp.signal); return; }
+  // An MPR cell's picture is the plane canvas: the page sizes it from the
+  // facts reply's aspect and sends the resize message when the device
+  // extent changed. No stack zoom or pan applies.
+  if (mprCell(vp)) { volumeLayout(vp); return; }
   const { imageWidth, imageHeight, aspectX, aspectY, dom } = vp;
   if (!imageWidth || dom.stage.hidden) return;
   const ratio = window.devicePixelRatio || 1;
@@ -8225,6 +8361,13 @@ function resetViewports() {
       dom.remoteWrap.hidden = true;
       dom.remoteWrap.replaceChildren();
     }
+    // A new study holds no MPR cell either: the plane canvas the previous
+    // study's worker owned goes with the record.
+    if (dom.mprWrap) {
+      dom.mprWrap.hidden = true;
+      dom.mprWrap.replaceChildren();
+    }
+    if (dom.mprBar) dom.mprBar.hidden = true;
     hideFault(vp);
     dom.ink.replaceChildren();
     clearImageLines(vp);
@@ -8556,6 +8699,24 @@ function chooseRow(vp, number) {
 async function chooseWindow(vp, next, options = {}) {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (remoteOwns(vp)) return remoteChooseWindow(vp, next, options);
+  // An MPR cell's window is the volume worker's: a numeric window the
+  // reader set commits here and goes out as the window message without a
+  // re-reslice, and the window list's rows, which name the acquired
+  // stack's windows and presets, refuse by name and keep the plane's
+  // window.
+  if (mprCell(vp)) {
+    if (!next || !next.override) {
+      if (vp.cell === activeCell) {
+        setWindowNotice("The window list and the presets name the acquired stack's windows. Drag with the W/L tool to window the plane.");
+      }
+      return false;
+    }
+    vp.overrideWindow = next.override;
+    vp.draftWindow = null;
+    if (vp.cell === activeCell) { windowNotice = ""; showSentence(); }
+    volumeSendWindow(vp);
+    return true;
+  }
   const propagate = options.propagate !== false;
   const image = currentImage(vp);
   if (!image || !drawable(image.info)) return false;
@@ -8828,6 +8989,10 @@ async function fetchRegion(image, rect) {
 // override a W/L drag sends, with the function already shown.
 async function applyRegion(vp, a, b, origin) {
   if (remoteOwns(vp)) return;
+  if (mprCell(vp)) {
+    setWindowNotice("The region window is not available in an MPR mode, because the volume worker draws the cell's plane.");
+    return;
+  }
   const image = currentImage(vp);
   if (!image) return;
   if (!image.info.monochrome && !image.info.colour) {
@@ -8984,6 +9149,13 @@ function onWheel(event) {
 async function scheduleLive(vp) {
   if (vp.signalDisplayed || vp.signalRequest) return false;
   if (remoteOwns(vp)) return;
+  // An MPR cell's drag preview is the window message, sent with the next
+  // animation frame's batched flush. No grey trial is fetched.
+  if (mprCell(vp)) {
+    vp.mprWindowDirty = true;
+    volumeSchedule();
+    return;
+  }
   if (vp.liveBusy) {
     vp.liveDirty = true;
     return;
@@ -9801,7 +9973,11 @@ function pointReadout(event) {
   // A point is mapped only through a picture on screen: a tile under the
   // pointer, or the single view while its stage shows. A faulted cell and
   // the strip between tiles give none, so no cross, readout or magnifier.
-  const point = tile ? tilePoint(tile, event) : (vp.tileMode || vp.dom.stage.hidden ? null : imagePoint(vp, event));
+  // An MPR cell maps through its plane canvas and the facts reply's grid.
+  const point = tile ? tilePoint(tile, event)
+    : vp.tileMode ? null
+    : mprCell(vp) ? volumePoint(vp, event)
+    : vp.dom.stage.hidden ? null : imagePoint(vp, event);
   // The drag probe keeps the readout visible for the whole drag, P1-AC6.
   const probeDrag = Boolean(drag && drag.mode === "dragprobe");
   if ((showCross || probeDrag) && point && !vp.tileMode) {
@@ -9818,18 +9994,24 @@ function pointReadout(event) {
     crossV.style.left = (event.clientX - local.left) + "px";
     crossV.style.top = (box.top - local.top) + "px";
     crossV.style.bottom = (local.bottom - box.bottom) + "px";
-    const column = Math.min(vp.imageWidth, Math.max(1, Math.floor(point.x) + 1));
-    const row = Math.min(vp.imageHeight, Math.max(1, Math.floor(point.y) + 1));
+    // An MPR cell counts columns and rows on the plane's own grid, the
+    // facts reply's extent, not the acquired frame's.
+    const planeWidth = mprCell(vp) && vp.mprFacts ? vp.mprFacts.width : vp.imageWidth;
+    const planeHeight = mprCell(vp) && vp.mprFacts ? vp.mprFacts.height : vp.imageHeight;
+    const column = Math.min(planeWidth, Math.max(1, Math.floor(point.x) + 1));
+    const row = Math.min(planeHeight, Math.max(1, Math.floor(point.y) + 1));
     const read = document.getElementById("cross-read");
     read.style.left = (event.clientX - local.left) + "px";
     read.style.top = (event.clientY - local.top) + "px";
     valueState.base = "C " + column + "  R " + row;
-    const gridRegion = etdrsReadout(vp, point);
+    const gridRegion = mprCell(vp) ? null : etdrsReadout(vp, point);
     if (gridRegion) valueState.base += "  " + gridRegion;
     requestValue(vp, point, column - 1, row - 1);
     paintValue();
   } else hideCross();
-  if (showMag && point) updateMag(vp, event, tile, point);
+  // The magnifier magnifies the acquired frame's buffer, which an MPR cell
+  // does not show.
+  if (showMag && point && !mprCell(vp)) updateMag(vp, event, tile, point);
   else mag.hidden = true;
 }
 
@@ -9878,6 +10060,10 @@ function paintValue() {
 }
 
 function requestValue(vp, point, column, row) {
+  // An MPR cell's value and patient position come from the volume worker's
+  // probe, batched one request per animation frame, never from the
+  // acquired slice at the plane's pixel position.
+  if (mprCell(vp)) { volumeRequestProbe(vp, column, row); return; }
   if (vp.signalDisplayed) return;
   const image = displayedImage(vp);
   if (!image || !drawable(image.info)) return;
@@ -11086,6 +11272,8 @@ function cancelNote() {
 function toggleKey() {
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; return; }
   if (!remoteLocalAction(activeViewport())) return;
+  // A key image marks an acquired frame, which an MPR cell does not show.
+  if (mprCell(activeViewport())) { status.textContent = "Key images are not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   const image = displayedImage(activeViewport());
   if (!image) return;
   const key = noteKey(image);
@@ -12484,6 +12672,8 @@ function histogramTarget() {
   const vp = activeViewport();
   if (!vp) return null;
   if (vp.remoteDisplayed) return { remote: true };
+  // An MPR cell shows no acquired frame, so there is no histogram to walk.
+  if (vp.mprMode) return { mpr: true };
   const image = currentImage(vp);
   if (!image) return null;
   // S48 whole-sprint review, D1. A local waveform commits no grey, so the
@@ -12670,6 +12860,17 @@ function histogramRefuseRemote() {
   histogramNote(HISTOGRAM_REMOTE);
 }
 
+// The MPR clear-and-refuse, the remote route's own shape. An MPR cell
+// commits no grey, so the drawn gate never opens for it and a bare return
+// would leave the previous image's bars standing beside the plane.
+function histogramRefuseMpr() {
+  histogram.generation += 1;
+  clearTimeout(histogram.timer);
+  histogram.timer = 0;
+  histogramClear();
+  histogramNote(HISTOGRAM_MPR);
+}
+
 // The waveform clear-and-refuse, the local route's own step beside the
 // remote one. It is not a bare return: a waveform commits no grey, so the
 // drawn gate never opens for it and a bare return would leave the previous
@@ -12709,6 +12910,10 @@ function scheduleHistogram() {
   const target = histogramTarget();
   if (target && target.remote) {
     histogramRefuseRemote();
+    return;
+  }
+  if (target && target.mpr) {
+    histogramRefuseMpr();
     return;
   }
   if (target && target.waveform) {
@@ -13144,6 +13349,11 @@ function ensureViewport(cell) {
       empty: node.querySelector(".cell-empty"),
       fault: node.querySelector(".fault"),
       remoteWrap: node.querySelector(".remote-wrap"),
+      mprWrap: node.querySelector(".mpr-wrap"),
+      mprBar: node.querySelector(".mpr-bar"),
+      mprSelect: node.querySelector(".mpr-select"),
+      mprAngleX: node.querySelector(".mpr-angle-x"),
+      mprAngleY: node.querySelector(".mpr-angle-y"),
       corners: {
         tl: node.querySelector(".overlay.tl"),
         tr: node.querySelector(".overlay.tr"),
@@ -13162,6 +13372,20 @@ function ensureViewport(cell) {
       }
     };
     makeLineNodes(vp);
+    // F-203. The per-cell orientation controls. A mode change goes through
+    // the one entry point, and an oblique cell's two angles resend the
+    // plane with the angles the inputs name.
+    vp.dom.mprSelect.addEventListener("change", () => volumeSetMode(vp, vp.dom.mprSelect.value));
+    const readAngle = (input, field) => {
+      input.addEventListener("change", () => {
+        vp[field] = Number(input.value) || 0;
+        if (!mprCell(vp)) return;
+        vp.mprPlaneDirty = true;
+        volumeSchedule();
+      });
+    };
+    readAngle(vp.dom.mprAngleX, "mprHorizontal");
+    readAngle(vp.dom.mprAngleY, "mprVertical");
     node.addEventListener("dragover", (event) => onCellDragOver(vp, event));
     node.addEventListener("dragleave", (event) => {
       if (!node.contains(event.relatedTarget)) node.classList.remove("drop-target");
@@ -13718,9 +13942,7 @@ function countLinkSources(sources) {
 
 // An F-203 MPR cell draws its plane in the volume worker, which received
 // the cell's canvas on its first entry to an MPR mode, so no local link
-// geometry is computed from it and the toggles refuse it. The mode is not
-// on this branch, so the predicate reads the state that mode will set and
-// is false today.
+// geometry is computed from it and the toggles refuse it.
 function mprCell(vp) {
   return Boolean(vp && vp.mprMode);
 }
@@ -14215,6 +14437,700 @@ function copyZoom(source) {
     layoutViewport(vp);
   }
 }
+
+// ---------------------------------------------------------------------------
+// F-203 slice D, the volume route's page half. The per-cell orientation
+// controls, the MPR preset, the lazy volume worker, the batched plane
+// requests and the generation discipline. The wire contract is the volume
+// worker's own header: the plane modes 0 acquired, 1 axial, 2 sagittal, 3
+// coronal, 4 oblique and the window function codes 0 LINEAR, 1
+// LINEAR_EXACT, 2 SIGMOID. No pixel ever crosses the boundary in either
+// direction: the worker draws into the cell's dedicated canvas and the
+// page learns of the draw through the facts reply and the ring's presented
+// event.
+
+// The cell's MPR mode token to the worker's plane mode wire code. Stack
+// mode is no volume mode: the cell returns to the page's stack route and
+// the wire answer is null.
+function volumeModeWire(mode) {
+  switch (mode) {
+    case "acquired": return 0;
+    case "axial": return 1;
+    case "sagittal": return 2;
+    case "coronal": return 3;
+    case "oblique": return 4;
+    default: return null;
+  }
+}
+
+// The page's window function token to the wire code, defaulting LINEAR.
+function volumeWindowFnWire(fn) {
+  if (fn === "LINEAR_EXACT") return 1;
+  if (fn === "SIGMOID") return 2;
+  return 0;
+}
+
+// The plane's display aspect from the facts' millimetre steps: the ratio
+// the cell's canvas box keeps, square when the steps are missing or not
+// both positive. SQUARE_ASPECT is the page's own square fallback.
+function volumeAspect(facts) {
+  if (!facts || !Number.isFinite(facts.columnMm) || !Number.isFinite(facts.rowMm)
+    || facts.columnMm <= 0 || facts.rowMm <= 0) return SQUARE_ASPECT;
+  return { x: facts.columnMm / facts.rowMm, y: 1 };
+}
+
+// The staged slice plan: one entry per non-video image at its position in
+// the page's stack order, Instance Number, then file name, then frame, the
+// order the series sort already applies. A video frame is no volume slice
+// and keeps its position unused, so a later drawable slice carries its own
+// position, not the count of drawable slices before it. The two numbers
+// are the image's index in the sorted list, the staged slot and the stack
+// position alike.
+function volumeStagePlan(record) {
+  const images = record && record.images || [];
+  const plan = [];
+  images.forEach((image, index) => {
+    if (image && image.video) return;
+    plan.push({ instance: index, stack: index });
+  });
+  return plan;
+}
+
+// The pointer's client position on one pixel of the plane's grid, read
+// through the canvas box the page laid out and the facts reply's grid
+// extent, clamped into the plane. No facts or no box, no pixel.
+function volumeProbePixel(facts, rect, clientX, clientY) {
+  if (!facts || !rect || !facts.width || !facts.height || !rect.width || !rect.height) return null;
+  const column = Math.floor((clientX - rect.left) / rect.width * facts.width);
+  const row = Math.floor((clientY - rect.top) / rect.height * facts.height);
+  return {
+    column: Math.min(facts.width - 1, Math.max(0, column)),
+    row: Math.min(facts.height - 1, Math.max(0, row)),
+  };
+}
+
+// The named refusal of an MPR entry, or null when the cell may enter. A
+// series a DICOMweb frame owns stages no local bytes, and an empty cell
+// holds no series to construct a volume from.
+function volumeEntryRefusal(vp) {
+  if (vp && vp.remoteDisplayed) return "MPR is not available for a DICOMweb series yet.";
+  if (!vp || !vp.seriesKey) return "Open a series in the cell before entering an MPR mode.";
+  return null;
+}
+
+// The window message's own fields from the viewport's invert and the
+// window the reader set. The centre and width travel as the numbers the
+// wire contract names.
+function volumeWindowMessage(vp, win) {
+  return {
+    centre: Number(win && win.center),
+    width: Number(win && win.width),
+    invert: vp && vp.invert ? 1 : 0,
+    windowFn: volumeWindowFnWire(win && win.fn),
+  };
+}
+
+// The plane message's own fields from the cell's mode and still position.
+// All three numbers travel on every message; the modes that do not use an
+// angle read zero. No MPR mode, no plane message.
+function volumePlaneFields(vp) {
+  const mode = volumeModeWire(vp && vp.mprMode);
+  if (mode === null) return null;
+  return {
+    mode,
+    index: Number(vp.mprIndex) || 0,
+    horizontal: Number(vp.mprHorizontal) || 0,
+    vertical: Number(vp.mprVertical) || 0,
+  };
+}
+
+// The volume worker cohort. Null until the first cell enters an MPR mode:
+// no volume-module byte is fetched at page open, because the worker loads
+// the wasm module on its first bind and the page spawns the worker on the
+// first MPR entry. A trap poisons the worker, the page terminates it and
+// the next prepare respawns it, replaces the cell canvases, re-stages and
+// bumps every generation.
+let volumeWorker = null;
+let volumeSpawn = 0;
+let volumeNextId = 1;
+let volumeRaf = 0;
+// The page's numeric series keys, one staged set per key, per spawn.
+const volumeSeriesIds = new Map();
+// The series keys whose bytes this spawn already holds.
+const volumeStagedKeys = new Set();
+// The correlation id to the reply's own continuation.
+const volumePending = new Map();
+
+// The staged set's numeric key, an arbitrary correlation in the way the
+// decode route's id is, never a DICOM UID and never a native SeriesId.
+function volumeSeriesId(key) {
+  let id = volumeSeriesIds.get(key);
+  if (id === undefined) {
+    id = volumeSeriesIds.size + 1;
+    if (id > 0xFFFFFFFF) return 0;
+    volumeSeriesIds.set(key, id);
+  }
+  return id;
+}
+
+// One message to the worker, with its reply's continuation. A post that
+// fails before the worker can answer poisons the cohort the way a trap
+// does, because the transferred canvas or body it carried cannot be asked
+// for again.
+function volumeSend(message, transfer, onReply) {
+  const worker = volumeWorker;
+  if (!worker) return false;
+  if (onReply) volumePending.set(message.id, onReply);
+  try {
+    worker.postMessage(message, transfer || []);
+    return true;
+  } catch {
+    volumePending.delete(message.id);
+    volumeTrap();
+    return false;
+  }
+}
+
+function volumeReply(message) {
+  if (!message || typeof message !== "object") return;
+  if (message.kind === "trap") { volumeTrap(); return; }
+  if (message.kind === "events") { volumeEvents(message.events); return; }
+  const resume = Number.isSafeInteger(message.id) ? volumePending.get(message.id) : null;
+  if (resume) {
+    volumePending.delete(message.id);
+    resume(message);
+  }
+}
+
+// The drained ring's events. The presented event tells the page the worker
+// drew into the cell's canvas: the readout under the pointer is re-asked,
+// one batched request per frame, so it names the plane the cell now shows.
+function volumeEvents(events) {
+  if (!Array.isArray(events)) return;
+  for (const event of events) {
+    if (!event || event.kind !== "presented" || !Number.isInteger(event.viewport)) continue;
+    const vp = viewports[event.viewport];
+    if (!vp || !mprCell(vp) || event.residency !== vp.mprResidency) continue;
+    if (valueState.cell === vp.cell && valueState.column >= 0) {
+      volumeRequestProbe(vp, valueState.column, valueState.row);
+    }
+  }
+}
+
+// The one batched request per animation frame, the preview's own
+// discipline: every dirty cell sends at most one plane request, one window
+// message, one resize message and one probe request per frame.
+function volumeSchedule() {
+  if (volumeRaf) return;
+  volumeRaf = requestAnimationFrame(() => {
+    volumeRaf = 0;
+    volumeFlush();
+  });
+}
+
+function volumeFlush() {
+  for (const vp of shownViewports()) {
+    if (!mprCell(vp) || !vp.mprResidency) continue;
+    if (vp.mprResizeDirty) {
+      vp.mprResizeDirty = false;
+      volumeSendResize(vp);
+    }
+    if (vp.mprWindowDirty) {
+      vp.mprWindowDirty = false;
+      volumeSendWindow(vp);
+    }
+    if (vp.mprPlaneDirty) {
+      vp.mprPlaneDirty = false;
+      volumeSendPlane(vp);
+    }
+    if (vp.mprProbeDirty) {
+      vp.mprProbeDirty = false;
+      volumeSendProbe(vp);
+    }
+  }
+}
+
+// The orientation mode's one entry point, the per-cell select and the MPR
+// preset both land here. Stack returns the cell to the acquired-frame
+// stack view, where the per-frame tools work again; a pending plane reply
+// at the moment of the switch is discarded by generation.
+function volumeSetMode(vp, mode) {
+  if (!vp || !vp.dom) return;
+  if (mode === "stack" || mode == null) { volumeLeaveCell(vp); return; }
+  if (mprCell(vp)) {
+    if (vp.mprMode === mode) return;
+    vp.mprMode = mode;
+    vp.mprPlaneDirty = true;
+    syncStage(vp);
+    scheduleLink();
+    volumeSchedule();
+    return;
+  }
+  volumeEnterCell(vp, mode);
+}
+
+function volumeEnterCell(vp, mode) {
+  const refusal = volumeEntryRefusal(vp);
+  if (refusal) {
+    status.textContent = refusal;
+    return;
+  }
+  if (vp.tileMode) setTileMode(vp, false, true);
+  vp.mprMode = mode;
+  vp.mprIndex = vp.viewIndex;
+  syncStage(vp);
+  // The cell entered an MPR mode, so the reference-line link redraws from
+  // the state the mode set.
+  scheduleLink();
+  volumePrepareCell(vp);
+}
+
+// Stack return. The release rides the cell's current generation, so the
+// worker accepts it, and the bump after it discards every pending reply.
+// The dedicated canvas element is kept hidden for the cell's next entry,
+// because a transferred element cannot get a 2D context again.
+function volumeLeaveCell(vp) {
+  if (!mprCell(vp)) return;
+  if (vp.mprResidency) {
+    volumeSend({
+      kind: "release", id: volumeNextId++, generation: vp.mprGeneration,
+      series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
+    }, null, null);
+  }
+  vp.mprMode = null;
+  vp.mprGeneration += 1;
+  vp.mprResidency = 0;
+  vp.mprFacts = null;
+  vp.mprPlaneDirty = false;
+  vp.mprWindowDirty = false;
+  vp.mprResizeDirty = false;
+  vp.mprProbeDirty = false;
+  if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
+  syncStage(vp);
+  scheduleLink();
+  if (currentImage(vp)) showIndex(vp, vp.viewIndex);
+}
+
+// The cell's stage chain: bind or replace the canvas, stage the series'
+// bytes, construct, then let the batched flush send the first plane. A
+// series replace rides the same chain, because the entry refuses only on
+// the record's own refusal and the staged set is keyed per series.
+function volumePrepareCell(vp) {
+  const refusal = volumeEntryRefusal(vp);
+  if (refusal) { volumeSentence(refusal); return; }
+  if (!volumeEnsure()) return;
+  // A series replace releases this cell's hold on the old residency under
+  // the generation it was constructed with, before the new stage bumps
+  // it. The old volume stays resident for the other cells still holding
+  // it and drops when the last hold releases.
+  if (vp.mprResidency && vp.mprSeriesKey) {
+    volumeSend({
+      kind: "release", id: volumeNextId++, generation: vp.mprGeneration,
+      series: volumeSeriesId(vp.mprSeriesKey), viewport: vp.cell,
+    }, null, null);
+  }
+  const canvas = volumeCellCanvas(vp);
+  if (!canvas) return;
+  const generation = ++vp.mprGeneration;
+  vp.mprResidency = 0;
+  vp.mprFacts = null;
+  vp.mprSeriesKey = "";
+  const frameBox = vp.dom.frame.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const width = Math.max(1, Math.round(frameBox.width * dpr));
+  const height = Math.max(1, Math.round(frameBox.height * dpr));
+  vp.mprSentWidth = width;
+  vp.mprSentHeight = height;
+  vp.mprSentDpr = dpr;
+  if (vp.mprTransferred) {
+    // The replacement marker: the page's new generation for the cell and
+    // nothing else changes.
+    volumeSend({
+      kind: "stage", id: volumeNextId++, viewport: vp.cell, generation,
+    }, null, (reply) => volumeStageContinues(vp, generation, reply));
+    return;
+  }
+  let offscreen = null;
+  try {
+    offscreen = canvas.transferControlToOffscreen();
+  } catch {
+    volumeSentence("The cell's plane canvas could not be prepared, so its MPR mode shows nothing.");
+    return;
+  }
+  vp.mprTransferred = true;
+  volumeSend({
+    kind: "stage", id: volumeNextId++, viewport: vp.cell, generation,
+    canvas: offscreen, width, height, dpr,
+  }, [offscreen], (reply) => volumeStageContinues(vp, generation, reply));
+}
+
+function volumeStageContinues(vp, generation, reply) {
+  if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+  if (!reply || reply.ok !== true) { volumeRefuseSentence(reply); return; }
+  volumeStageSeries(vp, generation);
+}
+
+// The series' bytes, each at its position in the page's stack order
+// through the staged plan. A series this spawn already staged is reused:
+// three preset cells over one series post the bytes once.
+function volumeStageSeries(vp, generation) {
+  const series = seriesOf(vp);
+  const key = vp.seriesKey;
+  if (!series || !series.images.length || !key) {
+    volumeSentence("The series holds no drawable slice, so there is no volume to construct.");
+    return;
+  }
+  if (volumeStagedKeys.has(key)) { volumeConstructCell(vp, generation); return; }
+  const plan = volumeStagePlan(series);
+  if (!plan.length) {
+    volumeSentence("The series holds no drawable slice, so there is no volume to construct.");
+    return;
+  }
+  const seriesId = volumeSeriesId(key);
+  if (!seriesId) {
+    volumeSentence("The page's series keys are past the volume route's count, so the volume is not constructed.");
+    return;
+  }
+  let remaining = plan.length;
+  let stopped = false;
+  const fail = () => {
+    if (stopped) return;
+    stopped = true;
+    volumeSentence("The series' slices could not be staged, so the volume is not constructed.");
+  };
+  for (const entry of plan) {
+    const image = series.images[entry.instance];
+    if (!image || !image.file) { fail(); return; }
+    image.file.arrayBuffer().then((body) => {
+      // A cell the page has left stages nothing: its generation moved on
+      // and its own entry chain is dead.
+      if (stopped || generation !== vp.mprGeneration || !mprCell(vp)) return;
+      volumeSend({
+        kind: "bytes", id: volumeNextId++, series: seriesId,
+        instance: entry.instance, stack: entry.stack,
+        body, raw: true, boundary: undefined,
+      }, [body], (reply) => {
+        if (stopped || generation !== vp.mprGeneration) return;
+        if (!reply || reply.ok !== true) { fail(); return; }
+        remaining -= 1;
+        if (remaining === 0) {
+          volumeStagedKeys.add(key);
+          volumeConstructCell(vp, generation);
+        }
+      });
+    }, fail);
+  }
+}
+
+function volumeConstructCell(vp, generation) {
+  volumeSend({
+    kind: "construct", id: volumeNextId++, generation,
+    series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
+  }, null, (reply) => {
+    if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+    if (!reply || reply.ok !== true || !Number.isSafeInteger(reply.residency) || reply.residency <= 0) {
+      volumeRefuseSentence(reply);
+      return;
+    }
+    vp.mprResidency = reply.residency;
+    vp.mprSeriesKey = vp.seriesKey;
+    vp.mprPlaneDirty = true;
+    volumeSchedule();
+  });
+}
+
+// The cell's dedicated canvas element, created on the cell's first entry
+// to an MPR mode and kept hidden while the cell is in stack mode. A
+// transferred element cannot transfer again, so each worker spawn gives
+// every MPR cell a fresh element.
+function volumeCellCanvas(vp) {
+  const wrap = vp.dom.mprWrap;
+  if (!wrap) return null;
+  if (vp.mprCanvas && vp.mprSpawn === volumeSpawn) return vp.mprCanvas;
+  wrap.replaceChildren();
+  const canvas = document.createElement("canvas");
+  canvas.className = "mpr-plane";
+  wrap.append(canvas);
+  wrap.hidden = false;
+  vp.mprCanvas = canvas;
+  vp.mprSpawn = volumeSpawn;
+  vp.mprTransferred = false;
+  volumeLayout(vp);
+  return canvas;
+}
+
+// The plane canvas box, sized from the facts reply's aspect the way the
+// stack route sizes its own canvas, and the resize message when the
+// device extent the worker holds no longer matches. No facts yet, the box
+// fills the frame, which is the extent the bind carries.
+function volumeLayout(vp) {
+  const canvas = vp.mprCanvas;
+  if (!canvas) return;
+  const frameBox = vp.dom.frame.getBoundingClientRect();
+  if (!frameBox.width || !frameBox.height) return;
+  const facts = vp.mprFacts;
+  let boxWidth = frameBox.width;
+  let boxHeight = frameBox.height;
+  if (facts && facts.width && facts.height) {
+    const aspect = volumeAspect(facts);
+    const gridWidth = facts.width * aspect.x;
+    const gridHeight = facts.height * aspect.y;
+    const fit = Math.min(frameBox.width / gridWidth, frameBox.height / gridHeight);
+    boxWidth = Math.max(1, Math.floor(gridWidth * fit));
+    boxHeight = Math.max(1, Math.floor(gridHeight * fit));
+  }
+  const left = Math.floor((frameBox.width - boxWidth) / 2);
+  const top = Math.floor((frameBox.height - boxHeight) / 2);
+  if (canvas.style.width !== boxWidth + "px") {
+    canvas.style.width = boxWidth + "px";
+    canvas.style.height = boxHeight + "px";
+    canvas.style.left = left + "px";
+    canvas.style.top = top + "px";
+    leavePointerFor(vp);
+  }
+  const dpr = window.devicePixelRatio || 1;
+  const width = Math.max(1, Math.round(boxWidth * dpr));
+  const height = Math.max(1, Math.round(boxHeight * dpr));
+  if (!facts || (width === vp.mprSentWidth && height === vp.mprSentHeight && dpr === vp.mprSentDpr)) return;
+  vp.mprSentWidth = width;
+  vp.mprSentHeight = height;
+  vp.mprSentDpr = dpr;
+  vp.mprResizeDirty = true;
+  volumeSchedule();
+}
+
+function volumeSendPlane(vp) {
+  const fields = volumePlaneFields(vp);
+  if (!fields) return;
+  const generation = vp.mprGeneration;
+  const residency = vp.mprResidency;
+  volumeSend({
+    kind: "plane", id: volumeNextId++, generation, residency, viewport: vp.cell,
+    mode: fields.mode, index: fields.index,
+    horizontal: fields.horizontal, vertical: fields.vertical,
+  }, null, (reply) => volumePlaneReply(vp, generation, residency, reply));
+}
+
+// A reply from a generation the page has left, or whose residency no
+// longer names the cell's resident volume, is discarded before use. An
+// accepted reply's facts are the plane's grid, and the canvas box is
+// re-laid from them.
+function volumePlaneReply(vp, generation, residency, reply) {
+  if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+  if (!reply || reply.ok !== true || reply.residency !== residency) {
+    volumeRefuseSentence(reply);
+    return;
+  }
+  vp.mprFacts = reply.facts;
+  volumeLayout(vp);
+}
+
+// The window sender. A window the reader set on the cell, or one a linked
+// copy delivered, goes out without a re-reslice; the draft during a drag
+// rides the batched flush through scheduleLive. The commit itself lives in
+// chooseWindow, the window fields' one entry point.
+function volumeSendWindow(vp) {
+  if (!vp.mprResidency) return;
+  const win = vp.draftWindow || vp.overrideWindow;
+  if (!win) return;
+  volumeSend({
+    kind: "window", id: volumeNextId++, generation: vp.mprGeneration,
+    residency: vp.mprResidency, viewport: vp.cell,
+    ...volumeWindowMessage(vp, win),
+  }, null, null);
+}
+
+// The MPR cell's own window choice commits in chooseWindow, the window
+// fields' one entry point, and lands here through volumeSendWindow.
+function volumeSendResize(vp) {
+  const generation = vp.mprGeneration;
+  volumeSend({
+    kind: "resize", id: volumeNextId++, generation, viewport: vp.cell,
+    width: vp.mprSentWidth, height: vp.mprSentHeight, dpr: vp.mprSentDpr,
+  }, null, (reply) => {
+    // A resize whose generation the page has left answers nothing; the
+    // new state's own resize message is already on the wire.
+    if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+    if (!reply || reply.ok !== true) volumeRefuseSentence(reply);
+  });
+}
+
+// The probe sender. One value request per batched move, the valueState
+// discipline the stack route keeps: a reply is shown only for the cell and
+// the grid position it was asked for.
+function volumeRequestProbe(vp, column, row) {
+  if (!vp.mprResidency) return;
+  vp.mprProbeColumn = column;
+  vp.mprProbeRow = row;
+  vp.mprProbeDirty = true;
+  volumeSchedule();
+}
+
+function volumeSendProbe(vp) {
+  const generation = vp.mprGeneration;
+  const residency = vp.mprResidency;
+  const column = vp.mprProbeColumn;
+  const row = vp.mprProbeRow;
+  volumeSend({
+    kind: "probe", id: volumeNextId++, generation, residency,
+    viewport: vp.cell, column, row,
+  }, null, (reply) => volumeProbeReply(vp, generation, residency, column, row, reply));
+}
+
+function volumeProbeReply(vp, generation, residency, column, row, reply) {
+  if (generation !== vp.mprGeneration || !mprCell(vp) || !reply) return;
+  if (reply.ok !== true) {
+    // A refused probe names the refusal in its own reply and lands no ring
+    // event. The readout shows the refusal's name and keeps the position.
+    if (valueState.cell === vp.cell && valueState.column === column && valueState.row === row) {
+      valueState.shown = reply.refusal && reply.refusal.name ? reply.refusal.name : "";
+      valueState.shownColumn = column;
+      valueState.shownRow = row;
+      paintValue();
+    }
+    return;
+  }
+  if (reply.residency !== residency) return;
+  if (valueState.cell !== vp.cell || valueState.column !== column || valueState.row !== row) return;
+  valueState.shown = volumeProbeWords(reply);
+  valueState.shownColumn = column;
+  valueState.shownRow = row;
+  paintValue();
+}
+
+// The probe's one value and patient point, printed as the worker reported
+// them. The page does no arithmetic on the value and rounds the patient
+// point's display only.
+function volumeProbeWords(reply) {
+  if (!Number.isFinite(reply.value)) return "";
+  const patient = Array.isArray(reply.patient) && reply.patient.length === 3
+    ? "  (" + reply.patient.map((word) => Number(word).toFixed(2)).join(", ") + ")"
+    : "";
+  return String(reply.value) + patient;
+}
+
+// The pointer's position on the plane's grid, through the mapping the
+// test owns, shaped like the stack route's own point so the cross and the
+// readout block read it unchanged.
+function volumePoint(vp, event) {
+  const canvas = vp.mprCanvas;
+  if (!canvas) return null;
+  const pixel = volumeProbePixel(vp.mprFacts, canvas.getBoundingClientRect(), event.clientX, event.clientY);
+  if (!pixel || !vp.mprFacts) return null;
+  return { x: pixel.column + 0.5, y: pixel.row + 0.5, width: vp.mprFacts.width, height: vp.mprFacts.height };
+}
+
+// The per-cell orientation bar, shown while the cell holds a local series
+// and read from the cell's own state.
+function syncVolumeBar(vp) {
+  const dom = vp && vp.dom;
+  if (!dom || !dom.mprBar) return;
+  const shown = cellShown(vp) && Boolean(vp.seriesKey) && seriesByKey.has(vp.seriesKey)
+    && !vp.remoteDisplayed && !vp.signalDisplayed && !vp.signal && !vp.signalRequest;
+  if (dom.mprBar.hidden !== !shown) dom.mprBar.hidden = !shown;
+  if (!shown) return;
+  const mode = vp.mprMode || "stack";
+  if (dom.mprSelect.value !== mode) dom.mprSelect.value = mode;
+  const oblique = vp.mprMode === "oblique";
+  if (dom.mprAngleX.hidden !== !oblique) dom.mprAngleX.hidden = !oblique;
+  if (dom.mprAngleY.hidden !== !oblique) dom.mprAngleY.hidden = !oblique;
+  if (dom.mprAngleX.value !== String(vp.mprHorizontal)) dom.mprAngleX.value = String(vp.mprHorizontal);
+  if (dom.mprAngleY.value !== String(vp.mprVertical)) dom.mprAngleY.value = String(vp.mprVertical);
+}
+
+// The spawn, or the respawn after a trap. The cohort's per-spawn state
+// dies with the worker: the series keys, the staged set record and every
+// pending reply. Every bound cell's canvas died with it too, so each MPR
+// cell's record is reset and its fresh element is prepared by the caller.
+function volumeEnsure() {
+  if (volumeWorker) return volumeWorker;
+  volumeSpawn += 1;
+  volumeSeriesIds.clear();
+  volumeStagedKeys.clear();
+  volumePending.clear();
+  try {
+    volumeWorker = new Worker("/volume-worker.js", { type: "module" });
+  } catch {
+    volumeWorker = null;
+    volumeSentence("The volume worker could not start, so the MPR modes show nothing.");
+    return null;
+  }
+  volumeWorker.onmessage = (event) => volumeReply(event && event.data);
+  volumeWorker.onerror = () => volumeTrap();
+  return volumeWorker;
+}
+
+// The trap's owner respawn. The worker is terminated, the cohort's state
+// dies, every MPR cell's generation bumps and its canvas is replaced, and
+// the cells are re-staged: bind, bytes, construct, then the batched plane.
+function volumeTrap() {
+  const worker = volumeWorker;
+  volumeWorker = null;
+  if (worker) { try { worker.terminate(); } catch { /* already gone */ } }
+  volumePending.clear();
+  volumeStagedKeys.clear();
+  volumeSeriesIds.clear();
+  const cells = [];
+  for (const vp of shownViewports()) {
+    if (!mprCell(vp)) continue;
+    vp.mprGeneration += 1;
+    vp.mprResidency = 0;
+    vp.mprFacts = null;
+    vp.mprSeriesKey = "";
+    vp.mprSpawn = -1;
+    vp.mprTransferred = false;
+    cells.push(vp);
+  }
+  volumeSentence("The volume worker hit a trap, so every MPR cell is restaged.");
+  for (const vp of cells) volumePrepareCell(vp);
+}
+
+function volumeSentence(text) {
+  status.textContent = text;
+}
+
+// A refused reply answers by name and keeps the last drawn plane. The
+// name is the volume vocabulary's own word for what refused.
+function volumeRefuseSentence(reply) {
+  const name = reply && reply.name ? reply.name : "";
+  volumeSentence(name ? "The volume route refused: " + name + "." : "The volume route refused the request.");
+}
+
+// Page exit. The cohort dies with the page, the same rule the remote pair
+// keeps, and a persisted pageshow's fresh open rebuilds every cell's
+// record through resetViewports.
+function volumeDispose() {
+  if (volumeRaf) {
+    cancelAnimationFrame(volumeRaf);
+    volumeRaf = 0;
+  }
+  const worker = volumeWorker;
+  volumeWorker = null;
+  if (worker) { try { worker.terminate(); } catch { /* already gone */ } }
+  volumePending.clear();
+  volumeStagedKeys.clear();
+  volumeSeriesIds.clear();
+}
+
+// The MPR preset: the outlined cell's series in the three by one layout,
+// the three orthogonal planes over one volume resident in the worker. The
+// outlined cell's series is loaded into every shown cell that does not
+// already hold it, then each cell takes its orthogonal mode.
+document.getElementById("mpr-preset").addEventListener("click", () => {
+  const source = activeViewport();
+  if (!source) return;
+  const refusal = volumeEntryRefusal(source);
+  if (refusal) { status.textContent = refusal; return; }
+  const key = source.seriesKey;
+  setLayout(3, 1);
+  const modes = ["axial", "sagittal", "coronal"];
+  for (let cell = 0; cell < modes.length; cell += 1) {
+    const vp = viewports[cell];
+    if (!vp || vp.remoteDisplayed) continue;
+    if (vp.seriesKey !== key) loadSeries(vp, key);
+    volumeSetMode(vp, modes[cell]);
+  }
+});
 </script>
 </body>
 </html>

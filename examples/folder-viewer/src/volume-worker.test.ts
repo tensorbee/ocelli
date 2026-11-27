@@ -52,6 +52,7 @@ const GLUE_URL = "/lib/ocelli-volume/ocelli_wasm.js";
 const WORKER_URL: string = "./volume-worker.js";
 
 /** Fixture identities and contract constants. All are synthetic. */
+const MEMORY_BYTES = 65536;
 const SLOT_PTR = 1024;
 const PANIC_PTR = 16384;
 const PANIC_RECORD_BYTES = 528;
@@ -150,16 +151,18 @@ function refusedPayload(residency: number, code: number): Uint8Array {
 
 interface GlueFixture {
   glue: Record<string, unknown>;
+  backing: ArrayBuffer;
   calls: string[];
   inits: () => number;
   nextRing: (bytes: Uint8Array) => void;
 }
 
 function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
-  const memory = new WebAssembly.Memory({ initial: 1 });
+  const backing = new ArrayBuffer(MEMORY_BYTES);
+  const memory = { buffer: backing };
   const calls: string[] = [];
   let inits = 0;
-  let ticket = 77;
+  const ticket = 77;
   let nextRingBytes: Uint8Array = new Uint8Array(16);
   const glue: Record<string, unknown> = {
     default: async () => {
@@ -250,6 +253,7 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
   };
   return {
     glue,
+    backing,
     calls,
     inits: () => inits,
     nextRing: (bytes: Uint8Array) => {
@@ -292,7 +296,7 @@ async function boot(fixture: GlueFixture): Promise<WorkerRealm> {
   vi.stubGlobal("self", {
     onmessage: null,
     postMessage: (message: unknown, transfer?: Transferable[]) => {
-      selfPosts.push({ message: message as Record<string, unknown>, transfer });
+      selfPosts.push({ message: message as Record<string, unknown>, transfer: transfer ?? [] });
     },
     addEventListener: () => undefined,
     removeEventListener: () => undefined,
@@ -438,10 +442,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(fixture.calls).toContain("volume_bulk_ticket");
     expect(fixture.calls).toContain(`volume_stage:77:4:${SERIES}:1:5:0:`);
     expect(fixture.calls).not.toContain("volume_release_bulk:77");
-    const written = Array.from(new Uint8Array(
-      (await (fixture.glue.default as () => Promise<{ memory: WebAssembly.Memory }>)()).memory.buffer,
-      SLOT_PTR, 4,
-    ));
+    const written = Array.from(new Uint8Array(fixture.backing, SLOT_PTR, 4));
     expect(written).toEqual([11, 22, 33, 44]);
   });
 

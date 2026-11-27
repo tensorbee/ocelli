@@ -19,7 +19,7 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     // F-280's paintedKey, recorded by adoptGrey beside paintedImage.
     cacheKey: () => "synthetic-key",
     ...globals });
-  for (const name of new Set(["remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", ...names])) {
+  for (const name of new Set(["remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", "mprCell", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);

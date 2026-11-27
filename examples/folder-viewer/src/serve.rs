@@ -6675,7 +6675,10 @@ mod tests {
 
     /// The volume build asset root, F-203 slice D: one `pkg-volume` directory
     /// beside the two the F-202 helper plants, built or missing as asked.
-    fn f203_volume_worker_asset_root(name: &str, built: bool) -> Result<std::path::PathBuf, String> {
+    fn f203_volume_worker_asset_root(
+        name: &str,
+        built: bool,
+    ) -> Result<std::path::PathBuf, String> {
         let root = std::env::temp_dir().join(format!(
             "ocelli-f203-volume-assets-{name}-{}",
             std::process::id()
