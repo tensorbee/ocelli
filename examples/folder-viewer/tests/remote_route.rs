@@ -4,12 +4,9 @@
 //! the padding attributes, not full IOD conformance. It contains no patient
 //! attributes.
 
-use ocelli_core::Modality;
 use ocelli_folder_viewer::{
     AutoSource, FrameRequest, preview_first_frame, preview_frame, window_preset_from_token,
 };
-use ocelli_pixel::{VoiFunction, VoiTransform};
-use ocelli_render::display_index;
 use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, REFUSED_AUTO_WINDOW_SOURCE, StagedDecode};
 
 const STUDY: &str = "2.25.202001";
@@ -345,21 +342,28 @@ fn the_two_routes_refuse_only_the_automatic_window_when_the_padding_is_unreadabl
     assert_eq!(route.parse_count(), 1);
 }
 
-/// A request window draws the same bytes on both routes when the padding
-/// attributes cannot be read, PS3.3 C.11.2.1.2. The local route's request
-/// window is chosen before the image's own window is ever read
-/// (`select_window`'s request branch), so the refused padding cannot block
-/// it, and the remote route's transferred samples window through the
-/// one VOI implementation to the local route's bytes. The LINEAR bytes at
-/// centre 64 and width 128, C.11.2.1.2's y = ((x - (c - 0.5 - (w - 1) / 2))
-/// / (w - 1)) * 255, are hand-computed at three inputs: stored 0 sits on
-/// the lower bound and draws 0, stored 64 draws 128.503937, which rounds
-/// to 129, and stored 149 sits past the upper bound and draws 255. The
-/// remote half windows the transferred samples with the shared VOI
-/// implementation and the local route's own byte step. Running the route's
-/// CpuRaster draw is the integrated browser row's job, AC36.
+/// A request window's draws over the padding-unreadable instance, PS3.3
+/// C.11.2.1.2 LINEAR at the requested pair, centre 64 and width 128. The
+/// local route's request branch draws through `display_index`, nearest with
+/// ties up. The remote route draws the transferred samples through the Grey
+/// preset's 1024-wide ramp, `reference_ramp_index`, the same real draw the
+/// preset twin runs. The LINEAR bytes at this pair, C.11.2.1.2's
+/// y = ((x - (c - 0.5 - (w - 1) / 2)) / (w - 1)) * 255, are hand-computed at
+/// three inputs: stored 0 sits on the lower bound and draws 0, stored 64
+/// draws 128.503937, which rounds to 129, and stored 149 sits past the
+/// upper bound and draws 255. Both quantizers give those three bytes: the
+/// ramp's bin for 128.503937 is floor(128.503937 / 255 * 1024) = 516,
+/// 516 / 1023 * 255 = 128.622, which rounds to 129 too. The claim is the
+/// measured agreement at this window, never a route equality: the test pins
+/// the measured maximum byte difference and the measured count of differing
+/// values over all 150 stored values, measured by running this test. The
+/// ramp branch cannot be seen here: turning `preset_index`'s ramp branch
+/// off leaves this twin green, because at centre 64 width 128 every stored
+/// value's two quantizer bytes agree, so the twin cannot tell which
+/// quantizer drew. The preset twin at centre 40 width 400 carries that
+/// guard and goes red under the same mutation.
 #[test]
-fn a_request_window_windows_the_transferred_samples_to_the_local_route_s_bytes() {
+fn a_request_window_draws_measured_equal_bytes_over_the_padding_unreadable_instance() {
     let file = padding_unreadable_instance();
     let request = FrameRequest {
         window_center: Some(64.0),
@@ -376,6 +380,17 @@ fn a_request_window_windows_the_transferred_samples_to_the_local_route_s_bytes()
     assert_eq!(preview.window_center.to_bits(), 0x4280_0000, "centre 64");
     assert_eq!(preview.window_width.to_bits(), 0x4300_0000, "width 128");
     assert_eq!(preview.grey.len(), 150, "one byte per pixel");
+    assert_eq!(
+        preview.grey.first(),
+        Some(&0),
+        "stored 0 sits on the lower bound"
+    );
+    assert_eq!(preview.grey.get(64), Some(&129), "stored 64 rounds to 129");
+    assert_eq!(
+        preview.grey.get(149),
+        Some(&255),
+        "stored 149 sits past the upper bound"
+    );
 
     let route = decoded_remote(&file);
     let facts = route.facts();
@@ -384,23 +399,10 @@ fn a_request_window_windows_the_transferred_samples_to_the_local_route_s_bytes()
         REFUSED_AUTO_WINDOW_SOURCE,
         "the record carries the refusal, the request window still draws"
     );
-    // The transferred modality values through the one VOI implementation,
-    // quantised the way the local route's own byte step quantises.
-    let voi = VoiTransform::new(None, &[64.0], &[128.0], 0, VoiFunction::Linear, 0.0, 255.0)
-        .unwrap_or_else(|error| unreachable!("the request window was refused: {error:?}"));
-    let drawn: Vec<u8> = route
-        .samples()
-        .chunks_exact(4)
-        .map(|slot| {
-            let value = f32::from_le_bytes(
-                slot.try_into()
-                    .unwrap_or_else(|_| unreachable!("f32 sample")),
-            );
-            let display = voi.apply(Modality(value)).0;
-            u8::try_from(display_index(display, 255))
-                .unwrap_or_else(|_| unreachable!("a display byte"))
-        })
-        .collect();
+    // The transferred samples through the decode route's real draw at the
+    // requested pair, the route's own quantizer, never a restated one.
+    let drawn = committed_grey_bytes(route.samples(), 64.0, 128.0);
+    assert_eq!(drawn.len(), 150, "one byte per pixel");
     assert_eq!(drawn.first(), Some(&0), "stored 0 sits on the lower bound");
     assert_eq!(drawn.get(64), Some(&129), "stored 64 rounds to 129");
     assert_eq!(
@@ -408,7 +410,29 @@ fn a_request_window_windows_the_transferred_samples_to_the_local_route_s_bytes()
         Some(&255),
         "stored 149 sits past the upper bound"
     );
-    assert_eq!(drawn.as_slice(), preview.grey.as_slice(), "the same bytes");
+
+    let max = preview
+        .grey
+        .iter()
+        .zip(drawn.iter())
+        .map(|(local, remote)| u16::from(local.abs_diff(*remote)))
+        .max()
+        .unwrap_or(0);
+    let differing = preview
+        .grey
+        .iter()
+        .zip(drawn.iter())
+        .filter(|(local, remote)| local != remote)
+        .count();
+    // The measured agreement at this window, D14: over all 150 stored
+    // values the two routes' real draws give the same byte, measured by
+    // running this test and cross-checked in the review's own f32
+    // recomputation. It is a property of this window, never a route
+    // equality: at the Soft tissue preset's centre 40 width 400 the same
+    // comparison measures 13 of 150 values one code apart, which the preset
+    // twin pins.
+    assert_eq!(max, 0, "the measured maximum byte difference");
+    assert_eq!(differing, 0, "the measured count of differing values");
 }
 
 // ---------------------------------------------------------------------------
@@ -954,17 +978,17 @@ fn the_two_routes_draw_one_icc_frames_bytes() {
 // the claim is the measured divergence, never equality.
 // ---------------------------------------------------------------------------
 
-/// The decode route's real grey draw at the Soft tissue preset's pair. The
+/// The decode route's real grey draw at the given centre and width pair. The
 /// transferred samples are committed into a host-side `ocelli_wasm::Session`
 /// as the render worker's session commits them, over the fixture's real ten
-/// by fifteen grid, the Grey preset colormap and the preset's own pair,
-/// centre 40 and width 400 LINEAR, are applied as the render worker's window
-/// and colormap commands, and `Session::draw_committed_mono` runs the route's
-/// real draw, whose Grey preset quantizer over a LINEAR window is
-/// ocelli-render's `reference_ramp_index`, the 1024-wide ramp. The read takes
-/// one grey byte per RGBA device pixel, the u8 position the local route's
-/// `Preview.grey` carries over the same grid.
-fn committed_preset_grey_bytes(samples: &[u8]) -> Vec<u8> {
+/// by fifteen grid, the Grey preset colormap and the given pair are applied
+/// as the render worker's window and colormap commands, and
+/// `Session::draw_committed_mono` runs the route's real draw, whose Grey
+/// preset quantizer over a LINEAR window is ocelli-render's
+/// `reference_ramp_index`, the 1024-wide ramp. The read takes one grey byte
+/// per RGBA device pixel, the u8 position the local route's `Preview.grey`
+/// carries over the same grid.
+fn committed_grey_bytes(samples: &[u8], centre: f64, width: f64) -> Vec<u8> {
     use ocelli_viewport::boundary::{
         COLORMAP_GREY, KIND_SET_COLORMAP, KIND_SET_WINDOW, VOI_FUNCTION_LINEAR,
     };
@@ -1019,11 +1043,11 @@ fn committed_preset_grey_bytes(samples: &[u8]) -> Vec<u8> {
     );
     // The Grey preset colormap, kind 10, payload one byte 0.
     apply(&mut session, &command(KIND_SET_COLORMAP, &[COLORMAP_GREY]));
-    // The preset's own window, kind 7, payload 17: centre f64, width f64,
-    // the LINEAR function byte.
+    // The given window, kind 7, payload 17: centre f64, width f64, the
+    // LINEAR function byte.
     let mut window_payload = Vec::new();
-    window_payload.extend_from_slice(&40.0_f64.to_le_bytes());
-    window_payload.extend_from_slice(&400.0_f64.to_le_bytes());
+    window_payload.extend_from_slice(&centre.to_le_bytes());
+    window_payload.extend_from_slice(&width.to_le_bytes());
     window_payload.push(VOI_FUNCTION_LINEAR);
     apply(&mut session, &command(KIND_SET_WINDOW, &window_payload));
     let samples_ticket = fill(&mut session, samples);
@@ -1113,7 +1137,7 @@ fn a_preset_window_draws_each_route_s_own_bytes_over_the_padding_unreadable_inst
     );
 
     let route = decoded_remote(&file);
-    let drawn = committed_preset_grey_bytes(route.samples());
+    let drawn = committed_grey_bytes(route.samples(), 40.0, 400.0);
     assert_eq!(drawn.len(), 150, "one byte per pixel");
     assert_eq!(
         drawn.first(),
@@ -1160,8 +1184,10 @@ fn a_preset_window_draws_each_route_s_own_bytes_over_the_padding_unreadable_inst
 /// The record is written on the decode side and the page names the kind from
 /// the code through the order the names are read in, so a code that drifts
 /// from that order names the wrong kind on the remote route, and a printer
-/// profile would be named device-link. Both tables are read from their
-/// sources, so a new kind on either side goes red here too, and the
+/// profile would be named device-link. That assignment is a second table,
+/// and the driven classification beside this test pins it over the real
+/// classifier. Both tables are read from their sources, so a new kind on
+/// either side goes red here too, and the
 /// correspondence table spells each constant's kind name the way colour.rs
 /// writes it, which a mechanical case transform cannot, Lab PCS.
 #[test]
@@ -1258,4 +1284,204 @@ fn the_icc_kind_codes_are_one_to_fifteen_in_the_local_classification_s_order() {
             index + 1
         );
     }
+}
+
+/// The classification the codes name, driven. The kind code the decode
+/// record carries for a present and refused profile comes from
+/// `icc_kind_of`'s match over the parse error and the profile bytes, the
+/// arms the constant pin above cannot reach. Each fixture is a minimal
+/// profile built here in the shape crates/ocelli-pixel/tests/icc.rs builds
+/// its ICC.1:2022 fixtures: the header of 7.2 Table 17, the declared size of
+/// 7.2.2 the exact profile size, the acsp file signature of 7.2.9 at 36, the
+/// device classes of Table 18 at 12, the device space of Table 19 at 16, the
+/// PCS of 7.2.7 at 20, and the tag count and table of 7.3.1 at 128 and 132,
+/// every multi-byte value big-endian. Each profile is embedded in
+/// `(0028,2000)` of an RGB instance, PS3.3 C.7.6.3.1.6, and the decode
+/// route's record carries the kind of the profile it refused, column 44 the
+/// present-and-refused form 2 and column 48 the kind. The expected code is
+/// each kind's position in the order above, one-based, so a swapped pair of
+/// assignment arms, printer named device-link or the reverse, goes red here.
+#[test]
+fn a_refused_profile_carries_the_kind_its_classification_arm_names() {
+    /// One minimal ICC.1:2022 profile: the 128-byte header over the given
+    /// class, space and PCS triples, the tag count, then the tag table of
+    /// 12-byte entries and each tag's payload, 7.3.1's layout, each tag
+    /// padded to a multiple of four as every ICC.1 tag is. The declared
+    /// size field is patched to the exact profile size, 7.2.2.
+    fn icc_profile(
+        class: &[u8; 4],
+        space: &[u8; 4],
+        pcs: &[u8; 4],
+        tags: &[(&[u8; 4], &[u8])],
+    ) -> Vec<u8> {
+        let table_at = 132;
+        let payloads_at = table_at + tags.len() * 12;
+        let payload_bytes: usize = tags.iter().map(|(_, payload)| payload.len()).sum();
+        let mut out = vec![0_u8; payloads_at + payload_bytes];
+        out.get_mut(12..16)
+            .unwrap_or_default()
+            .copy_from_slice(class);
+        out.get_mut(16..20)
+            .unwrap_or_default()
+            .copy_from_slice(space);
+        out.get_mut(20..24).unwrap_or_default().copy_from_slice(pcs);
+        out.get_mut(36..40)
+            .unwrap_or_default()
+            .copy_from_slice(b"acsp");
+        let count = u32::try_from(tags.len()).unwrap_or(u32::MAX);
+        out.get_mut(128..132)
+            .unwrap_or_default()
+            .copy_from_slice(&count.to_be_bytes());
+        let mut payload_at = payloads_at;
+        for (index, (signature, payload)) in tags.iter().enumerate() {
+            let at = table_at + index * 12;
+            out.get_mut(at..at + 4)
+                .unwrap_or_default()
+                .copy_from_slice(*signature);
+            let offset = u32::try_from(payload_at).unwrap_or(u32::MAX);
+            out.get_mut(at + 4..at + 8)
+                .unwrap_or_default()
+                .copy_from_slice(&offset.to_be_bytes());
+            let size = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+            out.get_mut(at + 8..at + 12)
+                .unwrap_or_default()
+                .copy_from_slice(&size.to_be_bytes());
+            out.get_mut(payload_at..payload_at + payload.len())
+                .unwrap_or_default()
+                .copy_from_slice(payload);
+            // Every ICC.1 tag is padded to a four-byte boundary, so the
+            // next tag's offset stays aligned.
+            payload_at += payload.len().next_multiple_of(4);
+        }
+        let size = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        out.get_mut(0..4)
+            .unwrap_or_default()
+            .copy_from_slice(&size.to_be_bytes());
+        out
+    }
+
+    /// One `XYZType` colourant, 10.31 Table 85: the type signature, four
+    /// reserved bytes, the XYZNumber triple. The triples are never applied,
+    /// the profiles here are refused, so zero colourants decode and refuse.
+    fn xyz_type() -> Vec<u8> {
+        let mut out = vec![0_u8; 20];
+        out.get_mut(0..4)
+            .unwrap_or_default()
+            .copy_from_slice(b"XYZ ");
+        out
+    }
+
+    /// One `para` curveType of an unsupported function type, 10.18 Table 67:
+    /// the type signature, four reserved bytes, the function type at 8.
+    /// Function type 9 is outside Table 68's types 0 to 4.
+    fn para_type_9() -> Vec<u8> {
+        let mut out = vec![0_u8; 12];
+        out.get_mut(0..4)
+            .unwrap_or_default()
+            .copy_from_slice(b"para");
+        out.get_mut(8..10)
+            .unwrap_or_default()
+            .copy_from_slice(&9_u16.to_be_bytes());
+        out
+    }
+
+    /// The decode record's ICC columns for one profile embedded in an RGB
+    /// instance: 2, the present-and-refused form, and the kind code.
+    fn refused_kind(profile: &[u8]) -> u32 {
+        let file = rgb_instance(Some(profile));
+        let route = decoded_remote_of(&file, 60);
+        let facts = route.facts();
+        assert_eq!(
+            u32_at(facts, 44),
+            2,
+            "the profile is present and refused, whatever its kind"
+        );
+        u32_at(facts, 48)
+    }
+
+    // The class arms, ICC.1:2022 Table 18. The subset supports display and
+    // input classes only, so every other class is refused with
+    // `UnsupportedClass`, and the header bytes at 12 name the arm.
+    let cases: [(&[u8; 4], &str, u32); 7] = [
+        (b"prtr", "printer class", 2),
+        (b"link", "device-link class", 3),
+        (b"spac", "colour-space class", 4),
+        (b"abst", "abstract class", 5),
+        (b"nmcl", "named-colour class", 6),
+        // Outside Table 18's seven classes, the arm without a name.
+        (b"nktn", "no named class", 7),
+        // The display class is supported, so the refusal comes later, from
+        // the A2B0 tag a lookup-table profile carries.
+        (b"mntr", "lookup-table class", 1),
+    ];
+    for (class, name, expected) in cases {
+        let profile = if *class == *b"mntr" {
+            // A lookup-table profile is named before the tags are read, so
+            // the tag table needs one in-bounds A2B0 entry and no payload.
+            icc_profile(class, b"RGB ", b"XYZ ", &[(b"A2B0", &[])])
+        } else {
+            icc_profile(class, b"RGB ", b"XYZ ", &[])
+        };
+        assert_eq!(refused_kind(&profile), expected, "{name}");
+    }
+
+    // The device-space arms, Table 19. The display class is supported, the
+    // device side must be RGB, and the space bytes at 16 name the arm.
+    for (space, name, expected) in [
+        (b"GRAY", "greyscale space", 8_u32),
+        (b"CMYK", "unsupported space", 9),
+    ] {
+        let profile = icc_profile(b"mntr", space, b"XYZ ", &[]);
+        assert_eq!(refused_kind(&profile), expected, "{name}");
+    }
+
+    // The PCS arms, 7.2.7. The XYZ PCS is the subset's only PCS, and the
+    // bytes at 20 name the arm.
+    for (pcs, name, expected) in [
+        (b"Lab ", "Lab PCS", 10_u32),
+        (b"Luv ", "unsupported PCS", 11),
+    ] {
+        let profile = icc_profile(b"mntr", b"RGB ", pcs, &[]);
+        assert_eq!(refused_kind(&profile), expected, "{name}");
+    }
+
+    // A supported class, space and PCS with an empty tag table reads no
+    // required tag, the missing-tag arm.
+    let profile = icc_profile(b"mntr", b"RGB ", b"XYZ ", &[]);
+    assert_eq!(refused_kind(&profile), 12, "missing-tag profile");
+
+    // The six required tags of a matrix/TRC profile, the colourants valid
+    // and every TRC a para curve of the unsupported function type 9, the
+    // unsupported-curve arm.
+    let profile = icc_profile(
+        b"mntr",
+        b"RGB ",
+        b"XYZ ",
+        &[
+            (b"rXYZ", &xyz_type()),
+            (b"gXYZ", &xyz_type()),
+            (b"bXYZ", &xyz_type()),
+            (b"rTRC", &para_type_9()),
+            (b"gTRC", &para_type_9()),
+            (b"bTRC", &para_type_9()),
+        ],
+    );
+    assert_eq!(refused_kind(&profile), 13, "unsupported-curve profile");
+
+    // A declared size that is not the exact profile size, 7.2.2, the
+    // malformed arm. Four zero bytes past the header break the match.
+    let mut profile = icc_profile(b"mntr", b"RGB ", b"XYZ ", &[]);
+    profile.extend_from_slice(&[0, 0, 0, 0]);
+    assert_eq!(refused_kind(&profile), 14, "malformed profile");
+
+    // A profile larger than the parser's 16,384-byte bound, named for what
+    // it is after the header and tag table read, the oversized arm.
+    let mut profile = icc_profile(b"mntr", b"RGB ", b"XYZ ", &[]);
+    profile.resize(16_400, 0);
+    let size = u32::try_from(profile.len()).unwrap_or(u32::MAX);
+    profile
+        .get_mut(0..4)
+        .unwrap_or_default()
+        .copy_from_slice(&size.to_be_bytes());
+    assert_eq!(refused_kind(&profile), 15, "oversized profile");
 }
