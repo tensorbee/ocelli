@@ -188,6 +188,7 @@ describe("F203 slice D page halves", () => {
         positions: new Map(),
         volumePrepareCell: () => undefined,
         volumeSchedule: () => undefined,
+        volumeSpawn: 1,
       },
     );
     const vp = {
@@ -226,9 +227,11 @@ describe("F203 slice D page halves", () => {
       mprFacts: null,
       mprSentWidth: 968, mprSentHeight: 645, mprSentDpr: 2,
       mprResizeDirty: false,
-      dom: { frame: { getBoundingClientRect: () => ({ width: 968, height: 645 }) } },
+      // D9: the plane box follows the cell's own box, so the stub is the
+      // cell's.
+      dom: { cell: { getBoundingClientRect: () => ({ width: 968, height: 645 }) } },
     };
-    // No facts yet: the box fills the frame and no resize goes out.
+    // No facts yet: the box fills the cell and no resize goes out.
     p.call("volumeLayout", vp);
     expect(vp.mprResizeDirty).toBe(false);
     // The facts' aspect sizes the box in CSS pixels, and the sent extent
@@ -406,6 +409,11 @@ describe("F203 slice D page halves", () => {
         currentImage: () => null,
         showIndex: () => undefined,
         hideFault: () => undefined,
+        volumeSpawn: 1,
+        // D3: the entry, the mode change and the leave repaint the MPR
+        // state beside the histogram schedule.
+        paintEdges: () => undefined,
+        paintOverlays: () => undefined,
         volumeStagedPosition: () => null,
         volumeAxisExtent: () => null,
       },
@@ -611,9 +619,17 @@ describe("F203 slice D page halves", () => {
     // D9 and S2: the facts reply is flat, and its applied window becomes
     // the cell's shown window and the residency's entry window.
     let laid = 0;
+    let painted = 0;
     const p = page(
       ["volumePlaneReply", "volumeWindowFnName", "mprCell"],
-      { volumeLayout: () => { laid += 1; }, volumeRefuseSentence: () => undefined },
+      {
+        volumeLayout: () => { laid += 1; },
+        volumeRefuseSentence: () => undefined,
+        // D3: each accepted facts reply repaints the letters and the
+        // corners beside the layout.
+        paintEdges: () => { painted += 1; },
+        paintOverlays: () => { painted += 1; },
+      },
     );
     const vp = {
       mprMode: "sagittal", mprGeneration: 4, mprResidency: 7,
@@ -632,10 +648,13 @@ describe("F203 slice D page halves", () => {
     expect(vp.mprWindow).toEqual({ center: 40, width: 400, fn: "LINEAR_EXACT" });
     expect(vp.mprEntryWindow).toEqual({ center: 40, width: 400, fn: "LINEAR_EXACT" });
     expect(laid).toBe(1);
+    // The accepted facts reply repaints the edges and the corners, D3.
+    expect(painted).toBe(2);
     // A reply whose residency no longer names the cell's volume is
     // discarded before use.
     p.call("volumePlaneReply", vp, 4, { ok: true, residencyId: 8 });
     expect(laid).toBe(1);
+    expect(painted).toBe(2);
   });
 
   it("prints the probe's flattened value and patient point", () => {

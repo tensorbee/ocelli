@@ -21,7 +21,8 @@
  * page's correlation id, a non-negative safe integer, echoed on every
  * correlatable reply.
  *
- *   stage     { kind, id, canvas, viewport, width, height, dpr, generation }
+ *   stage     { kind, id, canvas, viewport, width, height, dpr,
+ *               generation, testTrap? }
  *   bytes     { kind, id, generation, series, viewport, index,
  *               responseKind, boundary?, buffer }   [buffer] transferred
  *   construct { kind, id, generation, series, viewport }
@@ -40,7 +41,11 @@
  * `stage` with a `canvas` is the bind: the cell's dedicated canvas element,
  * transferred once, bound through `attachVolumeCanvas`, which resolves the
  * tier and answers 1 for a GPU surface and 0 for tier C. The lazy wasm
- * instance loads on the first bind. A stage without a canvas is the
+ * instance loads on the first bind. `testTrap` is the test-only arming
+ * field of D8, present on an armed page's bind only, one-shot: the first
+ * bind arms the panic-probe build's trap point after the bind succeeds,
+ * every later bind of the respawned spawn sends false, and the unarmed
+ * page omits the field. A stage without a canvas is the
  * replacement marker for a bound cell: it carries the page's new
  * `generation` for the cell and nothing else changes. A canvas binds once
  * per spawn, so a bind for a cell that already holds one is refused, and a
@@ -149,7 +154,7 @@ const GLUE_URL = "/lib/ocelli-volume/ocelli_wasm.js";
 
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
-  stage: ["kind", "id", "canvas", "viewport", "width", "height", "dpr", "generation"],
+  stage: ["kind", "id", "canvas", "viewport", "width", "height", "dpr", "generation", "testTrap"],
   bytes: [
     "kind", "id", "generation", "series", "viewport",
     "index", "responseKind", "boundary", "buffer",
@@ -195,7 +200,10 @@ const KIND_RELEASED = 7;
 /** The volume refusal vocabulary, transcribed from the one table
  * `VolumeRefusal::code` and `VolumeRefusal::name` form in
  * `crates/ocelli-wasm/src/volume.rs`. A refused ring event carries a code
- * at payload bytes 8..12, and the reply names it from here. */
+ * at payload bytes 8..12, and the reply names it from here. Code 44 is the
+ * worker's own refusal, the window message's file window index, which the
+ * module's table does not carry, S4: it refuses by its own name with its
+ * own nonzero code, never 0. */
 const REFUSAL_NAMES = new Map([
   [2, "not-staged"],
   [3, "parse"],
@@ -238,6 +246,7 @@ const REFUSAL_NAMES = new Map([
   [41, "tier-c-unavailable"],
   [42, "graph-refused"],
   [43, "stack-positions"],
+  [44, "file-window-index"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -629,6 +638,10 @@ function validateRequest(data) {
   if (data.kind === "stage") {
     request.viewport = u32Field(data.viewport, "viewport");
     request.generation = u32Field(data.generation, "generation");
+    if (data.testTrap !== undefined && typeof data.testTrap !== "boolean") {
+      throw invalid("InvalidValue", "stage testTrap is not a boolean");
+    }
+    request.testTrap = data.testTrap;
     if (data.canvas !== undefined) {
       if (
         typeof data.canvas !== "object" || data.canvas === null ||
@@ -729,8 +742,30 @@ async function runStage(request) {
     const gpu = await guardedAsync(
       "attachVolumeCanvas",
       request.viewport, request.canvas, request.width, request.height, request.dpr,
-    );
+    ).catch((error) => {
+      // The canvas exports reject with the refusal's own name string, which
+      // the caller maps, S2: a bind that cannot complete refuses by its own
+      // name, never the generic decode.
+      if (typeof error === "string") {
+        throw named(error, "the canvas bind refused by name");
+      }
+      throw error;
+    });
     cells.set(request.viewport, { generation: request.generation, canvas: request.canvas });
+    // The test-only arming point of D8, the decode pair's shape: the
+    // production volume build does not export panic_probe_trigger, the
+    // panic-probe build does, and the call happens after the bind
+    // succeeds, on the instance that now holds the cell's canvas. A trap
+    // here poisons the worker before any ok reply. The page's one-shot
+    // arming flag states its decision on the armed page: the flag's first
+    // use sends true, and after it is consumed every later bind of the
+    // respawned spawn sends false, which is what lets the recovery run
+    // the same served module without trapping. The replacement marker, no
+    // canvas, arms nothing.
+    if (request.testTrap !== false &&
+      Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
+      guarded("panic_probe_trigger")();
+    }
     post({
       kind: "status", id: request.id, ok: true,
       viewport: request.viewport, generation: request.generation, gpu,
@@ -787,7 +822,10 @@ function runConstruct(request) {
     });
     return;
   }
-  const extents = requireExport("volume_extents")(residency);
+  // D1's ruling: the extents cross as a plain array of three numbers, the
+  // contract's shape for every reply, because the wasm-bindgen export
+  // answers a typed array and the page adopts plain data only.
+  const extents = Array.from(requireExport("volume_extents")(residency));
   post({
     kind: "status", id: request.id, ok: true,
     series: request.series, viewport: request.viewport,

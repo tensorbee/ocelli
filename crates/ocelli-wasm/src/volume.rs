@@ -378,6 +378,13 @@ struct Residency {
     /// reply: a named plane's still index runs over that plane's own axis
     /// and the page learns each axis's extent from the construct reply.
     dims: [u32; 3],
+    /// The volume slice that holds each staged stack position, D6's
+    /// ruling: the volume's slices are in spatial order and the page's
+    /// staged positions are in stack order, so the acquired plane's index
+    /// is always mapped from the stack position to the spatial slice,
+    /// never sent as the stack position. Entry `p` is the sorted slice
+    /// that holds stack position `p`, `u32::MAX` where no slice holds it.
+    stack_slice: Vec<u32>,
     /// The automatic window's sample set, the stack route's own
     /// `series_sample` over the slice count, PS3.3 C.11.2.1.3.2, S3's lead
     /// ruling after slice C2b review pass 2. Kept so the pooled window's
@@ -986,6 +993,25 @@ impl VolumeWorker {
         if seen.iter().any(|seen| !seen) {
             return Err(VolumeRefusal::StackPositions);
         }
+        // D6's ruling: the page stages each slice at its stack position
+        // and the volume's slices sit in spatial order, so the residency
+        // records which sorted slice holds each stack position. The check
+        // above refuses unless the positions are exactly 0..slices once
+        // each, so every entry is written. `volume.order[n]` is the
+        // arrival index of the slice at sorted position n, and the
+        // arrivals index the staged set's own slots.
+        let mut stack_slice = vec![u32::MAX; slices];
+        for (sorted, arrival) in volume.order.iter().enumerate() {
+            let Some(entry) = staged.instances.get(*arrival) else {
+                return Err(VolumeRefusal::Decode);
+            };
+            let position =
+                usize::try_from(entry.stack).map_err(|_| VolumeRefusal::StackPositions)?;
+            let Some(slot) = stack_slice.get_mut(position) else {
+                return Err(VolumeRefusal::StackPositions);
+            };
+            *slot = u32::try_from(sorted).map_err(|_| VolumeRefusal::Decode)?;
+        }
         // The series' agreed modality transform and photometric
         // interpretation, from the grouped records' first slice. The
         // grouping refuses a Modality LUT Sequence and a disagreement, so
@@ -1163,6 +1189,7 @@ impl VolumeWorker {
             photometric: series_photometric,
             initial_window,
             dims,
+            stack_slice,
             #[cfg(test)]
             sampled,
         });
@@ -1733,6 +1760,37 @@ impl VolumeWorker {
             .map(|cell| cell.base)
             .unwrap_or(PlaneName::Axial);
         let request = parse_request(mode, index, horizontal, vertical).map_err(|r| (r, id))?;
+        // D6's ruling: the acquired plane's index is the page's staged
+        // stack position, and the volume's slices are in spatial order, so
+        // it is mapped through the residency's stack positions to the
+        // volume slice that holds the image, never sent as the stack
+        // position. The named patient planes take spatial indices
+        // directly and pass through unmapped.
+        let request = match request {
+            PlaneRequest::Named(PlaneName::Acquired, stack) => {
+                let out_of_range = || {
+                    (
+                        VolumeRefusal::Volume(VolumeError::PlaneOutOfRange { axis: 2, index }),
+                        id,
+                    )
+                };
+                let residency = self
+                    .residencies
+                    .get(position)
+                    .ok_or((VolumeRefusal::UnknownResidency, id))?;
+                let stack = usize::try_from(stack).map_err(|_| out_of_range())?;
+                let mapped = residency
+                    .stack_slice
+                    .get(stack)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                if mapped == u32::MAX {
+                    return Err(out_of_range());
+                }
+                PlaneRequest::Named(PlaneName::Acquired, mapped)
+            }
+            other => other,
+        };
         let (geometry, image, background) = {
             let volume = self
                 .residencies
@@ -2333,10 +2391,6 @@ fn resolve_plane(
     }
 }
 
-/// The window the request named, PS3.3 C.11.2: a finite centre and width,
-/// the invert flag, and the VOI LUT Function, wire code 0 LINEAR,
-/// 1 LINEAR_EXACT, 2 SIGMOID, the three functions
-/// `function_label` spells.
 /// The VOI LUT Function's wire code, 0 LINEAR, 1 LINEAR_EXACT, 2 SIGMOID,
 /// the inverse of `parse_window`'s match and the facts record's own byte,
 /// D9's applied window's function field.
@@ -2348,6 +2402,10 @@ fn function_wire(function: VoiFunction) -> u32 {
     }
 }
 
+/// The window the request named, PS3.3 C.11.2: a finite centre and width,
+/// the invert flag, and the VOI LUT Function, wire code 0 LINEAR,
+/// 1 LINEAR_EXACT, 2 SIGMOID, the three functions
+/// `function_label` spells.
 fn parse_window(
     centre: f64,
     width: f64,
@@ -6663,6 +6721,98 @@ mod tests {
         assert!((patient[0] - 3.2).abs() < 1e-9);
         assert!(patient[1].abs() < 1e-9);
         assert!((patient[2] + 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_acquired_index_is_mapped_from_the_stack_position_to_the_spatial_slice() {
+        // D6's ruling, the reversed series: four axial slices whose
+        // Instance Numbers ascend while z descends, PS3.3 C.7.6.2.1-1.
+        // Slice k carries IPP z (3-k)*5, so the stack position k and the
+        // spatial slice 3-k name different slices, and the voxel value
+        // 10k + i names its own slice. The acquired plane at the stack
+        // position p must draw the slice that holds k=p, whose probe at
+        // column 0 reads 10p at patient z (3-p)*5, never the spatial
+        // slice at the same index.
+        reset();
+        for k in 0..4_u32 {
+            let mut pixel = Vec::new();
+            for _j in 0..2_u32 {
+                for i in 0..3_u32 {
+                    pixel.push(
+                        u8::try_from(10 * k + i)
+                            .unwrap_or_else(|_| unreachable!("the fixture value is at most 32")),
+                    );
+                }
+            }
+            stage(
+                20,
+                k,
+                k,
+                &slice_file(&SliceSpec {
+                    instance: k,
+                    ipp: [0.0, 0.0, f64::from(3 - k) * 5.0],
+                    pixel,
+                    rows: 2,
+                    columns: 3,
+                    iop: "1\\0\\0\\0\\1\\0",
+                    spacing: "1.0\\1.0",
+                    ..SliceSpec::default()
+                }),
+                0,
+                "",
+            );
+        }
+        bind_cpu_cells(1, 8.0, 8.0);
+        let handle = volume_construct(20, 0);
+        assert_ne!(handle, 0, "the reversed volume constructs");
+        // The acquired plane at stack position 1 draws k=1: the probe at
+        // column 0 reads 10 and the patient z is 5. The stack position
+        // sent as the spatial index would draw sorted slice 1, k=2, value
+        // 20 at z 10, the quietly wrong slice.
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let record = volume_probe(handle, 0, 0, 0);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!(
+            (value - 10.0).abs() < 1e-4,
+            "stack position 1 holds k=1, probe {value}"
+        );
+        assert!(
+            (patient[2] - 10.0).abs() < 1e-9,
+            "k=1 sits at z (3-1)*5 = 10, got z {}",
+            patient[2]
+        );
+        // Every stack position maps, in both directions of the reversal.
+        for p in 0..4_u32 {
+            assert_eq!(volume_plane(handle, 0, 0, f64::from(p), 0.0, 0.0), 1);
+            let record = volume_probe(handle, 0, 0, 0);
+            let (_, value, patient) = decoded_probe(&record);
+            assert!(
+                (f64::from(value) - f64::from(10 * p)).abs() < 1e-4,
+                "stack position {p} holds k={p}, probe {value}"
+            );
+            assert!(
+                (patient[2] - f64::from((3 - p) * 5)).abs() < 1e-9,
+                "k={p} sits at z {}, got z {}",
+                (3 - p) * 5,
+                patient[2]
+            );
+        }
+        // The named patient planes take spatial indices directly: axial
+        // slice 0 is the sorted first slice, k=3, whose probe reads 30.
+        assert_eq!(volume_plane(handle, 0, 1, 0.0, 0.0, 0.0), 1);
+        let record = volume_probe(handle, 0, 0, 0);
+        let (_, value, _) = decoded_probe(&record);
+        assert!(
+            (value - 30.0).abs() < 1e-4,
+            "axial slice 0 is k=3, probe {value}"
+        );
+        // A stack position past the staged count refuses by the plane
+        // index's own name, code 26, and keeps the last plane.
+        let _ = drained_events();
+        let facts_before = cell_facts(0);
+        assert_eq!(volume_plane(handle, 0, 0, 4.0, 0.0, 0.0), 0);
+        assert_eq!(refusal_code(&drained_events(), 0), 26, "PlaneOutOfRange");
+        assert_eq!(cell_facts(0), facts_before, "the last plane stays");
     }
 
     #[test]

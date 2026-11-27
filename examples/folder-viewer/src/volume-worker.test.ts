@@ -244,7 +244,10 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
     },
     volume_extents: (handle: number) => {
       calls.push(`volume_extents:${handle}`);
-      return handle === RESIDENCY ? [4, 3, 3] : [];
+      // D1: the wasm-bindgen export answers a typed array, the shape the
+      // page never adopts as plain data, so the stub answers the export's
+      // own shape and the reply's conversion is what the rows assert.
+      return handle === RESIDENCY ? new Uint32Array([4, 3, 3]) : new Uint32Array(0);
     },
     volume_refusal_code: () => lastRefusal,
     volume_drain_events: () => {
@@ -665,7 +668,9 @@ describe("the volume worker's message contract, F-203 slice D", () => {
 
   it("refuses a window message's file window index by its own name", async () => {
     // S2: the file window index is refused by name, a plane has no file
-    // window, and the generic unknown-option answer names no key.
+    // window, and the generic unknown-option answer names no key. S4's
+    // ruling: the refusal carries its own nonzero code in the vocabulary
+    // table, never 0.
     const fixture = makeGlue();
     const realm = await bindCell(fixture);
     send(realm, {
@@ -675,7 +680,31 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     const refused = await waitReply(54, "status");
     expect(refused.ok).toBe(false);
     expect(refused.name).toBe("file-window-index");
+    expect(refused.code).toBe(44);
     expect(fixture.calls.filter((call) => call.startsWith("volume_window"))).toHaveLength(0);
+  });
+
+  it("names a canvas bind's own refusal, never decode", async () => {
+    // S2: the canvas exports reject with the refusal's own name string,
+    // and the bind reply carries that name with its vocabulary code, so a
+    // bind that cannot complete never answers the generic decode.
+    const fixture = makeGlue({
+      attachVolumeCanvas: async (viewport: number) => {
+        if (viewport !== 2) throw "raster-refused";
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    const canvas = new OffscreenCanvas(8, 8);
+    send(realm, {
+      kind: "stage", id: 60, viewport: 3, generation: 1,
+      canvas, width: 8, height: 8, dpr: 1,
+    });
+    const refused = await waitReply(60, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.name).toBe("raster-refused");
+    expect(refused.code).toBe(39);
+    expect(refused.name).not.toBe("decode");
   });
 
   it("refuses a probe message's unknown own key the F-230 way", async () => {
@@ -782,6 +811,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(names.get(37)).toBe("plane-incomplete");
     expect(names.get(38)).toBe("oversize-plane");
     expect(names.get(40)).toBe("second-interpolant");
+    expect(names.get(44)).toBe("file-window-index");
   });
 
   it("answers a wasm trap with the numeric code and poisons the worker", async () => {

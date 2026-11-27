@@ -10490,6 +10490,14 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("onPointerUp", function_body(page, "onPointerUp")?),
         ("setLayout", function_body(page, "setLayout")?),
         ("setActive", function_body(page, "setActive")?),
+        // F-203 slice D, fix round 2. The MPR window state's own writers:
+        // the entry clears the stack view's reader override, D9's ruling
+        // that the worker's applied window rules the plane at entry, the
+        // leave dies with the mode, and the trap reset clears the cell's
+        // whole window record with the residency.
+        ("volumeEnterCell", function_body(page, "volumeEnterCell")?),
+        ("volumeLeaveCell", function_body(page, "volumeLeaveCell")?),
+        ("volumeTrap", function_body(page, "volumeTrap")?),
     ];
     // S3, review pass 1. The census is the plan's "exactly", not set
     // membership: each declared writer carries its own expected count, so
@@ -10524,6 +10532,15 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("loadSeries", ".windowIndex =", 1),
         ("showIndex", ".windowIndex =", 1),
         ("resetView", ".windowIndex =", 1),
+        ("volumeEnterCell", ".overrideWindow =", 1),
+        ("volumeLeaveCell", ".overrideWindow =", 1),
+        ("volumeTrap", ".overrideWindow =", 1),
+        ("volumeEnterCell", ".draftWindow =", 1),
+        ("volumeLeaveCell", ".draftWindow =", 1),
+        ("volumeTrap", ".draftWindow =", 1),
+        ("volumeEnterCell", ".activePreset =", 1),
+        ("volumeLeaveCell", ".activePreset =", 1),
+        ("volumeTrap", ".activePreset =", 1),
     ];
     for (writer, token, want) in expected {
         let body = declared

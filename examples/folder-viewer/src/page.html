@@ -1201,7 +1201,9 @@ const SVGNS = "http://www.w3.org/2000/svg";
 // the bootstrap line under OCELLI_TEST_ARMING only, so without it nothing
 // here runs and the query flags are inert on every code path whatever the
 // query string carries. Each flag is consumed the first time it is used.
-const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render"];
+// The volume flag is D8's, the F-202 pair's armed-only shape carried to the
+// volume worker's spawn.
+const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render", "ocelli-test-trap-volume"];
 if (window.__ocelliTestArming === true) {
   const asked = new URLSearchParams(window.location.search);
   window.__ocelliTestFlags = REMOTE_TEST_FLAG_NAMES.filter((name) => asked.has(name));
@@ -4489,6 +4491,10 @@ document.getElementById("invert").addEventListener("click", () => {
     vp.invert = !vp.invert;
     document.getElementById("invert").classList.toggle("active", vp.invert);
     volumeSendWindow(vp);
+    // S1: the commit's presented event is not held to the next scheduled
+    // frame. The direct send schedules nothing, so the frame's one drain
+    // is armed here.
+    volumeSchedule();
     return;
   }
   vp.invert = !vp.invert;
@@ -6537,7 +6543,11 @@ async function showIndex(vp, next) {
   if (mprCell(vp)) {
     const mprSeries = seriesOf(vp);
     if (!mprSeries || !mprSeries.images.length) return false;
-    const replaced = vp.mprSeriesKey !== vp.seriesKey;
+    // A real series replace is one the cell had staged: the trap clears
+    // the record, so its recovery is not one and never overwrites the
+    // stack image the cell left with, D7.
+    const replaced = Boolean(vp.mprSeriesKey) && vp.mprSeriesKey !== vp.seriesKey;
+    const shown = ((next % mprSeries.images.length) + mprSeries.images.length) % mprSeries.images.length;
     if (vp.mprMode === "acquired") {
       const mprCount = mprSeries.images.length;
       const mprAt = ((next % mprCount) + mprCount) % mprCount;
@@ -6560,7 +6570,20 @@ async function showIndex(vp, next) {
       }
     }
     vp.mprPlaneDirty = true;
+    // D8's ruling: any MPR action after a trap respawns the worker, a
+    // plane change included. A scroll on a cell the trap left with no
+    // residency prepares it, and a cell whose own stage chain is in
+    // flight, or whose canvas this spawn still holds, waits for it.
+    if (!vp.mprResidency && (vp.mprSpawn !== volumeSpawn || !vp.mprTransferred)) {
+      volumePrepareCell(vp);
+    }
     if (replaced) {
+      // D7's ruling: the replace takes the new series' shown position as
+      // the stack image the cell left with, so the acquired plane opens on
+      // the new series' current image, found through its staged stack
+      // positions, and the new series' remembered position is never
+      // overwritten with the old series' index.
+      vp.mprStackIndex = shown;
       vp.mprPendingStart = true;
       volumePrepareCell(vp);
     }
@@ -8324,7 +8347,12 @@ function paintOverlays(vp) {
     assignText(corners.tl, "");
     assignText(corners.tr, "");
     assignText(corners.bl, "");
-    const win = vp.draftWindow || vp.mprWindow || vp.overrideWindow;
+    // The shown window's precedence, D4 and D9: a drag's draft leads, the
+    // reader's own commit leads the worker's last applied window until
+    // the next facts reply confirms the commit, and the entry window is
+    // the worker's own, the stack's override never following the cell
+    // into an MPR mode.
+    const win = vp.draftWindow || vp.overrideWindow || vp.mprWindow;
     let windowLine = win ? "WW " + win.width + "  WL " + win.center : "";
     if (vp.activePreset) {
       const image = displayedImage(vp);
@@ -8990,6 +9018,10 @@ async function chooseWindow(vp, next, options = {}) {
       vp.activePreset = null;
       if (vp.cell === activeCell) { windowNotice = ""; showSentence(); }
       volumeSendWindow(vp);
+      // S1: the commit's presented event is not held to the next scheduled
+      // frame. The direct send schedules nothing, so the frame's one drain
+      // is armed here.
+      volumeSchedule();
       return true;
     }
     if (next && next.preset) {
@@ -9012,6 +9044,10 @@ async function chooseWindow(vp, next, options = {}) {
       vp.activePreset = next.preset;
       if (vp.cell === activeCell) { windowNotice = ""; showSentence(); }
       volumeSendWindow(vp);
+      // S1: the commit's presented event is not held to the next scheduled
+      // frame. The direct send schedules nothing, so the frame's one drain
+      // is armed here.
+      volumeSchedule();
       return true;
     }
     if (next && Number.isInteger(next.index) && next.index !== 0) {
@@ -9026,6 +9062,10 @@ async function chooseWindow(vp, next, options = {}) {
       vp.activePreset = null;
       if (vp.cell === activeCell) { windowNotice = ""; showSentence(); }
       volumeSendWindow(vp);
+      // S1: the commit's presented event is not held to the next scheduled
+      // frame. The direct send schedules nothing, so the frame's one drain
+      // is armed here.
+      volumeSchedule();
       return true;
     }
     if (vp.cell === activeCell) {
@@ -9567,12 +9607,12 @@ function onPointerDown(event) {
   }
   if (event.button === 1) event.preventDefault();
   const mode = pointerMode(event);
-  // An MPR cell's plane is the volume worker's, D5: a draw, a click-shape
-  // or a text click refuses at the pointer down on the cell, by name,
-  // whether the tool was chosen there or while the cell still showed its
-  // acquired frame, and the plane keeps. The value readout is the probe's
-  // own tool and stays.
-  if (mprCell(vp) && ((isDraw(mode) && mode !== "probe") || mode === "wlregion")) {
+  // An MPR cell's plane is the volume worker's, D5: a draw, a click-shape,
+  // a text click and a Probe mark refuse at the pointer down on the cell,
+  // by name, whether the tool was chosen there or while the cell still
+  // showed its acquired frame, and the plane keeps. The value readout is
+  // the drag probe's own tool and stays.
+  if (mprCell(vp) && (isDraw(mode) || mode === "wlregion")) {
     status.textContent = "The " + mode + " tool is not available in an MPR mode, because the volume worker draws the cell's plane.";
     return;
   }
@@ -14933,8 +14973,7 @@ function volumePlaneFields(vp) {
 // no volume-module byte is fetched at page open, because the worker loads
 // the wasm module on its first bind and the page spawns the worker on the
 // first MPR entry. A trap poisons the worker, the page terminates it and
-// the next prepare respawns it, replaces the cell canvases, re-stages and
-// bumps every generation.
+// the next prepare respawns it, re-stages and bumps every generation.
 let volumeWorker = null;
 let volumeSpawn = 0;
 let volumeNextId = 1;
@@ -15060,6 +15099,11 @@ function volumeSetMode(vp, mode) {
   if (mprCell(vp)) {
     if (vp.mprMode === mode) return;
     vp.mprMode = mode;
+    // D2: the mode change marks the plane dirty and clears the previous
+    // plane's facts, so the batched flush sends the new plane and no old
+    // facts stand beside the new label.
+    vp.mprPlaneDirty = true;
+    vp.mprFacts = null;
     // The entry still index, D8's ruling: a named plane starts at the
     // centre of its own axis, the acquired plane at the slice holding the
     // image the cell left the stack with.
@@ -15079,6 +15123,19 @@ function volumeSetMode(vp, mode) {
       }
     }
     syncStage(vp);
+    // D3: the mode change repaints the letters, the corners and the scale
+    // from the cell's state, so the previous plane's letters never stand
+    // beside the new mode's label.
+    paintEdges(vp);
+    paintOverlays(vp);
+    // D8's ruling: any MPR action after a trap respawns the worker, a
+    // plane change included. A mode change on a cell the trap left with no
+    // residency prepares it through the entry chain, and a cell whose own
+    // stage chain is already in flight, or whose canvas this spawn still
+    // holds, waits for that chain instead of restarting it.
+    if (!vp.mprResidency && (vp.mprSpawn !== volumeSpawn || !vp.mprTransferred)) {
+      volumePrepareCell(vp);
+    }
     scheduleLink();
     scheduleHistogram();
     volumeSchedule();
@@ -15097,8 +15154,19 @@ function volumeEnterCell(vp, mode) {
   vp.mprMode = mode;
   vp.mprStackIndex = vp.viewIndex;
   vp.mprPendingStart = true;
+  // D9's ruling: the worker's applied window rules the plane at entry, so
+  // the stack view's reader override does not follow the cell into an MPR
+  // mode, and the next facts reply's window becomes the shown one.
+  vp.overrideWindow = null;
+  vp.draftWindow = null;
+  vp.activePreset = null;
   hideFault(vp);
   syncStage(vp);
+  // D3: the stack view's letters, corners and scale leave with the stack
+  // view, so the cell paints the MPR state at entry, before the first
+  // facts reply answers.
+  paintEdges(vp);
+  paintOverlays(vp);
   // The cell entered an MPR mode, so the reference-line link redraws from
   // the state the mode set, and the histogram refuses by name, D6: the
   // previous frame's bars must not stand beside the plane.
@@ -15127,6 +15195,11 @@ function volumeLeaveCell(vp) {
   vp.mprWindow = null;
   vp.mprEntryWindow = null;
   vp.mprExtents = null;
+  // The plane's window state dies with the mode: the stack view shows the
+  // stack's own window, D9.
+  vp.overrideWindow = null;
+  vp.draftWindow = null;
+  vp.activePreset = null;
   vp.mprPendingStart = false;
   vp.mprPlaneDirty = false;
   vp.mprWindowDirty = false;
@@ -15142,6 +15215,9 @@ function volumeLeaveCell(vp) {
   }
   if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
   syncStage(vp);
+  // D3: the stack view's letters, corners and scale come back with it.
+  paintEdges(vp);
+  paintOverlays(vp);
   scheduleLink();
   scheduleHistogram();
   volumeSchedule();
@@ -15156,6 +15232,10 @@ function volumePrepareCell(vp) {
   const refusal = volumeEntryRefusal(vp);
   if (refusal) { volumeSentence(refusal); return; }
   if (!volumeEnsure()) return;
+  // D8's ruling: the trap's fault text clears once a prepare starts, so a
+  // cell whose plane is drawn again never keeps the dead cell's sentence
+  // over the live plane.
+  hideFault(vp);
   // A series replace releases this cell's hold on the old residency under
   // the generation it was constructed with, before the new stage bumps
   // it. The old volume stays resident for the other cells still holding
@@ -15172,7 +15252,9 @@ function volumePrepareCell(vp) {
   vp.mprResidency = 0;
   vp.mprFacts = null;
   vp.mprSeriesKey = "";
-  const frameBox = vp.dom.frame.getBoundingClientRect();
+  // D9: the plane box follows the cell, not the hidden stack image's
+  // frame, whose fitted box freezes the moment the stack stage hides.
+  const frameBox = vp.dom.cell.getBoundingClientRect();
   // D3: the bind and the resize exports take CSS width, CSS height and the
   // device scale separately, and derive the device extent themselves, so
   // the page sends the CSS box and the ratio, never the box multiplied by
@@ -15199,10 +15281,19 @@ function volumePrepareCell(vp) {
     return;
   }
   vp.mprTransferred = true;
-  volumeSend({
+  // The test-only arming point of D8, the decode pair's shape: the armed
+  // page's one-shot volume flag states its decision on the bind, the
+  // flag's first use sends true, and after it is consumed every later
+  // bind of the respawned spawn sends false, which is what lets the
+  // recovery run the same served module without trapping. The unarmed
+  // page omits the field, so the served message is byte-identical.
+  const trapArm = remoteTestTrapArm("ocelli-test-trap-volume");
+  const bind = {
     kind: "stage", id: volumeNextId++, viewport: vp.cell, generation,
     canvas: offscreen, width, height, dpr,
-  }, [offscreen], (reply) => volumeStageContinues(vp, generation, reply));
+  };
+  if (trapArm !== undefined) bind.testTrap = trapArm;
+  volumeSend(bind, [offscreen], (reply) => volumeStageContinues(vp, generation, reply));
 }
 
 function volumeStageContinues(vp, generation, reply) {
@@ -15367,7 +15458,11 @@ function volumeCellCanvas(vp) {
 function volumeLayout(vp) {
   const canvas = vp.mprCanvas;
   if (!canvas) return;
-  const frameBox = vp.dom.frame.getBoundingClientRect();
+  // D9: the plane box follows the cell's own box. The stack image's frame
+  // is hidden while the cell is in an MPR mode and nothing re-lays it, so
+  // a layout change or a window resize would leave the plane at its old
+  // size beside a cell of another shape.
+  const frameBox = vp.dom.cell.getBoundingClientRect();
   if (!frameBox.width || !frameBox.height) return;
   const facts = vp.mprFacts;
   let boxWidth = frameBox.width;
@@ -15439,6 +15534,11 @@ function volumePlaneReply(vp, generation, reply) {
   };
   if (!vp.mprEntryWindow) vp.mprEntryWindow = { ...vp.mprWindow };
   volumeLayout(vp);
+  // D3: each accepted facts reply repaints the letters, the corners and
+  // the scale from the plane's own facts, the reply's applied window
+  // included, D4.
+  paintEdges(vp);
+  paintOverlays(vp);
 }
 
 // The window sender. A window the reader set on the cell, or one a linked
@@ -15454,6 +15554,10 @@ function volumeSendWindow(vp) {
     series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
     ...volumeWindowMessage(vp, win),
   }, null, null);
+  // The commit and the drag preview repaint the corners from the state
+  // the reader set, D4: the window reply carries no numbers, so the shown
+  // window is the commit's own until the next facts reply confirms it.
+  paintOverlays(vp);
 }
 
 // The MPR cell's own window choice commits in chooseWindow, the window
@@ -15564,6 +15668,7 @@ function volumeEnsure() {
   volumeSpawn += 1;
   volumeSeriesIds.clear();
   volumeStagedKeys.clear();
+  volumeStageWaiters.clear();
   volumePending.clear();
   try {
     volumeWorker = new Worker("/volume-worker.js", { type: "module" });
@@ -15595,11 +15700,15 @@ function volumeTrap() {
   volumeSeriesIds.clear();
   for (const vp of viewports) {
     if (!mprCell(vp) || !vp.dom) continue;
-    vp.mprGeneration += 1;    vp.mprResidency = 0;
+    vp.mprGeneration += 1;
+    vp.mprResidency = 0;
     vp.mprFacts = null;
     vp.mprWindow = null;
     vp.mprEntryWindow = null;
     vp.mprExtents = null;
+    vp.overrideWindow = null;
+    vp.draftWindow = null;
+    vp.activePreset = null;
     vp.mprPendingStart = false;
     vp.mprSeriesKey = "";
     vp.mprSpawn = -1;
