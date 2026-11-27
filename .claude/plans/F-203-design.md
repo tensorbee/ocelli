@@ -1948,3 +1948,43 @@ this story, and its rotation stays centred at the volume centre.
   from the volume build. The render worker's stack path keeps plain
   `register`, and the default, video and mpeg2 modules compile for wasm32
   exactly as they did at the sprint tip.
+
+## Lead rulings after slice D review pass 1, 2026-11-27
+
+- **D8, the still index.** A named plane's still index runs over that
+  plane's own axis, `0..` the volume's extent along the resolved axis, the
+  2026-11-24 ruling on `named_plane`. It is never the stack index and never
+  wrapped by the slice count. Entering a named plane starts at the centre
+  index of its axis, `floor(extent / 2)`. The acquired plane is the one
+  exception: it starts at the volume slice that holds the cell's current
+  stack image, found through the staged stack positions, because the
+  acquired axis is the slice order and the reader expects to stay on the
+  image they were looking at. The page learns each axis's extent from the
+  construct reply, not by computing it.
+- **D9, the window a reader sees.** The worker's facts reply carries the
+  window it applied to the plane, centre, width and function. The page
+  holds that as the MPR cell's shown window, so the corner text, the
+  highlighted window-list row and the start of a W/L drag all read the
+  window actually drawn. The automatic window still rules the plane at
+  entry, AC7 and cornerstone3D 5.8.2 as this plan describes it. A reader's
+  window change sends `window` and the next facts reply confirms it.
+- **S2, the message contract.** The code conforms to this plan's message
+  contract section, its field names, its reply kinds and its fields on
+  every kind, including `generation` and `viewport` on `bytes`, and the
+  file window index refused by its own name. Where the plan's contract
+  cannot work, stop and report it rather than departing silently.
+- **S3, the ring.** The ring is drained once per animation frame, decision
+  D4, in the same frame callback that flushes the batched requests, never
+  after each message and never on a timer.
+- **S4, the trap respawn.** After a volume worker trap the page respawns
+  the worker on the next user action that needs it, the remote pair's
+  precedent, never immediately and never in a loop. Every MPR cell,
+  hidden or shown, learns of the trap and shows its named refusal.
+- **S6, window presets.** A window preset works on an MPR cell exactly as
+  on a stack cell, because a preset is a window and the volume worker
+  takes a window. Only the file window index refuses, because a plane has
+  no file window.
+- **N1, video entries.** Stack positions are dense over the images that
+  are staged. An image the volume route cannot stage, such as a video
+  entry, is left out before positions are numbered, so construct never
+  sees a gap.
