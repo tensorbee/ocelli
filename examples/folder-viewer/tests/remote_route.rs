@@ -5,7 +5,9 @@
 //! attributes.
 
 use ocelli_core::Modality;
-use ocelli_folder_viewer::{AutoSource, FrameRequest, preview_first_frame, preview_frame};
+use ocelli_folder_viewer::{
+    AutoSource, FrameRequest, preview_first_frame, preview_frame, window_preset_from_token,
+};
 use ocelli_pixel::{VoiFunction, VoiTransform};
 use ocelli_render::display_index;
 use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, REFUSED_AUTO_WINDOW_SOURCE, StagedDecode};
@@ -190,7 +192,10 @@ fn the_two_routes_apply_one_automatic_window_to_a_padded_instance() {
 /// A monochrome instance whose padding attributes cannot be read, PS3.3
 /// C.7.5.1.1.2: a Pixel Padding Range Limit with no Pixel Padding Value,
 /// so no range is named. Same shape as `padded_instance`, 15 by 10 pixels
-/// storing 0 to 149, rescale slope 1 and intercept 0.
+/// storing 0 to 149, rescale slope 1 and intercept 0. Its Modality is CT,
+/// PS3.3 C.7.3.1.1, the one eligibility the preset branches need, so the
+/// preset case below and the browser's preset case resolve the Soft tissue
+/// preset against this instance.
 fn padding_unreadable_instance() -> Vec<u8> {
     let meta = [
         el(2, 1, "OB", vec![0, 1]),
@@ -217,6 +222,7 @@ fn padding_unreadable_instance() -> Vec<u8> {
         [
             text(8, 0x16, "UI", SOP),
             text(8, 0x18, "UI", INSTANCE),
+            text(8, 0x60, "CS", "CT"),
             text(0x20, 0x0d, "UI", STUDY),
             text(0x20, 0x0e, "UI", SERIES),
             us(2, 1),
@@ -937,4 +943,319 @@ fn the_two_routes_draw_one_icc_frames_bytes() {
         "the hand rows through the decode route's real draw"
     );
     assert_eq!(route.parse_count(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// The Soft tissue preset over the padding-unreadable instance, the review
+// pass 2 D1 twin. The two routes' request window is one rule, but the bytes
+// are each route's own: the local preset branch draws through
+// `display_index`, nearest with ties up, and the remote route draws through
+// the Grey preset's 1024-wide ramp, `reference_ramp_index`. Decision D14:
+// the claim is the measured divergence, never equality.
+// ---------------------------------------------------------------------------
+
+/// The decode route's real grey draw at the Soft tissue preset's pair. The
+/// transferred samples are committed into a host-side `ocelli_wasm::Session`
+/// as the render worker's session commits them, over the fixture's real ten
+/// by fifteen grid, the Grey preset colormap and the preset's own pair,
+/// centre 40 and width 400 LINEAR, are applied as the render worker's window
+/// and colormap commands, and `Session::draw_committed_mono` runs the route's
+/// real draw, whose Grey preset quantizer over a LINEAR window is
+/// ocelli-render's `reference_ramp_index`, the 1024-wide ramp. The read takes
+/// one grey byte per RGBA device pixel, the u8 position the local route's
+/// `Preview.grey` carries over the same grid.
+fn committed_preset_grey_bytes(samples: &[u8]) -> Vec<u8> {
+    use ocelli_viewport::boundary::{
+        COLORMAP_GREY, KIND_SET_COLORMAP, KIND_SET_WINDOW, VOI_FUNCTION_LINEAR,
+    };
+    use ocelli_viewport::commands::StackViewport;
+    use ocelli_wasm::{FrameMeta, Session};
+
+    /// One packed command envelope: kind, the viewport id, the payload
+    /// length, the payload.
+    fn command(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&7_u16.to_le_bytes());
+        let len = u32::try_from(payload.len()).unwrap_or_else(|_| unreachable!("tiny payload"));
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn fill(session: &mut Session, bytes: &[u8]) -> u32 {
+        let len = u32::try_from(bytes.len()).unwrap_or_else(|_| unreachable!("tiny bytes"));
+        let address = session.alloc(len);
+        assert_ne!(address, 0, "the slot admits the bytes");
+        let ticket = session.bulk_ticket();
+        session
+            .bulk_mut(address)
+            .unwrap_or_else(|| unreachable!("the admitted slot"))
+            .copy_from_slice(bytes);
+        ticket
+    }
+
+    fn apply(session: &mut Session, command: &[u8]) {
+        let ticket = fill(session, command);
+        assert_ne!(
+            session.apply_commands(
+                ticket,
+                u32::try_from(command.len()).unwrap_or_else(|_| unreachable!("tiny command")),
+            ),
+            0
+        );
+    }
+
+    let mut session = Session::new(
+        StackViewport::try_identity(7)
+            .unwrap_or_else(|error| unreachable!("the fixture viewport: {error:?}")),
+    );
+    assert_eq!(
+        session
+            .bind_cpu(10.0, 15.0, 1.0)
+            .unwrap_or_else(|error| unreachable!("the ten by fifteen grid binds: {error:?}")),
+        [10, 15],
+        "device extent equals source extent"
+    );
+    // The Grey preset colormap, kind 10, payload one byte 0.
+    apply(&mut session, &command(KIND_SET_COLORMAP, &[COLORMAP_GREY]));
+    // The preset's own window, kind 7, payload 17: centre f64, width f64,
+    // the LINEAR function byte.
+    let mut window_payload = Vec::new();
+    window_payload.extend_from_slice(&40.0_f64.to_le_bytes());
+    window_payload.extend_from_slice(&400.0_f64.to_le_bytes());
+    window_payload.push(VOI_FUNCTION_LINEAR);
+    apply(&mut session, &command(KIND_SET_WINDOW, &window_payload));
+    let samples_ticket = fill(&mut session, samples);
+    session
+        .commit_frame(
+            samples_ticket,
+            u32::try_from(samples.len()).unwrap_or_else(|_| unreachable!("tiny samples")),
+            FrameMeta {
+                viewport: 7,
+                columns: 10,
+                rows: 15,
+                generation: 3,
+            },
+        )
+        .unwrap_or_else(|error| unreachable!("the preset commit: {error:?}"));
+    let drawn = session
+        .draw_committed_mono()
+        .unwrap_or_else(|error| unreachable!("the decode route's real draw: {error:?}"));
+    assert!(drawn.wrote, "the draw wrote the frame");
+    assert_eq!(drawn.extent, [10, 15], "the full grid drew");
+    let frame = session.presented_frame();
+    assert_eq!(frame.len(), 600, "one hundred and fifty RGBA device pixels");
+    frame
+        .chunks_exact(4)
+        .map(|pixel| {
+            *pixel
+                .first()
+                .unwrap_or_else(|| unreachable!("an RGBA pixel"))
+        })
+        .collect()
+}
+
+/// The Soft tissue preset draws each route's own bytes over the
+/// padding-unreadable instance, PS3.3 C.11.2.1.2 LINEAR at the preset's own
+/// pair, centre 40 and width 400. The local route's preset branch draws
+/// through `display_index`, nearest with ties up, so stored 149, whose
+/// display value is ((149 - 39.5) / 399 + 0.5) * 255 = 197.4812, draws
+/// 197. The remote route draws the transferred samples through the Grey
+/// preset's 1024-wide ramp, `reference_ramp_index`: bin
+/// floor(197.4812 / 255 * 1024) = 793, 793 / 1023 * 255 = 197.669, which
+/// rounds to 198. The margin to the tie is 0.019, far above f32 error, so
+/// the two routes differ by one code at that stored value, and the claim is
+/// the measured divergence, never equality: this test pins the measured
+/// maximum byte difference and the measured count of differing values over
+/// all 150 stored values, measured by running this test.
+#[test]
+fn a_preset_window_draws_each_route_s_own_bytes_over_the_padding_unreadable_instance() {
+    let file = padding_unreadable_instance();
+    let preset = window_preset_from_token("soft_tissue")
+        .unwrap_or_else(|error| unreachable!("soft_tissue is a preset token: {error:?}"));
+    let request = FrameRequest {
+        window_preset: Some(preset),
+        ..FrameRequest::default()
+    };
+    let preview = preview_frame(&file, request)
+        .unwrap_or_else(|error| unreachable!("the preset drew: {error:?}"));
+    assert_eq!(
+        preview.auto,
+        AutoSource::None,
+        "a preset is not an automatic window"
+    );
+    assert_eq!(
+        preview.window_center.to_bits(),
+        40.0_f32.to_bits(),
+        "the preset's centre 40"
+    );
+    assert_eq!(
+        preview.window_width.to_bits(),
+        400.0_f32.to_bits(),
+        "the preset's width 400"
+    );
+    assert_eq!(preview.grey.len(), 150, "one byte per pixel");
+    assert_eq!(
+        preview.grey.first(),
+        Some(&102),
+        "stored 0 displays 102.2556, which rounds to 102 on both routes"
+    );
+    assert_eq!(
+        preview.grey.get(64),
+        Some(&143),
+        "stored 64 displays 143.1579, which rounds to 143 on both routes"
+    );
+    assert_eq!(
+        preview.grey.get(149),
+        Some(&197),
+        "stored 149 displays 197.4812 and display_index rounds it to 197"
+    );
+
+    let route = decoded_remote(&file);
+    let drawn = committed_preset_grey_bytes(route.samples());
+    assert_eq!(drawn.len(), 150, "one byte per pixel");
+    assert_eq!(
+        drawn.first(),
+        Some(&102),
+        "stored 0's ramp bin 410 gives 102.199, which rounds to 102"
+    );
+    assert_eq!(
+        drawn.get(64),
+        Some(&143),
+        "stored 64's ramp bin 574 gives 143.079, which rounds to 143"
+    );
+    assert_eq!(
+        drawn.get(149),
+        Some(&198),
+        "stored 149's ramp bin 793 gives 197.669, which rounds to 198"
+    );
+
+    let max = preview
+        .grey
+        .iter()
+        .zip(drawn.iter())
+        .map(|(local, remote)| u16::from(local.abs_diff(*remote)))
+        .max()
+        .unwrap_or(0);
+    let differing = preview
+        .grey
+        .iter()
+        .zip(drawn.iter())
+        .filter(|(local, remote)| local != remote)
+        .count();
+    // The measured divergence, D14: the largest gap between the two
+    // quantizers' bytes over all 150 stored values is one code, and 13 of
+    // the 150 values draw one code apart, stored 149 among them, 197 local
+    // against 198 remote. Measured by running this test and cross-checked
+    // value by value in f32.
+    assert_eq!(max, 1, "the measured maximum byte difference");
+    assert_eq!(differing, 13, "the measured count of differing values");
+}
+
+/// The decode record's `icc_kind` codes, restated in
+/// crates/ocelli-wasm/src/remote.rs as the `icc_kinds` constants, pinned
+/// code by code against the local classification's kind order,
+/// `read_profile`'s IccError match in the folder viewer's own src/colour.rs.
+/// The record is written on the decode side and the page names the kind from
+/// the code through the order the names are read in, so a code that drifts
+/// from that order names the wrong kind on the remote route, and a printer
+/// profile would be named device-link. Both tables are read from their
+/// sources, so a new kind on either side goes red here too, and the
+/// correspondence table spells each constant's kind name the way colour.rs
+/// writes it, which a mechanical case transform cannot, Lab PCS.
+#[test]
+fn the_icc_kind_codes_are_one_to_fifteen_in_the_local_classification_s_order() {
+    const KIND_NAMES: [(&str, &str); 15] = [
+        ("LOOKUP_TABLE", "lookup-table"),
+        ("PRINTER", "printer"),
+        ("DEVICE_LINK", "device-link"),
+        ("COLOUR_SPACE", "colour-space"),
+        ("ABSTRACT", "abstract"),
+        ("NAMED_COLOUR", "named-colour"),
+        ("UNSUPPORTED_CLASS", "unsupported-class"),
+        ("GREYSCALE", "greyscale"),
+        ("UNSUPPORTED_COLOUR_SPACE", "unsupported-colour-space"),
+        ("LAB_PCS", "Lab PCS"),
+        ("UNSUPPORTED_PCS", "unsupported-PCS"),
+        ("INCOMPLETE", "incomplete"),
+        ("UNSUPPORTED_CURVE", "unsupported-curve"),
+        ("MALFORMED", "malformed"),
+        ("OVERSIZED", "oversized"),
+    ];
+    let remote = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/ocelli-wasm/src/remote.rs"),
+    )
+    .unwrap_or_else(|error| unreachable!("remote.rs is readable: {error:?}"));
+    let from = remote
+        .find("mod icc_kinds {")
+        .unwrap_or_else(|| unreachable!("the icc_kinds module is in remote.rs"));
+    let to = remote[from..]
+        .find("\n}")
+        .map(|at| from + at)
+        .unwrap_or_else(|| unreachable!("the icc_kinds module closes"));
+    let mut codes: Vec<(&str, u32)> = Vec::new();
+    for line in remote[from..to].lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("pub const ") else {
+            continue;
+        };
+        let Some((name, value)) = rest.split_once(": u32 = ") else {
+            continue;
+        };
+        let code = value
+            .trim()
+            .trim_end_matches(';')
+            .parse::<u32>()
+            .unwrap_or_else(|error| unreachable!("an icc_kind code: {error}"));
+        codes.push((name.trim(), code));
+    }
+    assert_eq!(codes.len(), 15, "fifteen icc_kind constants");
+    for (index, (name, code)) in codes.iter().enumerate() {
+        let expected = u32::try_from(index).unwrap_or_else(|_| unreachable!("fifteen kinds")) + 1;
+        assert_eq!(
+            *code, expected,
+            "{name} carries the code its position in colour.rs's order names"
+        );
+        assert_eq!(
+            *name,
+            KIND_NAMES
+                .get(index)
+                .unwrap_or_else(|| unreachable!("fifteen kinds"))
+                .0,
+            "the constant at code {} is colour.rs's kind",
+            index + 1
+        );
+    }
+
+    let colour = include_str!("../src/colour.rs");
+    let from = colour
+        .find("let kind = match error {")
+        .unwrap_or_else(|| unreachable!("read_profile's kind match is in colour.rs"));
+    let to = colour
+        .find("(IccStatus::NotApplied(kind), None)")
+        .unwrap_or_else(|| unreachable!("read_profile's kind match closes"));
+    assert!(to > from, "read_profile's kind match is ordered");
+    let names: Vec<&str> = colour[from..to]
+        .lines()
+        .filter_map(|line| {
+            let at = line.find("=> \"")?;
+            let rest = &line[at + 4..];
+            let end = rest.find('"')?;
+            Some(&rest[..end])
+        })
+        .collect();
+    assert_eq!(names.len(), 15, "fifteen kinds in colour.rs's order");
+    for (index, name) in names.iter().enumerate() {
+        assert_eq!(
+            *name,
+            KIND_NAMES
+                .get(index)
+                .unwrap_or_else(|| unreachable!("fifteen kinds"))
+                .1,
+            "colour.rs's kind at position {}",
+            index + 1
+        );
+    }
 }

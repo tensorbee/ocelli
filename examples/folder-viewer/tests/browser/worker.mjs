@@ -974,15 +974,19 @@ async function main() {
     // request window the displaying cell holds, whether the cell chose an
     // override or a preset, the page applies it to the transferred samples
     // the way the local request sends its chosen override window or preset
-    // header, and the frame draws the local route's bytes, the ones
-    // tests/remote_route.rs proves equal on both routes through the
-    // C.11.2.1.2 LINEAR formula at centre 64 width 128: stored 0 sits on
-    // the lower bound and draws 0, stored 64 draws 128.503937, which
-    // rounds to 129, and stored 149 sits past the upper bound and draws
-    // 255. The instance declares Rows 15 and Columns 10, the same shape as
-    // remote_route.rs's padding_unreadable_instance, so stored s sits at
-    // column s % 10 of row floor(s / 10), and the read takes stored 0 at
-    // (0, 0), stored 64 at (4, 6) and stored 149 at (9, 14).
+    // header, and the bytes are each route's own: the local route quantises
+    // through display_index, nearest with ties up, and the remote route
+    // through its 1024-wide ramp, and at centre 64 width 128 the two
+    // happen to agree on these three points through the C.11.2.1.2 LINEAR
+    // formula: stored 0 sits on the lower bound and draws 0, stored 64
+    // draws 128.503937, which rounds to 129 under both quantizers, and
+    // stored 149 sits past the upper bound and draws 255. The agreement is
+    // a coincidence of these three points, never a route equality, which
+    // the preset case below and tests/remote_route.rs's preset twin
+    // measure. The instance declares Rows 15 and Columns 10, the same
+    // shape as remote_route.rs's padding_unreadable_instance, so stored s
+    // sits at column s % 10 of row floor(s / 10), and the read takes
+    // stored 0 at (0, 0), stored 64 at (4, 6) and stored 149 at (9, 14).
     await page.click("#remote-local");
     await state(page, IDLE);
     await page.locator("#remote-list button", { hasText: PAD_LIMIT }).click();
@@ -1009,25 +1013,28 @@ async function main() {
     assert.equal(await page.evaluate(() => remoteOwner?.publishedFacts?.windowSource), 2,
       "the accepted record still carries the refused own window");
     assert.deepEqual(await remoteGridPixels(page, 10, 15, [[0, 0], [4, 6], [9, 14]]),
-      [0, 129, 255], "the request window draws the local route's bytes");
+      [0, 129, 255], "the request window draws the bytes both routes' quantizers agree on here");
     await page.evaluate(() => { activeViewport().overrideWindow = null; });
-    console.log("AC36: with the cell's request window the transferred samples draw 0, 129, 255, the local route's bytes");
+    console.log("AC36: with the cell's request window the transferred samples draw 0, 129, 255, the bytes both routes' quantizers agree on at these three points");
 
     // With the request window a preset chose, the lead ruling after review
-    // pass 1: the remote route's request window follows the same rule the
-    // local request does, so a preset-chosen cell draws the instance the
-    // way the local route does. The cell's active preset resolves against
-    // the catalogue the decode stage published for this CT, and the frame
-    // draws at the preset's own pair, centre 40 and width 400 LINEAR, the
-    // pair the local request's preset header names. PS3.3 C.11.2.1.2
-    // LINEAR, y = ((x - (c - 0.5)) / (w - 1) + 0.5) * 255, gives the
-    // continuous display values 102.2556 at stored 0, 143.1579 at stored
-    // 64 and 197.4812 at stored 149. The grey byte then goes through the
-    // pinned renderer's 1024-wide ramp, ocelli-render's reference_ramp_index:
-    // bin = floor(display / 255 * 1024) / 1023 and the byte is
-    // round(bin * 255), so 410 gives 102.199 to 102, 574 gives 143.079 to
-    // 143 and 793 gives 197.669 to 198. The block clears the preset after,
-    // so no later display inherits it. Show local first, because the
+    // pass 2: the remote route's request window follows the same rule the
+    // local request does, and the bytes are each route's own. The cell's
+    // active preset resolves against the catalogue the decode stage
+    // published for this CT, and the frame draws at the preset's own pair,
+    // centre 40 and width 400 LINEAR, the pair the local request's preset
+    // header names. PS3.3 C.11.2.1.2 LINEAR, y = ((x - (c - 0.5)) / (w - 1)
+    // + 0.5) * 255, gives the continuous display values 102.2556 at stored
+    // 0, 143.1579 at stored 64 and 197.4812 at stored 149. The remote grey
+    // byte then goes through the pinned renderer's 1024-wide ramp,
+    // ocelli-render's reference_ramp_index: bin = floor(display / 255 *
+    // 1024) / 1023 and the byte is round(bin * 255), so 410 gives 102.199
+    // to 102, 574 gives 143.079 to 143 and 793 gives 197.669 to 198. The
+    // local route quantises through display_index instead, nearest with
+    // ties up, and at stored 149 draws 197 where this ramp draws 198, the
+    // one-code divergence tests/remote_route.rs's preset twin measures over
+    // every stored value. The block clears the preset after, so no later
+    // display inherits it. Show local first, because the
     // override case left its frame displayed and its owner active.
     await page.click("#remote-local");
     await state(page, IDLE);
@@ -1037,11 +1044,11 @@ async function main() {
     await page.click("#remote-display");
     await state(page, SHOWN);
     assert.deepEqual(await remoteGridPixels(page, 10, 15, [[0, 0], [4, 6], [9, 14]]),
-      [102, 143, 198], "the preset-chosen cell draws the preset's window, the local route's bytes");
+      [102, 143, 198], "the preset-chosen cell draws the preset's window, the remote route's ramp bytes");
     assert.equal(await page.evaluate(() => remoteOwner?.publishedFacts?.windowSource), 2,
       "the preset case's record still carries the refused own window");
     await page.evaluate(() => { activeViewport().activePreset = null; });
-    console.log("AC36: a preset-chosen cell draws the preset's window remotely, 102, 143, 198, the local route's bytes");
+    console.log("AC36: a preset-chosen cell draws the preset's window remotely, 102, 143, 198, the remote route's ramp bytes");
 
     // ---------------------------------------------------------------
     // F-202 AC25 and AC26, the real wasm traps. The trap modules are the
