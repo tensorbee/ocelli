@@ -42,12 +42,16 @@ import { loadPlaywright, stopByPid } from "./aspect.mjs";
 
 import http from "node:http";
 
-async function startSyntheticDicomweb({ origin, study, series, instances }) {
+async function startSyntheticDicomweb({ origin, origins, study, series, instances }) {
   const requests = [];
   const byUid = new Map();
   for (const instance of instances) {
     byUid.set(instance.uid, instance);
   }
+  // One upstream may serve several page origins: the F-202 trap suites run
+  // an unarmed and an armed viewer beside one relay each, and the CORS
+  // answer must name the requesting origin, never a foreign one.
+  const allowed = origins ?? [origin];
 
   const server = http.createServer((req, res) => {
     const path = req.url ?? "/";
@@ -55,7 +59,9 @@ async function startSyntheticDicomweb({ origin, study, series, instances }) {
     requests.push({ method: req.method ?? "GET", path, accept });
 
     const setCors = () => {
-      res.setHeader("Access-Control-Allow-Origin", origin);
+      const requestOrigin = req.headers.origin;
+      res.setHeader("Access-Control-Allow-Origin",
+        requestOrigin && allowed.includes(requestOrigin) ? requestOrigin : allowed[0]);
     };
 
     if (req.method === "OPTIONS") {
@@ -155,7 +161,18 @@ async function startSyntheticDicomweb({ origin, study, series, instances }) {
   const port = typeof address === "object" && address !== null ? address.port : 0;
   const url = `http://127.0.0.1:${port}/dicom-web`;
 
+  // The close destroys the live sockets first: the browser pages' keep-alive
+  // connections to this upstream would otherwise make Server.close wait
+  // forever. The suites' node-side fetches go to the viewer origins, never
+  // here.
+  const sockets = new Set();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+
   async function close() {
+    for (const socket of sockets) socket.destroy();
     await new Promise((resolve, reject) => {
       server.close((error) => {
         if (error !== undefined && error !== null) {

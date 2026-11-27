@@ -1816,7 +1816,7 @@ AC8 and is exercised before and after settlement.
 | AC33 | Every frame step that changes the shown frame produces a facts record, including a resident hit (D5). On AC32's instance the case shows frame 0, steps to frame 1, and steps back to 0. The return answers from the cache with no second decode request for frame 0, the decode worker's kept per-frame facts are published as the stored record, the page's settle batch carries frame 0's own window 40 and 400 before the publish, and the drawn byte at AC32's position is 87. An implementation that published the resident hit without a record would leave frame 1's window 2000 and 400 applied, under which frame 0's modality -24 is at or below the lower edge and draws 0 | Browser `worker.mjs` stepping 0, 1, 0 over the AC32 instance, reading the decode counter, the published record and the canvas byte, plus a Rust fixture asserting `decode_staged` writes each frame's own window into its record, which is what the kept table stores | A resident path that publishes with no record and so keeps the previous frame's window, drawing 0 instead of 87, a kept table keyed on anything but the frame index of the staged instance, or a second decode of frame 0 | Implementation, then integrated browser |
 | AC34 | The remote canvas is visible whatever the local layout did (D7, D6). The remote canvas lives in its own wrapper element, a direct child of `.cell`, a sibling of `.frame` and `.tiles`, opaque and stacked above `.frame`, `.tiles`, `.fault` and `.cell-empty`, so each of these three cases leaves it with a non-zero visible bounding box: tile mode, an empty local cell with no local frame loaded, and the local route after a fault. The case arms each in turn over a drawn remote frame and asserts `getBoundingClientRect()` has width above 0 and height above 0 and the element visible in all three | Browser `worker.mjs` measuring the wrapper's box in the three cases, plus the canvas byte read each time | A canvas placed inside `.stage`, which the local layout hides in tile mode, for an empty cell or on a fault, and so hides the remote frame with it, a wrapper the local route's writes can remove or paint under, or a wrapper beneath `.fault` or `.cell-empty` | Integrated browser |
 | AC35 | The one-to-one seam holds (D10). On a local image with F-204's one-to-one mode held, displaying the remote frame in that cell drops the mode: the activation function `showRemoteFrame(vp)` calls `fitView(vp)` (`page.html:3865`), so the record reads fit with the fit percent label and no `Zoom 1:1` is displayed over the remote canvas. The one-to-one control and its `\` key refuse with the sentence "1:1 is not available on the remote frame." written to `#remote-state` (`:753`), whose panel `section#remote` (`:751`) is forced visible while `vp.remoteDisplayed` is true, and never to the corner line, which the early returns leave unwritten. "Show local" releases: the wrapper is hidden, the field cleared, `layoutViewport(vp)` runs and the painters repaint, and the local series is shown as it was, its selection and images untouched and no re-open issued. After release the `\` key enters the mode again | Browser `worker.mjs`: hold the mode on the local image, display the remote frame, assert the corner carries no `Zoom 1:1` and the label is the fit percent, press `\` and assert the refusal on `#remote-state` with the panel visible and nothing written to the corners, release with "Show local", assert the local image at fit with the fit label and the layout applied, and press `\` again and assert the mode enters. The series structures are compared before and after the release | A held `Zoom 1:1` after display, a refusal reason written to the hidden corner, a release without the `layoutViewport` call, the key refused after release, or a release that re-opens the local series | Integrated browser |
-| AC36 | The page half of the `window_source` 2 ruling. On the padding-unreadable instance the remote route's samples transfer with the record carrying `window_source` 2 (the record half is AC28's cross-route work), and both worker validations admit the code first: `decode-worker.js:561` accepts `windowSource` 2 and `render-worker.js:1110` accepts it in its facts check. With a series or request window the page applies it to the transferred samples the way the local route allows and the frame draws the local route's bytes. Without one the page refuses with the code `window`, the local route's name for it, and the panel shows `The remote frame was refused: window.`, or today's `The remote frame could not be decoded. Code window.` if the browser slice keeps the existing status line | Browser `worker.mjs` over the padding-unreadable instance twice, once with a request window reading the drawn bytes and once with none reading the refusal sentence and code, plus the two worker validation tests asserting the code is admitted. The browser slice builds the status line `The remote frame was refused: window.`, or asserts today's sentence `The remote frame could not be decoded. Code window.` in its place, so the assertion matches what the page writes | A page that still refuses a `window_source` 2 record as `attribute`, so a series window can never draw an unreadable-padding instance on the remote route while the local route draws it, or a refusal named anything but `window` | Integrated browser |
+| AC36 | The page half of the `window_source` 2 ruling. On the padding-unreadable instance the remote route's samples transfer with the record carrying `window_source` 2 (the record half is AC28's cross-route work), and both worker validations admit the code first: `decode-worker.js:561` accepts `windowSource` 2 and `render-worker.js:1110` accepts it in its facts check. With a series or request window the page applies it to the transferred samples the way the local route allows and the frame draws at the same window as the local route, through the remote route's own quantizer, the measured divergence of the lead ruling after the browser slice's review pass 2. Without one the page refuses with the code `window`, the local route's name for it, and the panel shows `The remote frame was refused: window.`, or today's `The remote frame could not be decoded. Code window.` if the browser slice keeps the existing status line | Browser `worker.mjs` over the padding-unreadable instance twice, once with a request window reading the drawn bytes and once with none reading the refusal sentence and code, plus the two worker validation tests asserting the code is admitted. The browser slice builds the status line `The remote frame was refused: window.`, or asserts today's sentence `The remote frame could not be decoded. Code window.` in its place, so the assertion matches what the page writes | A page that still refuses a `window_source` 2 record as `attribute`, so a series window can never draw an unreadable-padding instance on the remote route while the local route draws it, or a refusal named anything but `window` | Integrated browser |
 
 Rows AC1, AC2, AC15, AC18, AC19, AC20, AC21, AC22 and AC32 name their
 fixtures as written first. The fixture values are derived from section 18.2's
@@ -3362,3 +3362,47 @@ completion: the remote route passes the instance's padding to the automatic
 window exactly as the local route does, with a hand-computed fixture citing
 C.7.5.1.1.2 and a cross-route case asserting equal windows for one padded
 instance.
+
+## Lead rulings after the browser slice's review pass 1, 2026-11-27
+
+- **S1, the remote request window.** The remote route's request window is
+  chosen by the same rule the local route's request uses, so an active
+  preset is a request window on both routes, and a preset-chosen cell draws
+  a padding-unreadable instance remotely exactly as it draws it locally.
+  The page computes the choice once, in one function both routes call, not
+  in a second copy of the local rule. Series window pooling stays
+  local-only, as this plan already states, so AC36's "series or request
+  window" is satisfied on the remote route by the request window alone,
+  and the More row says so.
+- **S2, the kind table.** The page keeps its own table of the 15 ICC kind
+  names, because the page cannot import Rust, and a test pins all 15
+  entries in order against the Rust table in
+  `crates/ocelli-pixel/src/colour.rs`, read from that source file, so a
+  drift in any entry goes red.
+
+## Lead rulings after the browser slice's review pass 2, 2026-11-27
+
+- **D1, the two quantizers, correcting the pass 1 ruling.** The pass 1
+  ruling said a preset-chosen cell draws a padding-unreadable instance
+  remotely "exactly as it draws it locally". That overstated what the two
+  routes can do. The remote route draws through `ocelli-render`, whose
+  linear grey preset quantizes through the reference's 1024-wide ramp
+  (`reference_ramp_index`, `crates/ocelli-render/src/colour.rs`), so the
+  remote frame follows cornerstone3D 5.8.2. The local preview route
+  quantizes through `display_index`, nearest with ties up. The two differ
+  by one code at some values, which `tests/remote_route.rs` already names.
+  Decision D14 applies: the claim is the measured divergence, never
+  equality. So the request window is still chosen by one rule on both
+  routes, and the bytes are each route's own: the browser case asserts the
+  remote ramp's bytes and says they are the remote route's, and a Rust twin
+  in `tests/remote_route.rs` runs the local `preview_frame` with the preset
+  over every stored value of `padding_unreadable_instance` and the remote
+  route over the same transferred samples, and asserts the measured
+  maximum difference and the count of differing values, both measured by
+  the implementer and written into the test and the More row. The override
+  case's claim is corrected the same way where its points agree only by
+  coincidence. Unifying the two quantizers is not this story's scope.
+- **S1, the kind codes.** A Rust test pins every code in
+  `crates/ocelli-wasm/src/remote.rs` `icc_kinds`, 1 to 15 in order,
+  against the kind order in `examples/folder-viewer/src/colour.rs`, so a
+  swapped pair goes red.

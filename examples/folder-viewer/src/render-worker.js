@@ -22,7 +22,7 @@
  * correlatable reply.
  *
  *   stage    { kind, id, canvas?, width?, height?, dpr?, port?,
- *              probeAdapter?, decode? }
+ *              probeAdapter?, decode?, testTrap? }
  *   commands { kind, id, generation, intent, buffer,
  *              interpolation?, interpolationGeneration? }
  *   show     { kind, id, generation, frame }
@@ -233,8 +233,14 @@
  *                                          hit. `intent` is the
  *                                          publication intent token the
  *                                          page echoes on settle.
- *   trap   { kind, code }                  a wasm trap, permanently
- *                                          poisoned
+ *   trap   { kind, code, recorded? }       a wasm trap, permanently
+ *                                          poisoned. `recorded` carries the
+ *                                          panic record's own location line
+ *                                          and is present only when a
+ *                                          record was read and the served
+ *                                          glue exports
+ *                                          panic_probe_trigger, the
+ *                                          test-only probe build
  *
  * Only the render worker's `facts` relay authorizes paint: the page settles
  * from it, and the worker publishes only on that settle. The decode
@@ -296,7 +302,13 @@
  * further export call, posts the plain numeric trap code, and poisons this
  * worker permanently: every later message, page or port, is answered with
  * the same trap and no export call. No release runs after a trap. Recovery
- * is owner respawn.
+ * is owner respawn. Under arming only, when the served glue exports
+ * `panic_probe_trigger` and a record was read, the reply that reports the
+ * trap also carries the record's location line as `recorded`, so a reader
+ * can tell a read record from the fallback reply, which posts the same code
+ * with nothing read. Every later answer posts the plain code alone.
+ * Production glue never exports the probe, so the production reply keeps
+ * the plain shape.
  *
  * ## The event ring
  *
@@ -380,7 +392,8 @@ const { EVENT_HEADER_BYTES, EVENT_RING_DROPPED_OFFSET } = generatedModule;
 
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
-  stage: ["kind", "id", "canvas", "width", "height", "dpr", "port", "probeAdapter", "decode", "sourceKind", "mask"],
+  stage: ["kind", "id", "canvas", "width", "height", "dpr", "port", "probeAdapter", "decode", "sourceKind", "testTrap",
+    "mask"],
   // F-247. `mask` is the optional flag-only form of the presentation-mask
   // accept, independent of the `interpolation` pair: a batch may carry
   // either, both or neither. A mask-only batch carries an empty command
@@ -593,7 +606,17 @@ function takeTrap() {
   stackSeries = null;
   stackFrames = 0;
   disarmRingTimer();
-  post({ kind: "trap", code: lastTrapCode });
+  // Under arming only, the reply carries what only a read record holds:
+  // the record's own location line. The probe build's glue exports
+  // panic_probe_trigger and production glue never does, so the production
+  // reply keeps its documented shape, and the AC25 and AC26 browser cases
+  // can tell a record the worker read from the fallback reply, which posts
+  // the same code with nothing read.
+  const reply = { kind: "trap", code: lastTrapCode };
+  if (record !== null && glue !== null && Object.hasOwn(glue, "panic_probe_trigger")) {
+    reply.recorded = record.location;
+  }
+  post(reply);
 }
 
 /**
@@ -1110,6 +1133,9 @@ function validateRequest(data) {
     if (data.probeAdapter !== undefined && typeof data.probeAdapter !== "boolean") {
       throw invalid("InvalidValue", "stage probeAdapter is not a boolean");
     }
+    if (data.testTrap !== undefined && typeof data.testTrap !== "boolean") {
+      throw invalid("InvalidValue", "stage testTrap is not a boolean");
+    }
     if (data.sourceKind !== undefined && data.sourceKind !== 0 && data.sourceKind !== 1) {
       throw invalid("InvalidValue", "stage source kind is not a native disposition");
     }
@@ -1132,6 +1158,7 @@ function validateRequest(data) {
     request.dpr = data.dpr;
     request.port = data.port;
     request.probeAdapter = data.probeAdapter;
+    request.testTrap = data.testTrap;
     if (data.decode !== undefined) {
       request.decode = u32IndexOf(data.decode, "stage decode generation");
     }
@@ -1234,7 +1261,10 @@ function validateFacts(facts) {
     !Number.isFinite(facts.windowWidth) ||
     (facts.windowFn !== 0 && facts.windowFn !== 1 && facts.windowFn !== 2) ||
     (facts.invert !== 0 && facts.invert !== 1) ||
-    (facts.windowSource !== 0 && facts.windowSource !== 1) ||
+    // 2 is the image's own window refused, the local route's window refusal
+    // with the no-window disposition. The page applies a request window to
+    // the transferred samples, so the code is admitted here.
+    (facts.windowSource !== 0 && facts.windowSource !== 1 && facts.windowSource !== 2) ||
     !Number.isSafeInteger(facts.windowIndex) ||
     facts.windowIndex < 0 ||
     facts.windowIndex > U32_MAX ||
@@ -1465,7 +1495,13 @@ async function runStage(request) {
     // not export panic_probe_trigger, the panic-probe build does, and the
     // call happens after the bind succeeds, on the instance that now owns
     // the canvas. A trap here poisons the worker before any ok reply.
-    if (Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
+    // The page's one-shot arming flag states its decision on the armed
+    // page: the flag's first use sends true, and after it is consumed every
+    // later spawn sends false, which is what lets the respawned pair bind
+    // and display. Every production and shimmed message omits the field,
+    // which keeps the export-presence arming the S48 suites shim.
+    if (request.testTrap !== false &&
+      Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
       guarded("panic_probe_trigger")();
     }
   }

@@ -1164,6 +1164,15 @@
 </div>
 <script>
 const SVGNS = "http://www.w3.org/2000/svg";
+// The test-only arming flags of AC25 and AC26. The serving process injects
+// the bootstrap line under OCELLI_TEST_ARMING only, so without it nothing
+// here runs and the query flags are inert on every code path whatever the
+// query string carries. Each flag is consumed the first time it is used.
+const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render"];
+if (window.__ocelliTestArming === true) {
+  const asked = new URLSearchParams(window.location.search);
+  window.__ocelliTestFlags = REMOTE_TEST_FLAG_NAMES.filter((name) => asked.has(name));
+}
 const FRAME_LIST_CAP = 65536;
 // The most source lines one /link body may carry. The process's own bound
 // is pinned against this value by the preview tests, so the two stay one
@@ -2328,6 +2337,21 @@ function remoteState(text) {
   document.getElementById("remote-state").textContent = text;
 }
 
+// Consumes one one-shot arming flag into the stage message's trap field, or
+// returns undefined when the page is not armed. The armed page always states
+// its decision: the flag's first use arms the spawn's trap point, and after
+// it is consumed every later stage disarms, which is what lets the respawned
+// pair run the same served trap module without trapping. The unarmed page
+// omits the field, so the served message is byte-identical to today.
+function remoteTestTrapArm(name) {
+  if (window.__ocelliTestArming !== true) return undefined;
+  const flags = Array.isArray(window.__ocelliTestFlags) ? window.__ocelliTestFlags : [];
+  const at = flags.indexOf(name);
+  if (at < 0) return false;
+  flags.splice(at, 1);
+  return true;
+}
+
 function remoteError(error) {
   if (error && error.code === "Aborted") return;
   if (!remoteProvider) {
@@ -2794,6 +2818,9 @@ async function remoteDisplay(target) {
       series: identity.seriesUid,
       instance: identity.instanceUid
     };
+    // The test-only trap arm of AC25, stated only on the armed page.
+    const trapArm = remoteTestTrapArm("ocelli-test-trap-decode");
+    if (trapArm !== undefined) message.testTrap = trapArm;
     const transfer = [body];
     if (first) {
       message.port = pair.channel.port1;
@@ -2933,6 +2960,11 @@ function remoteStageRender(pair, owner) {
   // toolbar.
   const message = { kind: "stage", id, decode: owner.decodeGeneration, sourceKind: owner.sourceKind,
     mask: showPresentationMask ? 1 : 0 };
+  // The test-only trap arm of AC26, stated only on the armed page. The
+  // render worker's arming point runs on the canvas-carrying stage, which
+  // is this spawn's first activating stage, where the flag is consumed.
+  const trapArm = remoteTestTrapArm("ocelli-test-trap-render");
+  if (trapArm !== undefined) message.testTrap = trapArm;
   let transfer = [];
   if (!pair.renderBound) {
     pair.renderBound = true;
@@ -3142,11 +3174,26 @@ function remoteFactsRelay(pair, reply) {
     || !Number.isInteger(facts.windowFn) || facts.windowFn < 0 || facts.windowFn > 2
     // Native RGB may carry the zero-width "no window applied" disposition.
     // Mono still requires its usable window, and RGB never creates one.
-    || (facts.kind === 0 && !remoteWindowFromFacts(facts))) {
+    || (facts.kind === 0 && facts.windowSource !== 2 && !remoteWindowFromFacts(facts))) {
     remoteFailOwner(owner, pair, "The remote frame facts are unusable.");
     return;
   }
   owner.facts = facts;
+  // AC36, the page half of the window_source 2 ruling. The record carries
+  // the no-window disposition, centre 0 and width 0, so only the image's
+  // own window was refused and the samples transferred. The page applies
+  // the request window the displaying cell holds, the way the local request
+  // sends its chosen override window or preset header, and without one
+  // refuses with the local route's own code for it, named in today's decode
+  // refusal sentence, which this slice keeps.
+  if (facts.kind === 0 && facts.windowSource === 2) {
+    const requested = remoteRequestWindow(owner);
+    if (!requested) {
+      remoteFailOwner(owner, pair, "The remote frame could not be decoded. Code window.");
+      return;
+    }
+    owner.remoteWindow = requested;
+  }
   // F-247. The frame's own presentation notice, from the facts' plain
   // token, onto the remote cell's corner.
   paintOverlays(owner.vp);
@@ -3580,6 +3627,45 @@ function remoteWindowFromFacts(facts) {
   return { center, width, fn: functions[facts.windowFn] };
 }
 
+// The request window choice both routes share, the lead ruling after the
+// browser slice's review pass 1: the cell's own chosen override first,
+// then its active preset, else null. The local request sends the preset as
+// its X-Ocelli-Window-Preset header, and the remote route resolves the
+// same token against the remote catalogue's rows, so a preset-chosen cell
+// applies the same window on both routes. Each route quantizes through its
+// own path, and the measured difference is the lead ruling after review
+// pass 2. The file index and the series window
+// stay local-route dispositions, which no remote request sends, so they
+// are not part of this choice.
+function requestWindowChoice(view) {
+  if (!view) return null;
+  if (view.overrideWindow) return { override: view.overrideWindow };
+  if (view.activePreset) return { preset: view.activePreset };
+  return null;
+}
+
+// AC36's request window. The choice is the one function both routes call,
+// the lead ruling after the browser slice's review pass 1: the displaying
+// cell's own chosen window, the pair requestGrey sends as its chosen
+// override or its preset header, read once for a record whose own window
+// was refused and never written. The preset token resolves against the
+// remote catalogue's rows, which name the same tokens the local presets
+// do. The local function token lowercases into the remote window's three
+// names, and an unusable pair or a preset the catalogue does not offer
+// refuses, so no guessed window draws.
+function remoteRequestWindow(owner) {
+  const choice = requestWindowChoice(owner && owner.vp);
+  if (!choice) return null;
+  if (choice.override) {
+    const chosen = choice.override;
+    return remoteNormalizeWindow(chosen.center, chosen.width,
+      typeof chosen.fn === "string" ? chosen.fn.toLowerCase() : "");
+  }
+  const row = remoteCatalogue(owner).find((item) => item.id === choice.preset);
+  if (!row) return null;
+  return remoteNormalizeWindow(row.center, row.width, row.function);
+}
+
 // Desired camera belongs to this source. Fit's angle is separate from the
 // final angle so replay never silently refits a subsequently rotated view.
 function remoteReplayView(pair, owner, windowOverride, gesture, presetOverride, maskOverride) {
@@ -3624,9 +3710,11 @@ function remoteInitialPresentation(pair, owner) {
   owner.remoteInvert = owner.facts.invert === 1;
   // F-247, review pass 2 D1. The first replay of every remote frame always
   // carries the page's own flag, so the worker's record matches the toggle
-  // whatever press history the pair has.
-  remoteReplayView(pair, owner, remoteWindowFromFacts(owner.facts), undefined, undefined,
-    showPresentationMask ? 1 : 0);
+  // whatever press history the pair has. A refused record window
+  // (window_source 2) leaves the override unset, so the replay falls to the
+  // request window the facts relay applied to the owner.
+  remoteReplayView(pair, owner, remoteWindowFromFacts(owner.facts) ?? undefined, undefined,
+    undefined, showPresentationMask ? 1 : 0);
 }
 
 function remoteViewReady(vp, owner, pair) {
@@ -4094,9 +4182,10 @@ function showRemoteFrame(vp) {
   remoteSyncViewportChrome(vp);
   if (owner.sourceKind === 1) syncSignalControls();
   if (owner.sourceKind === 1) remoteLayoutWaveform(vp);
-  remoteState(owner.sourceKind === 1
+  remoteState((owner.sourceKind === 1
     ? "Showing the remote waveform. ECG controls change this remote view. Show local returns the local source."
-    : "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.");
+    : "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.")
+    + remoteIccNotice(owner));
   paintOverlays(vp);
   paintEdges(vp);
   clearLine(vp);
@@ -5208,6 +5297,29 @@ function showTip(node) {
 function iccWarning(info) {
   if (!info || !info.colour || !info.icc || info.icc_applied) return "";
   return "This image's " + (info.icc_kind || "unsupported") + " ICC profile was not applied.";
+}
+
+// The remote record's icc_kind names, numbered in the folder viewer's
+// read_profile order, the same classification the decode side restates in
+// its record writer. A column outside the table reads as undefined and the
+// local sentence's own fallback names it unsupported.
+function remoteIccKindName(kind) {
+  return ["", "lookup-table", "printer", "device-link", "colour-space",
+    "abstract", "named-colour", "unsupported-class", "greyscale",
+    "unsupported-colour-space", "Lab PCS", "unsupported-PCS", "incomplete",
+    "unsupported-curve", "malformed", "oversized"][kind];
+}
+
+// D-30 on the remote route. The record's icc 2 names a profile present and
+// not applied, and the panel appends the local route's own sentence for the
+// same kind, iccWarning, keyed by the record's icc_kind column. An applied
+// or absent profile appends nothing.
+function remoteIccNotice(owner) {
+  const facts = owner && owner.facts;
+  if (!facts || facts.kind !== 1 || facts.icc !== 2) return "";
+  const warning = iccWarning({ colour: true, icc: facts.icc, icc_applied: false,
+    icc_kind: remoteIccKindName(facts.iccKind) });
+  return warning ? " " + warning : "";
 }
 
 function showSentence() {
@@ -7271,7 +7383,12 @@ async function requestGrey(image, options) {
   const view = (options && options.view) || PLAIN_VIEW;
   const signal = options && options.signal;
   const window = windowView(image, view);
-  const chosen = window === view && options && options.window ? options.window : window.overrideWindow;
+  // The request window choice is the one function both routes call, the
+  // lead ruling after the browser slice's review pass 1. The trial window
+  // the caller hands in still wins over the cell's own choice, as before.
+  const choice = requestWindowChoice(window);
+  const chosen = window === view && options && options.window ? options.window
+    : choice && choice.override ? choice.override : null;
   const headers = { "X-Ocelli-Frame": String(image.frame) };
   if (window.invert) headers["X-Ocelli-Invert"] = "1";
   // F-247. Absence or `1` draws the mask, `0` hides it.
@@ -7280,8 +7397,8 @@ async function requestGrey(image, options) {
     headers["X-Ocelli-Window-Center"] = String(chosen.center);
     headers["X-Ocelli-Window-Width"] = String(chosen.width);
     headers["X-Ocelli-Window-Function"] = chosen.fn;
-  } else if (window.activePreset) {
-    headers["X-Ocelli-Window-Preset"] = window.activePreset;
+  } else if (choice && choice.preset) {
+    headers["X-Ocelli-Window-Preset"] = choice.preset;
   } else {
     // Index 0 is the file window with no header, which a file storing no
     // window also takes.

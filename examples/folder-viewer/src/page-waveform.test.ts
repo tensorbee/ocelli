@@ -862,7 +862,7 @@ describe("committed local waveform through remote waveform activation", () => {
       document:{getElementById:(id:string)=>id === "remote" ? {hidden:false} : null},syncControls:vi.fn(),commitLabels:vi.fn(),
       activeViewport:()=>h.vp,seriesOf:()=>({key:"waveform",images:[h.a]}),positions:new Map(),
       remoteOwns:(vp:{remoteDisplayed?:boolean})=>Boolean(vp.remoteDisplayed)});
-    installActual(h,"remotePrepareActivation","showRemoteFrame","remoteLayoutWaveform","remoteRelease","syncStage","showIndex");
+    installActual(h,"remotePrepareActivation","showRemoteFrame","remoteIccNotice","remoteIccKindName","iccWarning","remoteLayoutWaveform","remoteRelease","syncStage","showIndex");
     h.call("showRemoteFrame",h.vp);
     expect(h.vp.remoteDisplayed).toBe(true); expect(h.vp.signal).toBe(local);
     expect(local.record).toBe(record); expect(local.view).toBe(view);

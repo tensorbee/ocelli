@@ -550,6 +550,31 @@ describe("the decode worker's staged decode path", () => {
     expect(typeof facts.series).toBe("bigint");
   });
 
+  it("admits the refused automatic window source and relays its no-window disposition", async () => {
+    // AC36. window_source 2 is the image's own window refused, the local
+    // route's window refusal with the no-window disposition: centre 0,
+    // width 0, window_fn LINEAR and the automatic index. The samples still
+    // transfer, so the page can apply a request window to them, and the
+    // parse admits the code and relays the record's fields whole.
+    const fixture = makeGlue({
+      factsRecord: factsRecordBytes({
+        windowSource: 2,
+        windowCenter: 0,
+        windowWidth: 0,
+        windowIndex: 0xffff_ffff,
+      }),
+    });
+    const { realm } = await bootStaged(fixture);
+    send(realm, { kind: "decode", generation: 1, id: 2, frame: 0, ...DECODE_IDENTITY });
+    const reply = await waitReply(2, "facts");
+    expect(reply.facts).toMatchObject({
+      windowSource: 2,
+      windowCenter: 0,
+      windowWidth: 0,
+      windowIndex: 0xffff_ffff,
+    });
+  });
+
   it("maps the presentation notice code to the plain facts token, F-247", async () => {
     // Code 1 is the absent shutter display value, C.7.6.11's undefined
     // case, and the facts object carries it as the plain token string.
@@ -784,7 +809,9 @@ describe("the decode worker's refusals", () => {
       { windowCenter: NaN },
       { windowFn: 5 },
       { invert: 2 },
-      { windowSource: 2 },
+      // window_source 2 is admitted since AC36, so the first refused source
+      // is 3.
+      { windowSource: 3 },
       { icc: 3 },
       { icc: 2, iccKind: 0 },
       { icc: 0, iccKind: 9 },
@@ -909,9 +936,12 @@ describe("the decode worker's trap path", () => {
     await waitReply(2, "facts");
     const callsBeforeArm = fixture.calls.length;
     // A replacement stage runs the armed trigger after its stage_body, on
-    // the instance that now holds the new body.
+    // the instance that now holds the new body. The reply names the
+    // location the worker read out of the record, evidence only a parsed
+    // record carries, so a reply from a worker that never read the record
+    // cannot pass.
     send(realm, stageMessage({ id: 3 }));
-    expect(await waitTrap(1)).toEqual({ kind: "trap", code: 1 });
+    expect(await waitTrap(1)).toEqual({ kind: "trap", code: 1, recorded: "probe.rs:7:5" });
     expect(fixture.calls.slice(callsBeforeArm)).toEqual([
       "release_body",
       `alloc:${BODY_BYTES}`,
@@ -930,6 +960,30 @@ describe("the decode worker's trap path", () => {
     send(realm, stageMessage({ id: 2 }));
     expect(await waitReply(2, "status")).toMatchObject({ ok: true });
     expect(fixture.calls.some((call) => call === "panic_probe_trigger")).toBe(false);
+  });
+
+  it("skips the arming point when the page's consumed flag disarms the stage", async () => {
+    // The page's one-shot arming flag is consumed by the first stage, so
+    // every later stage of the respawned pair states testTrap false. The
+    // served module still exports the probe, and the disarmed stage calls
+    // none of it, which is what lets the recovery display show.
+    const fixture = makeGlue({ withProbeTrigger: true, probeTraps: true });
+    const { realm } = await bootStaged(fixture);
+    const callsAfterBoot = fixture.calls.length;
+    send(realm, stageMessage({ id: 2, testTrap: false }));
+    expect(await waitReply(2, "status")).toMatchObject({ ok: true });
+    expect(fixture.calls.slice(callsAfterBoot).some((call) => call === "panic_probe_trigger")).toBe(false);
+    // An armed stage on the same probe build still traps after stage_body.
+    send(realm, stageMessage({ id: 3, testTrap: true }));
+    expect(await waitTrap(1)).toEqual({ kind: "trap", code: 1 });
+  });
+
+  it("refuses a stage testTrap that is not a boolean", async () => {
+    const fixture = makeGlue({ withProbeTrigger: true });
+    const realm = await boot(fixture.glue);
+    send(realm, stageMessage({ id: 1, testTrap: "yes" }));
+    expect(await waitRefusal("InvalidValue", 1)).toMatchObject({ id: 1 });
+    expect(fixture.calls).toEqual([]);
   });
 });
 

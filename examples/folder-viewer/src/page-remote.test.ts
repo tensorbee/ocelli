@@ -29,10 +29,10 @@ const FACTS = {
 
 // The lifecycle functions plus the painters showRemoteFrame and
 // remoteRelease reach for, all extracted as the page's actual source.
-const LIFECYCLE = ["remoteWaveformView", "remoteLayoutWaveform", "remoteSendWaveformResize", "remoteCanvasFault", "remoteWaveformRefusalCode", "remoteWaveformInput", "remoteWaveformPoint", "remoteClearWaveformPoints", "remoteClearWaveformInput", "remoteQueueWaveform", "remoteWaveformResult", "remoteWaveformText", "remoteWaveformScale", "remoteWaveformWheel", "remoteWaveformReadout", "remoteWaveformDown", "remoteWaveformMove", "remoteWaveformUp","pixelDelta","remoteWaveformKeys", "remoteWaveformMetadata", "remoteWaveformRelay", "remoteWaveformRefused", "remoteSendWaveformView","positionRemotePanel", "remoteOwns", "remoteLocalAction", "remotePrepareActivation", "remoteSyncViewportChrome", "remoteDeferred", "remoteNextRpcId", "remoteSyncActions",
+const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWaveform", "remoteSendWaveformResize", "remoteCanvasFault", "remoteWaveformRefusalCode", "remoteWaveformInput", "remoteWaveformPoint", "remoteClearWaveformPoints", "remoteClearWaveformInput", "remoteQueueWaveform", "remoteWaveformResult", "remoteWaveformText", "remoteWaveformScale", "remoteWaveformWheel", "remoteWaveformReadout", "remoteWaveformDown", "remoteWaveformMove", "remoteWaveformUp","pixelDelta","remoteWaveformKeys", "remoteWaveformMetadata", "remoteWaveformRelay", "remoteWaveformRefused", "remoteSendWaveformView","positionRemotePanel", "remoteOwns", "remoteLocalAction", "remotePrepareActivation", "remoteSyncViewportChrome", "remoteDeferred", "remoteNextRpcId", "remoteSyncActions",
   "remotePairEnsure", "remotePost", "remotePairWire", "remoteStillOwner", "remoteFailOwner", "remoteDisplay",
   "remoteParsePresets", "remoteCatalogue", "remoteSyncPresets", "remoteChoosePreset", "remoteNormalizeWindow", "remoteWindowCandidate", "chooseRow", "typingTarget", "oneToOneView", "togglePlay", "remoteStageReply", "remoteStageRender", "remoteRenderStageReply", "remoteSelectFrame", "remoteStepFrame", "remoteScheduleBatch", "remoteFrameCurrent", "remoteRecoverIntent", "remoteShowFrame", "remoteShowReply",
-  "remoteDecodeRefusal", "remoteFactsRelay", "remoteWindowFromFacts", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
+  "remoteDecodeRefusal", "remoteFactsRelay", "remoteWindowFromFacts", "requestWindowChoice", "remoteRequestWindow", "remoteIccNotice", "remoteIccKindName", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
   "remoteEndGesture", "remoteLostPointerCapture", "remoteVisibilityChanged", "remotePointerCurrent", "remotePointerPoint", "remoteZoomAt", "remotePointerDown", "remotePointerMove", "onPointerDown", "onPointerMove", "onPointerUp", "pointerMode", "setTool", "viewportAt", "pointReadout",
   "remoteNextChoice", "remoteQueueBatch", "remoteQueueMaskFlag", "remoteFlushBatch", "remoteSettle", "remoteSettleReply", "showRemoteFrame", "fitView", "resetView", "zoomCentre",
   "remoteReleaseDecodeAt", "remoteReleaseDecode", "remoteReleaseRenderAt", "remoteReleaseRender",
@@ -435,6 +435,25 @@ async function published(overrides: Record<string, unknown> = {}) {
   expect(vp.remoteDisplayed).toBe(true);
   return { h, vp, provider, pair, showId, settleId, oddId };
 }
+
+describe("the one-shot test arming flags", () => {
+  it("arms once, then disarms every later stage, and stays absent on an unarmed page", () => {
+    const armed = page(["remoteTestTrapArm"], {
+      window: { devicePixelRatio: 1, innerHeight: 800,
+        __ocelliTestArming: true, __ocelliTestFlags: ["ocelli-test-trap-decode", "ocelli-test-trap-render"] },
+    });
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-decode")).toBe(true);
+    // The flag is consumed: the next stage of the same page disarms.
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-decode")).toBe(false);
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-render")).toBe(true);
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-render")).toBe(false);
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-trap-render")).toBe(false);
+    // A name the query never carried disarms without consuming anything.
+    expect(armed.call("remoteTestTrapArm", "ocelli-test-probe-adapter")).toBe(false);
+    const unarmed = page(["remoteTestTrapArm"], { window: { devicePixelRatio: 1, innerHeight: 800 } });
+    expect(unarmed.call("remoteTestTrapArm", "ocelli-test-trap-decode")).toBeUndefined();
+  });
+});
 
 describe("the normal remote page lifecycle's staging and ownership", () => {
   it("takes the staged body exactly once and stages it with one port per spawn", async () => {
@@ -1605,6 +1624,35 @@ describe("the remote frame's presentation notice", () => {
     expect(run.h.state.textContent).toBe(SHOWN);
     // The corner repaints from the facts' own token, not from the toggle.
     expect(domOf(run.vp).corners.br.textContent).toBe(REFUSED);
+  });
+});
+
+// The page cannot import Rust, so remoteIccKindName keeps its own table of
+// the fifteen ICC kind names, keyed by the record's icc_kind column. The
+// normative table is read_profile's IccError match in the folder viewer's
+// own Rust source, examples/folder-viewer/src/colour.rs, whose kinds the
+// decode side restates as the icc_kinds codes in
+// crates/ocelli-wasm/src/remote.rs. The browser case reads three kinds
+// only, so this test reads the Rust table from its source file and pins
+// the page's table entry by entry, in order, so a drift in any of the
+// fifteen goes red.
+describe("the remote ICC kind table against the Rust classification", () => {
+  it("names all fifteen kinds in read_profile's order, entry by entry", () => {
+    const rust = readFileSync(new URL("./colour.rs", import.meta.url), "utf8");
+    const from = rust.indexOf("let kind = match error {");
+    const to = rust.indexOf("(IccStatus::NotApplied(kind), None)");
+    expect(from).toBeGreaterThan(0);
+    expect(to).toBeGreaterThan(from);
+    const names = [...rust.slice(from, to).matchAll(/=>\s*"([^"]+)"/g)].map(match => match[1]);
+    expect(names).toHaveLength(15);
+    const h = page(["remoteIccKindName"]);
+    expect(h.call("remoteIccKindName", 0)).toBe("");
+    names.forEach((name, index) => {
+      expect(h.call("remoteIccKindName", index + 1)).toBe(name);
+    });
+    // Outside the table the function reads undefined, and the local
+    // sentence's own fallback names that unsupported.
+    expect(h.call("remoteIccKindName", 16)).toBeUndefined();
   });
 });
 
@@ -2805,6 +2853,45 @@ describe("native RGB no-window facts admission", () => {
       expect(lastRemoteMessage(run.pair.render, "release").generation).toBe(7);
       expect(run.h.context.remoteOwner).toBeNull(); expect(run.pair.odd.size).toBe(0);
     }
+  });
+});
+
+// The lead ruling after the browser slice's review pass 1: the remote
+// route's request window is chosen by the same rule the local request
+// uses, so an active preset is a request window on both routes and a
+// preset-chosen cell applies the same window on both routes. Each route
+// quantizes through its own path, the measured divergence of the ruling
+// after review pass 2. The catalogue rows carry the preset's own pair,
+// the same rows the DICOMweb panel offers.
+describe("the remote request window's preset choice", () => {
+  const NO_WINDOW = { windowSource: 2, windowCenter: 0, windowWidth: 0, windowIndex: 0xffffffff };
+
+  function deliverNoWindowFacts(run: Awaited<ReturnType<typeof decoding>>) {
+    run.pair.render.deliver({ kind: "facts", id: run.showId, frame: 0,
+      facts: { ...FACTS, ...NO_WINDOW }, generation: 7, intent: 5, via: "decode" });
+  }
+
+  it("applies a preset-chosen cell's preset window to a refused own window", async () => {
+    const run = await decoding({ fixturePresets: RELAY_PRESETS });
+    run.vp.activePreset = "lung";
+    deliverNoWindowFacts(run);
+    const owner = run.h.context.remoteOwner as Record<string, unknown>;
+    expect(owner.remoteWindow).toEqual({ center: -333, width: 777, fn: "linear" });
+    expect(flushCamera(run)).toEqual(replayGold({ centre: -333, width: 777 }));
+    acknowledgePresentation(run);
+    const settle = lastRemoteMessage(run.pair.render, "settle");
+    run.pair.render.deliver({ kind: "status", id: settle.id, ok: true, published: 0, generation: 7, intent: 5 });
+    expect(await run.work).toBe(true);
+    expect(run.vp.remoteDisplayed).toBe(true);
+  });
+
+  it("refuses the code window when the cell's preset names no catalogue row", async () => {
+    const run = await decoding({});
+    run.vp.activePreset = "lung";
+    deliverNoWindowFacts(run);
+    expect(await run.work).toBe(false);
+    expect(run.vp.remoteDisplayed).toBe(false);
+    expect(run.h.state.textContent).toContain("Code window");
   });
 });
 

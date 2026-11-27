@@ -1554,3 +1554,16 @@ shutter or overlay mask, which this plan does not yet name.
   mask exists once, shared by the local and remote routes, and an accepted
   mask is held once and shared by reference, with the cache charging that one
   holding.
+
+## Video re-baseline after integration, 2026-11-27
+
+The integrated tip's video module built at 3,092,466 bytes, 1,504 over its
+ceiling, with no source cause: a names-kept twiggy diff between ac7cf5fb and
+the tip shows zero changed rows, and the same commit e932dbf8 rebuilt on
+2026-11-27 measures 2,021 bytes larger than when first measured. The
+operator approved one `--accept-video` re-baseline at 3,092,466 on
+2026-11-27, recorded with that cause in `ci/wasm-video-size.json`. The
+mechanism of the host drift is F-290. F-247's integration floor run had
+reported the wasm gate green, so that run measured a video build older than
+the integrated source, and the integration checklist now rebuilds all four
+modules before the size check.
