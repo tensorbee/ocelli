@@ -9928,10 +9928,15 @@ async function placeEtdrs(vp, point) {
   }, noteKey(displayedImage(vp)));
 }
 
-// Image Laterality (0020,0062) has no shown attribute on this page yet, so
-// the readout refuses the nasal and temporal sides and says so, P1-AC5.
-function etdrsLaterality() {
-  return "";
+// The image's side rides the inspect field the local process answers on
+// the file and inspect posts, Image Laterality (0020,0062) first and
+// Laterality (0020,0060) second, PS3.3 C.7.6.1 and C.7.3.1. An image that
+// names neither, or names something else, leaves the readout's refusal in
+// place, F-283.
+function etdrsLaterality(vp) {
+  const image = displayedImage(vp);
+  const laterality = image && image.info ? image.info.laterality : "";
+  return laterality === "L" || laterality === "R" ? laterality : "";
 }
 
 // The region name for one pointer point over an image that holds a grid,

@@ -721,8 +721,10 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    and closes on a double click, Enter, or a click within ten canvas
    pixels of the first anchor. The ETDRS grid needs isotropic Pixel
    Spacing or Imager Pixel Spacing, and its pointer readout names the
-   region. The drag probe shows the column, row and modality value while
-   held and keeps nothing. Save marks downloads one DICOM SR TID 1500 file
+   region, with the nasal or temporal side when the image's Image
+   Laterality names one. The drag probe shows the column, row and modality
+   value while held and keeps nothing. Save marks downloads one DICOM SR
+   TID 1500 file
    per study for the Freeform, Rectangle, Ellipse, Length, Text, Circle,
    Height, Cobb, Bidirectional, Arrow, Probe, Spline and Livewire marks,
    and one Key Object Selection file per study for the key images. Nothing
