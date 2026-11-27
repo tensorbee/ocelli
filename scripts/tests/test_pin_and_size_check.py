@@ -372,7 +372,8 @@ class DecodeExports(unittest.TestCase):
 
     def test_the_decode_export_list_names_the_metadata_exports(self):
         # F-249 plan Approach step 7 and AC14: the three metadata exports
-        # join the panic surface, and nothing else changes.
+        # join the panic surface. F-247's AC24 write set: the presentation
+        # mask's two exports join beside them, and nothing else changes.
         self.assertEqual(
             pin_and_size_check.DECODE_EXPORTS,
             (
@@ -383,6 +384,8 @@ class DecodeExports(unittest.TestCase):
                 "metadata",
                 "metadata_ptr",
                 "release_metadata",
+                "mask_ptr",
+                "mask_len",
             ),
         )
 

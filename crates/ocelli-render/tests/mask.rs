@@ -13,6 +13,7 @@ use ocelli_pixel::{
 use ocelli_render::{CpuRaster, Interpolation, RasterGrid, RasterQuality, mask_display_bytes};
 use ocelli_viewport::presentation::{Colormap, Presentation};
 use ocelli_viewport::view::View;
+use std::rc::Rc;
 
 fn require_raster(css_width: f64, css_height: f64, dpr: f64) -> CpuRaster {
     let built = CpuRaster::open(css_width, css_height, dpr);
@@ -169,7 +170,7 @@ fn the_ac3_rectangular_shutter_hides_only_column_one() {
         Colormap::Grey,
     );
     let samples = stored(&[-160.0, -60.0, 40.0, 240.0]);
-    raster.set_mask(Some(&ac3_shutter_mask()));
+    raster.set_mask(Some(Rc::new(ac3_shutter_mask())));
     let frame = draw(&mut raster, &view, &presentation, &samples, [4, 1], [4, 1]);
     assert_eq!(rgba_at(&frame, 0), [255, 255, 255, 255]);
     assert_eq!(rgba_at(&frame, 1), [64, 64, 64, 255]);
@@ -222,7 +223,7 @@ fn the_ac4_combined_shutters_intersect_their_openings() {
         Some(MaskDisplay::PValue(0xFFFF)),
     )
     .unwrap_or_else(|_| unreachable!("a sixteen pixel mask builds"));
-    raster.set_mask(Some(&mask));
+    raster.set_mask(Some(Rc::new(mask)));
     let frame = draw(&mut raster, &view, &presentation, &samples, [4, 4], [4, 4]);
     for pixel in hidden {
         assert_eq!(rgba_at(&frame, usize::from(pixel)), [255, 255, 255, 255]);
@@ -259,7 +260,7 @@ fn the_ac6_monochrome1_mask_is_not_inverted() {
         Some(MaskDisplay::PValue(0x8000)),
     )
     .unwrap_or_else(|_| unreachable!("a four pixel mask builds"));
-    raster.set_mask(Some(&mask));
+    raster.set_mask(Some(Rc::new(mask)));
     let frame = draw(&mut raster, &view, &presentation, &samples, [4, 1], [4, 1]);
     assert_eq!(rgba_at(&frame, 0), [128, 128, 128, 255]);
     assert_eq!(rgba_at(&frame, 1), [191, 191, 191, 255]);
@@ -289,7 +290,7 @@ fn the_ac7_absent_value_neutralizes_nothing() {
     let mask = PresentationMask::new(4, 1, None, None, MaskDisplay::PValue(255), None)
         .unwrap_or_else(|_| unreachable!("a four pixel mask builds"));
     assert!(mask.is_empty());
-    raster.set_mask(Some(&mask));
+    raster.set_mask(Some(Rc::new(mask)));
     let frame = draw(&mut raster, &view, &presentation, &samples, [4, 1], [4, 1]);
     assert_eq!(rgba_at(&frame, 0), [0, 0, 0, 255]);
     assert_eq!(rgba_at(&frame, 1), [64, 64, 64, 255]);
@@ -322,7 +323,7 @@ fn the_ac8_colour_frame_draws_the_cielab_value() {
         Some(MaskDisplay::LinearRgb(cielab)),
     )
     .unwrap_or_else(|_| unreachable!("a one pixel mask builds"));
-    raster.set_mask(Some(&mask));
+    raster.set_mask(Some(Rc::new(mask)));
     // The colour draw reads the caller-reserved source scratch: a colour
     // entry refuses with `Extent` until `reserve_source` pre-sizes the
     // scratch for the source grid, the reservation AC21's linear draw makes
@@ -354,7 +355,7 @@ fn the_ac8_colour_frame_draws_the_cielab_value() {
         Some(MaskDisplay::PValue(0x8000)),
     )
     .unwrap_or_else(|_| unreachable!("a one pixel mask builds"));
-    raster.set_mask(Some(&replicated));
+    raster.set_mask(Some(Rc::new(replicated)));
     let mut out = [0_u8; 4];
     let drawn = raster.raster_rgb_into(
         &view,
@@ -419,7 +420,7 @@ fn the_ac21_linear_edge_substitutes_before_the_blend() {
         Some(MaskDisplay::PValue(0xFFFF)),
     )
     .unwrap_or_else(|_| unreachable!("a two pixel mask builds"));
-    raster.set_mask(Some(&mask));
+    raster.set_mask(Some(Rc::new(mask)));
     assert!(raster.set_interpolation(1).is_ok());
     assert_eq!(raster.interpolation(), Interpolation::Linear);
     assert!(raster.reserve_source(2, 1).is_ok());
@@ -463,16 +464,18 @@ fn the_ac22_nearest_mask_substitutes_after_the_colormap() {
         PhotometricInterpretation::Monochrome2,
         Colormap::Stops,
     );
-    let mask = PresentationMask::new(
-        2,
-        1,
-        None,
-        Some(vec![0b0001].into_boxed_slice()),
-        MaskDisplay::PValue(255),
-        Some(MaskDisplay::PValue(0x8000)),
-    )
-    .unwrap_or_else(|_| unreachable!("a two pixel mask builds"));
-    raster.set_mask(Some(&mask));
+    let mask = Rc::new(
+        PresentationMask::new(
+            2,
+            1,
+            None,
+            Some(vec![0b0001].into_boxed_slice()),
+            MaskDisplay::PValue(255),
+            Some(MaskDisplay::PValue(0x8000)),
+        )
+        .unwrap_or_else(|_| unreachable!("a two pixel mask builds")),
+    );
+    raster.set_mask(Some(mask.clone()));
     let frame = draw(&mut raster, &view, &stops, &samples, [2, 1], [2, 1]);
     assert_eq!(rgba_at(&frame, 0), [128, 128, 128, 255]);
     assert_eq!(rgba_at(&frame, 1), [255, 0, 0, 255]);
@@ -484,7 +487,7 @@ fn the_ac22_nearest_mask_substitutes_after_the_colormap() {
         PhotometricInterpretation::Monochrome2,
         Colormap::Grey,
     );
-    raster.set_mask(Some(&mask));
+    raster.set_mask(Some(mask));
     let frame = draw(&mut raster, &view, &grey, &samples, [2, 1], [2, 1]);
     assert_eq!(rgba_at(&frame, 0), [128, 128, 128, 255]);
     assert_eq!(rgba_at(&frame, 1), [128, 128, 128, 255]);
@@ -514,7 +517,7 @@ fn the_ac23_raster_mask_is_not_inverted_by_the_toggle() {
         Some(MaskDisplay::PValue(0x8000)),
     )
     .unwrap_or_else(|_| unreachable!("a four pixel mask builds"));
-    raster.set_mask(Some(&mask));
+    raster.set_mask(Some(Rc::new(mask)));
     // The natural presentation: MONOCHROME1's own inversion draws 255,
     // 191, 127, 0, which invert on draws too, because `set_invert(true)`
     // stores `INVERSE`, which on MONOCHROME1 replaces the photometric

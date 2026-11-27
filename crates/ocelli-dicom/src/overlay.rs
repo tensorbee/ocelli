@@ -507,6 +507,65 @@ fn shutter_display_of(set: &OverlaySet, colour_frame: bool) -> Option<MaskDispla
     set.presentation_value().map(MaskDisplay::PValue)
 }
 
+/// One frame's presentation-mask outcome, the closed vocabulary the two
+/// routes' shared builder answers with, F-247.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameMaskOutcome {
+    /// Nothing to draw and nothing to refuse. The frame draws unmasked
+    /// under this outcome with no notice.
+    None,
+    /// A mask applies, and a present shutter had no resolvable display
+    /// value, C.7.6.11's undefined case. No pixel is neutralized and an
+    /// overlay still draws.
+    AbsentValue,
+    /// The reader refused the frame's overlay attributes, F-193's closed
+    /// reasons. The frame draws unmasked and the notice names the reason.
+    Reader(OverlayReason),
+    /// The builder refused the pixel extent, the wire's own packing bound
+    /// `u32::MAX / 8`. The frame draws unmasked and the notice names it.
+    Extent,
+}
+
+/// One frame's presentation mask and the outcome that names it, built once
+/// at decode from the parse the decode already holds, F-247, PS3.3 C.9.2
+/// and C.7.6.11.
+///
+/// This is the one route decision both routes call: the remote route's
+/// facts vocabulary and the local route's `MaskRefusal` tokens both read
+/// this outcome, so a change to the shared decision cannot diverge the
+/// routes. The probe avoids the metadata copy [`read_overlays`] pays on a
+/// frame that carries nothing to draw or refuse. The overlay display is
+/// the viewer's chosen maximum, the raw P-value `0xFFFF`, whose consumer
+/// scale `65535 * 255 / 65535` is exactly the display byte 255 on both
+/// routes. A reader refusal names its reason and leaves the frame drawn
+/// unmasked, and the builder's one reachable refusal is the extent bound,
+/// because `MaskError`'s other variants are wire checks the builder's own
+/// constructor inputs cannot produce.
+#[must_use]
+pub fn frame_presentation_mask(
+    parsed: &ParsedDicom,
+    frame: u32,
+    colour_frame: bool,
+) -> (Option<PresentationMask>, FrameMaskOutcome) {
+    if !has_presentation_mask(parsed, frame) {
+        return (None, FrameMaskOutcome::None);
+    }
+    let set = match read_overlays(parsed, frame) {
+        Ok(set) => set,
+        Err(error) => return (None, FrameMaskOutcome::Reader(error.reason())),
+    };
+    match presentation_mask(&set, MaskDisplay::PValue(0xFFFF), colour_frame) {
+        Ok(mask) => {
+            if set.shutter().is_some() && mask.shutter_display().is_none() {
+                (Some(mask), FrameMaskOutcome::AbsentValue)
+            } else {
+                (Some(mask), FrameMaskOutcome::None)
+            }
+        }
+        Err(_) => (None, FrameMaskOutcome::Extent),
+    }
+}
+
 /// The union of the planes' bits, packed low bit first, row major.
 fn overlay_bits(set: &OverlaySet, columns: u32, rows: u32) -> Box<[u8]> {
     let pixels = columns.saturating_mul(rows);

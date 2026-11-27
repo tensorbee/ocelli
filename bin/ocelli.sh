@@ -338,6 +338,23 @@ run_gate() {
                  "$0" wasm-decode &&
                  "$0" wasm-volume &&
                  npm run build --workspace @ocelli/core &&
+                 # F-202 AC25 and AC26 (S2). The two panic-probe trap builds
+                 # are built before the suites run, on the panic arm's
+                 # pattern, so the trap cases never run on wasm older than
+                 # the source and never skip. Outside this gate the suites
+                 # build on demand and fail by name when they cannot. No
+                 # wasm-pack presence check sits here: `"$0" wasm` above
+                 # already needs wasm-pack and a failure of any earlier
+                 # chained command must be reported as itself, never as a
+                 # missing tool.
+                 wasm_remap_config &&
+                 wasm-pack build crates/ocelli-wasm --target web \
+                   --out-dir target/decode-trap-probe \
+                   -- --no-default-features --features decode-worker,panic-probe \
+                   --config "$WASM_REMAP" &&
+                 wasm-pack build crates/ocelli-wasm --target web \
+                   --out-dir target/render-trap-probe -- --features panic-probe \
+                   --config "$WASM_REMAP" &&
                  node examples/folder-viewer/tests/browser/aspect.mjs &&
                  node examples/folder-viewer/tests/browser/readout.mjs &&
                  node examples/folder-viewer/tests/browser/link.mjs &&

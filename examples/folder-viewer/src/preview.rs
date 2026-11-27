@@ -28,20 +28,20 @@ use ocelli_codec::{
 };
 use ocelli_core::Stored;
 use ocelli_dicom::{
-    CineTiming, DispatchPath, EncapsulatedFrameIndex, FrameGeometry, FramePresentationError,
-    FunctionalGroupSource, MetadataElement, MetadataSet, MetadataValue, MultiframeMetadata,
-    OverlayReason, ParseError, SeriesOpenReason, TopLevelFallback, check_conformance, cine_timing,
-    first_usable_window_index, frame_has_modality_lut_sequence, frame_rescale, frame_voi_function,
-    frame_window_slots, group_has, has_presentation_mask,
+    CineTiming, DispatchPath, EncapsulatedFrameIndex, FrameGeometry, FrameMaskOutcome,
+    FramePresentationError, FunctionalGroupSource, MetadataElement, MetadataSet, MetadataValue,
+    MultiframeMetadata, OverlayReason, ParseError, SeriesOpenReason, TopLevelFallback,
+    check_conformance, cine_timing, first_usable_window_index, frame_has_modality_lut_sequence,
+    frame_presentation_mask, frame_rescale, frame_voi_function, frame_window_slots, group_has,
     metadata_rows_json_parsed_with_recorded_order, parse_decimal_string, parse_part10,
-    presentation_mask, read_overlays, resolved_slots,
+    resolved_slots,
 };
 use ocelli_pixel::{
     AutoWindow, AutoWindowError, ByteOrder, DecodedLayout, DecodedPhotometric, ImageDimensions,
-    ImagePlane, LutChain, MaskDisplay, MaskHit, ModalityTransform, PhotometricInterpretation,
-    PixelDataEncoding, PlanarConfiguration, PresentationLutEvidence, PresentationLutShape,
-    PresentationMask, SampleLayout, StoredBits, StoredPixelDescription, StoredRange,
-    StoredSampleTable, VoiFunction, VoiTransform, auto_window_frame,
+    ImagePlane, LutChain, MaskHit, ModalityTransform, PhotometricInterpretation, PixelDataEncoding,
+    PlanarConfiguration, PresentationLutEvidence, PresentationLutShape, PresentationMask,
+    SampleLayout, StoredBits, StoredPixelDescription, StoredRange, StoredSampleTable, VoiFunction,
+    VoiTransform, auto_window_frame,
 };
 use ocelli_render::{display_index, mask_display_bytes};
 use ocelli_viewport::presentation::WindowPreset;
@@ -1399,37 +1399,29 @@ where
 
 /// The frame's presentation mask, built once at decode, F-247.
 ///
-/// The overlay display is the viewer's chosen maximum, the display byte
-/// `255`, which a monochrome frame draws as 255 and a colour frame
-/// replicates to `255, 255, 255`. The display slot carries P-value units,
-/// so the chosen maximum passes as `0xFFFF`, whose consumer scale
-/// `65535 * 255 / 65535` is exactly 255.0 and addresses the byte 255. The
-/// viewer's chosen value never flips with the invert toggle, because it is
-/// a chosen display value and not a file value. A builder refusal leaves
-/// the frame drawn unmasked and named, `MaskRefusal::Extent`, the same
-/// honest answer a reader refusal gives.
+/// The decision itself is the one shared builder
+/// `frame_presentation_mask` in `ocelli-dicom`, which the remote route's
+/// `build_frame_mask` also calls, so neither route keeps a copy of it,
+/// including the overlay display the builder fixes, the viewer's chosen
+/// maximum that passes as the raw P-value `0xFFFF` and draws exactly 255.
+/// The viewer's chosen value never flips with the invert toggle, because
+/// it is a chosen display value and not a file value. A refusal leaves the
+/// frame drawn unmasked and named, the reader's reason or
+/// `MaskRefusal::Extent`, the same honest answer both give.
 fn build_mask(
     parsed: &ocelli_dicom::ParsedDicom,
     frame: u32,
     colour_frame: bool,
 ) -> (Result<Option<PresentationMask>, MaskRefusal>, bool) {
-    if !has_presentation_mask(parsed, frame) {
-        return (Ok(None), false);
-    }
-    let set = match read_overlays(parsed, frame) {
-        Ok(set) => set,
-        Err(error) => return (Err(MaskRefusal::Reader(error.reason())), false),
-    };
-    match presentation_mask(&set, MaskDisplay::PValue(0xFFFF), colour_frame) {
-        Ok(mask) => {
-            let absent = set.shutter().is_some() && mask.shutter_display().is_none();
-            (Ok(Some(mask)), absent)
+    match frame_presentation_mask(parsed, frame, colour_frame) {
+        (mask, FrameMaskOutcome::None) => (Ok(mask), false),
+        (mask, FrameMaskOutcome::AbsentValue) => (Ok(mask), true),
+        (None, FrameMaskOutcome::Reader(reason)) => (Err(MaskRefusal::Reader(reason)), false),
+        (None, FrameMaskOutcome::Extent) => (Err(MaskRefusal::Extent), false),
+        // The builder answers a mask only beside the two applied outcomes.
+        (Some(_), FrameMaskOutcome::Reader(_) | FrameMaskOutcome::Extent) => {
+            unreachable!("the shared builder names no mask on a refusal")
         }
-        // The builder's one reachable refusal is the extent bound,
-        // `u32::MAX / 8` pixels, so the token names it. `MaskError` is
-        // non exhaustive and its other variants are wire checks the
-        // builder's own constructor inputs cannot produce.
-        Err(_) => (Err(MaskRefusal::Extent), false),
     }
 }
 
