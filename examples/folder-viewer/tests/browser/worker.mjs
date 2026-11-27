@@ -225,12 +225,14 @@ function maskedMultiFrameImage(uid) {
   ]);
 }
 
-// F-202 AC22 and AC23. A 60 by 64 native RGB Secondary Capture in five
-// vertical bands of twelve columns, band b storing the device code
-// [5, 64, 128, 192, 255][b] in all three channels, PS3.3 C.7.6.3. An
-// optional ICC profile rides (0028,2000) before Pixel Data, C.7.6.3.1.6.
-// The band centres, columns 6, 18, 30, 42 and 54, sit far from every band
-// edge, so no interpolation straddles two codes.
+// F-202 AC22 and AC23. A 60 column by 64 row native RGB Secondary Capture,
+// declared Rows 64 and Columns 60 so the buffer's row major order at 60
+// columns, PS3.3 C.7.6.3, draws five vertical bands of twelve columns, band
+// b storing the device code [5, 64, 128, 192, 255][b] in all three
+// channels. An optional ICC profile rides (0028,2000) before Pixel Data,
+// C.7.6.3.1.6. The band centres, columns 6, 18, 30, 42 and 54, sit more
+// than five columns from every band edge, so no interpolation straddles
+// two codes.
 function colourBandImage(uid, profile) {
   const sop = "1.2.840.10008.5.1.4.1.1.7";
   const codes = [5, 64, 128, 192, 255];
@@ -255,7 +257,7 @@ function colourBandImage(uid, profile) {
     shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
     shortEl(0x28, 2, "US", u16(3)), shortEl(0x28, 4, "CS", text("RGB")),
     shortEl(0x28, 6, "US", u16(0)),
-    shortEl(0x28, 0x10, "US", u16(60)), shortEl(0x28, 0x11, "US", u16(64)),
+    shortEl(0x28, 0x10, "US", u16(64)), shortEl(0x28, 0x11, "US", u16(60)),
     shortEl(0x28, 0x100, "US", u16(8)), shortEl(0x28, 0x101, "US", u16(8)),
     shortEl(0x28, 0x102, "US", u16(7)), shortEl(0x28, 0x103, "US", u16(0)),
     ...(profile ? [longEl(0x28, 0x2000, "OB", profile)] : []),
@@ -270,7 +272,11 @@ function colourBandImage(uid, profile) {
 // C.7.5.1.1.2: a limit alone cannot name a range, so the padding attributes
 // cannot be read and the image's own automatic window is refused. The
 // decode record carries window_source 2 with the no-window disposition and
-// the samples still transfer.
+// the samples still transfer. Its Modality is CT, the one eligibility the
+// decode stage's preset catalogue needs, so the staged source publishes
+// the three named presets on both routes, the local process's CT list and
+// the decode stage's stage_presets_json, and the preset case below
+// resolves a preset-chosen cell against the real catalogue.
 function paddingLimitImage(uid) {
   const sop = "1.2.840.10008.5.1.4.1.1.7";
   const meta = Buffer.concat([
@@ -286,7 +292,7 @@ function paddingLimitImage(uid) {
   return Buffer.concat([
     Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
     shortEl(8, 0x16, "UI", text(sop, true)), shortEl(8, 0x18, "UI", text(uid, true)),
-    shortEl(8, 0x60, "CS", text("OT")),
+    shortEl(8, 0x60, "CS", text("CT")),
     shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
     shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
     shortEl(0x28, 8, "IS", text("1")),
@@ -653,7 +659,7 @@ async function remoteGridPixels(page, columns, rows, points) {
 }
 
 // The five band centres of the colour fixture, columns 6, 18, 30, 42 and 54
-// of the 60 by 64 grid, mid-height.
+// of the 60 column by 64 row grid, mid-height.
 async function remoteBandPixels(page) {
   return remoteGridPixels(page, 60, 64, [[6, 32], [18, 32], [30, 32], [42, 32], [54, 32]]);
 }
@@ -961,14 +967,15 @@ async function main() {
 
     // -----------------------------------------------------------------
     // F-202 AC36, the page half of the window_source 2 ruling, over the
-    // padding-unreadable instance twice. Its record carries window_source
-    // 2 with the no-window disposition and the samples still transfer.
-    // Without a window the page refuses with the local route's own code
-    // for it, named in today's decode refusal sentence. With the request
-    // window the displaying cell holds, the page applies it to the
-    // transferred samples the way the local request sends its chosen
-    // override window, and the frame draws the local route's bytes, the
-    // ones tests/remote_route.rs proves equal on both routes through the
+    // padding-unreadable instance three times. Its record carries
+    // window_source 2 with the no-window disposition and the samples still
+    // transfer. Without a window the page refuses with the local route's
+    // own code for it, named in today's decode refusal sentence. With the
+    // request window the displaying cell holds, whether the cell chose an
+    // override or a preset, the page applies it to the transferred samples
+    // the way the local request sends its chosen override window or preset
+    // header, and the frame draws the local route's bytes, the ones
+    // tests/remote_route.rs proves equal on both routes through the
     // C.11.2.1.2 LINEAR formula at centre 64 width 128: stored 0 sits on
     // the lower bound and draws 0, stored 64 draws 128.503937, which
     // rounds to 129, and stored 149 sits past the upper bound and draws
@@ -1005,6 +1012,36 @@ async function main() {
       [0, 129, 255], "the request window draws the local route's bytes");
     await page.evaluate(() => { activeViewport().overrideWindow = null; });
     console.log("AC36: with the cell's request window the transferred samples draw 0, 129, 255, the local route's bytes");
+
+    // With the request window a preset chose, the lead ruling after review
+    // pass 1: the remote route's request window follows the same rule the
+    // local request does, so a preset-chosen cell draws the instance the
+    // way the local route does. The cell's active preset resolves against
+    // the catalogue the decode stage published for this CT, and the frame
+    // draws at the preset's own pair, centre 40 and width 400 LINEAR, the
+    // pair the local request's preset header names. PS3.3 C.11.2.1.2
+    // LINEAR, y = ((x - (c - 0.5)) / (w - 1) + 0.5) * 255, gives the
+    // continuous display values 102.2556 at stored 0, 143.1579 at stored
+    // 64 and 197.4812 at stored 149. The grey byte then goes through the
+    // pinned renderer's 1024-wide ramp, ocelli-render's reference_ramp_index:
+    // bin = floor(display / 255 * 1024) / 1023 and the byte is
+    // round(bin * 255), so 410 gives 102.199 to 102, 574 gives 143.079 to
+    // 143 and 793 gives 197.669 to 198. The block clears the preset after,
+    // so no later display inherits it. Show local first, because the
+    // override case left its frame displayed and its owner active.
+    await page.click("#remote-local");
+    await state(page, IDLE);
+    await page.evaluate(() => { activeViewport().activePreset = "soft_tissue"; });
+    await page.locator("#remote-list button", { hasText: PAD_LIMIT }).click();
+    await state(page, FETCHED);
+    await page.click("#remote-display");
+    await state(page, SHOWN);
+    assert.deepEqual(await remoteGridPixels(page, 10, 15, [[0, 0], [4, 6], [9, 14]]),
+      [102, 143, 198], "the preset-chosen cell draws the preset's window, the local route's bytes");
+    assert.equal(await page.evaluate(() => remoteOwner?.publishedFacts?.windowSource), 2,
+      "the preset case's record still carries the refused own window");
+    await page.evaluate(() => { activeViewport().activePreset = null; });
+    console.log("AC36: a preset-chosen cell draws the preset's window remotely, 102, 143, 198, the local route's bytes");
 
     // ---------------------------------------------------------------
     // F-202 AC25 and AC26, the real wasm traps. The trap modules are the

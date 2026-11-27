@@ -1163,6 +1163,9 @@ describe("the render worker's commit path", () => {
       { ...FACTS, windowFn: 3 },
       { ...FACTS, invert: 2 },
       { ...FACTS, windowSource: 7 },
+      // The boundary itself, not only a far value: the facts check admits
+      // 0, 1 and 2 and refuses 3, the first code past the admitted set.
+      { ...FACTS, windowSource: 3 },
       { ...FACTS, icc: 3 },
       { ...FACTS, icc: 2, iccKind: 0 },
       { ...FACTS, icc: 0, iccKind: 9 },

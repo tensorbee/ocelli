@@ -3160,11 +3160,11 @@ function remoteFactsRelay(pair, reply) {
   // the no-window disposition, centre 0 and width 0, so only the image's
   // own window was refused and the samples transferred. The page applies
   // the request window the displaying cell holds, the way the local request
-  // sends its chosen override window, and without one refuses with the
-  // local route's own code for it, named in today's decode refusal
-  // sentence, which this slice keeps.
+  // sends its chosen override window or preset header, and without one
+  // refuses with the local route's own code for it, named in today's decode
+  // refusal sentence, which this slice keeps.
   if (facts.kind === 0 && facts.windowSource === 2) {
-    const requested = remoteRequestWindow(owner.vp);
+    const requested = remoteRequestWindow(owner);
     if (!requested) {
       remoteFailOwner(owner, pair, "The remote frame could not be decoded. Code window.");
       return;
@@ -3604,16 +3604,41 @@ function remoteWindowFromFacts(facts) {
   return { center, width, fn: functions[facts.windowFn] };
 }
 
-// AC36's request window. The displaying cell's own chosen window is the
-// local request's window, the pair requestGrey sends as its chosen
-// override, read once for a record whose own window was refused and never
-// written. The local function token lowercases into the remote window's
-// three names, and an unusable pair refuses, so no guessed window draws.
-function remoteRequestWindow(vp) {
-  const chosen = vp && vp.overrideWindow;
-  if (!chosen) return null;
-  return remoteNormalizeWindow(chosen.center, chosen.width,
-    typeof chosen.fn === "string" ? chosen.fn.toLowerCase() : "");
+// The request window choice both routes share, the lead ruling after the
+// browser slice's review pass 1: the cell's own chosen override first,
+// then its active preset, else null. The local request sends the preset as
+// its X-Ocelli-Window-Preset header, and the remote route resolves the
+// same token against the remote catalogue's rows, so a preset-chosen cell
+// draws remotely as it draws locally. The file index and the series window
+// stay local-route dispositions, which no remote request sends, so they
+// are not part of this choice.
+function requestWindowChoice(view) {
+  if (!view) return null;
+  if (view.overrideWindow) return { override: view.overrideWindow };
+  if (view.activePreset) return { preset: view.activePreset };
+  return null;
+}
+
+// AC36's request window. The choice is the one function both routes call,
+// the lead ruling after the browser slice's review pass 1: the displaying
+// cell's own chosen window, the pair requestGrey sends as its chosen
+// override or its preset header, read once for a record whose own window
+// was refused and never written. The preset token resolves against the
+// remote catalogue's rows, which name the same tokens the local presets
+// do. The local function token lowercases into the remote window's three
+// names, and an unusable pair or a preset the catalogue does not offer
+// refuses, so no guessed window draws.
+function remoteRequestWindow(owner) {
+  const choice = requestWindowChoice(owner && owner.vp);
+  if (!choice) return null;
+  if (choice.override) {
+    const chosen = choice.override;
+    return remoteNormalizeWindow(chosen.center, chosen.width,
+      typeof chosen.fn === "string" ? chosen.fn.toLowerCase() : "");
+  }
+  const row = remoteCatalogue(owner).find((item) => item.id === choice.preset);
+  if (!row) return null;
+  return remoteNormalizeWindow(row.center, row.width, row.function);
 }
 
 // Desired camera belongs to this source. Fit's angle is separate from the
@@ -7298,7 +7323,12 @@ async function requestGrey(image, options) {
   const view = (options && options.view) || PLAIN_VIEW;
   const signal = options && options.signal;
   const window = windowView(image, view);
-  const chosen = window === view && options && options.window ? options.window : window.overrideWindow;
+  // The request window choice is the one function both routes call, the
+  // lead ruling after the browser slice's review pass 1. The trial window
+  // the caller hands in still wins over the cell's own choice, as before.
+  const choice = requestWindowChoice(window);
+  const chosen = window === view && options && options.window ? options.window
+    : choice && choice.override ? choice.override : null;
   const headers = { "X-Ocelli-Frame": String(image.frame) };
   if (window.invert) headers["X-Ocelli-Invert"] = "1";
   // F-247. Absence or `1` draws the mask, `0` hides it.
@@ -7307,8 +7337,8 @@ async function requestGrey(image, options) {
     headers["X-Ocelli-Window-Center"] = String(chosen.center);
     headers["X-Ocelli-Window-Width"] = String(chosen.width);
     headers["X-Ocelli-Window-Function"] = chosen.fn;
-  } else if (window.activePreset) {
-    headers["X-Ocelli-Window-Preset"] = window.activePreset;
+  } else if (choice && choice.preset) {
+    headers["X-Ocelli-Window-Preset"] = choice.preset;
   } else {
     // Index 0 is the file window with no header, which a file storing no
     // window also takes.
