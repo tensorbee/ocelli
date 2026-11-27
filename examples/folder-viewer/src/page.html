@@ -2103,7 +2103,12 @@ function blankViewport(cell) {
     // per-cell token, bumped on every re-stage, series replace, stack
     // return and worker respawn, so a reply from a state the page has left
     // is discarded before use. mprResidency is the construct reply's
-    // handle, mprFacts the last plane reply's parsed record, mprCanvas the
+    // handle, mprFacts the last plane reply's parsed record, mprWindow the
+    // window the worker applied to the drawn plane, D9, mprEntryWindow the
+    // first applied window of the residency, the list's auto row's
+    // restore, mprExtents the construct reply's axis extents, D8,
+    // mprStackIndex the stack image the cell left, mprPendingStart whether
+    // the entry still index is still the ruling's, mprCanvas the
     // cell's dedicated canvas element (transferred once per worker spawn
     // and kept hidden while the cell is in stack mode), mprSpawn the spawn
     // the canvas was made for, mprTransferred whether this spawn already
@@ -2112,6 +2117,8 @@ function blankViewport(cell) {
     // request the next animation frame sends, one per cell per frame.
     mprMode: null, mprIndex: 0, mprHorizontal: 0, mprVertical: 0,
     mprGeneration: 0, mprResidency: 0, mprFacts: null,
+    mprWindow: null, mprEntryWindow: null, mprExtents: null,
+    mprStackIndex: 0, mprPendingStart: false,
     mprCanvas: null, mprSpawn: -1, mprTransferred: false, mprSeriesKey: "",
     mprSentWidth: 0, mprSentHeight: 0, mprSentDpr: 0,
     mprPlaneDirty: false, mprWindowDirty: false, mprResizeDirty: false,
@@ -6336,16 +6343,39 @@ async function showIndex(vp, next) {
   // goes out with the next animation frame. A series replace arrives the
   // same way, because loadSeries calls showIndex after it moved seriesKey,
   // so the staged set is replaced and the cell's generation bumps with it.
+  // D8: a named plane's still index runs over that plane's own axis,
+  // wrapped against the construct reply's extent, never by the slice
+  // count, and the stack image the cell left stays saved for the return.
   if (mprCell(vp)) {
     const mprSeries = seriesOf(vp);
     if (!mprSeries || !mprSeries.images.length) return false;
-    const mprCount = mprSeries.images.length;
-    const mprAt = ((next % mprCount) + mprCount) % mprCount;
-    vp.viewIndex = mprAt;
-    positions.set(mprSeries.key, mprAt);
-    vp.mprIndex = mprAt;
+    const replaced = vp.mprSeriesKey !== vp.seriesKey;
+    if (vp.mprMode === "acquired") {
+      const mprCount = mprSeries.images.length;
+      const mprAt = ((next % mprCount) + mprCount) % mprCount;
+      vp.viewIndex = mprAt;
+      positions.set(mprSeries.key, mprAt);
+      const staged = volumeStagedPosition(mprSeries, mprAt);
+      if (staged !== null && staged !== vp.mprIndex) {
+        vp.mprIndex = staged;
+        vp.mprPendingStart = false;
+      }
+    } else {
+      const extent = volumeAxisExtent(vp.mprMode, vp.mprExtents);
+      if (extent) {
+        const mprAt = ((next % extent) + extent) % extent;
+        if (mprAt !== vp.mprIndex) {
+          vp.mprIndex = mprAt;
+          vp.viewIndex = mprAt;
+          vp.mprPendingStart = false;
+        }
+      }
+    }
     vp.mprPlaneDirty = true;
-    if (vp.mprSeriesKey !== vp.seriesKey) volumePrepareCell(vp);
+    if (replaced) {
+      vp.mprPendingStart = true;
+      volumePrepareCell(vp);
+    }
     volumeSchedule();
     return true;
   }
@@ -8085,6 +8115,35 @@ function assignText(node, text) {
 
 function paintOverlays(vp) {
   const corners = vp.dom.corners;
+  // An MPR cell's plane is the volume worker's, D4: the per-frame corner
+  // lines are the acquired frame's, so they hide, and the bottom right
+  // corner names the window the plane was drawn under, D9, the shown
+  // window the facts reply adopted. The scale is hidden by its own
+  // guarded entry.
+  if (mprCell(vp)) {
+    const hidden = !showCorners;
+    if (corners.tl.hidden !== hidden) {
+      corners.tl.hidden = hidden;
+      corners.tr.hidden = hidden;
+      corners.bl.hidden = hidden;
+      corners.br.hidden = hidden;
+    }
+    assignText(corners.tl, "");
+    assignText(corners.tr, "");
+    assignText(corners.bl, "");
+    const win = vp.draftWindow || vp.mprWindow || vp.overrideWindow;
+    let windowLine = win ? "WW " + win.width + "  WL " + win.center : "";
+    if (vp.activePreset) {
+      const image = displayedImage(vp);
+      const preset = image
+        ? windowInfo(image).presets.find((row) => row.token === vp.activePreset)
+        : null;
+      if (preset) windowLine += "  " + preset.name;
+    }
+    assignText(corners.br, hidden ? "" : windowLine);
+    paintScale(vp);
+    return;
+  }
   // A remote frame owns the cell: nothing derived from the local image is
   // written over it, whatever the corners toggle does. The scale is hidden
   // by its own guarded entry.
@@ -8223,8 +8282,10 @@ const SCALE_SIZES = [16000, 8000, 4000, 2000, 1000, 500, 250, 100, 50, 25, 10, 5
 // axes, because the display stretches each axis by its own spacing.
 function paintScale(vp) {
   const dom = vp.dom;
-  // A remote frame owns the cell: no local scale bar over it.
-  if (remoteOwns(vp) || vp.signalDisplayed) {
+  // A remote frame owns the cell: no local scale bar over it. An MPR
+  // cell's plane is the volume worker's, D4: the scale bar is the acquired
+  // frame's calibration, so it hides and the plane keeps its box.
+  if (remoteOwns(vp) || vp.signalDisplayed || mprCell(vp)) {
     if (!dom.scale.hidden) dom.scale.hidden = true;
     return;
   }
@@ -8254,6 +8315,19 @@ function paintEdges(vp) {
     assignEdge(edges.right, true, "");
     assignEdge(edges.top, true, "");
     assignEdge(edges.bottom, true, "");
+    return;
+  }
+  // An MPR cell's letters are the plane's own, D4: the facts reply's edge
+  // letters in left, right, top, bottom order, never the acquired frame's
+  // shown facts beside a plane.
+  if (mprCell(vp)) {
+    const edges = vp.dom.edges;
+    const letters = vp.mprFacts && Array.isArray(vp.mprFacts.letters) ? vp.mprFacts.letters : null;
+    const hide = !showLetters || !letters || vp.tileMode;
+    assignEdge(edges.left, hide, letters ? letters[0] : "");
+    assignEdge(edges.right, hide, letters ? letters[1] : "");
+    assignEdge(edges.top, hide, letters ? letters[2] : "");
+    assignEdge(edges.bottom, hide, letters ? letters[3] : "");
     return;
   }
   const facts = vp.shownFacts;
@@ -8591,7 +8665,15 @@ function windowRows(image) {
 }
 
 // The row the viewport's window state names, or -1 for a numeric window.
+// An MPR cell's list reads the window the plane was drawn under, D9: the
+// preset row while a preset is applied, no row for the plane's own
+// numeric window, never the acquired frame's state beside the plane.
 function activeRow(vp, image, rows) {
+  if (mprCell(vp)) {
+    return vp.activePreset
+      ? rows.findIndex((row) => row.kind === "preset" && row.token === vp.activePreset)
+      : -1;
+  }
   if (vp.draftWindow || vp.overrideWindow) return -1;
   if (vp.activePreset) return rows.findIndex((row) => row.kind === "preset" && row.token === vp.activePreset);
   if (autoEligible(image)) return rows.findIndex((row) => row.kind === "auto");
@@ -8701,21 +8783,61 @@ async function chooseWindow(vp, next, options = {}) {
   if (remoteOwns(vp)) return remoteChooseWindow(vp, next, options);
   // An MPR cell's window is the volume worker's: a numeric window the
   // reader set commits here and goes out as the window message without a
-  // re-reslice, and the window list's rows, which name the acquired
-  // stack's windows and presets, refuse by name and keep the plane's
-  // window.
+  // re-reslice, and S6: a preset is a window and the volume worker takes a
+  // window, so a preset works on an MPR cell exactly as on a stack cell,
+  // its numbers resolved from the offered list the reader chose from. The
+  // list's auto row restores the window the worker applied at entry, D9's
+  // first applied window, and a file window index refuses by its own
+  // name, because a plane has no file window.
   if (mprCell(vp)) {
-    if (!next || !next.override) {
+    if (next && next.override) {
+      vp.overrideWindow = next.override;
+      vp.draftWindow = null;
+      vp.activePreset = null;
+      if (vp.cell === activeCell) { windowNotice = ""; showSentence(); }
+      volumeSendWindow(vp);
+      return true;
+    }
+    if (next && next.preset) {
+      const image = currentImage(vp);
+      if (!image || !presetOffered(image, next.preset)) {
+        if (vp.cell === activeCell) {
+          setWindowNotice("The preset is not offered on this series, so the plane keeps its window.");
+        }
+        return false;
+      }
+      const preset = windowInfo(image).presets.find((row) => row.token === next.preset);
+      if (!preset || preset.center == null || preset.width == null) {
+        if (vp.cell === activeCell) {
+          setWindowNotice("The preset carries no window numbers, so the plane keeps its window.");
+        }
+        return false;
+      }
+      vp.overrideWindow = { center: preset.center, width: preset.width, fn: "LINEAR", from: "preset" };
+      vp.draftWindow = null;
+      vp.activePreset = next.preset;
+      if (vp.cell === activeCell) { windowNotice = ""; showSentence(); }
+      volumeSendWindow(vp);
+      return true;
+    }
+    if (next && Number.isInteger(next.index) && next.index !== 0) {
       if (vp.cell === activeCell) {
-        setWindowNotice("The window list and the presets name the acquired stack's windows. Drag with the W/L tool to window the plane.");
+        setWindowNotice("The window list's file rows name the acquired stack's windows, and a plane has no file window.");
       }
       return false;
     }
-    vp.overrideWindow = next.override;
-    vp.draftWindow = null;
-    if (vp.cell === activeCell) { windowNotice = ""; showSentence(); }
-    volumeSendWindow(vp);
-    return true;
+    if (next && next.index === 0 && vp.mprEntryWindow) {
+      vp.overrideWindow = { ...vp.mprEntryWindow, from: "preset" };
+      vp.draftWindow = null;
+      vp.activePreset = null;
+      if (vp.cell === activeCell) { windowNotice = ""; showSentence(); }
+      volumeSendWindow(vp);
+      return true;
+    }
+    if (vp.cell === activeCell) {
+      setWindowNotice("The window list and the presets name the acquired stack's windows. Drag with the W/L tool to window the plane.");
+    }
+    return false;
   }
   const propagate = options.propagate !== false;
   const image = currentImage(vp);
@@ -9251,11 +9373,24 @@ function onPointerDown(event) {
   }
   if (event.button === 1) event.preventDefault();
   const mode = pointerMode(event);
+  // An MPR cell's plane is the volume worker's, D5: a draw, a click-shape
+  // or a text click refuses at the pointer down on the cell, by name,
+  // whether the tool was chosen there or while the cell still showed its
+  // acquired frame, and the plane keeps. The value readout is the probe's
+  // own tool and stays.
+  if (mprCell(vp) && ((isDraw(mode) && mode !== "probe") || mode === "wlregion")) {
+    status.textContent = "The " + mode + " tool is not available in an MPR mode, because the volume worker draws the cell's plane.";
+    return;
+  }
   // While an angle or a Cobb angle waits for its second stage, a press on
   // an existing mark belongs to the draft.
   const waiting = Boolean(draft && draft.waiting);
   const onMark = !waiting && event.button === 0 && !event.ctrlKey && event.target.closest("[data-id]");
   if (onMark && isDraw(tool)) return;
+  // An MPR cell's first W/L drag waits for the window the worker applied,
+  // D9: with none adopted yet there is no window to start from, so the
+  // drag keeps the plane.
+  if (mode === "wl" && mprCell(vp) && !vp.draftWindow && !vp.mprWindow && !vp.overrideWindow) return;
   if (mode === "wl" && !vp.shownWindow && !vp.overrideWindow && currentWindowText(vp, "windowCenter") === "") return;
   const origin = dragWindow(vp);
   drag = {
@@ -13297,6 +13432,15 @@ function knownFunction(text) {
 }
 
 function dragWindow(vp) {
+  // An MPR cell's drag starts from the window the worker actually drew,
+  // D9: the facts reply's applied window, or the reader's own commit,
+  // never the acquired frame's shown window.
+  if (mprCell(vp)) {
+    if (vp.draftWindow) return { center: vp.draftWindow.center, width: vp.draftWindow.width, fn: vp.draftWindow.fn };
+    if (vp.mprWindow) return { center: vp.mprWindow.center, width: vp.mprWindow.width, fn: vp.mprWindow.fn };
+    if (vp.overrideWindow) return { center: vp.overrideWindow.center, width: vp.overrideWindow.width, fn: vp.overrideWindow.fn };
+    return null;
+  }
   if (vp.draftWindow) return { center: vp.draftWindow.center, width: vp.draftWindow.width, fn: vp.draftWindow.fn };
   if (vp.shownWindow) return { center: vp.shownWindow.center, width: vp.shownWindow.width, fn: vp.shownWindow.fn };
   if (vp.overrideWindow) return { center: vp.overrideWindow.center, width: vp.overrideWindow.width, fn: vp.overrideWindow.fn };
@@ -13865,6 +14009,15 @@ function linkRequest(record) {
     "source " + source.cell + " " + source.purpose + " " + frameUid(source.image) + " " + planeToken(source.image));
   for (const vp of shownViewports()) {
     if (remoteOwns(vp)) continue;
+    // D7: an MPR cell is neither a link source nor a link target, the
+    // plan's rule that F-209's link refuses when either cell is in MPR
+    // mode. A reference line from its stale acquired image, or a linked
+    // scroll moving its plane, would treat the plane as a frame.
+    if (mprCell(vp)) {
+      dropped.push({ cell: vp.cell, reason: "mpr" });
+      clearLine(vp);
+      continue;
+    }
     // The outlined cell is a target only for its own toggles: a cut or grid
     // entry draws there, and its ref pair is the self pair the process
     // skips. Without a toggle the request is today's.
@@ -14479,21 +14632,59 @@ function volumeAspect(facts) {
   return { x: facts.columnMm / facts.rowMm, y: 1 };
 }
 
-// The staged slice plan: one entry per non-video image at its position in
-// the page's stack order, Instance Number, then file name, then frame, the
-// order the series sort already applies. A video frame is no volume slice
-// and keeps its position unused, so a later drawable slice carries its own
-// position, not the count of drawable slices before it. The two numbers
-// are the image's index in the sorted list, the staged slot and the stack
-// position alike.
+// The staged slice plan: one entry per drawable image at its dense
+// position over the staged images, N1's ruling: an image the volume route
+// cannot stage, a video entry, is left out before the positions are
+// numbered, so the positions are exactly 0..staged-1 and construct never
+// sees a gap. `instance` is the image's index in the sorted list and
+// `stack` its staged position, the two the same only when nothing is
+// left out.
 function volumeStagePlan(record) {
   const images = record && record.images || [];
   const plan = [];
   images.forEach((image, index) => {
     if (image && image.video) return;
-    plan.push({ instance: index, stack: index });
+    plan.push({ instance: index, stack: plan.length });
   });
   return plan;
+}
+
+// One image's dense staged position, the ranking the page staged with,
+// N1. An image the volume route cannot stage has no position of its own:
+// the nearest staged image at or before it stands in, or the first staged
+// one, so the acquired plane always opens on a slice the volume holds.
+function volumeStagedPosition(series, instance) {
+  const plan = volumeStagePlan(series);
+  if (!plan.length) return null;
+  const exact = plan.find((item) => item.instance === instance);
+  if (exact) return exact.stack;
+  let before = null;
+  for (const item of plan) {
+    if (item.instance < instance) before = item;
+    else break;
+  }
+  return before ? before.stack : plan[0].stack;
+}
+
+// A named plane's still axis extent, D8's ruling: a named plane's still
+// index runs over that plane's own axis, sagittal over the volume's
+// columns, coronal over its rows, axial and acquired over its slices, and
+// the page learns each axis's extent from the construct reply, never by
+// computing it. Oblique carries no still axis, so it wraps nothing.
+function volumeAxisExtent(mode, extents) {
+  if (!Array.isArray(extents) || extents.length !== 3) return null;
+  if (mode === "sagittal") return extents[0];
+  if (mode === "coronal") return extents[1];
+  if (mode === "axial" || mode === "acquired") return extents[2];
+  return null;
+}
+
+// The wire code's window function token, D9's reply the page adopts as the
+// cell's shown window: 0 LINEAR, 1 LINEAR_EXACT, 2 SIGMOID.
+function volumeWindowFnName(code) {
+  if (code === 1) return "LINEAR_EXACT";
+  if (code === 2) return "SIGMOID";
+  return "LINEAR";
 }
 
 // The pointer's client position on one pixel of the plane's grid, read
@@ -14526,7 +14717,7 @@ function volumeWindowMessage(vp, win) {
     centre: Number(win && win.center),
     width: Number(win && win.width),
     invert: vp && vp.invert ? 1 : 0,
-    windowFn: volumeWindowFnWire(win && win.fn),
+    function: volumeWindowFnWire(win && win.fn),
   };
 }
 
@@ -14556,8 +14747,15 @@ let volumeNextId = 1;
 let volumeRaf = 0;
 // The page's numeric series keys, one staged set per key, per spawn.
 const volumeSeriesIds = new Map();
-// The series keys whose bytes this spawn already holds.
-const volumeStagedKeys = new Set();
+// The staged record, S1 and D1: a key is "staging" while its bytes are in
+// flight, so three preset cells over one series post the bytes once, and
+// "resident" once a construct took them. The worker drops a series' staged
+// bytes on its construct and the residency on the last release, so the
+// record is only a plan: a construct that answers not-staged re-stages.
+const volumeStagedKeys = new Map();
+// The cells waiting for one key's staging to finish, with the generations
+// they captured, S1's shared staging.
+const volumeStageWaiters = new Map();
 // The correlation id to the reply's own continuation.
 const volumePending = new Map();
 
@@ -14591,8 +14789,12 @@ function volumeSend(message, transfer, onReply) {
   }
 }
 
-function volumeReply(message) {
+function volumeReply(message, source) {
   if (!message || typeof message !== "object") return;
+  // N3, defence in depth: a reply or a trap from a worker this page has
+  // already terminated carries the old spawn, so it is dropped and a late
+  // trap cannot kill the respawn.
+  if (source && source.__ocelliSpawn !== volumeSpawn) return;
   if (message.kind === "trap") { volumeTrap(); return; }
   if (message.kind === "events") { volumeEvents(message.events); return; }
   const resume = Number.isSafeInteger(message.id) ? volumePending.get(message.id) : null;
@@ -14648,6 +14850,10 @@ function volumeFlush() {
       volumeSendProbe(vp);
     }
   }
+  // S3: the ring's one drain per animation frame rides the same callback
+  // that flushed the batched requests, the `status` message the contract
+  // reserves for it. No message drains as a side effect and no timer runs.
+  if (volumeWorker) volumeSend({ kind: "status", id: volumeNextId++ }, null, null);
 }
 
 // The orientation mode's one entry point, the per-cell select and the MPR
@@ -14660,9 +14866,27 @@ function volumeSetMode(vp, mode) {
   if (mprCell(vp)) {
     if (vp.mprMode === mode) return;
     vp.mprMode = mode;
-    vp.mprPlaneDirty = true;
+    // The entry still index, D8's ruling: a named plane starts at the
+    // centre of its own axis, the acquired plane at the slice holding the
+    // image the cell left the stack with.
+    if (mode === "acquired") {
+      vp.viewIndex = Number.isInteger(vp.mprStackIndex) ? vp.mprStackIndex : vp.viewIndex;
+      const staged = volumeStagedPosition(seriesOf(vp), vp.viewIndex);
+      if (staged !== null) vp.mprIndex = staged;
+      vp.mprPendingStart = false;
+    } else {
+      const extent = volumeAxisExtent(mode, vp.mprExtents);
+      if (extent) {
+        vp.mprIndex = Math.floor(extent / 2);
+        vp.viewIndex = vp.mprIndex;
+        vp.mprPendingStart = false;
+      } else {
+        vp.mprPendingStart = true;
+      }
+    }
     syncStage(vp);
     scheduleLink();
+    scheduleHistogram();
     volumeSchedule();
     return;
   }
@@ -14677,11 +14901,15 @@ function volumeEnterCell(vp, mode) {
   }
   if (vp.tileMode) setTileMode(vp, false, true);
   vp.mprMode = mode;
-  vp.mprIndex = vp.viewIndex;
+  vp.mprStackIndex = vp.viewIndex;
+  vp.mprPendingStart = true;
+  hideFault(vp);
   syncStage(vp);
   // The cell entered an MPR mode, so the reference-line link redraws from
-  // the state the mode set.
+  // the state the mode set, and the histogram refuses by name, D6: the
+  // previous frame's bars must not stand beside the plane.
   scheduleLink();
+  scheduleHistogram();
   volumePrepareCell(vp);
 }
 
@@ -14691,6 +14919,7 @@ function volumeEnterCell(vp, mode) {
 // because a transferred element cannot get a 2D context again.
 function volumeLeaveCell(vp) {
   if (!mprCell(vp)) return;
+  const named = vp.mprMode !== "acquired";
   if (vp.mprResidency) {
     volumeSend({
       kind: "release", id: volumeNextId++, generation: vp.mprGeneration,
@@ -14701,13 +14930,27 @@ function volumeLeaveCell(vp) {
   vp.mprGeneration += 1;
   vp.mprResidency = 0;
   vp.mprFacts = null;
+  vp.mprWindow = null;
+  vp.mprEntryWindow = null;
+  vp.mprExtents = null;
+  vp.mprPendingStart = false;
   vp.mprPlaneDirty = false;
   vp.mprWindowDirty = false;
   vp.mprResizeDirty = false;
   vp.mprProbeDirty = false;
+  // A named plane's still index lived in viewIndex, D8: the stack image
+  // the cell left with comes back, so the stack view and the series'
+  // remembered position are the reader's own.
+  if (named && Number.isInteger(vp.mprStackIndex) && vp.mprStackIndex >= 0) {
+    vp.viewIndex = vp.mprStackIndex;
+    const series = seriesOf(vp);
+    if (series) positions.set(series.key, vp.viewIndex);
+  }
   if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
   syncStage(vp);
   scheduleLink();
+  scheduleHistogram();
+  volumeSchedule();
   if (currentImage(vp)) showIndex(vp, vp.viewIndex);
 }
 
@@ -14736,9 +14979,13 @@ function volumePrepareCell(vp) {
   vp.mprFacts = null;
   vp.mprSeriesKey = "";
   const frameBox = vp.dom.frame.getBoundingClientRect();
+  // D3: the bind and the resize exports take CSS width, CSS height and the
+  // device scale separately, and derive the device extent themselves, so
+  // the page sends the CSS box and the ratio, never the box multiplied by
+  // the ratio again.
   const dpr = window.devicePixelRatio || 1;
-  const width = Math.max(1, Math.round(frameBox.width * dpr));
-  const height = Math.max(1, Math.round(frameBox.height * dpr));
+  const width = Math.max(1, Math.round(frameBox.width));
+  const height = Math.max(1, Math.round(frameBox.height));
   vp.mprSentWidth = width;
   vp.mprSentHeight = height;
   vp.mprSentDpr = dpr;
@@ -14770,9 +15017,10 @@ function volumeStageContinues(vp, generation, reply) {
   volumeStageSeries(vp, generation);
 }
 
-// The series' bytes, each at its position in the page's stack order
-// through the staged plan. A series this spawn already staged is reused:
-// three preset cells over one series post the bytes once.
+// The series' bytes, each at its dense staged position, N1, and each once
+// per residency, S1: a key that is staging holds its waiters, and a key
+// whose construct took the bytes is resident until a not-staged answer
+// says the worker dropped them, D1.
 function volumeStageSeries(vp, generation) {
   const series = seriesOf(vp);
   const key = vp.seriesKey;
@@ -14780,7 +15028,12 @@ function volumeStageSeries(vp, generation) {
     volumeSentence("The series holds no drawable slice, so there is no volume to construct.");
     return;
   }
-  if (volumeStagedKeys.has(key)) { volumeConstructCell(vp, generation); return; }
+  const state = volumeStagedKeys.get(key);
+  if (state === "staging") {
+    volumeStageWaiters.get(key).push({ vp, generation });
+    return;
+  }
+  if (state === "resident") { volumeConstructCell(vp, generation); return; }
   const plan = volumeStagePlan(series);
   if (!plan.length) {
     volumeSentence("The series holds no drawable slice, so there is no volume to construct.");
@@ -14791,11 +15044,21 @@ function volumeStageSeries(vp, generation) {
     volumeSentence("The page's series keys are past the volume route's count, so the volume is not constructed.");
     return;
   }
+  volumeStagedKeys.set(key, "staging");
+  volumeStageWaiters.set(key, []);
   let remaining = plan.length;
   let stopped = false;
+  const abandon = () => {
+    // The staging died or its cell left: the record resets, so a later
+    // entry stages the series again, and the waiters' own next use
+    // re-prepares them.
+    if (volumeStagedKeys.get(key) === "staging") volumeStagedKeys.delete(key);
+    volumeStageWaiters.delete(key);
+  };
   const fail = () => {
     if (stopped) return;
     stopped = true;
+    abandon();
     volumeSentence("The series' slices could not be staged, so the volume is not constructed.");
   };
   for (const entry of plan) {
@@ -14804,22 +15067,51 @@ function volumeStageSeries(vp, generation) {
     image.file.arrayBuffer().then((body) => {
       // A cell the page has left stages nothing: its generation moved on
       // and its own entry chain is dead.
-      if (stopped || generation !== vp.mprGeneration || !mprCell(vp)) return;
+      if (stopped) return;
+      if (generation !== vp.mprGeneration || !mprCell(vp)) {
+        abandon();
+        return;
+      }
       volumeSend({
-        kind: "bytes", id: volumeNextId++, series: seriesId,
-        instance: entry.instance, stack: entry.stack,
-        body, raw: true, boundary: undefined,
+        kind: "bytes", id: volumeNextId++, generation,
+        series: seriesId, viewport: vp.cell,
+        index: entry.stack, responseKind: 0, buffer: body,
       }, [body], (reply) => {
         if (stopped || generation !== vp.mprGeneration) return;
         if (!reply || reply.ok !== true) { fail(); return; }
         remaining -= 1;
         if (remaining === 0) {
-          volumeStagedKeys.add(key);
+          volumeStagedKeys.set(key, "resident");
+          const waiting = volumeStageWaiters.get(key) || [];
+          volumeStageWaiters.delete(key);
           volumeConstructCell(vp, generation);
+          for (const waiter of waiting) volumeConstructCell(waiter.vp, waiter.generation);
         }
       });
     }, fail);
   }
+}
+
+// The entry still index, the ruling on D8: a named plane starts at the
+// centre of its own axis, floor(extent / 2), and the acquired plane at
+// the slice holding the cell's current image, found through the staged
+// stack positions. The extents are the construct reply's, never a page
+// computation.
+function volumeStartIndex(vp) {
+  vp.mprPendingStart = false;
+  if (vp.mprMode === "acquired") {
+    const staged = volumeStagedPosition(seriesOf(vp), vp.mprStackIndex);
+    if (staged === null) return;
+    vp.mprIndex = staged;
+    vp.viewIndex = vp.mprStackIndex;
+    const series = seriesOf(vp);
+    if (series) positions.set(series.key, vp.viewIndex);
+    return;
+  }
+  const extent = volumeAxisExtent(vp.mprMode, vp.mprExtents);
+  if (!extent) return;
+  vp.mprIndex = Math.floor(extent / 2);
+  vp.viewIndex = vp.mprIndex;
 }
 
 function volumeConstructCell(vp, generation) {
@@ -14828,12 +15120,27 @@ function volumeConstructCell(vp, generation) {
     series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
   }, null, (reply) => {
     if (generation !== vp.mprGeneration || !mprCell(vp)) return;
-    if (!reply || reply.ok !== true || !Number.isSafeInteger(reply.residency) || reply.residency <= 0) {
+    if (!reply || reply.ok !== true || !Number.isSafeInteger(reply.residencyId) || reply.residencyId <= 0) {
+      // D1: the worker drops a series' staged bytes on its construct and
+      // the residency on its last release, and the page cannot know when,
+      // so a construct that answers not-staged re-stages. The re-staged
+      // set builds and constructs once, so the answer cannot loop.
+      if (reply && reply.name === "not-staged") {
+        const key = vp.seriesKey;
+        if (volumeStagedKeys.get(key) === "resident") volumeStagedKeys.delete(key);
+        volumeStageSeries(vp, generation);
+        return;
+      }
       volumeRefuseSentence(reply);
       return;
     }
-    vp.mprResidency = reply.residency;
+    vp.mprResidency = reply.residencyId;
+    vp.mprExtents = Array.isArray(reply.extents) && reply.extents.length === 3
+      ? reply.extents
+      : null;
     vp.mprSeriesKey = vp.seriesKey;
+    vp.mprEntryWindow = null;
+    if (vp.mprPendingStart) volumeStartIndex(vp);
     vp.mprPlaneDirty = true;
     volumeSchedule();
   });
@@ -14889,8 +15196,10 @@ function volumeLayout(vp) {
     leavePointerFor(vp);
   }
   const dpr = window.devicePixelRatio || 1;
-  const width = Math.max(1, Math.round(boxWidth * dpr));
-  const height = Math.max(1, Math.round(boxHeight * dpr));
+  // D3: the sent extent is the CSS box and the ratio separately, and the
+  // comparison keeps those units, never the device extent twice squared.
+  const width = Math.max(1, Math.round(boxWidth));
+  const height = Math.max(1, Math.round(boxHeight));
   if (!facts || (width === vp.mprSentWidth && height === vp.mprSentHeight && dpr === vp.mprSentDpr)) return;
   vp.mprSentWidth = width;
   vp.mprSentHeight = height;
@@ -14903,25 +15212,38 @@ function volumeSendPlane(vp) {
   const fields = volumePlaneFields(vp);
   if (!fields) return;
   const generation = vp.mprGeneration;
-  const residency = vp.mprResidency;
   volumeSend({
-    kind: "plane", id: volumeNextId++, generation, residency, viewport: vp.cell,
+    kind: "plane", id: volumeNextId++, generation,
+    series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
     mode: fields.mode, index: fields.index,
     horizontal: fields.horizontal, vertical: fields.vertical,
-  }, null, (reply) => volumePlaneReply(vp, generation, residency, reply));
+  }, null, (reply) => volumePlaneReply(vp, generation, reply));
 }
 
 // A reply from a generation the page has left, or whose residency no
 // longer names the cell's resident volume, is discarded before use. An
 // accepted reply's facts are the plane's grid, and the canvas box is
-// re-laid from them.
-function volumePlaneReply(vp, generation, residency, reply) {
+// re-laid from them. D9: the reply's applied window becomes the cell's
+// shown window, so the corner text, the highlighted window-list row and
+// the start of a W/L drag all read the window actually drawn, and the
+// residency's first applied window is the list's auto row's restore.
+function volumePlaneReply(vp, generation, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
-  if (!reply || reply.ok !== true || reply.residency !== residency) {
+  if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
     volumeRefuseSentence(reply);
     return;
   }
-  vp.mprFacts = reply.facts;
+  vp.mprFacts = {
+    width: reply.width, height: reply.height,
+    columnMm: reply.columnMm, rowMm: reply.rowMm,
+    absent: reply.absent, letters: reply.letters,
+  };
+  vp.mprWindow = {
+    center: reply.windowCentre,
+    width: reply.windowWidth,
+    fn: volumeWindowFnName(reply.windowFunction),
+  };
+  if (!vp.mprEntryWindow) vp.mprEntryWindow = { ...vp.mprWindow };
   volumeLayout(vp);
 }
 
@@ -14935,7 +15257,7 @@ function volumeSendWindow(vp) {
   if (!win) return;
   volumeSend({
     kind: "window", id: volumeNextId++, generation: vp.mprGeneration,
-    residency: vp.mprResidency, viewport: vp.cell,
+    series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
     ...volumeWindowMessage(vp, win),
   }, null, null);
 }
@@ -14968,16 +15290,16 @@ function volumeRequestProbe(vp, column, row) {
 
 function volumeSendProbe(vp) {
   const generation = vp.mprGeneration;
-  const residency = vp.mprResidency;
   const column = vp.mprProbeColumn;
   const row = vp.mprProbeRow;
   volumeSend({
-    kind: "probe", id: volumeNextId++, generation, residency,
+    kind: "probe", id: volumeNextId++, generation,
+    series: volumeSeriesId(vp.seriesKey),
     viewport: vp.cell, column, row,
-  }, null, (reply) => volumeProbeReply(vp, generation, residency, column, row, reply));
+  }, null, (reply) => volumeProbeReply(vp, generation, column, row, reply));
 }
 
-function volumeProbeReply(vp, generation, residency, column, row, reply) {
+function volumeProbeReply(vp, generation, column, row, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp) || !reply) return;
   if (reply.ok !== true) {
     // A refused probe names the refusal in its own reply and lands no ring
@@ -14990,7 +15312,7 @@ function volumeProbeReply(vp, generation, residency, column, row, reply) {
     }
     return;
   }
-  if (reply.residency !== residency) return;
+  if (reply.residencyId !== vp.mprResidency) return;
   if (valueState.cell !== vp.cell || valueState.column !== column || valueState.row !== row) return;
   valueState.shown = volumeProbeWords(reply);
   valueState.shownColumn = column;
@@ -15003,8 +15325,9 @@ function volumeProbeReply(vp, generation, residency, column, row, reply) {
 // point's display only.
 function volumeProbeWords(reply) {
   if (!Number.isFinite(reply.value)) return "";
-  const patient = Array.isArray(reply.patient) && reply.patient.length === 3
-    ? "  (" + reply.patient.map((word) => Number(word).toFixed(2)).join(", ") + ")"
+  const patient = [reply.patientX, reply.patientY, reply.patientZ].every(Number.isFinite)
+    ? "  (" + [reply.patientX, reply.patientY, reply.patientZ]
+      .map((word) => Number(word).toFixed(2)).join(", ") + ")"
     : "";
   return String(reply.value) + patient;
 }
@@ -15055,34 +15378,47 @@ function volumeEnsure() {
     volumeSentence("The volume worker could not start, so the MPR modes show nothing.");
     return null;
   }
-  volumeWorker.onmessage = (event) => volumeReply(event && event.data);
+  volumeWorker.__ocelliSpawn = volumeSpawn;
+  volumeWorker.onmessage = (event) => volumeReply(event && event.data, event && event.target);
   volumeWorker.onerror = () => volumeTrap();
   return volumeWorker;
 }
 
-// The trap's owner respawn. The worker is terminated, the cohort's state
-// dies, every MPR cell's generation bumps and its canvas is replaced, and
-// the cells are re-staged: bind, bytes, construct, then the batched plane.
+// The trap's owner recovery, S4: the worker is terminated and the cohort's
+// state dies, every MPR cell, hidden or shown, learns of the trap and
+// shows its named refusal, and the respawn waits for the next user action
+// that needs the worker, the remote pair's precedent, never immediate and
+// never in a loop: a deterministic trap would otherwise respawn, re-read
+// every file, re-stage and trap again without end. The next entry, mode
+// change or scroll on a cell respawns through volumeEnsure.
 function volumeTrap() {
   const worker = volumeWorker;
   volumeWorker = null;
   if (worker) { try { worker.terminate(); } catch { /* already gone */ } }
   volumePending.clear();
   volumeStagedKeys.clear();
+  volumeStageWaiters.clear();
   volumeSeriesIds.clear();
-  const cells = [];
-  for (const vp of shownViewports()) {
-    if (!mprCell(vp)) continue;
-    vp.mprGeneration += 1;
-    vp.mprResidency = 0;
+  for (const vp of viewports) {
+    if (!mprCell(vp) || !vp.dom) continue;
+    vp.mprGeneration += 1;    vp.mprResidency = 0;
     vp.mprFacts = null;
+    vp.mprWindow = null;
+    vp.mprEntryWindow = null;
+    vp.mprExtents = null;
+    vp.mprPendingStart = false;
     vp.mprSeriesKey = "";
     vp.mprSpawn = -1;
     vp.mprTransferred = false;
-    cells.push(vp);
+    vp.mprPlaneDirty = false;
+    vp.mprWindowDirty = false;
+    vp.mprResizeDirty = false;
+    vp.mprProbeDirty = false;
+    if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
+    vp.dom.fault.hidden = false;
+    vp.dom.fault.textContent = "The volume worker hit a trap, so this cell's plane stopped. Use the cell again to restart the volume route.";
   }
-  volumeSentence("The volume worker hit a trap, so every MPR cell is restaged.");
-  for (const vp of cells) volumePrepareCell(vp);
+  volumeSentence("The volume worker hit a trap, so the volume route restarts on the next use.");
 }
 
 function volumeSentence(text) {

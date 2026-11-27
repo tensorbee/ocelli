@@ -10495,17 +10495,19 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
     // membership: each declared writer carries its own expected count, so
     // a new write inside a declared body moves a number here as surely as
     // one outside them. The commit block carries one of each field,
-    // loadSeries's reset and showIndex's kind clear and its
-    // preset-not-offered clear and resetView's undrawable clear carry the
-    // rest, and the retired drafts (the activation clear and the
-    // hidden-cell, drag, pointer-up, layout and focus clears) are one
-    // draft write each, exactly as D9 declares them.
+    // chooseWindow's MPR branch carries three more of each, S6's preset
+    // and the auto row's restore beside the numeric window, loadSeries's
+    // reset and showIndex's kind clear and its preset-not-offered clear
+    // and resetView's undrawable clear carry the rest, and the retired
+    // drafts (the activation clear and the hidden-cell, drag, pointer-up,
+    // layout and focus clears) are one draft write each, exactly as D9
+    // declares them.
     let expected: &[(&str, &str, usize)] = &[
-        ("chooseWindow", ".overrideWindow =", 2),
+        ("chooseWindow", ".overrideWindow =", 4),
         ("loadSeries", ".overrideWindow =", 1),
         ("showIndex", ".overrideWindow =", 1),
         ("resetView", ".overrideWindow =", 1),
-        ("chooseWindow", ".draftWindow =", 2),
+        ("chooseWindow", ".draftWindow =", 4),
         ("loadSeries", ".draftWindow =", 1),
         ("showIndex", ".draftWindow =", 1),
         ("resetView", ".draftWindow =", 1),
@@ -10514,7 +10516,7 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("onPointerUp", ".draftWindow =", 1),
         ("setLayout", ".draftWindow =", 1),
         ("setActive", ".draftWindow =", 1),
-        ("chooseWindow", ".activePreset =", 1),
+        ("chooseWindow", ".activePreset =", 4),
         ("loadSeries", ".activePreset =", 1),
         ("showIndex", ".activePreset =", 2),
         ("resetView", ".activePreset =", 1),

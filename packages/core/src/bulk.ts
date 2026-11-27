@@ -212,9 +212,8 @@ export interface VolumeInstanceStaging {
  *
  * The view is constructed between the allocation and the write and is
  * unreachable afterwards, the only arrangement that is safe across a memory
- * growth. A refused stage releases the captured ticket and throws, leaving
- * the outstanding slot untouched, which the caller releases through
- * `volume_release_bulk`.
+ * growth. A refused stage releases the captured ticket itself and throws,
+ * leaving the outstanding slot untouched.
  */
 export function writeVolumeInstance(
   wasm: SessionVolumeExports,
@@ -230,17 +229,20 @@ export function writeVolumeInstance(
   if (staging.kind !== 0 && staging.kind !== 1) {
     throw new OcelliError("InvalidValue", "kind is not 0 or 1");
   }
-  if (staging.kind === 1 && (typeof staging.boundary !== "string" || staging.boundary === "")) {
-    throw new OcelliError("InvalidValue", "kind 1 carries no boundary");
+  let boundary = "";
+  if (staging.kind === 1) {
+    if (typeof staging.boundary !== "string" || staging.boundary === "") {
+      throw new OcelliError("InvalidValue", "kind 1 carries no boundary");
+    }
+    boundary = staging.boundary;
   }
-  const boundary = staging.kind === 1 ? staging.boundary : "";
   const ptr = wasm.volume_alloc(bytes.byteLength);
   if (!ptr) throw new OcelliError("AllocationRefused", "volume allocation refused");
   const ticket = wasm.volume_bulk_ticket();
   try {
     new Uint8Array(wasm.memory.buffer, ptr, bytes.byteLength).set(bytes);
     const staged = wasm.volume_stage(
-      ticket, bytes.byteLength, series, instance, stack, staging.kind, boundary ?? "",
+      ticket, bytes.byteLength, series, instance, stack, staging.kind, boundary,
     );
     if (!staged) throw new OcelliError("CommitRefused", "volume staging refused");
   } catch (error) { wasm.volume_release_bulk(ticket); throw error; }

@@ -480,7 +480,10 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    canvas: Scroll, the scrubber, the arrow keys and the wheel move the
    plane's still position, the W/L tool windows the plane, Invert inverts it,
    and the pointer readout names the value and patient position under the
-   pointer from the worker's probe. The other per-frame tools refuse by
+   pointer from the worker's probe. A window preset from the list applies to
+   the plane, the list's file window rows refuse because a plane has no file
+   window, and the cell's orientation letters and its corner window line are
+   the plane's own, from the worker's facts reply. The other per-frame tools refuse by
    name and keep the plane: the drawing and measure tools, the region
    window, the histogram, Key image and marks, the overlay planes and
    display shutter toggle, Rotate 90 and the flips, slice intersection, the

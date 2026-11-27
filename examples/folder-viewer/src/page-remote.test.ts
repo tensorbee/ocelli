@@ -793,7 +793,7 @@ describe("local writer isolation while a remote frame owns the cell", () => {
   });
 
   it("clears the corner, scale and edge writers over the remote canvas", () => {
-    const { h, vp } = ownedHarness(["assignText", "assignEdge", "remoteOwns", "paintOverlays", "paintScale", "paintEdges"]);
+    const { h, vp } = ownedHarness(["assignText", "assignEdge", "remoteOwns", "mprCell", "paintOverlays", "paintScale", "paintEdges"]);
     h.call("paintOverlays", vp);
     const dom = domOf(vp);
     expect(dom.corners.tl.textContent).toBe("");

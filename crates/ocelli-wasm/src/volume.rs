@@ -374,6 +374,10 @@ struct Residency {
     /// the pooled sampled slices' values with each slice's own padding
     /// range left out, PS3.3 C.7.5.1.1.2.
     initial_window: Option<CellWindow>,
+    /// The assembled volume's extents, columns, rows and slices, D8's
+    /// reply: a named plane's still index runs over that plane's own axis
+    /// and the page learns each axis's extent from the construct reply.
+    dims: [u32; 3],
     /// The automatic window's sample set, the stack route's own
     /// `series_sample` over the slice count, PS3.3 C.11.2.1.3.2, S3's lead
     /// ruling after slice C2b review pass 2. Kept so the pooled window's
@@ -446,7 +450,8 @@ struct CpuSlot {
 
 /// The plane facts one successful plane leaves behind for its reply, the
 /// post-pass's own spacing from the `OrthoImage` and the edge letters from
-/// the plane's own display cosines.
+/// the plane's own display cosines. D9 adds the window the plane was drawn
+/// under, the reply the page's shown-window record adopts.
 #[derive(Clone, Debug, PartialEq)]
 struct PlaneFacts {
     residency: u64,
@@ -458,6 +463,10 @@ struct PlaneFacts {
     absent: u32,
     /// Left, right, top, bottom, PS3.3 C.7.6.1.1.1's letters.
     letters: [&'static str; 4],
+    /// The window the worker applied to the plane, D9: the centre, the
+    /// width and the VOI LUT Function the drawn pixels name, `None` only
+    /// when no window was applied at all.
+    window: Option<(f32, f32, VoiFunction)>,
 }
 
 /// The probe reply's fixed record, copied out in the `copy_state` pattern:
@@ -588,7 +597,8 @@ pub(crate) enum TierCResizeStep {
     /// D3's ruling after slice C2b review pass 2. The step is absent when
     /// the extent did not move, `publication_rebuild_extent`'s answer.
     Rebuild([u32; 2]),
-    /// The blit presents the publication's bytes.
+    /// The blit presents the publication's bytes after the publish step
+    /// re-presented the held plane into the worker's bytes, D2.
     Blit,
 }
 
@@ -628,6 +638,11 @@ struct VolumeWorker {
     /// large enough to move tiny volumes near 256 MiB, so the eviction
     /// tests shrink the field through `set_residency_budget`.
     residency_budget: u64,
+    /// The code of the refusal the most recent construct, plane or window
+    /// call answered, 0 after a call that drew, S2's reply the worker names
+    /// without a ring read, S3: the ring drains once per animation frame,
+    /// never after each message.
+    last_refusal: u32,
     /// The next last-use stamp the least-recently-used eviction orders by.
     next_use: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -697,6 +712,7 @@ impl VolumeWorker {
             next_ticket: 1,
             next_residency_id: 1,
             residency_budget: VOLUME_RESIDENCY_BYTES,
+            last_refusal: 0,
             next_use: 0,
             #[cfg(not(target_arch = "wasm32"))]
             next_address: 1,
@@ -1104,6 +1120,8 @@ impl VolumeWorker {
             .map_err(VolumeRefusal::Volume)?;
         let id = u64::from(self.next_residency_id);
         self.next_residency_id = next_nonzero(self.next_residency_id);
+        // The assembled volume's extents, D8's reply.
+        let dims = volume.dims;
         // The plan's ownership ruling: the series' staged slots drop after
         // its successful construct. A refusal above returned early and kept
         // them for the retry.
@@ -1144,6 +1162,7 @@ impl VolumeWorker {
             modality: series_modality,
             photometric: series_photometric,
             initial_window,
+            dims,
             #[cfg(test)]
             sampled,
         });
@@ -1154,15 +1173,34 @@ impl VolumeWorker {
     /// Construct, and land a refused event on the ring when the construct
     /// refuses. The handle or 0, the export's own answer.
     fn construct_or_refuse(&mut self, series: u32, viewport: u32) -> u32 {
-        match self.construct(series, viewport) {
-            Ok(handle) => handle,
+        let outcome = self.construct(series, viewport);
+        match outcome {
+            Ok(handle) => {
+                self.record_refusal(None);
+                handle
+            }
             Err(refusal) => {
+                self.record_refusal(Some(refusal.clone()));
                 // A construct refusal names no volume, so the residency id
                 // at 0..8 stays 0.
                 self.push_refused(viewport, refusal, 0);
                 0
             }
         }
+    }
+
+    /// Record the refusal code the most recent construct, plane or window
+    /// call answered, or clear the record when the call drew, S3: the ring
+    /// drains once per animation frame, never after each message, so a
+    /// refusal reply names itself from this record, never from a ring
+    /// event read.
+    fn record_refusal(&mut self, refusal: Option<VolumeRefusal>) {
+        self.last_refusal = refusal.map_or(0, VolumeRefusal::code);
+    }
+
+    /// The recorded code, 0 when the last call drew.
+    pub(crate) fn refusal_code(&self) -> u32 {
+        self.last_refusal
     }
 
     /// Release one viewport's hold on one series' residency.
@@ -1482,6 +1520,29 @@ impl VolumeWorker {
             .map(|cell| cell.residency)
     }
 
+    /// One residency's extents, columns, rows and slices, D8's reply the
+    /// construct status carries: a named plane's still index runs over that
+    /// plane's own axis, and the page learns each axis's extent from the
+    /// construct reply, never by computing it. Unknown handle, no extents.
+    pub(crate) fn extents(&self, handle: u32) -> Vec<u32> {
+        self.residencies
+            .iter()
+            .find(|residency| residency.id == u64::from(handle))
+            .map(|residency| residency.dims.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// One series' residency handle, the conformed contract's own
+    /// resolution for the plane, window and probe messages, S2. An unknown
+    /// series answers 0.
+    pub(crate) fn residency_of_series(&self, series: u32) -> u32 {
+        self.residencies
+            .iter()
+            .find(|residency| residency.series == series)
+            .and_then(|residency| u32::try_from(residency.id).ok())
+            .unwrap_or(0)
+    }
+
     /// Retain one GPU cell's canvas for the recovery driver's surface
     /// re-attach, AC22 and review D3. wasm32 only, because web-sys is.
     #[cfg(target_arch = "wasm32")]
@@ -1548,25 +1609,21 @@ impl VolumeWorker {
             // canvas table, wasm32 only.
             None => return Ok(()),
         }
-        // The raster is resized; the held plane re-presents at the new
-        // device extent without a re-reslice. A real draw lands the
-        // presented event.
-        if self.re_present(index)? {
-            let viewport = self
-                .cells
-                .get(index)
-                .and_then(Option::as_ref)
-                .map(|cell| cell.viewport)
-                .unwrap_or(viewport);
-            let id = self
-                .cells
-                .get(index)
-                .and_then(Option::as_ref)
-                .map(|cell| cell.residency)
-                .unwrap_or(0);
-            self.push_presented(viewport, id);
-        }
+        // D2: the worker's step publishes nothing. The publication still
+        // holds the attach extent, so a blit here would refuse
+        // `Raster(Length)` and strand the resize; the seam's Blit step
+        // presents the held plane after the rebuild and blits then.
         Ok(())
+    }
+
+    /// The seam's tier C publish step, D2: re-present the held plane into
+    /// the slot's bytes at the raster's current extent and answer whether a
+    /// plane was drawn. The resize's worker step resizes the raster and
+    /// publishes nothing; this step runs after the publication rebuild, and
+    /// the blit takes the bytes after it.
+    pub(crate) fn present_held_plane(&mut self, viewport: u32) -> Result<bool, VolumeRefusal> {
+        let index = self.cell_index(viewport)?;
+        self.re_present(index)
     }
 
     /// Link one cell to a residency: the construct's own answer. The
@@ -1684,7 +1741,12 @@ impl VolumeWorker {
                 .ok_or((VolumeRefusal::UnknownResidency, id))?;
             resolve_plane(volume, base, request).map_err(|r| (r, id))?
         };
-        let facts = plane_facts(id, viewport, &geometry, &image);
+        let applied_window = self
+            .cells
+            .get(cell_index)
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.window);
+        let facts = plane_facts(id, viewport, &geometry, &image, applied_window.as_ref());
         let cell_plane = CellPlane {
             geometry,
             image,
@@ -2134,7 +2196,13 @@ impl VolumeWorker {
             .and_then(|cell| cell.window)
             .ok_or(VolumeRefusal::Window)?;
         let chain = chain_of(&residency.modality, residency.photometric, &window)?;
-        let facts = plane_facts(entry.residency, entry.viewport, &geometry, &image);
+        let facts = plane_facts(
+            entry.residency,
+            entry.viewport,
+            &geometry,
+            &image,
+            Some(&window),
+        );
         let cpu = self
             .cells
             .get(index)
@@ -2269,6 +2337,17 @@ fn resolve_plane(
 /// the invert flag, and the VOI LUT Function, wire code 0 LINEAR,
 /// 1 LINEAR_EXACT, 2 SIGMOID, the three functions
 /// `function_label` spells.
+/// The VOI LUT Function's wire code, 0 LINEAR, 1 LINEAR_EXACT, 2 SIGMOID,
+/// the inverse of `parse_window`'s match and the facts record's own byte,
+/// D9's applied window's function field.
+fn function_wire(function: VoiFunction) -> u32 {
+    match function {
+        VoiFunction::Linear => 0,
+        VoiFunction::LinearExact => 1,
+        VoiFunction::Sigmoid => 2,
+    }
+}
+
 fn parse_window(
     centre: f64,
     width: f64,
@@ -2412,12 +2491,15 @@ fn present_cpu_slot(
 /// own: width, height and the two millimetre steps from the `OrthoImage`
 /// itself, the absent count, and the edge letters from the plane's own
 /// display row and column cosines with the direction-to-letter rule and
-/// left, right, top, bottom order, PS3.3 C.7.6.2.1-1 and C.7.6.1.1.1.
+/// left, right, top, bottom order, PS3.3 C.7.6.2.1-1 and C.7.6.1.1.1. D9
+/// adds the window the plane was drawn under, the applied window the page
+/// holds as the cell's shown window.
 fn plane_facts(
     residency: u64,
     viewport: u32,
     geometry: &ObliquePlane,
     image: &OrthoImage,
+    window: Option<&CellWindow>,
 ) -> PlaneFacts {
     let absent = image
         .samples
@@ -2440,6 +2522,7 @@ fn plane_facts(
             opposite_letter(bottom),
             bottom,
         ],
+        window: window.map(|applied| (applied.centre, applied.width, applied.function)),
     }
 }
 
@@ -2600,10 +2683,12 @@ impl PlaneFacts {
     /// The fixed record's bytes: the residency id as a `u64` at 0..8, the
     /// viewport as a `u32` at 8..12, width and height as `u32` at 12..20,
     /// the two millimetre steps as `f64` at 20..36, the absent count as a
-    /// `u32` at 36..40, and the four letters as single ASCII bytes at
-    /// 40..44 in left, right, top, bottom order.
+    /// `u32` at 36..40, the four letters as single ASCII bytes at 40..44 in
+    /// left, right, top, bottom order, and D9's applied window: the centre
+    /// as an `f32` at 44..48, the width as an `f32` at 48..52, the VOI LUT
+    /// Function wire code as a `u8` at 52, and three zero bytes at 53..56.
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(44);
+        let mut out = Vec::with_capacity(56);
         out.extend_from_slice(&self.residency.to_le_bytes());
         out.extend_from_slice(&self.viewport.to_le_bytes());
         out.extend_from_slice(&self.width.to_le_bytes());
@@ -2615,6 +2700,14 @@ impl PlaneFacts {
             let bytes = letter.as_bytes();
             out.push(bytes.first().copied().unwrap_or(b'?'));
         }
+        let (centre, width, function) = self
+            .window
+            .map(|(centre, width, function)| (centre, width, function_wire(function)))
+            .unwrap_or((0.0, 0.0, 0_u32));
+        out.extend_from_slice(&centre.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.push(u8::try_from(function).unwrap_or(0));
+        out.extend_from_slice(&[0_u8; 3]);
         out
     }
 }
@@ -3079,6 +3172,37 @@ pub fn volume_release(series: u32, viewport: u32) -> u32 {
     u32::from(released)
 }
 
+/// One residency's extents as columns, rows and slices, D8's reply the
+/// construct status carries: a named plane's still index runs over that
+/// plane's own axis, the 2026-11-24 ruling on `named_plane`, and the page
+/// learns each axis's extent from the construct reply. An unknown handle
+/// answers no extents.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_extents))]
+#[must_use]
+pub fn volume_extents(handle: u32) -> Vec<u32> {
+    with_worker(|worker| worker.extents(handle)).unwrap_or_default()
+}
+
+/// One series' residency handle, S2's reply the conformed contract's
+/// plane, window and probe messages resolve: those messages carry
+/// `series`, and the worker names the volume they ask for from it. An
+/// unknown series answers 0.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_residency))]
+#[must_use]
+pub fn volume_residency(series: u32) -> u32 {
+    with_worker(|worker| worker.residency_of_series(series)).unwrap_or(0)
+}
+
+/// The code of the refusal the most recent construct, plane or window call
+/// answered, 0 after a call that drew, S3: the ring drains once per
+/// animation frame, never after each message, so a refusal reply names
+/// itself from this record instead of reading a refused ring event.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_refusal_code))]
+#[must_use]
+pub fn volume_refusal_code() -> u32 {
+    with_worker(|worker| worker.refusal_code()).unwrap_or(0)
+}
+
 /// Header plus pending events, already copied out of the ring. There is no
 /// `ring_ptr`. A pointer would be a view over linear memory.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_drain_events))]
@@ -3116,10 +3240,13 @@ pub fn volume_plane(
     horizontal: f64,
     vertical: f64,
 ) -> u32 {
-    let drawn =
-        with_worker(|worker| worker.plane(handle, viewport, mode, index, horizontal, vertical))
-            .map(|result| result.is_ok())
-            .unwrap_or(false);
+    let drawn = with_worker(|worker| {
+        let outcome = worker.plane(handle, viewport, mode, index, horizontal, vertical);
+        let ok = outcome.is_ok();
+        worker.record_refusal(outcome.err());
+        ok
+    })
+    .unwrap_or(false);
     u32::from(drawn)
 }
 
@@ -3139,10 +3266,13 @@ pub fn volume_window(
     invert: u32,
     function: u32,
 ) -> u32 {
-    let updated =
-        with_worker(|worker| worker.window(handle, viewport, centre, width, invert, function))
-            .map(|result| result.is_ok())
-            .unwrap_or(false);
+    let updated = with_worker(|worker| {
+        let outcome = worker.window(handle, viewport, centre, width, invert, function);
+        let ok = outcome.is_ok();
+        worker.record_refusal(outcome.err());
+        ok
+    })
+    .unwrap_or(false);
     u32::from(updated)
 }
 
@@ -3465,10 +3595,23 @@ mod glue {
                         retain(viewport, &canvas, rebuild)?;
                     }
                     TierCResizeStep::Blit => {
-                        let bytes = with_worker(|worker| Some(worker.cpu_bytes(viewport)))
-                            .unwrap_or(None)
-                            .unwrap_or_default();
-                        blit(viewport, &bytes).map_err(refusal_string)?;
+                        // D2: the publish step presents the held plane into
+                        // the worker's bytes at the rebuilt publication's
+                        // extent, and only a presented plane blits. The
+                        // presented event follows a publish that drew.
+                        let drew = worker_result(|worker| worker.present_held_plane(viewport))?;
+                        if drew {
+                            let bytes = with_worker(|worker| Some(worker.cpu_bytes(viewport)))
+                                .unwrap_or(None)
+                                .unwrap_or_default();
+                            blit(viewport, &bytes).map_err(refusal_string)?;
+                            let id = with_worker(|worker| worker.cell_residency(viewport))
+                                .unwrap_or(None)
+                                .unwrap_or(0);
+                            if id != 0 {
+                                with_worker(|worker| worker.push_presented(viewport, id));
+                            }
+                        }
                     }
                 }
             }
@@ -8178,19 +8321,39 @@ mod tests {
         // The facts reply's fixed record: the residency id as a u64 at
         // 0..8, the viewport as a u32 at 8..12, width and height as u32 at
         // 12..20, the two millimetre steps as f64 at 20..36, the absent
-        // count as a u32 at 36..40, and the four letters as single ASCII
-        // bytes at 40..44 in left, right, top, bottom order. The AC1
-        // sagittal plane's facts are the hand-computed ones: width 3,
+        // count as a u32 at 36..40, the four letters as single ASCII bytes
+        // at 40..44 in left, right, top, bottom order, and D9's applied
+        // window: the centre as an f32 at 44..48, the width as an f32 at
+        // 48..52, the VOI LUT Function wire code as a u8 at 52, 0 LINEAR,
+        // 1 LINEAR_EXACT, 2 SIGMOID, and three zero bytes at 53..56. The
+        // AC1 sagittal plane's facts are the hand-computed ones: width 3,
         // height 3, column_mm 0.8, row_mm 10.0, no absent sample, letters
-        // A, P, H, F, PS3.3 C.7.6.2.1-1 and C.7.6.1.1.1.
+        // A, P, H, F, PS3.3 C.7.6.2.1-1 and C.7.6.1.1.1. The window is the
+        // one the worker applied to the drawn plane, D9: the file window
+        // the construct set, centre 11 and width 4 under LINEAR, PS3.3
+        // C.11.2.
         reset();
-        stage_ac1(25, "1", "0");
+        for k in 0..3_u32 {
+            stage_slice(
+                25,
+                k,
+                &SliceSpec {
+                    instance: k,
+                    ipp: [0.0, 0.0, f64::from(k) * 10.0],
+                    rows: 3,
+                    columns: 4,
+                    pixel: ac1_pixels(k),
+                    window: Some(("11", "4")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
         bind_cpu_cells(1, 8.0, 8.0);
         let handle = volume_construct(25, 0);
         assert_ne!(handle, 0);
         assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
         let record = volume_facts(0);
-        assert_eq!(record.len(), 44, "the fixed record's length");
+        assert_eq!(record.len(), 56, "the fixed record's length");
         let residency = bytes_to_u64(&record, 0);
         assert_eq!(residency, u64::from(handle));
         let viewport = le_u32(&record, 8);
@@ -8219,8 +8382,116 @@ mod tests {
             .map(|slot| slot.to_vec())
             .unwrap_or_default();
         assert_eq!(letters, b"APHF".to_vec(), "left, right, top, bottom");
+        // D9's applied window, the window the plane was drawn under.
+        let centre = f32::from_le_bytes(
+            record
+                .get(44..48)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        let width = f32::from_le_bytes(
+            record
+                .get(48..52)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        assert!((centre - 11.0).abs() < 1e-6, "the applied centre");
+        assert!((width - 4.0).abs() < 1e-6, "the applied width");
+        assert_eq!(record.get(52), Some(&0_u8), "the applied function, LINEAR");
+        assert!(
+            record
+                .get(53..56)
+                .unwrap_or(&[1, 1, 1])
+                .iter()
+                .all(|byte| *byte == 0),
+            "the reserved bytes are zero"
+        );
+        // A window the reader set answers as the applied window: the same
+        // values the next plane would draw under, D9.
+        assert_eq!(volume_window(handle, 0, 40.0, 400.0, 0, 2), 1);
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
+        let record = volume_facts(0);
+        let centre = f32::from_le_bytes(
+            record
+                .get(44..48)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        let width = f32::from_le_bytes(
+            record
+                .get(48..52)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        assert!(
+            (centre - 40.0).abs() < 1e-6,
+            "the reader's centre is applied"
+        );
+        assert!(
+            (width - 400.0).abs() < 1e-6,
+            "the reader's width is applied"
+        );
+        assert_eq!(
+            record.get(52),
+            Some(&2_u8),
+            "the reader's function, SIGMOID"
+        );
         // An unbound viewport answers an empty record.
         assert!(volume_facts(5).is_empty());
+    }
+
+    #[test]
+    fn the_construct_reply_names_the_volume_s_axis_extents() {
+        // D8's reply half. A named plane's still index runs over that
+        // plane's own axis, the 2026-11-24 ruling on `named_plane`, so the
+        // page learns each axis's extent from the construct reply and never
+        // wraps a still index by the slice count. The AC1 volume's extents
+        // are its dims: columns 4, rows 3, slices 3, so a sagittal plane's
+        // still axis holds 3 positions and a coronal one 3, while a wider
+        // fixture's sagittal axis holds its column count, not its slice
+        // count.
+        reset();
+        stage_ac1(63, "1", "0");
+        let handle = volume_construct(63, 0);
+        assert_ne!(handle, 0, "the AC1 volume constructs");
+        assert_eq!(
+            volume_extents(handle),
+            vec![4, 3, 3],
+            "columns, rows, slices"
+        );
+        // An unknown handle answers no extents.
+        assert!(volume_extents(9999).is_empty());
+    }
+
+    #[test]
+    fn the_series_resolves_to_its_residency_and_a_refusal_names_its_code() {
+        // S2's reply halves. The conformed contract's plane, window and
+        // probe messages carry `series`, not a residency handle, so the
+        // worker resolves the series' residency by name, and S3's one-drain
+        // ruling means a refusal's name comes from the record the failed
+        // call left, not from a ring event read: the code the last failed
+        // construct, plane or window answered, 0 after a drawn one.
+        reset();
+        stage_ac1(64, "1", "0");
+        bind_cpu_cells(1, 8.0, 8.0);
+        assert_eq!(volume_residency(64), 0, "no residency before the construct");
+        let handle = volume_construct(64, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(
+            volume_residency(64),
+            handle,
+            "the series resolves to its handle"
+        );
+        assert_eq!(
+            volume_residency(65),
+            0,
+            "an unknown series names no residency"
+        );
+        // A failed plane leaves its code; a drawn one clears it.
+        assert_eq!(volume_plane(9999, 0, 1, 0.0, 0.0, 0.0), 0);
+        assert_eq!(volume_refusal_code(), 30, "unknown-residency's code");
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        assert_eq!(volume_refusal_code(), 0, "a drawn call clears the record");
     }
 
     #[test]
@@ -8386,7 +8657,13 @@ mod tests {
         // AC24. The resize message resizes the tier C table's cell: the
         // raster's device extent follows the new CSS box and the held
         // plane re-presents at it, without a re-reslice, the facts aspect
-        // preserved through the view's spacing.
+        // preserved through the view's spacing. D2's ruling: the worker's
+        // own resize step publishes nothing, because the publication still
+        // holds the attach extent and a blit into it would refuse
+        // `Raster(Length)` and strand the resize. The bytes move only when
+        // the seam's Blit step presents them after the rebuild, so the
+        // worker step leaves the old extent's bytes and the publish step
+        // writes the new extent's.
         reset();
         // The fixture carries one file window pair per slice, centre 11
         // and width 4, PS3.3 C.11.2.1.2, so the initial window and the
@@ -8418,6 +8695,18 @@ mod tests {
         let after = cell_sample_bits(0);
         assert_eq!(after, before, "the resize did not re-reslice");
         assert_eq!(cell_facts(0), facts_before, "the plane facts are unchanged");
+        // D2: the worker's step published nothing, so the bytes are still
+        // the bind extent's, and the seam's Blit step writes the new
+        // extent's after the rebuild.
+        assert_eq!(
+            cell_bytes(0).len(),
+            4 * 3 * 4,
+            "the worker step published no bytes"
+        );
+        let drew = with_worker(|worker| worker.present_held_plane(0))
+            .unwrap_or(Err(VolumeRefusal::NoCell))
+            .unwrap_or(false);
+        assert!(drew, "the publish step presented the held plane");
         let bytes = cell_bytes(0);
         assert_eq!(bytes.len(), 8 * 6 * 4, "the new device extent's bytes");
         let reference = direct_frame(

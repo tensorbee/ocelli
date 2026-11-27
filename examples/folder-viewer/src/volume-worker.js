@@ -21,16 +21,21 @@
  * page's correlation id, a non-negative safe integer, echoed on every
  * correlatable reply.
  *
- *   stage     { kind, id, viewport, generation, canvas?, width?, height?, dpr? }
- *   bytes     { kind, id, series, instance, stack, body, raw, boundary? }
+ *   stage     { kind, id, canvas, viewport, width, height, dpr, generation }
+ *   bytes     { kind, id, generation, series, viewport, index,
+ *               responseKind, boundary?, buffer }   [buffer] transferred
  *   construct { kind, id, generation, series, viewport }
- *   plane     { kind, id, generation, residency, viewport, mode, index,
+ *   plane     { kind, id, generation, series, viewport, mode, index,
  *               horizontal, vertical }
- *   window    { kind, id, generation, residency, viewport, centre, width,
- *               invert, windowFn }
+ *   window    { kind, id, generation, series, viewport, centre, width,
+ *               invert, function }
  *   resize    { kind, id, generation, viewport, width, height, dpr }
- *   probe     { kind, id, generation, residency, viewport, column, row }
+ *   probe     { kind, id, generation, series, viewport, column, row }
  *   release   { kind, id, generation, series, viewport }
+ *   status    { kind, id }                          the frame's drain
+ *                                                   request, the ring's
+ *                                                   one drain per
+ *                                                   animation frame
  *
  * `stage` with a `canvas` is the bind: the cell's dedicated canvas element,
  * transferred once, bound through `attachVolumeCanvas`, which resolves the
@@ -43,64 +48,74 @@
  *
  * `generation` is the page's per-cell token. The page bumps it whenever it
  * re-stages the cell, across a trap respawn and on a series replace, and
- * every viewport-bearing message carries the value it captured when it was
+ * every per-cell message carries the value it captured when it was
  * prepared. The worker checks it against the cell's stored value before
  * anything is applied and refuses a mismatch `InvalidValue`, and every
  * success reply echoes the cell's current generation, so a reply from a
  * generation the page has left behind is discarded before use.
  *
  * `bytes` carries one instance's encoded body as an ArrayBuffer with the
- * transfer list `[body]`, its series key, its instance index and its
- * position in the page's stack order, Instance Number, then file name, then
- * frame, the order the lead ruling after slice C2b review pass 2 names.
- * `raw` true is kind 0, raw local file bytes. `raw` false is kind 1, a
- * multipart WADO-RS instance body, which carries its `boundary`. The staging
- * runs through the landed `writeVolumeInstance`, whose ticketed shape
- * allocates, captures the ticket, copies the bytes and commits by ticket,
- * releasing the ticket on any refusal. A later stage of the same index is
- * the legitimate replacement of that slot.
+ * transfer list `[buffer]`, its series key, the sending cell's `viewport`
+ * and generation, and its `index`, the slice's position in the page's stack
+ * order, Instance Number, then file name, then frame, dense over the
+ * staged images, so a construct never sees a gap. `responseKind` 0 is raw
+ * local file bytes and 1 a multipart WADO-RS instance body, which carries
+ * its `boundary`. The staging runs through the landed
+ * `writeVolumeInstance`, whose ticketed shape allocates, captures the
+ * ticket, copies the bytes and commits by ticket, releasing the ticket on
+ * any refusal. A later stage of an index replaces that slot.
  *
- * `residency` is the residency handle `construct` answered, and every reply
- * about that volume and every ring event carries its id, so a reply for a
- * replaced or evicted residency is discarded before use. A refused probe
- * lands no ring event and names the refusal in its own reply, the lead
- * ruling after slice C2b review pass 1, because a pointer's batched moves
- * would flood the 256-event ring.
+ * The per-series messages `plane`, `window` and `probe` carry `series`,
+ * and the worker names the volume they ask for through
+ * `volume_residency`. Every reply about that volume and every ring event
+ * carries its residency id, so a reply for a replaced or evicted residency
+ * is discarded before use. A refused probe lands no ring event and names
+ * the refusal in its own reply, the lead ruling after slice C2b review
+ * pass 1, because a pointer's batched moves would flood the 256-event
+ * ring.
  *
  * `plane` carries the mode, 0 acquired, 1 axial, 2 sagittal, 3 coronal, 4
  * oblique, the still index along the resolved axis, and the two oblique
  * angles in degrees. All three numbers travel on every plane message; the
  * modes that do not use one read zero. `window` carries the numeric centre,
  * width, invert flag and VOI LUT Function, wire code 0 LINEAR, 1
- * LINEAR_EXACT, 2 SIGMOID, and updates without a re-reslice.
+ * LINEAR_EXACT, 2 SIGMOID, and updates without a re-reslice. A
+ * `fileWindowIndex` key on a window message is refused by its own name,
+ * because a plane has no file window.
  *
  * Volume worker to page, always plain data, never an ArrayBuffer and never
  * a transfer list:
  *
- *   status     { kind, id, ok, ... }        the stage, bytes, resize and
- *                                           release replies, each with the
- *                                           fields its kind staged
- *   constructed{ kind, id, ok, series, viewport, residency, generation }
- *   facts      { kind, id, ok, viewport, residency, generation, facts }
- *                                           the plane reply, facts parsed
- *                                           from the fixed 44-byte record
- *   windowed   { kind, id, ok, viewport, residency, generation }
- *   probed     { kind, id, ok, viewport, residency, generation, value?,
- *               patient?, refusal? }        the probe's own reply
- *   refused    { kind, id?, code?, name, residency?, viewport?, generation? }
- *                                           every refusal except a probe's
- *   events     { kind, events }             the drained ring's forwarded
- *                                           events, each carrying its
- *                                           residency id
- *   trap       { kind, code }               a wasm trap, permanently
+ *   status     { kind, id, ok, code?, name?, generation, residencyId?,
+ *               ... }                   every lifecycle reply, construct
+ *                                       and refusal included: the
+ *                                       construct's success carries the
+ *                                       residency id and the extents, a
+ *                                       refusal carries its code and name
+ *   facts      { kind, id, ok, viewport, generation, residencyId, width,
+ *               height, columnMm, rowMm, absent, letters, windowCentre,
+ *               windowWidth, windowFunction }
+ *                                       the plane reply, parsed from the
+ *                                       fixed 56-byte record, D9's
+ *                                       applied window included
+ *   probe      { kind, id, ok, viewport, generation, residencyId, value?,
+ *               patientX?, patientY?, patientZ?, refusal? }
+ *                                       the probe's own reply
+ *   events     { kind, events }           the drained ring's forwarded
+ *                                       copy, each event carrying its
+ *                                       residency id
+ *   trap       { kind, code }             a wasm trap, permanently
  *
- * The ring is drained once per frame: the page sends at most one plane
- * request per animation frame, so the drain runs after each dispatched
- * construct, plane, window or release message and on the bounded fallback
- * timer, and no more often. A drained event is forwarded as plain data with
- * its residency id from the payload's first eight bytes, and a refused
- * event carries the refusal code from bytes 8..12 with the name the
- * vocabulary below answers.
+ * The ring is drained once per animation frame, decision D4, in the same
+ * frame callback that flushes the page's batched requests: the frame's
+ * `status` message is the one drain trigger, and no message drains the
+ * ring as a side effect and no timer ever runs. A drained event is
+ * forwarded as plain data with its residency id from the payload's first
+ * eight bytes, and a refused event carries the refusal code from bytes
+ * 8..12 with the name the vocabulary below answers. A construct, plane or
+ * window refusal names itself in its own reply from the record the failed
+ * call left, `volume_refusal_code`, so a refusal never waits a frame for
+ * its name.
  *
  * ## Codes
  *
@@ -134,20 +149,24 @@ const GLUE_URL = "/lib/ocelli-volume/ocelli_wasm.js";
 
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
-  stage: ["kind", "id", "viewport", "generation", "canvas", "width", "height", "dpr"],
-  bytes: ["kind", "id", "series", "instance", "stack", "body", "raw", "boundary"],
+  stage: ["kind", "id", "canvas", "viewport", "width", "height", "dpr", "generation"],
+  bytes: [
+    "kind", "id", "generation", "series", "viewport",
+    "index", "responseKind", "boundary", "buffer",
+  ],
   construct: ["kind", "id", "generation", "series", "viewport"],
   plane: [
-    "kind", "id", "generation", "residency", "viewport",
+    "kind", "id", "generation", "series", "viewport",
     "mode", "index", "horizontal", "vertical",
   ],
   window: [
-    "kind", "id", "generation", "residency", "viewport",
-    "centre", "width", "invert", "windowFn",
+    "kind", "id", "generation", "series", "viewport",
+    "centre", "width", "invert", "function",
   ],
   resize: ["kind", "id", "generation", "viewport", "width", "height", "dpr"],
-  probe: ["kind", "id", "generation", "residency", "viewport", "column", "row"],
+  probe: ["kind", "id", "generation", "series", "viewport", "column", "row"],
   release: ["kind", "id", "generation", "series", "viewport"],
+  status: ["kind", "id"],
 };
 
 /** The worker's own capacity guard, AC23, the same eight the module's
@@ -172,9 +191,6 @@ const KIND_PRESSURE = 4;
 const KIND_BUDGET_CHANGED = 5;
 const KIND_PRESENTED = 6;
 const KIND_RELEASED = 7;
-
-/** The bounded fallback drain period. The timer only drains. */
-const RING_TIMER_MS = 250;
 
 /** The volume refusal vocabulary, transcribed from the one table
  * `VolumeRefusal::code` and `VolumeRefusal::name` form in
@@ -259,8 +275,6 @@ let poisoned = false;
 let lastTrapCode = 0;
 /** The bound cells, viewport id to the cell's stored generation. */
 const cells = new Map();
-/** The fallback ring timer's handle, null while disarmed. */
-let ringTimerHandle = null;
 
 function post(message) {
   self.postMessage(message);
@@ -323,7 +337,6 @@ async function guardedAsync(name, ...args) {
 /** Poison the instance. No export is called here, ever. */
 function takeTrap() {
   poisoned = true;
-  disarmRingTimer();
   const record =
     instanceExports === null
       ? null
@@ -475,41 +488,28 @@ function eventKindName(kind) {
   }
 }
 
-function armRingTimer() {
-  if (ringTimerHandle !== null || poisoned || cells.size === 0) {
-    return;
-  }
-  ringTimerHandle = setTimeout(() => {
-    ringTimerHandle = null;
-    if (poisoned || cells.size === 0) {
-      return;
-    }
-    try {
-      drainRing();
-    } catch {
-      // A drained timer failure refuses nothing the page asked for. The
-      // next message's own drain answers instead.
-    }
-    armRingTimer();
-  }, RING_TIMER_MS);
-}
-
-function disarmRingTimer() {
-  if (ringTimerHandle !== null) {
-    clearTimeout(ringTimerHandle);
-    ringTimerHandle = null;
+/** The frame's one drain, S3: the page's flush callback sends `status`,
+ * and this is the ring's only drain. No message drains as a side effect
+ * and no timer ever runs. */
+function runStatus() {
+  try {
+    drainRing();
+  } catch {
+    // A drained ring failure refuses nothing the page asked for. The next
+    // frame's own drain answers instead.
   }
 }
 
-/** The refusal reply. `id` is omitted when the message was too malformed to
- * carry one. A poisoned worker is silent here, because the trap reply
+/** The refusal reply, a status with ok false, S2: every lifecycle reply and
+ * refusal is a status. `id` is omitted when the message was too malformed
+ * to carry one. A poisoned worker is silent here, because the trap reply
  * already reported it. A volume refusal names itself, an OcelliError names
  * its own code, and anything else refuses `decode`. */
 function replyRefusal(id, error, context = {}) {
   if (poisoned || error instanceof TrapSignal) {
     return;
   }
-  const reply = { kind: "refused", ...context };
+  const reply = { kind: "status", ok: false, ...context };
   if (error?.refusalName !== undefined) {
     reply.code = refusalCodeOf(error.refusalName);
     reply.name = error.refusalName;
@@ -534,26 +534,11 @@ function refusalCodeOf(name) {
   return 0;
 }
 
-/** The newest refused event in one drain's parsed list naming one
- * viewport, the refusal this message's own drain just read. */
-function refusedEventOf(events, viewport, residency) {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
-    if (event.kind !== "refused" || event.viewport !== viewport) {
-      continue;
-    }
-    if (residency !== 0 && event.residency !== 0 && event.residency !== residency) {
-      continue;
-    }
-    return event;
-  }
-  return null;
-}
-
-/** Read the fixed 44-byte facts record into a plain object. */
+/** Read the fixed 56-byte facts record into the flattened facts reply,
+ * D9's applied window included. */
 function parseFactsRecord(record) {
-  if (record.byteLength !== 44) {
-    throw invalid("ExportUnavailable", "the facts record is not the fixed 44-byte record");
+  if (record.byteLength !== 56) {
+    throw invalid("ExportUnavailable", "the facts record is not the fixed 56-byte record");
   }
   const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
   const letter = (offset) => String.fromCharCode(view.getUint8(offset));
@@ -564,6 +549,9 @@ function parseFactsRecord(record) {
     rowMm: view.getFloat64(28, true),
     absent: view.getUint32(36, true),
     letters: [letter(40), letter(41), letter(42), letter(43)],
+    windowCentre: view.getFloat32(44, true),
+    windowWidth: view.getFloat32(48, true),
+    windowFunction: view.getUint8(52),
   };
 }
 
@@ -624,8 +612,14 @@ function validateRequest(data) {
   if (keys === undefined) {
     throw invalid(
       "InvalidOptions",
-      "volume worker message kind is not one of stage, bytes, construct, plane, window, resize, probe, release",
+      "volume worker message kind is not one of stage, bytes, construct, plane, window, resize, probe, release, status",
     );
+  }
+  // The window message's file window index is refused by its own name
+  // before the allowlist's generic unknown-option answer, S2: a plane has
+  // no file window, and the refusal names the key that asked for one.
+  if (data.kind === "window" && data.fileWindowIndex !== undefined) {
+    throw named("file-window-index", "a plane has no file window index");
   }
   optionsModule.refuseUnknownOptions("VolumeWorkerMessage", data, keys);
   if (!Number.isSafeInteger(data.id) || data.id < 0) {
@@ -650,24 +644,25 @@ function validateRequest(data) {
       request.dpr = data.dpr;
     }
   } else if (data.kind === "bytes") {
+    request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
-    request.instance = u32Field(data.instance, "instance");
-    request.stack = u32Field(data.stack, "stack");
-    if (!(data.body instanceof ArrayBuffer)) {
-      throw invalid("InvalidValue", "bytes body is not an ArrayBuffer");
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.index = u32Field(data.index, "index");
+    if (data.responseKind !== 0 && data.responseKind !== 1) {
+      throw invalid("InvalidValue", "bytes responseKind is not one of the two");
     }
-    if (typeof data.raw !== "boolean") {
-      throw invalid("InvalidValue", "bytes raw is not a boolean");
+    request.responseKind = data.responseKind;
+    if (!(data.buffer instanceof ArrayBuffer)) {
+      throw invalid("InvalidValue", "bytes buffer is not an ArrayBuffer");
     }
-    if (data.raw) {
+    if (data.responseKind === 0) {
       if (data.boundary !== undefined) {
         throw invalid("InvalidValue", "raw bytes carry no boundary");
       }
     } else if (typeof data.boundary !== "string" || data.boundary === "") {
       throw invalid("InvalidValue", "multipart bytes carry no boundary");
     }
-    request.body = data.body;
-    request.raw = data.raw;
+    request.buffer = data.buffer;
     request.boundary = data.boundary;
   } else if (
     data.kind === "construct" || data.kind === "release"
@@ -677,7 +672,7 @@ function validateRequest(data) {
     request.viewport = u32Field(data.viewport, "viewport");
   } else if (data.kind === "plane") {
     request.generation = u32Field(data.generation, "generation");
-    request.residency = u32Field(data.residency, "residency");
+    request.series = u32Field(data.series, "series");
     request.viewport = u32Field(data.viewport, "viewport");
     request.mode = u32Field(data.mode, "mode");
     if (request.mode > 4) {
@@ -688,13 +683,13 @@ function validateRequest(data) {
     request.vertical = finiteField(data.vertical, "vertical");
   } else if (data.kind === "window") {
     request.generation = u32Field(data.generation, "generation");
-    request.residency = u32Field(data.residency, "residency");
+    request.series = u32Field(data.series, "series");
     request.viewport = u32Field(data.viewport, "viewport");
     request.centre = finiteField(data.centre, "centre");
     request.width = finiteField(data.width, "width");
     request.invert = u32Field(data.invert, "invert");
-    request.windowFn = u32Field(data.windowFn, "windowFn");
-    if (request.windowFn > 2) {
+    request.function = u32Field(data.function, "function");
+    if (request.function > 2) {
       throw invalid("InvalidValue", "window function is not one of the three");
     }
   } else if (data.kind === "resize") {
@@ -712,7 +707,7 @@ function validateRequest(data) {
     request.dpr = data.dpr;
   } else if (data.kind === "probe") {
     request.generation = u32Field(data.generation, "generation");
-    request.residency = u32Field(data.residency, "residency");
+    request.series = u32Field(data.series, "series");
     request.viewport = u32Field(data.viewport, "viewport");
     request.column = u32Field(data.column, "column");
     request.row = u32Field(data.row, "row");
@@ -736,7 +731,6 @@ async function runStage(request) {
       request.viewport, request.canvas, request.width, request.height, request.dpr,
     );
     cells.set(request.viewport, { generation: request.generation, canvas: request.canvas });
-    armRingTimer();
     post({
       kind: "status", id: request.id, ok: true,
       viewport: request.viewport, generation: request.generation, gpu,
@@ -753,65 +747,90 @@ async function runStage(request) {
   });
 }
 
-/** Stage one instance's bytes through the landed `writeVolumeInstance`. */
+/** Stage one instance's bytes through the landed `writeVolumeInstance`.
+ * The message's generation is the sending cell's, validated for that cell
+ * before the call and never for the series' other cells. */
 async function runBytes(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
   await ensureInstance();
   bulkModule.writeVolumeInstance(
     volumeExports(),
-    new Uint8Array(request.body),
+    new Uint8Array(request.buffer),
     {
       series: request.series,
-      instance: request.instance,
-      stack: request.stack,
-      kind: request.raw ? 0 : 1,
+      instance: request.index,
+      stack: request.index,
+      kind: request.responseKind,
       boundary: request.boundary,
     },
   );
   post({
     kind: "status", id: request.id, ok: true,
-    series: request.series, instance: request.instance, stack: request.stack,
+    series: request.series, index: request.index,
+    generation: cellGeneration(request.viewport),
   });
 }
 
-/** Construct the staged set of one series for one cell's hold. */
+/** Construct the staged set of one series for one cell's hold. The reply
+ * is a status, and its success carries the residency id and the volume's
+ * axis extents, D8's reply the page's still-index range reads. */
 function runConstruct(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
   const residency = requireExport("volume_construct")(request.series, request.viewport);
-  const events = drainRing();
   if (!residency) {
-    const event = refusedEventOf(events, request.viewport, 0);
-    replyRefusal(request.id, event === null
-      ? named("unknown-refusal", "the construct refused without naming itself")
-      : { refusalName: event.name }, {
-      residency: event?.residency ?? 0,
+    replyRefusal(request.id, refusalOfLastCode(), {
+      residencyId: 0,
       viewport: request.viewport,
       generation: cellGeneration(request.viewport),
     });
     return;
   }
+  const extents = requireExport("volume_extents")(residency);
   post({
-    kind: "constructed", id: request.id, ok: true,
+    kind: "status", id: request.id, ok: true,
     series: request.series, viewport: request.viewport,
-    residency, generation: cellGeneration(request.viewport),
+    residencyId: residency, extents,
+    generation: cellGeneration(request.viewport),
   });
 }
 
-/** Draw one plane and answer the facts record. */
+/** The refusal the most recent construct, plane or window call answered,
+ * named from the code it recorded, S3: the ring drains once per animation
+ * frame, so a refusal's name never waits for a drain. */
+function refusalOfLastCode() {
+  const code = requireExport("volume_refusal_code")();
+  if (!code) {
+    return named("unknown-refusal", "the volume refused without naming itself");
+  }
+  return { refusalName: REFUSAL_NAMES.get(code) ?? "unknown-refusal" };
+}
+
+/** The series' residency handle, the conformed contract's own resolution:
+ * the plane, window and probe messages carry `series`, and the volume they
+ * ask for is named from it. */
+function requireResidency(series) {
+  const residency = requireExport("volume_residency")(series);
+  if (!residency) {
+    throw named("unknown-residency", "the volume worker holds no residency for that series");
+  }
+  return residency;
+}
+
+/** Draw one plane and answer the flattened facts, D9's applied window
+ * included. */
 function runPlane(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
+  const residency = requireResidency(request.series);
   const drawn = requireExport("volume_plane")(
-    request.residency, request.viewport, request.mode,
+    residency, request.viewport, request.mode,
     request.index, request.horizontal, request.vertical,
   );
-  const events = drainRing();
   if (!drawn) {
-    const event = refusedEventOf(events, request.viewport, request.residency);
-    replyRefusal(request.id, event === null
-      ? named("unknown-refusal", "the plane refused without naming itself")
-      : { refusalName: event.name }, {
-      residency: event?.residency ?? request.residency,
+    replyRefusal(request.id, refusalOfLastCode(), {
+      residencyId: residency,
       viewport: request.viewport,
       generation: cellGeneration(request.viewport),
     });
@@ -821,9 +840,9 @@ function runPlane(request) {
   post({
     kind: "facts", id: request.id, ok: true,
     viewport: request.viewport,
-    residency: Number(new DataView(record.buffer, record.byteOffset, 8).getBigUint64(0, true)),
+    residencyId: Number(new DataView(record.buffer, record.byteOffset, 8).getBigUint64(0, true)),
     generation: cellGeneration(request.viewport),
-    facts: parseFactsRecord(record),
+    ...parseFactsRecord(record),
   });
 }
 
@@ -831,25 +850,22 @@ function runPlane(request) {
 function runWindow(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
+  const residency = requireResidency(request.series);
   const updated = requireExport("volume_window")(
-    request.residency, request.viewport, request.centre,
-    request.width, request.invert, request.windowFn,
+    residency, request.viewport, request.centre,
+    request.width, request.invert, request.function,
   );
-  const events = drainRing();
   if (!updated) {
-    const event = refusedEventOf(events, request.viewport, request.residency);
-    replyRefusal(request.id, event === null
-      ? named("unknown-refusal", "the window refused without naming itself")
-      : { refusalName: event.name }, {
-      residency: event?.residency ?? request.residency,
+    replyRefusal(request.id, refusalOfLastCode(), {
+      residencyId: residency,
       viewport: request.viewport,
       generation: cellGeneration(request.viewport),
     });
     return;
   }
   post({
-    kind: "windowed", id: request.id, ok: true,
-    viewport: request.viewport, residency: request.residency,
+    kind: "status", id: request.id, ok: true,
+    viewport: request.viewport, residencyId: residency,
     generation: cellGeneration(request.viewport),
   });
 }
@@ -868,7 +884,6 @@ async function runResize(request) {
     }
     throw error;
   });
-  drainRing();
   post({
     kind: "status", id: request.id, ok: true,
     viewport: request.viewport, generation: cellGeneration(request.viewport), gpu,
@@ -880,18 +895,24 @@ async function runResize(request) {
 function runProbe(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
+  const residency = requireResidency(request.series);
   const record = requireExport("volume_probe")(
-    request.residency, request.viewport, request.column, request.row,
+    residency, request.viewport, request.column, request.row,
   );
   const parsed = parseProbeRecord(record);
   post({
-    kind: "probed", id: request.id,
+    kind: "probe", id: request.id,
     ok: parsed.refusal === undefined,
     viewport: request.viewport,
-    residency: parsed.residency,
+    residencyId: parsed.residency,
     generation: cellGeneration(request.viewport),
     ...(parsed.refusal === undefined
-      ? { value: parsed.value, patient: parsed.patient }
+      ? {
+        value: parsed.value,
+        patientX: parsed.patient[0],
+        patientY: parsed.patient[1],
+        patientZ: parsed.patient[2],
+      }
       : { refusal: parsed.refusal }),
   });
 }
@@ -901,7 +922,6 @@ function runRelease(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
   const released = requireExport("volume_release")(request.series, request.viewport);
-  drainRing();
   post({
     kind: "status", id: request.id, ok: true,
     series: request.series, viewport: request.viewport,
@@ -924,7 +944,7 @@ function correlationIdOf(data) {
 
 /** The context a refusal reply carries for its request's cell: the
  * viewport, the cell's current generation when one is bound, and the
- * residency the request named, so the page can resync after a discard. */
+ * residency id the request named, so the page can resync after a discard. */
 function replyContext(request) {
   if (request === null || request.viewport === undefined) {
     return {};
@@ -934,10 +954,26 @@ function replyContext(request) {
   if (generation !== undefined) {
     context.generation = generation;
   }
-  if (request.residency !== undefined) {
-    context.residency = request.residency;
+  if (request.series !== undefined) {
+    const residency = residencyHandleOf(request.series);
+    if (residency) {
+      context.residencyId = residency;
+    }
   }
   return context;
+}
+
+/** The series' residency handle for a refusal context, 0 when the series
+ * names none, without refusing: the reply must go out either way. */
+function residencyHandleOf(series) {
+  if (glue === null || !Object.hasOwn(glue, "volume_residency")) {
+    return 0;
+  }
+  try {
+    return requireExport("volume_residency")(series) || 0;
+  } catch {
+    return 0;
+  }
 }
 
 async function dispatch(data) {
@@ -962,6 +998,8 @@ async function dispatch(data) {
       await runResize(request);
     } else if (request.kind === "probe") {
       runProbe(request);
+    } else if (request.kind === "status") {
+      runStatus();
     } else {
       await runRelease(request);
     }
