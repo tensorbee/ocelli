@@ -6383,6 +6383,25 @@
         "F-265"
       ],
       "notes": "Operator carried F-265 AC26's measured cornerstone comparison to its own follow-up on 2026-11-23. Measure cornerstone3D 5.8.2's ECG viewport on the F-265 synthetic records against the showcase and record the named differences. F-285's first draw benchmark is separate. Estimate is provisional. The operator scheduled it in S49 on 2026-11-23."
+    },
+    {
+      "fid": "F-289",
+      "eid": "E38.75",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "depends_eids": [
+        "E38.12"
+      ],
+      "story": "One grey quantizer for both viewer routes: the local preview route and the remote route quantize a linear grey window through the same rule, so a series window or preset draws the same byte on both, measured over every stored value of a fixture, replacing today's measured one-code divergence between display_index and the reference's 1024-wide ramp, with the oracle deciding which rule both follow",
+      "sprint": "",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M21",
+      "depends_fids": [
+        "F-202"
+      ],
+      "notes": "Filed by the operator's choice on 2026-11-27 from F-202's browser slice review pass 2. The remote route quantizes a linear grey preset through ocelli-render's reference_ramp_index, the reference's 1024-wide ramp, and the local preview route through display_index, nearest with ties up. Under the Soft tissue preset the two differ by at most one code on 13 of the 150 stored values of padding_unreadable_instance, which tests/remote_route.rs pins. The oracle decides which rule both routes follow. One week is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
     }
   ]
 }
