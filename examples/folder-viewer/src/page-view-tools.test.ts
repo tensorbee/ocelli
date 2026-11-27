@@ -46,6 +46,11 @@ function fixture(rotation = 0) {
     aspectX: 1,
     aspectY: 1.4,
     scale: 1,
+    // F-246's drawn-extent axis scales, which the mapping reads. With no
+    // display-grey rounding the page sets them to scale times each aspect
+    // (layoutViewport, pictureW and pictureH), so 1 and 1.4 here.
+    cssScaleX: 1,
+    cssScaleY: 1.4,
     panX: 0,
     panY: 0,
     rotation,
