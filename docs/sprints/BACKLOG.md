@@ -408,6 +408,7 @@ beside F-119.
 | F-282 | E19.10 | S48 | Dirt on one layer of a shared render target reaches every layer: when one viewport rendering into a texture shared with other viewports is redrawn, every viewport on that texture is redrawn in index order on the same frame, so a fresh slab is never wiped by a base layer that clears beneath it, with a fixture for each pass kind pairing | Rust | 1w | F-235 | done |
 | F-286 | E19.11 | - | Overlay alpha compositing on shared targets: when a SegOverlay pass renders into a texture shared with other viewports it draws with cornerstone 5.8.2's alpha composite, label 0 at opacity 0 and filled segments at the segment alpha times fillAlpha as labelmapActorStyle.js sets them, instead of replacing every texel of its grid including the background texels present_labelmap writes as (0, 0, 0, 0), reachable only when a production caller registers two viewports into one texture | Rust | 1w | F-282 | pending |
 | F-287 | E19.12 | - | Pin-probe toolchain contract: main-invoking pins probes declare their actual cargo and rustc needs or use a reviewed named omission, with healthy controls under the declared floor and deep environments | Build | 1w | F-270, F-281 | pending |
+| F-290 | E19.13 | - | Wasm size reproducibility on the build host: the same commit rebuilt on different days produces the same video module bytes, with the mechanism of the 2026-11-27 drift found, where e932dbf8 rebuilt 2,021 bytes larger with an unchanged toolchain, wasm-bindgen, wasm-opt, cargo config and dependency set, proven by two rebuilds of one commit agreeing byte for byte | Build | 1w | F-281 | pending |
 
 ### M21, One showcase viewer and usable feature completion
 
@@ -455,6 +456,7 @@ their actual viewer workflow and matrix evidence before completion.
 | F-265 | E38.60 | S48 | Bounded ECG waveform reading and display in the single showcase viewer | All | 6w | F-245, F-202, F-017 | done |
 | F-285 | E38.73 | - | ECG first draw benchmark subject and runner for the showcase | All | 2w | F-265 | pending |
 | F-288 | E38.74 | S49 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w | F-265 | done |
+| F-289 | E38.75 | - | One grey quantizer for both viewer routes: the local preview route and the remote route quantize a linear grey window through the same rule, so a series window or preset draws the same byte on both, measured over every stored value of a fixture, replacing today's measured one-code divergence between display_index and the reference's 1024-wide ramp, with the oracle deciding which rule both follow | Rust | 1w | F-202 | pending |
 
 ### M14, Out-of-core volume streaming
 
