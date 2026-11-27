@@ -3362,3 +3362,20 @@ completion: the remote route passes the instance's padding to the automatic
 window exactly as the local route does, with a hand-computed fixture citing
 C.7.5.1.1.2 and a cross-route case asserting equal windows for one padded
 instance.
+
+## Lead rulings after the browser slice's review pass 1, 2026-11-27
+
+- **S1, the remote request window.** The remote route's request window is
+  chosen by the same rule the local route's request uses, so an active
+  preset is a request window on both routes, and a preset-chosen cell draws
+  a padding-unreadable instance remotely exactly as it draws it locally.
+  The page computes the choice once, in one function both routes call, not
+  in a second copy of the local rule. Series window pooling stays
+  local-only, as this plan already states, so AC36's "series or request
+  window" is satisfied on the remote route by the request window alone,
+  and the More row says so.
+- **S2, the kind table.** The page keeps its own table of the 15 ICC kind
+  names, because the page cannot import Rust, and a test pins all 15
+  entries in order against the Rust table in
+  `crates/ocelli-pixel/src/colour.rs`, read from that source file, so a
+  drift in any entry goes red.
