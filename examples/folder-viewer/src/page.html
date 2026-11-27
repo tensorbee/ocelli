@@ -1301,7 +1301,7 @@ const SENTENCE = {
   "tool-height": "Two points. The local process reports the row span between them, in millimetres from the spacing or pixels when the file gives none. Save marks writes it as TID 1500.",
   "tool-spline": "Click to place three or more control points, then double click or press Enter. The local process evaluates the closed ring and reports its area and statistics. Shift click adds a control point and Ctrl click, Cmd click on a Mac, deletes one within six pixels. A chord press on the spline itself away from a control point does nothing. The B-spline refuses both. Save marks writes the evaluated ring as TID 1500.",
   "tool-livewire": "Click to place an anchor, move to see the cheapest path, click to add the anchor. Close with a double click, Enter, or a click within ten canvas pixels of the first anchor. The local process searches the reference livewire cost over the window the viewport shows. Save marks writes the path as TID 1500.",
-  "tool-etdrs": "Click a centre. The grid needs isotropic Pixel Spacing or Imager Pixel Spacing, so the circles are 0.5, 1.5 and 3 mm and the spokes run the diagonals. The pointer readout names the region, and no nasal or temporal side while Image Laterality is not shown. The grid is not saved.",
+  "tool-etdrs": "Click a centre. The grid needs isotropic Pixel Spacing or Imager Pixel Spacing, so the circles are 0.5, 1.5 and 3 mm and the spokes run the diagonals. The pointer readout names the region, with the nasal or temporal side when the image's Image Laterality, or else its Laterality, names a side. The grid is not saved.",
   "tool-dragprobe": "Press and drag. The readout shows the column and row, counted from 1, and the modality value with its unit, one value request per batched move. Nothing is kept on release.",
   fit: "Fit the image in the view.",
   "one-to-one": "Show one stored pixel on one device pixel. A stored frame smaller than the device pixel ratio keeps its view and the corner says so.",
@@ -9889,8 +9889,9 @@ function sendPreviewJob() {
 // The ETDRS grid, P1-AC5. One centre point; the grid refuses on a
 // detector or uncalibrated source and on an anisotropic pair; the circles
 // are the library's 0.5, 1.5 and 3 mm and the spokes its diagonals. The
-// readout names the region and refuses the nasal and temporal sides while
-// Image Laterality is not in the shown attributes.
+// readout names the region and the nasal or temporal side when Image
+// Laterality (0020,0062), read first, or Laterality (0020,0060) names L or
+// R, PS3.3 C.7.6.1 and C.7.3.1, and refuses the side otherwise.
 const ETDRS_UNCALIBRATED = "The ETDRS grid needs Pixel Spacing or Imager Pixel Spacing, so the circles are millimetres. This image is uncalibrated or at the detector.";
 const ETDRS_ANISOTROPIC = "The ETDRS grid needs the row and column spacing equal. This image is anisotropic.";
 const ETDRS_LIBRARY = "The ETDRS grid needs the library build. Run npm run build -w @ocelli/core in the repository, then start the viewer again.";
@@ -9957,7 +9958,7 @@ function etdrsReadout(vp, point) {
   if (region === "frame") return "";
   if (!named && (region === "inner temporal" || region === "outer temporal" ||
     region === "inner nasal" || region === "outer nasal")) {
-    return region.split(" ")[0] + ", no nasal or temporal name without Image Laterality";
+    return region.split(" ")[0] + ", no nasal or temporal name without Image Laterality or Laterality";
   }
   return region;
 }

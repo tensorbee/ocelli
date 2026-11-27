@@ -53,7 +53,9 @@
 //            circle to the 3 mm circle, and the readout names central,
 //            outer superior and outside, and the nasal or temporal side
 //            from Image Laterality (0020,0062) first and Laterality
-//            (0020,0060) second, PS3.3 C.7.6.1 and C.7.3.1. The grid
+//            (0020,0060) second, PS3.3 C.7.6.1 and C.7.3.1, with
+//            temporal at +x for L and -x for R, the face-on fundus
+//            convention packages/core/src/marks.test.ts pins. The grid
 //            refuses the detector-spaced and anisotropic fixtures.
 //   probe    a press and drag shows the column and row, counted from 1,
 //            with the modality value, and releases with no mark and no
@@ -663,7 +665,11 @@ async function etdrsRefusal(page, at) {
   const before = await page.evaluate(() => document.getElementById("status").textContent);
   await page.locator("#tool-etdrs").click();
   await click(page, at);
-  await page.waitForFunction((previous) => document.getElementById("status").textContent !== previous, before);
+  // A named wait: a grid that is not refused leaves the status unchanged,
+  // so the row fails by its own name rather than through a bare timeout.
+  const changed = await page.waitForFunction((previous) => document.getElementById("status").textContent !== previous,
+    before, { timeout: 5000 }).then(() => true, () => false);
+  if (!changed) throw new Error("the ETDRS grid was not refused: the status did not change");
   return page.evaluate(() => document.getElementById("status").textContent);
 }
 
@@ -799,7 +805,7 @@ function etdrsPlacementProblems(seen) {
   const readouts = [
     ["l", { central: "central", outerSuperior: "outer superior", outside: "outside", side: "outer temporal" }],
     ["r", { side: "outer nasal" }],
-    ["none", { side: "outer, no nasal or temporal name without Image Laterality" }],
+    ["none", { side: "outer, no nasal or temporal name without Image Laterality or Laterality" }],
   ];
   for (const [name, wants] of readouts) {
     for (const [key, want] of Object.entries(wants)) {
