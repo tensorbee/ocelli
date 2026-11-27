@@ -722,8 +722,8 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    pixels of the first anchor. The ETDRS grid needs isotropic Pixel
    Spacing or Imager Pixel Spacing, and its pointer readout names the
    region, with the nasal or temporal side when the image's Image
-   Laterality, or else its Laterality, names one. The drag probe shows the column, row and modality
-   value while held and keeps nothing. Save marks downloads one DICOM SR
+   Laterality, or else its Laterality, names one. The drag probe shows
+   the column, row and modality value while held and keeps nothing. Save marks downloads one DICOM SR
    TID 1500 file
    per study for the Freeform, Rectangle, Ellipse, Length, Text, Circle,
    Height, Cobb, Bidirectional, Arrow, Probe, Spline and Livewire marks,
