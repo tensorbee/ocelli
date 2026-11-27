@@ -139,6 +139,26 @@ describe("F283 actual lens sampling rule", () => {
     expect(Math.abs(point.y - 43.714285714285715)).toBeLessThanOrEqual(1e-9);
     expect(cellOf(point)).toEqual({ column: 74, row: 43 });
   });
+  it("samples the rotated lung read at 30 degrees, where every wrong mapping reads another cell", () => {
+    const p = harness();
+    const vp = fixture(30);
+    const centre = { x: 64, y: 48 };
+    // CSS offset (-12.75, -23.75) at factor 2: the half offset (-6.375,
+    // -11.875) rotated by -30 degrees lands 11.458411949125796 across and
+    // 7.09655166994021 down, and the vertical step is then divided by
+    // aspectY 1.4 (PS3.3 10.7.1.3), the image point (52.5415880508742,
+    // 42.931034521471275), stored cell (52, 42) inside the left lung at
+    // -800 HU, grey 0 (PS3.3 C.11.2.1.2.1, src/synthetic.rs sample_hu).
+    // The browser suite reads this point off the disc, where the wrong
+    // mappings read a different byte: without the rotation the sample lands
+    // at (57, 36) in the body at grey 128, with the reversed sign at (64,
+    // 38) on the ring at 255, and without the aspect correction at (52, 40)
+    // in the body at 128.
+    const point = p.call("lensSamplePoint", vp, centre, -12.75, -23.75, 2) as { x: number; y: number };
+    expect(Math.abs(point.x - 52.5415880508742)).toBeLessThanOrEqual(1e-9);
+    expect(Math.abs(point.y - 42.931034521471275)).toBeLessThanOrEqual(1e-9);
+    expect(cellOf(point)).toEqual({ column: 52, row: 42 });
+  });
   it("samples the anisotropic vertical offset through aspectY at scale 1", () => {
     const p = harness();
     const vp = fixture();

@@ -5866,13 +5866,13 @@ function setTileMode(vp, on, silent) {
     vp.tileAbort.abort();
   }
   if (vp.dom.tiles.hidden !== !next) vp.dom.tiles.hidden = !next;
-  // F-283 slice B, AC16. A placed lens hides when its cell enters tile
-  // mode, with the named sentence and the armed state gone, because
+  // F-283 slice B, AC16. A placed lens is removed when its cell enters
+  // tile mode, with the named sentence and the armed state gone, because
   // clientToImage maps through the single-canvas transform no tile uses.
   if (next && vp.lens) {
     vp.lens = null;
     vp.lensArmed = false;
-    status.textContent = "The placed lens is hidden in tile mode, because the tiles draw through their own transforms.";
+    status.textContent = "The placed lens is removed in tile mode, because the tiles draw through their own transforms.";
     renderLens(vp);
   }
   if (vp.cell === activeCell) syncToolButtons();
@@ -6629,7 +6629,15 @@ function applyGrey(vp, grey, image) {
   // in-flight reply from before the activation paints nothing.
   if (remoteOwns(vp)) return false;
   if (!drawGrey(vp, grey)) return false;
-  return adoptGrey(vp, grey, image);
+  const adopted = adoptGrey(vp, grey, image);
+  // F-283 slice B, review D1. The lens renders here, after adoptGrey wrote
+  // vp.grey, because the disc re-renders from the image's own bytes when
+  // the frame or window changes. Rendered from drawGrey instead, it read
+  // the previous grey and its stamp, carrying that grey's serial, matched
+  // the last draw, so the disc stayed one reply behind every frame and
+  // window change. drawGrey has this one caller.
+  if (adopted && vp.dom.lens) renderLens(vp);
+  return adopted;
 }
 
 // One identity/presentation commit, after either the single canvas or visible
@@ -7530,10 +7538,6 @@ function drawGrey(vp, grey) {
   // drag arrives here through applyGrey, and the band moves with the counts
   // unchanged while no ask rides this hook.
   histogramRepaintBand();
-  // F-283 slice B. A new grey reply is a new frame or window, an input the
-  // lens redraws from. The guard keeps a cell that never placed a lens
-  // out of the redraw entirely.
-  if (vp.dom.lens) renderLens(vp);
   return true;
 }
 
@@ -7893,10 +7897,12 @@ function layoutViewport(vp) {
   // a frame change or a ratio change that leaves the stored frame smaller
   // than the device pixel ratio drops to fit before any style write, and
   // so does a ratio whose whole CSS pixel step is past the search cap,
-  // where the box rule finds no step. The drop shows no reason, because
-  // nothing claims 1:1 any more. The cell size itself is no guard: the box
-  // is sized up past the cell and the cell's overflow hidden clips it,
-  // matching cornerstone3D 5.8.2, which never refuses for cell size.
+  // where the box rule finds no step. Those drops show no reason, because
+  // nothing claims 1:1 on size any more, while the non-quadrant exit below
+  // writes the rotation reason from zoomRefusalReason. The cell size
+  // itself is no guard: the box is sized up past the cell and the cell's
+  // overflow hidden clips it, matching cornerstone3D 5.8.2, which never
+  // refuses for cell size.
   if (vp.zoomMode === "one") {
     const cellBox = dom.cell.getBoundingClientRect();
     if (((vp.rotation % 90) + 90) % 90 !== 0) {
@@ -9264,7 +9270,11 @@ function onPointerDown(event) {
   if (lensMode) mode = lensMode;
   else if (event.button === 0 && !event.ctrlKey && vp.lensArmed) {
     const point = clientToImage(vp, event.clientX, event.clientY);
-    if (point) {
+    // AC2. The next primary click inside the picture places one lens. A
+    // press off the picture is not that click: clientToImage maps any
+    // client position, so the image point is checked against the picture's
+    // own extent and an outside press reaches the tool dispatch instead.
+    if (point && point.x >= 0 && point.x <= vp.imageWidth && point.y >= 0 && point.y <= vp.imageHeight) {
       placeLens(vp, point);
       return;
     }
@@ -9294,8 +9304,20 @@ function onPointerDown(event) {
     // rotation itself and the pointer's canvas angle about the cell centre,
     // both read once here.
     originRotation: vp.rotation,
-    originAngle: mode === "rotate-planar" ? pointerAngle(vp, event) : 0
+    originAngle: mode === "rotate-planar" ? pointerAngle(vp, event) : 0,
+    // Review N4. A lens-move press keeps its offset from the disc centre,
+    // so a press off centre moves the disc without jumping it to the
+    // pointer.
+    lensOffsetX: 0,
+    lensOffsetY: 0
   };
+  if (mode === "lens-move" && vp.lens) {
+    const press = clientToImage(vp, event.clientX, event.clientY);
+    if (press) {
+      drag.lensOffsetX = press.x - vp.lens.x;
+      drag.lensOffsetY = press.y - vp.lens.y;
+    }
+  }
   wrap.setPointerCapture(event.pointerId);
   if (draft && draft.waiting && draft.key !== noteKey(displayedImage(vp))) cancelDraft();
   if (!onMark && event.button === 0 && !event.ctrlKey && draft && draft.waiting) {
@@ -9448,8 +9470,8 @@ function onPointerMove(event) {
   } else if (mode === "lens-move") {
     const point = clientToImage(vp, event.clientX, event.clientY);
     if (point && vp.lens) {
-      vp.lens.x = point.x;
-      vp.lens.y = point.y;
+      vp.lens.x = point.x - drag.lensOffsetX;
+      vp.lens.y = point.y - drag.lensOffsetY;
       renderLens(vp);
     }
   } else if (mode === "lens-resize") {
@@ -10400,7 +10422,7 @@ function renderLens(vp) {
   const backing = Math.max(2, Math.round(radius * 2 * ratio));
   const stamp = [lens.x, lens.y, radius, lens.factor, vp.scale, vp.panX, vp.panY, vp.rotation,
     vp.flipH ? 1 : 0, vp.flipV ? 1 : 0, vp.aspectX, vp.aspectY, lensGreySerial(vp.grey),
-    vp.shownWindow ? vp.shownWindow.center : "", vp.shownWindow ? vp.shownWindow.widthText : "",
+    vp.shownWindow ? vp.shownWindow.center : "", vp.shownWindow ? vp.shownWindow.width : "",
     rect.width, rect.height].join("|");
   if (!node.hidden && node.dataset.lensStamp === stamp) return;
   const source = lensSource(vp);
@@ -10422,24 +10444,31 @@ function renderLens(vp) {
   context.setTransform(1, 0, 0, 1, 0, 0);
   context.clearRect(0, 0, backing, backing);
   context.imageSmoothingEnabled = false;
-  // S10 in one transform, the page's own mapping about the lens centre: a
-  // lens pixel at CSS offset d from the centre samples the image point
-  // reached by dividing d by the factor and mapping it through
-  // clientToImage's inverse rotation, flips and per-axis division. The
-  // canvas applies it backwards per destination pixel centre, whose nearest
-  // stored cell is the page's floor rule, value.rs 45-49. Nearest only, no
+  // D3. One mapping: the disc's transform is derived from lensSamplePoint,
+  // the function the vitest fixtures pin, not rebuilt from the rotation,
+  // flips, scale, aspect, factor and ratio a second time. Three reads, of
+  // the lens centre and of two one-CSS-pixel offsets, give the affine map
+  // from CSS offset to image point; dividing its steps by the device ratio
+  // and inverting it gives the source-per-destination matrix setTransform
+  // applies backwards per destination pixel centre, whose nearest stored
+  // cell is the page's floor rule, value.rs 45-49. Nearest only, no
   // smoothing of windowed bytes.
-  const rad = vp.rotation * Math.PI / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  const fx = vp.flipH ? -1 : 1;
-  const fy = vp.flipV ? -1 : 1;
-  const ax = vp.scale * vp.aspectX * fx * lens.factor * ratio;
-  const ay = vp.scale * vp.aspectY * fy * lens.factor * ratio;
+  const centre0 = lensSamplePoint(vp, lens, 0, 0, lens.factor);
+  const stepX = lensSamplePoint(vp, lens, 1, 0, lens.factor);
+  const stepY = lensSamplePoint(vp, lens, 0, 1, lens.factor);
+  if (!centre0 || !stepX || !stepY) {
+    node.hidden = true;
+    return;
+  }
+  const px = { x: stepX.x - centre0.x, y: stepX.y - centre0.y };
+  const py = { x: stepY.x - centre0.x, y: stepY.y - centre0.y };
+  const det = px.x * py.y - py.x * px.y;
+  const k = ratio / det;
+  const a = k * py.y, b = -k * px.y, c = -k * py.x, d = k * px.x;
   const centre = backing / 2;
-  context.setTransform(ax * cos, ax * sin, -ay * sin, ay * cos,
-    centre - (ax * cos * lens.x - ay * sin * lens.y),
-    centre - (ax * sin * lens.x + ay * cos * lens.y));
+  context.setTransform(a, b, c, d,
+    centre - (a * centre0.x + c * centre0.y),
+    centre - (b * centre0.x + d * centre0.y));
   context.drawImage(source, 0, 0);
   context.setTransform(1, 0, 0, 1, 0, 0);
   context.beginPath();
@@ -10464,6 +10493,11 @@ function lensPressMode(vp, event) {
 function placeLens(vp, point) {
   const factor = lensFactor(document.getElementById("lens-factor").value);
   vp.lens = { x: point.x, y: point.y, radius: 125, factor: factor === null ? 3 : factor };
+  // AC2. The arming is one-shot: the placing click disarms the button, so
+  // every later primary press goes to the active tool until the button
+  // arms the lens again.
+  vp.lensArmed = false;
+  syncToolButtons();
   lensNode(vp);
   renderLens(vp);
 }

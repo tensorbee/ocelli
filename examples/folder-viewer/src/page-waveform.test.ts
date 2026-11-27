@@ -43,7 +43,9 @@ describe("local waveform page ownership", () => {
   it("permits the ordinary image painter again after waveform ownership clears", () => {
     const image = { file: {} }, drawGrey = vi.fn(() => true), adoptGrey = vi.fn(() => true);
     const apply = page("applyGrey", { currentImage: () => image, remoteOwns: () => false, drawGrey, adoptGrey });
-    expect(apply({ signalDisplayed: false }, {}, image)).toBe(true);
+    // The adopted paint re-renders a placed lens after vp.grey is written,
+    // so the stub cell carries the dom that read touches and no lens node.
+    expect(apply({ signalDisplayed: false, dom: {} }, {}, image)).toBe(true);
     expect(drawGrey).toHaveBeenCalledOnce();
     expect(adoptGrey).toHaveBeenCalledOnce();
   });
