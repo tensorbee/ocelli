@@ -1829,7 +1829,7 @@ async function main() {
         };
       });
     });
-    console.log(`AC2 open evidence: F-246's linear display interpolation has no control on this branch, so the lens's linear-unavailable sentence has no trigger and stays open until F-246's Rust provider serves the lens region. An interpolation control on the page: ${linear.control}.`);
+    console.log(`AC2 open evidence: the lens's linear-unavailable sentence needs F-246's linear display interpolation control and Rust provider, so it stays open until F-246's Rust provider serves the lens region. An interpolation control on the page: ${linear.control}.`);
     if (linear.control) {
       console.error("AC2: an interpolation control exists, so the lens's linear-unavailable sentence is reachable and this open row must become a live case");
       process.exitCode = 1;
@@ -1858,7 +1858,7 @@ async function main() {
     // cell's drawn plane, the lens, and the slice-intersection and
     // overlay-grid toggles. The lens refusal's predicate is driven in the
     // fixture above through the arming path a real MPR cell will take.
-    console.log(`AC14 open evidence: F-203's MPR mode is not on this branch, so planar rotate on an MPR cell's drawn plane, the lens on an MPR cell and the slice-intersection and overlay-grid toggle refusals there are not proven in the browser and stay open. The lens refusal the plan names is driven: ${rows.lensFixture.mprWords}.`);
+    console.log(`AC14 open evidence: F-203's MPR mode is not on this branch, so planar rotate on an MPR cell's drawn plane, the lens on an MPR cell and the slice-intersection and overlay-grid toggle refusals there are not proven in the browser and stay open. The lens refusal the plan names is driven: ${rows.lensFixture.mprWords}`);
   } finally {
     await browser.close();
     await stopByPid(localServer.pid);
