@@ -6402,6 +6402,25 @@
         "F-202"
       ],
       "notes": "Filed by the operator's choice on 2026-11-27 from F-202's browser slice review pass 2. The remote route quantizes a linear grey preset through ocelli-render's reference_ramp_index, the reference's 1024-wide ramp, and the local preview route through display_index, nearest with ties up. Under the Soft tissue preset the two differ by at most one code on 13 of the 150 stored values of padding_unreadable_instance, which tests/remote_route.rs pins. The oracle decides which rule both routes follow. One week is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
+    },
+    {
+      "fid": "F-290",
+      "eid": "E19.13",
+      "phase": "P1",
+      "epic": "E19 Hardening & release",
+      "epic_key": "E19",
+      "depends_eids": [
+        "E19.9"
+      ],
+      "story": "Wasm size reproducibility on the build host: the same commit rebuilt on different days produces the same video module bytes, with the mechanism of the 2026-11-27 drift found, where e932dbf8 rebuilt 2,021 bytes larger with an unchanged toolchain, wasm-bindgen, wasm-opt, cargo config and dependency set, proven by two rebuilds of one commit agreeing byte for byte",
+      "sprint": "",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M20",
+      "depends_fids": [
+        "F-281"
+      ],
+      "notes": "Filed on 2026-11-27 with the operator-approved video re-baseline at 3,092,466. Ruled out: rustc 1.97.1, wasm-bindgen 0.2.127, Homebrew binaryen wasm-opt 125, the host-global cargo profile, target-directory path length and C dependencies. Not yet bisected: the wasm-bindgen CLI and wasm-opt stages against a pre-drift raw artifact, which none survives. One week is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
     }
   ]
 }
