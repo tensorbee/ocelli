@@ -3609,7 +3609,9 @@ function remoteWindowFromFacts(facts) {
 // then its active preset, else null. The local request sends the preset as
 // its X-Ocelli-Window-Preset header, and the remote route resolves the
 // same token against the remote catalogue's rows, so a preset-chosen cell
-// draws remotely as it draws locally. The file index and the series window
+// applies the same window on both routes. Each route quantizes through its
+// own path, and the measured difference is the lead ruling after review
+// pass 2. The file index and the series window
 // stay local-route dispositions, which no remote request sends, so they
 // are not part of this choice.
 function requestWindowChoice(view) {
