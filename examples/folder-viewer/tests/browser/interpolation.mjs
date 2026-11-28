@@ -1,4 +1,4 @@
-/* global remoteOwner */
+/* global remoteOwner, getComputedStyle */
 // F-246 slice C. The per-cell interpolation selector in the folder viewer,
 // through real preview replies and the real remote canvas.
 //
@@ -45,14 +45,21 @@
 // one-to-one at device pixel ratio 1 and 2, Linear and Nearest column
 // samples and the source-coordinate readout. AC9: the remote monochrome and
 // RGB frame through worker.mjs's own envelope, Linear after a settled
-// Nearest, the identical repeat that does not republish and the next
-// frame's changed pixels. AC11: the waveform's named refusal and a
-// supported image's retry. The video and orthographic refusals of AC11 are
-// the render session's own SecondInterpolant vocabulary, exercised by the
-// unchanged Rust suites, and the viewer's named surface for them is the
-// same selector refusal path this suite checks on the waveform. AC13 is
-// this suite's registration in the viewer-browser gate and the README, Use
-// and More updates.
+// Nearest, the identical repeat that does not republish, the next frame's
+// changed pixels and the RGB quadrant border's channel blend. AC11: the
+// waveform's named refusal and a supported image's retry. The video and
+// orthographic refusals of AC11 are the render session's own
+// SecondInterpolant vocabulary, exercised by the unchanged Rust suites, and
+// the viewer's named surface for them is the same selector refusal path
+// this suite checks on the waveform; the selector's local video sentence
+// is pinned in the page-video vitest rows. AC13 is this suite's
+// registration in the viewer-browser gate and the README, Use and More
+// updates. The review pass 1 rows: a settled Linear's switch back to
+// Nearest commits (the source-size reply's null interpMode is the commit),
+// a new series starts Nearest with no trial, an over-cap Linear zoom
+// refuses before the zoom changes with the named refusal and the last
+// usable frame, a minified Nearest cell keeps nearest rendering, and AC1's
+// 2x2 fixture draws 139 on a real canvas at target 1x1.
 //
 // The script starts the release viewer with OCELLI_PORT=0, reads the one
 // URL it prints and stops it by its PID, through tools/bench's pinned
@@ -462,6 +469,8 @@ function cellState(page, cell, points) {
     return {
       select: vp.dom.interpSelect.value,
       hidden: vp.dom.interp.hidden,
+      interpolation: vp.interpolation,
+      trial: vp.interpTrial ? vp.interpTrial.mode : null,
       backing: [canvas.width, canvas.height],
       css: [rect.width, rect.height],
       cellBox: [cellBox.width, cellBox.height],
@@ -618,7 +627,12 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     await page.waitForFunction(() => Boolean(viewports[1] && viewports[1].imageWidth), null, { timeout: 20000 });
     await page.waitForTimeout(300);
     const dpr = 1;
-    const points = [[5, 9], [17, 21], [26, 3]];
+    // N1. The first three points map inside the image at the 404 target
+    // (index (0.886, 1.203), (1.599, 0.252) and (0.252, 1.599)), so the
+    // Linear legs verify real blends; the last maps to index x -0.064, in
+    // the outside band that draws opaque black. All four are stored texel
+    // coordinates for the source-size Nearest draws.
+    const points = [[17, 21], [26, 9], [9, 26], [5, 9]];
     const rampAStored = rampStored(0);
     const rampA2Stored = rampStored(1);
     const rampBBytes = rampBStored();
@@ -770,8 +784,9 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     console.error("case done:", "tiles");
 
     // AC6, the rotation and flip legs. They are shell placement of the same
-    // raster: no new request, the same backing and the committed mode.
-    const beforeRotate = (await cellState(page, 0, points)).backing.join("x");
+    // raster: no new request, the same backing and the committed mode, and
+    // the raster's own bytes are unchanged (N1).
+    const beforeRotate = (await cellState(page, 0, points));
     const requestsBeforeRotate = previews.headers.length;
     await page.keyboard.press("o");
     await page.waitForTimeout(300);
@@ -780,7 +795,8 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     assert.equal(previews.headers.length, requestsBeforeRotate, "rotation and a flip send no request");
     const rotated = await cellState(page, 0, points);
     assert.equal(rotated.select, "1", "the mode survives rotation and a flip");
-    assert.equal(rotated.backing.join("x"), beforeRotate, "the raster is unchanged by shell placement");
+    assert.equal(rotated.backing.join("x"), beforeRotate.backing.join("x"), "the raster is unchanged by shell placement");
+    assert.deepEqual(rotated.pixels, beforeRotate.pixels, "the raster's bytes are unchanged by shell placement");
     observations.push({ case: "rotation-flip" });
     console.error("case done:", "rotation-flip");
 
@@ -799,6 +815,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     await page.mouse.down();
     await page.mouse.move(zoomBox.x, zoomBox.y - 120, { steps: 6 });
     await page.mouse.up();
+    await page.waitForFunction((fit) => viewports[0].dom.canvas.width > fit[0], fitWant, { timeout: 20000 });
     await page.waitForTimeout(700);
     const zoomed0 = await cellState(page, 0, points);
     const zoomed1 = await cellState(page, 1, points);
@@ -806,8 +823,22 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     assert.equal(zoomed1.select, "0", "the link never copies the mode");
     assert.equal(zoomed1.source, null, "the linked viewport draws no display reply");
     assert.equal(zoomed1.backing.join("x"), zoomBefore.backing.join("x"), "the linked viewport's reply is unchanged");
+    assert.deepEqual(zoomed1.pixels, zoomBefore.pixels, "the linked viewport's own Nearest bytes are unchanged");
     const zoomRequests = previews.headers.slice(requestsBeforeRotate).filter((request) => request.mode === "1");
     assert.ok(zoomRequests.length >= 1, "the zoomed viewport re-derives its display target");
+    // N1. The re-derived raster draws the Linear blend at its own extent:
+    // the fractional positions of three interior sample points, read from
+    // the drawn backing, and the exact bytes the display contract blends
+    // there.
+    const zoomSide = zoomed0.backing[0];
+    const zoomPoints = [0.25, 0.5, 0.75].map((fraction) => Math.floor(zoomSide * fraction));
+    const zoomPixels = await cellState(page, 0, zoomPoints.map((dx) => [dx, dx]));
+    for (let index = 0; index < zoomPoints.length; index += 1) {
+      const dx = zoomPoints[index];
+      const want = linearByte(rampA2Stored, 32, 32, (dx + 0.5) * 32 / zoomSide, (dx + 0.5) * 32 / zoomed0.backing[1], [128, 256]);
+      assert.deepEqual(zoomPixels.pixels[index], [want, want, want, 255],
+        `the zoomed raster blends at (${dx}, ${dx})`);
+    }
     await page.locator("#link").click();
     await page.locator("#link-zoom").click();
     await page.keyboard.press("Escape");
@@ -827,6 +858,59 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     }
     observations.push({ case: "reset" });
     console.error("case done:", "reset");
+
+    // The D4 ruling: a Linear request over the preview's 8192 by 8192 target
+    // cap refuses before the zoom changes. The zoom that would derive the
+    // overlarge target is not applied, the cell keeps the last usable frame
+    // at its own extent, and the named refusal shows. No request with an
+    // over-cap target is ever sent. The zooms run synchronously through the
+    // page's own zoomAt, so the refusal is read in the same evaluate.
+    const CAP_SENTENCE = "The display target is larger than this preview will draw.";
+    const capRun = await page.evaluate((sentence) => {
+      const vp = viewports[0];
+      const rect = vp.dom.canvas.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      const scales = [];
+      let refused = "";
+      for (let step = 0; step < 6; step += 1) {
+        zoomAt(vp, x, y, 4);
+        scales.push(vp.scale);
+        if (document.getElementById("status").textContent === sentence) {
+          refused = document.getElementById("status").textContent;
+          break;
+        }
+      }
+      return { scales, refused, backing: [vp.dom.canvas.width, vp.dom.canvas.height],
+        status: document.getElementById("status").textContent };
+    }, CAP_SENTENCE);
+    assert.ok(capRun.refused, "the over-cap zoom refused");
+    assert.equal(capRun.refused, CAP_SENTENCE, "the named refusal is the cap sentence");
+    assert.equal(capRun.status, capRun.refused, "the refusal shows in the sentence line");
+    assert.equal(capRun.scales[capRun.scales.length - 1], capRun.scales[capRun.scales.length - 2],
+      "the refused zoom changed no scale");
+    const usable = capRun.scales[capRun.scales.length - 2];
+    const capWant = [Math.round(32 * usable), Math.round(32 * usable)];
+    await waitBacking(page, 0, capWant);
+    const capPoints = [[17, 21], [200, 200], [390, 390]];
+    const capState = await cellState(page, 0, capPoints);
+    assert.equal(capState.select, "1", "the cap refusal keeps the committed Linear");
+    const csxOf = (dx) => (dx + 0.5) * 32 / capWant[0];
+    const csyOf = (dy) => (dy + 0.5) * 32 / capWant[1];
+    for (let index = 0; index < capPoints.length; index += 1) {
+      const [dx, dy] = capPoints[index];
+      const want = linearByte(rampA2Stored, 32, 32, csxOf(dx), csyOf(dy), [128, 256]);
+      assert.deepEqual(capState.pixels[index], [want, want, want, 255],
+        `the last usable frame still draws its Linear blend at (${dx}, ${dy})`);
+    }
+    const overCap = previews.headers.filter((request) => request.mode === "1"
+      && Number(request.width) * Number(request.height) > 8192 * 8192);
+    assert.deepEqual(overCap, [], "no over-cap display request was sent");
+    // The following legs derive their bytes at the fit extent again.
+    await page.keyboard.press("Shift+r");
+    await waitBacking(page, 0, fitWant);
+    observations.push({ case: "cap-refusal", usable, capWant });
+    console.error("case done:", "cap-refusal");
 
     // AC6, the resize leg. A smaller cell re-derives the target extent and
     // the draw follows it.
@@ -862,6 +946,49 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     assert.ok(retry.source, "the supported retry drew a display reply");
     observations.push({ case: "supported-retry" });
     console.error("case done:", "supported-retry");
+
+    // The D1 ruling: a settled Linear's switch back to Nearest commits. The
+    // Nearest reply is the source-size reply, whose interpMode is null, so
+    // the commit path must accept it, commit Nearest and clear the trial.
+    // The drawn bytes return to the stored texels, which differ from the
+    // Linear fit blend of the same state at every interior point.
+    await choose(page, 0, 0);
+    await page.waitForFunction(() => viewports[0].dom.interpSelect.value === "0", null, { timeout: 20000 });
+    const backNearest = await cellState(page, 0, points);
+    assert.equal(backNearest.select, "0", "the selector follows the committed Nearest");
+    assert.equal(backNearest.interpolation, 0, "the committed mode is Nearest");
+    assert.equal(backNearest.trial, null, "no trial lingers after the commit");
+    assert.equal(backNearest.source, null, "the Nearest commit drew the source-size reply");
+    let nearestDiffers = false;
+    for (let index = 0; index < points.length; index += 1) {
+      const [x, y] = points[index];
+      const want = windowByte(128, 256, rampA2Stored[y * 32 + x]);
+      assert.deepEqual(backNearest.pixels[index], [want, want, want, 255],
+        `the Nearest commit draws the stored texel at (${x}, ${y})`);
+      if (backNearest.pixels[index][0] !== resetZoom.pixels[index][0]) nearestDiffers = true;
+    }
+    assert.ok(nearestDiffers, "the Nearest commit really redrew the Linear cell");
+    observations.push({ case: "linear-back-to-nearest", cell0: backNearest });
+    console.error("case done:", "linear-back-to-nearest");
+
+    // The D2 ruling: a new series starts Nearest with no trial. Cell 0
+    // carries the settled state from the legs above; loading the other
+    // series into it resets the mode and clears any trial.
+    await page.locator("#series-list button", { hasText: "#2" }).click();
+    await waitSettled(page, 0);
+    const newSeries = await cellState(page, 0, points);
+    assert.equal(newSeries.select, "0", "the new series starts at Nearest");
+    assert.equal(newSeries.interpolation, 0, "the new series commits no mode");
+    assert.equal(newSeries.trial, null, "the new series keeps no trial");
+    assert.equal(newSeries.source, null, "the new series draws the source-size reply");
+    for (let index = 0; index < points.length; index += 1) {
+      const [x, y] = points[index];
+      const want = windowByte(128, 256, rampBBytes[y * 32 + x]);
+      assert.deepEqual(newSeries.pixels[index], [want, want, want, 255],
+        `the new series draws its own stored texel at (${x}, ${y})`);
+    }
+    observations.push({ case: "new-series-nearest", cell0: newSeries });
+    console.error("case done:", "new-series-nearest");
 
     // AC8. The anisotropic one-to-one at device pixel ratio 1, then 2.
     const dStored = rampD();
@@ -930,7 +1057,14 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
         // target-dimensions readout would name 45, the raster's half width.
         assert.match(readout, /C 6[45]/, "the readout names a source column at the drawn centre");
         assert.match(readout, /R 4[89]/, "the readout names a source row at the drawn centre");
-        assert.match(readout, /128/, "the readout reads the centre texel's stored value");
+        // N2. The value is asserted exactly against the fixture's own
+        // stored rule, PS3.3 C.7.6.3's stored(x, y) = 2x with no rescale:
+        // the modality value at the named one-based column is twice its
+        // zero-based column, 128 or 130 here.
+        const read = /C (\d+)\s+R (\d+)\s+(\S+)/.exec(readout);
+        assert.ok(read, "the readout names its column, row and value");
+        assert.equal(Number(read[3]), 2 * (Number(read[1]) - 1),
+          "the readout's value is the named texel's own stored value");
         observations.push({ case: `one-to-one-dpr${dprOfPage}`, extents: extents.slice(0, 2), readout });
         console.error("case done:", `one-to-one-dpr${dprOfPage}`);
       } finally {
@@ -938,6 +1072,87 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       }
     }
     assert.deepEqual(errors, [], "the local pages raised no page errors");
+
+    // S3. A Nearest cell drawn smaller than its source keeps nearest
+    // rendering: the committed mode and the browser's filter agree, so the
+    // minified draw is not smoothed behind the label. The same zoom under
+    // Linear draws its own target raster laid out one to one, where no
+    // second filter exists to disagree with.
+    await page.evaluate(() => {
+      const vp = viewports[0];
+      vp.zoomMode = "free";
+      vp.scale = 0.25;
+      layoutViewport(vp);
+    });
+    await page.waitForTimeout(300);
+    const minified = await page.evaluate(() => ({
+      rendering: getComputedStyle(viewports[0].dom.canvas).imageRendering,
+      select: viewports[0].dom.interpSelect.value,
+    }));
+    assert.equal(minified.select, "0", "the minified cell is committed Nearest");
+    assert.equal(minified.rendering, "pixelated", "the minified Nearest cell keeps nearest rendering");
+    await choose(page, 0, 1);
+    await waitDisplayReply(page, 0);
+    const linearMinified = await page.evaluate(() => getComputedStyle(viewports[0].dom.canvas).imageRendering);
+    assert.equal(linearMinified, "pixelated",
+      "the Linear cell draws its own target raster one to one, still nearest rendering");
+
+    // S2, AC1's browser canvas half. The 2x2 [[0, 100], [200, 255]]
+    // fixture, PS3.3 C.7.6.3's image pixel module, drawn through the real
+    // request path at target 1x1 under PS3.3 C.11.2.1.3.2's identity window
+    // (LINEAR_EXACT centre 127.5 width 255 maps every stored value to
+    // itself). The display contract maps device (0, 0) to corner-origin
+    // (1, 1): Linear blends all four display floats at index (0.5, 0.5),
+    // weights 0.25 each, 138.75, one display byte round to 139, which is no
+    // corner value and so rejects a CSS-only selector. The Nearest half
+    // stays the native fixture's (texel (1, 1), 255): the committed Nearest
+    // draws the source-size reply, whose backing here is the four stored
+    // texels the identity window leaves unchanged.
+    const ac1Folder = mkdtempSync(join(tmpdir(), "ocelli-f246-ac1-"));
+    writeFileSync(join(ac1Folder, "f246-ac1.dcm"),
+      part10("2.25.246141", "2.25.246105", "2.25.246106", 4, 1, 2, 2,
+        (x, y) => [[0, 100], [200, 255]][y][x]));
+    const ac1Page = await browser.newPage({ viewport: { width: 800, height: 600 }, deviceScaleFactor: 1 });
+    ac1Page.setDefaultTimeout(30000);
+    try {
+      await ac1Page.goto(server.url);
+      await ac1Page.locator("#folder").setInputFiles(ac1Folder);
+      await ac1Page.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
+      await ac1Page.evaluate(() => {
+        const vp = activeViewport();
+        vp.zoomMode = "free";
+        vp.scale = 0.5;
+        layoutViewport(vp);
+      });
+      await ac1Page.evaluate(() => chooseWindow(activeViewport(),
+        { override: { center: "127.5", width: "255", fn: "LINEAR_EXACT" } }));
+      await waitSettled(ac1Page, 0);
+      const nearestDraw = await ac1Page.evaluate(() => {
+        const canvas = viewports[0].dom.canvas;
+        const context = canvas.getContext("2d");
+        return {
+          backing: [canvas.width, canvas.height],
+          pixels: [[0, 0], [1, 0], [0, 1], [1, 1]].map(([x, y]) => [...context.getImageData(x, y, 1, 1).data]),
+        };
+      });
+      assert.deepEqual(nearestDraw.backing, [2, 2], "the Nearest draw is the source-size reply");
+      assert.deepEqual(nearestDraw.pixels, [
+        [0, 0, 0, 255], [100, 100, 100, 255], [200, 200, 200, 255], [255, 255, 255, 255],
+      ], "the identity window leaves the four stored texels unchanged");
+      await choose(ac1Page, 0, 1);
+      await waitDisplayReply(ac1Page, 0);
+      const linearDraw = await ac1Page.evaluate(() => {
+        const canvas = viewports[0].dom.canvas;
+        const context = canvas.getContext("2d");
+        return { backing: [canvas.width, canvas.height], pixel: [...context.getImageData(0, 0, 1, 1).data] };
+      });
+      assert.deepEqual(linearDraw.backing, [1, 1], "the display target is 1x1 device pixels");
+      assert.deepEqual(linearDraw.pixel, [139, 139, 139, 255],
+        "the Linear blend 138.75 rounds once to 139 on the real canvas");
+    } finally {
+      await ac1Page.close();
+      rmSync(ac1Folder, { recursive: true, force: true });
+    }
   } finally {
     stopByPid(server.pid);
   }
@@ -1214,13 +1429,65 @@ async function runRemote(browser, binary, observations) {
     await remoteState(page, SHOWN, upstream);
     const colours = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [128, 64, 32, 255]];
     await waitRemoteQuads(page, colours);
+    const colourNearestSum = await remoteChecksum(page);
     await choose(page, 0, 1);
     await page.waitForFunction(() => window.__f246Trials.length === 3
       && window.__f246Trials[2].interpolation === 1
       && window.__f246Trials[2].generation === 1, null, { timeout: 20000 });
+    // The publish the trial owes changes the canvas: the border columns the
+    // blend draws are not the nearest step's. The same sync the monochrome
+    // leg waits for.
+    await page.waitForFunction((before) => {
+      const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width; copy.height = canvas.height;
+      const ctx = copy.getContext("2d");
+      ctx.drawImage(canvas, 0, 0);
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let sum = 0;
+      for (let index = 0; index < data.length; index += 1) sum = (sum * 31 + data[index]) >>> 0;
+      return sum !== before.sum;
+    }, colourNearestSum, { timeout: 20000 });
     await waitRemoteQuads(page, colours);
     const colourCell = await remoteCell(page);
     assert.equal(colourCell.select, "1", "the supported image retries and commits Linear");
+    // AC9's RGB half detects a missing Linear. The colour fixture's red and
+    // green quadrants meet at the picture's mid column, and a Linear draw
+    // blends the two constant quadrants channel-wise across the columns the
+    // camera's own binary32 placement places between source texels 31 and
+    // 32, so the run's position in device columns is the camera's, not the
+    // page's. A Nearest step across the same border draws only the two
+    // quadrant colours themselves. The assertions are the properties the
+    // blend contract derives, over a window wide enough for the placement:
+    // the quadrants' own blue stays 0 through any channel-wise blend, the
+    // channels move monotonically from red to green, and at least three
+    // columns draw both channels strictly between the quadrant values,
+    // which no nearest step produces.
+    const colourGeometry = await remoteGeometry(page);
+    const colourY = colourGeometry.top + Math.floor(colourGeometry.side * 0.25);
+    const colourCentreX = colourGeometry.left + Math.floor(colourGeometry.side / 2);
+    const colourRun = [];
+    for (let k = -8; k <= 8; k += 1) colourRun.push([colourCentreX + k, colourY]);
+    const colourBorder = await remoteBytes(page, colourRun);
+    let blends = 0;
+    let previousRed = null;
+    for (const [index, pixel] of colourBorder.entries()) {
+      assert.ok(pixel[3] === 255, `the RGB border draws opaque at ${index}`);
+      assert.deepEqual(pixel[2], 0, `the RGB border keeps the quadrants' blue at ${index}`);
+      assert.ok(pixel[0] >= 0 && pixel[0] <= 255 && pixel[1] >= 0 && pixel[1] <= 255,
+        `the RGB border stays in the channels' range at ${index}`);
+      const pure = (pixel[0] === 255 && pixel[1] === 0) || (pixel[0] === 0 && pixel[1] === 255);
+      if (!pure) {
+        assert.ok(pixel[0] > 0 && pixel[0] < 255 && pixel[1] > 0 && pixel[1] < 255,
+          `the RGB border blends both channels at ${index}: ${pixel}`);
+        blends += 1;
+      }
+      if (previousRed !== null) {
+        assert.ok(pixel[0] <= previousRed, `the RGB border blends monotonically at ${index}`);
+      }
+      previousRed = pixel[0];
+    }
+    assert.ok(blends >= 3, `the RGB border blends at intermediate steps, not a nearest step: ${blends}`);
     assert.deepEqual(errors, [], "the remote page raised no page errors");
     observations.push({ case: "remote-colour" });
     console.error("case done:", "remote-colour");

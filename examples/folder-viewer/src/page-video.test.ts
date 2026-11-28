@@ -446,6 +446,30 @@ describe("page lifecycle and subordinate consumers", () => {
 
 
 describe("review closure controls", () => {
+  // F-246, review pass 1 smell S4. The selector's local video refusal is a
+  // named sentence of the interpolation surface, observed through the real
+  // chooseInterpolation entry: it refuses before any trial, clears a trial
+  // a prior state left, never reaches the pump and keeps the committed
+  // mode, so the sentence is the whole named surface AC11's local video
+  // clause asks for.
+  it("refuses the interpolation choice on a video frame with its named sentence", () => {
+    const f = fixture();
+    const vp: Record<string, unknown> = {
+      cell: 0, interpTrial: { mode: 1 }, interpolation: 0,
+    };
+    const pumpMain = vi.fn();
+    const updateInterpControl = vi.fn();
+    const p = page([...common, "chooseInterpolation", "refuseInterpolation"], {
+      remoteOwns: () => false, currentImage: () => f.image, pumpMain, updateInterpControl,
+      status: { textContent: "" }, activeCell: 0,
+    });
+    p.call("chooseInterpolation", vp, 1);
+    expect(vp.interpTrial).toBeNull();
+    expect(vp.interpolation).toBe(0);
+    expect((p.context.status as { textContent: string }).textContent).toBe("Not available on a video frame.");
+    expect(pumpMain).not.toHaveBeenCalled();
+    expect(updateInterpControl).toHaveBeenCalledOnce();
+  });
   it("keeps stream facts visible independently of conformance findings", () => {
     const dom = new JSDOM(html); const document = dom.window.document;
     const facts = document.getElementById("video-source-facts")!;

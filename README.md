@@ -177,7 +177,8 @@ interpolation mode, chosen per cell in the selector under the image:
 Nearest is the default and shows stored texels, Linear blends the display
 chain's own values at the drawn size, Reset keeps the mode, and the window
 and zoom links never copy the choice. A waveform or a video frame refuses
-by name, and a target above the device pixel cap refuses before anything
+by name, and a zoom whose Linear target would exceed the device pixel cap
+refuses at the zoom gesture with its named sentence, before the zoom
 changes, each keeping the last usable frame. The Use book the viewer
 serves at `/use` and the More page at `/more`
 carry the user-facing detail.

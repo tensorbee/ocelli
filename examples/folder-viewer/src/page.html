@@ -4140,8 +4140,24 @@ function remoteFlushBatch(pair) {
         if (reply.previousInterpolation === 0 || reply.previousInterpolation === 1) {
           batch.owner.vp.interpolation = reply.previousInterpolation;
           updateInterpControl(batch.owner.vp);
-        } else if (batch.owner.interpPending === null) {
-          batch.owner.interpPending = { mode: batch.interp.mode, generation: reply.interpolationGeneration };
+          if (batch.owner.interpPending && batch.owner.interpPending.generation === reply.interpolationGeneration) {
+            batch.owner.interpPending = null;
+          }
+        } else {
+          // The D5 ruling after review pass 1. A retryable refusal is
+          // retried, not failed: the worker kept the trial and the prior
+          // pixels, so the page keeps the pending intent, the trial
+          // generation and the selector, and re-queues that same trial.
+          // The next draw publishes it, and on success the canvas and the
+          // selected intent agree. Failing the owner here would set
+          // frameFailed and block every later batch, so the re-pended
+          // trial would never be sent. A newer intent already waiting
+          // keeps its place and rides the re-queued batch instead.
+          if (batch.owner.interpPending === null) {
+            batch.owner.interpPending = { mode: batch.interp.mode, generation: reply.interpolationGeneration };
+          }
+          remoteQueueBatch(pair, batch.owner, [], remoteWindowCandidate(pair, batch.owner), undefined, undefined, undefined);
+          return;
         }
       }
       remoteFailOwner(batch.owner, pair, "The remote presentation could not be applied.");
@@ -5966,6 +5982,12 @@ function loadSeries(vp, key) {
   vp.draftWindow = null;
   vp.activePreset = null;
   vp.windowIndex = 0;
+  // F-246, the D2 ruling. A new series starts Nearest with no trial, the
+  // state transitions' New series row. The remote activation resets the
+  // same pair at its own boundary.
+  vp.interpTrial = null;
+  vp.interpolation = 0;
+  updateInterpControl(vp);
   // F-280, round 3. A new series has no retained kind until a drawable
   // destination is shown, declared beside the four-field clear it rides in.
   vp.lastDrawableColour = null;
@@ -6989,10 +7011,18 @@ function adoptGrey(vp, grey, image) {
   vp.paintedImage = image;
   // F-246. A display reply's draw commits its mode and pixels together, and
   // the visible selector follows the committed state. A source-size reply
-  // changes no mode.
+  // changes no mode, except that it is itself the Nearest trial's draw: the
+  // D1 ruling after review pass 1. A settled Linear's switch back to Nearest
+  // sends no display request, so its reply is the source-size reply whose
+  // interpMode is null, and the commit path accepts it, commits Nearest and
+  // clears the trial. Without this, the trial lingers, the selector keeps
+  // saying Linear over Nearest pixels and every later draw stays Nearest.
   if (grey.interpMode != null) {
     vp.interpolation = grey.interpMode;
     if (vp.interpTrial && vp.interpTrial.mode === grey.interpMode) vp.interpTrial = null;
+  } else if (vp.interpTrial && vp.interpTrial.mode === 0) {
+    vp.interpolation = 0;
+    vp.interpTrial = null;
   }
   updateInterpControl(vp);
   // Review pass 6, D2. The key the accepted paint showed, read with the
@@ -7076,6 +7106,12 @@ function cacheKey(image, view) {
     + "\0" + (showPresentationMask ? "1" : "0")
     + "\0" + (display ? display[0] + "@" + display[1] + "x" + display[2] : "");
 }
+
+// F-246. The preview's own display target cap, MAX_PIXELS in preview.rs: a
+// target above 8192 by 8192 device pixels refuses too-large before
+// allocation. The page derives the same cap before it changes the view
+// geometry, so the refused zoom never sends the overlarge request at all.
+const DISPLAY_TARGET_CAP = 8192 * 8192;
 
 // F-246. One display request for this image in this view, or null. Only a
 // selected or trialled Linear sends one: the committed Nearest draws the
@@ -8411,7 +8447,13 @@ function layoutViewport(vp) {
     // evaluates one ulp below 1 at some ratios and would select auto.
     dom.canvas.style.imageRendering = "pixelated";
   } else {
-    dom.canvas.style.imageRendering = scale * Math.min(aspectX, aspectY) * window.devicePixelRatio < 1 ? "auto" : "pixelated";
+    // F-246, review pass 1 smell S3. The canvas holds a raster of stored
+    // texels under the committed Nearest and the display target drawn one
+    // to one under Linear, so the browser never adds a second filter:
+    // nearest rendering at every extent, including a Nearest cell drawn
+    // smaller than its source, where the old minification rule silently
+    // smoothed behind the mode the label names.
+    dom.canvas.style.imageRendering = "pixelated";
   }
   const turned = vp.rotation % 180 !== 0;
   const fx = vp.flipH ? -1 : 1;
@@ -9230,8 +9272,13 @@ async function chooseWindow(vp, next, options = {}) {
     // F-246. The window trial carries the viewport's own interpolation
     // state and drawn geometry, so a committed Linear's trial request draws
     // at the display target and no source-size reply silently substitutes
-    // the selected mode. The trial overrides the window state only.
+    // the selected mode. The trial overrides the window state only. The
+    // review pass 1 smell S1: fitScale reads the viewport's rotation, so a
+    // trial view without it derives a NaN extent and a null display
+    // request, and the trial would validate a source-size request while the
+    // commit draws the display one.
     interpolation: vp.interpolation, interpTrial: null,
+    rotation: vp.rotation,
     dom: vp.dom, tileMode: vp.tileMode, tileBoxW: vp.tileBoxW, tileBoxH: vp.tileBoxH,
     zoomMode: vp.zoomMode, scale: vp.scale, panX: vp.panX, panY: vp.panY,
     aspectX: vp.aspectX, aspectY: vp.aspectY,
@@ -9721,6 +9768,23 @@ function zoomAt(vp, clientX, clientY, factor) {
   const identity = (1 / (window.devicePixelRatio || 1)) / vp.aspectY;
   const next = clamp(vp.scale * factor, Math.min(fitted * 0.05, identity), Math.max(fitted * 40, identity));
   if (next === vp.scale) return;
+  // F-246, the D4 ruling. A Linear request over the capacity limit refuses
+  // before the zoom changes: the zoom that would derive the overlarge
+  // target is not applied, the cell keeps its last usable frame, and the
+  // named refusal shows in the sentence line. The hypothetical view reuses
+  // displayRequestFor, the one derivation of the target extent, with only
+  // the scale and mode the gesture would commit; a Nearest cell derives no
+  // display request and is never refused here.
+  const image = currentImage(vp);
+  if (image) {
+    const display = displayRequestFor(image, { ...vp, scale: next, zoomMode: "free" });
+    if (display && display[1] * display[2] > DISPLAY_TARGET_CAP) {
+      if (vp.cell === activeCell) {
+        status.textContent = "The display target is larger than this preview will draw.";
+      }
+      return;
+    }
+  }
   const rect = vp.dom.cell.getBoundingClientRect();
   const qx = clientX - (rect.left + rect.width / 2) - vp.panX;
   const qy = clientY - (rect.top + rect.height / 2) - vp.panY;
@@ -9765,6 +9829,12 @@ function onPointerDown(event) {
   const lensMode = event.button === 0 && !event.ctrlKey ? lensPressMode(vp, event) : "";
   if (lensMode) mode = lensMode;
   else if (event.button === 0 && !event.ctrlKey && vp.lensArmed) {
+    // F-246, the D3 ruling. The placing click refuses by name in a Linear
+    // cell and places nothing, the same refusal the arming press shows.
+    if ((vp.interpTrial ? vp.interpTrial.mode : vp.interpolation) === 1) {
+      status.textContent = LENS_LINEAR_UNAVAILABLE;
+      return;
+    }
     const point = clientToImage(vp, event.clientX, event.clientY);
     // AC2. The next primary click inside the picture places one lens. A
     // press off the picture is not that click: clientToImage maps any
@@ -10854,6 +10924,16 @@ function lensFactor(value) {
   return factor;
 }
 
+// F-283's named lens refusals, the sentences the arming press and the
+// placing click show where the cell cannot hold a lens. The linear sentence
+// is the D3 ruling after F-246's slice C review pass 1: until a Rust
+// provider serves the lens region in the cell's mode, the lens refuses in a
+// Linear cell, a placed lens hides with the sentence on the switch to
+// Linear and shows again on Nearest, and it never draws from the target
+// raster the Linear reply puts in vp.grey.
+const LENS_LINEAR_UNAVAILABLE =
+  "The lens is not available while linear display interpolation is selected, because its sampling is nearest only.";
+
 // The lens's sampling rule, S10, through the page's own mapping and nothing
 // else: a lens pixel at CSS offset (dx, dy) from the lens centre divides the
 // offset by the factor and reads the image point the picture shows there,
@@ -10918,6 +10998,18 @@ function lensSource(vp) {
 function renderLens(vp) {
   const node = vp.dom.lens;
   const lens = vp.lens;
+  // F-246, the D3 ruling. Under a selected or trialled Linear the cell's
+  // grey becomes the display target raster, which the lens would address
+  // with source coordinates, so the lens refuses: a shown lens hides with
+  // the named sentence, and it never draws from the target raster. It shows
+  // again when the cell returns to Nearest, from the source-size reply the
+  // commit drew.
+  if (node && (vp.interpTrial ? vp.interpTrial.mode : vp.interpolation) === 1) {
+    const wasShown = !node.hidden;
+    if (!node.hidden) node.hidden = true;
+    if (wasShown && vp.cell === activeCell) status.textContent = LENS_LINEAR_UNAVAILABLE;
+    return;
+  }
   if (!node || !lens || vp.tileMode || remoteOwns(vp) || vp.signalDisplayed || mprCell(vp)
     || vp.dom.stage.hidden || !vp.grey) {
     if (node && !node.hidden) node.hidden = true;
@@ -11027,6 +11119,12 @@ function setLensArmed(on) {
     if (vp.signalDisplayed) { status.textContent = "Not available on a waveform."; return; }
     if (mprCell(vp)) { status.textContent = "The lens is not available in an MPR mode, because the volume worker draws its plane."; return; }
     if (vp.tileMode) { status.textContent = "The lens is not available in tile mode, because the tiles draw through their own transforms."; return; }
+    // F-246, the D3 ruling. A Linear cell's grey is the target raster, so
+    // the lens refuses by name there too.
+    if ((vp.interpTrial ? vp.interpTrial.mode : vp.interpolation) === 1) {
+      status.textContent = LENS_LINEAR_UNAVAILABLE;
+      return;
+    }
     lensNode(vp);
   }
   vp.lensArmed = Boolean(on);

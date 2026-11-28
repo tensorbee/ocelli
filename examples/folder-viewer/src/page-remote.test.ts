@@ -35,6 +35,8 @@ const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWavef
   "remoteDecodeRefusal", "remoteFactsRelay", "remoteWindowFromFacts", "requestWindowChoice", "remoteRequestWindow", "remoteIccNotice", "remoteIccKindName", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
   "remoteEndGesture", "remoteLostPointerCapture", "remoteVisibilityChanged", "remotePointerCurrent", "remotePointerPoint", "remoteZoomAt", "remotePointerDown", "remotePointerMove", "onPointerDown", "onPointerMove", "onPointerUp", "pointerMode", "setTool", "viewportAt", "pointReadout",
   "remoteNextChoice", "remoteQueueBatch", "remoteQueueMaskFlag", "remoteFlushBatch", "remoteSettle", "remoteSettleReply", "showRemoteFrame", "fitView", "resetView", "zoomCentre",
+  // F-246. The selector's remote trial path and its refusal handling.
+  "remoteChooseInterpolation",
   "remoteReleaseDecodeAt", "remoteReleaseDecode", "remoteReleaseRenderAt", "remoteReleaseRender",
   "remoteShutdownOwner", "remotePairPoisoned", "remotePairDisposeAll", "remoteDecodeReply",
   "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey",
@@ -1529,6 +1531,99 @@ describe("single-use facts authority and presentation publication barrier", () =
     const show = lastRemoteMessage(run.pair.render, "show");
     expect(show.id).not.toBe(run.frameShow.id);
     expect(show.frame).toBe(1);
+  });
+});
+
+// F-246, the D5 rows the lead amendment assigns here: the page's
+// interpolation generation paired with the remote source generation, the
+// generation-tagged error restore, the old failure racing a newer intent,
+// and the retryable refusal that is retried rather than failing the owner.
+describe("the interpolation selector's remote trial and its refusals", () => {
+  /** Dispatches one selector choice through the real queue and RAF flush. */
+  function chooseAndFlush(run: Awaited<ReturnType<typeof published>>, mode: number) {
+    run.h.call("remoteChooseInterpolation", run.vp, mode);
+    for (const callback of run.h.raf.splice(0)) callback();
+    return lastRemoteMessage(run.pair.render, "commands");
+  }
+
+  it("commits the dispatched trial at send and keeps the selector over the prior pixels", async () => {
+    const run = await published();
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(0);
+    const trial = chooseAndFlush(run, 1);
+    expect(trial.interpolation).toBe(1);
+    expect(trial.interpolationGeneration).toBe(1);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent)
+      .toEqual({ mode: 1, generation: 1 });
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpPending).toBeNull();
+    // The send commits the intent: the committed mode is the dispatched one
+    // while the worker still shows the prior pixels, and the owner is not
+    // failed, so the state line keeps the shown sentence.
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(1);
+    expect(run.h.state.textContent).toBe("Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.");
+  });
+
+  it("restores the selector from a terminal refusal only while that trial is the newest intent", async () => {
+    const run = await published();
+    const trial = chooseAndFlush(run, 1);
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(1);
+    run.pair.render.deliver({ kind: "status", id: trial.id, ok: false, code: "cpu raster refused",
+      interpolationGeneration: 1, previousInterpolation: 0 });
+    // The failed generation is still the newest intent, so the page
+    // restores the worker's own previous mode and cancels the trial.
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(0);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent).toBeNull();
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpPending).toBeNull();
+    expect(run.h.state.textContent).toBe("The remote presentation could not be applied.");
+  });
+
+  it("never rolls the selector back to an old failure's mode after a newer intent", async () => {
+    const run = await published();
+    const first = chooseAndFlush(run, 1);
+    const newer = chooseAndFlush(run, 1);
+    expect(newer.interpolationGeneration).toBe(2);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent)
+      .toEqual({ mode: 1, generation: 2 });
+    // The first batch's terminal refusal names the old trial's generation.
+    // The page restores nothing: the failed generation is no longer the
+    // newest intent, and the newer trial's mode stays committed.
+    run.pair.render.deliver({ kind: "status", id: first.id, ok: false, code: "cpu raster refused",
+      interpolationGeneration: 1, previousInterpolation: 0 });
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(1);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent)
+      .toEqual({ mode: 1, generation: 2 });
+  });
+
+  it("retries a retryable refusal with the same trial instead of failing the owner", async () => {
+    const run = await published();
+    const trial = chooseAndFlush(run, 1);
+    const settled = run.pair.render.kinds().filter(kind => kind === "settle").length;
+    run.pair.render.deliver({ kind: "status", id: trial.id, ok: false, code: "canvas blit failed",
+      interpolationGeneration: 1 });
+    // The retryable refusal names the generation alone: the worker kept the
+    // trial and the prior pixels, so the page keeps the committed intent
+    // and re-queues that same trial, and the owner is not failed.
+    expect((run.vp as Record<string, unknown>).interpolation).toBe(1);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent).toBeNull();
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpPending)
+      .toEqual({ mode: 1, generation: 1 });
+    expect((run.h.context.remoteOwner as Record<string, unknown>).frameFailed).toBe(false);
+    expect(run.h.state.textContent)
+      .toBe("Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.");
+    for (const callback of run.h.raf.splice(0)) callback();
+    const retry = lastRemoteMessage(run.pair.render, "commands");
+    expect(retry.interpolation).toBe(1);
+    expect(retry.interpolationGeneration).toBe(1);
+    expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent)
+      .toEqual({ mode: 1, generation: 1 });
+    // The successful retry publishes: the qualified status proceeds through
+    // the existing settle, and the canvas and selected intent agree.
+    run.pair.render.deliver({ kind: "status", id: retry.id, ok: true,
+      generation: retry.generation, intent: retry.intent });
+    run.pair.render.deliver({ kind: "status", id: lastRemoteMessage(run.pair.render, "settle")!.id,
+      ok: true, published: 0, generation: retry.generation, intent: retry.intent });
+    expect((run.h.context.remoteOwner as Record<string, unknown>).publishedFrame).toBe(0);
+    expect(run.pair.render.kinds().filter(kind => kind === "settle").length).toBe(settled + 1);
+    expect(run.h.state.textContent).toBe("Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.");
   });
 });
 

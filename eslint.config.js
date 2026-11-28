@@ -706,7 +706,11 @@ const config = tseslint.config(
         // F-283's view-tools.mjs drives the layout entry point and the lens
         // factor helper directly and reads the page's draft state. It names
         // getComputedStyle in its own global comment, as its neighbours do.
+        // F-246's interpolation.mjs drives the page's own zoomAt for the
+        // size-cap refusal row, whose zooms are synchronous page state
+        // changes, and names getComputedStyle in its own global comment.
         layoutViewport: "readonly",
+        zoomAt: "readonly",
         lensFactor: "readonly",
         draft: "readonly",
         // F-226's forget.mjs bounds its node-side census fetches with

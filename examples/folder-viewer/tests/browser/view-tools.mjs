@@ -1046,6 +1046,92 @@ async function magRotated(page, url) {
 // press off the disc centre keeps its offset, the factor travels from the
 // select, and the removal row starts from the placed lens with no armed
 // leftover.
+/** The D3 ruling's live case, F-246 slice C review pass 1. The lens under
+ * Linear: the arming press refuses with the named sentence, a placed lens
+ * hides with it on the switch to Linear and shows again on Nearest, and the
+ * disc is never redrawn from the target raster the Linear reply puts in the
+ * cell's grey. The sentence is the page's own linear-unavailable words. */
+async function lensLinear(page, url) {
+  const SENTENCE = "The lens is not available while linear display interpolation is selected, because its sampling is nearest only.";
+  const choose = async (mode) => {
+    await page.locator(".cell[data-cell='0'] .interp-select").selectOption(String(mode));
+    await page.waitForFunction((want) => {
+      const vp = activeViewport();
+      return Boolean(vp.grey) && (vp.grey.sourceWidth != null) === (want === 1);
+    }, mode, { timeout: 20000 });
+  };
+  await page.goto(url);
+  await page.locator("#source-synthetic").click();
+  await page.waitForFunction(() => viewports.some((vp) => vp.paintedImage), null, { timeout: 20000 });
+  await page.waitForTimeout(400);
+  await page.evaluate(() => {
+    const vp = activeViewport();
+    vp.zoomMode = "free";
+    vp.scale = 1;
+    layoutViewport(vp);
+  });
+  await page.waitForTimeout(200);
+  // The arming press refuses by name in a Linear cell and arms nothing.
+  await choose(1);
+  await page.locator("#toggle-lens").click();
+  const armed = await page.evaluate(() => ({
+    words: document.getElementById("status").textContent,
+    armed: activeViewport().lensArmed === true,
+  }));
+  const armedRefused = armed.words === SENTENCE && !armed.armed;
+  // Back to Nearest: the lens arms, the placing click places one lens, and
+  // the disc draws from the source-size grey.
+  await choose(0);
+  await page.locator("#lens-factor").selectOption("2");
+  await page.locator("#toggle-lens").click();
+  const at = await page.evaluate(() => imageToClient(activeViewport(), { x: 64, y: 48 }));
+  await page.mouse.click(at.x, at.y);
+  await page.waitForTimeout(150);
+  const placed = await page.evaluate(() => {
+    const vp = activeViewport();
+    if (!vp.lens || !vp.dom.lens || vp.dom.lens.hidden) return null;
+    const context = vp.dom.lens.getContext("2d");
+    return {
+      at: { x: vp.lens.x, y: vp.lens.y },
+      disc: Array.from(context.getImageData(vp.dom.lens.width / 2, vp.dom.lens.height / 2, 1, 1).data),
+    };
+  });
+  // The switch to Linear hides the placed lens with the sentence and
+  // redraws nothing: the disc's bytes stay the source-size draw's.
+  await choose(1);
+  await page.waitForTimeout(300);
+  const underLinear = await page.evaluate(() => {
+    const vp = activeViewport();
+    const context = vp.dom.lens.getContext("2d");
+    return {
+      hidden: vp.dom.lens.hidden,
+      words: document.getElementById("status").textContent,
+      disc: Array.from(context.getImageData(vp.dom.lens.width / 2, vp.dom.lens.height / 2, 1, 1).data),
+    };
+  });
+  // The switch back to Nearest shows the lens again from the source-size
+  // grey, at the same placed point.
+  await choose(0);
+  await page.waitForTimeout(300);
+  const again = await page.evaluate(() => {
+    const vp = activeViewport();
+    return {
+      hidden: vp.dom.lens ? vp.dom.lens.hidden : null,
+      at: vp.lens ? { x: vp.lens.x, y: vp.lens.y } : null,
+    };
+  });
+  return {
+    armedRefused,
+    armedWords: armed.words,
+    placed: Boolean(placed),
+    hiddenUnderLinear: underLinear.hidden && underLinear.words === SENTENCE,
+    linearWords: underLinear.words,
+    discUnchanged: Boolean(placed) && placed.disc.join(",") === underLinear.disc.join(","),
+    shownAgain: Boolean(placed) && again.hidden === false
+      && again.at && again.at.x === placed.at.x && again.at.y === placed.at.y,
+  };
+}
+
 async function lensFixture(page, url) {
   await page.goto(url);
   await page.locator("#source-synthetic").click();
@@ -1808,30 +1894,19 @@ async function main() {
     console.log(`AC2: lens ${JSON.stringify(rows.lensFixture.placed.lens)}, rows ${rows.lensFixture.rows.at24?.[0]}/${rows.lensFixture.rows.at25?.[0]}/${rows.lensFixture.rows.at26?.[0]}/${rows.lensFixture.rows.at52?.[0]}, rotated ${rows.lensFixture.rotatedRow.ring?.[0]}/${rows.lensFixture.rotatedRow.lung?.[0]}, vertical ${rows.lensFixture.verticalRow?.[0]}, inverted ${rows.lensFixture.inverted.lens}/${rows.lensFixture.inverted.picture}, moved ${rows.lensFixture.replaced.x}, dragged ${rows.lensFixture.dragged}, offset drag ${rows.lensFixture.offsetDragged}, radius ${rows.lensFixture.resized.radius}, factor ${rows.lensFixture.factor.lens}, removed ${rows.lensFixture.removed.lens === null}`);
     rows.lensTileHide = await run((page) => lensTileHide(page, localServer.url));
     console.log(`AC16: placed ${rows.lensTileHide.before.lens}, hidden ${rows.lensTileHide.hidden.nodeHidden} with ${rows.lensTileHide.hidden.words}, refused ${rows.lensTileHide.refused}, again ${rows.lensTileHide.hiddenAgain.nodeHidden}`);
-    // AC2's linear clause. F-246's display interpolation control is not on
-    // this branch, so the lens's linear-unavailable sentence has no trigger
-    // and the clause stays open evidence, never a pass, the way AC15's MPR
-    // rows are recorded. The check turns red when a control of any of the
-    // three shapes appears, which is when the clause must become a live
-    // case.
-    const linear = await run(async (page) => {
-      await page.goto(localServer.url);
-      return page.evaluate(() => {
-        // A select, a radio group or a button, with interpolation in its id,
-        // its name or its label, where a label is the aria-label, an
-        // associated label element's text or a button's own text.
-        const words = (node) => [node.id, node.getAttribute("name"), node.getAttribute("aria-label"),
-          ...Array.from(node.labels ?? []).map((item) => item.textContent ?? ""),
-          node.tagName === "BUTTON" ? node.textContent ?? "" : ""].join(" ").toLowerCase();
-        return {
-          control: [...document.querySelectorAll("select, input[type='radio'], button")]
-            .some((node) => words(node).includes("interpolation")),
-        };
-      });
-    });
-    console.log(`AC2 open evidence: the lens's linear-unavailable sentence needs F-246's linear display interpolation control and Rust provider, so it stays open until F-246's Rust provider serves the lens region. An interpolation control on the page: ${linear.control}.`);
-    if (linear.control) {
-      console.error("AC2: an interpolation control exists, so the lens's linear-unavailable sentence is reachable and this open row must become a live case");
+    // AC2's linear clause, the D3 ruling after F-246's slice C review pass
+    // 1, now the live case the old trip wire waited for. F-246's selector
+    // exists, so the lens's linear-unavailable sentence is driven: the
+    // arming press refuses by name in a Linear cell, a placed lens hides
+    // with that sentence on the switch to Linear and shows again on
+    // Nearest, and its disc is never redrawn from the target raster the
+    // Linear reply puts in the cell's grey.
+    rows.lensLinear = await run((page) => lensLinear(page, localServer.url));
+    console.log(`AC2 lead ruling, the lens under Linear: armed refused with "${rows.lensLinear.armedWords}", placed ${rows.lensLinear.placed}, hidden under Linear ${rows.lensLinear.hiddenUnderLinear} with "${rows.lensLinear.linearWords}", disc bytes unchanged ${rows.lensLinear.discUnchanged}, shown again on Nearest ${rows.lensLinear.shownAgain}`);
+    if (!rows.lensLinear.armedRefused || !rows.lensLinear.placed
+      || !rows.lensLinear.hiddenUnderLinear || !rows.lensLinear.discUnchanged
+      || !rows.lensLinear.shownAgain) {
+      console.error("AC2: the lens's linear-unavailable case does not hold");
       process.exitCode = 1;
     }
     // AC15. F-203's MPR mode is not on this branch, so the real MPR cell and
