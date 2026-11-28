@@ -6713,8 +6713,9 @@ async function showIndex(vp, next) {
   const hit = videoImage(image) || seriesWindowWanted(vp, image) ? null : takeGrey(cacheKey(image, vp));
   if (hit) {
     // A held viewport waits for its trial, and the release repaints from
-    // this cached grey.
-    if (!paintHeld(vp)) return applyGrey(vp, hit, image);
+    // this cached grey. The key is read again at the synchronous adopt, so
+    // it is the key the hit was taken under (review pass 6, D1).
+    if (!paintHeld(vp)) return applyGrey(vp, hit, image, cacheKey(image, vp));
     return false;
   }
   return pumpMain(vp);
@@ -6833,7 +6834,7 @@ async function pumpMain(vp) {
         if (!paintHeld(vp)) {
           accepted = videoImage(image) && vp.tileMode
             ? await publishVideoGrid(vp, image, vp)
-            : applyGrey(vp, grey, image);
+            : applyGrey(vp, grey, image, key);
         }
         if (moved()) {
           if (supersededByChoice()) break;
@@ -7002,14 +7003,14 @@ function chooseInterpolation(vp, mode) {
   pumpMain(vp);
 }
 
-function applyGrey(vp, grey, image) {
+function applyGrey(vp, grey, image, key) {
   if (vp.signalDisplayed || vp.signalRequest) return false;
   if (image !== currentImage(vp)) return false;
   // A remote frame owns the cell: no local grey is adopted over it, and an
   // in-flight reply from before the activation paints nothing.
   if (remoteOwns(vp)) return false;
   if (!drawGrey(vp, grey)) return false;
-  const adopted = adoptGrey(vp, grey, image);
+  const adopted = adoptGrey(vp, grey, image, key);
   // F-283 slice B, review D1. The lens renders here, after adoptGrey wrote
   // vp.grey, because the disc re-renders from the image's own bytes when
   // the frame or window changes. Rendered from drawGrey instead, it read
@@ -7022,7 +7023,9 @@ function applyGrey(vp, grey, image) {
 
 // One identity/presentation commit, after either the single canvas or visible
 // grid tile zero was actually written. Preparing a hidden raster is no commit.
-function adoptGrey(vp, grey, image) {
+// `key` is the cache key the request that produced this grey was built under,
+// captured at the send.
+function adoptGrey(vp, grey, image, key) {
   if (vp.signalDisplayed || vp.signalRequest) return false;
   if (remoteOwns(vp)) return false;
   if (image !== currentImage(vp)) return false;
@@ -7071,11 +7074,15 @@ function adoptGrey(vp, grey, image) {
     vp.interpTrial = null;
   }
   updateInterpControl(vp);
-  // Review pass 6, D2. The key the accepted paint showed, read with the
-  // same committed state the grey was asked under, so the pump's yield can
-  // recognise a screen that already names its state and leave the draw
-  // unowed.
-  vp.paintedKey = cacheKey(image, vp);
+  // Review pass 6, D2 and D1. The key the accepted paint showed is the key
+  // the request was built under, stored with the request at the send and
+  // recorded here, never one rebuilt from the viewport when the reply
+  // lands: a delayed live drag reply is adopted under the ratio that then
+  // holds, and a rebuilt key would name neither the draft window the reply
+  // drew nor the extent the request was asked at, so a draw the drag end
+  // owed while a refusal held was lost and the cleared refusal never drew
+  // the window the controls named.
+  vp.paintedKey = key;
   vp.paintedFile = image.file;
   vp.paintedWindowWord = windowWord(vp, image);
   vp.videoNotice = "";
@@ -7137,20 +7144,26 @@ function windowView(image, view) {
   return source && Boolean(source.info.colour) !== Boolean(image.info.colour) ? PLAIN_VIEW : view;
 }
 
-// `view` is a viewport record, or PLAIN_VIEW for the file window.
-function cacheKey(image, view) {
+// `view` is a viewport record, or PLAIN_VIEW for the file window. `override`
+// is the window the request was asked at when the caller sends one the
+// view's own state does not name, the live drag's draft among them, so the
+// key names the request (review pass 6, D1). `display` is a display request
+// the caller already derived from the same state, so a layout's key and its
+// extent check read one derivation and cannot diverge (review pass 6, N1).
+function cacheKey(image, view, override, display) {
   view = windowView(image, view);
-  const win = view.overrideWindow
-    ? view.overrideWindow.center + "/" + view.overrideWindow.width + "/" + view.overrideWindow.fn
+  const chosen = override || view.overrideWindow;
+  const win = chosen
+    ? chosen.center + "/" + chosen.width + "/" + chosen.fn
     : (view.activePreset || (image.info.colour ? "colour" : "file" + fileKeyIndex(image, view) + "/" + seriesHeader(image, view)));
   // F-246. Cache identity adds the committed or trialled mode and the
   // unrotated target extent the reply is drawn at. A source-size reply, a
   // waveform, a video and a remote cell derive no display request and keep
   // the empty tail word.
-  const display = displayRequestFor(image, view);
+  const derived = display === undefined ? displayRequestFor(image, view) : display;
   return fileSerial(image.file) + "\0" + image.frame + "\0" + win + "\0" + (view.invert ? "1" : "0")
     + "\0" + (showPresentationMask ? "1" : "0")
-    + "\0" + (display ? display[0] + "@" + display[1] + "x" + display[2] : "");
+    + "\0" + (derived ? derived[0] + "@" + derived[1] + "x" + derived[2] : "");
 }
 
 // F-246. The preview's own display target cap, MAX_PIXELS in preview.rs: a
@@ -8192,7 +8205,7 @@ async function paintTiles(vp, publication) {
       }
       if (publication && index === 0) {
         if (publication.commit) publication.commit();
-        firstAccepted = adoptGrey(vp, grey, image);
+        firstAccepted = adoptGrey(vp, grey, image, key);
         if (!firstAccepted) return false;
       }
       // A tile with no window name, because its frame's list is not known
@@ -8721,11 +8734,13 @@ function layoutViewport(vp) {
   // without the mark.
   if (!vp.mainBusy && !vp.liveBusy && vp.grey) {
     const image = currentImage(vp);
-    const key = image ? cacheKey(image, vp) : null;
+    // Review pass 6, N1. The display request is derived once and read by
+    // both the key and the extent check, so the two cannot diverge.
+    const display = image ? displayRequestFor(image, vp) : null;
+    const key = image ? cacheKey(image, vp, null, display) : null;
     if (vp.paintedImage !== image || vp.paintedKey !== key) {
       honourOwedDraw(vp);
     }
-    const display = image ? displayRequestFor(image, vp) : null;
     const wantW = display ? display[1] : vp.imageWidth;
     const wantH = display ? display[2] : vp.imageHeight;
     if (vp.grey.width !== wantW || vp.grey.height !== wantH) scheduleDisplaySync();
@@ -9401,10 +9416,12 @@ async function chooseWindow(vp, next, options = {}) {
     // grey, so the corner is repainted to the window that grey used, numbers
     // and name together: a drag end that cleared a draft the refusal never
     // drew otherwise leaves the draft's undrawn numbers in the corner.
-    // Review pass 5, D1. A change to the painted key made while the refusal
-    // holds owes the same draw the pump's own refusal marks, so the first
-    // layout where the refusal no longer holds draws what the controls now
-    // name.
+    // Review pass 6, D1 and S1. The mark stays, and it is this row's own:
+    // the painted key is the key the drawn grey's request was built under,
+    // so a drag end whose live reply drew the draft names a key the state
+    // does not, and this mark is what the first layout where the refusal no
+    // longer holds honours to draw the committed window. It is proven
+    // needed by the cleared-state row, which goes red without it.
     if (vp.paintedImage !== image || vp.paintedKey !== cacheKey(image, vp)) vp.owedDraw = true;
     paintOverlays(vp);
     if (vp.cell === activeCell) status.textContent = capRefusal;
@@ -9491,8 +9508,9 @@ async function chooseWindow(vp, next, options = {}) {
       // and issues no request, and a cache miss is skipped, healed at the
       // next draw.
       if (options.repaint && !videoImage(image)) {
-        const grey = takeGrey(cacheKey(image, vp));
-        if (grey) applyGrey(vp, grey, image);
+        const key = cacheKey(image, vp);
+        const grey = takeGrey(key);
+        if (grey) applyGrey(vp, grey, image, key);
       }
       if (videoImage(image)) retainedVideoFault(vp, image, error);
     }
@@ -9525,7 +9543,10 @@ async function chooseWindow(vp, next, options = {}) {
     // draws the current image at the committed state (ruling D1).
     const accepted = vp.tileMode
       ? await publishVideoGrid(vp, image, trial, commit)
-      : (commit(), currentImage(vp) === image ? applyGrey(vp, trialGrey, image) : showIndex(vp, vp.viewIndex));
+      // Review pass 6, D1. The commit records the key the request was built
+      // under, derived from the trial's own frozen view, the same derivation
+      // fetchGrey made at the send.
+      : (commit(), currentImage(vp) === image ? applyGrey(vp, trialGrey, image, cacheKey(image, trial)) : showIndex(vp, vp.viewIndex));
     if (!accepted) {
       honourOwedDraw(vp);
       return false;
@@ -9895,6 +9916,12 @@ async function scheduleLive(vp) {
   vp.liveDirty = false;
   const token = vp.liveToken;
   const win = { center: vp.draftWindow.center, width: vp.draftWindow.width, fn: vp.draftWindow.fn };
+  // Review pass 6, D1. The key the request is built under, captured at the
+  // send: the draft window as the override, and the extent and ratio the
+  // send derives. The reply can land after the ratio has moved, and the
+  // adopt must record the key the drawn grey was asked at, not one the
+  // viewport derives when it lands.
+  const key = cacheKey(image, vp, win);
   const hold = videoImage(image) ? {} : null;
   if (hold) vp.videoTrial = hold;
   const transport = { file: null };
@@ -9904,7 +9931,7 @@ async function scheduleLive(vp) {
     if (!remoteOwns(vp) && token === vp.liveToken && vp.draftWindow && image === currentImage(vp) &&
         (!videoImage(image) || filePosts.get(image.file) === transport.file)) {
       const keep = { scale: vp.scale, panX: vp.panX, panY: vp.panY, zoomMode: vp.zoomMode };
-      applyGrey(vp, grey, image);
+      applyGrey(vp, grey, image, key);
       vp.scale = keep.scale;
       vp.panX = keep.panX;
       vp.panY = keep.panY;
