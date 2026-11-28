@@ -8996,7 +8996,10 @@ function onWheel(event) {
   // The wheel acts on the viewport under the pointer and makes it active,
   // except while a press is held, which keeps its own viewport.
   const under = viewportAt(event.clientX, event.clientY);
-  const held = Boolean(draft || move || grip || drag || remoteOwner?.waveform?.gesture);
+  // F-284 review pass 4, D2, the lead ruling: a sculpt drag holds the
+  // view as a move drag does, so the extent captured at the press stays
+  // the image's extent for the whole drag.
+  const held = Boolean(draft || move || grip || drag || sculpt || remoteOwner?.waveform?.gesture);
   if (under && under.cell !== activeCell) {
     if (held) {
       event.preventDefault();
@@ -9036,7 +9039,7 @@ function onWheel(event) {
   if (event.ctrlKey) {
     event.preventDefault();
     if (!currentImage(vp) || vp.dom.stage.hidden || vp.tileMode) return;
-    if (!noteInput.hidden || !modal.hidden || move) return;
+    if (!noteInput.hidden || !modal.hidden || move || sculpt) return;
     const dy = clamp(pixelDelta(event), -10, 10);
     zoomAt(vp, event.clientX, event.clientY, Math.exp(-dy * 0.01));
     copyZoom(vp);
@@ -9044,7 +9047,7 @@ function onWheel(event) {
   }
   if (!noteInput.hidden || !modal.hidden) return;
   if (!currentImage(vp)) return;
-  if (draft || move) return;
+  if (draft || move || sculpt) return;
   event.preventDefault();
   const dy = pixelDelta(event);
   if (!dy) return;
@@ -13743,7 +13746,13 @@ async function pumpChecks() {
       const entry = await fetchChecks(file);
       // A reply for an open the page has left is dropped, and the loop reads
       // `due` again, because the new open's request may have come due while
-      // this one was out and found the loop busy.
+      // this one was out and found the loop busy. The continue also carries
+      // the pump's reliance on a null entry arriving only with a left
+      // generation: fetchChecks returns null only on an AbortError, raised
+      // only by ensureFile and postFile when openFiles or openIds were
+      // replaced, and both replacements bump currentGeneration, so a null
+      // entry never reaches the report store with the generation still
+      // current.
       if (generation !== currentGeneration) continue;
       // A report is a function of the file's bytes alone, so one that arrives
       // after its file stopped being shown is kept for when it is shown again.
