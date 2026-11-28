@@ -9843,7 +9843,11 @@ function finishAngle() {
 // only maps each mark's image-space geometry through `imageToClient`,
 // which rotates by the viewport's rotation and carries the flips and the
 // non-square aspect, and maps the push's result back through
-// `clientToImage`. No other geometry arithmetic lives here.
+// `clientToImage`. The push's extent is the image rectangle's four corners
+// put through the same `imageToClient`, the bounds handed to the rule, and
+// the push's external or internal side is the core's `sculptExternal` read
+// once at the press, the lead ruling after review pass 3, D1. No other
+// geometry arithmetic lives here.
 
 /** The mark's drawn image-space geometry mapped to client points, or null. */
 function mappedClientPoints(vp, points) {
@@ -10038,6 +10042,26 @@ function sculptTarget(vp, cursor) {
   return bestDistance <= max ? best : null;
 }
 
+/** The image extent in client px: the image rectangle's four corners put through imageToClient and their bounds taken, the extent the sculptor rule clamps the pushed ring to, the lead ruling after review pass 3, D1. The four mappings are the only arithmetic here, the rotation is a quadrant turn and the flips and the aspect are axis wise, so the mapped rectangle stays axis aligned and its bounds are the image extent. */
+function imageExtentClient(vp) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  const corners = [
+    { x: 0, y: 0 },
+    { x: vp.imageWidth, y: 0 },
+    { x: 0, y: vp.imageHeight },
+    { x: vp.imageWidth, y: vp.imageHeight }
+  ];
+  for (const corner of corners) {
+    const client = imageToClient(vp, corner);
+    if (!client) return null;
+    minX = Math.min(minX, client.x);
+    minY = Math.min(minY, client.y);
+    maxX = Math.max(maxX, client.x);
+    maxY = Math.max(maxY, client.y);
+  }
+  return { minX, minY, maxX, maxY };
+}
+
 /** One sculptor press: the nearest mark within the cursor radius is the drag's target. */
 function sculptBegin(vp, event) {
   if (!buildsReady() || typeof coreModule.sculptPush !== "function") {
@@ -10052,12 +10076,21 @@ function sculptBegin(vp, event) {
   if (!target) return;
   const geometry = mappedClientPoints(vp, target.points);
   if (!geometry) return;
+  // The lead ruling after review pass 3, D1: the external or internal side
+  // and the image extent are read once at the press and kept for the whole
+  // drag, as the radius is, so a boundary clamped on the image edge never
+  // turns an outward drag into a bite back into the region.
+  const external = coreModule.sculptExternal(geometry, cursor.x, cursor.y);
+  const extent = imageExtentClient(vp);
+  if (external === null || !extent) return;
   sculpt = {
     pointer: event.pointerId,
     cell: vp.cell,
     key,
     tracking: target.tracking,
     radius: sculptRadius(vp, geometry, cursor),
+    external,
+    extent,
     moved: false
   };
   wrap.setPointerCapture(event.pointerId);
@@ -10073,7 +10106,7 @@ function sculptMove(event) {
   if (!cursor) return;
   const geometry = mappedClientPoints(vp, note.points);
   if (!geometry) return;
-  const pushed = coreModule.sculptPush(geometry, cursor.x, cursor.y, sculpt.radius, SCULPT_MIN_SPACING_PX);
+  const pushed = coreModule.sculptPush(geometry, cursor.x, cursor.y, sculpt.radius, SCULPT_MIN_SPACING_PX, sculpt.external, sculpt.extent);
   if (!pushed) return;
   const back = [];
   for (const client of pushed) {
@@ -10081,14 +10114,7 @@ function sculptMove(event) {
     if (!image) return;
     back.push({ x: image.x, y: image.y });
   }
-  // The lead ruling after review pass 2, S5. The sculptor keeps the
-  // contour inside the image: every pushed point is clamped to the image
-  // extent in the library, so the area label measures only image, and a
-  // contour drawn wholly inside the picture never gains a point outside
-  // it.
-  const clamped = coreModule.clampToImageExtent(back, vp.imageWidth, vp.imageHeight);
-  if (!clamped) return;
-  note.points = clamped;
+  note.points = back;
   sculpt.moved = true;
   markStudyChanged(sculpt.key);
   const node = vp.dom.ink.querySelector('[data-id="' + note.id + '"]');
@@ -13715,13 +13741,6 @@ async function pumpChecks() {
       if (!openFiles.has(file)) break;
       const generation = currentGeneration;
       const entry = await fetchChecks(file);
-      // A null entry from an attempt the page has left must not end the
-      // loop, or the new open's due waits with no timer to restart it. A
-      // null entry for this generation still ends the attempt.
-      if (!entry) {
-        if (generation !== currentGeneration) continue;
-        break;
-      }
       // A reply for an open the page has left is dropped, and the loop reads
       // `due` again, because the new open's request may have come due while
       // this one was out and found the loop busy.

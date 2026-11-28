@@ -166,10 +166,10 @@ const PUBLISHED: readonly string[] = [
   "cropDrag",
   "cropPlanes",
   // ./sculpt.js, F-093, F-284 slice A2a and F-284 slice A2b
-  "clampToImageExtent",
   "eraseNearest",
   "markNearGeometry",
   "mipIndex",
+  "sculptExternal",
   "sculptPush",
   "sculptVertex",
   // ./sr.js, F-094

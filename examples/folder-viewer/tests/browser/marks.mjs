@@ -837,18 +837,6 @@ export async function observeKept(url, chromium, scratch) {
 }
 
 /**
- * A save must not mix state with another folder or later edits.
- *
- * F-284 review pass 1, D4. The page loads the marks module at folder open
- * now, so a save makes no import request to hold. The observation holds the
- * save's own write instead: the document download the button handler
- * starts. The held write is the pending save, visible while the user keeps
- * editing, and it never mixes state: the write that lands after the next
- * mark carries the marks at save time only, the next folder's save writes
- * its own document, and an abandoned folder's completed save leaves no half
- * state in the folder that replaced it.
- */
-/**
  * The pending saves observation, retired. F-284 review pass 2, D1, lead
  * ruling after pass 2. The row held the save's own document download and
  * proved that a save made while the user kept editing carried the marks at

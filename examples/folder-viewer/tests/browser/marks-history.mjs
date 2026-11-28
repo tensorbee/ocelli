@@ -227,10 +227,14 @@ async function signedShoelace(page, points) {
  * flow broke is a red row named by `name` and never an unnamed Playwright
  * timeout. The losing promise's rejection is drained, because a race leaves
  * it unobserved and Node treats an unhandled rejection as a crash.
+ * F-284 review pass 3, N1. The error is built before the wait, not in the
+ * timer callback, so its stack holds the call site and not the timer alone,
+ * and each name states its own wait's premise.
  */
 async function bounded(name, promise, ms = 15000) {
+  const failure = new Error(name);
   let timer;
-  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(name)), ms); });
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(failure), ms); });
   promise.catch(() => {});
   try {
     return await Promise.race([promise, deadline]);
@@ -365,7 +369,7 @@ export async function observeEraser(page, seen) {
   const edge = 60 - 8 / f.x;
   await page.locator("#tool-eraser").click();
   await click(page, [edge, 65]);
-  await bounded("the mark count never reached the walked number", page.waitForFunction((want) => {
+  await bounded("the off-band erase never took the rectangle", page.waitForFunction((want) => {
     let count = 0;
     for (const [, list] of notes) count += list.length;
     return count === want;
@@ -376,7 +380,7 @@ export async function observeEraser(page, seen) {
   if (afterErase.undo !== afterDraws.undo + 1) throw new Error("the erase was not one history entry: " + afterErase.undo + " after " + afterDraws.undo);
   seen.push("off-band erase " + afterErase.notes + " marks, depth " + afterErase.undo);
   await undoKey(page);
-  await bounded("the mark count never reached the walked number", page.waitForFunction((want) => {
+  await bounded("the off-band erase's undo never restored the rectangle", page.waitForFunction((want) => {
     let count = 0;
     for (const [, list] of notes) count += list.length;
     return count === want;
@@ -398,7 +402,7 @@ export async function observeEraser(page, seen) {
   const beforePair = { notes: await notesCount(page), undo: await depth(page) };
   await page.locator("#tool-eraser").click();
   await click(page, [32, 20 - 7.4 / f.y]);
-  await bounded("the mark count never reached the walked number", page.waitForFunction((want) => {
+  await bounded("the paired click never took both marks", page.waitForFunction((want) => {
     let count = 0;
     for (const [, list] of notes) count += list.length;
     return count === want;
@@ -407,7 +411,7 @@ export async function observeEraser(page, seen) {
   if (afterPair.notes !== beforePair.notes - 2) throw new Error("the paired click took " + (beforePair.notes - afterPair.notes) + " marks");
   if (afterPair.undo !== beforePair.undo + 1) throw new Error("the paired erase was not one entry: " + afterPair.undo + " after " + beforePair.undo);
   await undoKey(page);
-  await bounded("the mark count never reached the walked number", page.waitForFunction((want) => {
+  await bounded("the paired erase's undo never restored both marks", page.waitForFunction((want) => {
     let count = 0;
     for (const [, list] of notes) count += list.length;
     return count === want;
@@ -440,14 +444,14 @@ export async function observeEraser(page, seen) {
   // the expected count is the pre-pair count with the probe still on it.
   await page.locator("#tool-eraser").click();
   await click(page, [60.4, 65]);
-  await bounded("the mark count never reached the walked number", page.waitForFunction((want) => {
+  await bounded("the band press never erased through the hit stroke", page.waitForFunction((want) => {
     let count = 0;
     for (const [, list] of notes) count += list.length;
     return count === want;
   }, beforePair.notes));
   if ((await depth(page)) !== afterProbe + 1) throw new Error("the band press was not one entry");
   await undoKey(page);
-  await bounded("the mark count never reached the walked number", page.waitForFunction((want) => {
+  await bounded("the band erase's undo never restored the rectangle", page.waitForFunction((want) => {
     let count = 0;
     for (const [, list] of notes) count += list.length;
     return count === want;
@@ -831,7 +835,7 @@ export async function observeSculptor(page, seen) {
   // re-measures only the pushed contour, one request, and the spline's
   // revision stands.
   await page.locator("#save-marks").click();
-  await bounded("the save's status line never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
+  await bounded("the save before the pushed contour never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
   const savedSpline = (await notesOf(page, "spline"))[0];
   const savedContour = (await notesOf(page, "contour"))[0];
   const postsBeforeSavedPush = await measurePosts(page);
@@ -874,19 +878,77 @@ export async function observeSculptor(page, seen) {
   await settled(page);
   const edgeRingBefore = (await notesOf(page, "contour")).at(-1);
   await page.locator("#tool-sculpt").click();
-  // The drag sweeps the cursor past the ring's right edge in small steps,
-  // because the chained pushes only bite while the fixed press circle
-  // crosses the boundary, and a two step move would jump that window.
+  // The drag sweeps the cursor past the ring's right edge in single steps
+  // and reads the ring after each, because the chained pushes only bite
+  // while the fixed press circle crosses the boundary, and a two step move
+  // would jump that window. F-284 review pass 3, D1, the lead ruling, each
+  // step read for what the sculpt.test.ts row asserts in client px: no
+  // point outside the picture, Columns (0028,0011) and Rows (0028,0010) of
+  // PS3.3 C.7.6.3, no two neighbouring points under the 1 client px
+  // spacing, and no notch, the region never shrinking while the drag
+  // pushes outward, the side the press fixed kept for the whole drag. The
+  // spacing is read in client px through the page's own imageToClient, the
+  // space the rule's spacing pass runs in, and the wrap pair is not read,
+  // because the pass is linear over the indices and the first point has no
+  // predecessor in it. The notch guard is the spacing floor's own square
+  // carried into image px2 through the viewport's own factors: the rule's
+  // seam, a crossing midpoint sample landing just inside the edge,
+  // wobbles the grown region under that square, while the per-move
+  // containment this row refuses bites far past it.
+  const f = await factors(page);
+  const edgeGuard = 1 / (f.x * f.y);
   const [sx0, sy0] = await client(page, 125, 24);
   const [sx1, sy1] = await client(page, 140, 24);
   await page.mouse.move(sx0, sy0);
   await page.mouse.down();
-  await page.mouse.move(sx1, sy1, { steps: 30 });
+  let edgeArea = await shoelace(page, edgeRingBefore.points);
+  let edgeGrew = false;
+  for (let step = 0; step <= 30; step += 1) {
+    await page.mouse.move(sx0 + ((sx1 - sx0) * step) / 30, sy0 + ((sy1 - sy0) * step) / 30);
+    const edgeRing = (await notesOf(page, "contour")).at(-1);
+    const read = await page.evaluate((points) => {
+      const vp = activeViewport();
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      let closest = Infinity;
+      for (let index = 0; index < points.length; index += 1) {
+        const point = points[index];
+        minX = Math.min(minX, point.x);
+        maxX = Math.max(maxX, point.x);
+        minY = Math.min(minY, point.y);
+        maxY = Math.max(maxY, point.y);
+        if (index + 1 < points.length) {
+          const a = imageToClient(vp, point);
+          const b = imageToClient(vp, points[index + 1]);
+          closest = Math.min(closest, Math.hypot(b.x - a.x, b.y - a.y));
+        }
+      }
+      let twice = 0;
+      for (let index = 0; index < points.length; index += 1) {
+        const a = points[index], b = points[(index + 1) % points.length];
+        twice += a.x * b.y - b.x * a.y;
+      }
+      return { minX, maxX, minY, maxY, closest, area: Math.abs(twice) / 2 };
+    }, edgeRing.points);
+    if (read.maxX > 128 || read.minX < 0 || read.maxY > 96 || read.minY < 0) {
+      throw new Error("drag step " + step + " left the picture: x runs " + read.minX + " to " + read.maxX + ", y runs " + read.minY + " to " + read.maxY);
+    }
+    if (read.closest < 1) {
+      throw new Error("drag step " + step + " left two neighbouring points " + read.closest + " client px apart, under the 1 px spacing");
+    }
+    if (read.area < edgeArea - edgeGuard) {
+      throw new Error("drag step " + step + " shrank the region from " + edgeArea + " to " + read.area + " image px2, past the seam's own wobble " + edgeGuard);
+    }
+    if (read.area > edgeArea) edgeGrew = true;
+    edgeArea = read.area;
+  }
   await page.mouse.up();
   await settled(page);
   const edgeRingAfter = (await notesOf(page, "contour")).at(-1);
   if (JSON.stringify(edgeRingAfter.points) === JSON.stringify(edgeRingBefore.points)) {
     throw new Error("the push toward the right edge moved nothing");
+  }
+  if (!edgeGrew) {
+    throw new Error("the drag never grew the region, so the row proves nothing");
   }
   const edgeMax = Math.max(...edgeRingAfter.points.map((point) => point.x));
   const edgeMin = Math.min(...edgeRingAfter.points.map((point) => point.x));
@@ -980,7 +1042,7 @@ export async function observeUndoRedo(page, seen) {
   // The press 1.5 image px right of the rectangle's right edge, 7.9 client
   // px, inside the 10 px radius and off the six pixel hit stroke.
   await click(page, [111.5, 65]);
-  await bounded("the mark count never reached the walked number", page.waitForFunction((want) => {
+  await bounded("the AC3 walk's erase never took the rectangle", page.waitForFunction((want) => {
     let count = 0;
     for (const [, list] of notes) count += list.length;
     return count === want;
@@ -1221,7 +1283,7 @@ export async function observeKinds(page, seen) {
   if ((await depth(page)) !== 0) throw new Error("the walk to empty left entries");
   // Redo to full: every kind back, then the save case.
   for (let index = 0; index < entries; index += 1) await redoKey(page);
-  await bounded("the mark count never reached the walked number", page.waitForFunction((want) => {
+  await bounded("the kinds redo never rebuilt the drawn marks", page.waitForFunction((want) => {
     let count = 0;
     for (const [, list] of notes) count += list.length;
     return count === want;
@@ -1254,7 +1316,7 @@ export async function observeKinds(page, seen) {
   };
   page.on("download", onDownload);
   await page.locator("#save-marks").click();
-  await bounded("the save's status line never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
+  await bounded("the kinds save never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
   const saved = await page.evaluate(() => document.getElementById("status").textContent);
   page.off("download", onDownload);
   if (!saved.startsWith("Saved")) throw new Error("the kinds save said " + JSON.stringify(saved));
@@ -1267,7 +1329,7 @@ export async function observeKinds(page, seen) {
     return count === 0;
   }));
   for (let index = 0; index < entries; index += 1) await redoKey(page);
-  await bounded("the mark count never reached the walked number", page.waitForFunction((want) => {
+  await bounded("the redo after the kinds save never rebuilt the drawn marks", page.waitForFunction((want) => {
     let count = 0;
     for (const [, list] of notes) count += list.length;
     return count === want;
@@ -1506,7 +1568,7 @@ export async function observeUnsavedKind(page, seen) {
   });
   if (!before.angle || before.count !== 2) throw new Error("the angle and the length did not draw: " + JSON.stringify(before));
   await page.locator("#save-marks").click();
-  await bounded("the save's status line never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
+  await bounded("the unsaved kind's save never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
   const saved = await page.evaluate(() => document.getElementById("status").textContent);
   if (!saved.includes("1 angle mark was not saved")) throw new Error("the save did not name the unsaved angle: " + JSON.stringify(saved));
   // The probe on the next slice commits there and rebuilds every image's
@@ -1564,7 +1626,7 @@ export async function observeHistoryStudy(page, seen) {
     await click(page, [20, 60]);
     await settled(page);
     await page.locator("#save-marks").click();
-    await bounded("the save's status line never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
+    await bounded("the two study save never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
     const first = await page.evaluate(() => document.getElementById("status").textContent);
     if (!first.includes("in 2 files.")) throw new Error("the first save wrote " + JSON.stringify(first) + ", not one file per study");
     await page.locator("#series-list button").nth(0).click();
@@ -1581,7 +1643,7 @@ export async function observeHistoryStudy(page, seen) {
     await settled(page);
     if ((await depth(page)) !== depthBefore - 1) throw new Error("the probe's undo did not walk one entry");
     await page.locator("#save-marks").click();
-    await bounded("the save's status line never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
+    await bounded("the save after the probe's undo never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
     const second = await page.evaluate(() => document.getElementById("status").textContent);
     if (!second.includes("in 1 file.")) throw new Error("the save after the undo wrote " + JSON.stringify(second) + ", not only the touched study's file");
     seen.push("history saved one study: " + JSON.stringify(second));
@@ -1598,8 +1660,10 @@ export async function observeHistoryStudy(page, seen) {
 // loading the report's successor drops the rectangle and keeps the length,
 // a part change, the load's undo restores both, and its redo must leave
 // the length alone. Reverting the touched set to the emptied images only
-// leaves the partly changed image's record stale and the redo's rebuild
-// brings the replaced rectangle back, which fails here.
+// leaves the partly changed image's record stale, and the load's own
+// rebuild then brings the replaced rectangle back, so the row goes red one
+// step earlier than the redo, at the replacement's own check, the
+// replacement did not drop the rectangle alone.
 export async function observeReplacedPart(page, seen) {
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f284-"));
   const downloads = [];
@@ -1626,7 +1690,7 @@ export async function observeReplacedPart(page, seen) {
     await settled(page);
     page.on("download", onDownload);
     await page.locator("#save-marks").click();
-    await bounded("the save's status line never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
+    await bounded("the rectangle report's save never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
     await undoKey(page);
     await settled(page);
     // The probe is report Q's whole content: drawn on the second image and
@@ -1637,7 +1701,7 @@ export async function observeReplacedPart(page, seen) {
     await click(page, [20, 60]);
     await settled(page);
     await page.locator("#save-marks").click();
-    await bounded("the save's status line never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
+    await bounded("the probe report's save never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
     await undoKey(page);
     await settled(page);
     page.off("download", onDownload);

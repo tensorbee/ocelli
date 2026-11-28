@@ -728,7 +728,9 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    any distance, so a stray drag across empty image would reshape a
    distant contour, the quietly wrong edit this project avoids. Every
    pushed point is clamped to the image extent, so a push cannot move a
-   contour outside the picture and the label measures only image. The
+   freehand contour outside the picture and the label measures the image
+   for a freehand contour, while for a spline the pushed control points
+   stay inside the picture and the curve between them may leave it. The
    eraser, the sculptor, Undo and Redo need the built
    <code>packages/core/dist</code> like the region window, and say so when
    it is missing. Undo and Redo sit on buttons beside Save marks and ride
