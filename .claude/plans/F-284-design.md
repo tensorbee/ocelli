@@ -1358,3 +1358,9 @@ geometry disagree the drawn geometry wins.
 - **D2.** The hold row's ring sits against the image edge and its wheels zoom out, as its comment says, so its "no point leaves the picture" check fails if the view moves.
 - **S1.** A two-cell row proves the wheel's `held` set includes `sculpt`, red with it removed.
 - **N1.** public-api.md names `sculptExternal`'s refusal of a non-finite ring point. **N2.** The edge-rounding comment gives the measured excess in image px. **N3.** The refusal rows' comment says the side is not read before the refusal.
+
+## Lead rulings after slice B review pass 6
+
+- **D1.** A held sculpt owns the pointer. `activateUnder` refuses to change the active cell while a sculpt is held, as it does for a drag, a move and a grip, and `sculptBegin` refuses while a sculpt is held, so a second pointer neither moves the active cell nor replaces the drag. A browser row presses a second pointer on the other cell mid-sculpt and asserts the active cell, the held drag and the first mark's history entry are unchanged.
+- **S1.** A sculpt ends on `lostpointercapture` and on `pointercancel` as on `pointerup`, committing what was pushed with its one history entry, so the keyboard is never left held. A row releases capture without a pointerup and asserts the drag ended and a key acts again.
+- **N1.** The hold row's comment says the key guard covers a held sculpt.
