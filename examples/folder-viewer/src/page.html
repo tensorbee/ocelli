@@ -6796,13 +6796,23 @@ async function pumpMain(vp) {
         // usable frame stay, a trial ends, and the named refusal shows for
         // the active cell. The choice, the gesture, the link, one to one,
         // the window drag and the window choice refuse earlier through the
-        // same displayTargetRefusal.
+        // same displayTargetRefusal. Review pass 4, the lead ruling: the
+        // request builder refuses the same target as the one chokepoint for
+        // every path, the neighbour prefetch included, and a scroll that
+        // lands in this refusal leaves the mark the layout honours when the
+        // refusal clears.
         const capRefusal = displayTargetRefusal(image, vp);
         if (capRefusal) {
           if (vp.interpTrial) {
             vp.interpTrial = null;
             updateInterpControl(vp);
           }
+          // Review pass 4, D2. A scroll that lands in a held refusal is owed
+          // a draw: the view index has advanced to an image the kept frame
+          // does not show, so the mark stands and the first layout where the
+          // refusal no longer holds re-asks the pump for the image the cell
+          // names. A break on the image already drawn owes nothing.
+          vp.owedDraw = vp.paintedImage !== image;
           if (vp.cell === activeCell) status.textContent = capRefusal;
           break;
         }
@@ -6877,7 +6887,13 @@ async function pumpMain(vp) {
   // and review pass 6, D1 gives the wait to the newest trial alone: the tag
   // holds that trial's choice epoch, so a superseded trial's ending leaves
   // both the wait and the mark to the trial that superseded it.
-  if (vp.owedDraw && vp.trialInFlight === null) {
+  // Review pass 4, D2. A mark that stands because a cap refusal holds waits
+  // here: honouring it would re-ask into the same refusal, set the mark
+  // again and never end. The first layout where the refusal no longer holds
+  // honours it instead.
+  const owedImage = currentImage(vp);
+  if (vp.owedDraw && vp.trialInFlight === null
+    && (!owedImage || !displayTargetRefusal(owedImage, vp))) {
     vp.owedDraw = false;
     return pumpMain(vp);
   }
@@ -7721,6 +7737,16 @@ async function requestGrey(image, options) {
   if (image.info.waveform) throw new Error("Not available on a waveform.");
   options = options || {};
   const view = (options && options.view) || PLAIN_VIEW;
+  // F-246, the lead ruling after review pass 4. One chokepoint for the cap.
+  // Every Linear display request reaches the server through this builder,
+  // the neighbour prefetch included, so the capacity check runs here, once,
+  // and refuses before any request is built. The path guards stay only
+  // where a path must show the named sentence before it changes any
+  // geometry, and they call the same displayTargetRefusal. A view that
+  // derives no display request, a thumbnail's PLAIN_VIEW or a video frame,
+  // is never refused here.
+  const capRefusal = displayTargetRefusal(image, view);
+  if (capRefusal) throw new Error(capRefusal);
   const signal = options && options.signal;
   const window = windowView(image, view);
   // The request window choice is the one function both routes call, the
@@ -8672,12 +8698,23 @@ function layoutViewport(vp) {
   // the committed Nearest derives none. The pump's and the live drag's own
   // layouts skip the kick, because their callers re-check the display key
   // when their draw ends, and a tile-mode cell lays out nothing here.
-  if (!vp.mainBusy && !vp.liveBusy && vp.grey && vp.paintedImage === currentImage(vp)) {
-    const image = currentImage(vp);
-    const display = image ? displayRequestFor(image, vp) : null;
-    const wantW = display ? display[1] : vp.imageWidth;
-    const wantH = display ? display[2] : vp.imageHeight;
-    if (vp.grey.width !== wantW || vp.grey.height !== wantH) scheduleDisplaySync();
+  // Review pass 4, D2. A layout that finds the kept frame over an image the
+  // cell no longer names honours the pump's owed draw instead: the first
+  // layout where a held cap refusal no longer holds, the ratio's return
+  // among them, re-asks the pump for the image the cell names, so the
+  // recovery the cleared sentence announces really happens. honourOwedDraw
+  // is a no-op without the mark, so a viewport that names an undrawn image
+  // for any other reason stays on its caller's own re-ask path.
+  if (!vp.mainBusy && !vp.liveBusy && vp.grey) {
+    if (vp.paintedImage !== currentImage(vp)) {
+      honourOwedDraw(vp);
+    } else {
+      const image = currentImage(vp);
+      const display = image ? displayRequestFor(image, vp) : null;
+      const wantW = display ? display[1] : vp.imageWidth;
+      const wantH = display ? display[2] : vp.imageHeight;
+      if (vp.grey.width !== wantW || vp.grey.height !== wantH) scheduleDisplaySync();
+    }
   }
 }
 
@@ -9062,8 +9099,11 @@ function enterOneToOne(vp, request) {
   // F-246, review pass 2 D1. The cap refusal before the mode changes: a
   // frame whose identity target would exceed the cap keeps the view and
   // the last usable frame, and the requesting entry point shows the named
-  // refusal. A linked target keeps its own mode and shows no reason, the
-  // same convention its own unsuitability follows.
+  // refusal. Review pass 4, N1. A linked one-to-one entry refuses its own
+  // over-cap target with the named sentence in copyZoom before this
+  // function runs, so the link no longer enters here with an over-cap
+  // target, and only a target unsuitable for other reasons keeps its own
+  // mode silently.
   const capImage = currentImage(vp);
   const capRefusal = capImage ? displayTargetRefusal(capImage, { ...vp, zoomMode: "one" }) : "";
   if (capRefusal) {
@@ -9800,12 +9840,13 @@ async function scheduleLive(vp) {
   }
   const image = currentImage(vp);
   if (!image || !vp.draftWindow || vp.tileMode) return;
-  // F-246, review pass 3 D1. The live drag's request refuses before it is
-  // built: a view whose committed or trialled Linear derives a target over
-  // the cap sends nothing and keeps the last usable frame, and the named
-  // refusal shows for the active cell. The drag's move handler refuses
-  // before the draft is written, so this guard holds for a refusal that
-  // began after the drag did, and no path can send what the pump refuses.
+  // F-246, review pass 3 D1, amended by the lead ruling after review pass
+  // 4. The live drag's request refuses before it is built: the builder's
+  // own chokepoint refuses every over-cap display request, and this guard
+  // shows the named sentence beside it, because the tail's re-ask reaches
+  // this function with a refusal that began after the drag did, when no
+  // move runs to name it. The drag's move handler refuses before the draft
+  // is written, so the two send paths of the drag both refuse.
   const capRefusal = displayTargetRefusal(image, vp);
   if (capRefusal) {
     if (vp.cell === activeCell) status.textContent = capRefusal;

@@ -184,7 +184,11 @@ device pixel ratio change alike, each keeping the committed mode and the
 last usable frame: the ratio change keeps the kept frame laid out at the
 zoom its label names, a refused window keeps the drawn window the corner
 names, and the sentence leaves the status line when the refusal no longer
-holds. While Linear is
+holds. The canvas lays out at the drawn target's exact device-size extent
+so the browser adds no second filter, except while a ratio refusal holds,
+when the kept frame keeps the extent it was drawn at and each target pixel
+shows as the ratio's square of device pixels until the refusal clears.
+While Linear is
 selected the magnify lens refuses with its own sentence, because its
 sampling is nearest only, and shows again on the return to Nearest. The Use
 book the viewer

@@ -65,7 +65,12 @@
 // cap sentence leaves the status line when the refusal no longer holds, a
 // one-to-one entry over the cap refuses with the named sentence and so does
 // the zoom link's one-to-one entry, and the refused link keeps the linked
-// cell's own scale and label.
+// cell's own scale and label. The review pass 4 rows: the scroll's
+// neighbour prefetch sends nothing over the cap because the request builder
+// itself refuses before any request is built, a scroll made while the
+// refusal holds draws the image it names when the refusal clears with the
+// counter reading it, and a refusal that begins during a window drag names
+// the sentence at the live tail's re-ask.
 //
 // The script starts the release viewer with OCELLI_PORT=0, reads the one
 // URL it prints and stops it by its PID, through tools/bench's pinned
@@ -1294,6 +1299,197 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     await page.evaluate(() => setActive(0));
     observations.push({ case: "ratio-refusal", atTwo: ratioAtTwo, backAtOne });
     console.error("case done:", "ratio-refusal");
+
+    // F-246 review pass 4, the lead ruling. Cell 0 is the multi-image A
+    // series, committed Linear, zoomed to a target under the 8192 by 8192
+    // device pixel cap at ratio 1 and over it at ratio 2, which the single
+    // image cell of the pass 3 ratio row could not show. D1: the scroll's
+    // neighbour prefetch builds its requests through the one display request
+    // builder, so the builder's own cap check refuses them before any
+    // request is built and nothing over the cap reaches the wire. D2: the
+    // scroll itself still lands, the view index advances over the kept
+    // frame, and the draw it owes is honoured at the first layout where the
+    // refusal no longer holds, so the counter reads the image the cell
+    // names. S1 follows on the same cell: a refusal that begins during a
+    // window drag, after the live trial's request is already on the wire,
+    // names the sentence at the live tail's re-ask.
+    await page.keyboard.press("Shift+r");
+    await waitSettled(page, 0);
+    await page.waitForTimeout(300);
+    await choose(page, 0, 1);
+    await waitDisplayReply(page, 0);
+    const pass4FitBox = (await cellState(page, 0, [])).cellBox;
+    const pass4Fit = fitTarget(pass4FitBox, dpr, 32, 32);
+    await waitBacking(page, 0, pass4Fit);
+    // The earlier legs left the series wherever their scrolls did, so the
+    // rows start from the first image and one ArrowDown names image 2.
+    for (let up = 0; up < 4; up += 1) {
+      const at = await page.evaluate(() => viewports[0].viewIndex);
+      if (at === 0) break;
+      await page.keyboard.press("ArrowUp");
+      await waitSettled(page, 0);
+    }
+    assert.equal(await page.evaluate(() => viewports[0].viewIndex), 0,
+      "the pass 4 rows start at the first image of the series");
+    const pass4Zoom = await page.evaluate(() => {
+      const vp = viewports[0];
+      const rect = vp.dom.canvas.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      zoomAt(vp, x, y, 4);
+      zoomAt(vp, x, y, 4);
+      return { scale: vp.scale };
+    });
+    const pass4Want = Math.round(32 * pass4Zoom.scale);
+    await waitBacking(page, 0, [pass4Want, pass4Want]);
+    assert.ok(pass4Want <= 8192 && pass4Want * 2 > 8192,
+      "the cell is zoomed near the cap: under it at ratio 1, over it at ratio 2");
+    await page.evaluate(() => setActive(0));
+    const pass4Session = await page.context().newCDPSession(page);
+    const pass4Mark = previews.headers.length;
+    await changeRatio(page, pass4Session, 2);
+    await page.waitForFunction((sentence) => document.getElementById("status").textContent === sentence,
+      CAP_SENTENCE, { timeout: 20000 });
+    await page.waitForTimeout(300);
+    assert.deepEqual(previews.headers.slice(pass4Mark).filter((request) => request.mode === "1"
+      && Number(request.width) * Number(request.height) > 8192 * 8192), [],
+      "the refused relayout sends no display request over the cap");
+
+    // D1. One ArrowDown in the refused state: showIndex schedules the
+    // neighbour prefetch before the pump reaches its own send point, and the
+    // two neighbours' requests derive the over-cap target through the one
+    // builder, so the builder's refusal keeps the wire empty of them.
+    const pass4ScrollMark = previews.headers.length;
+    await page.keyboard.press("ArrowDown");
+    await page.waitForTimeout(400);
+    const scrolledInRefusal = await page.evaluate(() => {
+      const vp = viewports[0];
+      return {
+        viewIndex: vp.viewIndex,
+        painted: seriesOf(vp).images.indexOf(vp.paintedImage),
+        status: document.getElementById("status").textContent,
+      };
+    });
+    assert.equal(scrolledInRefusal.viewIndex, 1, "the scroll lands in the refused state");
+    assert.equal(scrolledInRefusal.painted, 0, "the kept frame still shows the image it was drawn for");
+    assert.equal(scrolledInRefusal.status, CAP_SENTENCE, "the refusal names the held state");
+    assert.deepEqual(previews.headers.slice(pass4ScrollMark).filter((request) => request.mode === "1"
+      && Number(request.width) * Number(request.height) > 8192 * 8192), [],
+      "the scroll's prefetch sends no display request over the cap");
+    observations.push({ case: "cap-refusal-prefetch", viewIndex: scrolledInRefusal.viewIndex });
+    console.error("case done:", "cap-refusal-prefetch");
+
+    // D2. The ratio returns to 1 and the first layout honours the draw the
+    // refused scroll owed: the cell draws the image the scroll named, the
+    // counter and the corner read it, and the sentence left with the
+    // refusal. The drawn bytes are image 2's own Linear blend at the zoomed
+    // extent, PS3.3 C.11.2.1.2.1's identity window.
+    const stampInRefusal = await page.evaluate(() => viewports[0].layoutStamp);
+    await changeRatio(page, pass4Session, 1);
+    await page.waitForFunction((stamp) => viewports[0].layoutStamp !== stamp,
+      stampInRefusal, { timeout: 20000 });
+    let drawHonoured = null;
+    for (let waited = 0; waited < 100; waited += 1) {
+      drawHonoured = await page.evaluate(() => {
+        const vp = viewports[0];
+        return {
+          painted: seriesOf(vp).images.indexOf(vp.paintedImage),
+          busy: vp.mainBusy || vp.liveBusy,
+        };
+      });
+      if (drawHonoured.painted === 1 && !drawHonoured.busy) break;
+      await page.waitForTimeout(100);
+    }
+    assert.equal(drawHonoured.painted, 1,
+      "the cleared refusal draws the image the scroll named");
+    const recovered = await page.evaluate(() => {
+      const vp = viewports[0];
+      return {
+        viewIndex: vp.viewIndex,
+        painted: seriesOf(vp).images.indexOf(vp.paintedImage),
+        counter: document.getElementById("counter").textContent,
+        corner: (vp.dom.corners.bl.textContent || "").split("\n")[0],
+        status: document.getElementById("status").textContent,
+        grey: [vp.grey.width, vp.grey.height],
+      };
+    });
+    assert.equal(recovered.viewIndex, 1, "the recovery keeps the scrolled view index");
+    assert.equal(recovered.counter, "2 / 4", "the counter reads the drawn image");
+    assert.equal(recovered.corner, "Image 2 / 4", "the corner names the drawn image");
+    assert.equal(recovered.status, "", "the sentence left with the refusal");
+    assert.deepEqual(recovered.grey, [pass4Want, pass4Want],
+      "the recovered draw names the zoomed extent again");
+    const pass4Points = [
+      [Math.round(pass4Want / 2), Math.round(pass4Want / 2)],
+      [Math.round(pass4Want / 4), Math.round(pass4Want / 4)],
+    ];
+    const recoveredState = await cellState(page, 0, pass4Points);
+    for (let index = 0; index < pass4Points.length; index += 1) {
+      const [dx, dy] = pass4Points[index];
+      const want = linearByte(rampA2Stored, 32, 32,
+        (dx + 0.5) * 32 / pass4Want, (dy + 0.5) * 32 / pass4Want, [128, 256]);
+      assert.deepEqual(recoveredState.pixels[index], [want, want, want, 255],
+        `the recovered draw blends image 2 at (${dx}, ${dy})`);
+    }
+    observations.push({ case: "cap-refusal-scroll-draw", counter: recovered.counter });
+    console.error("case done:", "cap-refusal-scroll-draw");
+
+    // S1. A refusal that begins during a window drag. The drag starts at
+    // ratio 1 and its live trial's request is held on the wire, the ratio
+    // goes to 2 mid-drag, and the reply's paint ends in the live tail, whose
+    // re-ask finds the refusal and names the sentence for the active cell.
+    // The delayed route holds every preview reply while the row runs, so the
+    // ratio change reliably lands while the trial is in flight.
+    const preDragCorner = await page.evaluate(() =>
+      (viewports[0].dom.corners.br.textContent || "").split("\n")[0]);
+    const delayPreviews = { on: true };
+    const delayRoute = async (route) => {
+      if (delayPreviews.on) await new Promise((resolve) => setTimeout(resolve, 1500));
+      await route.fallback();
+    };
+    await page.route("**/preview", delayRoute);
+    await page.keyboard.press("w");
+    const pass4DragBox = await page.evaluate(() => {
+      const rect = viewports[0].dom.canvas.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    });
+    await page.mouse.move(pass4DragBox.x, pass4DragBox.y);
+    await page.mouse.down();
+    await page.mouse.move(pass4DragBox.x + 30, pass4DragBox.y + 20, { steps: 3 });
+    await page.waitForFunction(() => viewports[0].liveBusy === true, null, { timeout: 20000 });
+    await page.mouse.move(pass4DragBox.x + 45, pass4DragBox.y + 30, { steps: 3 });
+    await changeRatio(page, pass4Session, 2);
+    await page.waitForFunction(() => viewports[0].liveBusy === false, null, { timeout: 20000 });
+    const midDrag = await page.evaluate(() => ({
+      status: document.getElementById("status").textContent,
+      draft: Boolean(viewports[0].draftWindow),
+      live: viewports[0].liveBusy,
+      window: (viewports[0].dom.corners.br.textContent || "").split("\n")[0],
+    }));
+    assert.ok(midDrag.draft, "the drag keeps its draft across the refusal");
+    assert.equal(midDrag.live, false, "the live trial ended before the re-ask");
+    assert.equal(midDrag.status, CAP_SENTENCE,
+      "the mid-drag refusal names the sentence at the live tail's re-ask");
+    assert.notEqual(midDrag.window, preDragCorner,
+      "the live paint drew the drag window the refusal interrupted");
+    assert.deepEqual(previews.headers.filter((request) => request.mode === "1"
+      && Number(request.width) * Number(request.height) > 8192 * 8192), [],
+      "the drag sends no display request over the cap");
+    delayPreviews.on = false;
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+    const dragEnd = await page.evaluate(() => ({
+      status: document.getElementById("status").textContent,
+      window: (viewports[0].dom.corners.br.textContent || "").split("\n")[0],
+    }));
+    assert.equal(dragEnd.window, midDrag.window,
+      "the refused commit keeps the drawn window the corner names");
+    assert.equal(dragEnd.status, CAP_SENTENCE, "the refused commit keeps the named sentence");
+    await page.unroute("**/preview", delayRoute);
+    await changeRatio(page, pass4Session, 1);
+    await waitSettled(page, 0);
+    observations.push({ case: "cap-refusal-mid-drag" });
+    console.error("case done:", "cap-refusal-mid-drag");
 
     // The D2 ruling: a new series starts Nearest with no trial. The pass 2
     // D3 row: cell 0 first settles Linear at fit and re-chooses Linear so a
