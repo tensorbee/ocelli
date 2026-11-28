@@ -19184,9 +19184,11 @@ GUARDS: tuple[Guard, ...] = (
         limit="The two figures and their waits need a browser, so the unit "
               "test drives only the pure half: the workload's size and its "
               "budget refusal, the generator's refusals, the sample "
-              "classifiers, the run-tier classifier and the hook function "
-              "against a stand-in window. The live half is the two runners' "
-              "self tests, which record no figure.",
+              "classifiers and early-end messages, the run-tier classifier "
+              "and the hook function against a stand-in window. The two "
+              "runners' self tests, which record no figure, reach only the "
+              "accepting path, so the refusal and stale branches of a live "
+              "wait are proven by the pure rows alone.",
     ),
     Guard(
         id="bench.auto-window-peak",
