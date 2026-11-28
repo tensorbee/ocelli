@@ -58,9 +58,9 @@ use ocelli_pixel::{
     VoiTransform, series_sample,
 };
 use ocelli_render::{
-    Background, BlendMode, CpuRaster, DeviceState, FrameOutcome, GpuContext, OrthoError,
-    OrthoUploaded, Pass, RasterError, RasterQuality, RenderGraph, ResolvedAdapter, StackPass,
-    StoredRoute, ViewportId, VoiParams, present_cpu_plane, recovers_from,
+    Background, BlendMode, CpuRaster, DeviceState, FrameOutcome, GpuContext, OrthoError, Pass,
+    PlaneStamp, RasterError, RasterQuality, RenderGraph, ResolvedAdapter, StackPass, StoredRoute,
+    ViewportId, VoiParams, present_cpu_plane, recovers_from,
 };
 use ocelli_viewport::boundary::{EVENT_HEADER_BYTES, EVENT_STRIDE};
 use ocelli_viewport::presentation::{Colormap, Presentation};
@@ -635,55 +635,20 @@ pub(crate) enum PlaneRequest {
 /// transcription forwards no plane fields for it.
 const NO_PLANE_MODE: u32 = u32::MAX;
 
-/// The page's own fields of the plane one draw presented, D2's lead ruling
-/// after slice D review pass 7: the draw tick reports the plane it drew, so
-/// the presented event names the request's mode, its index and the two
-/// oblique angles, and the angle row can tell the committed angle's draw
-/// from a resize's redraw of the held plane. The fields are the plane
-/// message's own, the request the cell committed, in the page's terms.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PlaneStamp {
-    mode: u32,
-    index: f64,
-    horizontal: f32,
-    vertical: f32,
-}
-
-impl PlaneStamp {
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "the two oblique angles are display parameters whose domain, the plane request and the report the row reads, is the f32 precision the degrees carry"
-    )]
-    fn of(mode: u32, index: f64, horizontal: f64, vertical: f64) -> Self {
-        Self {
-            mode,
-            index,
-            horizontal: horizontal as f32,
-            vertical: vertical as f32,
-        }
-    }
-
-    /// The stamp one drawn frame reports, D2's lead ruling after slice D
-    /// review pass 8: the report is derived from what the graph uploaded,
-    /// not from the request. `show_ortho`'s answer names the extent it
-    /// stored, and the stamp is the request's page fields only when that
-    /// answer names the requested plane's own extent, so a skipped
-    /// `show_ortho` with the tick kept writes no record and the plane
-    /// request lands no report of its own.
-    fn uploaded(self, answer: &OrthoUploaded, image: &OrthoImage) -> Option<Self> {
-        (answer.width == image.width && answer.height == image.height).then_some(self)
-    }
-}
+// The plane identity type is the render crate's `PlaneStamp`, D2's lead
+// ruling after slice D review pass 9: the graph stores the identity beside
+// the texture it uploads, so the type lives where the upload runs. The
+// fields are the plane message's own, the request the cell committed, in
+// the page's terms.
 
 /// The plane the canvas table's graph last presented, with the draw attempt
 /// that presented it, D2's lead ruling after slice D review pass 7. The GPU
 /// arm's draw runs inside `plane_draw`'s worker borrow, so the arm cannot
 /// reach the worker's ring or cells and the record is the handoff back. It
-/// is written only where `show_ortho`'s own answer named the requested
-/// plane's extent and the tick presented, D2's pass 8 ruling, so a skipped
-/// `show_ortho` writes no record and leaves the previous draw's record
-/// standing, whose nonce cannot match, no event lands for the skipped
-/// draw, and the resize's redraw reports the plane the graph still holds.
+/// is written after the tick from the graph's `held_plane` accessor, D2's
+/// pass 9 ruling, so the report names the plane the graph holds and a
+/// skipped `show_ortho` writes the previous upload's identity, never the
+/// request.
 struct GraphDrawn {
     draw: u64,
     stamp: PlaneStamp,
@@ -972,8 +937,9 @@ struct VolumeWorker {
     /// The next last-use stamp the least-recently-used eviction orders by.
     next_use: u64,
     /// The next draw attempt's nonce, D2: the GPU arm's tick writes the
-    /// graph-drawn record under it, so a skipped `show_ortho` leaves the
-    /// previous draw's record, whose nonce cannot match.
+    /// graph-drawn record under it, so a draw whose tick never ran takes
+    /// nothing, D2's pass 9 ruling keeps the record's contents the graph's
+    /// own held identity.
     draw_nonce: u64,
     #[cfg(not(target_arch = "wasm32"))]
     next_address: u32,
@@ -1007,8 +973,8 @@ struct Cell {
     /// The page fields of the plane the cell's canvas last presented, what
     /// the presented event names and a resize's redraw reports, D2's lead
     /// ruling after slice D review pass 7. `None` until a draw landed: the
-    /// draw's own tick records it, so a skipped `show_ortho` leaves the
-    /// previous plane's stamp standing.
+    /// draw's own tick records what the graph holds, D2's pass 9 ruling, so
+    /// a skipped `show_ortho` leaves the previous plane's stamp standing.
     drawn: Option<PlaneStamp>,
     /// The last plane's facts, the reply the page's aspect path consumes.
     facts: Option<PlaneFacts>,
@@ -2177,15 +2143,14 @@ impl VolumeWorker {
                 false
             }
         };
-        // D2's lead ruling after slice D review pass 7: the draw tick
-        // reports the plane it drew. The stamp is the request's own page
-        // fields, and the nonce marks this draw attempt, so the GPU arm's
-        // tick records the plane only where `show_ortho`'s own answer
-        // named the requested plane's extent and the tick presented, D2's
-        // pass 8 ruling.
+        // D2's lead ruling after slice D review pass 7, pass 9's own: the
+        // draw tick reports the plane the graph holds. The stamp is the
+        // request's own page fields and rides as the identity `show_ortho`
+        // stores beside the texture, and the nonce marks this draw attempt,
+        // so the record answers only the draw whose tick ran.
         self.draw_nonce = self.draw_nonce.wrapping_add(1);
         let draw = self.draw_nonce;
-        let stamp = PlaneStamp::of(mode, index, horizontal, vertical);
+        let stamp = PlaneStamp::new(mode, index, horizontal, vertical);
         let outcome = {
             let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
                 return Err((VolumeRefusal::NoCell, id));
@@ -2265,23 +2230,21 @@ impl VolumeWorker {
                 // page's readout re-ask runs on it, not silent. The tier C
                 // arm answers true on its own successful present, and its
                 // event names the plane the slot presented, D2. The GPU
-                // arm's event names the plane its own tick drew, D2: the
-                // tick's record answers with this draw's nonce only where
-                // `show_ortho`'s own answer named the requested plane's
-                // extent and the tick presented, so a skipped `show_ortho`
-                // lands no event naming the request, and the cell keeps the
-                // plane its canvas last presented, what the resize's redraw
-                // reports.
+                // arm's event names the plane the graph holds, D2's lead
+                // ruling after slice D review pass 9: the tick's record is
+                // the identity `show_ortho` stored beside the texture, read
+                // back through `held_plane`, so a skipped `show_ortho`
+                // reports the plane the graph still holds, never the
+                // request, and the row waiting for the committed angle's
+                // report never sees it. The push decision is one method's,
+                // S1's pass 9 ruling, and it pushes on every drawn frame.
                 if drew {
                     let report = if cell.cpu.is_some() {
                         drawn_report(true, None, stamp)
                     } else {
                         drawn_report(false, take_graph_drawn(draw), stamp)
                     };
-                    if let Some(reported) = report {
-                        cell.drawn = Some(reported);
-                    }
-                    self.push_presented(viewport, id, report);
+                    self.report_drawn(viewport, id, cell_index, report);
                 }
                 Ok(())
             }
@@ -2703,6 +2666,28 @@ impl VolumeWorker {
         })
     }
 
+    /// One drawn frame's report and its presented event, S1's lead ruling
+    /// after slice D review pass 9: the push decision is this method's
+    /// alone, and it pushes on every drawn frame, matched or not, so a draw
+    /// whose record does not answer lands the no-plane event and the page's
+    /// readout re-ask runs on it, never silence. A matched report also
+    /// becomes the cell's drawn plane, what a refused request keeps and a
+    /// resize's redraw reports.
+    fn report_drawn(
+        &mut self,
+        viewport: u32,
+        id: u64,
+        cell_index: usize,
+        report: Option<PlaneStamp>,
+    ) {
+        if let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut)
+            && let Some(reported) = report
+        {
+            cell.drawn = Some(reported);
+        }
+        self.push_presented(viewport, id, report);
+    }
+
     /// A presented event on the ring, with the residency id at payload
     /// bytes 0..8 and the presented plane's page fields at 8..28, published
     /// after a successful present or tick. D2's lead ruling after slice D
@@ -2717,15 +2702,15 @@ impl VolumeWorker {
         if let Some(slot) = payload.get_mut(0..8) {
             slot.copy_from_slice(&id.to_le_bytes());
         }
-        let mode = plane.map_or(NO_PLANE_MODE, |stamp| stamp.mode);
+        let mode = plane.map_or(NO_PLANE_MODE, PlaneStamp::mode);
         if let Some(slot) = payload.get_mut(8..12) {
             slot.copy_from_slice(&mode.to_le_bytes());
         }
         if let Some(stamp) = plane {
             let mut bytes = [0_u8; 16];
-            bytes[0..8].copy_from_slice(&stamp.index.to_le_bytes());
-            bytes[8..12].copy_from_slice(&stamp.horizontal.to_le_bytes());
-            bytes[12..16].copy_from_slice(&stamp.vertical.to_le_bytes());
+            bytes[0..8].copy_from_slice(&stamp.index().to_le_bytes());
+            bytes[8..12].copy_from_slice(&stamp.horizontal().to_le_bytes());
+            bytes[12..16].copy_from_slice(&stamp.vertical().to_le_bytes());
             if let Some(slot) = payload.get_mut(12..28) {
                 slot.copy_from_slice(&bytes);
             }
@@ -4424,11 +4409,13 @@ mod glue {
     /// box and ratio ride as flat numbers beside the image, D4's fit
     /// input, which is why the argument count passes the lint's default.
     /// The draw attempt's nonce and the plane's page fields ride with it,
-    /// D2's lead ruling after slice D review pass 7: the tick reports the
-    /// plane it drew through the graph-drawn record, written only where
-    /// `show_ortho`'s own answer named the requested plane's extent, D2's
-    /// pass 8 ruling, so a skipped `show_ortho` with the tick kept writes
-    /// no record and the plane request lands no event of its own.
+    /// D2's lead ruling after slice D review pass 7, pass 9's own: the
+    /// plane's identity goes into `show_ortho` and the graph stores it with
+    /// the texture it uploads, and after the tick the record reads the
+    /// graph's `held_plane` accessor, so the report names what the graph
+    /// holds and never the request. A skipped `show_ortho` with the tick
+    /// kept leaves the previous upload's identity standing, and the row
+    /// waiting for the committed angle's report never sees it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn show_plane(
         viewport: u32,
@@ -4464,8 +4451,8 @@ mod glue {
                     dpr,
                 )
                 .map_err(graph_refusal)?;
-            let uploaded = graph
-                .show_ortho(ctx, adapter, id, image, background)
+            graph
+                .show_ortho(ctx, adapter, id, image, background, Some(plane))
                 .map_err(super::map_ortho)?;
             let outcome = graph.tick(ctx);
             if outcome == FrameOutcome::DeviceLost {
@@ -4474,13 +4461,13 @@ mod glue {
             let presented = super::tick_presented(graph, id, outcome);
             if presented {
                 // The tick drew this viewport's frame, so the draw reports
-                // the plane it drew, D2's pass 8 ruling: the report is
-                // derived from `show_ortho`'s own answer, the extent the
-                // upload stored, and a skipped `show_ortho` with the tick
-                // kept writes no record, lands no event and leaves the
-                // cell's last presented plane standing for the resize's
-                // redraw to report.
-                if let Some(stamp) = plane.uploaded(&uploaded, image) {
+                // the plane the graph holds, D2's lead ruling after slice D
+                // review pass 9: the record is the identity `show_ortho`
+                // stored beside the texture it uploaded, read back through
+                // `held_plane`, never the request. A skipped `show_ortho`
+                // with the tick kept leaves the previous upload's identity
+                // standing, and the committed angle's report never comes.
+                if let Some(stamp) = graph.held_plane(id) {
                     super::record_graph_drawn(draw, stamp);
                 }
             }
@@ -4518,7 +4505,9 @@ mod glue {
 
     /// The recovery driver's GPU half: reconfigure the cell's surface on
     /// the rebuilt device at the cell's extent, re-show the plane through
-    /// `show_ortho`, and tick. The graph's recovered resources are
+    /// `show_ortho`, and tick. The held plane's own identity rides as
+    /// `show_ortho`'s stamp, D2's lead ruling after slice D review pass 9.
+    /// The graph's recovered resources are
     /// installed and the surface re-attached before this runs, the driver
     /// plan's order, review D3. The answer says whether the tick drew this
     /// viewport's frame, S1's ruling, the driver's presented event follows
@@ -4543,7 +4532,7 @@ mod glue {
                 )
                 .map_err(graph_refusal)?;
             graph
-                .show_ortho(ctx, adapter, id, &draw.image, draw.background)
+                .show_ortho(ctx, adapter, id, &draw.image, draw.background, draw.stamp)
                 .map_err(super::map_ortho)?;
             let outcome = graph.tick(ctx);
             if outcome == FrameOutcome::DeviceLost {
@@ -8854,7 +8843,14 @@ mod tests {
             register_volume_row(&mut graph, &context, &adapter, (2, 2)),
             "the volume row registration was refused",
         );
-        let uploaded = graph.show_ortho(&context, &adapter, id, &plane_image(), Background::Refuse);
+        let uploaded = graph.show_ortho(
+            &context,
+            &adapter,
+            id,
+            &plane_image(),
+            Background::Refuse,
+            None,
+        );
         assert!(uploaded.is_ok(), "the plane upload refused: {uploaded:?}");
         assert_eq!(
             graph.tick(&context),
@@ -8889,7 +8885,14 @@ mod tests {
         );
         assert!(
             graph
-                .show_ortho(&context, &adapter, id, &plane_image(), Background::Refuse)
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    None
+                )
                 .is_ok()
         );
         assert_eq!(
@@ -8925,7 +8928,14 @@ mod tests {
         );
         assert!(
             graph
-                .show_ortho(&context, &adapter, id, &plane_image(), Background::Refuse)
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    None
+                )
                 .is_ok(),
             "the re-show's upload after the stored rebind"
         );
@@ -9046,7 +9056,14 @@ mod tests {
         );
         assert!(
             graph
-                .show_ortho(&context, &adapter, id, &plane_image(), Background::Refuse)
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    None
+                )
                 .is_ok()
         );
         let outcome = graph.tick(&context);
@@ -9107,7 +9124,8 @@ mod tests {
                     &adapter,
                     drawn,
                     &plane_image(),
-                    Background::Refuse
+                    Background::Refuse,
+                    None
                 )
                 .is_ok()
         );
@@ -9196,7 +9214,14 @@ mod tests {
         // A plane arrives, the upload lands, and the row draws.
         assert!(
             graph
-                .show_ortho(&context, &adapter, id, &plane_image(), Background::Refuse)
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    None
+                )
                 .is_ok(),
             "the plane upload after the S4 skip"
         );
@@ -9924,7 +9949,7 @@ mod tests {
     #[test]
     fn the_presented_event_names_the_plane_it_drew() {
         with_worker(|worker| {
-            worker.push_presented(2, 9, Some(PlaneStamp::of(4, 16.0, -30.0, 15.0)));
+            worker.push_presented(2, 9, Some(PlaneStamp::new(4, 16.0, -30.0, 15.0)));
         });
         let events = drained_events();
         assert_eq!(
@@ -9978,23 +10003,82 @@ mod tests {
         );
     }
 
+    /// S1's lead ruling after slice D review pass 9: the push decision is
+    /// `report_drawn`'s alone and it pushes on every drawn frame, matched or
+    /// not, so an unmatched draw lands its own no-plane event and the page's
+    /// readout re-ask runs on it. A push keyed on the report being `Some`
+    /// is red here: the unmatched draw pushes nothing and the ring stays
+    /// empty.
+    #[test]
+    fn an_unmatched_drawn_frame_still_pushes_its_no_plane_event() {
+        with_worker(|worker| worker.report_drawn(2, 9, 0, None));
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the unmatched drawn frame pushed its one event, never silence"
+        );
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            NO_PLANE_MODE,
+            "the unmatched draw's event names no plane, the no-plane sentinel"
+        );
+    }
+
+    /// S1's lead ruling after slice D review pass 9, the matched arm: a
+    /// drawn frame whose report answers names that report's plane, the
+    /// angle row's own commit, mode 4 oblique at index 16 turned -30
+    /// against horizontal, and the event carries the page fields.
+    #[test]
+    fn a_matched_drawn_frame_pushes_the_plane_its_report_names() {
+        with_worker(|worker| {
+            worker.report_drawn(2, 9, 0, Some(PlaneStamp::new(4, 16.0, -30.0, 15.0)));
+        });
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the matched drawn frame pushed its one event"
+        );
+        let payload = event(&events, 0).2;
+        assert_eq!(
+            le_u32(&payload, 8),
+            4,
+            "the mode rides bytes 8..12, 4 oblique"
+        );
+        assert_eq!(
+            f64::from_le_bytes(payload_bytes::<8>(&payload, 12)).to_bits(),
+            16.0f64.to_bits(),
+            "the still index rides bytes 12..20 as an f64"
+        );
+        assert_eq!(
+            f32::from_le_bytes(payload_bytes::<4>(&payload, 20)).to_bits(),
+            (-30.0f32).to_bits(),
+            "the horizontal angle rides bytes 20..24 as an f32"
+        );
+        assert_eq!(
+            f32::from_le_bytes(payload_bytes::<4>(&payload, 24)).to_bits(),
+            15.0f32.to_bits(),
+            "the vertical angle rides bytes 24..28 as an f32"
+        );
+    }
+
     /// The graph-drawn record is the GPU arm's handoff back to the plane
     /// request, D2: it answers only its own draw's nonce, and a taken
-    /// record stays taken, so a skipped `show_ortho` leaves the previous
-    /// draw's record, whose nonce cannot match.
+    /// record stays taken, so a draw whose tick never ran takes nothing.
     #[test]
     fn the_graph_drawn_record_answers_only_its_own_nonce() {
-        record_graph_drawn(7, PlaneStamp::of(4, 16.0, -30.0, 0.0));
+        record_graph_drawn(7, PlaneStamp::new(4, 16.0, -30.0, 0.0));
         assert_eq!(take_graph_drawn(8), None, "a foreign nonce takes nothing");
         assert_eq!(
             take_graph_drawn(8),
             None,
             "a foreign nonce takes nothing twice"
         );
-        record_graph_drawn(9, PlaneStamp::of(4, 16.0, -30.0, 15.0));
+        record_graph_drawn(9, PlaneStamp::new(4, 16.0, -30.0, 15.0));
         assert_eq!(
             take_graph_drawn(9),
-            Some(PlaneStamp::of(4, 16.0, -30.0, 15.0)),
+            Some(PlaneStamp::new(4, 16.0, -30.0, 15.0)),
             "the record answers its own nonce with the plane it names"
         );
         assert_eq!(take_graph_drawn(9), None, "a taken record stays taken");
@@ -10009,13 +10093,13 @@ mod tests {
     /// [`NO_PLANE_MODE`] and on which the page's readout re-ask still runs.
     #[test]
     fn every_drawn_frame_reports_and_an_unmatched_one_reports_no_plane() {
-        let request = PlaneStamp::of(4, 16.0, -30.0, 15.0);
+        let request = PlaneStamp::new(4, 16.0, -30.0, 15.0);
         assert_eq!(
             drawn_report(true, None, request),
             Some(request),
             "a tier C slot's present names the plane the request drew"
         );
-        let drawn = PlaneStamp::of(4, 16.0, -29.0, 0.0);
+        let drawn = PlaneStamp::new(4, 16.0, -29.0, 0.0);
         assert_eq!(
             drawn_report(false, Some(drawn), request),
             Some(drawn),
@@ -10029,38 +10113,68 @@ mod tests {
         );
     }
 
-    /// D2's lead ruling after slice D review pass 8, hand-read: the draw
-    /// report is derived from what the graph uploaded, not from the
-    /// request. `show_ortho`'s answer names the extent it stored, and the
-    /// stamp is the request's page fields only when that answer names the
-    /// requested plane's own extent, so a skipped `show_ortho` with the
-    /// tick kept writes no record and the plane request lands no report of
-    /// its own. The extents are hand-set: the cell's requested plane is the
-    /// test helper's 2 by 2 image, and the held plane a skipped
-    /// `show_ortho` leaves standing is not.
+    /// D2's lead ruling after slice D review pass 9, on the real upload
+    /// path: `show_ortho` stores the plane's identity beside the texture it
+    /// uploads, and the graph's `held_plane` accessor answers the last
+    /// upload's own identity, so two uploads leave the second one's
+    /// identity standing and a draw report reads the graph, never the
+    /// request. The stamps are the angle row's own commits, the 0-degree
+    /// baseline and the oblique at -30 degrees against horizontal.
     #[test]
-    fn the_draw_report_names_only_the_extent_the_upload_answered() {
-        let request = PlaneStamp::of(4, 16.0, -30.0, 15.0);
-        let image = plane_image();
-        let answered = OrthoUploaded {
-            width: image.width,
-            height: image.height,
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn the_held_plane_identity_is_the_last_upload_s_own() {
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
         };
-        assert_eq!(
-            request.uploaded(&answered, &image),
-            Some(request),
-            "the upload's answer names the requested plane's own extent, so the \
-             draw reports the request's page fields"
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let id = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the volume row registration was refused",
         );
-        let held = OrthoUploaded {
-            width: 49,
-            height: 97,
-        };
         assert_eq!(
-            request.uploaded(&held, &image),
+            graph.held_plane(id),
             None,
-            "the upload's answer names another plane, the held one a skipped \
-             `show_ortho` leaves standing, so the draw reports no plane of its own"
+            "no upload, no held plane identity"
+        );
+        let first = PlaneStamp::new(4, 16.0, 0.0, 0.0);
+        let first_shown = graph.show_ortho(
+            &context,
+            &adapter,
+            id,
+            &plane_image(),
+            Background::Refuse,
+            Some(first),
+        );
+        assert!(
+            first_shown.is_ok(),
+            "the first plane upload refused: {first_shown:?}"
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            Some(first),
+            "the held identity is the first upload's own"
+        );
+        let second = PlaneStamp::new(4, 16.0, -30.0, 15.0);
+        let second_shown = graph.show_ortho(
+            &context,
+            &adapter,
+            id,
+            &plane_image(),
+            Background::Refuse,
+            Some(second),
+        );
+        assert!(
+            second_shown.is_ok(),
+            "the second plane upload refused: {second_shown:?}"
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            Some(second),
+            "the held identity after two uploads is the second one's, what a \
+             draw report reads back"
         );
     }
 }

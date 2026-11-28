@@ -295,7 +295,14 @@ fn mask_draws_byte_zero_at_a_corner_under_the_normal_window() {
     assert!(graph.set_voi(&context, viewport, &chain).is_ok());
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &plane(),
+                Background::Mask,
+                None
+            )
             .is_ok()
     );
     assert_eq!(graph.uploads(), 1);
@@ -341,7 +348,14 @@ fn mask_draws_byte_zero_at_a_corner_under_the_inverted_window() {
     assert!(graph.set_voi(&context, viewport, &chain).is_ok());
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &plane(),
+                Background::Mask,
+                None
+            )
             .is_ok()
     );
     assert_eq!(graph.uploads(), 1);
@@ -429,7 +443,8 @@ fn a_masked_plane_with_unpadded_mask_rows_draws_byte_zero_at_an_absent_texel() {
                 &adapter,
                 viewport,
                 &wide_plane(),
-                Background::Mask
+                Background::Mask,
+                None
             )
             .is_ok()
     );
@@ -476,7 +491,14 @@ fn a_pair_changing_set_voi_after_show_ortho_draws_nothing_until_the_next_show_or
     assert!(graph.set_voi(&context, viewport, &chain).is_ok());
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &plane(),
+                Background::Mask,
+                None
+            )
             .is_ok()
     );
     assert_eq!(graph.uploads(), 1);
@@ -494,7 +516,14 @@ fn a_pair_changing_set_voi_after_show_ortho_draws_nothing_until_the_next_show_or
     // The next show_ortho re-uploads with the recorded pair and draws again.
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &plane(),
+                Background::Mask,
+                None
+            )
             .is_ok()
     );
     assert_eq!(graph.uploads(), 2);
@@ -539,7 +568,14 @@ fn an_oversize_plane_refuses_the_upload_and_keeps_the_last_plane() {
     assert!(graph.set_voi(&context, viewport, &chain).is_ok());
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &plane(),
+                Background::Mask,
+                None
+            )
             .is_ok()
     );
     assert_eq!(
@@ -563,7 +599,14 @@ fn an_oversize_plane_refuses_the_upload_and_keeps_the_last_plane() {
         row_mm: 1.0,
         samples: vec![PlaneSample::Present(STORED_PRESENT); count],
     };
-    let refused = graph.show_ortho(&context, &adapter, viewport, &oversize, Background::Mask);
+    let refused = graph.show_ortho(
+        &context,
+        &adapter,
+        viewport,
+        &oversize,
+        Background::Mask,
+        None,
+    );
     assert!(matches!(
         refused,
         Err(OrthoError::Upload(UploadError::ExtentUnavailable))
@@ -614,7 +657,7 @@ fn a_masked_plane_at_a_new_extent_replaces_the_texture_and_the_mask() {
     };
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &small, Background::Mask)
+            .show_ortho(&context, &adapter, viewport, &small, Background::Mask, None)
             .is_ok()
     );
     assert_eq!(graph.uploads(), 1);
@@ -633,7 +676,14 @@ fn a_masked_plane_at_a_new_extent_replaces_the_texture_and_the_mask() {
     // where 170 is required.
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &plane(),
+                Background::Mask,
+                None
+            )
             .is_ok()
     );
     assert_eq!(graph.uploads(), 2);
@@ -716,6 +766,7 @@ fn a_masked_plane_uploads_on_a_tabled_route_whose_container_excludes_zero() {
         viewport,
         &tabled_plane(),
         Background::Mask,
+        None,
     );
     assert!(shown.is_ok());
     assert_eq!(graph.uploads(), 1);
@@ -762,7 +813,14 @@ fn a_stack_upload_after_a_masked_plane_restores_the_all_present_mask() {
     assert!(graph.set_voi(&context, viewport, &chain).is_ok());
     assert!(
         graph
-            .show_ortho(&context, &adapter, viewport, &plane(), Background::Mask)
+            .show_ortho(
+                &context,
+                &adapter,
+                viewport,
+                &plane(),
+                Background::Mask,
+                None
+            )
             .is_ok()
     );
     assert_eq!(

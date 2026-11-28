@@ -1100,11 +1100,12 @@ async function observePlaneCamera(url, chromium, folder) {
 }
 
 /**
- * The drawn plane's report, D2's pass 7 ruling and pass 8's own: the
- * worker's draw tick reports the plane the graph uploaded, so the row waits
- * for a presented event naming exactly the fields the committed plane
- * message carried. The angles travel as f32, N1's pass 8 ruling, so the
- * comparison rounds the message's f64 angle with Math.fround before it
+ * The drawn plane's report, D2's pass 7 ruling and pass 9's own: the
+ * worker's draw tick names the plane the graph holds, the identity the
+ * graph's `held_plane` accessor answers for the texture it uploaded, so the
+ * row waits for a presented event naming exactly the fields the committed
+ * plane message carried. The angles travel as f32, N1's pass 8 ruling, so
+ * the comparison rounds the message's f64 angle with Math.fround before it
  * compares.
  */
 const waitPlaneReport = (page, want) => page.waitForFunction((expected) => window.__log
@@ -1138,10 +1139,11 @@ want, { timeout: 30000 });
  * leave the window message count at zero. The row draws one rectangle mark
  * on the stack image and leaves it selected first, because the selection
  * is what makes the N2 refusal the delete keys' own observable. D2's pass
- * 7 ruling and pass 8's own: the worker's draw tick reports the plane the
- * graph uploaded, and the row asserts that the report names the committed
- * angle, so a skipped `show_ortho` with the tick kept leaves no report,
- * and the committed angle's report never comes. The fingerprint check
+ * 7 ruling and pass 9's own: the worker's draw tick names the plane the
+ * graph holds, and the row asserts that the report names the committed
+ * angle, so a skipped `show_ortho` with the tick kept leaves the graph's
+ * previous upload's identity standing, and the committed angle's report
+ * never comes. The fingerprint check
  * stays beside it.
  */
 async function observeObliqueAngles(url, chromium, folder) {
@@ -1208,6 +1210,16 @@ async function observeObliqueAngles(url, chromium, folder) {
     // whose shortcuts ate every digit.
     const angleInput = page.locator('.cell[data-cell="0"] .mpr-angle-x');
     await angleInput.click();
+    // S2, the pass 9 ruling: the delete keys' only observable is the N2
+    // refusal line, which the page writes only while the mark is still
+    // selected, so the row asserts the selection here, in the MPR mode,
+    // before the keys fall. A page that cleared the selection on entering
+    // an MPR mode would leave both delete bypass mutations silent, so the
+    // precondition is the row's own assertion, not the stack image's.
+    const selectedAtKeys = await page.evaluate(() => selected);
+    assert.equal(selectedAtKeys, selectedBefore,
+      "the mark is still selected in the MPR mode before the delete keys, "
+      + "the N2 refusal's own precondition, S2");
     // Backspace edits the field's own value, and the N2 refusal line never
     // appears: with the mark selected, the key on the page would reach the
     // delete shortcut and answer the named refusal, D1.
@@ -1261,11 +1273,12 @@ async function observeObliqueAngles(url, chromium, folder) {
     assert.equal(afterX, -30, "the typed -30 reached the cell's mprHorizontal, D1");
     assert.deepEqual((await page.evaluate((c) => viewports[c].mprWindow, 0)), before.win,
       "the window row is unchanged while the angle was typed, D1");
-    // D2's pass 7 ruling and pass 8's own: the worker's draw tick reports
-    // the plane the graph uploaded, and the report names the committed
-    // angle, the committed plane message's own mode, index and two angles.
-    // A skipped `show_ortho` with the tick kept leaves no report of its
-    // own, and the committed angle's report never comes.
+    // D2's pass 7 ruling and pass 9's own: the worker's draw tick names
+    // the plane the graph holds, the identity `show_ortho` stored with the
+    // texture it uploaded, and the report carries the committed plane
+    // message's own mode, index and two angles. A skipped `show_ortho`
+    // with the tick kept leaves the graph's previous upload's identity
+    // standing, and the committed angle's report never comes.
     await waitPlaneReport(page, commitX);
     // One ArrowUp in the field steps the angle by the field's own step of
     // one degree, page.html's step="1", and the step commits its own
@@ -1318,6 +1331,12 @@ async function observeObliqueAngles(url, chromium, folder) {
     // observable, the refusal line never appearing.
     const angleY = page.locator('.cell[data-cell="0"] .mpr-angle-y');
     await angleY.click();
+    // S2, the pass 9 ruling, again before the vertical field's Backspace:
+    // the same precondition, asserted where the key falls.
+    const selectedAtVerticalKeys = await page.evaluate(() => selected);
+    assert.equal(selectedAtVerticalKeys, selectedBefore,
+      "the mark is still selected in the MPR mode before the vertical "
+      + "field's Backspace, the N2 refusal's own precondition, S2");
     await page.keyboard.press("Backspace");
     assert.doesNotMatch(await statusText(page), /not deleted in an MPR mode/,
       "the N2 refusal line never appeared after the vertical field's "

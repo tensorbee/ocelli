@@ -50,7 +50,7 @@ use crate::gpu::{GpuContext, Recovered, SurfaceError, first_render_attachment};
 use crate::interpolation::Interpolation;
 pub use crate::labelmap::LabelmapDrawError;
 use crate::opacity::{OpacityPreset, OpacityTable};
-use crate::ortho::{self, Background, OrthoError, OrthoUploaded};
+use crate::ortho::{self, Background, OrthoError, PlaneStamp};
 use crate::probe::ResolvedAdapter;
 use crate::progressive::{self, ProgressError, ProgressReport};
 use crate::shade::{ShadeWeights, spacing_mm_ok};
@@ -1121,6 +1121,12 @@ struct SlotState {
     interpolation: Interpolation,
     /// The stored texture is a host orthographic plane. A stack upload clears it.
     orthographic: bool,
+    /// The identity of the plane the stored texture holds, what
+    /// `show_ortho` uploaded beside the texture, D2's lead ruling after
+    /// slice D review pass 9. A stack upload clears it, a stack texture is
+    /// no plane, and a refused upload leaves the previous identity
+    /// standing, because this is written after the texture write.
+    held_plane: Option<PlaneStamp>,
     /// Whether the owned stored texture holds an upload. Registration and
     /// `rebind_stored` create the texture zero-initialised, so a stored row
     /// with no upload holds no plane yet, and the tick does not schedule it
@@ -1448,6 +1454,7 @@ impl Registry {
                     dpr: 1.0,
                     interpolation: Interpolation::Nearest,
                     orthographic: false,
+                    held_plane: None,
                     stored_uploaded: false,
                     surface_bound: false,
                     opacity: OpacityTable::preset(OpacityPreset::Flat),
@@ -3223,11 +3230,11 @@ impl RenderGraph {
         samples: &[f32],
     ) -> Result<(), UploadError> {
         // A non-orthographic stack upload carries no mask of its own. It
-        // binds the all-present one, so nothing it draws is refused. The
-        // stack upload reports no drawn plane, so the answer's extent is
-        // the plane report's business only for `show_ortho`, D2's lead
-        // ruling after slice D review pass 8.
-        self.upload_stored_present(ctx, adapter, id, width, height, samples, None)?;
+        // binds the all-present one, so nothing it draws is refused. A
+        // stack upload names no plane either, so it clears the slot's held
+        // plane identity: a stack texture is no plane, D2's lead ruling
+        // after slice D review pass 9.
+        self.upload_stored_present(ctx, adapter, id, width, height, samples, None, None)?;
         Ok(())
     }
 
@@ -3235,10 +3242,12 @@ impl RenderGraph {
     ///
     /// `Some(mask)` is one `u8` per texel, `255` present and `0` absent, and
     /// rides the same upload as the samples. `None` rewrites the all-present
-    /// mask only when the slot's mask is not already all-present. The answer
-    /// names the extent the upload stored, D2's lead ruling after slice D
-    /// review pass 8: the plane report is derived from it, so a skipped
-    /// `show_ortho` produces no answer a report could name.
+    /// mask only when the slot's mask is not already all-present. `token` is
+    /// the plane's identity, what `show_ortho` names and the slot stores
+    /// beside the texture through `apply_upload_decision`, D2's lead ruling
+    /// after slice D review pass 9. A stack upload passes `None` and clears
+    /// the identity, so the accessor never names a plane the texture does
+    /// not hold.
     // The shape is the upload path's own, with the mask the one addition, so
     // the width and the height stay the API rather than a bundle.
     #[allow(clippy::too_many_arguments)]
@@ -3251,7 +3260,8 @@ impl RenderGraph {
         height: u32,
         samples: &[f32],
         mask: Option<&[u8]>,
-    ) -> Result<OrthoUploaded, UploadError> {
+        token: Option<PlaneStamp>,
+    ) -> Result<(), UploadError> {
         let current = self.remembered(id)?;
         let format = self.remembered_format(id)?;
         let upload = Upload::from_extent(
@@ -3300,11 +3310,8 @@ impl RenderGraph {
             // again after its own upload returns.
             state.orthographic = false;
         }
-        self.apply_upload_decision(ctx, id, &decision)?;
-        Ok(OrthoUploaded {
-            width: upload.width(),
-            height: upload.height(),
-        })
+        self.apply_upload_decision(ctx, id, &decision, token)?;
+        Ok(())
     }
 
     /// Decide what an accepted upload writes and which flags it moves.
@@ -3380,12 +3387,15 @@ impl RenderGraph {
 
     /// Write the bytes a decision named and move the flags and uniforms it
     /// implies. Runs after the texture write, so a refusal above changed
-    /// nothing.
+    /// nothing. `token` is the plane's identity the upload stores beside the
+    /// texture, D2's lead ruling after slice D review pass 9, and `None`
+    /// clears it, a stack upload's own.
     fn apply_upload_decision(
         &mut self,
         ctx: &GpuContext,
         id: ViewportId,
         decision: &UploadContent<'_>,
+        token: Option<PlaneStamp>,
     ) -> Result<(), UploadError> {
         let index = usize::try_from(id.0).unwrap_or(usize::MAX);
         let voi = {
@@ -3442,6 +3452,10 @@ impl RenderGraph {
             }
         }
         if let Some(state) = self.registry.state_mut(id) {
+            // The identity lands here, after the texture write, so a
+            // refused upload above leaves the previous plane's identity
+            // standing, D2's pass 9 ruling.
+            state.held_plane = token;
             match decision {
                 UploadContent::Raw {
                     kind, flip_back, ..
@@ -4290,11 +4304,12 @@ impl RenderGraph {
     /// the absent texels are uploaded with the viewport route's placeholder
     /// value, see `ortho::absent_placeholder`, and a presence mask beside
     /// the texture, in the same upload, and the plane shader draws display
-    /// byte 0 there after the LUT. The answer names the extent the upload
-    /// stored, D2's lead ruling after slice D review pass 8: the caller's
-    /// draw report is derived from what the graph uploaded, not from the
-    /// request, so a skipped `show_ortho` with the tick kept writes no
-    /// report.
+    /// byte 0 there after the LUT. `stamp` is the plane's identity, stored
+    /// beside the texture on success, D2's lead ruling after slice D review
+    /// pass 9, so the draw report reads the graph's `held_plane` accessor
+    /// and never the request. A skipped `show_ortho` stores nothing and
+    /// leaves the previous identity standing, and `None` names no plane,
+    /// which the accessor answers as `None`.
     ///
     /// # Errors
     ///
@@ -4306,7 +4321,8 @@ impl RenderGraph {
         id: ViewportId,
         image: &OrthoImage,
         background: Background,
-    ) -> Result<OrthoUploaded, OrthoError> {
+        stamp: Option<PlaneStamp>,
+    ) -> Result<(), OrthoError> {
         if self.stack_interpolation(id) == Some(Interpolation::Linear) {
             return Err(OrthoError::SecondInterpolant);
         }
@@ -4322,7 +4338,7 @@ impl RenderGraph {
             .and_then(Option::as_ref)
             .map(|state| state.route)
             .unwrap_or(StoredRoute::PreApplied);
-        let uploaded = ortho::present_plane(tier, image, background, route, |samples, mask| {
+        ortho::present_plane(tier, image, background, route, |samples, mask| {
             self.upload_stored_present(
                 ctx,
                 adapter,
@@ -4331,12 +4347,27 @@ impl RenderGraph {
                 image.height,
                 samples,
                 Some(mask),
+                stamp,
             )
         })?;
         if let Some(state) = self.registry.state_mut(id) {
             state.orthographic = true;
         }
-        Ok(uploaded)
+        Ok(())
+    }
+
+    /// The identity of the plane the stored texture last uploaded, what
+    /// `show_ortho` stored beside it, D2's lead ruling after slice D review
+    /// pass 9. The draw report reads this back after the tick, so the report
+    /// names what the graph holds and never the request. `None` before the
+    /// first ortho upload, after a stack upload replaced the plane, and when
+    /// the upload's caller could not name the plane.
+    pub fn held_plane(&self, id: ViewportId) -> Option<PlaneStamp> {
+        self.registry
+            .states
+            .get(usize::try_from(id.0).unwrap_or(usize::MAX))
+            .and_then(Option::as_ref)
+            .and_then(|state| state.held_plane)
     }
 
     /// Upload one host slab and select its compiled blend.
