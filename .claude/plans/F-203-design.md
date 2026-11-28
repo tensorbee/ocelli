@@ -2081,3 +2081,10 @@ this story, and its rotation stays centred at the volume centre.
 - **S1.** The comments in `canvas_rejection.rs` and `lib.rs` say that the host pins the name map only, and that which variant each canvas-table site builds compiles for wasm32 alone and is watched by the browser rows.
 - **N1.** Enter commits the angle and returns focus to the cell, so the arrows step slices again.
 - **N2.** In an MPR cell, Backspace and Delete delete nothing the cell does not draw.
+
+## Lead rulings after slice D review pass 8
+
+- **D1, re-ruled.** The ruling after pass 7 combined with N2 made the angle row's unchanged checks unable to fail on an MPR cell. The row instead proves that each key reached the field and that no shortcut ran, by what each key does to the field and by the shortcut's own observable. Backspace and Delete edit the field's value and the N2 status line never appears. A leading `-` lands in the field, and no window message goes out. ArrowUp steps the field's value, and no plane message goes out before the commit. The unchanged checks that cannot fail on an MPR cell are removed, and the comments name only what each assertion watches.
+- **D2.** The draw report is derived from what the graph uploaded, not from the request. `show_ortho` returns the plane it uploaded, and the tick reports that value, so skipping `show_ortho` with the tick kept leaves no report, or a report naming the old plane, and the row goes red. The comments say exactly that.
+- **S1.** Every draw pushes a presented event. A draw with no matching record reports itself as unmatched, and the page's readout re-ask runs on that event too, so a draw path that forgets its record is reported, not silent.
+- **N1.** The row compares the reported angles as `f32`, with `Math.fround` on the message's angle.
