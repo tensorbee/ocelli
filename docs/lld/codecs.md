@@ -1,7 +1,7 @@
 # Codec registry
 
-**F-IDs that contributed:** F-023, F-024, F-025, F-026, F-027, F-028, F-030, F-X021, F-217, F-229, F-239, F-243, F-241, F-242, F-270
-**Last updated:** 2026-11-24
+**F-IDs that contributed:** F-023, F-024, F-025, F-026, F-027, F-028, F-030, F-X021, F-217, F-229, F-239, F-243, F-241, F-242, F-270, F-202
+**Last updated:** 2026-11-28
 
 `ocelli-codec` owns decoder capability, registration, and exact Transfer
 Syntax UID dispatch. Concrete adapters cover native Implicit and Explicit VR
@@ -888,9 +888,11 @@ module through the `decode-worker` features, so that module carries
 `jxl-oxide`, `ritk-codecs` and `alloc-stdlib`, each named in
 `scripts/decode_graph_check.py`'s pinned package set. The render module and
 `ocelli-native` still do not reach `ocelli-codec`. `alloc-stdlib` ships no
-licence file and has no pinned text in `ci/notices/sources.toml`, and the
-licence closure does not yet include the decode module, which F-202 owns in
-S49.
+licence file, so `ci/notices/sources.toml` pins one for it from its
+repository, and the licence closure covers the decode module beside the
+render module and the native tree: `scripts/licence_check.py` walks the
+decode tree at the feature set `wasm-decode` builds with and ships its
+packages in the same document.
 
 ## Known does not mean available
 
@@ -1133,6 +1135,14 @@ The registry is used by decode workers. HLD section 24 says those workers never
 touch the GPU, so rendering tiers A, B, and C do not select different registry
 behavior. `ocelli-codec` imports neither `wgpu` nor `wasm-bindgen`, and it uses
 no unsafe code.
+
+The browser's decode route reaches the registry from the folder viewer's
+decode worker. F-202's `StagedDecode` in `crates/ocelli-wasm/src/remote.rs`,
+compiled into the decode module by the `decode-worker` feature, stages the
+transferred body, runs the bounded parse once at stage time and decodes each
+requested frame through the same registry the native preview uses, so a
+transfer syntax the decode module's graph does not carry is refused with the
+route's own `unsupported-syntax` code.
 
 JPEG 2000, JPEG-LS, HTJ2K and JPEG XL are registered, the last with `.111`
 left known and unavailable. The sections above are their contracts. A known

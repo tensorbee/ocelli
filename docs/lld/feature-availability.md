@@ -1,7 +1,7 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288
-**Last updated:** 2026-11-24
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202
+**Last updated:** 2026-11-28
 
 The contract every tier-gated feature declares, and the distinction between a
 working primary path, a declared fallback and an unavailable feature. This is
@@ -197,8 +197,11 @@ The F-245 DICOMweb source path declares the same answer in every tier. QIDO
 search, the WADO-RS instance fetch, bounded Part 10 UID reading and staging
 run identically on the native parser in tier A, tier B and tier C, because the
 path adds no pixel, geometry or render arithmetic and resolves no adapter.
-Remote display is integrated through F-202's remote route in all three
-tiers, and its acceptance is carried with F-202 to S49. The existing local
+Remote display is delivered through F-202's remote route in all three tiers:
+Display draws the fetched instance through the browser decode and render
+workers, the decode side stages and parses the body and rasterizes on the CPU,
+and the route opens no device and resolves no adapter, so the drawn answer is
+the same one whatever tier the host resolves. The existing local
 render path is unchanged, so its tier rows are whatever they were before this
 story. No GPU fallback is introduced and no claim is made about unrunnable
 hardware. The viewer's configured `connect-src` is an origin policy question,

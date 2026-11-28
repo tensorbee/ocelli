@@ -35,9 +35,18 @@
  * cases and is not part of the unmodified positive, which serves the real
  * dist bytes unchanged.
  *
+ * The decode-in-worker case is F-202's AC10 evidence: its own minimal page,
+ * the probe-owned worker script probe-decode-worker.mjs, and the built core
+ * leaf module and decode module served under /lib/. The page response
+ * carries the policy without 'wasm-unsafe-eval' and the worker response with
+ * it, and the worker reports the drawn sample count and the record's parse
+ * count.
+ *
  * Build first:
  *
  *     bin/ocelli.sh wasm
+ *     bin/ocelli.sh wasm-decode
+ *     npm run build -w @ocelli/core
  *     npm run build -w @ocelli/example-viewer
  *
  * Run:
@@ -61,9 +70,27 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..");
 const DIST = join(ROOT, "examples", "viewer-react", "dist");
 const PKG = join(ROOT, "crates", "ocelli-wasm", "pkg");
+const PKG_DECODE = join(ROOT, "crates", "ocelli-wasm", "pkg-decode");
+const CORE_DIST = join(ROOT, "packages", "core", "dist");
+const DECODE_WORKER = join(HERE, "probe-decode-worker.mjs");
 const PAGE = "http://ocelli.test";
 const DICOMWEB = "http://dicomweb.test";
 const INSTANCE = join(ROOT, "corpus", "data", "syntax", "rle_lossless.dcm");
+
+/**
+ * F-202 AC10. The decode case's own minimal page. It carries no script, so
+ * the page policy has nothing to refuse, and the worker is constructed from
+ * the probe's evaluate. The page response carries the probe's policy without
+ * 'wasm-unsafe-eval', the worker response with it.
+ */
+const DECODE_PAGE = [
+  "<!doctype html>",
+  '<html lang="en">',
+  "<head><meta charset=\"utf-8\">",
+  "<title>ocelli csp probe, decode case</title></head>",
+  "<body></body>",
+  "</html>",
+].join("\n");
 
 let policyHeader;
 try {
@@ -309,6 +336,34 @@ for (const probeMethod of Object.getOwnPropertyNames(console)) {
 }
 `;
 
+/**
+ * Serve the decode case's two leaf-module prefixes from the built outputs.
+ * `/lib/ocelli-core/<name>` reads `packages/core/dist/<name>` and
+ * `/lib/ocelli-wasm-decode/<name>` reads `crates/ocelli-wasm/pkg-decode/<name>`.
+ * A flat file name only, so a relative import cannot climb out of the build
+ * directory, and null for anything else, which `respond` answers with a 404.
+ */
+function decodeBuildResponse(pathname) {
+  for (const [prefix, root] of [
+    ["/lib/ocelli-core/", CORE_DIST],
+    ["/lib/ocelli-wasm-decode/", PKG_DECODE],
+  ]) {
+    if (!pathname.startsWith(prefix)) {
+      continue;
+    }
+    const name = pathname.slice(prefix.length);
+    if (name.length === 0 || name.includes("/") || name.includes("..")) {
+      return { status: 403, contentType: "text/plain", body: "csp-probe: outside the build directory" };
+    }
+    const file = join(root, name);
+    if (!existsSync(file)) {
+      return null;
+    }
+    return { status: 200, contentType: contentType(name), body: readFileSync(file) };
+  }
+  return null;
+}
+
 function respond(url) {
   const parsed = new globalThis.URL(url);
   if (parsed.origin === DICOMWEB) {
@@ -320,6 +375,23 @@ function respond(url) {
     }
     if (parsed.pathname === "/__probe/blob-script.js") {
       return { status: 200, contentType: "text/javascript", body: BLOB_SCRIPT };
+    }
+    if (parsed.pathname === "/probe-decode.html") {
+      return { status: 200, contentType: "text/html", body: DECODE_PAGE };
+    }
+    if (parsed.pathname === "/probe-decode-worker.mjs") {
+      return {
+        status: 200,
+        contentType: "text/javascript",
+        body: readFileSync(DECODE_WORKER),
+      };
+    }
+    // The decode case's leaf modules, served from the built outputs the way
+    // the folder viewer serves /lib/. A name that leaves the flat build
+    // directory is refused rather than read.
+    const served = decodeBuildResponse(parsed.pathname);
+    if (served !== null) {
+      return served;
     }
   }
   const local = fileUnderRoot(url);
@@ -1083,6 +1155,121 @@ try {
           "core ready, the page document alone went without 'wasm-unsafe-eval' and the worker compiled anyway",
       };
     });
+
+    // F-202 AC10. The decode case: one frame decoded in the probe's own
+    // worker, under the probe's own worker response policy with
+    // 'wasm-unsafe-eval', while the page response carries the same policy
+    // without it. The case measures the policy's compile-and-run claim, not
+    // the demo's page, and the demo's own worker still decodes nothing.
+    if (existsSync(DECODE_WORKER) && existsSync(join(PKG_DECODE, "ocelli_wasm_bg.wasm"))
+      && existsSync(join(CORE_DIST, "bulk.js"))) {
+      await runCase(browser, "decode-in-worker", async (page, messages, routed) => {
+        const headerFor = (url) => {
+          const path = new globalThis.URL(url).pathname;
+          // The page alone goes without 'wasm-unsafe-eval'. The worker
+          // script's own response carries the full policy, and so does every
+          // leaf module the worker imports, because the compile happens in
+          // the worker.
+          return path === "/probe-decode.html" ? WITHOUT_WASM_EVAL : STRICT;
+        };
+        await prepare(page, headerFor, routed);
+        await page.goto(`${PAGE}/probe-decode.html`, { waitUntil: "load" });
+        const result = await page.evaluate(async () => {
+          const worker = new globalThis.Worker("/probe-decode-worker.mjs", { type: "module" });
+          return await new Promise((resolve, reject) => {
+            const timer = globalThis.setTimeout(
+              () => reject(new Error("the probe worker reported nothing in 30 s")),
+              30000,
+            );
+            worker.onmessage = (event) => {
+              globalThis.clearTimeout(timer);
+              resolve(event.data);
+            };
+            worker.onerror = (event) => {
+              globalThis.clearTimeout(timer);
+              reject(new Error(`worker error: ${event.message ?? "unknown"}`));
+            };
+          });
+        });
+        assert.equal(
+          result.ok,
+          true,
+          `the worker decoded its synthetic instance: ${JSON.stringify(result)}`,
+        );
+        assert.equal(
+          result.samples,
+          4,
+          `the decode of the 1 by 1 monochrome instance draws 4 sample bytes, one f32 modality sample: ${JSON.stringify(result)}`,
+        );
+        assert.equal(
+          result.parseCount,
+          1,
+          "the facts record's parse count reads 1, the bounded parse ran once at stage time",
+        );
+        assert.deepEqual(
+          result.violations,
+          [],
+          "no securitypolicyviolation fires in the probe worker under its own response policy",
+        );
+        const pageViolations = await page.evaluate(() => window.__violations ?? []);
+        assert.deepEqual(
+          pageViolations,
+          [],
+          "no securitypolicyviolation fires in the page, which only constructs the worker",
+        );
+        const byPath = (pathname) =>
+          routed.filter((entry) => new globalThis.URL(entry.url).pathname === pathname);
+        assert.equal(byPath("/probe-decode.html").length, 1, "the case's page was served once");
+        assert.equal(
+          byPath("/probe-decode.html")[0].csp,
+          WITHOUT_WASM_EVAL,
+          "the page response carried the policy without 'wasm-unsafe-eval'",
+        );
+        assert.equal(
+          byPath("/probe-decode-worker.mjs").length,
+          1,
+          "the probe worker script was served once",
+        );
+        assert.equal(
+          byPath("/probe-decode-worker.mjs")[0].csp,
+          STRICT,
+          "the worker response carried the policy with 'wasm-unsafe-eval'",
+        );
+        const module = routed.filter((entry) => /\/lib\/ocelli-wasm-decode\/.*\.wasm$/.test(new globalThis.URL(entry.url).pathname));
+        assert.equal(module.length, 1, "the decode module was fetched exactly once");
+        assert.equal(
+          module[0].csp,
+          STRICT,
+          "the decode module's response carried 'wasm-unsafe-eval' too, the worker response is what governs the compile",
+        );
+        assert.deepEqual(
+          routed.filter((entry) => new globalThis.URL(entry.url).pathname.startsWith("/lib/ocelli-wasm/")),
+          [],
+          "the render module was never fetched, the case decodes in the worker with the decode module alone",
+        );
+        const outside = routed.filter((entry) => {
+          const path = new globalThis.URL(entry.url).pathname;
+          return !(path === "/probe-decode.html"
+            || path === "/probe-decode-worker.mjs"
+            || path.startsWith("/lib/ocelli-core/")
+            || path.startsWith("/lib/ocelli-wasm-decode/"));
+        });
+        assert.deepEqual(
+          outside,
+          [],
+          "every request stayed inside the case's page, worker and leaf-module routes",
+        );
+        return {
+          detail: `samples ${result.samples} (one f32 modality sample), parse_count ${result.parseCount}, page without 'wasm-unsafe-eval', worker and module with it, ${routed.length} requests, no render module, no violation`,
+        };
+      });
+    } else {
+      report(
+        "decode-in-worker",
+        "NOT RUN",
+        `probe-decode-worker.mjs, packages/core/dist/bulk.js or crates/ocelli-wasm/pkg-decode is absent. Build the core and the decode module: npm run build -w @ocelli/core, then bin/ocelli.sh wasm-decode.`,
+      );
+    }
 
     await runCase(browser, "blob-control", async (page) => {
       const refused = await (async () => {

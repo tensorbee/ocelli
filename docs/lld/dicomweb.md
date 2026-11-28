@@ -1,7 +1,7 @@
 # DICOMweb
 
-**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249
-**Last updated:** 2026-11-23
+**F-IDs that contributed:** F-021, F-101, F-198, F-230, F-224, F-245, F-249, F-202
+**Last updated:** 2026-11-28
 
 The DICOMweb path has two explicit owners. `@ocelli/core` owns HTTP fetch,
 authentication injection, status handling, content negotiation, and
@@ -204,8 +204,14 @@ frozen and carries the nested `Readonly` `InstanceIdentity`, `rawBodySha256`,
 deep-compares every field against the caller's expected receipt and returns
 the owned body once, and stale, missing or already taken state returns null.
 A new intent or a cancel releases the staged body only. The fetch path itself
-still runs no decode or render, and F-202's Display, still in progress, then
-draws the staged body in the active cell through the browser workers.
+still runs no decode or render. F-202's Display then draws the staged body in
+the active cell through the browser decode and render workers: the page takes
+the body once, transfers it to the decode worker, and `stage_body` there runs
+the bounded parse once and keeps the parsed attributes, so a re-display of
+the same instance needs a genuine refetch and the panel says so. The worker
+route refuses the body with named codes, the expected triple mismatch before
+decode and the transfer syntax and the declared window shape before any
+window is resolved, and a refused body draws nothing new.
 
 F-249 gives the Headers sheet the staged instance's rows. At stage time
 `StagedDecode::stage_body` in `crates/ocelli-wasm/src/remote.rs` copies the

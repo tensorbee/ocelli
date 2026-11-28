@@ -1,7 +1,7 @@
 # TypeScript packaging
 
-**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266
-**Last updated:** 2026-11-10
+**F-IDs that contributed:** F-003, F-004, F-005, F-021, F-X017, F-035, F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-198, F-217, F-218, F-221, F-228, F-230, F-236, F-237, F-266, F-202
+**Last updated:** 2026-11-28
 
 What `@ocelli/core`, `@ocelli/wasm` and `@ocelli/react` publish, and what proves it.
 
@@ -190,6 +190,12 @@ worker transfer, and the view exists only for that copy.
 `writeFrame`'s order, which is `alloc`, then a view, then one `set`, then the
 ticketed sink's commit. The validated target fields travel beside the
 handoff, so the sink picks the export exactly as it does for `writeFrame`.
+F-202's decode worker reuses the same copy-out for the remote route: it
+copies the decoded samples and the 76-byte facts record out of the decode
+module's linear memory with `exportDecodedFrame` and transfers each fresh
+buffer to the render worker over the page-created `MessageChannel`, so a
+frame crosses workers as an owned buffer and the record travels as a plain
+object beside it, and nothing is posted back to the page.
 `commit_cached_frame` takes a target carrying `stackIndex`, `stackEpoch` and
 `content`, `commit_selected_frame` takes the two stack keys without
 `content`, and `commit_frame` takes the generation otherwise. A stale index
@@ -429,12 +435,14 @@ dependency graph of `crates/ocelli-wasm` through `cargo tree` with `-e
 normal --all-features`, and it must not name `ocelli-codec`, by any
 spelling of the edge (a rename, a dotted key, a subtable) and through no
 intermediate crate. A dev-dependency on the codec links nothing into the
-module and stays green. An optional edge that a feature enables, as
-`decode-worker` would, goes red. That graph check is the decode gap: the
-wasm module decodes nothing today, so the probe measures the worker and
-wasm path with a stored sample. When the codec joins the module's normal
-dependencies, the test fails until the probe is extended to decode one
-frame in the worker under the policy. The second guard scans every shipped
+module and stays green. An optional edge that a feature enables goes red
+unless it is the one deliberate union: F-202's `decode-worker` shares
+`video-worker`'s codec edge, the combined walk the test compares against the
+every-feature walk, while the standalone render walk stays codec-free and the
+standalone decode walk enables the image registry. The probe is extended to
+match: its decode-in-worker case decodes one synthetic frame in the probe's
+own worker under the policy, and the test pins the case's routes, its policy
+split and a demo worker that still decodes nothing. The second guard scans every shipped
 source directory found under `packages/*/src` and the example's `src` for
 `createObjectURL`, `blob:`, `data:`, `eval(` and `new Function(`, so
 nothing Ocelli ships needs a weaker policy to run.
@@ -452,8 +460,13 @@ package through Playwright routes on the invented origins
 `http://ocelli.test` and `http://dicomweb.test`, so they bind no
 port, and they measure the strict header, each directive's minimality, the
 worker-src fallback, where the worker's policy comes from, the blob control
-and its positive half, the dcmjs document paths and a cross-origin DICOMweb
-instance from `corpus/data/syntax`. The pure parts run in `npm run test`
+and its positive half, the dcmjs document paths, a cross-origin DICOMweb
+instance from `corpus/data/syntax`, and F-202's decode-in-worker case: the
+case's own minimal page, the probe-owned worker script
+`probe-decode-worker.mjs`, and the built core leaf module and decode module
+served under `/lib/`, with the page response carrying the policy without
+`'wasm-unsafe-eval'`, the worker response with it, and the worker reporting
+the drawn sample count and the record's parse count. The pure parts run in `npm run test`
 under the `packages` gate. No gate was added.
 
 The `@ocelli/core` tarball carries no wasm module. The module ships as
@@ -469,7 +482,19 @@ carry their own `Content-Security-Policy` header. Inline script and style text,
 including the import map, is hashed with SHA-256 and RFC 4648 base64.
 The policy permits same-origin script, style, image and connection resources,
 and `data:` images for the favicon. The source pages contain no inline handler
-or style attribute. The policy permits no eval, blob worker or wasm compilation.
-The process decodes frames.
+or style attribute. The policy permits no eval, blob worker or wasm
+compilation, because the page compiles nothing: local folder images decode in
+the native process. The two worker script responses, `/render-worker.js` and
+`/decode-worker.js`, carry their own `Content-Security-Policy` from
+`csp::worker_policy`, the embedding policy's directives without the
+`worker-src` pin, so worker construction falls back to `script-src`, and
+whose `'wasm-unsafe-eval'` in `script-src` lets the
+workers compile the modules they load while the page keeps none. F-202's
+remote route decodes the staged DICOMweb body in the decode worker through
+the landed `holdSessionBytes` and hands each decoded frame to the render
+worker over the page-created `MessageChannel`, with the samples and the
+record copied out through `exportDecodedFrame`, the same copy-out the
+section 24 handoff already uses, so no `ArrayBuffer` travels from either
+worker back to the page.
 `examples/folder-viewer/csp-probe.mjs` independently checks hashes, blocked
 tampering, compressed-frame pixels, the region window and SR save/load.
