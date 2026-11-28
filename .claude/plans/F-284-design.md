@@ -1343,3 +1343,11 @@ geometry disagree the drawn geometry wins.
   the image while the curve between them may leave it.
 - **S2, the retired hand-off.** A guard no path reaches is removed with its
   comment, as `saveMarks`' was, rather than kept beside a retired row.
+
+## Lead rulings after slice B review pass 4
+
+- **D1.** `docs/lld/public-api.md` describes the current `sculptPush`, its required side and extent, `sculptExternal` and `SculptExtent`, the clamp-then-space order and the refusal of a non-finite or crossed extent, with F-284 in its F-IDs line and its Last updated bumped.
+- **D2.** A sculpt drag holds the view, as a move drag does. The wheel's `held` and the Ctrl+wheel zoom guard include `sculpt`, so the extent captured at the press stays the image's extent for the whole drag. A browser row zooms and pans mid-drag and asserts the view did not change and no point leaves the image.
+- **S1.** `sculptPush`'s side and extent are required. The containment fallback is removed, and the existing rows pass the side `sculptExternal` gives for their press.
+- **S2.** The notch guard's comment says the bound is measured on the named drag, with the measured dip, not derived from the rule.
+- **N1.** The check pump's reliance on a null entry arriving only with a left generation is stated where it is relied on. **N2.** The clamp's comment says the edge holds to the float rounding of the client round trip.
