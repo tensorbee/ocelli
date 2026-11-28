@@ -67,7 +67,9 @@
 
 import { fileURLToPath } from "node:url";
 
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Buffer } from "node:buffer";
 import { createServer } from "node:net";
 
@@ -780,6 +782,175 @@ export async function observeKinds(page, seen) {
   seen.push("kinds round tripped " + drawn.length + " marks over " + entries + " entries");
 }
 
+/** One grey 64 by 64 OT instance with isotropic 0.5 mm Pixel Spacing, whole
+ * and synthetic, for the ETDRS row. The grid needs Pixel Spacing with the
+ * row and the column spacing equal, PS3.3 2026d C.7.6.2, and the synthetic
+ * study's 0.7\0.5 is anisotropic, so this row carries its own calibrated
+ * fixture. */
+function isotropicImage(uid, study, series) {
+  const sop = "1.2.840.10008.5.1.4.1.1.7";
+  const meta = Buffer.concat([
+    longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", text(sop, true)),
+    shortEl(2, 3, "UI", text(uid, true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.1", true)),
+    shortEl(2, 0x12, "UI", text("2.25.284", true))
+  ]);
+  const groupLength = Buffer.alloc(4); groupLength.writeUInt32LE(meta.length);
+  const pixels = Buffer.alloc(64 * 64 * 2);
+  for (let y = 0; y < 64; y++) for (let x = 0; x < 64; x++) {
+    pixels.writeUInt16LE(128, (y * 64 + x) * 2);
+  }
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
+    shortEl(8, 0x16, "UI", text(sop, true)), shortEl(8, 0x18, "UI", text(uid, true)),
+    shortEl(8, 0x60, "CS", text("OT")),
+    shortEl(0x20, 0xd, "UI", text(study, true)), shortEl(0x20, 0xe, "UI", text(series, true)),
+    shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
+    shortEl(0x28, 0x10, "US", u16(64)), shortEl(0x28, 0x11, "US", u16(64)),
+    shortEl(0x28, 0x30, "DS", text("0.5\\0.5")),
+    shortEl(0x28, 0x100, "US", u16(16)), shortEl(0x28, 0x101, "US", u16(16)),
+    shortEl(0x28, 0x102, "US", u16(15)), shortEl(0x28, 0x103, "US", u16(0)),
+    shortEl(0x28, 0x1050, "DS", text("127.5")), shortEl(0x28, 0x1051, "DS", text("255")),
+    shortEl(0x28, 0x1056, "CS", text("LINEAR_EXACT")), longEl(0x7fe0, 0x10, "OW", pixels)
+  ]);
+}
+
+// F-284 review pass 1, D1. The ETDRS placement carries the row spacing it
+// read into the note, so the record builder accepts the image's record and
+// the history continues on that image: a grid and a rectangle drawn after a
+// length hold two entries, and one Ctrl+Z removes the rectangle while the
+// grid stays with its rings, PS3.16 TID 1410's row spacing item through
+// packages/core/src/marks.ts' ring constants.
+export async function observeEtdrsHistory(page, seen) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f284-"));
+  try {
+    writeFileSync(join(folder, "isotropic.dcm"), isotropicImage("2.25.2841", "2.25.2840", "2.25.2842"));
+    await page.locator("#folder").setInputFiles(folder);
+    await page.waitForFunction(
+      (want) => (document.getElementById("status").textContent || "").startsWith(want),
+      "1 series.",
+    );
+    await page.waitForFunction(() => {
+      const vp = activeViewport();
+      return Boolean(vp && vp.imageWidth && vp.scale);
+    });
+    await page.locator("#tool-length").click();
+    await drag(page, [10, 10], [10, 24]);
+    await settled(page);
+    const depthAfterLength = await depth(page);
+    if (depthAfterLength !== 1) throw new Error("the length did not commit: depth " + depthAfterLength);
+    await page.locator("#tool-etdrs").click();
+    await click(page, [32, 32]);
+    await settled(page);
+    const grids = await page.evaluate(() => {
+      const found = [];
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") {
+        found.push({
+          rowSpacing: note.rowSpacing || null,
+          rings: (note.marks || []).map((ring) => ring.map((point) => ({ x: point.x, y: point.y })))
+        });
+      }
+      return found;
+    });
+    if (grids.length !== 1) throw new Error("the ETDRS grid did not place: " + grids.length + " grids");
+    if (grids[0].rowSpacing !== 0.5) throw new Error("the grid's row spacing read " + grids[0].rowSpacing + ", not 0.5");
+    const depthAfterGrid = await depth(page);
+    if (depthAfterGrid !== 2) throw new Error("the grid did not commit: depth " + depthAfterGrid);
+    await page.locator("#tool-rect").click();
+    await drag(page, [40, 10], [50, 16]);
+    await settled(page);
+    const depthAfterRect = await depth(page);
+    if (depthAfterRect !== 3) throw new Error("the rectangle did not commit: depth " + depthAfterRect);
+    await undoKey(page);
+    await settled(page);
+    const after = await page.evaluate(() => {
+      const found = { etdrsRings: [], rect: 0, length: 0, undo: annState.undo.length };
+      for (const [, list] of notes) for (const note of list) {
+        if (note.type === "etdrs") found.etdrsRings.push((note.marks || []).map((ring) => ring.map((point) => ({ x: point.x, y: point.y }))));
+        else if (note.type === "rect") found.rect += 1;
+        else if (note.type === "length") found.length += 1;
+      }
+      return found;
+    });
+    if (after.undo !== 2) throw new Error("one undo left " + after.undo + " entries, not 2");
+    if (after.length !== 1) throw new Error("the length did not survive the undo");
+    if (after.rect !== 0) throw new Error("the rectangle survived the undo");
+    if (after.etdrsRings.length !== 1) throw new Error("the grid did not stay through the undo");
+    if (JSON.stringify(after.etdrsRings[0]) !== JSON.stringify(grids[0].rings)) throw new Error("the rebuilt grid lost its rings");
+    seen.push("etdrs history kept the grid through one undo at row spacing " + grids[0].rowSpacing);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+// F-284 review pass 1, D2. The save's refresh keeps every kind the store
+// holds, so a kind the save does not write, named to the user in the
+// status line, survives the rebuild that a later commit on another image
+// runs. The angle is not saved, OQ1, and the save says so by name.
+export async function observeUnsavedKind(page, seen) {
+  await openSynthetic(page);
+  await page.locator("#tool-angle").click();
+  await drag(page, [60, 20], [70, 20]);
+  await click(page, [70, 30]);
+  await settled(page);
+  await page.locator("#tool-length").click();
+  await drag(page, [10, 40], [10, 55]);
+  await settled(page);
+  const before = await page.evaluate(() => {
+    const found = { angle: null, count: 0 };
+    for (const [, list] of notes) for (const note of list) {
+      found.count += 1;
+      if (note.type === "angle") found.angle = note.points.map((point) => ({ x: point.x, y: point.y }));
+    }
+    return found;
+  });
+  if (!before.angle || before.count !== 2) throw new Error("the angle and the length did not draw: " + JSON.stringify(before));
+  await page.locator("#save-marks").click();
+  await page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || ""));
+  const saved = await page.evaluate(() => document.getElementById("status").textContent);
+  if (!saved.includes("1 angle mark was not saved")) throw new Error("the save did not name the unsaved angle: " + JSON.stringify(saved));
+  // The probe on the next slice commits there and rebuilds every image's
+  // notes from the store, which is where the unsaved kind used to drop.
+  await page.keyboard.press("ArrowDown");
+  await page.waitForFunction(() => Boolean(activeViewport() && activeViewport().viewIndex === 1));
+  await page.locator("#tool-probe").click();
+  await click(page, [20, 60]);
+  await settled(page);
+  const after = await page.evaluate(() => {
+    let count = 0;
+    let angle = null;
+    for (const [, list] of notes) for (const note of list) {
+      count += 1;
+      if (note.type === "angle") angle = note.points.map((point) => ({ x: point.x, y: point.y }));
+    }
+    return { count, angle };
+  });
+  if (after.count !== 3) throw new Error("the rebuild left " + after.count + " marks, not the angle, the length and the probe");
+  if (JSON.stringify(after.angle) !== JSON.stringify(before.angle)) throw new Error("the unsaved angle did not survive the save and the rebuild: " + JSON.stringify(after.angle));
+  seen.push("unsaved angle survived a save and a rebuild at " + JSON.stringify(after.angle));
+}
+
+// F-284 review pass 1, D5. Before any folder opens neither module has
+// loaded, so the build is not known to be absent: both buttons sit
+// disabled on the empty stack, and Ctrl+Z says nothing false. AC8's named
+// sentence is for a build the page cannot load, which the absent build row
+// drives after a folder opened.
+export async function observeBeforeOpen(page, seen) {
+  const disabled = await page.evaluate(() => ({
+    undo: document.getElementById("undo-button").disabled,
+    redo: document.getElementById("redo-button").disabled
+  }));
+  if (!disabled.undo) throw new Error("the undo button sat enabled before any folder opened");
+  if (!disabled.redo) throw new Error("the redo button sat enabled before any folder opened");
+  const before = await page.evaluate(() => document.getElementById("status").textContent || "");
+  await undoKey(page);
+  await page.waitForTimeout(300);
+  const after = await page.evaluate(() => document.getElementById("status").textContent || "");
+  if (after !== before) throw new Error("Ctrl+Z before any folder opened said " + JSON.stringify(after) + ", not " + JSON.stringify(before));
+  seen.push("empty page history disabled and silent");
+}
+
 // AC8. The named unavailable sentences without the library build.
 export async function observeAbsentBuild(url, chromium, seen) {
   const browser = await chromium.launch({ headless: true });
@@ -904,6 +1075,9 @@ async function problemsOf(seen) {
   if (!seen.some((line) => line.startsWith("undo walk"))) problems.push("the undo row did not run");
   if (!seen.some((line) => line.startsWith("cap held"))) problems.push("the cap row did not run");
   if (!seen.some((line) => line.startsWith("kinds round tripped"))) problems.push("the kinds row did not run");
+  if (!seen.some((line) => line.startsWith("etdrs history kept"))) problems.push("the etdrs history row did not run");
+  if (!seen.some((line) => line.startsWith("unsaved angle survived"))) problems.push("the unsaved kind row did not run");
+  if (!seen.some((line) => line.startsWith("empty page history"))) problems.push("the before-open row did not run");
   if (!seen.some((line) => line.startsWith("absent build"))) problems.push("the absent build row did not run");
   if (!seen.some((line) => line.startsWith("remote refusals"))) problems.push("the remote row did not run");
   return problems;
@@ -924,6 +1098,7 @@ async function main() {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     page.setDefaultTimeout(30000);
     await page.goto(server.url);
+    await observeBeforeOpen(page, seen);
     await openSynthetic(page);
     const served = await page.evaluate(async () => (await window.fetch("/lib/ocelli-core/index.js")).ok);
     if (!served) throw new Error("the library build was absent for the main flow");
@@ -936,6 +1111,8 @@ async function main() {
     await observeUndoRedo(page, seen);
     await observeCap(page, seen);
     await observeKinds(page, seen);
+    await observeEtdrsHistory(page, seen);
+    await observeUnsavedKind(page, seen);
     await browser.close();
     await observeAbsentBuild(server.url, chromium, seen);
     await observeRemote(chromium, binary, seen);
@@ -945,7 +1122,7 @@ async function main() {
       failed = true;
     } else {
       for (const line of seen) console.log(line);
-      console.log("the eraser, the sculptor, the undo and redo controls, the cap, the kind round trip, the absent build and the remote refusals all behave as the plan states, and the drawn grey bytes are unchanged");
+      console.log("the eraser, the sculptor, the undo and redo controls, the cap, the kind round trip, the etdrs history, the absent build and the remote refusals all behave as the plan states, and the drawn grey bytes are unchanged");
     }
   } catch (error) {
     console.error(error);

@@ -190,9 +190,24 @@ export function marksProblems(seen) {
   }
   if (!seen.pendingSaves || seen.pendingSaves.length !== 2) problems.push("pending saves were not observed");
   else for (const result of seen.pendingSaves) {
-    const wanted = result.switchFolder ? 1 : 2;
-    if (result.switchFolder && (result.afterPending.documents !== 0 || result.afterPending.changed === 0 || result.pendingFiles !== 0)) problems.push(`stale Save changed the next folder: ${JSON.stringify(result)}`);
-    if (result.files !== 1 || result.groupCounts[0]?.count !== wanted || Math.abs(result.groupCounts[0]?.firstColumn - (result.switchFolder ? 60 : 10)) > 1e-3) problems.push(`pending save mixed state: ${JSON.stringify(result)}`);
+    // D4. The held write is the pending save, visible while the user keeps
+    // editing. The released write carries the marks at save time only, the
+    // next folder's save writes its own document, and the abandoned
+    // folder's save leaves no half state in the folder that replaced it.
+    const saved = result.groupCounts[0];
+    const second = result.groupCounts[1];
+    if (result.switchFolder) {
+      if (result.afterPending.documents !== 0 || result.afterPending.changed === 0) problems.push(`stale Save changed the next folder: ${JSON.stringify(result)}`);
+      if (result.pendingFiles !== 1) problems.push(`the pending save was not visible while the next folder was edited: ${JSON.stringify(result)}`);
+      if (result.files !== 2) problems.push(`the pending save wrote ${result.files} documents, not 2: ${JSON.stringify(result)}`);
+      if (!saved || saved.count !== 1 || Math.abs(saved.firstColumn - 10) > 1e-3) problems.push(`the released write mixed later state in: ${JSON.stringify(result)}`);
+      if (!second || second.count !== 1 || Math.abs(second.firstColumn - 60) > 1e-3) problems.push(`the next folder's save mixed state: ${JSON.stringify(result)}`);
+    } else {
+      if (result.pendingFiles !== 1) problems.push(`the pending save was not visible while the next mark was drawn: ${JSON.stringify(result)}`);
+      if (result.files !== 1) problems.push(`the pending save wrote ${result.files} documents, not 1: ${JSON.stringify(result)}`);
+      if (!saved || saved.count !== 1 || Math.abs(saved.firstColumn - 10) > 1e-3) problems.push(`the released write mixed the later mark in: ${JSON.stringify(result)}`);
+      if (result.afterPending.documents !== 1 || result.afterPending.changed === 0) problems.push(`the save did not keep the later mark as changed: ${JSON.stringify(result)}`);
+    }
   }
   const pass9 = seen.pass9;
   if (!pass9) {
@@ -356,6 +371,23 @@ function countMarks(page) {
 async function statusStarting(page, words) {
   await page.waitForFunction((text) => (document.getElementById("status").textContent || "").includes(text), words);
   return page.evaluate(() => document.getElementById("status").textContent);
+}
+
+/**
+ * F-284 review pass 1, D4. Bound a wait for a request or a page state, so a
+ * premise the flow broke is a red row named by `name` in seconds and never
+ * a hang. The losing promise's rejection is drained, because a race leaves
+ * it unobserved and Node treats an unhandled rejection as a crash.
+ */
+async function bounded(name, promise, ms = 15000) {
+  let timer;
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(name)), ms); });
+  promise.catch(() => {});
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Review pass 3, D3, through the page. */
@@ -833,7 +865,18 @@ export async function observeKept(url, chromium, scratch) {
   }
 }
 
-/** A lazy library import must not mix a save with another folder or stale edits. */
+/**
+ * A save must not mix state with another folder or later edits.
+ *
+ * F-284 review pass 1, D4. The page loads the marks module at folder open
+ * now, so a save makes no import request to hold. The observation holds the
+ * save's own write instead: the document download the button handler
+ * starts. The held write is the pending save, visible while the user keeps
+ * editing, and it never mixes state: the write that lands after the next
+ * mark carries the marks at save time only, the next folder's save writes
+ * its own document, and an abandoned folder's completed save leaves no half
+ * state in the folder that replaced it.
+ */
 export async function observePendingSaves(url, chromium, scratch) {
   const browser = await chromium.launch({ headless: true });
   const results = [];
@@ -842,18 +885,21 @@ export async function observePendingSaves(url, chromium, scratch) {
       const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, acceptDownloads: true });
       page.setDefaultTimeout(30000);
       const paths = [];
-      let downloaded;
-      const downloadSeen = new Promise((resolve) => { downloaded = resolve; });
-      page.on("download", (download) => { downloaded(); paths.push(download.saveAs(join(scratch, (switchFolder ? "folder-" : "same-") + download.suggestedFilename())).then(() => join(scratch, (switchFolder ? "folder-" : "same-") + download.suggestedFilename()))); });
+      let held = null;
+      let holding = true;
+      let index = 0;
+      let downloadsSeen = 0;
+      page.on("download", (download) => {
+        downloadsSeen += 1;
+        const path = join(scratch, (switchFolder ? "folder-" : "same-") + index++ + "-" + download.suggestedFilename());
+        // The first write is held, not saved to disk, until the row releases it.
+        if (holding) { held = { download, path }; return; }
+        paths.push(download.saveAs(path).then(() => path));
+      });
       await page.goto(url);
       await openSynthetic(page);
       await page.locator("#tool-rect").click();
       await drag(page, [10, 10], [20, 20]);
-      let release;
-      let arrived;
-      const held = new Promise((resolve) => { release = resolve; });
-      const waiting = new Promise((resolve) => { arrived = resolve; });
-      await page.route("**/mark-documents.mjs", async (route) => { arrived(); await held; await route.continue(); });
       // Observe the actual button handler's promise without changing its state.
       await page.evaluate(() => {
         const original = window.saveMarks;
@@ -863,22 +909,36 @@ export async function observePendingSaves(url, chromium, scratch) {
           window.pendingSaveProbe = original(...args);
         });
       });
+      const write = bounded("the save's document download never started", page.waitForEvent("download"), 10000);
       await page.locator("#save-marks").click();
-      await waiting;
-      if (!await page.evaluate(() => window.pendingSaveProbe instanceof Promise)) throw new Error("the Save button promise was not observed");
+      await write;
+      if (!held) throw new Error("the save's write was not held");
+      await bounded("the Save button promise never resolved", page.evaluate(() => window.pendingSaveProbe));
+      await bounded("the save never said what it wrote", page.waitForFunction(
+        () => (document.getElementById("status").textContent || "").startsWith("Saved 1 mark and 0 key images in 1 file."),
+      ));
       if (switchFolder) await openSynthetic(page);
       await page.locator("#tool-rect").click();
       await drag(page, [60, 60], [70, 70]);
-      release();
-      await page.evaluate(() => window.pendingSaveProbe);
+      // Release the held write: the pending save lands while the user has
+      // already drawn the next mark. It must carry the marks at save time.
+      const released = held;
+      holding = false;
+      paths.push(released.download.saveAs(released.path).then(() => released.path));
       const afterPending = await page.evaluate("({ documents: sessionDocuments.size, changed: changedStudies.size })");
-      const pendingFiles = paths.length;
+      const pendingFiles = downloadsSeen;
       if (switchFolder) {
+        const second = bounded("the second save's document download never started", page.waitForEvent("download"), 10000);
         await page.locator("#save-marks").click();
-        await page.evaluate(() => window.pendingSaveProbe);
+        await second;
+        await bounded("the second save's button promise never resolved", page.evaluate(() => window.pendingSaveProbe));
+        let stopping = false;
+        await bounded("the second save's write never arrived", (async () => {
+          while (downloadsSeen < 2 && !stopping) await page.waitForTimeout(50);
+        })(), 10000);
+        stopping = true;
       }
-      await downloadSeen;
-      const files = await Promise.all(paths);
+      const files = await bounded("the save's documents were never written to disk", Promise.all(paths));
       const groupCounts = await page.evaluate(async (all) => {
         const module = await import("/mark-documents.mjs");
         return all.map((bytes) => {

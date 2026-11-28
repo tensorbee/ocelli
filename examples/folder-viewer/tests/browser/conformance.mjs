@@ -238,6 +238,23 @@ async function openPage(browser, url, folder, setup) {
 }
 
 /**
+ * F-284 review pass 1, D4. Bound a wait for a request or a page state, so a
+ * premise the flow broke is a red row named by `name` in seconds and never
+ * a hang. The losing promise's rejection is drained, because a race leaves
+ * it unobserved and Node treats an unhandled rejection as a crash.
+ */
+async function bounded(name, promise, ms = 15000) {
+  let timer;
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(name)), ms); });
+  promise.catch(() => {});
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Reports asked for. A report is one id-form request, followed by one
  * body-form request only when the id form answered 410. Any other body-form
  * request is a problem, because every file of the open has an id.
@@ -477,63 +494,54 @@ export async function observeChecks(url, chromium, folder) {
     if (fresh.length !== 1) problems.push(`held: ${fresh.length} reports were asked for the second open, not 1, ${JSON.stringify(state.asked)}`);
     await holding.close();
 
-    // aborted. Pass 2 D1. The first open's check is busy inside the held
-    // lazy import. Opening Headers asks the displayed file by id, which
-    // answers 410 and reposts the file, and that repost is held. A second
-    // folder then opens with the repost and the import both still out, so
-    // its due report finds the loop busy and no timer re-arms. Releasing
-    // the repost leaves the old open, so the old check must end in
-    // AbortError and still hand the loop to the second folder's due report.
+    // aborted. F-284 review pass 1, D4. The library import is held at
+    // folder open now, so the observation holds it there, where the new
+    // flow actually makes it, and an abandoned open still leaves no half
+    // state. The first open waits for the held import. A second folder is
+    // chosen while the first is still out, so the first open is abandoned
+    // on the same import, and releasing it lets only the second open
+    // proceed: one read, one paint wave, one report for it, and the check
+    // loop idle afterwards.
     let releaseImport = () => {};
     const importHeld = new Promise((resolve) => { releaseImport = resolve; });
-    let releasePost = () => {};
-    const postHeld = new Promise((resolve) => { releasePost = resolve; });
     let importing = false;
-    let holdPost = false;
-    let reposting = false;
-    const aborted = await openPage(browser, url, series, async (target) => {
-      await target.route("**/lib/ocelli-core/index.js", async (route) => {
-        importing = true;
-        await importHeld;
-        await route.continue();
-      });
-      await target.route("**/file", async (route) => {
-        if (holdPost) {
-          reposting = true;
-          await postHeld;
-        }
-        await route.continue();
-      });
+    const aborted = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    aborted.setDefaultTimeout(20000);
+    await aborted.addInitScript(instrument);
+    await aborted.route("**/lib/ocelli-core/index.js", async (route) => {
+      importing = true;
+      await importHeld;
+      await route.continue();
     });
     try {
-      for (let index = 0; index < 500 && !importing; index += 1) await aborted.waitForTimeout(20);
-      if (!importing) problems.push("aborted: the check never reached the held lazy import");
-      if (!(await aborted.evaluate(() => checks.busy))) problems.push("aborted: the check is not busy on the held import");
-      holdPost = true;
-      await aborted.locator("#headers").click();
-      for (let index = 0; index < 100 && !reposting; index += 1) await aborted.waitForTimeout(20);
-      if (!reposting) problems.push("aborted: the headers retry never reposted the file");
-      holdPost = false;
-      await aborted.locator("#close-headers").click();
-      const reopenedAt = await aborted.evaluate(() => performance.now());
+      await aborted.goto(url);
       await aborted.locator("#folder").setInputFiles(series);
-      await aborted.waitForFunction((at) => window.__checks.paints.some((paint) => paint > at), reopenedAt);
-      releasePost();
-      // The new folder must already be due while the old check is busy.
-      // Waiting for that state keeps a slow timer from masking the defect.
-      await aborted.waitForFunction(() => filePostsOpen === 0 && checks.busy && checks.due !== null && checks.due === checks.shown);
+      for (let index = 0; index < 500 && !importing; index += 1) await aborted.waitForTimeout(20);
+      if (!importing) problems.push("aborted: the open never reached the held library import");
+      // The abandoned open: the second choice supersedes the first while
+      // both wait for the same held import.
+      await aborted.locator("#folder").setInputFiles(series);
       releaseImport();
+      await bounded("aborted: the surviving open never read 1 series", aborted.waitForFunction(
+        () => (document.getElementById("status").textContent || "").startsWith("1 series."),
+      ));
+      await bounded("aborted: the surviving open never painted", aborted.waitForFunction(() => {
+        const node = document.querySelector('.cell[data-cell="0"] canvas.view');
+        return node && node.width === 32 && window.__checks.paints.length > 0;
+      }));
+      await bounded("aborted: the surviving open's report was never asked for", aborted.waitForFunction(() => window.__checks.asked.length > 0));
       await aborted.waitForFunction(() => !document.getElementById("headers-badge").hidden, null, { timeout: 6000 }).catch(() => {});
       const state = await seen(aborted);
-      const fresh = state.asked.filter((entry) => entry.at > reopenedAt && entry.form === "id");
-      if (state.badge !== "4") problems.push(`aborted: the badge reads ${state.badge} after a stale abort, not 4, ${JSON.stringify(state.asked)}`);
-      if (fresh.length !== 1) problems.push(`aborted: ${fresh.length} reports were asked for the second open, not 1, ${JSON.stringify(state.asked)}`);
+      if (state.badge !== "4") problems.push(`aborted: the badge reads ${state.badge} after an abandoned open, not 4, ${JSON.stringify(state.asked)}`);
+      // One report for the surviving open: one id-form ask, whose 410 the
+      // page answers with the body form, the drawn file's usual pattern.
+      const asked = reportCount(state.asked, problems, "aborted");
+      if (asked !== 1) problems.push(`aborted: ${asked} reports were asked for the surviving open, not 1, ${JSON.stringify(state.asked)}`);
       const left = await aborted.evaluate(() => ({ due: checks.due ? checks.due.name : null, busy: checks.busy, kept: checks.reports.size }));
-      if (left.due !== null) problems.push(`aborted: the second open's due is ${left.due}, not null`);
-      if (left.busy) problems.push("aborted: the check is still busy after the stale abort");
-      if (left.kept !== 1) problems.push(`aborted: ${left.kept} reports were kept for the second open, not 1`);
+      if (left.due !== null) problems.push(`aborted: the surviving open's due is ${left.due}, not null`);
+      if (left.busy) problems.push("aborted: the check is still busy after the abandoned open");
+      if (left.kept !== 1) problems.push(`aborted: ${left.kept} reports were kept for the surviving open, not 1`);
     } finally {
-      releasePost();
       releaseImport();
       await aborted.close();
     }

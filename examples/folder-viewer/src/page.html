@@ -1725,6 +1725,12 @@ let windowNotice = "";
 // The built `@ocelli/core`, imported once through the import map when the
 // region window is first used. `null` when the build is not served.
 let libraryLoad = null;
+// F-284 review pass 1, D5. Whether each module's load has settled. Until
+// both have, the build is not known to be absent, so a history press says
+// nothing and the buttons sit disabled: the named unavailable sentence is
+// for a build the page cannot load, not for one it has not asked for yet.
+let librarySettled = false;
+let marksSettled = false;
 let tipTimer = 0;
 let thumbGeneration = 0;
 
@@ -8849,6 +8855,7 @@ function loadLibrary() {
   if (!libraryLoad) {
     libraryLoad = import("@ocelli/core").then((core) => (core && typeof core.windowRegion === "function" ? core : null), () => null);
     libraryLoad.then((core) => {
+      librarySettled = true;
       if (!core) libraryMissing();
       else coreModule = core;
     });
@@ -9651,6 +9658,11 @@ async function placeEtdrs(vp, point) {
     type: "etdrs",
     points: [{ x: point.x, y: point.y }],
     color: currentColor,
+    // F-284 review pass 1, D1. The placement's row spacing rides the note,
+    // PS3.16 TID 1410's row spacing item through the record builder's
+    // refusal of a grid without one, so the image's record is accepted and
+    // the history continues on this image.
+    rowSpacing: row,
     marks: built.marks.map((mark) => mark.points.map((item) => ({ x: item.x, y: item.y }))),
     laterality
   }, noteKey(displayedImage(vp)));
@@ -10579,6 +10591,16 @@ function historyReady() {
   return Boolean(buildsReady() && annState);
 }
 
+/**
+ * F-284 review pass 1, D5. Neither module has settled yet, so the build is
+ * not known to be absent: a press says nothing, because the named
+ * unavailable sentence would be false about a build the page has not asked
+ * for. Both modules settle at the first folder open, which awaits them.
+ */
+function buildPending() {
+  return !(librarySettled && marksSettled);
+}
+
 /** The image whose note key is `key`, through the page's own index. */
 function imageForKey(key) {
   if (!key) return null;
@@ -10640,6 +10662,10 @@ function noteFromGroup(group) {
       status.textContent = "The ETDRS grid needs a centre on the image.";
       return null;
     }
+    // F-284 review pass 1, D1. The rebuilt note keeps the record's row
+    // spacing, so the next commit on this image is accepted again and the
+    // history continues past the rebuild.
+    note.rowSpacing = mark.rowSpacing;
     note.marks = built.marks.map((one) => one.points.map((item) => ({ x: item.x, y: item.y })));
     note.laterality = etdrsLaterality();
   }
@@ -10779,7 +10805,7 @@ function applyHistory(next) {
 /** Undo one history entry, the named unavailable sentence when the build is absent. */
 function undoAnnotations() {
   if (!buildsReady()) {
-    status.textContent = UNDO_LIBRARY_MISSING;
+    if (!buildPending()) status.textContent = UNDO_LIBRARY_MISSING;
     return;
   }
   if (!annState || remoteOwns(activeViewport())) return;
@@ -10789,7 +10815,7 @@ function undoAnnotations() {
 /** Redo one undone entry, the named unavailable sentence when the build is absent. */
 function redoAnnotations() {
   if (!buildsReady()) {
-    status.textContent = REDO_LIBRARY_MISSING;
+    if (!buildPending()) status.textContent = REDO_LIBRARY_MISSING;
     return;
   }
   if (!annState || remoteOwns(activeViewport())) return;
@@ -10805,8 +10831,19 @@ function syncHistoryButtons() {
   const undoButton = document.getElementById("undo-button");
   const redoButton = document.getElementById("redo-button");
   if (!undoButton || !redoButton) return;
-  undoButton.disabled = buildsReady() && (!annState || annState.undo.length === 0);
-  redoButton.disabled = buildsReady() && (!annState || annState.redo.length === 0);
+  if (!annState) {
+    // F-284 review pass 1, D5. Before the modules settle the stack is empty
+    // and the build is not known to be absent, so both buttons sit
+    // disabled. Once both have settled without a build, a click stays
+    // possible, so the control can report its named unavailable sentence,
+    // AC8.
+    const absent = !buildPending() && !buildsReady();
+    undoButton.disabled = !absent;
+    redoButton.disabled = !absent;
+    return;
+  }
+  undoButton.disabled = annState.undo.length === 0;
+  redoButton.disabled = annState.redo.length === 0;
 }
 
 function addNote(note, key, image) {
@@ -11767,10 +11804,14 @@ function loadMarksModule() {
   if (!marksModuleLoad) {
     marksModuleLoad = import("/mark-documents.mjs").then(
       (module) => {
+        marksSettled = true;
         if (module && typeof module.buildDocuments === "function") marksModule = module;
         return marksModule;
       },
-      () => null
+      () => {
+        marksSettled = true;
+        return null;
+      }
     );
   }
   return marksModuleLoad;
@@ -11929,8 +11970,11 @@ async function saveMarks() {
     if (!report) continue;
     const marks = [];
     for (const note of list) {
-      if (!module.SAVED_KINDS.includes(note.type)) continue;
-      note.report = report.reference.sopInstance;
+      // Review pass 1, D2. The refresh rebuilds the record from every kind
+      // the store holds, so a kind the save does not write survives the
+      // next rebuild. Only the saved kinds take the saved report, because
+      // nothing was written for the others.
+      if (module.SAVED_KINDS.includes(note.type)) note.report = report.reference.sopInstance;
       marks.push(note);
     }
     if (!marks.length) continue;
@@ -11998,18 +12042,19 @@ async function readDocuments(files, generation, before) {
   const byKey = new Map(images.map((image) => [noteKey(image), image]));
   // A later report replaces its predecessor's loaded marks before the
   // tracking-identifier deduplication. Unrelated drawings have no report.
-  // The images this filter emptied are the batch put's removals, so no
-  // empty record is ever put.
+  // Every image this filter changed, emptied or partly emptied, is the
+  // batch put's touched set, so no replaced group stays in the store for
+  // the next rebuild to resurrect, and no empty record is ever put.
   const replaced = new Set(sessionReplaced);
   for (const document of documents) {
     if (document.kind === "sr") for (const uid of document.predecessors) replaced.add(uid);
   }
-  const emptied = [];
+  const filtered = [];
   for (const [key, list] of notes) {
     const kept = list.filter((note) => !note.report || !replaced.has(note.report));
     for (const note of list) if (!kept.includes(note)) cancelVideoMeasurement(note);
     if (list.some((note) => note.id === selected && !kept.includes(note))) selected = null;
-    if (!kept.length && list.length) emptied.push(key);
+    if (kept.length !== list.length) filtered.push(key);
     notes.set(key, kept);
   }
   const shown = new Set();
@@ -12050,7 +12095,7 @@ async function readDocuments(files, generation, before) {
   // filter emptied, committed together through the batch put. The rebuild
   // re-measures the placed marks through the existing `remeasure`.
   if (historyReady()) {
-    const touched = new Set(emptied);
+    const touched = new Set(filtered);
     for (const { key } of placed.marks) touched.add(key);
     const puts = [];
     const removedIds = [];
@@ -14938,9 +14983,10 @@ function copyZoom(source) {
   }
 }
 
-// The history buttons start enabled, so a click before both modules resolve
-// can report the named unavailable sentence, and sit disabled on an empty
-// stack once the store exists.
+// The history buttons sit disabled until a folder opens: before the two
+// modules settle the stack is empty and the build is not known to be
+// absent, so a press says nothing false, and once the store exists a
+// disabled button means its own stack is empty.
 syncHistoryButtons();
 </script>
 </body>

@@ -1952,6 +1952,7 @@ describe("F284 the page's annotation record", () => {
     // validation. The whole record tree is one CONTAINER root holding one
     // group per mark, TID 1410's Measurement Group as the root's child.
     const withUids = markToRecord(mark("length", [{ x: 1, y: 2 }, { x: 3, y: 4 }]), ct);
+    if (!withUids) throw new Error("expected a record tree");
     expect(contentTree(withUids)).not.toBeNull();
     const rootChild = withUids.children[0];
     if (!rootChild) throw new Error("expected a group under the root");
@@ -1965,6 +1966,7 @@ describe("F284 the page's annotation record", () => {
       mark("length", [{ x: 1, y: 2 }, { x: 3, y: 4 }]),
       image("", { sopClass: "" }),
     );
+    if (!withoutUids) throw new Error("expected a record tree");
     expect(contentTree(withoutUids)).not.toBeNull();
     const bareChild = withoutUids.children[0];
     if (!bareChild) throw new Error("expected a group under the root");
@@ -1980,7 +1982,44 @@ describe("F284 the page's annotation record", () => {
     const group = markToRecordGroup(mark("probe", [{ x: 1, y: 2 }]));
     if (!group) throw new Error("expected a record group");
     const stripped = { ...group, valueType: "TEXT" as const, text: "x" };
-    expect(recordGroupToMark(stripped).reason).toBeTruthy();
+    const read = recordGroupToMark(stripped);
+    if (!("reason" in read)) throw new Error("expected a refusal");
+    expect(read.reason).toBeTruthy();
+  });
+
+  it("carries_the_saved_report_on_a_spline_and_a_livewire", () => {
+    // F-284 review pass 1, D3. The REPORT item is the saved document's
+    // SOP Instance UID, PS3.16 TID 1410 Type Extensible for the private
+    // 99OCELLI item beside the template rows. Spline and livewire return
+    // from their own branches, so the round trip keeps the report the
+    // same way a contour's does, and Load marks' replacement filter
+    // recognises the mark after a rebuild.
+    const spline = mark("spline", [{ x: 1.1, y: 2.2 }, { x: 3.3, y: 4.4 }, { x: 5.5, y: 6.6 }], { splineType: "cardinal:0.7", report: "2.25.700" });
+    const splineGroup = markToRecordGroup(spline);
+    if (!splineGroup) throw new Error("expected a record group");
+    expect(splineGroup.children.find((child) =>
+      child.valueType === "UIDREF" && child.concept.value === "REPORT",
+    )).toMatchObject({ valueType: "UIDREF", uid: "2.25.700" });
+    const splineBack = recordGroupToMark(splineGroup);
+    if (!("mark" in splineBack)) throw new Error("expected a mark");
+    expect(splineBack.mark.report).toBe("2.25.700");
+    expect(splineBack.mark.splineType).toBe("cardinal:0.7");
+    const livewire = mark("livewire", [{ x: 1, y: 1 }, { x: 4, y: 5 }], { report: "2.25.701" });
+    const livewireGroup = markToRecordGroup(livewire);
+    if (!livewireGroup) throw new Error("expected a record group");
+    expect(livewireGroup.children.find((child) =>
+      child.valueType === "UIDREF" && child.concept.value === "REPORT",
+    )).toMatchObject({ valueType: "UIDREF", uid: "2.25.701" });
+    const livewireBack = recordGroupToMark(livewireGroup);
+    if (!("mark" in livewireBack)) throw new Error("expected a mark");
+    expect(livewireBack.mark.report).toBe("2.25.701");
+    // A mark with no saved report carries no REPORT item, either kind.
+    const bareSpline = markToRecordGroup(mark("spline", [{ x: 1, y: 2 }, { x: 3, y: 4 }, { x: 5, y: 6 }]));
+    if (!bareSpline) throw new Error("expected a record group");
+    expect(bareSpline.children.find((child) => child.concept.value === "REPORT")).toBeUndefined();
+    const bareLivewire = markToRecordGroup(mark("livewire", [{ x: 1, y: 2 }, { x: 3, y: 4 }]));
+    if (!bareLivewire) throw new Error("expected a record group");
+    expect(bareLivewire.children.find((child) => child.concept.value === "REPORT")).toBeUndefined();
   });
 });
 

@@ -747,9 +747,7 @@ export function markToRecordGroup(mark) {
         children.push({ relationship: "CONTAINS", valueType: "NUM", concept: SPLINE_SCALE, number: scale, unit: "1", children: [] });
       }
     }
-    return { relationship: "CONTAINS", valueType: "CONTAINER", concept: GROUP, children };
-  }
-  if (mark.type === "livewire") {
+  } else if (mark.type === "livewire") {
     if (points.length < 2) return null;
     children.push(graphic("POLYLINE", points));
     // A moved livewire is no longer the searched path its anchors
@@ -760,9 +758,7 @@ export function markToRecordGroup(mark) {
       if (!anchors.every((point) => point && Number.isFinite(point.x) && Number.isFinite(point.y))) return null;
       children.push({ relationship: "CONTAINS", valueType: "SCOORD", concept: LIVEWIRE_ANCHORS, graphic: "POLYLINE", points: anchors.map((point) => [point.x, point.y]), children: [] });
     }
-    return { relationship: "CONTAINS", valueType: "CONTAINER", concept: GROUP, children };
-  }
-  if (mark.type === "etdrs") {
+  } else if (mark.type === "etdrs") {
     // The grid's rings are the constants 0.5, 1.5 and 3 mm at
     // packages/core/src/marks.ts, so the record holds the centre and the
     // row spacing the placement read, and the rebuild recomputes the
@@ -773,34 +769,34 @@ export function markToRecordGroup(mark) {
     if (!Number.isFinite(mark.rowSpacing) || mark.rowSpacing <= 0) return null;
     children.push(graphic("POINT", points));
     children.push({ relationship: "CONTAINS", valueType: "NUM", concept: ETDRS_ROW_SPACING, number: mark.rowSpacing, unit: "mm", children: [] });
-    return { relationship: "CONTAINS", valueType: "CONTAINER", concept: GROUP, children };
-  }
-  // The drawn geometry as the group's own region, in drawn order. The
-  // bidirectional holds its two axes as two polylines, long then short.
-  if (mark.type === "probe" || mark.type === "text") {
-    if (points.length !== 1) return null;
-    children.push(graphic("POINT", points));
-  } else if (mark.type === "bidirectional") {
-    if (points.length !== 4) return null;
-    children.push(graphic("POLYLINE", [points[0], points[1]]));
-    children.push(graphic("POLYLINE", [points[2], points[3]]));
-  } else if (mark.type === "angle") {
-    if (points.length !== 3) return null;
-    children.push(graphic("POLYLINE", points));
-  } else if (mark.type === "cobb") {
-    if (points.length !== 4) return null;
-    children.push(graphic("POLYLINE", points));
-  } else if (mark.type === "contour") {
-    if (points.length < 3) return null;
-    children.push(graphic("POLYLINE", points));
-  } else if (
-    mark.type === "rect" || mark.type === "ellipse" || mark.type === "circle"
-    || mark.type === "length" || mark.type === "arrow" || mark.type === "height"
-  ) {
-    if (points.length !== 2) return null;
-    children.push(graphic("POLYLINE", points));
   } else {
-    return null;
+    // The drawn geometry as the group's own region, in drawn order. The
+    // bidirectional holds its two axes as two polylines, long then short.
+    if (mark.type === "probe" || mark.type === "text") {
+      if (points.length !== 1) return null;
+      children.push(graphic("POINT", points));
+    } else if (mark.type === "bidirectional") {
+      if (points.length !== 4) return null;
+      children.push(graphic("POLYLINE", [points[0], points[1]]));
+      children.push(graphic("POLYLINE", [points[2], points[3]]));
+    } else if (mark.type === "angle") {
+      if (points.length !== 3) return null;
+      children.push(graphic("POLYLINE", points));
+    } else if (mark.type === "cobb") {
+      if (points.length !== 4) return null;
+      children.push(graphic("POLYLINE", points));
+    } else if (mark.type === "contour") {
+      if (points.length < 3) return null;
+      children.push(graphic("POLYLINE", points));
+    } else if (
+      mark.type === "rect" || mark.type === "ellipse" || mark.type === "circle"
+      || mark.type === "length" || mark.type === "arrow" || mark.type === "height"
+    ) {
+      if (points.length !== 2) return null;
+      children.push(graphic("POLYLINE", points));
+    } else {
+      return null;
+    }
   }
   if (typeof mark.report === "string" && mark.report.length > 0) {
     // The saved document's SOP Instance UID, written by Save marks'
