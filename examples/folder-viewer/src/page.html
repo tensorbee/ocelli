@@ -9165,6 +9165,13 @@ function onPointerDown(event) {
     return;
   }
   if (viewportAt(event.clientX, event.clientY) !== vp) return;
+  // A held sculpt owns the pointer, the lead ruling after review pass 7:
+  // while one is held, onPointerDown refuses every further press, before
+  // the eraser, the sculptor and the generic drag, so no second pointer
+  // starts a pan, zoom, window or any other drag under it, whatever its
+  // button or modifier, the view cannot move and no push commits a point
+  // outside the picture.
+  if (sculpt) return;
   if (!remoteLocalAction(vp)) return;
   if (!displayedImage(vp) || vp.tileMode) {
     if (vp.tileMode) pointReadout(event);

@@ -34,9 +34,10 @@
 //             push after Save marks re-measures only the pushed mark, and
 //             a press outside the picture is judged from the press point.
 //             A second pointer pressing the other cell mid-drag, and a
-//             second press on the drag's own cell, change nothing, and a
-//             capture lost without a pointerup ends the drag, commits its
-//             push and hands the keys back.
+//             second press on the drag's own cell, with or without
+//             Control held or button 2, change nothing, and a capture
+//             lost without a pointerup ends the drag, commits its push
+//             and hands the keys back.
 //   undo      AC3 and AC7. Draw a length, draw a rectangle, move the
 //             length's handle, erase the rectangle: Ctrl+Z twice restores
 //             the rectangle and the unmoved handle, Ctrl+Shift+Z once
@@ -1167,6 +1168,61 @@ export async function observeSculptor(page, seen) {
   } : null));
   if (JSON.stringify(holdSculptAtAgain) !== JSON.stringify(holdSculptBefore)) {
     throw new Error("a second pointer's press on the drag's own cell replaced the held sculpt drag: " + JSON.stringify(holdSculptAtAgain) + " after " + JSON.stringify(holdSculptBefore));
+  }
+  // The lead ruling after review pass 7, D1: while a sculpt is held,
+  // onPointerDown refuses every further press, so a second pointer's
+  // press on the drag's own cell with Control held, or with button 2,
+  // starts no pan, zoom or window drag, the view does not move and no
+  // pushed point leaves the picture. Control turns a left press into the
+  // pan mode and button 2 takes the profile's right mode, so either one
+  // would build a generic drag under the held sculpt if the guard were
+  // missing. Columns (0028,0011) and Rows (0028,0010) of PS3.3 C.7.6.3
+  // fix the picture the push is clamped to.
+  const [holdCtrlX, holdCtrlY] = await client(page, 127.5, 64);
+  const holdViewAtCtrl = await readView();
+  await page.evaluate(([x, y]) => {
+    try {
+      document.querySelector('.cell[data-cell="' + activeCell + '"]').dispatchEvent(new window.PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, pointerId: 9, pointerType: "touch", isPrimary: false,
+        button: 0, buttons: 1, ctrlKey: true, clientX: x, clientY: y
+      }));
+    } catch {
+      // A press that started a drag would take the capture of a pointer
+      // the page has never seen and throw here. The state read after
+      // this one catches the drag either way.
+    }
+  }, [holdCtrlX, holdCtrlY]);
+  if (await page.evaluate(() => drag !== null)) {
+    throw new Error("a second pointer's Control press on the drag's own cell started a drag under the held sculpt");
+  }
+  await page.evaluate(([x, y]) => {
+    try {
+      document.querySelector('.cell[data-cell="' + activeCell + '"]').dispatchEvent(new window.PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, pointerId: 10, pointerType: "mouse", isPrimary: false,
+        button: 2, buttons: 2, clientX: x, clientY: y
+      }));
+    } catch {
+      // As above, the state read after this one catches the drag either way.
+    }
+  }, [holdCtrlX, holdCtrlY]);
+  if (await page.evaluate(() => drag !== null)) {
+    throw new Error("a second pointer's button 2 press on the drag's own cell started a drag under the held sculpt");
+  }
+  const holdSculptAtButtons = await page.evaluate(() => (sculpt ? {
+    pointer: sculpt.pointer, cell: sculpt.cell, key: sculpt.key, tracking: sculpt.tracking
+  } : null));
+  if (JSON.stringify(holdSculptAtButtons) !== JSON.stringify(holdSculptBefore)) {
+    throw new Error("a second pointer's Control or button 2 press on the drag's own cell changed the held sculpt drag: " + JSON.stringify(holdSculptAtButtons) + " after " + JSON.stringify(holdSculptBefore));
+  }
+  const holdViewAtButtons = await readView();
+  if (JSON.stringify(holdViewAtButtons) !== JSON.stringify(holdViewAtCtrl)) {
+    throw new Error("a second pointer's Control or button 2 press on the drag's own cell moved the view: before " + JSON.stringify(holdViewAtCtrl) + ", after " + JSON.stringify(holdViewAtButtons));
+  }
+  const holdRingAtButtons = (await notesOf(page, "contour")).at(-1);
+  for (const point of holdRingAtButtons.points) {
+    if (point.x < 0 || point.x > 128 || point.y < 0 || point.y > 96) {
+      throw new Error("a press under the held sculpt left a point outside the picture: " + JSON.stringify(point));
+    }
   }
   // The wheel's held set includes the sculpt drag, the pass 5 S1 ruling:
   // a wheel over the other cell mid-drag neither makes that cell active
