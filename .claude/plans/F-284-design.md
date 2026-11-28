@@ -1364,3 +1364,7 @@ geometry disagree the drawn geometry wins.
 - **D1.** A held sculpt owns the pointer. `activateUnder` refuses to change the active cell while a sculpt is held, as it does for a drag, a move and a grip, and `sculptBegin` refuses while a sculpt is held, so a second pointer neither moves the active cell nor replaces the drag. A browser row presses a second pointer on the other cell mid-sculpt and asserts the active cell, the held drag and the first mark's history entry are unchanged.
 - **S1.** A sculpt ends on `lostpointercapture` and on `pointercancel` as on `pointerup`, committing what was pushed with its one history entry, so the keyboard is never left held. A row releases capture without a pointerup and asserts the drag ended and a key acts again.
 - **N1.** The hold row's comment says the key guard covers a held sculpt.
+
+## Lead ruling after slice B review pass 7
+
+- **D1.** `onPointerDown` refuses every press while a sculpt is held, near its top, so no second pointer starts a pan, zoom, window or any other drag under the held sculpt, whatever its button or modifier. A hold row presses a second pointer on the sculpt's own cell with Ctrl held and with button 2 and asserts that no drag starts, the view is unchanged and no point leaves the image.
