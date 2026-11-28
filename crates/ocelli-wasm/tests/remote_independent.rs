@@ -2252,12 +2252,13 @@ fn independent_rescale_slope_reaches_the_modality_samples() {
 }
 
 /// AC3's declared Rust half, slice V4. `stage_body`'s identity triple check
-/// refuses a wrong expected instance UID before any decode, PS3.3 C.11 and
-/// PS3.5 7.5's identity of an instance response. The body is a valid bounded
-/// Part 10 RLE Lossless instance whose codestream cannot decode: its one
-/// fragment declares 7 RLE segments where this 1 by 2 8-bit grey frame
-/// declares 1, PS3.5 G.5's one-to-fifteen segment rule, so an
-/// implementation that decoded first would answer `decode`, never
+/// refuses a wrong expected instance UID before any decode, the identity
+/// rules `ocelli-dicom`'s triple check cites, PS3.5 6.2 and 9.1. The body
+/// is a valid bounded Part 10 RLE Lossless instance whose codestream cannot
+/// decode: its one fragment is 28 bytes, shorter than the 64-byte RLE
+/// header PS3.5 G.5 defines, so the header read refuses it before any
+/// segment count is read, and an implementation that decoded first would
+/// answer `decode`, never
 /// `wrong-uid`. The positive control stages the same body under the correct
 /// identity and then fails the frame decode with `decode`, which proves the
 /// refusal the row names is the identity check's and not the codestream's.
@@ -2291,7 +2292,7 @@ fn stage_body_refuses_a_wrong_expected_uid_before_any_decode() {
                 .decode_staged(0, STUDY, SERIES, INSTANCE)
                 .map_err(|error| error.code()),
             Err("decode"),
-            "the fragment's segment count is what refuses the frame decode"
+            "the fragment shorter than the RLE header is what refuses the frame decode"
         );
     }
     // The row: the expected instance UID in the stage arguments alone is a
@@ -2317,9 +2318,8 @@ fn stage_body_refuses_a_wrong_expected_uid_before_any_decode() {
 
 /// A 1 by 2 8-bit MONOCHROME2 Part 10 file under RLE Lossless, PS3.5 Annex
 /// A's 1.2.840.10008.1.2.5, whose codestream cannot decode: the one
-/// fragment's first word declares 7 RLE segments, PS3.5 G.5's
-/// one-to-fifteen rule and the one segment a single-sample grey frame
-/// declares. The bounded parse and the stage's registry lookup both accept
+/// fragment is 28 bytes, shorter than PS3.5 G.5's 64-byte RLE header, so
+/// the header read refuses it. The bounded parse and the stage's registry lookup both accept
 /// the file, so only the frame decode reads the codestream.
 fn broken_rle_instance() -> Vec<u8> {
     let meta = [
@@ -2344,8 +2344,8 @@ fn broken_rle_instance() -> Vec<u8> {
     file.extend(meta);
     // The encapsulated Pixel Data element, PS3.5 A.4 and 7.5: OB with an
     // undefined length, an empty Basic Offset Table item, one fragment and
-    // the sequence end. The fragment declares 7 segments and carries no
-    // valid RLE stream behind them.
+    // the sequence end. The fragment is 28 bytes, shorter than the 64-byte
+    // RLE header, so the header read refuses it.
     let mut fragment = Vec::new();
     fragment.extend(7_u32.to_le_bytes());
     fragment.extend([0; 24]);
@@ -2492,9 +2492,9 @@ fn independent_monochrome1_record_carries_the_inversion() {
 /// under its own name `attribute` (C.11.2.1.2, where the multi-valued
 /// pair is read by position), and 4 bytes of Pixel Data against the
 /// declared frame of 4 pixels at 16 allocated bits, 8 bytes by hand
-/// arithmetic 4 * 2 = 8, so the native
-/// frame index refuses the value under its own name `decode` (PS3.5
-/// 8.1.1, the Value is shorter than the declared frame; PS3.3 C.7.6.3).
+/// arithmetic 4 * 2 = 8, so the native frame index refuses the value
+/// under its own name `decode` (PS3.5 8.1.1, the Value is shorter than
+/// the declared frame; PS3.3 C.7.6.3).
 /// A route that resolved the window first would answer `attribute` and a
 /// route that decoded first would answer `decode`, so the `voi-lut`
 /// answer pins the sequence refusal ahead of both. The staging defers
@@ -2568,9 +2568,9 @@ fn a_voi_lut_sequence_refuses_by_name_before_any_window_is_resolved() {
 /// its own name `attribute` (C.11.2.1.2, where the multi-valued pair is
 /// read by position), and 4 bytes of Pixel Data against the declared frame
 /// of 4 pixels at 16 allocated bits, 8 bytes by hand arithmetic 4 * 2 = 8,
-/// so the native frame index
-/// refuses the value under its own name `decode` (PS3.5 8.1.1, the Value
-/// is shorter than the declared frame; PS3.3 C.7.6.3). A route that
+/// so the native frame index refuses the value under its own name
+/// `decode` (PS3.5 8.1.1, the Value is shorter than the declared frame;
+/// PS3.3 C.7.6.3). A route that
 /// resolved the window first would answer `attribute` and a route that
 /// decoded first would answer `decode`, so the `modality-lut` answer
 /// pins the sequence refusal ahead of both.

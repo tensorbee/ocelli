@@ -58,16 +58,15 @@
 /* global remoteOwner, remotePairs, remoteFlushBatch, MessagePort, self, OffscreenCanvas, requestAnimationFrame, getComputedStyle, remoteNextRpcId, remotePost */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import http from "node:http";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawnSync } from "node:child_process";
 
 import { longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { ensureTrapProbe } from "./trap-probe.mjs";
 
 const STUDY = "2.25.203001";
 const SERIES = "2.25.203002";
@@ -502,58 +501,6 @@ async function state(page, expected) {
   await page.waitForFunction((value) => document.querySelector("#remote-state")?.textContent === value, expected);
 }
 
-const REPO = fileURLToPath(new URL("../../../../", import.meta.url));
-const TRAP_BUILDS = {
-  decode: {
-    dir: "crates/ocelli-wasm/target/decode-trap-probe",
-    args: ["build", "crates/ocelli-wasm", "--target", "web", "--out-dir", "target/decode-trap-probe",
-      "--", "--no-default-features", "--features", "decode-worker,panic-probe"],
-  },
-  render: {
-    dir: "crates/ocelli-wasm/target/render-trap-probe",
-    args: ["build", "crates/ocelli-wasm", "--target", "web", "--out-dir", "target/render-trap-probe",
-      "--", "--features", "panic-probe"],
-  },
-};
-
-// The newest mtime under the wasm crate's sources and its Cargo.toml. It
-// does not walk the crates ocelli-wasm depends on, so a local run after an
-// edit to one of those alone keeps the older probe. The gate rebuilds both
-// probes before the suites, so the gate path is unaffected.
-function wasmSourcesMtime() {
-  const crate = join(REPO, "crates/ocelli-wasm");
-  let newest = statSync(join(crate, "Cargo.toml")).mtimeMs;
-  const walk = (dir) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) walk(path);
-      else newest = Math.max(newest, statSync(path).mtimeMs);
-    }
-  };
-  walk(join(crate, "src"));
-  return newest;
-}
-
-// Builds one trap probe module when the viewer-browser arm has not, or when
-// the build on disk is older than the wasm crate's sources, and fails by
-// name when it cannot, the way scripts/panic_probe.mjs reports a missing
-// probe module. Both the glue and the binary must exist: a build that left
-// one behind is not a build. The gate path rebuilds both probes before the
-// suites, so this staleness rebuild only guards a local run against
-// trapping on a probe compiled from older sources.
-function ensureTrapProbe(which) {
-  const build = TRAP_BUILDS[which];
-  const wasm = join(REPO, build.dir, "ocelli_wasm_bg.wasm");
-  const glue = join(REPO, build.dir, "ocelli_wasm.js");
-  const stale = !existsSync(wasm) || !existsSync(glue)
-    || statSync(wasm).mtimeMs < wasmSourcesMtime();
-  if (!stale) return null;
-  const built = spawnSync("wasm-pack", build.args, { cwd: REPO, stdio: "inherit" });
-  if (built.status !== 0 || !existsSync(wasm) || !existsSync(glue)) {
-    return `the ${which} trap probe module could not be built: wasm-pack ${build.args.join(" ")}`;
-  }
-  return null;
-}
 
 // The trap reply the page records is the RuntimeError-shape evidence: the
 // worker's export guard reads the panic record and posts the plain trap only
@@ -1952,14 +1899,13 @@ async function main() {
       assert.equal(labelsBack, true, "the local-derived labels did not return after the handback");
       console.log("AC6: the handback is byte-identical, the key image survives, cache.released is the render session's counted release, and the remote surface is gone");
 
-      // Slice V4, S1. The counted release wrapper resolves the release_series
-      // export once at instance setup and counts only a completed call. This
-      // page serves the render glue with the export's body replaced by a
-      // plain refusal, so the stage binds, the display draws, and the release
-      // is refused inside the wrapper itself. A wrapper that counted before
-      // the call, or re-resolved the export on every call, binds a glue
-      // without the export cleanly and answers this walk with one counted
-      // release thrown in the middle of the drop (audit 2, S1). The refused
+      // Slice V4, S1. The counted release wrapper counts only a completed
+      // call. This page serves the render glue with the export's body
+      // replaced by a plain refusal, so the stage binds, the display draws,
+      // and the release is refused inside the wrapper itself. A wrapper that
+      // counted before the call answers this walk with one counted release
+      // (audit 2, S1). That the export is resolved once at setup is the
+      // wrapper's code, read in review, not something this row measures. The refused
       // release is driven through the page's own pending entry, because the
       // page's release path poisons the pair on a refusal and terminates the
       // workers before the count could be read.
@@ -2014,7 +1960,7 @@ async function main() {
         await state(releasePage, SHOWN);
         assert.deepEqual(releaseErrors, []);
         await releasePage.close();
-        console.log("S1: the release_series export is resolved once at setup and a refused release does not count");
+        console.log("S1: a refused release does not count");
       }
 
       assert.deepEqual(vErrors, []);

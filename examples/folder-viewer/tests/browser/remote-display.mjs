@@ -11,6 +11,7 @@ import http from "node:http";
 import { longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { ensureTrapProbe } from "./trap-probe.mjs";
 
 const STUDY = "2.25.202001";
 const SERIES = "2.25.202002";
@@ -138,8 +139,8 @@ function slopeTwoInstance(uid) {
 
 // AC3's invalid codestream, PS3.5 Annex A's 1.2.840.10008.1.2.5 and G.5.
 // A 1 by 2 8-bit MONOCHROME2 instance under RLE Lossless whose one
-// fragment's first word declares 7 RLE segments where the frame declares
-// 1, so the bounded parse and the stage's registry lookup accept the body
+// fragment is 28 bytes, shorter than the 64-byte RLE header, so the
+// bounded parse and the stage's registry lookup accept the body
 // and only the frame decode reads the codestream. The armed wrong-uid case
 // stages it: the identity triple check refuses `wrong-uid` before any
 // decode, and an implementation that decoded first would answer `decode`,
@@ -1732,6 +1733,12 @@ async function main() {
     // AC3 and AC14's positive controls, over the same release binary with
     // the arming setting on its own relay, the way worker.mjs's trap cases
     // arm their page.
+    // The armed server serves the trap-probe builds, not pkg-decode, so a
+    // stale probe would judge older wasm: rebuild it the way worker.mjs does.
+    for (const which of ["decode", "render"]) {
+      const problem = ensureTrapProbe(which);
+      if (problem) throw new Error(problem);
+    }
     const armedNativePort = await freePort();
     const armedViewer = await startViewer(binary, { OCELLI_PORT: String(armedNativePort),
       OCELLI_TEST_ARMING: "1",
