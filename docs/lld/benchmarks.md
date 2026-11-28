@@ -715,9 +715,12 @@ Pixel Spacing and one Frame of Reference UID, 128 axial slices of 256 by 256
 16-bit pixels, 16,777,216 bytes assembled, well inside
 `VOLUME_RESIDENCY_BYTES`, written to a temporary directory and removed, so no
 corpus data lands in git. A sample is valid only when its end is the matching
-`facts` reply on the tier the row names: a refusal status, a reply the page
-discards as stale and a tier other than the row's each invalidate the sample,
-and the runner counts them. The two runners land in the story while it is in
+`facts` reply on the tier the run resolves, the tier of the run's first
+sample: a refusal status, a reply the page discards as stale and a page whose
+tier differs from the run's first sample each invalidate the sample, and the
+runner counts them. A headless run resolves tier C and fills only that tier's
+row, and the A and B rows are filled only by a run on a host that resolves
+them. The two runners land in the story while it is in
 progress, as the gate allows, and no figure is recorded until the
 end-of-sprint batch.
 The shared browser work lives in `tools/bench/src/viewer_work.mjs` and, for

@@ -19134,40 +19134,47 @@ GUARDS: tuple[Guard, ...] = (
         gate="bench",
         spec="F-203's lead amendment to Approach step 8 after slice E review "
              "pass 1, and the slice E review's D1 and D2: a workload that can "
-             "reach a plane, and the route's real events",
+             "reach a plane, and the route's real events. The pass 2 lead "
+             "rulings add the resolved tier, the budget refusal and the "
+             "waits that end a sample at once",
         refuses="A geometric slice without its stack index or without one "
                 "256 by 256 16-bit pixel block, a page that does not expose "
                 "the volume route's functions, a page with no plane control "
                 "or no volume worker to ask its tier, a volume route that "
-                "refused the first plane or a step whose plane post was "
-                "refused, a sample set that is not exactly the expected "
-                "count or carries an invalid sample, a missing volume module "
-                "build, a run whose pages resolved more than one tier, a "
-                "page whose recorded step samples do not match the issued "
-                "steps or whose plane posts fall outside a serial step, a "
-                "self test whose first plane never completed or whose steps "
-                "do not match the issued three, and a workload series the "
-                "residency budget cannot hold.",
+                "refused the first plane, a step whose sample is invalid or "
+                "whose reply never arrived, a sample set that is not exactly "
+                "the expected count or carries an invalid sample, a missing "
+                "volume module build, a page whose recorded step samples do "
+                "not match the issued steps or whose plane posts fall "
+                "outside a serial step, a self test whose first plane never "
+                "completed or whose steps do not match the issued three, and "
+                "a workload series the residency budget cannot hold.",
         claims=(
             "a geometric slice needs its stack index",
             "a geometric slice needs one 256 by 256 16-bit pixel block",
             "the page did not expose the volume route's functions",
             "the page has no plane control",
-            "the volume route refused the first plane",
-            "the step's plane post was refused",
             "the page has no volume worker to ask its tier",
             r"\$ took \$ samples, expected \$",
             r"\$ has \$ invalid samples: \$",
             "the volume module build is not on disk. Run bin/ocelli.sh "
             "wasm-volume in the repository",
-            r"the pages resolved \$ tiers, so no figure names one tier",
+            r"the workload's \$ assembled bytes exceed the residency budget "
+            r"of \$",
+            r"the first plane never completed: \$",
+            r"the step's sample is invalid: \$",
             r"the page recorded \$ step samples, issued \$",
             r"the page recorded \$ plane posts outside a serial step",
-            r"the first plane never completed: \$",
             r"the self test recorded \$ step samples, issued 3",
             r"the self test recorded an invalid step sample: \$",
         ),
         covered_by=("tools/bench/tests/viewer_mpr_work_test.mjs",),
+        limit="The two figures and their waits need a browser, so the unit "
+              "test drives only the pure half: the workload's size and its "
+              "budget refusal, the generator's refusals, the sample "
+              "classifiers, the run-tier classifier and the hook function "
+              "against a stand-in window. The live half is the two runners' "
+              "self tests, which record no figure.",
     ),
     Guard(
         id="bench.auto-window-peak",

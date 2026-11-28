@@ -19,9 +19,12 @@ import {
   MPR_SERIES_UID,
   MPR_STEPS_PER_PAGE,
   MPR_VOLUME_BYTES,
+  refuseOverResidencyBudget,
+  samplesOfRunTier,
   stepSamplesOf,
   VOLUME_RESIDENCY_BYTES,
 } from "../src/viewer_mpr_work.mjs";
+import { repoPath } from "../src/paths.mjs";
 
 function refuses(fn, text) {
   assert.throws(fn, (error) => error instanceof Error && String(error.message).includes(text));
@@ -50,16 +53,48 @@ test("the MPR workload is a hand-computed size inside the residency budget", () 
   assert.equal(MPR_EDGE, 256);
   // 128 * 256 * 256 * 2 = 16777216, the assembled volume's bytes.
   assert.equal(MPR_VOLUME_BYTES, 16777216);
-  // VOLUME_RESIDENCY_BYTES, crates/ocelli-wasm/src/volume.rs, 256 MiB. The
-  // worker refuses ResidencyExceeded before any decode, so a workload over
-  // this never reaches a plane.
-  assert.equal(VOLUME_RESIDENCY_BYTES, 268435456);
-  assert.ok(MPR_VOLUME_BYTES < VOLUME_RESIDENCY_BYTES / 4,
+  // The residency budget is read from its Rust source, not restated here, so
+  // a change to the Rust constant goes red beside this claim. The worker
+  // refuses ResidencyExceeded before any decode, so a workload over the
+  // budget never reaches a plane.
+  const volumeRs = readFileSync(repoPath("crates", "ocelli-wasm", "src", "volume.rs"), "utf8");
+  const expression = /VOLUME_RESIDENCY_BYTES:\s*u64\s*=\s*([^;]+);/.exec(volumeRs)?.[1];
+  assert.ok(expression, "VOLUME_RESIDENCY_BYTES is declared in crates/ocelli-wasm/src/volume.rs");
+  const terms = expression.split("*").map((term) => Number(term.trim()));
+  assert.ok(terms.length > 0 && terms.every((term) => Number.isInteger(term) && term > 0),
+    "the Rust budget is a product of positive integer literals");
+  const residencyBytes = terms.reduce((total, term) => total * term, 1);
+  assert.equal(residencyBytes, VOLUME_RESIDENCY_BYTES,
+    "the JS constant must agree with VOLUME_RESIDENCY_BYTES in volume.rs");
+  assert.ok(MPR_VOLUME_BYTES < residencyBytes / 4,
     "the workload must sit well inside the budget, not beside it");
   // Twelve one-index steps from the centre stay on the plane's own axis:
   // centre 64, last step 76, extent 128.
   assert.ok(Math.floor(MPR_COUNT / 2) + MPR_STEPS_PER_PAGE < MPR_COUNT);
   assert.equal(MPR_PAGES, 5);
+});
+
+test("the workload refuses a series the residency budget cannot hold before any file is written", () => {
+  // The refusal is the workload module's own guard, raised before mkdtemp
+  // writes anything, so an over-budget series never reaches a viewer and the
+  // worker's ResidencyExceeded never becomes a measurement's failure mode.
+  refuses(() => refuseOverResidencyBudget(VOLUME_RESIDENCY_BYTES + 1),
+    "exceed the residency budget");
+  assert.doesNotThrow(() => refuseOverResidencyBudget(MPR_VOLUME_BYTES));
+});
+
+test("geometricCtPart10 refuses a slice without its index or without its pixel block", () => {
+  // Both refusals are the generator's own guard, driven here so the
+  // catalogue entry's first two claims are red-provable without a browser.
+  const pixels = Buffer.alloc(MPR_EDGE * MPR_EDGE * 2);
+  refuses(() => geometricCtPart10({ index: -1, pixels, sopUid: "2.25.21690001030" }),
+    "needs its stack index");
+  refuses(() => geometricCtPart10({ pixels, sopUid: "2.25.21690001030" }),
+    "needs its stack index");
+  refuses(() => geometricCtPart10({ index: 0, pixels: Buffer.alloc(16), sopUid: "2.25.21690001030" }),
+    "needs one 256 by 256 16-bit pixel block");
+  refuses(() => geometricCtPart10({ index: 0, pixels: "not a buffer", sopUid: "2.25.21690001030" }),
+    "needs one 256 by 256 16-bit pixel block");
 });
 
 test("geometricCtPart10 writes the image plane geometry PS3.3 C.7.6.2.1.1 names", () => {
@@ -259,6 +294,44 @@ test("the MPR page hooks wrap the page's own send, reply and plane-reply functio
   assert.match(source, /__mprEvents/);
 });
 
+test("installMprHooks records an accepted reply, a stale discard and a refusal as they arrive", () => {
+  // The hook is driven in node against a stand-in window, so inverting the
+  // comparison that decides consumed goes red here and not only in a live
+  // run, where the same inversion records every accepted reply as stale,
+  // ends every sample invalid and records no figure.
+  const page = {
+    volumeSend() { return "sent"; },
+    volumeReply() { return "replied"; },
+    // The page's own handler consumes a reply by writing the cell's facts,
+    // so a reply that writes them is accepted and one that leaves them is
+    // discarded as stale, the two outcomes the page's plane handler has.
+    volumePlaneReply(vp, generation, reply) {
+      if (reply.accept) vp.mprFacts = { generation: reply.id };
+    },
+  };
+  const vp = { mprFacts: { generation: 0 } };
+  globalThis.window = page;
+  try {
+    installMprHooks();
+    const events = page.__mprEvents;
+    page.volumeSend({ kind: "plane", id: 7 });
+    page.volumeReply({ kind: "status", id: 9, ok: false });
+    page.volumePlaneReply(vp, 1, { id: 7, ok: true, accept: true });
+    page.volumePlaneReply(vp, 1, { id: 8, ok: true, accept: false });
+    assert.deepEqual(events.map((event) => [event.dir, event.kind, event.id]), [
+      ["out", "plane", 7],
+      ["in", "status", 9],
+      ["in", "consumed", 7],
+      ["in", "consumed", 8],
+    ]);
+    assert.equal(events[1].ok, false, "a refusal status is recorded with its id");
+    assert.equal(events[2].consumed, true, "an accepted reply changed the cell's facts");
+    assert.equal(events[3].consumed, false, "a reply the page discarded as stale did not");
+  } finally {
+    delete globalThis.window;
+  }
+});
+
 test("each MPR runner is a thin wrapper that names its subject and self-tests", () => {
   for (const [file, id, measure] of [
     ["viewer_mpr_first_plane.mjs", "viewer\\.mpr_first_plane", "measureMprFirstPlane"],
@@ -274,6 +347,35 @@ test("each MPR runner is a thin wrapper that names its subject and self-tests", 
   }
 });
 
+test("samplesOfRunTier invalidates a sample whose tier differs from the run's first sample", () => {
+  const valid = (ms) => ({ valid: true, ms, counts: { refusals: 0, stale: 0 } });
+  // The run's tier is the first sample's tier, and matching samples are kept.
+  const same = samplesOfRunTier([valid(10), valid(20)], ["C", "C"]);
+  assert.equal(same.tier, "C");
+  assert.equal(same.tierMismatches, 0);
+  assert.equal(same.samples[0].valid, true);
+  assert.equal(same.samples[1].valid, true);
+  // A later page on another tier is invalid and counted, never kept.
+  const mixed = samplesOfRunTier([valid(10), valid(20), valid(30)], ["C", "B", "C"]);
+  assert.equal(mixed.tier, "C");
+  assert.equal(mixed.tierMismatches, 1);
+  assert.equal(mixed.samples[0].valid, true);
+  assert.equal(mixed.samples[1].valid, false);
+  assert.match(mixed.samples[1].reason, /tier B against the run's tier C/);
+  assert.equal(mixed.samples[2].valid, true);
+  // The first sample leads whatever tier it resolves.
+  const leadsWithB = samplesOfRunTier([valid(10), valid(20)], ["B", "C"]);
+  assert.equal(leadsWithB.tier, "B");
+  assert.equal(leadsWithB.samples[1].valid, false);
+  assert.match(leadsWithB.samples[1].reason, /tier C against the run's tier B/);
+  // An already-invalid sample keeps its own reason and is not recounted.
+  const refused = { valid: false, reason: "the span carries a refusal status",
+    counts: { refusals: 1, stale: 0 } };
+  const kept = samplesOfRunTier([valid(10), refused], ["C", "B"]);
+  assert.equal(kept.samples[1].reason, "the span carries a refusal status");
+  assert.equal(kept.tierMismatches, 0);
+});
+
 test("the tracked subject rows carry the amended workload and the tier dimension", () => {
   const registry = JSON.parse(
     readFileSync(new URL("../subjects.json", import.meta.url), "utf8"),
@@ -287,6 +389,14 @@ test("the tracked subject rows carry the amended workload and the tier dimension
     assert.match(row.note, /geometricCtPart10/);
     assert.match(row.note, /16,777,216 bytes/);
     assert.match(row.note, /temporary directory/);
+    // D1: the run measures the tier it resolves and claims no other, and a
+    // headless launch reaches only tier C on this host class.
+    assert.match(row.definition,
+      /a page whose tier differs from the run's first sample each invalidate the sample/);
+    assert.equal(row.definition.includes("a tier other than the row's"), false,
+      "no sentence claims a tier the runner does not observe");
+    assert.match(row.note,
+      /A headless launch resolves tier C, so this runner fills only the C row/);
     assert.equal(row.note.includes("pending"), false,
       "a ledger status written in prose beside the ledger goes false when the status moves");
     assert.match(row.note, /end-of-sprint batch/);

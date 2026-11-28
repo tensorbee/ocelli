@@ -17,29 +17,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Buffer } from "node:buffer";
 
-/** The browser handle the pages come from, set by `withRun`. */
-const browserState = { browser: null };
-
-/** The run's shared frame: the release binary, a fresh temporary workload,
- * one viewer process and one browser, all torn down in the caller's sight. */
-async function withRun(options, body) {
-  await ensureVolumeGlueBuilt();
-  const binary = await ensureViewerBinary(options.profile, options.build);
-  const workload = await ensureMprWorkload();
-  const server = await startViewer(binary);
-  const { browser, chromium } = await launchBrowser();
-  browserState.browser = browser;
-  try {
-    const reported = await reportedBuild(server.url);
-    return await body({ workload, server, chromium, reported });
-  } finally {
-    browserState.browser = null;
-    await browser.close();
-    await stopViewer(server.child);
-    await rm(workload.dir, { recursive: true, force: true });
-  }
-}
-
 import { repoPath } from "./paths.mjs";
 import {
   ensureViewerBinary,
@@ -54,6 +31,38 @@ import {
   startViewer,
   stopViewer,
 } from "./viewer_work.mjs";
+
+/** The browser handle the pages come from, set by `withRun`. */
+const browserState = { browser: null };
+
+/** The run's shared frame: the release binary, a fresh temporary workload,
+ * one viewer process and one browser, all torn down in the caller's sight.
+ * Each acquisition sits inside its own try, in reverse order of release, so
+ * an early failure releases what the steps before it already made, and no
+ * early failure leaks the workload directory or the viewer process. */
+async function withRun(options, body) {
+  await ensureVolumeGlueBuilt();
+  const binary = await ensureViewerBinary(options.profile, options.build);
+  const workload = await ensureMprWorkload();
+  try {
+    const server = await startViewer(binary);
+    try {
+      const { browser, chromium } = await launchBrowser();
+      browserState.browser = browser;
+      try {
+        const reported = await reportedBuild(server.url);
+        return await body({ workload, server, chromium, reported });
+      } finally {
+        browserState.browser = null;
+        await browser.close();
+      }
+    } finally {
+      await stopViewer(server.child);
+    }
+  } finally {
+    await rm(workload.dir, { recursive: true, force: true });
+  }
+}
 
 /** The workload's extent. 128 slices of 256 by 256, one 16-bit sample each. */
 export const MPR_COUNT = 128;
@@ -163,11 +172,26 @@ export function geometricCtPart10({ index, pixels, sopUid }) {
 }
 
 /**
+ * The residency guard, raised before the workload writes a file, so a series
+ * the budget cannot hold never reaches a viewer and the worker's own
+ * ResidencyExceeded never becomes a measurement's failure mode.
+ */
+export function refuseOverResidencyBudget(bytes) {
+  if (bytes > VOLUME_RESIDENCY_BYTES) {
+    throw new Error(
+      `the workload's ${bytes} assembled bytes exceed the residency budget`
+      + ` of ${VOLUME_RESIDENCY_BYTES}`,
+    );
+  }
+}
+
+/**
  * The workload series, generated fresh in a temporary directory the caller
  * removes. Nothing is cached between runs, because the workload exists only
  * inside the runner and no corpus data lands in git.
  */
 export async function ensureMprWorkload() {
+  refuseOverResidencyBudget(MPR_VOLUME_BYTES);
   const dir = await mkdtemp(join(tmpdir(), "ocelli-mpr-"));
   const pixels = filledPixels(MPR_EDGE * MPR_EDGE, MPR_STORED);
   for (let index = 0; index < MPR_COUNT; index += 1) {
@@ -257,20 +281,32 @@ export async function enterMprMode(page, mode) {
 }
 
 /** Wait for the page to consume its first facts reply, or stop early on a
- * refusal status. The construct's reply is a status, so the first consumed
- * facts reply is the first plane's. */
+ * refusal status or a reply the page discarded as stale, so the sample ends
+ * at once and the pure classifier names the failure instead of the wait
+ * running out against a silent page. The construct's reply is a status, so
+ * the first consumed facts reply is the first plane's. */
 export async function waitForFirstFacts(page) {
-  const outcome = await page.waitForFunction(() => {
+  // Playwright's waitForFunction answers with a JSHandle, not the value, so
+  // the outcome is unwrapped before its fields are read.
+  const outcome = await (await page.waitForFunction(() => {
     const events = window.__mprEvents || [];
     if (events.some((event) => event.dir === "in"
       && event.kind === "status" && event.ok === false)) {
       return { refused: true };
     }
+    if (events.some((event) => event.dir === "in"
+      && event.kind === "consumed" && event.ok === true && event.consumed === false)) {
+      return { stale: true };
+    }
     const consumed = events.some((event) => event.dir === "in"
       && event.kind === "consumed" && event.ok === true && event.consumed === true);
     return consumed ? { ok: true } : false;
-  }, null, { timeout: 180000 });
-  if (outcome.refused) throw new Error("the volume route refused the first plane");
+  }, null, { timeout: 180000 })).jsonValue();
+  if (outcome.ok) return;
+  // The events carry either a refusal status or a stale reply, so the
+  // classifier's reason names the failure and its count.
+  const sample = firstPlaneSampleOf(await readEvents(page));
+  throw new Error(`the first plane never completed: ${sample.reason}`);
 }
 
 export async function readEvents(page) {
@@ -286,11 +322,17 @@ export async function readEvents(page) {
 export async function takeStep(page) {
   const baseline = await page.evaluate(() => (window.__mprEvents || []).length);
   await page.keyboard.press("ArrowDown");
-  const outcome = await page.waitForFunction((start) => {
+  // Playwright's waitForFunction answers with a JSHandle, not the value, so
+  // the outcome is unwrapped before its fields are read.
+  const outcome = await (await page.waitForFunction((start) => {
     const fresh = (window.__mprEvents || []).slice(start);
     if (fresh.some((event) => event.dir === "in"
       && event.kind === "status" && event.ok === false)) {
       return { refused: true };
+    }
+    if (fresh.some((event) => event.dir === "in"
+      && event.kind === "consumed" && event.ok === true && event.consumed === false)) {
+      return { stale: true };
     }
     const post = fresh.find((event) => event.dir === "out" && event.kind === "plane");
     if (!post) return false;
@@ -298,9 +340,19 @@ export async function takeStep(page) {
       && event.kind === "consumed" && event.id === post.id
       && event.ok === true && event.consumed === true);
     return consumed ? { start: post.at, end: consumed.at } : false;
-  }, baseline, { timeout: 60000 });
-  if (outcome.refused) throw new Error("the step's plane post was refused");
-  return { start: outcome.start, end: outcome.end, ms: outcome.end - outcome.start };
+  }, baseline, { timeout: 60000 })).jsonValue();
+  if (outcome.start !== undefined) {
+    return { start: outcome.start, end: outcome.end, ms: outcome.end - outcome.start };
+  }
+  // A refusal or a stale discard ends the step at once, and the pure
+  // classifier names the failure and its counts instead of the wait running
+  // out against a silent page.
+  const audited = stepSamplesOf(await readEvents(page), baseline);
+  const invalid = audited.samples.find((sample) => !sample.valid);
+  throw new Error(
+    `the step's sample is invalid: ${invalid ? invalid.reason : "no step sample was classified"}`
+    + `, ${audited.counts.refusals} refusals and ${audited.counts.stale} stale replies`,
+  );
 }
 
 /**
@@ -416,6 +468,28 @@ export function stepSamplesOf(events, baseline) {
 }
 
 /**
+ * The run's tier is the first sample's tier, the tier the launch resolved on
+ * this host. A sample whose page resolved a different tier is invalid and
+ * counted, never kept, so a figure never mixes tiers and a tier C figure
+ * never lands beside a tier B one. An already-invalid sample keeps its own
+ * reason and is not recounted.
+ */
+export function samplesOfRunTier(samples, tiers) {
+  const tier = tiers[0];
+  let tierMismatches = 0;
+  const classified = samples.map((sample, index) => {
+    if (sample.valid === false || tiers[index] === tier) return sample;
+    tierMismatches += 1;
+    return {
+      ...sample,
+      valid: false,
+      reason: `the page resolved tier ${tiers[index]} against the run's tier ${tier}`,
+    };
+  });
+  return { tier, samples: classified, tierMismatches };
+}
+
+/**
  * The recorded figure: the median over exactly the expected sample count,
  * every one of them valid. A shorter set or an invalid sample is not a
  * measurement and refuses by name, the shape the scroll row states.
@@ -468,26 +542,25 @@ async function runFirstPlane(options) {
         const sample = firstPlaneSampleOf(await readEvents(page));
         samples.push(sample);
         // Each page spawns its own volume worker and resolves its own tier,
-        // so every page is asked. A run whose pages disagree records no
-        // figure, because a median over mixed tiers describes neither.
+        // so every page is asked. A page whose tier differs from the run's
+        // first sample is invalid and counted, never kept, because a median
+        // over mixed tiers describes neither.
         tiers.push(await observeTier(page));
       } finally {
         await page.close();
       }
     }
-    const figure = figureFromSamples(samples, pages, "the first plane");
-    if (new Set(tiers).size !== 1) {
-      throw new Error(`the pages resolved ${new Set(tiers).size} tiers, so no figure names one tier`);
-    }
+    const run = samplesOfRunTier(samples, tiers);
+    const figure = figureFromSamples(run.samples, pages, "the first plane");
     return {
       value: figure,
       detail: {
         profile: reported,
         pages,
-        samples_ms: samples.map((sample) => sample.ms),
-        refusals: samples.reduce((total, sample) => total + sample.counts.refusals, 0),
-        stale: samples.reduce((total, sample) => total + sample.counts.stale, 0),
-        tier_observed: tiers,
+        samples_ms: run.samples.map((sample) => sample.ms),
+        refusals: run.samples.reduce((total, sample) => total + sample.counts.refusals, 0),
+        stale: run.samples.reduce((total, sample) => total + sample.counts.stale, 0),
+        tier: run.tier,
         workload: {
           count: workload.count,
           rows: workload.rows,
@@ -495,7 +568,7 @@ async function runFirstPlane(options) {
           volume_bytes: workload.volumeBytes,
         },
       },
-      instrument: { chromium },
+      instrument: { chromium, tier: run.tier },
     };
   });
 }
@@ -536,20 +609,21 @@ async function runPlaneStep(options) {
       }
     }
     const samples = pageResults.flatMap((result) => result.samples);
-    const figure = figureFromSamples(samples, pages * stepsPerPage, "the plane step");
-    if (new Set(tiers).size !== 1) {
-      throw new Error(`the pages resolved ${new Set(tiers).size} tiers, so no figure names one tier`);
-    }
+    const tiersPerSample = pageResults.flatMap(
+      (result, index) => result.samples.map(() => tiers[index]),
+    );
+    const run = samplesOfRunTier(samples, tiersPerSample);
+    const figure = figureFromSamples(run.samples, pages * stepsPerPage, "the plane step");
     return {
       value: figure,
       detail: {
         profile: reported,
         pages,
         steps_per_page: stepsPerPage,
-        samples_ms: samples.map((sample) => sample.ms),
-        refusals: pageResults.reduce((total, result) => total + result.counts.refusals, 0),
-        stale: pageResults.reduce((total, result) => total + result.counts.stale, 0),
-        tier_observed: tiers,
+        samples_ms: run.samples.map((sample) => sample.ms),
+        refusals: run.samples.reduce((total, sample) => total + sample.counts.refusals, 0),
+        stale: run.samples.reduce((total, sample) => total + sample.counts.stale, 0),
+        tier: run.tier,
         workload: {
           count: workload.count,
           rows: workload.rows,
@@ -557,7 +631,7 @@ async function runPlaneStep(options) {
           volume_bytes: workload.volumeBytes,
         },
       },
-      instrument: { chromium },
+      instrument: { chromium, tier: run.tier },
     };
   });
 }
@@ -582,14 +656,14 @@ export async function measureMprFirstPlane(options = {}) {
           first_plane_ms: sample.ms,
           refusals: sample.counts.refusals,
           stale: sample.counts.stale,
-          tier_observed: tier,
+          tier,
           workload: {
             count: workload.count,
             rows: workload.rows,
             columns: workload.columns,
             volume_bytes: workload.volumeBytes,
           },
-          instrument: { chromium },
+          instrument: { chromium, tier },
         };
       } finally {
         await page.close();
@@ -626,14 +700,14 @@ export async function measureMprPlaneStep(options = {}) {
           step_ms: audited.samples.map((sample) => sample.ms),
           refusals: audited.counts.refusals,
           stale: audited.counts.stale,
-          tier_observed: tier,
+          tier,
           workload: {
             count: workload.count,
             rows: workload.rows,
             columns: workload.columns,
             volume_bytes: workload.volumeBytes,
           },
-          instrument: { chromium },
+          instrument: { chromium, tier },
         };
       } finally {
         await page.close();
