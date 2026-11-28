@@ -3,12 +3,14 @@
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { readFile, readdir, rm } from "node:fs/promises";
+import { readFile, readdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
+  ensureMprWorkload,
   figureFromSamples,
+  firstPlaneFailureOf,
   firstPlaneSampleOf,
   geometricCtPart10,
   installMprHooks,
@@ -21,6 +23,7 @@ import {
   MPR_VOLUME_BYTES,
   refuseOverResidencyBudget,
   samplesOfRunTier,
+  stepFailureOf,
   stepSamplesOf,
   VOLUME_RESIDENCY_BYTES,
 } from "../src/viewer_mpr_work.mjs";
@@ -80,7 +83,74 @@ test("the workload refuses a series the residency budget cannot hold before any 
   // worker's ResidencyExceeded never becomes a measurement's failure mode.
   refuses(() => refuseOverResidencyBudget(VOLUME_RESIDENCY_BYTES + 1),
     "exceed the residency budget");
+  // The worker's own check is strict: crates/ocelli-wasm/src/volume.rs
+  // refuses when residency > VOLUME_RESIDENCY_BYTES, so a series at exactly
+  // the budget is accepted and the two checks agree at the boundary.
+  assert.doesNotThrow(() => refuseOverResidencyBudget(VOLUME_RESIDENCY_BYTES));
   assert.doesNotThrow(() => refuseOverResidencyBudget(MPR_VOLUME_BYTES));
+});
+
+test("withRun creates the workload inside its try", () => {
+  // D2: the series is created inside withRun's outer try, so a failure
+  // while it is written sits inside the acquisition order the comment
+  // states, never outside every try.
+  const source = readFileSync(new URL("../src/viewer_mpr_work.mjs", import.meta.url), "utf8");
+  const start = source.indexOf("async function withRun");
+  const tryAt = source.indexOf("try {", start);
+  const workloadAt = source.indexOf("await ensureMprWorkload()", start);
+  assert.ok(start > -1 && tryAt > -1 && workloadAt > -1,
+    "withRun and its try are in the module source");
+  assert.ok(workloadAt > tryAt,
+    "ensureMprWorkload runs inside withRun's try");
+});
+
+test("ensureMprWorkload removes its partial directory when a write fails part way", async () => {
+  // D2: a write that fails after four files, a full disk being the likely
+  // case on this host, must leave no ocelli-mpr-* directory behind.
+  const made = [];
+  const recordingMkdtemp = async (prefix) => {
+    const dir = await mkdtemp(prefix);
+    made.push(dir);
+    return dir;
+  };
+  let writes = 0;
+  const failingWrite = async (path, data) => {
+    writes += 1;
+    if (writes === 5) throw new Error("injected write failure");
+    return writeFile(path, data);
+  };
+  await assert.rejects(
+    () => ensureMprWorkload({ mkdtemp: recordingMkdtemp, writeFile: failingWrite }),
+    /injected write failure/,
+  );
+  assert.equal(writes, 5, "the injected failure fired after four written files");
+  assert.equal(made.length, 1, "exactly one directory was created");
+  await assert.rejects(readdir(made[0]), { code: "ENOENT" },
+    "the partial directory is removed");
+});
+
+test("ensureMprWorkload refuses an over-budget series before any directory or file exists", async () => {
+  // S1: the budget guard must be the workload's own call, not only the
+  // helper's, so deleting it from ensureMprWorkload goes red here. The
+  // makers are recorded, never real: an over-budget series reaches neither
+  // a directory nor a first write.
+  const made = [];
+  const recordingMkdtemp = async (prefix) => {
+    made.push(prefix);
+    return `${prefix}recording`;
+  };
+  const written = [];
+  const recordingWrite = async (path) => { written.push(path); };
+  await assert.rejects(
+    () => ensureMprWorkload({
+      bytes: VOLUME_RESIDENCY_BYTES + 1,
+      mkdtemp: recordingMkdtemp,
+      writeFile: recordingWrite,
+    }),
+    /exceed the residency budget/,
+  );
+  assert.equal(made.length, 0, "no directory is created");
+  assert.equal(written.length, 0, "no file is written");
 });
 
 test("geometricCtPart10 refuses a slice without its index or without its pixel block", () => {
@@ -268,6 +338,71 @@ test("stepSamplesOf counts a post that never met its reply", () => {
   assert.equal(result.counts.unmatchedPosts, 1);
 });
 
+test("firstPlaneFailureOf names a refusal status, whatever id it carries, with its count", () => {
+  // The early end happens because no consumed reply arrived, so the reason
+  // must name the refusal status that ended the wait, not the missing
+  // consumed reply every early end shares. The status id is not the stage
+  // post's: the first plane matches no id, and the count is 1.
+  const events = [
+    { at: 10, dir: "out", kind: "stage", id: 1 },
+    { at: 30, dir: "in", kind: "status", id: 9, ok: false },
+  ];
+  const failure = firstPlaneFailureOf(events);
+  assert.equal(failure.reason, "the span carries a refusal status");
+  assert.equal(failure.counts.refusals, 1);
+  assert.equal(failure.counts.stale, 0);
+  assert.match(failure.message,
+    /^the first plane never completed: the span carries a refusal status/);
+  assert.match(failure.message, /1 refusals and 0 stale replies/);
+});
+
+test("firstPlaneFailureOf names a stale discard with its count", () => {
+  // A stale discard never produces a consumed reply either, so without the
+  // ordering above it read as "consumed no facts reply" with no count.
+  const events = [
+    { at: 10, dir: "out", kind: "stage", id: 1 },
+    { at: 30, dir: "in", kind: "consumed", id: 4, ok: true, consumed: false },
+  ];
+  const failure = firstPlaneFailureOf(events);
+  assert.equal(failure.reason, "the span carries a stale reply");
+  assert.equal(failure.counts.refusals, 0);
+  assert.equal(failure.counts.stale, 1);
+  assert.match(failure.message,
+    /^the first plane never completed: the span carries a stale reply/);
+  assert.match(failure.message, /0 refusals and 1 stale replies/);
+});
+
+test("stepFailureOf names the stale reply inside a window that never closed", () => {
+  // A stale discard never closes the window: the matching consumed reply
+  // never arrives, so the step ends with the window open and no sample
+  // classified. Its stale reply is counted where unmatchedPosts is counted.
+  const events = [
+    { at: 10, dir: "out", kind: "plane", id: 5 },
+    { at: 20, dir: "in", kind: "consumed", id: 5, ok: true, consumed: false },
+  ];
+  const failure = stepFailureOf(events, 0);
+  assert.equal(failure.counts.stale, 1);
+  assert.equal(failure.counts.refusals, 0);
+  assert.equal(failure.counts.unmatchedPosts, 1);
+  assert.match(failure.message, /^the step's sample is invalid:/);
+  assert.match(failure.message, /0 refusals and 1 stale replies/);
+});
+
+test("stepFailureOf names a refusal whose id is not the post's", () => {
+  // A status with another id is not this post's refusal: it cannot close
+  // the window, and it is counted inside the window that never closed.
+  const events = [
+    { at: 10, dir: "out", kind: "plane", id: 5 },
+    { at: 20, dir: "in", kind: "status", id: 6, ok: false },
+  ];
+  const failure = stepFailureOf(events, 0);
+  assert.equal(failure.counts.refusals, 1);
+  assert.equal(failure.counts.stale, 0);
+  assert.equal(failure.counts.unmatchedPosts, 1);
+  assert.match(failure.message, /^the step's sample is invalid:/);
+  assert.match(failure.message, /1 refusals and 0 stale replies/);
+});
+
 test("figureFromSamples takes the median only over a full valid set", () => {
   assert.equal(figureFromSamples(
     [{ ms: 10, valid: true }, { ms: 20, valid: true }, { ms: 30, valid: true }],
@@ -352,13 +487,11 @@ test("samplesOfRunTier invalidates a sample whose tier differs from the run's fi
   // The run's tier is the first sample's tier, and matching samples are kept.
   const same = samplesOfRunTier([valid(10), valid(20)], ["C", "C"]);
   assert.equal(same.tier, "C");
-  assert.equal(same.tierMismatches, 0);
   assert.equal(same.samples[0].valid, true);
   assert.equal(same.samples[1].valid, true);
-  // A later page on another tier is invalid and counted, never kept.
+  // A later page on another tier is invalid, never kept.
   const mixed = samplesOfRunTier([valid(10), valid(20), valid(30)], ["C", "B", "C"]);
   assert.equal(mixed.tier, "C");
-  assert.equal(mixed.tierMismatches, 1);
   assert.equal(mixed.samples[0].valid, true);
   assert.equal(mixed.samples[1].valid, false);
   assert.match(mixed.samples[1].reason, /tier B against the run's tier C/);
@@ -373,7 +506,6 @@ test("samplesOfRunTier invalidates a sample whose tier differs from the run's fi
     counts: { refusals: 1, stale: 0 } };
   const kept = samplesOfRunTier([valid(10), refused], ["C", "B"]);
   assert.equal(kept.samples[1].reason, "the span carries a refusal status");
-  assert.equal(kept.tierMismatches, 0);
 });
 
 test("the tracked subject rows carry the amended workload and the tier dimension", () => {

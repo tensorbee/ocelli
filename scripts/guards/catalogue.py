@@ -19142,7 +19142,9 @@ GUARDS: tuple[Guard, ...] = (
                 "the volume route's functions, a page with no plane control "
                 "or no volume worker to ask its tier, a volume route that "
                 "refused the first plane, a step whose sample is invalid or "
-                "whose reply never arrived, a sample set that is not exactly "
+                "whose reply never arrived, an early end of the first plane "
+                "or of a step whose cause and counts the pure failure "
+                "builders name, a sample set that is not exactly "
                 "the expected count or carries an invalid sample, a missing "
                 "volume module build, a page whose recorded step samples do "
                 "not match the issued steps or whose plane posts fall "
@@ -19167,6 +19169,16 @@ GUARDS: tuple[Guard, ...] = (
             r"the page recorded \$ plane posts outside a serial step",
             r"the self test recorded \$ step samples, issued 3",
             r"the self test recorded an invalid step sample: \$",
+            # The two waits throw the pure failure builders' messages, so the
+            # throw sites carry no words this scan can read and take the
+            # fallback identity. The ordinals are per file and sorted by
+            # line, so #1 is the first plane's wait and #2 the step's. A
+            # third unclaimed throw in this file shifts them and the census
+            # fails loudly here rather than passing quietly.
+            r"viewer_mpr_work\.mjs: refusal with no message of its own, "
+            r"js-throw #1",
+            r"viewer_mpr_work\.mjs: refusal with no message of its own, "
+            r"js-throw #2",
         ),
         covered_by=("tools/bench/tests/viewer_mpr_work_test.mjs",),
         limit="The two figures and their waits need a browser, so the unit "

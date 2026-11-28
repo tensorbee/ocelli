@@ -38,13 +38,15 @@ const browserState = { browser: null };
 /** The run's shared frame: the release binary, a fresh temporary workload,
  * one viewer process and one browser, all torn down in the caller's sight.
  * Each acquisition sits inside its own try, in reverse order of release, so
- * an early failure releases what the steps before it already made, and no
- * early failure leaks the workload directory or the viewer process. */
+ * an early failure releases what the steps before it already made. The
+ * workload is created inside the outer try and removes its own partial
+ * directory when a write fails, so no early failure leaks it. */
 async function withRun(options, body) {
   await ensureVolumeGlueBuilt();
   const binary = await ensureViewerBinary(options.profile, options.build);
-  const workload = await ensureMprWorkload();
+  let workload = null;
   try {
+    workload = await ensureMprWorkload();
     const server = await startViewer(binary);
     try {
       const { browser, chromium } = await launchBrowser();
@@ -60,7 +62,9 @@ async function withRun(options, body) {
       await stopViewer(server.child);
     }
   } finally {
-    await rm(workload.dir, { recursive: true, force: true });
+    // The workload removes its own partial directory when a write fails, so
+    // a null here means nothing was created and nothing is left to remove.
+    if (workload) await rm(workload.dir, { recursive: true, force: true });
   }
 }
 
@@ -188,27 +192,41 @@ export function refuseOverResidencyBudget(bytes) {
 /**
  * The workload series, generated fresh in a temporary directory the caller
  * removes. Nothing is cached between runs, because the workload exists only
- * inside the runner and no corpus data lands in git.
+ * inside the runner and no corpus data lands in git. The size, the directory
+ * maker and the writer are injectable so the unit rows can drive the budget
+ * refusal and a failing write without touching the real temporary
+ * directory: the defaults are the real ones.
  */
-export async function ensureMprWorkload() {
-  refuseOverResidencyBudget(MPR_VOLUME_BYTES);
-  const dir = await mkdtemp(join(tmpdir(), "ocelli-mpr-"));
+export async function ensureMprWorkload(options = {}) {
+  const bytes = options.bytes ?? MPR_VOLUME_BYTES;
+  const makeDir = options.mkdtemp ?? mkdtemp;
+  const write = options.writeFile ?? writeFile;
+  refuseOverResidencyBudget(bytes);
+  const dir = await makeDir(join(tmpdir(), "ocelli-mpr-"));
   const pixels = filledPixels(MPR_EDGE * MPR_EDGE, MPR_STORED);
-  for (let index = 0; index < MPR_COUNT; index += 1) {
-    const name = `mpr-${String(index).padStart(4, "0")}.dcm`;
-    const bytes = geometricCtPart10({
-      index,
-      pixels,
-      sopUid: `2.25.2169000103${index}`,
-    });
-    await writeFile(join(dir, name), bytes);
+  try {
+    for (let index = 0; index < MPR_COUNT; index += 1) {
+      const name = `mpr-${String(index).padStart(4, "0")}.dcm`;
+      const slice = geometricCtPart10({
+        index,
+        pixels,
+        sopUid: `2.25.2169000103${index}`,
+      });
+      await write(join(dir, name), slice);
+    }
+  } catch (error) {
+    // A write that fails part way, a full disk being the likely case on
+    // this host, leaves a partial series: remove it, then rethrow, so no
+    // ocelli-mpr-* directory outlives a failed workload.
+    await rm(dir, { recursive: true, force: true });
+    throw error;
   }
   return {
     dir,
     count: MPR_COUNT,
     rows: MPR_EDGE,
     columns: MPR_EDGE,
-    volumeBytes: MPR_VOLUME_BYTES,
+    volumeBytes: bytes,
   };
 }
 
@@ -282,9 +300,9 @@ export async function enterMprMode(page, mode) {
 
 /** Wait for the page to consume its first facts reply, or stop early on a
  * refusal status or a reply the page discarded as stale, so the sample ends
- * at once and the pure classifier names the failure instead of the wait
- * running out against a silent page. The construct's reply is a status, so
- * the first consumed facts reply is the first plane's. */
+ * at once and the pure failure builder names the cause and its counts
+ * instead of the wait running out against a silent page. The construct's
+ * reply is a status, so the first consumed facts reply is the first plane's. */
 export async function waitForFirstFacts(page) {
   // Playwright's waitForFunction answers with a JSHandle, not the value, so
   // the outcome is unwrapped before its fields are read.
@@ -303,10 +321,9 @@ export async function waitForFirstFacts(page) {
     return consumed ? { ok: true } : false;
   }, null, { timeout: 180000 })).jsonValue();
   if (outcome.ok) return;
-  // The events carry either a refusal status or a stale reply, so the
-  // classifier's reason names the failure and its count.
-  const sample = firstPlaneSampleOf(await readEvents(page));
-  throw new Error(`the first plane never completed: ${sample.reason}`);
+  // The message is the pure builder's, so the reason names the cause that
+  // ended the wait and the counts are the classifier's own.
+  throw new Error(firstPlaneFailureOf(await readEvents(page)).message);
 }
 
 export async function readEvents(page) {
@@ -345,14 +362,9 @@ export async function takeStep(page) {
     return { start: outcome.start, end: outcome.end, ms: outcome.end - outcome.start };
   }
   // A refusal or a stale discard ends the step at once, and the pure
-  // classifier names the failure and its counts instead of the wait running
+  // builder names the cause and its counts instead of the wait running
   // out against a silent page.
-  const audited = stepSamplesOf(await readEvents(page), baseline);
-  const invalid = audited.samples.find((sample) => !sample.valid);
-  throw new Error(
-    `the step's sample is invalid: ${invalid ? invalid.reason : "no step sample was classified"}`
-    + `, ${audited.counts.refusals} refusals and ${audited.counts.stale} stale replies`,
-  );
+  throw new Error(stepFailureOf(await readEvents(page), baseline).message);
 }
 
 /**
@@ -397,14 +409,18 @@ export function firstPlaneSampleOf(events) {
   if (!stage) {
     return { valid: false, reason: "the page posted no stage message", counts };
   }
-  if (!consumed) {
-    return { valid: false, reason: "the page consumed no facts reply", counts };
-  }
+  // An early end happens precisely because no consumed reply arrived, so a
+  // refusal status and a stale discard are judged before the missing
+  // consumed reply: the reason names the cause that ended the wait, not the
+  // silence every early end shares.
   if (counts.refusals > 0) {
     return { valid: false, reason: "the span carries a refusal status", counts };
   }
   if (counts.stale > 0) {
     return { valid: false, reason: "the span carries a stale reply", counts };
+  }
+  if (!consumed) {
+    return { valid: false, reason: "the page consumed no facts reply", counts };
   }
   return { valid: true, start: stage.at, end: consumed.at, ms: consumed.at - stage.at, counts };
 }
@@ -463,30 +479,74 @@ export function stepSamplesOf(events, baseline) {
       && event.ok === false && event.id === post.id;
     if (consumed || refusal) close(event);
   }
-  if (post !== null) counts.unmatchedPosts += 1;
+  if (post !== null) {
+    // The window never closed: the matching consumed reply never arrived,
+    // which is exactly what ended the step. Its refusal statuses and stale
+    // discards are counted here, beside unmatchedPosts, so the failure
+    // message carries a true count for the cause that ended the wait.
+    counts.refusals += windowEvents.filter((event) => event.dir === "in"
+      && event.kind === "status" && event.ok === false).length;
+    counts.stale += windowEvents.filter((event) => event.dir === "in"
+      && event.kind === "consumed" && event.ok === true && event.consumed === false).length;
+    counts.unmatchedPosts += 1;
+  }
   return { samples, counts };
 }
 
 /**
+ * The first plane's early-end message, built from the recorded events alone.
+ * The reason names the cause, a refusal status or a stale discard, and the
+ * message carries both counts, so the two waits throw exactly what the unit
+ * rows pin and a silent page cannot turn a refusal into "consumed no facts
+ * reply".
+ */
+export function firstPlaneFailureOf(events) {
+  const sample = firstPlaneSampleOf(events);
+  return {
+    reason: sample.reason,
+    counts: sample.counts,
+    message: `the first plane never completed: ${sample.reason}`
+      + `, ${sample.counts.refusals} refusals and ${sample.counts.stale} stale replies`,
+  };
+}
+
+/**
+ * The step's early-end message, built from the recorded events after
+ * `baseline` alone, in the same shape as the first plane's. A window that
+ * never closed contributes its refusals and stale replies to the counts, and
+ * a refusal whose id is not the post's is one of them.
+ */
+export function stepFailureOf(events, baseline) {
+  const audited = stepSamplesOf(events, baseline);
+  const invalid = audited.samples.find((sample) => !sample.valid);
+  const reason = invalid ? invalid.reason : "no step sample was classified";
+  return {
+    reason,
+    counts: audited.counts,
+    message: `the step's sample is invalid: ${reason}`
+      + `, ${audited.counts.refusals} refusals and ${audited.counts.stale} stale replies`,
+  };
+}
+
+/**
  * The run's tier is the first sample's tier, the tier the launch resolved on
- * this host. A sample whose page resolved a different tier is invalid and
- * counted, never kept, so a figure never mixes tiers and a tier C figure
- * never lands beside a tier B one. An already-invalid sample keeps its own
- * reason and is not recounted.
+ * this host. A sample whose page resolved a different tier is invalid,
+ * never kept, so a figure never mixes tiers and a tier C figure never lands
+ * beside a tier B one. An already-invalid sample keeps its own reason and
+ * is not recounted. No separate mismatch count is returned: the count a
+ * reader sees is the invalid-sample count the figure refuses on.
  */
 export function samplesOfRunTier(samples, tiers) {
   const tier = tiers[0];
-  let tierMismatches = 0;
   const classified = samples.map((sample, index) => {
     if (sample.valid === false || tiers[index] === tier) return sample;
-    tierMismatches += 1;
     return {
       ...sample,
       valid: false,
       reason: `the page resolved tier ${tiers[index]} against the run's tier ${tier}`,
     };
   });
-  return { tier, samples: classified, tierMismatches };
+  return { tier, samples: classified };
 }
 
 /**
