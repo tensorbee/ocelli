@@ -2355,10 +2355,10 @@ fn independent_monochrome1_record_carries_the_inversion() {
 /// any window is resolved and before any decode, PS3.3 C.11.2.1.2.2. The
 /// instance carries, beside the sequence, a Window Center with two values
 /// and a Window Width with one, so the window resolver refuses the pair
-/// under its own name `attribute` (C.11.2.1.2, the multi-valued pair is
-/// read by position and a value-count mismatch is refused as `attribute`), and 4
-/// bytes of Pixel Data against the declared frame of 4 pixels at 16
-/// allocated bits, 8 bytes by hand arithmetic 4 * 2 = 8, so the native
+/// under its own name `attribute` (C.11.2.1.2, where the multi-valued
+/// pair is read by position), and 4 bytes of Pixel Data against the
+/// declared frame of 4 pixels at 16 allocated bits, 8 bytes by hand
+/// arithmetic 4 * 2 = 8, so the native
 /// frame index refuses the value under its own name `decode` (PS3.5
 /// 8.1.1, the Value is shorter than the declared frame; PS3.3 C.7.6.3).
 /// A route that resolved the window first would answer `attribute` and a
@@ -2431,10 +2431,10 @@ fn a_voi_lut_sequence_refuses_by_name_before_any_window_is_resolved() {
 /// it is wrong, and the route refuses instead of guessing. The instance
 /// carries, beside the sequence, a Window Center with two values and a
 /// Window Width with one, so the window resolver refuses the pair under
-/// its own name `attribute` (C.11.2.1.2, the multi-valued pair is read by
-/// position and a value-count mismatch is refused as `attribute`), and 4 bytes of
-/// Pixel Data against the declared frame of 4 pixels at 16 allocated
-/// bits, 8 bytes by hand arithmetic 4 * 2 = 8, so the native frame index
+/// its own name `attribute` (C.11.2.1.2, where the multi-valued pair is
+/// read by position), and 4 bytes of Pixel Data against the declared frame
+/// of 4 pixels at 16 allocated bits, 8 bytes by hand arithmetic 4 * 2 = 8,
+/// so the native frame index
 /// refuses the value under its own name `decode` (PS3.5 8.1.1, the Value
 /// is shorter than the declared frame; PS3.3 C.7.6.3). A route that
 /// resolved the window first would answer `attribute` and a route that
