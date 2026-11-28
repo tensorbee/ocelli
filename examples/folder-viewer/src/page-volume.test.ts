@@ -336,6 +336,9 @@ describe("F203 slice D page halves", () => {
         remoteLocalAction: () => true,
         displayedImage: () => ({ info: {} }),
         pointerMode: () => "length",
+        // F-283 slice B's lens press handling, merged in from the sprint:
+        // no lens is placed or armed in this harness.
+        lensPressMode: () => "",
         knownFunction: (fn: unknown) => (fn === "SIGMOID" ? "SIGMOID" : "LINEAR"),
         status: { textContent: "" },
         draft: null,
@@ -372,6 +375,9 @@ describe("F203 slice D page halves", () => {
         remoteLocalAction: () => true,
         displayedImage: () => ({ info: {} }),
         pointerMode: () => "length",
+        // F-283 slice B's lens press handling, merged in from the sprint:
+        // no lens is placed or armed in this harness.
+        lensPressMode: () => "",
         knownFunction: (fn: unknown) => (fn === "SIGMOID" ? "SIGMOID" : "LINEAR"),
         status: { textContent: "" },
         draft: null,

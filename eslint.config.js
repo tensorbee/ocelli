@@ -708,6 +708,12 @@ const config = tseslint.config(
         clientToImage: "readonly",
         Image: "readonly",
         MediaQueryList: "readonly",
+        // F-283's view-tools.mjs drives the layout entry point and the lens
+        // factor helper directly and reads the page's draft state. It names
+        // getComputedStyle in its own global comment, as its neighbours do.
+        layoutViewport: "readonly",
+        lensFactor: "readonly",
+        draft: "readonly",
         // F-226's forget.mjs bounds its node-side census fetches with
         // AbortSignal.timeout, so a process that stops answering fails.
         AbortSignal: "readonly",

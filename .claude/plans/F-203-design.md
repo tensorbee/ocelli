@@ -2050,3 +2050,19 @@ this story, and its rotation stays centred at the volume centre.
   plane's pixels match the hand-computed values, fitted to the cell. A
   refusal is a red row. A host with no adapter still ends on tier C and
   says so.
+
+## Lead rulings after slice D review pass 4, 2026-11-28
+
+- **D3, the volume export list.** `VOLUME_EXPORTS` declares the three volume
+  exports this slice added, `volume_extents`, `volume_residency` and
+  `volume_refusal_code`, under the volume surface, and F-247's
+  `accept_presentation_mask` under the session surface render-worker
+  implies, beside its siblings. The volume size record is written once with
+  `--accept-volume` at F-203's integration and never before.
+- **S2, the facts match.** On browser WebGPU, wgpu 30.0.1 reports vendor and
+  device as 0, so a match on those fields says little. The fresh adapter
+  matches the resolved candidate on its whole `AdapterFacts` and also on its
+  full limits and features, and the doc says exactly what is compared.
+- **S1, the tier C branch.** The tier row chooses its tier C expectation by
+  whether the worker resolved an adapter, not by whether `navigator.gpu`
+  exists in the page.
