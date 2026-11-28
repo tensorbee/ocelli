@@ -2114,11 +2114,16 @@ pub(crate) mod bind {
     ///
     /// The lead ruling after the remote half's review pass 1 keeps this
     /// export out of the video build: no video worker reaches it, and this
-    /// plan says video frames carry no shutter or overlay mask.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a wasm-bindgen export takes the frame's identity as flat numbers, \
-                  as commit_cached_frame does"
+    /// plan says video frames carry no shutter or overlay mask. The lint
+    /// fires only on the host build, where the wasm-bindgen expansion keeps
+    /// the six parameters, so the expectation is scoped to it.
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        expect(
+            clippy::too_many_arguments,
+            reason = "a wasm-bindgen export takes the frame's identity as flat numbers, \
+                      as commit_cached_frame does"
+        )
     )]
     #[cfg(not(feature = "video-worker"))]
     #[wasm_bindgen(js_name = accept_presentation_mask)]
@@ -2133,7 +2138,7 @@ pub(crate) mod bind {
         with_session(|session| {
             session
                 .accept_presentation_mask(ticket, len, enable, index, epoch, content)
-                .map_or_else(super::accept_answer, |accepted| accepted)
+                .unwrap_or_else(super::accept_answer)
         })
         .unwrap_or(0)
     }
