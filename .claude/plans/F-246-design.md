@@ -646,3 +646,13 @@ prerequisite before CPU sampling changes.
   before any geometry changes: the zoom that would exceed it is not
   applied, the cell keeps its last usable frame, and the named refusal is
   shown. README, Use and More describe that behaviour.
+
+## Lead ruling after slice C review pass 4, 2026-11-28
+
+- **One chokepoint for the cap.** Every Linear display request reaches the
+  server through `requestGrey`, the prefetch included, so the capacity
+  check runs there, once, and refuses before any request is built. The
+  path guards stay only where a path must show the named sentence before
+  it changes any geometry, and they call the same check. A scroll made
+  while a refusal holds is owed a draw: when the refusal clears, the cell
+  draws the image it now names.
