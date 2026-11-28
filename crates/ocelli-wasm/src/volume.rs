@@ -629,6 +629,76 @@ pub(crate) enum PlaneRequest {
     Oblique { horizontal: f64, vertical: f64 },
 }
 
+/// The mode byte a presented event carries when the worker cannot name the
+/// plane it presented, the window tick's present before any plane drew. No
+/// plane request carries it, the modes are 0 to 4, so the page's
+/// transcription forwards no plane fields for it.
+const NO_PLANE_MODE: u32 = u32::MAX;
+
+/// The page's own fields of the plane one draw presented, D2's lead ruling
+/// after slice D review pass 7: the draw tick reports the plane it drew, so
+/// the presented event names the request's mode, its index and the two
+/// oblique angles, and the angle row can tell the committed angle's draw
+/// from a resize's redraw of the held plane. The fields are the plane
+/// message's own, the request the cell committed, in the page's terms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PlaneStamp {
+    mode: u32,
+    index: f64,
+    horizontal: f32,
+    vertical: f32,
+}
+
+impl PlaneStamp {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the two oblique angles are display parameters whose domain, the plane request and the report the row reads, is the f32 precision the degrees carry"
+    )]
+    fn of(mode: u32, index: f64, horizontal: f64, vertical: f64) -> Self {
+        Self {
+            mode,
+            index,
+            horizontal: horizontal as f32,
+            vertical: vertical as f32,
+        }
+    }
+}
+
+/// The plane the canvas table's graph last presented, with the draw attempt
+/// that presented it, D2's lead ruling after slice D review pass 7. The GPU
+/// arm's draw runs inside `plane_draw`'s worker borrow, so the arm cannot
+/// reach the worker's ring or cells and the record is the handoff back. It
+/// is written only where `show_ortho` and the tick actually ran and the
+/// tick presented, so a skipped `show_ortho` or a skipped tick leaves the
+/// previous draw's record standing, whose nonce cannot match, no event
+/// lands for the skipped draw, and the resize's redraw reports the plane
+/// the graph still holds.
+struct GraphDrawn {
+    draw: u64,
+    stamp: PlaneStamp,
+}
+
+thread_local! {
+    static GRAPH_DRAWN: std::cell::Cell<Option<GraphDrawn>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Record the plane one GPU tick presented, under the draw attempt's nonce.
+fn record_graph_drawn(draw: u64, stamp: PlaneStamp) {
+    GRAPH_DRAWN.with(|slot| slot.set(Some(GraphDrawn { draw, stamp })));
+}
+
+/// Take the recorded plane back, and only when it names this draw's nonce:
+/// a draw whose tick never ran takes nothing, D2.
+fn take_graph_drawn(draw: u64) -> Option<PlaneStamp> {
+    GRAPH_DRAWN.with(|slot| {
+        let record = slot.take();
+        record
+            .filter(|taken| taken.draw == draw)
+            .map(|taken| taken.stamp)
+    })
+}
+
 /// One cell's window: the numeric centre, width, invert flag and VOI LUT
 /// Function the window message carries, PS3.3 C.11.2.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -703,6 +773,10 @@ pub(crate) struct ReshowEntry {
     /// The named plane an oblique entry rotates over.
     pub(crate) base: PlaneName,
     pub(crate) generation: u32,
+    /// The page fields of the plane the cell's canvas last presented, what
+    /// the re-show's presented event names, D2's lead ruling after slice D
+    /// review pass 7. `None` when the worker cannot name it.
+    pub(crate) stamp: Option<PlaneStamp>,
 }
 
 /// What the recovery driver draws for one entry, the re-resliced plane
@@ -722,6 +796,9 @@ pub(crate) struct ReshowDraw {
     pub(crate) css_width: f64,
     pub(crate) css_height: f64,
     pub(crate) dpr: f64,
+    /// The page fields of the plane the re-show presents, what its
+    /// presented event names, D2's lead ruling after slice D review pass 7.
+    pub(crate) stamp: Option<PlaneStamp>,
 }
 
 /// The recovery decision over the device state, AC22.
@@ -865,6 +942,10 @@ struct VolumeWorker {
     last_refusal: u32,
     /// The next last-use stamp the least-recently-used eviction orders by.
     next_use: u64,
+    /// The next draw attempt's nonce, D2: the GPU arm's tick writes the
+    /// graph-drawn record under it, so a skipped `show_ortho` or a skipped
+    /// tick leaves the previous draw's record, whose nonce cannot match.
+    draw_nonce: u64,
     #[cfg(not(target_arch = "wasm32"))]
     next_address: u32,
     /// Each GPU cell's retained canvas, one slot per viewport, AC22 and
@@ -894,6 +975,12 @@ struct Cell {
     /// The last drawn plane, what a refused request keeps and a window
     /// change re-presents without a re-reslice.
     held: Option<CellPlane>,
+    /// The page fields of the plane the cell's canvas last presented, what
+    /// the presented event names and a resize's redraw reports, D2's lead
+    /// ruling after slice D review pass 7. `None` until a draw landed: the
+    /// draw's own tick records it, so a skipped `show_ortho` or a skipped
+    /// tick leaves the previous plane's stamp standing.
+    drawn: Option<PlaneStamp>,
     /// The last plane's facts, the reply the page's aspect path consumes.
     facts: Option<PlaneFacts>,
     /// The generation the recovery planner bumps. No export returns it
@@ -934,6 +1021,7 @@ impl VolumeWorker {
             residency_budget: VOLUME_RESIDENCY_BYTES,
             last_refusal: 0,
             next_use: 0,
+            draw_nonce: 0,
             #[cfg(not(target_arch = "wasm32"))]
             next_address: 1,
             #[cfg(target_arch = "wasm32")]
@@ -1671,6 +1759,7 @@ impl VolumeWorker {
             request: None,
             window: None,
             held: None,
+            drawn: None,
             facts: None,
             generation: 0,
             css_width,
@@ -1735,6 +1824,7 @@ impl VolumeWorker {
             request: None,
             window: None,
             held: None,
+            drawn: None,
             facts: None,
             generation: 0,
             css_width,
@@ -1758,6 +1848,17 @@ impl VolumeWorker {
             .get(index)
             .and_then(Option::as_ref)
             .map(|cell| cell.residency)
+    }
+
+    /// The page fields of the plane the cell's canvas last presented, what
+    /// a resize's redraw or a window change's re-present reports, D2's lead
+    /// ruling after slice D review pass 7. `None` before any plane drew.
+    pub(crate) fn cell_drawn(&self, viewport: u32) -> Option<PlaneStamp> {
+        let index = usize::try_from(viewport).ok()?;
+        self.cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.drawn)
     }
 
     /// One residency's extents, columns, rows and slices, D8's reply the
@@ -2047,6 +2148,14 @@ impl VolumeWorker {
                 false
             }
         };
+        // D2's lead ruling after slice D review pass 7: the draw tick
+        // reports the plane it drew. The stamp is the request's own page
+        // fields, and the nonce marks this draw attempt, so the GPU arm's
+        // tick records the plane only when `show_ortho` and the tick
+        // actually ran and the tick presented.
+        self.draw_nonce = self.draw_nonce.wrapping_add(1);
+        let draw = self.draw_nonce;
+        let stamp = PlaneStamp::of(mode, index, horizontal, vertical);
         let outcome = {
             let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
                 return Err((VolumeRefusal::NoCell, id));
@@ -2089,11 +2198,14 @@ impl VolumeWorker {
                             cell.css_width,
                             cell.css_height,
                             cell.dpr,
+                            draw,
+                            stamp,
                         )
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         let _ = (&modality, photometric, &cell_plane, needs_chain);
+                        let _ = (draw, stamp);
                         unreachable!(
                             "a cell without a tier C slot is bound only by the wasm32 glue"
                         )
@@ -2118,11 +2230,20 @@ impl VolumeWorker {
                 }
                 // The presented event follows a drawn frame, S1's ruling.
                 // The tier C arm answers true on its own successful
-                // present, the GPU arm answers what the tick drew, and a
-                // host cell is always a tier C cell, the GPU arm's
-                // unreachable.
+                // present, and its event names the plane the slot
+                // presented, D2. The GPU arm's event names the plane its
+                // own tick drew, D2: the tick's record answers with this
+                // draw's nonce, so a skipped `show_ortho` or a skipped tick
+                // lands no event, and the cell keeps the plane its canvas
+                // last presented, what the resize's redraw reports.
                 if drew {
-                    self.push_presented(viewport, id);
+                    if cell.cpu.is_some() {
+                        cell.drawn = Some(stamp);
+                        self.push_presented(viewport, id, Some(stamp));
+                    } else if let Some(drawn) = take_graph_drawn(draw) {
+                        cell.drawn = Some(drawn);
+                        self.push_presented(viewport, id, Some(drawn));
+                    }
                 }
                 Ok(())
             }
@@ -2229,7 +2350,11 @@ impl VolumeWorker {
                 }
             };
             if drew {
-                self.push_presented(viewport, id);
+                // The slot re-presented the held plane, and the event names
+                // the plane the cell's canvas last presented, D2's lead
+                // ruling after slice D review pass 7.
+                let drawn = self.cell_drawn(viewport);
+                self.push_presented(viewport, id, drawn);
             }
         } else {
             #[cfg(target_arch = "wasm32")]
@@ -2238,9 +2363,12 @@ impl VolumeWorker {
                     // The uniform updated and the tick ran. The presented
                     // event follows a tick that drew this viewport's frame,
                     // S1's ruling, and the cell's window already names what
-                    // it drew with.
+                    // it drew with. The event names the plane the cell's
+                    // canvas last presented, the tick's own redraw of it,
+                    // D2's lead ruling after slice D review pass 7.
                     if drew {
-                        self.push_presented(viewport, id);
+                        let drawn = self.cell_drawn(viewport);
+                        self.push_presented(viewport, id, drawn);
                     }
                 }
                 Err(refusal) => {
@@ -2449,6 +2577,7 @@ impl VolumeWorker {
                 request,
                 base: cell.base,
                 generation: cell.generation,
+                stamp: cell.drawn,
             });
         }
         entries
@@ -2532,15 +2661,36 @@ impl VolumeWorker {
             css_width,
             css_height,
             dpr,
+            stamp: entry.stamp,
         })
     }
 
     /// A presented event on the ring, with the residency id at payload
-    /// bytes 0..8, published after a successful present or tick.
-    fn push_presented(&mut self, viewport: u32, id: u64) {
+    /// bytes 0..8 and the presented plane's page fields at 8..28, published
+    /// after a successful present or tick. D2's lead ruling after slice D
+    /// review pass 7: the draw tick reports the plane it drew, so the
+    /// event names the plane's mode, index and two oblique angles. A
+    /// present whose plane the worker cannot name, the window tick's
+    /// present before any plane drew, names none: the mode reads
+    /// [`NO_PLANE_MODE`], which no plane request carries, and the page's
+    /// transcription forwards no plane fields for it.
+    fn push_presented(&mut self, viewport: u32, id: u64, plane: Option<PlaneStamp>) {
         let mut payload = [0_u8; 32];
         if let Some(slot) = payload.get_mut(0..8) {
             slot.copy_from_slice(&id.to_le_bytes());
+        }
+        let mode = plane.map_or(NO_PLANE_MODE, |stamp| stamp.mode);
+        if let Some(slot) = payload.get_mut(8..12) {
+            slot.copy_from_slice(&mode.to_le_bytes());
+        }
+        if let Some(stamp) = plane {
+            let mut bytes = [0_u8; 16];
+            bytes[0..8].copy_from_slice(&stamp.index.to_le_bytes());
+            bytes[8..12].copy_from_slice(&stamp.horizontal.to_le_bytes());
+            bytes[12..16].copy_from_slice(&stamp.vertical.to_le_bytes());
+            if let Some(slot) = payload.get_mut(12..28) {
+                slot.copy_from_slice(&bytes);
+            }
         }
         self.ring.push_with_seq(|seq| RingEvent {
             kind: ocelli_viewport::boundary::KIND_PRESENTED,
@@ -3774,10 +3924,10 @@ pub(crate) fn publication_rebuild_extent(
 #[cfg(target_arch = "wasm32")]
 mod glue {
     use super::{
-        CAPACITY, CellWindow, ModalityTransform, PhotometricInterpretation, RecoveryAction,
-        RecoveryStep, TierCResizeStep, VolumeRefusal, chain_of, recovery_action, recovery_steps,
-        resize_scale_refusal, resize_surface_refusal, tier_c_extent_refusal, tier_c_resize_steps,
-        with_worker,
+        CAPACITY, CellWindow, ModalityTransform, PhotometricInterpretation, PlaneStamp,
+        RecoveryAction, RecoveryStep, TierCResizeStep, VolumeRefusal, chain_of, recovery_action,
+        recovery_steps, resize_scale_refusal, resize_surface_refusal, tier_c_extent_refusal,
+        tier_c_resize_steps, with_worker,
     };
     use js_sys::Uint8ClampedArray;
     use ocelli_render::{Background, DeviceState, FrameOutcome};
@@ -3941,7 +4091,13 @@ mod glue {
                                 .unwrap_or(None)
                                 .unwrap_or(0);
                             if id != 0 {
-                                with_worker(|worker| worker.push_presented(viewport, id));
+                                // The slot presented the held plane, and the
+                                // event names the plane the cell's canvas
+                                // last presented, D2's lead ruling after
+                                // slice D review pass 7.
+                                let drawn = with_worker(|worker| worker.cell_drawn(viewport))
+                                    .unwrap_or(None);
+                                with_worker(|worker| worker.push_presented(viewport, id, drawn));
                             }
                         }
                     }
@@ -4000,7 +4156,11 @@ mod glue {
                 .unwrap_or(None)
                 .unwrap_or(0);
             if id != 0 && drew {
-                with_worker(|worker| worker.push_presented(viewport, id));
+                // The resize's tick redrew the plane the graph holds, and
+                // the event names that plane, the cell's last presented
+                // one, D2's lead ruling after slice D review pass 7.
+                let drawn = with_worker(|worker| worker.cell_drawn(viewport)).unwrap_or(None);
+                with_worker(|worker| worker.push_presented(viewport, id, drawn));
             }
             Ok(1)
         }
@@ -4077,8 +4237,17 @@ mod glue {
                                         reshow_gpu(&draw).await.map_err(refusal_string)?
                                     };
                                     if drew {
+                                        // The re-show redrew the cell's own
+                                        // held plane, and the event names
+                                        // the plane the cell's canvas last
+                                        // presented, D2's lead ruling after
+                                        // slice D review pass 7.
                                         with_worker(|worker| {
-                                            worker.push_presented(draw.viewport, draw.residency)
+                                            worker.push_presented(
+                                                draw.viewport,
+                                                draw.residency,
+                                                draw.stamp,
+                                            )
                                         });
                                     }
                                 }
@@ -4216,6 +4385,12 @@ mod glue {
     /// refusal keeps its own code on the ring, review D4. The cell's CSS
     /// box and ratio ride as flat numbers beside the image, D4's fit
     /// input, which is why the argument count passes the lint's default.
+    /// The draw attempt's nonce and the plane's page fields ride with it,
+    /// D2's lead ruling after slice D review pass 7: the tick reports the
+    /// plane it drew through the graph-drawn record, written only here
+    /// where `show_ortho` and the tick actually ran, so a skipped
+    /// `show_ortho` or a skipped tick writes no record and the plane
+    /// request lands no event of its own.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn show_plane(
         viewport: u32,
@@ -4228,6 +4403,8 @@ mod glue {
         css_width: f64,
         css_height: f64,
         dpr: f64,
+        draw: u64,
+        plane: PlaneStamp,
     ) -> Result<bool, VolumeRefusal> {
         let window = window.ok_or(VolumeRefusal::Window)?;
         let chain = chain_of(modality, photometric, window)?;
@@ -4256,7 +4433,17 @@ mod glue {
             if outcome == FrameOutcome::DeviceLost {
                 return Err(VolumeRefusal::DeviceLost);
             }
-            Ok(super::tick_presented(graph, id, outcome))
+            let presented = super::tick_presented(graph, id, outcome);
+            if presented {
+                // The tick drew this viewport's frame, so the draw reports
+                // the plane it drew, D2: the record rides this draw's nonce
+                // back to the plane request, and a skipped `show_ortho` or
+                // a skipped tick writes no record, lands no event and
+                // leaves the cell's last presented plane standing for the
+                // resize's redraw to report.
+                super::record_graph_drawn(draw, plane);
+            }
+            Ok(presented)
         })
     }
 
@@ -9670,6 +9857,7 @@ mod tests {
                 request: PlaneRequest::Named(PlaneName::Axial, 0),
                 base: PlaneName::Axial,
                 generation: 1,
+                stamp: None,
             }],
             vec![7_u32, 3],
         );
@@ -9683,5 +9871,91 @@ mod tests {
             matches!(last_reattach, Some(at) if matches!(first_reshow, Some(first) if at < first)),
             "both cells' surfaces are configured before any re-show"
         );
+    }
+
+    /// D2's lead ruling after slice D review pass 7, the payload
+    /// hand-computed: a presented event carries the residency id at 0..8
+    /// and the drawn plane's page fields at 8..28, the mode as a `u32`, the
+    /// index as an `f64` and the two oblique angles as `f32`s, all little
+    /// endian. The stamp here is the angle row's own commit, the oblique
+    /// plane at index 16 turned 30 degrees against horizontal and 15
+    /// against vertical.
+    #[test]
+    fn the_presented_event_names_the_plane_it_drew() {
+        with_worker(|worker| {
+            worker.push_presented(2, 9, Some(PlaneStamp::of(4, 16.0, -30.0, 15.0)));
+        });
+        let events = drained_events();
+        assert_eq!(
+            event(&events, 0).0,
+            ocelli_viewport::boundary::KIND_PRESENTED,
+            "the one event is a presented one"
+        );
+        assert_eq!(event(&events, 0).1, 2, "the event names its viewport");
+        let payload = event(&events, 0).2;
+        assert_eq!(le_u32(&payload, 0), 9, "the residency id rides bytes 0..8");
+        assert_eq!(
+            le_u32(&payload, 4),
+            0,
+            "the residency id is a u64, bytes 4..8 stay zero"
+        );
+        assert_eq!(
+            le_u32(&payload, 8),
+            4,
+            "the mode rides bytes 8..12, 4 oblique"
+        );
+        assert_eq!(
+            f64::from_le_bytes(payload_bytes::<8>(&payload, 12)).to_bits(),
+            16.0f64.to_bits(),
+            "the still index rides bytes 12..20 as an f64"
+        );
+        assert_eq!(
+            f32::from_le_bytes(payload_bytes::<4>(&payload, 20)).to_bits(),
+            (-30.0f32).to_bits(),
+            "the horizontal angle rides bytes 20..24 as an f32"
+        );
+        assert_eq!(
+            f32::from_le_bytes(payload_bytes::<4>(&payload, 24)).to_bits(),
+            15.0f32.to_bits(),
+            "the vertical angle rides bytes 24..28 as an f32"
+        );
+    }
+
+    /// A present whose plane the worker cannot name, the window tick's
+    /// present before any plane drew, names no plane: the mode reads
+    /// [`NO_PLANE_MODE`], which no plane request carries, D2's payload rule.
+    #[test]
+    fn a_presented_event_without_a_plane_names_no_plane() {
+        with_worker(|worker| {
+            worker.push_presented(2, 9, None);
+        });
+        let events = drained_events();
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            NO_PLANE_MODE,
+            "the mode reads the no-plane sentinel, never a real plane's mode"
+        );
+    }
+
+    /// The graph-drawn record is the GPU arm's handoff back to the plane
+    /// request, D2: it answers only its own draw's nonce, and a taken
+    /// record stays taken, so a skipped `show_ortho` or a skipped tick
+    /// leaves the previous draw's record, whose nonce cannot match.
+    #[test]
+    fn the_graph_drawn_record_answers_only_its_own_nonce() {
+        record_graph_drawn(7, PlaneStamp::of(4, 16.0, -30.0, 0.0));
+        assert_eq!(take_graph_drawn(8), None, "a foreign nonce takes nothing");
+        assert_eq!(
+            take_graph_drawn(8),
+            None,
+            "a foreign nonce takes nothing twice"
+        );
+        record_graph_drawn(9, PlaneStamp::of(4, 16.0, -30.0, 15.0));
+        assert_eq!(
+            take_graph_drawn(9),
+            Some(PlaneStamp::of(4, 16.0, -30.0, 15.0)),
+            "the record answers its own nonce with the plane it names"
+        );
+        assert_eq!(take_graph_drawn(9), None, "a taken record stays taken");
     }
 }

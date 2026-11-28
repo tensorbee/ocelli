@@ -61,14 +61,15 @@ mod cpu_resize;
 #[cfg(all(feature = "render-worker", any(test, target_arch = "wasm32")))]
 mod tier_label;
 
-// S1, review pass 6. The canvas table's typed resize rejection. The canvas
-// module compiles only for wasm32 with render-worker and cannot be named
-// from the host, so the type lives in a module of its own under the same
-// gate with a test arm: the volume module's host map test reads the same
-// type the wasm32 canvas module writes, and the glue's refusal map and the
-// table's own rejections are pinned against each other. A host test build
-// without volume-worker uses nothing, hence the dead-code arm the type
-// carries.
+// S1, review pass 6, narrowed by pass 7. The canvas table's typed resize
+// rejection. The canvas module compiles only for wasm32 with render-worker
+// and cannot be named from the host, so the type lives in a module of its
+// own under the same gate with a test arm: the volume module's host map
+// test reads the same type the wasm32 canvas module writes, so the host
+// pins the refusal name map only. Which variant each canvas-table site
+// builds compiles for wasm32 alone and is watched by the browser rows. A
+// host test build without volume-worker uses nothing, hence the dead-code
+// arm the type carries.
 #[cfg(all(feature = "render-worker", any(test, target_arch = "wasm32")))]
 mod canvas_rejection;
 

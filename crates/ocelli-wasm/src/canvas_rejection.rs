@@ -1,12 +1,14 @@
 //! Why the canvas table refused a resize, the typed form of the rejection
 //! strings the canvas module's exports answer.
 //!
-//! S1's lead ruling after slice D review pass 6: the canvas module compiles
-//! only for wasm32 with render-worker, so the volume module's host map test
-//! cannot name a type from it. The type lives here instead, under the same
-//! render-worker gate with a test arm, and the volume module's host map
-//! test reads it from this module, so the glue's refusal map and the canvas
-//! table's own rejections are pinned against each other on the host. The
+//! S1's lead ruling after slice D review pass 6, narrowed by pass 7: the
+//! canvas module compiles only for wasm32 with render-worker, so the
+//! volume module's host map test cannot name a type from it. The type
+//! lives here instead, under the same render-worker gate with a test arm,
+//! and the volume module's host map test reads it from this module, so the
+//! host pins the refusal name map only. Which variant each canvas-table
+//! site builds compiles for wasm32 alone and is watched by the browser
+//! rows. The
 //! `Display` text is the table's own rejection text, the exact strings the
 //! `resizeOffscreenCanvas` export always answered, so a direct page caller
 //! sees no change.

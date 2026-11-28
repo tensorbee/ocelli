@@ -467,6 +467,11 @@ function named(name, message) {
   return error;
 }
 
+/** The no-plane mode `push_presented` writes when the worker cannot name
+ * the plane it presented. No plane request carries it, the modes are 0 to
+ * 4, so a presented event whose mode reads this forwards no plane fields. */
+const NO_PLANE_MODE = 0xffffffff;
+
 /**
  * Drain the ring once and return its parsed events, forwarding them as
  * plain data.
@@ -475,8 +480,14 @@ function named(name, message) {
  * index into plain numbers and never stored as a view. Each forwarded
  * event carries its residency id from the payload's first eight bytes, and
  * a refused event carries the refusal code from bytes 8..12 with the name
- * the vocabulary below answers. The caller reuses the returned list to
- * name its own refusals, so one message drains once.
+ * the vocabulary below answers. A presented event carries the drawn
+ * plane's page fields, D2's lead ruling after slice D review pass 7: the
+ * mode at 8..12, the still index as an f64 at 12..20 and the two oblique
+ * angles as f32s at 20..24 and 24..28, all little endian, the fields
+ * `push_presented` writes. A presented event whose mode reads
+ * NO_PLANE_MODE names no plane, the window tick's present before any
+ * plane drew, and forwards no plane fields. The caller reuses the returned
+ * list to name its own refusals, so one message drains once.
  */
 function drainRing() {
   const drained = requireExport("volume_drain_events")();
@@ -498,6 +509,15 @@ function drainRing() {
         const code = header.getUint32(payload + 8, true);
         event.code = code;
         event.name = REFUSAL_NAMES.get(code) ?? "unknown-refusal";
+      }
+      if (kind === KIND_PRESENTED) {
+        const mode = header.getUint32(payload + 8, true);
+        if (mode !== NO_PLANE_MODE) {
+          event.mode = mode;
+          event.index = header.getFloat64(payload + 12, true);
+          event.horizontal = header.getFloat32(payload + 20, true);
+          event.vertical = header.getFloat32(payload + 24, true);
+        }
       }
       events.push(event);
     }

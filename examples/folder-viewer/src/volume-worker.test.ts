@@ -562,6 +562,61 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(list[0]).toMatchObject({ kind: "refused", viewport: 2, seq: 1, residency: 0, code: 8 });
   });
 
+  it("forwards a presented event's drawn plane, D2", async () => {
+    const fixture = makeGlue();
+    // The payload `push_presented` writes, D2's lead ruling after slice D
+    // review pass 7: the residency id at 0..8, the mode at 8..12, the
+    // still index as an f64 at 12..20 and the two oblique angles as f32s
+    // at 20..24 and 24..28, all little endian. The stamp is the angle
+    // row's own commit, the oblique plane at index 16 turned 30 degrees
+    // against horizontal and 15 against vertical.
+    const payload = new Uint8Array(32);
+    const view = new DataView(payload.buffer);
+    view.setBigUint64(0, BigInt(RESIDENCY), true);
+    view.setUint32(8, 4, true);
+    view.setFloat64(12, 16, true);
+    view.setFloat32(20, -30, true);
+    view.setFloat32(24, 15, true);
+    fixture.nextRing(ringBytes([{ kind: 6, viewport: 2, payload }]));
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "status", id: 31 });
+    const events = await until(
+      () => latestEntry((message) => message.kind === "events")?.message,
+      "the forwarded ring events",
+    );
+    const list = events.events as Array<Record<string, unknown>>;
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({
+      kind: "presented", viewport: 2, residency: RESIDENCY,
+      mode: 4, index: 16, horizontal: -30, vertical: 15,
+    });
+  });
+
+  it("forwards no plane fields for a presented event that names no plane, D2", async () => {
+    const fixture = makeGlue();
+    // The no-plane mode `push_presented` writes when the worker cannot
+    // name the plane it presented, the window tick's present before any
+    // plane drew. No plane request carries it, the modes are 0 to 4.
+    const payload = new Uint8Array(32);
+    const view = new DataView(payload.buffer);
+    view.setBigUint64(0, BigInt(RESIDENCY), true);
+    view.setUint32(8, 0xffffffff, true);
+    fixture.nextRing(ringBytes([{ kind: 6, viewport: 2, payload }]));
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "status", id: 32 });
+    const events = await until(
+      () => latestEntry((message) => message.kind === "events")?.message,
+      "the forwarded ring events",
+    );
+    const list = events.events as Array<Record<string, unknown>>;
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ kind: "presented", viewport: 2, residency: RESIDENCY });
+    expect(list[0]).not.toHaveProperty("mode");
+    expect(list[0]).not.toHaveProperty("index");
+    expect(list[0]).not.toHaveProperty("horizontal");
+    expect(list[0]).not.toHaveProperty("vertical");
+  });
+
   it("answers a plane with the flattened facts and the residency id", async () => {
     const fixture = makeGlue();
     fixture.nextRing(ringBytes([

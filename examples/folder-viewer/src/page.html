@@ -12423,6 +12423,14 @@ function onKey(event) {
     togglePlay();
   } else if (event.key === "Delete" || event.key === "Backspace") {
     if (selected != null) {
+      // N2, the lead ruling after slice D review pass 7: an MPR cell draws
+      // no marks, the pointer down refuses every mark tool there by name,
+      // so the delete refuses there too and the selected mark the stack
+      // image keeps is not deleted from a cell that does not draw it.
+      if (mprCell(vp)) {
+        status.textContent = "The selected mark is not deleted in an MPR mode, because the volume worker draws the cell's plane.";
+        return;
+      }
       event.preventDefault();
       deleteSelected();
     }
@@ -14163,6 +14171,12 @@ function ensureViewport(cell) {
         if (!mprCell(vp)) return;
         vp.mprPlaneDirty = true;
         volumeSchedule();
+      });
+      // N1, the lead ruling after slice D review pass 7: Enter commits the
+      // angle and leaves the field, so the arrows step slices again after
+      // the commit instead of stepping the committed angle.
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") input.blur();
       });
     };
     readAngle(vp.dom.mprAngleX, "mprHorizontal");

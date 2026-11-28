@@ -689,6 +689,10 @@ const config = tseslint.config(
         currentGeneration: "readonly",
         currentImage: "readonly",
         viewports: "readonly",
+        // F-203's mpr rows read the page's selected mark, the delete keys'
+        // target an MPR cell does not draw, N2's lead ruling after slice D
+        // review pass 7.
+        selected: "readonly",
         chooseWindow: "readonly",
         showIndex: "readonly",
         clearTimeout: "readonly",

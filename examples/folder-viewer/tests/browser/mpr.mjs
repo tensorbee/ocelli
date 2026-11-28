@@ -51,13 +51,20 @@
 //       removed first-draw set_view is red here and not only behind the
 //       resize refit. The release is watched by the bitmap extent and the
 //       resize count, the pass 5 S2 ruling.
-//   A   the oblique angle row, the pass 5 D2 ruling and the pass 6 D1
-//       ruling: the two .mpr-angle labels and their inputs are visible in
-//       the oblique mode, a typed angle, real key events on a clicked
-//       field committed by Tab and by Enter, sends its own plane message,
-//       the worker answers a new plane's facts, the redrawn bitmap left
-//       the 0-degree draw, and the window row, the still index, the zoom
-//       and the marks are unchanged.
+//   A   the oblique angle row, the pass 5 D2 ruling, the pass 6 D1
+//       ruling and pass 7's own: the two .mpr-angle labels and their
+//       inputs are visible in the oblique mode, a typed angle, real key
+//       events on a clicked field committed by Tab and by Enter, sends its
+//       own plane message, the worker answers a new plane's facts, the
+//       redrawn bitmap left the 0-degree draw, and the window row, the
+//       still index, the zoom and the marks are unchanged with one mark
+//       drawn and left selected first, each check watching the Backspace,
+//       the Delete, the leading "-", the ArrowUp or the digits it names,
+//       and the draw tick's report naming the committed angle.
+//   FM  the focus and marks row, pass 7's N1 and N2 rulings: Enter
+//       commits the angle and returns focus to the cell, so ArrowDown
+//       steps the slice again, and Backspace and Delete on the MPR cell
+//       delete nothing the cell does not draw.
 //
 // The fixtures are two synthetic CT series of 20 axial slices, 48 columns
 // by 32 rows, built in this script with shortEl and longEl the way
@@ -424,9 +431,12 @@ const planePixels = (page, cell) => page.evaluate((c) => {
 /** The plane canvas's whole bitmap fingerprint, an FNV-1a over the copied
  * draw's red bytes with the bitmap extent in front. S2's lead ruling after
  * review pass 6: the angle row compares the redrawn bitmap with the
- * 0-degree one, so a defect that answers new facts and leaves the canvas
- * on the old draw, a skipped tick or a present that never lands, is red
- * beside the facts grid. The canvas read is planePixels' copied draw. */
+ * 0-degree one, beside the facts grid. Pass 7's D2 ruling narrows what it
+ * watches: a new angle changes the facts grid and the page resizes the
+ * cell, so the resize alone changes the fingerprint, and the row's report
+ * assertion, the draw tick's plane report naming the committed angle, is
+ * what watches the skipped `show_ortho` or the skipped tick. The canvas
+ * read is planePixels' copied draw. */
 const planeFingerprint = (page, cell) => page.evaluate((c) => {
   const canvas = viewports[c].mprCanvas;
   const copy = document.createElement("canvas");
@@ -1088,28 +1098,82 @@ async function observePlaneCamera(url, chromium, folder) {
 }
 
 /**
- * The oblique angle row, D1's lead ruling after slice D review pass 6:
- * scope item 2 puts an oblique angle input among the per-cell controls,
- * and the data-flow row "MPR cell, oblique requested" takes its two
- * angles from it. The row enters the oblique mode over the coronal base,
- * asserts the two .mpr-angle labels and their inputs are visible with a
- * nonzero box, then clicks the horizontal field and types the angle with
+ * The angle row's unchanged checks, D1's pass 7 ruling: the mark count,
+ * the selection, the zoom triple and the still index, each read fresh, so
+ * each one watches a key the row actually typed.
+ */
+const angleRowUnchanged = async (page, cell, before, marks, selection, what) => {
+  assert.equal(await noteCount(page), marks, `the marks are unchanged ${what}, D1`);
+  assert.equal(await page.evaluate(() => selected), selection,
+    `the selection is unchanged ${what}, D1`);
+  const zoom = await page.evaluate((c) => {
+    const vp = viewports[c];
+    return { zoomMode: vp.zoomMode, panX: vp.panX, panY: vp.panY, scale: vp.scale };
+  }, cell);
+  assert.deepEqual(zoom, before.zoom, `the zoom is unchanged ${what}, D1`);
+  assert.equal((await state(page, cell)).index, before.index,
+    `the still index is unchanged ${what}, D1`);
+};
+
+/**
+ * The drawn plane's report, D2's pass 7 ruling: the worker's draw tick
+ * reports the plane it drew, so the row waits for a presented event naming
+ * exactly the fields the committed plane message carried.
+ */
+const waitPlaneReport = (page, want) => page.waitForFunction((expected) => window.__log
+  .some((entry) => entry.dir === "in" && entry.m.kind === "events"
+    && (entry.m.events || []).some((event) => event.kind === "presented"
+      && event.viewport === 0
+      && event.mode === expected.mode
+      && event.index === expected.index
+      && event.horizontal === expected.horizontal
+      && event.vertical === expected.vertical)),
+want, { timeout: 30000 });
+
+/**
+ * The oblique angle row, D1's lead ruling after slice D review pass 6 and
+ * pass 7's own: scope item 2 puts an oblique angle input among the per-cell
+ * controls, and the data-flow row "MPR cell, oblique requested" takes its
+ * two angles from it. The row enters the oblique mode over the coronal
+ * base, asserts the two .mpr-angle labels and their inputs are visible with
+ * a nonzero box, then clicks the horizontal field and types the angle with
  * real key events, the way a reader edits it, and commits once by Tab and
- * once by Enter, one field each. Playwright's fill sends no key events,
- * so the pass 5 row could not see the page's shortcuts eat every digit
- * typed into a type="number" field. The row asserts the typed angle's own
- * plane message and the facts reply that answers it, that the value
- * reached the cell's mprHorizontal and mprVertical, that the redrawn
- * bitmap left the 0-degree draw, S2's pass 6 ruling, and that the window
- * row, the still index, the zoom and the marks are exactly as they were
- * with no window message of their own, so the typed keys went to the
- * field and never to the page's shortcuts.
+ * once by Enter, one field each. Playwright's fill sends no key events, so
+ * the pass 5 row could not see the page's shortcuts eat every digit typed
+ * into a type="number" field. Pass 7's D1 ruling: the row draws one
+ * rectangle mark on the stack image and leaves it selected before it
+ * focuses the angle field, then types Backspace, Delete, a leading "-" and
+ * one ArrowUp as well as the digits, so each of its unchanged checks, the
+ * window row, the still index, the zoom and the marks, watches a key that
+ * would reach a shortcut. Pass 7's D2 ruling: the worker's draw tick
+ * reports the plane it drew, and the row asserts that the report names the
+ * committed angle, so a skipped `show_ortho` or a skipped tick, whose only
+ * redraw is the resize's of the held plane, goes red. The fingerprint check
+ * stays beside it.
  */
 async function observeObliqueAngles(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
   try {
     const page = await openPage(browser, url, { folder });
     await pickSeries(page, 0, 1);
+    // D1's pass 7 ruling: one rectangle mark on the stack image, left
+    // selected, before the row enters the MPR modes. The probe behind the
+    // pass 7 review measured it staying selected through coronal and
+    // oblique, and Backspace on the page deleting it, so the row's mark
+    // checks watch the delete keys for real.
+    await page.waitForFunction(() => Boolean(viewports[0] && viewports[0].scale),
+      null, { timeout: 30000 });
+    await page.locator("#tool-rect").click();
+    const stackBox = await page.locator('.cell[data-cell="0"]').boundingBox();
+    await page.mouse.move(stackBox.x + stackBox.width / 3, stackBox.y + stackBox.height / 3);
+    await page.mouse.down();
+    await page.mouse.move(stackBox.x + (2 * stackBox.width) / 3, stackBox.y + (2 * stackBox.height) / 3,
+      { steps: 6 });
+    await page.mouse.up();
+    const marksBefore = await noteCount(page);
+    assert.equal(marksBefore, 1, "the stack image holds the one rectangle mark, D1");
+    const selectedBefore = await page.evaluate(() => selected);
+    assert.ok(selectedBefore !== null, "the drawn mark is selected, D1");
     await mode(page, 0, "coronal");
     await waitFacts(page, 0, 45000);
     await mode(page, 0, "oblique");
@@ -1137,79 +1201,113 @@ async function observeObliqueAngles(url, chromium, folder) {
     assert.deepEqual(shown.inputs, [true, true],
       "the two oblique angle inputs are visible in the oblique mode, D2");
     // The 0-degree baseline every unchanged row reads against: the window
-    // row, the still index, the zoom triple zoomAt leaves behind, the
-    // mark count and the whole drawn bitmap, S2's pass 6 ruling.
+    // row, the still index, the zoom triple zoomAt leaves behind, the mark
+    // count the stack draw left behind and the whole drawn bitmap, S2's
+    // pass 6 ruling.
     const before = await page.evaluate((c) => {
       const vp = viewports[c];
       return {
         win: vp.mprWindow, index: vp.mprIndex,
-        zoomMode: vp.zoomMode, panX: vp.panX, panY: vp.panY, scale: vp.scale,
+        zoom: { zoomMode: vp.zoomMode, panX: vp.panX, panY: vp.panY, scale: vp.scale },
       };
     }, 0);
-    const marksBefore = await noteCount(page);
     const zeroBits = await planeFingerprint(page, 0);
     await clearLog(page);
-    // A real reader's edit: the click that focuses the field, the
-    // Backspace that clears the 0, the digits, then the commit. The
-    // keyboard events are the point, D1: fill inserts text with no key
-    // events, so onKey never ran and the pass 5 row passed beside a page
-    // whose shortcuts ate every digit.
+    // A real reader's edit: the click that focuses the field, then the
+    // keys D1's pass 7 ruling names, Backspace and Delete with the mark
+    // selected, a leading "-", the digits and one ArrowUp, then the
+    // commit. The keyboard events are the point, D1: fill inserts text
+    // with no key events, so onKey never ran and the pass 5 row passed
+    // beside a page whose shortcuts ate every digit.
     const angleInput = page.locator('.cell[data-cell="0"] .mpr-angle-x');
     await angleInput.click();
+    // Backspace and Delete in the field edit the field and reach no
+    // shortcut, the typingTarget guard's own work: with the mark selected,
+    // either key on the page would reach deleteSelected.
     await page.keyboard.press("Backspace");
-    await page.keyboard.type("30");
-    await page.keyboard.press("Tab");
-    let angleId = null;
-    for (let waited = 0; waited < 60 && angleId === null; waited += 1) {
-      await page.waitForTimeout(500);
-      const entries = await log(page);
-      const mine = entries.find((entry) => entry.dir === "out" && entry.m.kind === "plane"
-        && entry.m.mode === 4 && entry.m.horizontal === 30);
-      if (mine) angleId = mine.m.id;
-    }
-    assert.ok(angleId !== null,
-      "the 30 degrees typed into the horizontal field sent the oblique plane "
-      + "message carrying the angle, D1");
-    const answered = await page.waitForFunction((id) => window.__log.some((entry) => entry.dir === "in"
-      && entry.m.kind === "facts" && entry.m.ok === true && entry.m.id === id),
-    angleId, { timeout: 30000 });
-    assert.ok(answered, "the angle's plane request was answered by a facts reply, D1");
-    // The typed value reached the cell's own state, and nothing the
-    // shortcuts own moved while the keys were falling: chooseRow would
-    // have sent a window message and moved the window row, an arrow would
-    // have stepped the still index, "-" and "_" would have zoomed, and
-    // Backspace with a selected mark would have deleted it, D1.
-    const afterX = await page.evaluate((c) => viewports[c].mprHorizontal, 0);
-    assert.equal(afterX, 30, "the typed 30 reached the cell's mprHorizontal, D1");
-    assert.deepEqual((await page.evaluate((c) => viewports[c].mprWindow, 0)), before.win,
-      "the window row is unchanged while the angle was typed, D1");
+    await page.keyboard.press("Delete");
+    await angleRowUnchanged(page, 0, before, marksBefore, selectedBefore,
+      "after Backspace and Delete in the field");
+    // A leading "-" and the digits type -30: "-" would zoom, "3" would
+    // choose window row 3 and "0" would fit, were they not the field's.
+    await page.keyboard.type("-30");
+    await angleRowUnchanged(page, 0, before, marksBefore, selectedBefore,
+      "after the typed -30");
     const windows = (await log(page))
       .filter((entry) => entry.dir === "out" && entry.m.kind === "window");
     assert.equal(windows.length, 0,
       "no window message went out while the angle was typed, the keys never "
       + "reached the page's shortcuts, D1");
-    assert.equal((await state(page, 0)).index, before.index,
-      "the still index is unchanged while the angle was typed, D1");
-    const zoomAfter = await page.evaluate((c) => {
-      const vp = viewports[c];
-      return { zoomMode: vp.zoomMode, panX: vp.panX, panY: vp.panY, scale: vp.scale };
-    }, 0);
-    assert.deepEqual(zoomAfter,
-      { zoomMode: before.zoomMode, panX: before.panX, panY: before.panY, scale: before.scale },
-      "the zoom is unchanged while the angle was typed, D1");
-    assert.equal(await noteCount(page), marksBefore,
-      "the marks are unchanged while the angle was typed, Backspace never "
-      + "reached deleteSelected, D1");
+    await page.keyboard.press("Tab");
+    let commitX = null;
+    for (let waited = 0; waited < 60 && commitX === null; waited += 1) {
+      await page.waitForTimeout(500);
+      const entries = await log(page);
+      const mine = entries.find((entry) => entry.dir === "out" && entry.m.kind === "plane"
+        && entry.m.mode === 4 && entry.m.horizontal === -30);
+      if (mine) commitX = mine.m;
+    }
+    assert.ok(commitX !== null,
+      "the -30 typed into the horizontal field sent the oblique plane "
+      + "message carrying the angle, D1");
+    const answered = await page.waitForFunction((id) => window.__log.some((entry) => entry.dir === "in"
+      && entry.m.kind === "facts" && entry.m.ok === true && entry.m.id === id),
+    commitX.id, { timeout: 30000 });
+    assert.ok(answered, "the angle's plane request was answered by a facts reply, D1");
+    // The typed value reached the cell's own state, and nothing the
+    // shortcuts own moved while the keys were falling: chooseRow would
+    // have sent a window message and moved the window row, an arrow would
+    // have stepped the still index, "-" would have zoomed, and Backspace
+    // and Delete with the mark selected would have deleted it, D1.
+    const afterX = await page.evaluate((c) => viewports[c].mprHorizontal, 0);
+    assert.equal(afterX, -30, "the typed -30 reached the cell's mprHorizontal, D1");
+    assert.deepEqual((await page.evaluate((c) => viewports[c].mprWindow, 0)), before.win,
+      "the window row is unchanged while the angle was typed, D1");
+    await angleRowUnchanged(page, 0, before, marksBefore, selectedBefore,
+      "after the -30 commit");
+    // D2's pass 7 ruling: the worker's draw tick reports the plane it
+    // drew, and the report names the committed angle, the committed plane
+    // message's own mode, index and two angles. A resize redraws only the
+    // held plane and reports that plane, so a skipped `show_ortho` or a
+    // skipped tick lands no report of its own, and the committed angle's
+    // report never comes.
+    await waitPlaneReport(page, commitX);
+    // One ArrowUp in the field steps the angle by the field's own step of
+    // one degree, page.html's step="1", and the step commits its own
+    // angle: the still index would have stepped instead had the key
+    // reached the page's shortcuts. The Tab commit left the focus on the
+    // vertical field, so the horizontal field is clicked again first.
+    await angleInput.click();
+    await page.keyboard.press("ArrowUp");
+    let commitUp = null;
+    for (let waited = 0; waited < 60 && commitUp === null; waited += 1) {
+      await page.waitForTimeout(500);
+      const entries = await log(page);
+      const mine = entries.find((entry) => entry.dir === "out" && entry.m.kind === "plane"
+        && entry.m.mode === 4 && entry.m.horizontal === -29);
+      if (mine) commitUp = mine.m;
+    }
+    assert.ok(commitUp !== null,
+      "the ArrowUp stepped the field to -29 and its change sent the oblique "
+      + "plane message carrying the stepped angle, D1");
+    const afterUp = await page.evaluate((c) => viewports[c].mprHorizontal, 0);
+    assert.equal(afterUp, -29,
+      "the ArrowUp stepped the field's angle to -29, the step=\"1\" field's "
+      + "own step, D1");
+    await angleRowUnchanged(page, 0, before, marksBefore, selectedBefore,
+      "after the ArrowUp step");
+    await waitPlaneReport(page, commitUp);
     // S2, the pass 6 ruling: the row reads the redrawn bitmap and asserts
-    // that it changed, beside the facts grid, so a defect that answers new
-    // facts and leaves the canvas on the 0-degree draw is red here.
+    // that it changed, beside the facts grid and beside D2's report of the
+    // drawn plane, so a defect that answers new facts and leaves the
+    // canvas on the 0-degree draw is red here in its fingerprint too.
     const rotated = (await state(page, 0)).facts;
     assert.ok(rotated.width !== zeroDegree.width || rotated.height !== zeroDegree.height,
-      `the 30 degree oblique drew a new plane, its facts grid ${rotated.width} by `
+      `the 29 degree oblique drew a new plane, its facts grid ${rotated.width} by `
       + `${rotated.height} left the 0-degree 49 by 97, D2`);
     const rotatedBits = await planeFingerprint(page, 0);
     assert.notEqual(rotatedBits, zeroBits,
-      `the 30 degree oblique redrew the bitmap, its fingerprint ${rotatedBits} `
+      `the 29 degree oblique redrew the bitmap, its fingerprint ${rotatedBits} `
       + `left the 0-degree ${zeroBits}, S2`);
     // The vertical field commits by Enter, the keyboard's other way a
     // reader commits the field, D1.
@@ -1218,20 +1316,20 @@ async function observeObliqueAngles(url, chromium, folder) {
     await page.keyboard.press("Backspace");
     await page.keyboard.type("15");
     await page.keyboard.press("Enter");
-    let verticalId = null;
-    for (let waited = 0; waited < 60 && verticalId === null; waited += 1) {
+    let commitY = null;
+    for (let waited = 0; waited < 60 && commitY === null; waited += 1) {
       await page.waitForTimeout(500);
       const entries = await log(page);
       const mine = entries.find((entry) => entry.dir === "out" && entry.m.kind === "plane"
         && entry.m.mode === 4 && entry.m.vertical === 15);
-      if (mine) verticalId = mine.m.id;
+      if (mine) commitY = mine.m;
     }
-    assert.ok(verticalId !== null,
+    assert.ok(commitY !== null,
       "the 15 degrees typed into the vertical field sent the oblique plane "
       + "message carrying the angle, committed by Enter, D1");
     const answeredY = await page.waitForFunction((id) => window.__log.some((entry) => entry.dir === "in"
       && entry.m.kind === "facts" && entry.m.ok === true && entry.m.id === id),
-    verticalId, { timeout: 30000 });
+    commitY.id, { timeout: 30000 });
     assert.ok(answeredY, "the vertical angle's plane request was answered by a facts reply, D1");
     const afterY = await page.evaluate((c) => viewports[c].mprVertical, 0);
     assert.equal(afterY, 15, "the typed 15 reached the cell's mprVertical, D1");
@@ -1239,13 +1337,130 @@ async function observeObliqueAngles(url, chromium, folder) {
       "the still index is still unchanged after the Enter commit, D1");
     assert.equal(await noteCount(page), marksBefore,
       "the marks are still unchanged after the Enter commit, D1");
+    await waitPlaneReport(page, commitY);
     const finalBits = await planeFingerprint(page, 0);
     assert.notEqual(finalBits, zeroBits,
       "the vertical angle's commit redrew the bitmap away from the 0-degree "
       + `draw, its fingerprint ${finalBits}, S2`);
     console.log("D1: the typed angles commit by Tab and by Enter, reach mprHorizontal and "
       + "mprVertical, and leave the window row, the still index, the zoom and the marks "
-      + "unchanged, and S2: the redrawn bitmap left the 0-degree draw");
+      + "unchanged, and D2: the draw tick's report names the committed angle, and S2: "
+      + "the redrawn bitmap left the 0-degree draw");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * The focus and marks row, N1's and N2's lead rulings after slice D review
+ * pass 7. N1: Enter commits the angle and returns focus to the cell, so
+ * the arrows step slices again after the commit instead of stepping the
+ * committed angle, and each step sends the slice's own plane. The oblique
+ * plane's own still index has no axis to step, the page's extent table
+ * names extents for the named modes only, so the row also steps the named
+ * plane's slice, coronal, the arrows actually move. N2: Backspace
+ * and Delete in an MPR cell delete nothing the cell does not draw, the
+ * pointer down refusing every mark tool there by name, so the delete
+ * refuses there too with the status the tools give and the selected mark
+ * the stack image keeps survives.
+ */
+async function observeFocusAndMarks(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await page.waitForFunction(() => Boolean(viewports[0] && viewports[0].scale),
+      null, { timeout: 30000 });
+    // The mark the MPR cell does not draw, N2: one rectangle on the stack
+    // image, left selected.
+    await page.locator("#tool-rect").click();
+    const stackBox = await page.locator('.cell[data-cell="0"]').boundingBox();
+    await page.mouse.move(stackBox.x + stackBox.width / 3, stackBox.y + stackBox.height / 3);
+    await page.mouse.down();
+    await page.mouse.move(stackBox.x + (2 * stackBox.width) / 3, stackBox.y + (2 * stackBox.height) / 3,
+      { steps: 6 });
+    await page.mouse.up();
+    const marksBefore = await noteCount(page);
+    assert.equal(marksBefore, 1, "the stack image holds the one rectangle mark, N2");
+    const selectedBefore = await page.evaluate(() => selected);
+    assert.ok(selectedBefore !== null, "the drawn mark is selected, N2");
+    await mode(page, 0, "oblique");
+    await waitFacts(page, 0, 45000);
+    assert.equal(await page.evaluate(() => selected), selectedBefore,
+      "the mark is still selected in the oblique mode, N2");
+    // N1: the angle commits by Enter, real key events, and the commit
+    // returns focus to the cell.
+    const angleInput = page.locator('.cell[data-cell="0"] .mpr-angle-x');
+    await angleInput.click();
+    await clearLog(page);
+    await page.keyboard.press("Backspace");
+    await page.keyboard.type("15");
+    await page.keyboard.press("Enter");
+    let commit = null;
+    for (let waited = 0; waited < 60 && commit === null; waited += 1) {
+      await page.waitForTimeout(500);
+      const entries = await log(page);
+      const mine = entries.find((entry) => entry.dir === "out" && entry.m.kind === "plane"
+        && entry.m.mode === 4 && entry.m.horizontal === 15);
+      if (mine) commit = mine.m;
+    }
+    assert.ok(commit !== null,
+      "the 15 degrees typed into the horizontal field sent the oblique plane "
+      + "message carrying the angle, committed by Enter, N1");
+    const answered = await page.waitForFunction((id) => window.__log.some((entry) => entry.dir === "in"
+      && entry.m.kind === "facts" && entry.m.ok === true && entry.m.id === id),
+    commit.id, { timeout: 30000 });
+    assert.ok(answered, "the committed angle's plane request was answered by a facts reply, N1");
+    assert.equal(await page.evaluate(() => document.activeElement === document.body), true,
+      "Enter commits the angle and returns focus to the cell, N1");
+    // The arrow reached the page's shortcuts, not the field: the committed
+    // angle did not move, where a field that kept the focus would have
+    // stepped it to 14.
+    await page.keyboard.press("ArrowDown");
+    await page.waitForTimeout(800);
+    assert.equal(await page.evaluate((c) => viewports[c].mprHorizontal, 0), 15,
+      "ArrowDown after the Enter commit reached the page's shortcuts, the "
+      + "committed angle did not move, N1");
+    // The arrows step slices again. The oblique plane's still index has no
+    // axis to step, the page's extent table names extents for the named
+    // modes only, so the slice the arrows step is the named plane's: the
+    // cell goes back to coronal, the mode the fixture's rows step, and one
+    // ArrowDown steps the slice and sends the slice's own plane.
+    await mode(page, 0, "coronal");
+    await waitFacts(page, 0, 45000);
+    const indexBefore = (await state(page, 0)).index;
+    await page.keyboard.press("ArrowDown");
+    await page.waitForFunction((index) => viewports[0].mprIndex === index + 1,
+      indexBefore, { timeout: 30000 });
+    assert.equal((await state(page, 0)).index, indexBefore + 1,
+      "ArrowDown after the Enter commit steps the slice, N1");
+    await page.waitForFunction((index) => window.__log.some((entry) => entry.dir === "out"
+      && entry.m.kind === "plane" && entry.m.index === index),
+    indexBefore + 1, { timeout: 30000 });
+    const stepPlanes = (await log(page))
+      .filter((entry) => entry.dir === "out" && entry.m.kind === "plane"
+        && entry.m.index === indexBefore + 1);
+    assert.ok(stepPlanes.length > 0,
+      "the slice step sent its own plane message, N1");
+    // N2: Backspace and Delete on the cell, focus off the field and the
+    // mark still selected, delete nothing the cell does not draw, and the
+    // refusal names itself the way the mark tools' does.
+    await page.keyboard.press("Backspace");
+    assert.equal(await noteCount(page), marksBefore,
+      "Backspace on the MPR cell deleted nothing the cell does not draw, N2");
+    assert.match(await statusText(page), /not deleted in an MPR mode/,
+      "the Backspace refusal names the MPR mode, N2");
+    assert.equal(await page.evaluate(() => selected), selectedBefore,
+      "the mark keeps its selection through the refused Backspace, N2");
+    await page.keyboard.press("Delete");
+    assert.equal(await noteCount(page), marksBefore,
+      "Delete on the MPR cell deleted nothing the cell does not draw, N2");
+    assert.equal(await page.evaluate(() => selected), selectedBefore,
+      "the mark keeps its selection through the refused Delete, N2");
+    console.log("N1: Enter commits the angle and returns focus to the cell, so ArrowDown "
+      + "steps the slice, and N2: Backspace and Delete on the MPR cell delete nothing the "
+      + "cell does not draw");
     await page.close();
   } finally {
     await browser.close();
@@ -1337,6 +1552,8 @@ async function main() {
     await observePlaneCamera(server.url, chromium, folder);
     await observeObliqueAngles(server.url, chromium, folder);
     console.log("the angle row: all asserted");
+    await observeFocusAndMarks(server.url, chromium, folder);
+    console.log("the focus and marks row: all asserted");
     ensureVolumeTrapProbe();
     const armed = await startViewer(binary, { OCELLI_TEST_ARMING: "1" });
     console.log(`armed viewer ${armed.url} pid ${armed.pid}`);
