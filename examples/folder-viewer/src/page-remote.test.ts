@@ -1584,8 +1584,10 @@ describe("the interpolation selector's remote trial and its refusals", () => {
     expect((run.h.context.remoteOwner as Record<string, unknown>).interpSent)
       .toEqual({ mode: 1, generation: 2 });
     // The first batch's terminal refusal names the old trial's generation.
-    // The page restores nothing: the failed generation is no longer the
-    // newest intent, and the newer trial's mode stays committed.
+    // The newer choice's epoch already deleted the old batch's pending
+    // entry, so the failure never reaches the restore handler, and the
+    // generation comparison beside the restore is defence. The page
+    // restores nothing and the newer trial's mode stays committed.
     run.pair.render.deliver({ kind: "status", id: first.id, ok: false, code: "cpu raster refused",
       interpolationGeneration: 1, previousInterpolation: 0 });
     expect((run.vp as Record<string, unknown>).interpolation).toBe(1);

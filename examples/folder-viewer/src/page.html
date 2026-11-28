@@ -6789,6 +6789,22 @@ async function pumpMain(vp) {
           schedulePrefetch(vp);
         }
         key = cacheKey(image, vp);
+        // F-246, review pass 2 D1. The cap refusal at the send point: a
+        // committed or trialled Linear whose target the layout re-derived
+        // over the cap, a device pixel ratio change among them, refuses
+        // before the request is built. The committed mode and the last
+        // usable frame stay, a trial ends, and the named refusal shows for
+        // the active cell. The choice, the gesture, the link and one to one
+        // refuse earlier through the same displayTargetRefusal.
+        const capRefusal = displayTargetRefusal(image, vp);
+        if (capRefusal) {
+          if (vp.interpTrial) {
+            vp.interpTrial = null;
+            updateInterpControl(vp);
+          }
+          if (vp.cell === activeCell) status.textContent = capRefusal;
+          break;
+        }
         const transport = { file: null };
         const grey = await fetchGrey(image, vp, { owner: vp, purpose: "render", signal: vp.mainAbort.signal, current: () => !moved() && !vp.videoTrial, transport });
         if (moved()) {
@@ -6952,6 +6968,14 @@ function chooseInterpolation(vp, mode) {
     refuseInterpolation(vp, "this image has a colour space this build cannot draw");
     return;
   }
+  // F-246, review pass 2 D1. The cap refusal at the choice, before the
+  // trial exists: a Linear choice whose target would exceed the cap keeps
+  // the committed mode, the old pixels and the geometry, and shows the
+  // named refusal, the same refusal the zoom gesture shows. The hypothetical
+  // view carries the trial so the derivation reads the mode the choice
+  // would commit.
+  const capRefusal = displayTargetRefusal(image, { ...vp, interpTrial: { mode } });
+  if (capRefusal) { refuseInterpolation(vp, capRefusal); return; }
   vp.interpTrial = { mode };
   pumpMain(vp);
 }
@@ -7112,6 +7136,23 @@ function cacheKey(image, view) {
 // allocation. The page derives the same cap before it changes the view
 // geometry, so the refused zoom never sends the overlarge request at all.
 const DISPLAY_TARGET_CAP = 8192 * 8192;
+
+// F-246, review pass 2 D1. The named refusal the cap produces, written by
+// every path that would commit an overlarge target.
+const DISPLAY_TARGET_REFUSAL = "The display target is larger than this preview will draw.";
+
+// F-246, review pass 2 D1. The cap refusal beside the one derivation. Every
+// point that commits a display target, the choice, the zoom gesture, the
+// zoom link, one to one and the send the pump owes, asks this one function,
+// which derives the hypothetical or committed view's request through
+// displayRequestFor and names the refusal when its extent exceeds the cap.
+// A view that derives no display request, a Nearest among them, is never
+// refused here.
+function displayTargetRefusal(image, view) {
+  const display = displayRequestFor(image, view);
+  if (display && display[1] * display[2] > DISPLAY_TARGET_CAP) return DISPLAY_TARGET_REFUSAL;
+  return "";
+}
 
 // F-246. One display request for this image in this view, or null. Only a
 // selected or trialled Linear sends one: the committed Nearest draws the
@@ -8999,6 +9040,17 @@ function enterOneToOne(vp, request) {
     }
     return false;
   }
+  // F-246, review pass 2 D1. The cap refusal before the mode changes: a
+  // frame whose identity target would exceed the cap keeps the view and
+  // the last usable frame, and the requesting entry point shows the named
+  // refusal. A linked target keeps its own mode and shows no reason, the
+  // same convention its own unsuitability follows.
+  const capImage = currentImage(vp);
+  const capRefusal = capImage ? displayTargetRefusal(capImage, { ...vp, zoomMode: "one" }) : "";
+  if (capRefusal) {
+    if (request && vp.cell === activeCell) status.textContent = capRefusal;
+    return false;
+  }
   const ratio = window.devicePixelRatio || 1;
   // A ratio whose whole CSS pixel step is past the search cap has no
   // device-aligned box, so the entry refuses silently and changes nothing,
@@ -9771,17 +9823,16 @@ function zoomAt(vp, clientX, clientY, factor) {
   // F-246, the D4 ruling. A Linear request over the capacity limit refuses
   // before the zoom changes: the zoom that would derive the overlarge
   // target is not applied, the cell keeps its last usable frame, and the
-  // named refusal shows in the sentence line. The hypothetical view reuses
-  // displayRequestFor, the one derivation of the target extent, with only
-  // the scale and mode the gesture would commit; a Nearest cell derives no
-  // display request and is never refused here.
+  // named refusal shows in the sentence line. Review pass 2 D1: the check
+  // is displayTargetRefusal, the one refusal beside displayRequestFor that
+  // every target-committing path asks, with only the scale and mode the
+  // gesture would commit; a Nearest cell derives no display request and is
+  // never refused here.
   const image = currentImage(vp);
   if (image) {
-    const display = displayRequestFor(image, { ...vp, scale: next, zoomMode: "free" });
-    if (display && display[1] * display[2] > DISPLAY_TARGET_CAP) {
-      if (vp.cell === activeCell) {
-        status.textContent = "The display target is larger than this preview will draw.";
-      }
+    const refusal = displayTargetRefusal(image, { ...vp, scale: next, zoomMode: "free" });
+    if (refusal) {
+      if (vp.cell === activeCell) status.textContent = refusal;
       return;
     }
   }
@@ -11003,8 +11054,13 @@ function renderLens(vp) {
   // with source coordinates, so the lens refuses: a shown lens hides with
   // the named sentence, and it never draws from the target raster. It shows
   // again when the cell returns to Nearest, from the source-size reply the
-  // commit drew.
-  if (node && (vp.interpTrial ? vp.interpTrial.mode : vp.interpolation) === 1) {
+  // commit drew. Review pass 2 D2: the second term reads what vp.grey
+  // actually holds, the reply's own interpolation mode, so between choosing
+  // Nearest and its source-size reply landing, when the trial's mode is
+  // already 0 but the grey is still the Linear target raster, the lens
+  // stays refused and never draws through source coordinates.
+  if (node && ((vp.interpTrial ? vp.interpTrial.mode : vp.interpolation) === 1
+    || (vp.grey && vp.grey.interpMode != null))) {
     const wasShown = !node.hidden;
     if (!node.hidden) node.hidden = true;
     if (wasShown && vp.cell === activeCell) status.textContent = LENS_LINEAR_UNAVAILABLE;
@@ -11080,6 +11136,10 @@ function renderLens(vp) {
   context.lineWidth = 2;
   context.strokeStyle = "#dedede";
   context.stroke();
+  // F-246, review pass 2 N2. The lens's own refusal sentence leaves the
+  // status line when the lens shows again, so the unavailability it named
+  // does not outlive the lens on the return to Nearest.
+  if (node.hidden && status.textContent === LENS_LINEAR_UNAVAILABLE) status.textContent = "";
   node.hidden = false;
 }
 
@@ -15290,11 +15350,20 @@ function copyZoom(source) {
     }
     if (source.zoomMode === "fit") {
       vp.zoomMode = "fit";
+      layoutViewport(vp);
     } else {
+      // F-246, review pass 2 D1. The link refuses before the geometry
+      // changes: a linked cell whose committed or trialled Linear would
+      // derive a target over the cap keeps its own scale and its last
+      // usable frame, and the named refusal shows in the sentence line of
+      // the gesture's active source cell.
+      const nextScale = fitScale(vp) * source.scale / fitted;
+      const refusal = displayTargetRefusal(currentImage(vp), { ...vp, zoomMode: "free", scale: nextScale });
+      if (refusal) { status.textContent = refusal; continue; }
       vp.zoomMode = "free";
-      vp.scale = fitScale(vp) * source.scale / fitted;
+      vp.scale = nextScale;
+      layoutViewport(vp);
     }
-    layoutViewport(vp);
   }
 }
 </script>

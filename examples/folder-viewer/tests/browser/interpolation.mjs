@@ -693,6 +693,30 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     observations.push({ case: "choose-linear", cell0: linear0, cell1: linear1 });
     console.error("case done:", "choose-linear");
 
+    // The pass 2 S1 row. A window choice under a committed Linear runs
+    // through chooseWindow's trial view, which carries the viewport's own
+    // interpolation state and geometry, so the trial's own request, the
+    // first one this choice sends, draws at the display target, the mode
+    // and the extent beside the chosen window. Without the trial view's
+    // rotation the fit derivation is NaN, the trial's own request derives
+    // no display target, and the first request arrives mode-less.
+    const s1Mark = previews.headers.length;
+    await page.evaluate(() => chooseWindow(viewports[0],
+      { override: { center: "100", width: "300", fn: "LINEAR" } }));
+    let s1Requests = [];
+    for (let waited = 0; waited < 100; waited += 1) {
+      s1Requests = previews.headers.slice(s1Mark);
+      if (s1Requests.length >= 1) break;
+      await page.waitForTimeout(100);
+    }
+    assert.ok(s1Requests.length >= 1, "the window choice sent its trial request");
+    assert.equal(s1Requests[0].mode, "1",
+      "the window trial's own request carries the committed Linear");
+    assert.deepEqual([Number(s1Requests[0].width), Number(s1Requests[0].height)], fitWant,
+      "the window trial's own request carries the display target");
+    observations.push({ case: "window-trial-display", requests: s1Requests.length });
+    console.error("case done:", "window-trial-display");
+
     // AC6, the window leg. The W/L drag runs through the display request:
     // the headers carry the mode and the target beside the dragged window,
     // and the drawn bytes are the dragged window's own blend.
@@ -971,9 +995,116 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     observations.push({ case: "linear-back-to-nearest", cell0: backNearest });
     console.error("case done:", "linear-back-to-nearest");
 
-    // The D2 ruling: a new series starts Nearest with no trial. Cell 0
-    // carries the settled state from the legs above; loading the other
-    // series into it resets the mode and clears any trial.
+    // The D1 ruling after review pass 2, the link half. The zoom link moves
+    // the committed Linear cell's scale too, so a linked zoom can carry it
+    // over the 8192 by 8192 target cap. Two admitted zooms move the linked
+    // cell under the cap and it re-derives its own target, and the third
+    // refuses before any geometry changes: the linked cell keeps its own
+    // scale, its backing and its last usable frame, the named refusal shows
+    // in the sentence line, and no over-cap request is ever sent.
+    await page.locator("#link").click();
+    await page.locator("#link-zoom").click();
+    await page.keyboard.press("Escape");
+    const linkBox = await page.evaluate(() => {
+      const rect = viewports[0].dom.canvas.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    });
+    const linkBackingBefore = (await cellState(page, 1, [])).backing;
+    const linkZoom = async () => {
+      await page.evaluate(({ x, y }) => {
+        zoomAt(viewports[0], x, y, 4);
+        copyZoom(viewports[0]);
+      }, linkBox);
+    };
+    await linkZoom();
+    await linkZoom();
+    await page.waitForFunction((old) => {
+      const canvas = viewports[1].dom.canvas;
+      return canvas.width !== old[0] || canvas.height !== old[1];
+    }, linkBackingBefore, { timeout: 20000 });
+    await page.waitForTimeout(300);
+    const linkUsable = await cellState(page, 1, points);
+    const linkStatus = await page.evaluate(() => document.getElementById("status").textContent);
+    const linkRun = await page.evaluate(() => {
+      const rect = viewports[0].dom.canvas.getBoundingClientRect();
+      zoomAt(viewports[0], rect.left + rect.width / 2, rect.top + rect.height / 2, 4);
+      copyZoom(viewports[0]);
+      return {
+        status: document.getElementById("status").textContent,
+        targetScale: viewports[1].scale,
+        sourceScale: viewports[0].scale,
+      };
+    });
+    assert.equal(linkRun.status, CAP_SENTENCE, "the linked zoom shows the named cap refusal");
+    const linkRefused = await cellState(page, 1, points);
+    assert.equal(linkRefused.select, "1", "the refused link keeps the committed Linear");
+    assert.deepEqual(linkRefused.backing, linkUsable.backing,
+      "the refused link keeps the last usable backing");
+    assert.deepEqual(linkRefused.pixels, linkUsable.pixels,
+      "the refused link keeps the last usable frame's bytes");
+    const linkRequests = previews.headers.filter((request) => request.mode === "1"
+      && Number(request.width) * Number(request.height) > 8192 * 8192);
+    assert.deepEqual(linkRequests, [], "no over-cap display request was sent by the link");
+    observations.push({ case: "cap-refusal-link", linkStatus, targetScale: linkRun.targetScale });
+    console.error("case done:", "cap-refusal-link");
+    await page.locator("#link").click();
+    await page.locator("#link-zoom").click();
+    await page.keyboard.press("Escape");
+
+    // The D1 ruling after review pass 2, the choice half. A Nearest cell
+    // zoomed past the cap derives no display request, so the zoom gesture
+    // admits it, and choosing Linear there would send a target over the
+    // cap. The choice refuses before any geometry changes: no trial, the
+    // committed Nearest keeps the selector, the zoomed cell keeps its last
+    // usable frame, the named refusal shows, and no request is sent.
+    const choiceCapBefore = await cellState(page, 0, points);
+    const choiceCapRun = await page.evaluate(() => {
+      const vp = viewports[0];
+      const before = { scale: vp.scale, backing: [vp.dom.canvas.width, vp.dom.canvas.height] };
+      chooseInterpolation(vp, 1);
+      return {
+        scale: vp.scale,
+        backing: [vp.dom.canvas.width, vp.dom.canvas.height],
+        select: vp.dom.interpSelect.value,
+        interpolation: vp.interpolation,
+        trial: vp.interpTrial ? vp.interpTrial.mode : null,
+        status: document.getElementById("status").textContent,
+        before,
+      };
+    });
+    assert.ok(choiceCapRun.scale * 32 > 8192,
+      "the zoomed Nearest cell's Linear target would exceed the cap");
+    assert.equal(choiceCapRun.status, CAP_SENTENCE, "the choice shows the named cap refusal");
+    assert.equal(choiceCapRun.select, "0", "the refused choice keeps the committed Nearest");
+    assert.equal(choiceCapRun.interpolation, 0, "the refused choice commits no mode");
+    assert.equal(choiceCapRun.trial, null, "the refused choice leaves no trial");
+    assert.equal(choiceCapRun.scale, choiceCapRun.before.scale, "the refused choice changed no scale");
+    assert.deepEqual(choiceCapRun.backing, choiceCapRun.before.backing,
+      "the refused choice changed no backing");
+    const choiceCapAfter = await cellState(page, 0, points);
+    assert.deepEqual(choiceCapAfter.pixels, choiceCapBefore.pixels,
+      "the refused choice keeps the last usable frame's bytes");
+    const choiceRequests = previews.headers.filter((request) => request.mode === "1"
+      && Number(request.width) * Number(request.height) > 8192 * 8192);
+    assert.deepEqual(choiceRequests, [], "no over-cap display request was sent by the choice");
+    observations.push({ case: "cap-refusal-choice", scale: choiceCapRun.scale });
+    console.error("case done:", "cap-refusal-choice");
+
+    // The D2 ruling: a new series starts Nearest with no trial. The pass 2
+    // D3 row: cell 0 first settles Linear at fit and re-chooses Linear so a
+    // trial is in flight when the other series loads, because only a Linear
+    // state can tell the reset from a carried-over mode. Loading the series
+    // resets the mode, clears the trial and supersedes the in-flight reply.
+    await page.keyboard.press("Shift+r");
+    await waitSettled(page, 0);
+    await page.waitForTimeout(300);
+    await choose(page, 0, 1);
+    await waitDisplayReply(page, 0);
+    const settledLinear = await cellState(page, 0, points);
+    assert.equal(settledLinear.select, "1", "the cell settles Linear before the series change");
+    assert.deepEqual(settledLinear.backing, fitWant, "the settled Linear draws at the fit target");
+    const pendingMark = previews.headers.length;
+    await choose(page, 0, 1);
     await page.locator("#series-list button", { hasText: "#2" }).click();
     await waitSettled(page, 0);
     const newSeries = await cellState(page, 0, points);
@@ -981,6 +1112,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     assert.equal(newSeries.interpolation, 0, "the new series commits no mode");
     assert.equal(newSeries.trial, null, "the new series keeps no trial");
     assert.equal(newSeries.source, null, "the new series draws the source-size reply");
+    assert.ok(previews.headers.length > pendingMark, "the in-flight trial's request was sent");
     for (let index = 0; index < points.length; index += 1) {
       const [x, y] = points[index];
       const want = windowByte(128, 256, rampBBytes[y * 32 + x]);

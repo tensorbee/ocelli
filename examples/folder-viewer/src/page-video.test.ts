@@ -21,8 +21,10 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     // F-246. The selector state the painters resync, a collaborator these
     // transitions do not assert on, and the display request the preview
     // request path derives, which returns null for a view without the
-    // viewport's own interpolation state.
+    // viewport's own interpolation state. The cap refusal beside it never
+    // fires in these scheduling rows.
     updateInterpControl: vi.fn(), displayRequestFor: vi.fn(() => null),
+    displayTargetRefusal: vi.fn(() => ""),
     ...globals });
   for (const name of new Set(["remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", ...names])) {
     const text = functions.get(name);

@@ -1120,6 +1120,56 @@ async function lensLinear(page, url) {
       at: vp.lens ? { x: vp.lens.x, y: vp.lens.y } : null,
     };
   });
+  // The pass 2 D2 race, derived by hand from synthetic.rs sample_hu and
+  // PS3.3 C.11.2.1.2.1's window (centre 40, width 400) on slice 0. The
+  // settled Linear at scale 2 holds the 256 by 192 target raster in the
+  // cell's grey, and choosing Nearest starts its trial while the grey is
+  // still that raster, until the source-size reply lands. In that window
+  // the lens guard must read what the grey holds, not the trial's mode: the
+  // zoom's layout re-render in the same task must refuse, because the disc
+  // would otherwise draw the target raster through source coordinates. The
+  // lens sits at image point (64, 48), sample_hu's body at 40 HU, whose
+  // display byte is ((40 - 39.5) / 399 + 0.5) * 255 rounded once, 128. The
+  // target raster's texel (64, 48) samples source (32.25, 24.25), whose
+  // four neighbours (31, 23) through (32, 24) all lie outside the body
+  // ellipse, 32^2 * 28^2 + 24^2 * 40^2 = 1,724,416 against 1,254,400, so
+  // all four are air at -1000 HU and the misread disc centre would read 0.
+  await page.evaluate(() => {
+    const vp = activeViewport();
+    vp.zoomMode = "free";
+    vp.scale = 2;
+    layoutViewport(vp);
+  });
+  await choose(1);
+  const race = await page.evaluate(() => {
+    const vp = activeViewport();
+    chooseInterpolation(vp, 0);
+    const rect = vp.dom.canvas.getBoundingClientRect();
+    zoomAt(vp, rect.left + rect.width / 2, rect.top + rect.height / 2, 1.05);
+    const node = vp.dom.lens;
+    const context = node.getContext("2d");
+    return {
+      hidden: node.hidden,
+      words: document.getElementById("status").textContent,
+      disc: Array.from(context.getImageData(node.width / 2, node.height / 2, 1, 1).data),
+    };
+  });
+  // Once the source-size reply lands the lens shows again from the stored
+  // grey at 128, and the lens's own refusal sentence leaves the status line
+  // (the pass 2 N2 row).
+  await page.waitForFunction(() => activeViewport().grey && activeViewport().grey.sourceWidth == null,
+    null, { timeout: 20000 });
+  await page.waitForTimeout(300);
+  const raceAfter = await page.evaluate(() => {
+    const vp = activeViewport();
+    const node = vp.dom.lens;
+    const context = node.getContext("2d");
+    return {
+      hidden: node.hidden,
+      words: document.getElementById("status").textContent,
+      disc: Array.from(context.getImageData(node.width / 2, node.height / 2, 1, 1).data),
+    };
+  });
   return {
     armedRefused,
     armedWords: armed.words,
@@ -1129,6 +1179,10 @@ async function lensLinear(page, url) {
     discUnchanged: Boolean(placed) && placed.disc.join(",") === underLinear.disc.join(","),
     shownAgain: Boolean(placed) && again.hidden === false
       && again.at && again.at.x === placed.at.x && again.at.y === placed.at.y,
+    raceRefused: race.hidden === true,
+    raceDisc: race.disc[0],
+    raceShownAgain: raceAfter.hidden === false && raceAfter.disc[0] === 128,
+    raceWordsCleared: raceAfter.words === "",
   };
 }
 
@@ -1902,10 +1956,11 @@ async function main() {
     // Nearest, and its disc is never redrawn from the target raster the
     // Linear reply puts in the cell's grey.
     rows.lensLinear = await run((page) => lensLinear(page, localServer.url));
-    console.log(`AC2 lead ruling, the lens under Linear: armed refused with "${rows.lensLinear.armedWords}", placed ${rows.lensLinear.placed}, hidden under Linear ${rows.lensLinear.hiddenUnderLinear} with "${rows.lensLinear.linearWords}", disc bytes unchanged ${rows.lensLinear.discUnchanged}, shown again on Nearest ${rows.lensLinear.shownAgain}`);
+    console.log(`AC2 lead ruling, the lens under Linear: armed refused with "${rows.lensLinear.armedWords}", placed ${rows.lensLinear.placed}, hidden under Linear ${rows.lensLinear.hiddenUnderLinear} with "${rows.lensLinear.linearWords}", disc bytes unchanged ${rows.lensLinear.discUnchanged}, shown again on Nearest ${rows.lensLinear.shownAgain}, race refused ${rows.lensLinear.raceRefused} with the misread disc byte ${rows.lensLinear.raceDisc}, shown again at ${rows.lensLinear.raceShownAgain}, sentence cleared ${rows.lensLinear.raceWordsCleared}`);
     if (!rows.lensLinear.armedRefused || !rows.lensLinear.placed
       || !rows.lensLinear.hiddenUnderLinear || !rows.lensLinear.discUnchanged
-      || !rows.lensLinear.shownAgain) {
+      || !rows.lensLinear.shownAgain || !rows.lensLinear.raceRefused
+      || !rows.lensLinear.raceShownAgain || !rows.lensLinear.raceWordsCleared) {
       console.error("AC2: the lens's linear-unavailable case does not hold");
       process.exitCode = 1;
     }

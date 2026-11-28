@@ -709,8 +709,13 @@ const config = tseslint.config(
         // F-246's interpolation.mjs drives the page's own zoomAt for the
         // size-cap refusal row, whose zooms are synchronous page state
         // changes, and names getComputedStyle in its own global comment.
+        // The pass 2 rows drive the choice entry point and the zoom link's
+        // copy the same way, and view-tools's race row starts the Nearest
+        // trial inside the task it reads.
         layoutViewport: "readonly",
         zoomAt: "readonly",
+        copyZoom: "readonly",
+        chooseInterpolation: "readonly",
         lensFactor: "readonly",
         draft: "readonly",
         // F-226's forget.mjs bounds its node-side census fetches with
