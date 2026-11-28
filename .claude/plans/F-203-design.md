@@ -2066,3 +2066,10 @@ this story, and its rotation stays centred at the volume centre.
 - **S1, the tier C branch.** The tier row chooses its tier C expectation by
   whether the worker resolved an adapter, not by whether `navigator.gpu`
   exists in the page.
+
+## Lead rulings after slice D review pass 6
+
+- **D1.** A typed angle commits. `typingTarget` admits `type="number"` inputs beside text and search, so a key typed into an angle input reaches the input and never the page shortcuts. The browser row types an angle with keyboard key events, not `fill`, then asserts that a new plane is drawn, that the window row, the still index, the zoom and the marks are unchanged, and that it goes red with `typingTarget` restored.
+- **S1.** Each canvas-table rejection carries its own code and fixed name. Only ExtentUnavailable is `oversize-surface`. A busy table, an absent surface, tier C with no device, and a SurfaceError are each named for what they are. The Rust map test asserts each mapping on its own, and the JS vocabulary row lists every name.
+- **S2.** The angle row reads the redrawn bitmap and asserts that it changed, beside the facts.
+- **N1.** The tier C branch requires the worker's instrumentation marker, so an uninstrumented worker is red rather than read as an adapter that answered null.
