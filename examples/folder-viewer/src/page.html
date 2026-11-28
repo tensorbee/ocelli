@@ -1152,7 +1152,8 @@ const SVGNS = "http://www.w3.org/2000/svg";
 // the bootstrap line under OCELLI_TEST_ARMING only, so without it nothing
 // here runs and the query flags are inert on every code path whatever the
 // query string carries. Each flag is consumed the first time it is used.
-const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render"];
+const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render",
+  "ocelli-test-wrong-uid", "ocelli-test-probe-adapter"];
 if (window.__ocelliTestArming === true) {
   const asked = new URLSearchParams(window.location.search);
   window.__ocelliTestFlags = REMOTE_TEST_FLAG_NAMES.filter((name) => asked.has(name));
@@ -2798,6 +2799,15 @@ async function remoteDisplay(target) {
     // The test-only trap arm of AC25, stated only on the armed page.
     const trapArm = remoteTestTrapArm("ocelli-test-trap-decode");
     if (trapArm !== undefined) message.testTrap = trapArm;
+    // The test-only wrong-uid arm of AC3, stated only on the armed page.
+    // One shot: the expected instance UID in the stage arguments alone is
+    // replaced with a different, well-formed UID, so the served payload
+    // stays valid and the provider's receipt and the native validation
+    // pass, and the decode route's own triple check refuses `wrong-uid`
+    // before decode. The body itself is never touched.
+    if (remoteTestTrapArm("ocelli-test-wrong-uid") === true) {
+      message.instance = identity.instanceUid + ".1";
+    }
     const transfer = [body];
     if (first) {
       message.port = pair.channel.port1;
@@ -2942,6 +2952,11 @@ function remoteStageRender(pair, owner) {
   // is this spawn's first activating stage, where the flag is consumed.
   const trapArm = remoteTestTrapArm("ocelli-test-trap-render");
   if (trapArm !== undefined) message.testTrap = trapArm;
+  // The test-only adapter probe arm of AC14, stated only on the armed
+  // page. One shot: the render worker's counted wrapper makes one real
+  // adapter attempt, and the worker's counters read 1. An unarmed page
+  // never sends the field, so the normal route counts zero.
+  if (remoteTestTrapArm("ocelli-test-probe-adapter") === true) message.probeAdapter = true;
   let transfer = [];
   if (!pair.renderBound) {
     pair.renderBound = true;
