@@ -1933,10 +1933,8 @@ fn a_linear_exact_window_draws_191_at_140_and_displays_127_500_at_the_centre() {
         .collect();
     let raster = CpuRaster::open(5.0, 1.0, 1.0)
         .unwrap_or_else(|error| unreachable!("the raster opens: {error:?}"));
-    // The function the record carries, as the page's settle batch resolves
-    // it: the record's fn code names the session's VoiFunction, so the
-    // session's chain is read, never a second chain built in the test.
-    assert_eq!(u32_at(facts, 28), 1, "the session drew LINEAR_EXACT");
+    // The session's own chain is read below, never a second chain built in
+    // the test. The record's function code is pinned once, above.
     let session_presentation = session.viewport().presentation();
     let session_view = session.viewport().view();
     // LINEAR_EXACT at the centre displays exactly 127.500.

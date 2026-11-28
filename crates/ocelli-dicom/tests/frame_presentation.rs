@@ -337,6 +337,33 @@ fn a_slot_holding_a_centre_without_a_width_is_not_usable() {
 }
 
 #[test]
+fn a_slot_holding_a_width_without_a_centre_is_not_usable() {
+    // The mirror of the centre-only case, PS3.3 C.11.2.1.2.2: slot 0 holds a
+    // width and no centre, so it is not usable either and the search moves
+    // to slot 1. A rule that stopped at the first slot holding a width would
+    // answer 0.
+    let metadata = enhanced(
+        vec![frame_item(vec![(
+            FRAME_VOI_LUT_SEQUENCE,
+            group_element(vec![
+                (WINDOW_CENTER, texts(VR::DS, &["", "80"])),
+                (WINDOW_WIDTH, texts(VR::DS, &["40", "20"])),
+            ]),
+        )])],
+        None,
+    );
+    let multi = require(MultiframeMetadata::new(&metadata));
+
+    let (centers, widths) = require(frame_window_slots(&multi, 0));
+    assert_eq!(centers.first().copied().flatten(), None);
+    assert_eq!(
+        widths.first().copied().flatten().map(bits),
+        Some(bits(40.0))
+    );
+    assert_eq!(first_usable_window_index(&centers, &widths), 1);
+}
+
+#[test]
 fn an_all_empty_pair_has_no_usable_index() {
     // Every slot empty carries no number. The slots are still reported, and
     // the usable-index search falls back to 0, the local caller's own rule.

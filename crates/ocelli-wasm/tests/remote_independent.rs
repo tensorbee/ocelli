@@ -2261,8 +2261,9 @@ fn independent_rescale_slope_reaches_the_modality_samples() {
 /// pair centre 10 with width None, leave no usable pair and let the
 /// record fall to the automatic window, source 1 and the automatic
 /// index, and taking the first slot regardless of an empty value leaves
-/// the same fall. Both decoys read source 1 and the automatic index,
-/// distinct from this record.
+/// the same fall. Pairing the centres and widths by position after an
+/// empty slot, rather than by slot, would pair a centre with another
+/// slot's width. Every decoy reads a record distinct from this one.
 #[test]
 fn independent_window_index_names_the_first_slot_holding_both() {
     let mut route = StagedDecode::new();
@@ -2355,7 +2356,7 @@ fn independent_monochrome1_record_carries_the_inversion() {
 /// instance carries, beside the sequence, a Window Center with two values
 /// and a Window Width with one, so the window resolver refuses the pair
 /// under its own name `attribute` (C.11.2.1.2, the multi-valued pair is
-/// read by position and a value-count mismatch leaves no pair), and 4
+/// read by position and a value-count mismatch is refused as `attribute`), and 4
 /// bytes of Pixel Data against the declared frame of 4 pixels at 16
 /// allocated bits, 8 bytes by hand arithmetic 4 * 2 = 8, so the native
 /// frame index refuses the value under its own name `decode` (PS3.5
@@ -2431,7 +2432,7 @@ fn a_voi_lut_sequence_refuses_by_name_before_any_window_is_resolved() {
 /// carries, beside the sequence, a Window Center with two values and a
 /// Window Width with one, so the window resolver refuses the pair under
 /// its own name `attribute` (C.11.2.1.2, the multi-valued pair is read by
-/// position and a value-count mismatch leaves no pair), and 4 bytes of
+/// position and a value-count mismatch is refused as `attribute`), and 4 bytes of
 /// Pixel Data against the declared frame of 4 pixels at 16 allocated
 /// bits, 8 bytes by hand arithmetic 4 * 2 = 8, so the native frame index
 /// refuses the value under its own name `decode` (PS3.5 8.1.1, the Value
