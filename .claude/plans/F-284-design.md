@@ -1351,3 +1351,10 @@ geometry disagree the drawn geometry wins.
 - **S1.** `sculptPush`'s side and extent are required. The containment fallback is removed, and the existing rows pass the side `sculptExternal` gives for their press.
 - **S2.** The notch guard's comment says the bound is measured on the named drag, with the measured dip, not derived from the rule.
 - **N1.** The check pump's reliance on a null entry arriving only with a left generation is stated where it is relied on. **N2.** The clamp's comment says the edge holds to the float rounding of the client round trip.
+
+## Lead rulings after slice B review pass 5
+
+- **D1.** A held sculpt holds the view and the image for every input, not only the wheel. One guard near the top of `onKey` refuses every key that changes the view, the image, the cell or the mark set while a sculpt is held, so the slice step, Space, zoom, reset, rotation, flips and the layout keys do nothing until the drag ends. Browser rows press `-` and ArrowDown mid-sculpt and assert that the view and the shown image are unchanged and that no point leaves the image.
+- **D2.** The hold row's ring sits against the image edge and its wheels zoom out, as its comment says, so its "no point leaves the picture" check fails if the view moves.
+- **S1.** A two-cell row proves the wheel's `held` set includes `sculpt`, red with it removed.
+- **N1.** public-api.md names `sculptExternal`'s refusal of a non-finite ring point. **N2.** The edge-rounding comment gives the measured excess in image px. **N3.** The refusal rows' comment says the side is not read before the refusal.
