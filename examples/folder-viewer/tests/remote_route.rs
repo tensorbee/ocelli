@@ -1513,14 +1513,15 @@ fn command(kind: u16, payload: &[u8]) -> Vec<u8> {
 /// session's stage 2: the Grey colormap, one window command carrying the
 /// record's pair and function byte, and an optional invert command, then
 /// the real committed mono draw over a device grid equal to the source
-/// extent. The returned vector is one grey byte per device pixel.
-fn committed_mono_bytes(
+/// extent. The returned session keeps its viewport, so a caller can read
+/// the presentation and camera the draw ran through.
+fn committed_mono_session(
     samples: &[u8],
     columns: u32,
     rows: u32,
     window: (f64, f64, u8),
     invert: Option<bool>,
-) -> Vec<u8> {
+) -> ocelli_wasm::Session {
     use ocelli_viewport::boundary::{
         COLORMAP_GREY, KIND_SET_COLORMAP, KIND_SET_INVERT, KIND_SET_WINDOW,
     };
@@ -1611,7 +1612,21 @@ fn committed_mono_bytes(
         usize::try_from(columns * rows).unwrap_or_else(|_| unreachable!("tiny grid")) * 4,
         "one RGBA device pixel per grid cell"
     );
-    frame
+    session
+}
+
+/// The first byte of each RGBA device pixel the session drew, one per grid
+/// cell.
+fn committed_mono_bytes(
+    samples: &[u8],
+    columns: u32,
+    rows: u32,
+    window: (f64, f64, u8),
+    invert: Option<bool>,
+) -> Vec<u8> {
+    let session = committed_mono_session(samples, columns, rows, window, invert);
+    session
+        .presented_frame()
         .chunks_exact(4)
         .map(|pixel| {
             *pixel
@@ -1805,13 +1820,20 @@ fn a_slope_of_two_draws_128_and_153() {
 /// displays 191.250 and draws 191. A window sent without the function
 /// byte draws the LINEAR bytes, 192 at input 140.
 ///
-/// The display values are asserted through the raster's `display_at`
-/// route: LINEAR_EXACT displays exactly 127.500 at the centre, against
-/// LINEAR's 127.819, and exactly 191.250 at the input 140 row, the value
-/// the drawn byte alone cannot separate from a near-miss shape. A second
+/// The display values are read through the session's own presentation,
+/// the one the drawn bytes came from: the record's function byte names
+/// the session's VoiFunction through the page's settle batch, so the
+/// chain the bytes were drawn with is the chain these assertions read.
+/// LINEAR_EXACT displays exactly 127.500 at the centre, against LINEAR's
+/// 127.819, and exactly 191.250 at the input 140 row, the value the
+/// drawn byte alone cannot separate from a near-miss shape. A second
 /// application of the function decode side would leave the samples as
 /// display values and both of these and the record-side sample assertion
-/// would read them.
+/// would read them. The samples stay the decode route's transferred
+/// values, so the display value is the session's shape over the route's
+/// samples. The LINEAR number at the end is the decoy's own shape, built
+/// for the comparison: it is what a window sent without the function
+/// byte would leave the session at, not this session's state.
 #[test]
 fn a_linear_exact_window_draws_191_at_140_and_displays_127_500_at_the_centre() {
     use ocelli_core::Stored;
@@ -1821,7 +1843,6 @@ fn a_linear_exact_window_draws_191_at_140_and_displays_127_500_at_the_centre() {
     };
     use ocelli_render::CpuRaster;
     use ocelli_viewport::presentation::{Colormap, Presentation};
-    use ocelli_viewport::view::View;
 
     let stored = [-160_i16, -60, 40, 240, 140]
         .into_iter()
@@ -1877,18 +1898,30 @@ fn a_linear_exact_window_draws_191_at_140_and_displays_127_500_at_the_centre() {
     assert_eq!(u32_at(facts, 28), 1, "window_fn LINEAR_EXACT");
     assert_eq!(u32_at(facts, 36), 0, "window_source file pair");
     assert_eq!(route.parse_count(), 1);
-    // The session's stage 2 draw with the record's own function byte.
-    let drawn = committed_mono_bytes(
+    // The session's stage 2 draw with the record's own function byte, the
+    // session kept so the display half reads the presentation it drew
+    // through.
+    let session = committed_mono_session(
         route.samples(),
         5,
         1,
         (40.0, 400.0, function_byte(facts)),
         None,
     );
+    let drawn: Vec<u8> = session
+        .presented_frame()
+        .chunks_exact(4)
+        .map(|pixel| {
+            *pixel
+                .first()
+                .unwrap_or_else(|| unreachable!("an RGBA pixel"))
+        })
+        .collect();
     assert_eq!(drawn, [0, 64, 128, 255, 191], "the LINEAR_EXACT rows");
     // The display value at the centre, through the raster's display_at
-    // route. The samples are the decode route's transferred modality
-    // values, so a second application decode side is already excluded.
+    // route over the session's own presentation and camera. The samples
+    // are the decode route's transferred modality values, so a second
+    // application decode side is already excluded.
     let samples: Vec<Stored> = route
         .samples()
         .chunks_exact(4)
@@ -1900,37 +1933,17 @@ fn a_linear_exact_window_draws_191_at_140_and_displays_127_500_at_the_centre() {
         .collect();
     let raster = CpuRaster::open(5.0, 1.0, 1.0)
         .unwrap_or_else(|error| unreachable!("the raster opens: {error:?}"));
-    let view = View::new();
-    let voi = |function| {
-        VoiTransform::new(None, &[40.0], &[400.0], 0, function, 0.0, 255.0)
-            .unwrap_or_else(|error| unreachable!("the window is in domain: {error:?}"))
-    };
     // The function the record carries, as the page's settle batch resolves
-    // it: the record's fn code names the session's VoiFunction.
-    let record_function = match u32_at(facts, 28) {
-        1 => VoiFunction::LinearExact,
-        _ => VoiFunction::Linear,
-    };
-    let presentation = |function| {
-        Presentation::new(
-            LutChain::new(
-                ModalityTransform::new(None, Some(1.0), Some(0.0))
-                    .unwrap_or_else(|error| unreachable!("the rescale: {error:?}")),
-                voi(function),
-                PhotometricInterpretation::Monochrome2,
-                PresentationLutEvidence::Absent,
-            )
-            .unwrap_or_else(|error| unreachable!("the chain composes: {error:?}")),
-            PhotometricInterpretation::Monochrome2,
-            PresentationLutEvidence::Absent,
-            Colormap::Grey,
-        )
-    };
+    // it: the record's fn code names the session's VoiFunction, so the
+    // session's chain is read, never a second chain built in the test.
+    assert_eq!(u32_at(facts, 28), 1, "the session drew LINEAR_EXACT");
+    let session_presentation = session.viewport().presentation();
+    let session_view = session.viewport().view();
     // LINEAR_EXACT at the centre displays exactly 127.500.
     let exact = raster
         .display_at(
-            &view,
-            &presentation(record_function),
+            session_view,
+            session_presentation,
             &samples,
             [5, 1],
             [5, 1],
@@ -1948,8 +1961,8 @@ fn a_linear_exact_window_draws_191_at_140_and_displays_127_500_at_the_centre() {
     // cannot at these inputs.
     let at_140 = raster
         .display_at(
-            &view,
-            &presentation(record_function),
+            session_view,
+            session_presentation,
             &samples,
             [5, 1],
             [5, 1],
@@ -1962,11 +1975,29 @@ fn a_linear_exact_window_draws_191_at_140_and_displays_127_500_at_the_centre() {
         "LINEAR_EXACT displays 191.250 at the input 140 row"
     );
     // LINEAR at the same sample displays 127.819, the number a window
-    // sent without the function byte would leave the session at.
+    // sent without the function byte would leave the session at. This is
+    // the decoy's own shape, built for the comparison.
+    let voi = |function| {
+        VoiTransform::new(None, &[40.0], &[400.0], 0, function, 0.0, 255.0)
+            .unwrap_or_else(|error| unreachable!("the window is in domain: {error:?}"))
+    };
+    let linear_presentation = Presentation::new(
+        LutChain::new(
+            ModalityTransform::new(None, Some(1.0), Some(0.0))
+                .unwrap_or_else(|error| unreachable!("the rescale: {error:?}")),
+            voi(VoiFunction::Linear),
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        )
+        .unwrap_or_else(|error| unreachable!("the chain composes: {error:?}")),
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+        Colormap::Grey,
+    );
     let linear = raster
         .display_at(
-            &view,
-            &presentation(VoiFunction::Linear),
+            session_view,
+            &linear_presentation,
             &samples,
             [5, 1],
             [5, 1],

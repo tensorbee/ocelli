@@ -2876,10 +2876,14 @@ mod metadata_tests {
 
     /// AC24's positive control. The route's one counted parse helper is
     /// `parse_bounded`, whose counter is incremented at entry and assigned
-    /// nowhere else. Driving it twice over one body reads 2, so the
-    /// read-1 assertions elsewhere in this file and in the fixture file
-    /// are not vacuous: a counter that never accumulated, or a second
-    /// parse helper beside it, would read 1 here and be red.
+    /// nowhere else. Driving it twice over one body reads 2, so a counter
+    /// that never accumulated, one assigned a fresh 1 at entry, would read
+    /// 1 here and be red. This test calls `parse_bounded` directly, so it
+    /// pins that helper's own counter and nothing about which helpers
+    /// elsewhere call it: the read-1 assertions elsewhere in this file and
+    /// in the fixture file are the ones a second counted helper beside it
+    /// would have to satisfy, and the walk test above is what refuses a
+    /// re-parse on a later request.
     #[test]
     fn the_parse_helper_driven_twice_reads_two() {
         let body = multipart(&native_file(false));

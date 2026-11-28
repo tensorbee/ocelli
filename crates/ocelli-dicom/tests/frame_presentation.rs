@@ -304,6 +304,39 @@ fn empty_slots_keep_positions_and_the_first_usable_pair_wins() {
 }
 
 #[test]
+fn a_slot_holding_a_centre_without_a_width_is_not_usable() {
+    // PS3.3 C.11.2.1.2.2. A usable pair needs both a centre and a width,
+    // so a slot holding a centre and no width is not usable and the
+    // search moves past it to the first slot holding both, here slot 1.
+    // A rule that stopped at the first slot holding a centre would pair
+    // centre 10 with width None and answer 0.
+    let metadata = enhanced(
+        vec![frame_item(vec![(
+            FRAME_VOI_LUT_SEQUENCE,
+            group_element(vec![
+                (WINDOW_CENTER, texts(VR::DS, &["10", "80"])),
+                (WINDOW_WIDTH, texts(VR::DS, &["", "20"])),
+            ]),
+        )])],
+        None,
+    );
+    let multi = require(MultiframeMetadata::new(&metadata));
+
+    let (centers, widths) = require(frame_window_slots(&multi, 0));
+    assert_eq!(
+        centers.first().copied().flatten().map(bits),
+        Some(bits(10.0))
+    );
+    assert_eq!(widths.first().copied().flatten(), None);
+    assert_eq!(
+        centers.get(1).copied().flatten().map(bits),
+        Some(bits(80.0))
+    );
+    assert_eq!(widths.get(1).copied().flatten().map(bits), Some(bits(20.0)));
+    assert_eq!(first_usable_window_index(&centers, &widths), 1);
+}
+
+#[test]
 fn an_all_empty_pair_has_no_usable_index() {
     // Every slot empty carries no number. The slots are still reported, and
     // the usable-index search falls back to 0, the local caller's own rule.

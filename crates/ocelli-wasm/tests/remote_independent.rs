@@ -2253,15 +2253,16 @@ fn independent_rescale_slope_reaches_the_modality_samples() {
 
 /// AC17. The record's `window_index` names the first slot holding both a
 /// centre and a width, PS3.3 C.11.2.1.2.2 and C.7.6.16.2.10. Both window
-/// attributes are multi-valued with an empty first slot, so the resolved
-/// slots are centres [None, Some(40)] and widths [None, Some(400)]. The
-/// local route's default is that first usable slot, so the record carries
-/// centre 40, width 400, the file source and index 1. Taking the first
-/// slot regardless of an empty value leaves no usable pair and the record
-/// falls to the automatic window, source 1 and the automatic index, and
-/// pairing by position after the empty slot would pair centre 40 with
-/// width None, the same fall. Both decoys read source 1 and the automatic
-/// index, distinct from this record.
+/// attributes are multi-valued, and the split is asymmetric: centres
+/// [Some(10), Some(40)] and widths [None, Some(400)], so slot 0 holds a
+/// centre and no width. The local route's default is the first usable
+/// slot, so the record carries centre 40, width 400, the file source and
+/// index 1. A rule that stopped at the first slot holding a centre would
+/// pair centre 10 with width None, leave no usable pair and let the
+/// record fall to the automatic window, source 1 and the automatic
+/// index, and taking the first slot regardless of an empty value leaves
+/// the same fall. Both decoys read source 1 and the automatic index,
+/// distinct from this record.
 #[test]
 fn independent_window_index_names_the_first_slot_holding_both() {
     let mut route = StagedDecode::new();
@@ -2282,8 +2283,9 @@ fn independent_window_index_names_the_first_slot_holding_both() {
                 us(0x101, 16),
                 us(0x102, 15),
                 us(0x103, 0),
-                // DS "\\40 ", two values, the first empty.
-                text(0x28, 0x1050, "DS", "\\40"),
+                // DS "10\\40": two centres, and DS "\\400": one width,
+                // so slot 0 holds a centre and no width.
+                text(0x28, 0x1050, "DS", "10\\40"),
                 text(0x28, 0x1051, "DS", "\\400"),
                 text(0x28, 0x1052, "DS", "0"),
                 text(0x28, 0x1053, "DS", "1"),
@@ -2349,13 +2351,23 @@ fn independent_monochrome1_record_carries_the_inversion() {
 }
 
 /// D1. A VOI LUT Sequence (0028,3010) refuses the frame `voi-lut` before
-/// any window is resolved, PS3.3 C.11.2.1.2.2. The instance carries a
-/// resolvable window pair beside the sequence, so the refusal is the
-/// sequence's and nothing else: the staging defers it into the frame's
-/// cached metadata and the decode names it before the window is read. An
-/// implementation that let the branch stand as a no-op would draw the
-/// instance through its linear window and nobody would be told, which is
-/// the quietly-wrong-pixel class.
+/// any window is resolved and before any decode, PS3.3 C.11.2.1.2.2. The
+/// instance carries, beside the sequence, a Window Center with two values
+/// and a Window Width with one, so the window resolver refuses the pair
+/// under its own name `attribute` (C.11.2.1.2, the multi-valued pair is
+/// read by position and a value-count mismatch leaves no pair), and 4
+/// bytes of Pixel Data against the declared frame of 4 pixels at 16
+/// allocated bits, 8 bytes by hand arithmetic 4 * 2 = 8, so the native
+/// frame index refuses the value under its own name `decode` (PS3.5
+/// 8.1.1, the Value is shorter than the declared frame; PS3.3 C.7.6.3).
+/// A route that resolved the window first would answer `attribute` and a
+/// route that decoded first would answer `decode`, so the `voi-lut`
+/// answer pins the sequence refusal ahead of both. The staging defers
+/// the sequence refusal into the frame's cached metadata and the decode
+/// names it before the window is read. An implementation that let the
+/// branch stand as a no-op would draw the instance through its linear
+/// window and nobody would be told, which is the quietly-wrong-pixel
+/// class.
 #[test]
 fn a_voi_lut_sequence_refuses_by_name_before_any_window_is_resolved() {
     use ocelli_wasm::remote::RemoteError;
@@ -2385,13 +2397,13 @@ fn a_voi_lut_sequence_refuses_by_name_before_any_window_is_resolved() {
                 us(0x101, 16),
                 us(0x102, 15),
                 us(0x103, 1),
-                text(0x28, 0x1050, "DS", "40"),
+                text(0x28, 0x1050, "DS", "40\\80"),
                 text(0x28, 0x1051, "DS", "400"),
                 text(0x28, 0x1052, "DS", "0"),
                 text(0x28, 0x1053, "DS", "1"),
                 text(0x28, 0x1056, "CS", "LINEAR"),
                 el(0x28, 0x3010, "SQ", voi_item),
-                el(0x7fe0, 0x10, "OW", vec![0, 0, 0, 0, 0, 0, 0, 0]),
+                el(0x7fe0, 0x10, "OW", vec![0, 0, 0, 0]),
             ]
             .concat(),
         )),
@@ -2413,11 +2425,20 @@ fn a_voi_lut_sequence_refuses_by_name_before_any_window_is_resolved() {
 }
 
 /// D1. A Modality LUT Sequence (0028,3000) refuses the frame
-/// `modality-lut` before any window is resolved, PS3.3 C.11.1. The
-/// sequence replaces rescale, so identity slope beside it is wrong, and
-/// the route refuses instead of guessing. The instance carries rescale and
-/// a resolvable window pair beside the sequence, so the refusal is the
-/// sequence's alone.
+/// `modality-lut` before any window is resolved and before any decode,
+/// PS3.3 C.11.1. The sequence replaces rescale, so identity slope beside
+/// it is wrong, and the route refuses instead of guessing. The instance
+/// carries, beside the sequence, a Window Center with two values and a
+/// Window Width with one, so the window resolver refuses the pair under
+/// its own name `attribute` (C.11.2.1.2, the multi-valued pair is read by
+/// position and a value-count mismatch leaves no pair), and 4 bytes of
+/// Pixel Data against the declared frame of 4 pixels at 16 allocated
+/// bits, 8 bytes by hand arithmetic 4 * 2 = 8, so the native frame index
+/// refuses the value under its own name `decode` (PS3.5 8.1.1, the Value
+/// is shorter than the declared frame; PS3.3 C.7.6.3). A route that
+/// resolved the window first would answer `attribute` and a route that
+/// decoded first would answer `decode`, so the `modality-lut` answer
+/// pins the sequence refusal ahead of both.
 #[test]
 fn a_modality_lut_sequence_refuses_by_name_before_any_window_is_resolved() {
     use ocelli_wasm::remote::RemoteError;
@@ -2448,11 +2469,11 @@ fn a_modality_lut_sequence_refuses_by_name_before_any_window_is_resolved() {
                 us(0x102, 15),
                 us(0x103, 1),
                 el(0x28, 0x3000, "SQ", modality_item),
-                text(0x28, 0x1050, "DS", "40"),
+                text(0x28, 0x1050, "DS", "40\\80"),
                 text(0x28, 0x1051, "DS", "400"),
                 text(0x28, 0x1052, "DS", "0"),
                 text(0x28, 0x1053, "DS", "1"),
-                el(0x7fe0, 0x10, "OW", vec![0, 0, 0, 0, 0, 0, 0, 0]),
+                el(0x7fe0, 0x10, "OW", vec![0, 0, 0, 0]),
             ]
             .concat(),
         )),
@@ -2544,6 +2565,11 @@ fn a_colour_sample_buffer_past_the_cap_refuses_too_large() {
     let refusal = route.stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE);
     assert_eq!(refusal, Err(RemoteError::TooLarge));
     assert_eq!(RemoteError::TooLarge.code(), "too-large");
-    // Nothing was staged and the refusal is stable, not one-shot.
+    // Nothing was staged and the refusal is stable, not one-shot: a
+    // second stage over the same slot refuses the cap again, under the
+    // same name, and the slot still holds no staged instance.
+    let again = route.stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE);
+    assert_eq!(again, Err(RemoteError::TooLarge));
+    assert_eq!(RemoteError::TooLarge.code(), "too-large");
     assert_eq!(route.stage_kind(), Err(RemoteError::Staged));
 }
