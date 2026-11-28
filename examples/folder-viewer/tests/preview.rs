@@ -351,7 +351,7 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
         // buttons name their sentences, the plan's compatibility row.
         "\"tool-eraser\": \"Click. Every mark on this image whose drawn geometry comes within 10 screen pixels of the click is removed in one undo step, and Undo brings it back. The ETDRS grid answers near its rings, spokes or centre, and a text mark near its anchor or its label box.\"",
         "\"tool-sculpt\": \"Press inside the cursor circle on a freehand or spline mark and drag. The contour moves to the circle's edge and the mark is measured again. Undo brings the drawn contour back.\"",
-        "\"undo-button\": \"Take the last mark change on this study back, the same as Ctrl+Z, or Cmd+Z on a Mac.\"",
+        "\"undo-button\": \"Take the last mark change in the open folder back, the same as Ctrl+Z, or Cmd+Z on a Mac.\"",
         "\"redo-button\": \"Apply the last undone mark change again, the same as Ctrl+Shift+Z, or Cmd+Shift+Z on a Mac.\"",
         "\"key-image\": \"Marks this image in the series list. Save marks writes the key images as a Key Object Selection.\"",
     ] {

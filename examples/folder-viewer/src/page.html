@@ -1297,7 +1297,7 @@ const SENTENCE = {
   "tool-dragprobe": "Press and drag. The readout shows the column and row, counted from 1, and the modality value with its unit, one value request per batched move. Nothing is kept on release.",
   "tool-eraser": "Click. Every mark on this image whose drawn geometry comes within 10 screen pixels of the click is removed in one undo step, and Undo brings it back. The ETDRS grid answers near its rings, spokes or centre, and a text mark near its anchor or its label box.",
   "tool-sculpt": "Press inside the cursor circle on a freehand or spline mark and drag. The contour moves to the circle's edge and the mark is measured again. Undo brings the drawn contour back.",
-  "undo-button": "Take the last mark change on this study back, the same as Ctrl+Z, or Cmd+Z on a Mac.",
+  "undo-button": "Take the last mark change in the open folder back, the same as Ctrl+Z, or Cmd+Z on a Mac.",
   "redo-button": "Apply the last undone mark change again, the same as Ctrl+Shift+Z, or Cmd+Shift+Z on a Mac.",
   fit: "Fit the image in the view.",
   "one-to-one": "Show one stored pixel on one device pixel. A stored frame smaller than the device pixel ratio keeps its view and the corner says so.",
@@ -9987,8 +9987,7 @@ function eraseNear(vp, event) {
   }
   const image = displayedImage(vp);
   const key = image ? noteKey(image) : "";
-  const point = clampedImagePoint(vp, event);
-  const at = point ? imageToClient(vp, point) : null;
+  const at = pressClientPoint(vp, event);
   if (!key || !at) return;
   const near = marksNear(vp, at);
   if (!near.length) return;
@@ -10002,8 +10001,7 @@ function eraseNear(vp, event) {
 
 /** The sculptor's cursor radius in client px: the element's smaller client side over 24, shrinking to the distance to the contour as the reference's updateToolSize does. */
 function sculptRadius(vp, geometry, cursor) {
-  const rect = vp.dom.cell.getBoundingClientRect();
-  const max = Math.min(rect.width, rect.height) / SCULPT_MAX_RADIUS_DIVISOR;
+  const max = sculptMaxRadius(vp);
   let nearest = Infinity;
   for (const point of geometry) {
     const distance = Math.hypot(point.x - cursor.x, point.y - cursor.y);
@@ -10012,10 +10010,17 @@ function sculptRadius(vp, geometry, cursor) {
   return nearest > 0 ? Math.min(max, nearest) : max;
 }
 
-/** The nearest freehand or spline mark with a vertex inside the cursor circle. */
+/** The cursor circle's largest radius in client px: the element's smaller client side over 24. */
+function sculptMaxRadius(vp) {
+  const rect = vp.dom.cell.getBoundingClientRect();
+  return Math.min(rect.width, rect.height) / SCULPT_MAX_RADIUS_DIVISOR;
+}
+
+/** The nearest freehand or spline mark with a vertex inside the cursor circle. F-284 ruling S7: a drag that starts with no freehand or spline within the radius has no target, unlike cornerstone3D 5.8.2's nearest mark at any distance, so a stray drag across empty image reshapes nothing. */
 function sculptTarget(vp, cursor) {
   const key = noteKey(displayedImage(vp));
   const list = key ? notes.get(key) || [] : [];
+  const max = sculptMaxRadius(vp);
   let best = null;
   let bestDistance = Infinity;
   for (const note of list) {
@@ -10030,7 +10035,7 @@ function sculptTarget(vp, cursor) {
       }
     }
   }
-  return best;
+  return bestDistance <= max ? best : null;
 }
 
 /** One sculptor press: the nearest mark within the cursor radius is the drag's target. */
@@ -10041,8 +10046,7 @@ function sculptBegin(vp, event) {
   }
   const image = displayedImage(vp);
   const key = image ? noteKey(image) : "";
-  const point = clampedImagePoint(vp, event);
-  const cursor = point ? imageToClient(vp, point) : null;
+  const cursor = pressClientPoint(vp, event);
   if (!key || !cursor) return;
   const target = sculptTarget(vp, cursor);
   if (!target) return;
@@ -10065,8 +10069,7 @@ function sculptMove(event) {
   if (!vp || vp.cell !== sculpt.cell) return;
   const note = (notes.get(sculpt.key) || []).find((item) => item.tracking === sculpt.tracking);
   if (!note || (note.type !== "contour" && note.type !== "spline")) return;
-  const point = clampedImagePoint(vp, event);
-  const cursor = point ? imageToClient(vp, point) : null;
+  const cursor = pressClientPoint(vp, event);
   if (!cursor) return;
   const geometry = mappedClientPoints(vp, note.points);
   if (!geometry) return;
@@ -10103,6 +10106,12 @@ function imagePoint(vp, event) {
   if (!point) return null;
   if (point.x < 0 || point.y < 0 || point.x > vp.imageWidth || point.y > vp.imageHeight) return null;
   return point;
+}
+
+/** The press's own client point, unclamped, so a press outside the picture is judged from where the user pressed, F-284 review pass 2 S6, not from the nearest edge point the clamp would give. */
+function pressClientPoint(vp, event) {
+  if (!vp.imageWidth || !vp.imageHeight || !vp.scale) return null;
+  return { x: event.clientX, y: event.clientY };
 }
 
 function clampedImagePoint(vp, event) {
@@ -10779,11 +10788,22 @@ function commitMarks(key, tracking) {
   return null;
 }
 
-/** The studies the store's records sit on, marked changed after an undo or a redo. */
-function markHistoryChanged() {
+/** The studies whose records an undo or a redo actually changed, marked so the next Save rewrites only those. The stacks share unchanged records by identity, so identity decides, and a record the change removed counts through its study. */
+function markHistoryChanged(previous) {
   if (!historyReady()) return;
+  const prior = previous ? new Map(previous.records.map((record) => [record.id, record])) : null;
+  const touched = [];
   for (const record of annState.records) {
-    const image = imageForKey(record.id);
+    const before = prior ? prior.get(record.id) : undefined;
+    if (prior) prior.delete(record.id);
+    if (before === record) continue;
+    touched.push(record.id);
+  }
+  if (prior) {
+    for (const id of prior.keys()) touched.push(id);
+  }
+  for (const id of touched) {
+    const image = imageForKey(id);
     const study = image ? (image.info || {}).studyUid : "";
     if (study) changedStudies.add(study);
   }
@@ -10796,8 +10816,9 @@ function historyLocked() {
 
 function applyHistory(next) {
   if (!next) return false;
+  const previous = annState;
   annState = next;
-  markHistoryChanged();
+  markHistoryChanged(previous);
   rebuildNotes();
   return true;
 }

@@ -850,6 +850,7 @@ export function recordGroupToMark(group) {
   let kind = "";
   let tracking = "";
   let text = "";
+  let hasText = false;
   let colour = "";
   let size = null;
   let splineType = "";
@@ -864,6 +865,7 @@ export function recordGroupToMark(group) {
       tracking = item.uid;
     } else if (item.valueType === "TEXT" && item.concept.value === COMMENT.value) {
       text = item.text;
+      hasText = true;
     } else if (item.valueType === "TEXT" && item.concept.value === COLOUR.value) {
       colour = item.text;
     } else if (item.valueType === "NUM" && item.concept.value === TEXT_SIZE.value) {
@@ -932,6 +934,10 @@ export function recordGroupToMark(group) {
     const held = own[0];
     if (!held || held.graphic !== "POLYLINE" || held.points.length !== 2) return { reason: "graphic" };
     mark.points = pointsOf(held);
+    // The arrow's editable label rides the same COMMENT the text mark's
+    // does, so the rebuild restores it when the builder wrote one, an
+    // arrow drawn without a label carrying none.
+    if (kind === "arrow" && hasText) mark.text = text;
   } else {
     return { reason: "geometry" };
   }

@@ -707,9 +707,13 @@ const config = tseslint.config(
         // AbortSignal.timeout, so a process that stops answering fails.
         AbortSignal: "readonly",
         // F-284's marks-history.mjs reads the page's annotation store and
-        // the remote ownership the new controls refuse under.
+        // the remote ownership the new controls refuse under, and review
+        // pass 2's rows read the page's label writer. The page's
+        // displayedImage is reached through globalThis there, because
+        // other browser suites declare their own of the same name.
         annState: "readonly",
         remoteOwns: "readonly",
+        noteText: "readonly",
       },
     },
   },

@@ -722,7 +722,9 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    one undo step, and Undo brings it back. The sculptor pushes a freehand
    or spline mark to the edge of the cursor circle, the circle sized from
    the view and the distance to the contour, and the mark is measured
-   again. Undo and Redo sit on buttons beside Save marks and ride
+   again. The eraser, the sculptor, Undo and Redo need the built
+   <code>packages/core/dist</code> like the region window, and say so when
+   it is missing. Undo and Redo sit on buttons beside Save marks and ride
    Ctrl+Z and Ctrl+Shift+Z, Cmd+Z and Cmd+Shift+Z on a Mac, walking the
    mark history of the open folder fifty entries deep, and each button is
    disabled while its stack is empty. Opening another folder clears the

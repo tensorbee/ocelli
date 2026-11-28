@@ -13,15 +13,19 @@
 //             click near nothing commits no entry, and a press on the
 //             rectangle's own hit stroke erases through bindShape.
 //   sculptor  AC2. A freeform loop pushed from just inside its edge grows
-//             outward there, the other marks keep their labels with no new
-//             /measure request, and one Ctrl+Z restores the drawn contour.
-//             A spline push moves the control points on the non-square
-//             aspect with one request. A contour pushed clockwise, one
-//             pushed counter-clockwise and one pushed after Flip H all
-//             come back with their drawn first point first, neither
-//             flipped by the clockwise normalisation. A press with no
-//             freehand or spline mark within the cursor radius commits no
-//             entry.
+//             outward there, the pushed boundary rides the cursor circle's
+//             edge with the stated arc rule and the label is the new
+//             contour's own area, the other marks keep their labels with
+//             no new /measure request, and one Ctrl+Z restores the drawn
+//             contour. A spline push moves the control points on the
+//             non-square aspect with one request, and its undo one more,
+//             the spline's own. A contour pushed clockwise, one pushed
+//             counter-clockwise and one pushed after Flip H all keep
+//             their drawn first point as a kept corner, neither flipped
+//             by the clockwise normalisation. A press with no freehand or
+//             spline mark within the cursor radius commits no entry, a
+//             push after Save marks re-measures only the pushed mark, and
+//             a press outside the picture is judged from the press point.
 //   undo      AC3 and AC7. Draw a length, draw a rectangle, move the
 //             length's handle, erase the rectangle: Ctrl+Z twice restores
 //             the rectangle and the unmoved handle, Ctrl+Shift+Z once
@@ -32,19 +36,22 @@
 //   cap       AC4. 51 probe clicks hold exactly 50 entries, the oldest
 //             dropped, and undo from the top walks the newest 50, back to
 //             the first probe.
-//   kinds     AC5. An angle, a Catmull-Rom spline, a Cardinal spline with
-//             the scale input at 0.7, a livewire, a rectangle drawn from
-//             its lower right corner, a length, a bidirectional, a height,
-//             a probe and a text mark: undo over the kinds' entries and
-//             redo them back, and every kind comes back with its drawn
-//             points exactly, its colour, size, text, spline type token
-//             and anchors. The livewire compares by its anchors, because
-//             its searched path is the reply's, which the record never
-//             carries. The ETDRS grid is absent here because the synthetic
-//             is anisotropic and the grid refuses it, the same fixture
-//             limit F-263 phase 1 recorded, and the builder round trips it
-//             in the unit suite beside the store's own tests. The store's
-//             cap, sharing, freeze and the AC6 bound are unit evidence,
+//   kinds     AC5. An angle, a B-spline with a moved control point, a
+//             Cardinal spline with the scale input at 0.7 and a moved
+//             control point, a livewire with three anchors, a rectangle
+//             drawn from its lower right corner, a length and a
+//             bidirectional each undone and redone before their /measure
+//             reply lands, a height, a probe and a text mark at the XL
+//             size, in two colours: undo to empty, redo to full, and
+//             every kind comes back with its drawn points exactly, its
+//             colour, size, text, spline type token and anchors. Then the
+//             marks save, undo to empty, redo to full, and the saved
+//             document loads over the page with no duplicate mark. The
+//             livewire compares by its anchors, because its searched path
+//             is the reply's, which the record never carries. The ETDRS
+//             grid has its own row on an isotropic fixture, and so do the
+//             two no-UID images. The store's cap, sharing, freeze and the
+//             AC6 bound are unit evidence,
 //             packages/core/src/annotation-state.test.ts.
 //   absent    AC8. With /lib/ocelli-core/index.js and /mark-documents.mjs
 //             refused, the drawn length still draws and measures, and
@@ -57,6 +64,9 @@
 //   image     SH2. The drawn grey bytes are identical before and after
 //             the erase and push rows, and
 //             grep -c "requestAdapter" page.html stays 0.
+//   history   N3. Two studies save one file each, and a probe drawn and
+//             undone on the first study leaves the second study's
+//             document alone: the next save writes one file.
 //
 // Every expected geometry value in the assertions is read from the store
 // and the notes before the change under test, never derived from the
@@ -401,6 +411,29 @@ export async function observeEraser(page, seen) {
     for (const [, list] of notes) count += list.length;
     return count === want;
   }, beforePair.notes + 1);
+  // F-284 review pass 2, S6. A press outside the picture is judged from
+  // the press point, not from the nearest edge point the clamp would
+  // give. The rectangle's right edge sits one image px inside the
+  // picture's right edge, so the clamped read of a press two image px
+  // past that edge sits one image px, about 7 client px, from the
+  // rectangle's edge, inside the 10 client px radius, while the press
+  // point itself sits about 15 client px from it, outside. The rectangle
+  // stands, and the press commits no entry.
+  await page.locator("#tool-rect").click();
+  await drag(page, [120, 60], [127, 70]);
+  await settled(page);
+  const outsideRect = (await notesOf(page, "rect")).at(-1);
+  const beforeOutside = { notes: await notesCount(page), undo: await depth(page) };
+  await page.locator("#tool-eraser").click();
+  await click(page, [129, 65]);
+  await page.waitForTimeout(200);
+  const afterOutside = { notes: await notesCount(page), undo: await depth(page) };
+  if (afterOutside.notes !== beforeOutside.notes) throw new Error("the press outside the picture erased from the clamped edge point");
+  if (afterOutside.undo !== beforeOutside.undo) throw new Error("the press outside the picture committed an entry");
+  const keptRect = (await notesOf(page, "rect")).find((note) => note.id === outsideRect.id);
+  if (!keptRect || JSON.stringify(keptRect.points) !== JSON.stringify(outsideRect.points)) {
+    throw new Error("the outside press disturbed the rectangle by the edge");
+  }
 }
 
 // AC2. The sculptor.
@@ -423,12 +456,13 @@ export async function observeSculptor(page, seen) {
   const lengthsBefore = await notesOf(page, "length");
   const rectsBefore = await notesOf(page, "rect");
   const postsBefore = await measurePosts(page);
-  // The press one image px inside the loop's top edge, on the mark's hit
-  // band: the press is internal, the boundary is pushed outward there and
-  // the region grows, AC2's internal case. The press sits at (30.6, 61),
-  // off the sampled vertex (30, 60), so the cursor circle, whose radius is
-  // the distance to that vertex, crosses the top edge instead of only
-  // touching it.
+  // The press one image px inside the loop's top edge, past the six screen
+  // pixel hit stroke, so the press reaches the push only through the
+  // onPointerDown route, not through bindShape, and it is internal: the
+  // boundary is pushed outward there and the region grows, AC2's internal
+  // case. The press sits at (30.6, 61), off the sampled vertex (30, 60),
+  // so the cursor circle, whose radius is the distance to that vertex,
+  // crosses the top edge instead of only touching it.
   await page.locator("#tool-sculpt").click();
   // The nudge carries the cursor toward the edge, so the fixed press
   // radius keeps crossing the contour through the drag.
@@ -452,6 +486,56 @@ export async function observeSculptor(page, seen) {
   }
   const postsAfter = await measurePosts(page);
   if (postsAfter - postsBefore !== 1) throw new Error("the push sent " + (postsAfter - postsBefore) + " /measure requests, not one");
+  // F-284 review pass 2, S2. The pushed boundary rides the cursor
+  // circle's edge and the inserted points follow the stated arc rule, the
+  // at-most-0.25 rad step of packages/core/src/sculpt.ts' ARC_STEP_RAD,
+  // and the label is the new contour's own area, the reply's
+  // two-decimal mm² read against the test's own shoelace over the pushed
+  // ring at the synthetic's 0.7 by 0.5 mm Pixel Spacing. The cursor
+  // centre is the drag's end and the radius the page fixes at the press,
+  // the smaller client side over 24 shrunk to the nearest drawn point.
+  const geom = await page.evaluate(({ drawnPoints, pushedPoints }) => {
+    const vp = activeViewport();
+    const rect = vp.dom.cell.getBoundingClientRect();
+    return {
+      max: Math.min(rect.width, rect.height) / 24,
+      fx: vp.scale * vp.aspectX,
+      fy: vp.scale * vp.aspectY,
+      drawnClient: drawnPoints.map((point) => imageToClient(vp, point)),
+      pushedClient: pushedPoints.map((point) => imageToClient(vp, point)),
+      press: imageToClient(vp, { x: 30.6, y: 61 }),
+      end: imageToClient(vp, { x: 31, y: 60.6 })
+    };
+  }, { drawnPoints: contourBefore.points, pushedPoints: contourAfter.points });
+  const circleRadius = Math.min(geom.max, Math.min(...geom.drawnClient.map((point) => Math.hypot(point.x - geom.press.x, point.y - geom.press.y))));
+  const inserted = geom.pushedClient.filter((point) => !geom.drawnClient.some((drawn) => Math.hypot(point.x - drawn.x, point.y - drawn.y) <= 1e-6));
+  if (inserted.length < 2) throw new Error("the push inserted " + inserted.length + " boundary points, not an arc");
+  // The contour moves to the cursor circle's edge: the pushed boundary's
+  // closest approach to the cursor is the radius itself, and the inserted
+  // points that ride the circle step by the stated at-most-0.25 rad arc.
+  // The drag chains pushes, so a kept sample of an earlier arc of the
+  // same drag may survive off the circle and is not counted.
+  const nearestPushed = Math.min(...geom.pushedClient.map((point) => Math.hypot(point.x - geom.end.x, point.y - geom.end.y)));
+  if (Math.abs(nearestPushed - circleRadius) > 1e-4) {
+    throw new Error("the pushed boundary nearest the cursor sits " + nearestPushed + " client px away, not on the " + circleRadius + " px circle");
+  }
+  const onCircle = inserted.filter((point) => Math.abs(Math.hypot(point.x - geom.end.x, point.y - geom.end.y) - circleRadius) <= 1e-4);
+  if (onCircle.length < 2) throw new Error("the push put " + onCircle.length + " inserted points on the cursor circle, not an arc");
+  const arcAngles = onCircle.map((point) => Math.atan2(point.y - geom.end.y, point.x - geom.end.x)).sort((a, b) => a - b);
+  for (let index = 0; index < arcAngles.length - 1; index += 1) {
+    const gap = arcAngles[index + 1] - arcAngles[index];
+    if (gap <= 0 || gap > 0.25 + 1e-6) throw new Error("an arc gap measured " + gap + " rad, not the stated at-most-0.25 rad step");
+  }
+  const pushedArea = await shoelace(page, contourAfter.points);
+  const labelText = await page.evaluate((id) => {
+    for (const [, list] of notes) for (const note of list) if (note.id === id) return noteText(note);
+    return null;
+  }, contourAfter.id);
+  const labelled = parseFloat(labelText || "");
+  const expectedArea = pushedArea * 0.35;
+  if (!Number.isFinite(labelled) || Math.abs(labelled - expectedArea) > 0.01) {
+    throw new Error("the label read " + JSON.stringify(labelText) + ", not the pushed contour's " + expectedArea.toFixed(2) + " mm2");
+  }
   const lengthsAfter = await notesOf(page, "length");
   if (JSON.stringify(lengthsAfter) !== JSON.stringify(lengthsBefore)) throw new Error("the length was re-measured by the push");
   const rectsNow = await notesOf(page, "rect");
@@ -498,6 +582,16 @@ export async function observeSculptor(page, seen) {
   if (JSON.stringify(splineUndone.points) !== JSON.stringify(splineBefore.points)) {
     throw new Error("the undo did not restore the drawn spline");
   }
+  // F-284 review pass 2, S2. The undo's rebuild re-measures the restored
+  // spline, whose record carries no measurement, and no other mark: the
+  // changed-group rebuild leaves the freeform's note, revision included,
+  // alone.
+  const postsAfterSplineUndo = await measurePosts(page);
+  if (postsAfterSplineUndo - postsAfterSpline !== 1) {
+    throw new Error("the spline undo sent " + (postsAfterSplineUndo - postsAfterSpline) + " /measure requests, not the spline's own one");
+  }
+  const contourKeepAfterUndo = (await notesOf(page, "contour"))[0];
+  if (contourKeepAfterUndo.revision !== contourKeep.revision) throw new Error("the spline undo re-measured the freeform");
   // Both orientations come back as drawn, and the push after Flip H too:
   // the press sits outside the loop, so the push is external and bites
   // area out of the region, and the drawn first point survives as a kept
@@ -523,7 +617,6 @@ export async function observeSculptor(page, seen) {
     await page.mouse.up();
     await settled(page);
     const drawn = (await notesOf(page, "contour")).at(-1);
-    const drawnArea = await shoelace(page, drawn.points);
     await page.locator("#tool-sculpt").click();
     // The press off a drawn vertex away from the ring's first point, so
     // the push engulfs the pressed vertex and not the first one, outside
@@ -539,12 +632,21 @@ export async function observeSculptor(page, seen) {
     if (JSON.stringify(pushed.points) === JSON.stringify(drawn.points)) {
       throw new Error("the " + path.name + " push moved nothing");
     }
-    const pushedArea = await shoelace(page, pushed.points);
-    if (!(pushedArea < drawnArea)) {
-      throw new Error("the " + path.name + " push grew the region: area " + pushedArea + " after " + drawnArea);
-    }
+    // F-284 review pass 2, S2. The plan does not say the external push
+    // shrinks the region: under the reference's midpoint rule the area
+    // can grow on an external push, so the assertions here are only that
+    // the push left a closed ring and kept the drawn first point as a
+    // kept corner, checked over the ring without its closing duplicate,
+    // which is a copy of the first point and cannot satisfy the check by
+    // itself.
+    const closedArea = await shoelace(page, pushed.points);
+    if (!(closedArea > 0)) throw new Error("the " + path.name + " push left an open ring");
     const first = drawn.points[0];
-    const kept = pushed.points.find((point) => Math.abs(point.x - first.x) <= 1e-6 && Math.abs(point.y - first.y) <= 1e-6);
+    const closing = pushed.points.at(-1);
+    const body = closing && Math.abs(closing.x - first.x) <= 1e-6 && Math.abs(closing.y - first.y) <= 1e-6
+      ? pushed.points.slice(0, -1)
+      : pushed.points;
+    const kept = body.find((point) => Math.abs(point.x - first.x) <= 1e-6 && Math.abs(point.y - first.y) <= 1e-6);
     if (!kept) throw new Error("the " + path.name + " ring lost its drawn first point");
     await undoKey(page);
     await settled(page);
@@ -559,6 +661,106 @@ export async function observeSculptor(page, seen) {
   await page.waitForTimeout(200);
   if ((await depth(page)) !== quietUndo) throw new Error("the empty press committed an entry");
   if ((await notesCount(page)) !== quietNotes) throw new Error("the empty press changed the marks");
+  // F-284 review pass 2, S7, the ruling. A sculpt drag that starts with no
+  // freehand or spline within the cursor radius does nothing, even when
+  // the drag moves onto a contour's vertex. The press starts past the
+  // cursor circle's largest radius, the element's smaller client side
+  // over 24 read off the viewport, so the reference's
+  // nearest-mark-at-any-distance rule would take the freeform, and the
+  // drag moves onto its corner and stalls two image px above it, inside
+  // the radius the press would have fixed. Nothing moves and no entry
+  // lands.
+  const cellBox = await page.evaluate(() => {
+    const vp = activeViewport();
+    const rect = vp.dom.cell.getBoundingClientRect();
+    return { max: Math.min(rect.width, rect.height) / 24, fx: vp.scale * vp.aspectX, fy: vp.scale * vp.aspectY };
+  });
+  const farContour = (await notesOf(page, "contour"))[0];
+  const corner = farContour.points.find((point) => Math.abs(point.x - 35) < 0.01 && Math.abs(point.y - 60) < 0.01);
+  if (!corner) throw new Error("the freeform's upper right corner is missing: " + JSON.stringify(farContour.points));
+  const maxImageX = cellBox.max / cellBox.fx;
+  const startY = corner.y - (maxImageX + 2);
+  const pressAway = (corner.y - startY) * cellBox.fy;
+  if (pressAway <= cellBox.max) throw new Error("the far drag's press is not past the cursor radius: " + pressAway + " against " + cellBox.max);
+  const farUndo = await depth(page);
+  const farNotes = await notesCount(page);
+  const [fsx, fsy] = await client(page, corner.x, startY);
+  const [fex, fey] = await client(page, corner.x, corner.y - 2);
+  await page.mouse.move(fsx, fsy);
+  await page.mouse.down();
+  await page.mouse.move(fex, fey, { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  const farAfter = (await notesOf(page, "contour"))[0];
+  if (JSON.stringify(farAfter.points) !== JSON.stringify(farContour.points)) {
+    throw new Error("the far drag pushed the contour: the sculptor took the nearest mark at any distance");
+  }
+  if ((await depth(page)) !== farUndo) throw new Error("the far drag committed an entry");
+  if ((await notesCount(page)) !== farNotes) throw new Error("the far drag changed the marks");
+  // F-284 review pass 2, S6. A sculpt press outside the picture is judged
+  // from the press point, not from the clamped edge point. The loop's
+  // right edge sits one image px inside the picture's right edge, so the
+  // clamped read of a press past that edge sits within the cursor radius
+  // of the loop and the nearest rule would take it, the circle crossing
+  // the edge as the drag carries the clamped cursor along it, while the
+  // press point sits past the cursor circle's largest radius from every
+  // drawn point. The loop stands and no entry lands.
+  await page.locator("#tool-contour").click();
+  const [ex0, ey0] = await client(page, 124, 44);
+  await page.mouse.move(ex0, ey0);
+  await page.mouse.down();
+  for (const at of [[127, 44], [127, 48], [124, 48], [124, 44]]) {
+    const [x, y] = await client(page, at[0], at[1]);
+    await page.mouse.move(x, y, { steps: 4 });
+  }
+  await page.mouse.up();
+  await settled(page);
+  const edgeLoop = (await notesOf(page, "contour")).at(-1);
+  const everyDrawn = [];
+  for (const note of await page.evaluate(() => {
+    const found = [];
+    for (const [, list] of notes) for (const note of list) {
+      if (note.type === "contour" || note.type === "spline") found.push(note.points.map((point) => ({ x: point.x, y: point.y })));
+    }
+    return found;
+  })) everyDrawn.push(...note);
+  const clampedAway = Math.min(...everyDrawn.map((point) => Math.hypot(point.x - 128, point.y - 45) * cellBox.fx));
+  const pressAwayEdge = Math.min(...everyDrawn.map((point) => Math.hypot(point.x - 133.5, point.y - 45) * cellBox.fx));
+  if (clampedAway > cellBox.max) throw new Error("the clamped edge read is not inside the cursor radius: " + clampedAway + " against " + cellBox.max);
+  if (pressAwayEdge <= cellBox.max) throw new Error("the outside press is not past the cursor radius: " + pressAwayEdge + " against " + cellBox.max);
+  const edgeUndo = await depth(page);
+  const edgeNotes = await notesCount(page);
+  await page.locator("#tool-sculpt").click();
+  await nudge(page, [133.5, 45], [0.4, -0.4]);
+  await page.waitForTimeout(200);
+  const edgeAfter = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(edgeAfter.points) !== JSON.stringify(edgeLoop.points)) {
+    throw new Error("the press outside the picture sculpted from the clamped edge point");
+  }
+  if ((await depth(page)) !== edgeUndo) throw new Error("the outside press committed an entry");
+  if ((await notesCount(page)) !== edgeNotes) throw new Error("the outside press changed the marks");
+  // F-284 review pass 2, S2. AC2's save-then-push case: the save's
+  // refresh moves the view's baseline record list, so the push after it
+  // re-measures only the pushed contour, one request, and the spline's
+  // revision stands.
+  await page.locator("#save-marks").click();
+  await page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || ""));
+  const savedSpline = (await notesOf(page, "spline"))[0];
+  const savedContour = (await notesOf(page, "contour"))[0];
+  const postsBeforeSavedPush = await measurePosts(page);
+  await page.locator("#tool-sculpt").click();
+  await nudge(page, [30.6, 61], [0.4, -0.4]);
+  await settled(page);
+  const pushedAfterSave = (await notesOf(page, "contour"))[0];
+  if (JSON.stringify(pushedAfterSave.points) === JSON.stringify(savedContour.points)) {
+    throw new Error("the push after the save moved nothing");
+  }
+  const postsAfterSavedPush = await measurePosts(page);
+  if (postsAfterSavedPush - postsBeforeSavedPush !== 1) {
+    throw new Error("the push after the save sent " + (postsAfterSavedPush - postsBeforeSavedPush) + " /measure requests, not the pushed contour's one");
+  }
+  const savedSplineAfter = (await notesOf(page, "spline"))[0];
+  if (savedSplineAfter.revision !== savedSpline.revision) throw new Error("the push after the save re-measured the spline");
 }
 
 // AC3 and AC7. The undo and redo walk, the guards, and the buttons.
@@ -576,16 +778,24 @@ export async function observeUndoRedo(page, seen) {
   await page.waitForTimeout(150);
   if ((await depth(page)) !== before.undo) throw new Error("undo ran while a draft was open");
   await page.keyboard.press("Escape");
-  // A live drag blocks the key: hold a pan press, press the chord, release.
+  // A live drag blocks the key and the button: hold a pan press, press
+  // the chord, press the undo button, release. F-284 review pass 2, S3:
+  // the button press is the AC7 case, not only the chord.
   await page.locator("#tool-pan").click();
   const [px, py] = await client(page, 90, 80);
   await page.mouse.move(px, py);
   await page.mouse.down();
   await page.mouse.move(px + 30, py, { steps: 3 });
   await undoKey(page);
+  await page.locator("#undo-button").click();
   await page.mouse.up();
   await page.waitForTimeout(150);
   if ((await depth(page)) !== before.undo) throw new Error("undo ran during a live drag");
+  // The walk to the button panned the picture, the pan drag riding the
+  // pointer the whole way, so Reset puts the fitted view back before the
+  // walk draws.
+  await page.locator("#reset").click();
+  await page.waitForTimeout(150);
   // AC3's walk: draw a length, draw a rectangle, move the length's
   // handle, erase the rectangle.
   await page.locator("#tool-length").click();
@@ -633,6 +843,21 @@ export async function observeUndoRedo(page, seen) {
   const stack = await page.evaluate(() => ({ undo: annState.undo.length, redo: annState.redo.length }));
   if (stack.redo !== 1) throw new Error("the redo stack held " + stack.redo + ", not 1");
   if (await page.evaluate(() => document.getElementById("redo-button").disabled)) throw new Error("the redo button sat disabled on a non-empty stack");
+  // AC7, F-284 review pass 2, S3: the buttons undo and redo like the keys.
+  // The undo button takes the re-applied handle move back to the drawn
+  // points, the redo button re-applies it, both without a chord.
+  await page.locator("#undo-button").click();
+  await settled(page);
+  const lengthUnbuttoned = (await notesOf(page, "length")).find((note) => Math.abs(note.points[0].x - 15) < 1);
+  if (JSON.stringify(lengthUnbuttoned.points) !== JSON.stringify(lengthDrawn.points)) {
+    throw new Error("the undo button did not undo like the key: " + JSON.stringify(lengthUnbuttoned.points));
+  }
+  await page.locator("#redo-button").click();
+  await settled(page);
+  const lengthRebuttoned = (await notesOf(page, "length")).find((note) => Math.abs(note.points[0].x - 15) < 1);
+  if (JSON.stringify(lengthRebuttoned.points) !== JSON.stringify(lengthMoved.points)) {
+    throw new Error("the redo button did not redo like the key: " + JSON.stringify(lengthRebuttoned.points));
+  }
   seen.push("undo walk restored " + JSON.stringify(rectDrawn.points));
   // Opening the synthetic again resets the store: Ctrl+Z does nothing and
   // both buttons sit disabled on the empty stack.
@@ -686,67 +911,145 @@ export async function observeCap(page, seen) {
 
 // AC5. The undo record round-trips every page kind this fixture can draw.
 export async function observeKinds(page, seen) {
+  // A fresh open gives the walk an empty store, so undo reaches zero marks
+  // and redo the full set, AC5's undo to empty and redo to full.
+  await openSynthetic(page);
   const depthBefore = await depth(page);
   const countAtStart = await notesCount(page);
   await page.locator("#tool-angle").click();
   await drag(page, [70, 30], [80, 30]);
   await click(page, [80, 40]);
   await settled(page);
+  // The first spline is a B-spline, the type input's own kind, with its
+  // control points moved after the draw.
   await page.locator("#tool-spline").click();
+  await page.evaluate(() => { document.getElementById("spline-type").value = "bspline"; });
   for (const at of [[30, 50], [40, 50], [40, 60], [30, 60]]) await click(page, at);
   await page.keyboard.press("Enter");
   await settled(page);
-  await page.evaluate(() => {
-    document.getElementById("spline-type").value = "cardinal";
-    document.getElementById("spline-scale").value = "0.7";
-  });
+  await page.evaluate(() => { document.getElementById("spline-type").value = "cardinal"; document.getElementById("spline-scale").value = "0.7"; });
   for (const at of [[45, 50], [55, 50], [55, 60], [45, 60]]) await click(page, at);
   await page.keyboard.press("Enter");
   await settled(page);
   await page.evaluate(() => { document.getElementById("spline-type").value = "catmullrom"; });
+  // The second colour takes the rectangle, the fourth the livewire.
+  await page.locator('#swatches button[data-color="#3ee06a"]').click();
+  await page.locator("#tool-rect").click();
+  // The drag starts at the rectangle's lower right corner, so the stored
+  // points run lower right to upper left, AC5's drawn order.
+  await drag(page, [95, 45], [85, 35]);
+  await settled(page);
+  // The drawn state read back before the walk, so the round trip's
+  // colour and size checks compare against a drawn note the commit
+  // rebuild has already carried once.
+  const drawnRectColour = await page.evaluate(() => {
+    for (const [, list] of notes) for (const note of list) if (note.type === "rect") return note.color || null;
+    return null;
+  });
+  if (drawnRectColour !== "#3ee06a") {
+    throw new Error("the rectangle did not draw in the chosen colour: " + JSON.stringify(drawnRectColour));
+  }
+  await page.locator('#swatches button[data-color="#ff4fd8"]').click();
   await page.locator("#tool-livewire").click();
   await click(page, [60, 75]);
   await click(page, [70, 80]);
+  await click(page, [65, 68]);
   await page.keyboard.press("Enter");
-  await settled(page);
-  await page.locator("#tool-rect").click();
-  await drag(page, [80, 20], [90, 12]);
   await settled(page);
   await page.locator("#tool-length").click();
   await drag(page, [90, 30], [100, 30]);
+  // The undo and the redo land before the /measure reply, AC5's length
+  // read pre-reply, and the restored mark re-measures with its own reply.
+  await undoKey(page);
+  await redoKey(page);
   await settled(page);
   await page.locator("#tool-bidirectional").click();
   await drag(page, [20, 80], [40, 80]);
+  await undoKey(page);
+  await redoKey(page);
   await settled(page);
   await page.locator("#tool-height").click();
   await drag(page, [45, 75], [45, 82]);
   await settled(page);
   await page.locator("#tool-text").click();
+  await page.locator('#size-row button[data-size="28"]').click();
   await click(page, [15, 88]);
   await page.keyboard.type("liver");
   await page.keyboard.press("Enter");
   await settled(page);
+  const drawnTextSize = await page.evaluate(() => {
+    for (const [, list] of notes) for (const note of list) if (note.type === "text") return note.size || null;
+    return null;
+  });
+  if (drawnTextSize !== 28) {
+    throw new Error("the text mark did not draw at the XL size: " + JSON.stringify(drawnTextSize));
+  }
+  // The splines' control points move after the draw, through the selection
+  // grip with the length tool, so the moved points are what the round trip
+  // must restore. The B-spline's ring runs inside its control polygon, so
+  // the selection click reads a point off the drawn ring itself.
+  await page.locator("#tool-length").click();
+  const ringPoint = await page.evaluate(() => {
+    for (const [, list] of notes) for (const note of list) {
+      if (note.type === "spline" && note.splineType === "bspline" && note.result && Array.isArray(note.result.ring) && note.result.ring.length >= 2) {
+        return { x: note.result.ring[0], y: note.result.ring[1] };
+      }
+    }
+    return null;
+  });
+  if (!ringPoint) throw new Error("the B-spline's drawn ring was not readable for the selection click");
+  await click(page, [ringPoint.x, ringPoint.y]);
+  const [g1x, g1y] = await client(page, 40, 50);
+  await page.mouse.move(g1x, g1y);
+  await page.mouse.down();
+  const [m1x, m1y] = await client(page, 43, 47);
+  await page.mouse.move(m1x, m1y, { steps: 5 });
+  await page.mouse.up();
+  await settled(page);
+  await click(page, [55, 50]);
+  const [g2x, g2y] = await client(page, 55, 50);
+  await page.mouse.move(g2x, g2y);
+  await page.mouse.down();
+  const [m2x, m2y] = await client(page, 52, 47);
+  await page.mouse.move(m2x, m2y, { steps: 5 });
+  await page.mouse.up();
+  await settled(page);
   const drawn = await snapshot(page);
-  // The cap row's probes ride the store, so the kinds check reads only the
-  // marks this row drew.
-  const kinds = drawn.map((note) => note.type).filter((type) => type !== "probe").sort();
+  const kinds = drawn.map((note) => note.type).sort();
   const want = ["angle", "bidirectional", "height", "length", "livewire", "rect", "spline", "spline", "text"].sort();
   if (JSON.stringify(kinds) !== JSON.stringify(want)) throw new Error("the kinds drew " + JSON.stringify(kinds));
   const cardinal = drawn.find((note) => note.type === "spline" && note.splineType === "cardinal:0.7");
   if (!cardinal) throw new Error("the Cardinal 0.7 spline did not draw");
-  // The kinds row's own entries: the depth this row grew, not the whole
-  // stack the cap row's drain left.
-  const entries = (await depth(page)) - depthBefore;
-  // Undo over the kinds' entries. The store still holds the cap row's
-  // probe, so the walk ends at that baseline, not at an empty store.
-  const baseline = countAtStart;
+  const bspline = drawn.find((note) => note.type === "spline" && note.splineType === "bspline");
+  if (!bspline) throw new Error("the B-spline did not draw");
+  // The control points moved: neither spline's ring is its drawn square.
+  if (bspline.points.every((point, index) => point.x === [[30, 50], [40, 50], [40, 60], [30, 60]][index][0] && point.y === [[30, 50], [40, 50], [40, 60], [30, 60]][index][1])) {
+    throw new Error("the B-spline's control points did not move");
+  }
+  const rect = drawn.find((note) => note.type === "rect");
+  // The drag started at the lower right corner, and the page's own rect
+  // draw stores the normalised box, finishDraft's normalBox, so the
+  // record's as-drawn points are that box at full doubles, not the
+  // document path's fround of it.
+  if (!rect || !(rect.points[0].x < rect.points[1].x && rect.points[0].y < rect.points[1].y)) {
+    throw new Error("the rectangle did not store its drawn box: " + JSON.stringify(rect && rect.points));
+  }
+  if (Math.abs(rect.points[0].x - 85) > 0.01 || Math.abs(rect.points[1].x - 95) > 0.01) {
+    throw new Error("the rectangle's box is not the drag's: " + JSON.stringify(rect.points));
+  }
+  const livewire = drawn.find((note) => note.type === "livewire");
+  if (!livewire || livewire.anchors.length !== 3) throw new Error("the livewire did not hold three anchors: " + JSON.stringify(livewire && livewire.anchors));
+  const entries = await depth(page);
+  if (countAtStart !== 0 || depthBefore !== 0) throw new Error("the kinds row did not start from an empty store");
+  // Undo to empty: the walk takes every entry and leaves zero marks, and
+  // the stack empties with them, AC5's undo to empty.
   for (let index = 0; index < entries; index += 1) await undoKey(page);
   try {
-    await page.waitForFunction((want) => {
+    await page.waitForFunction(() => {
       let count = 0;
       for (const [, list] of notes) count += list.length;
-      return count === want;
-    }, baseline);
+      return count === 0;
+    });
   } catch {
     const dump = await page.evaluate(() => {
       let count = 0;
@@ -754,9 +1057,10 @@ export async function observeKinds(page, seen) {
       for (const [, list] of notes) for (const note of list) { count += 1; types[note.type] = (types[note.type] || 0) + 1; }
       return { count, types, undo: annState.undo.length, redo: annState.redo.length };
     });
-    throw new Error("the kinds walk stalled at " + JSON.stringify(dump) + ", wanted " + baseline + " over " + entries + " entries");
+    throw new Error("the kinds walk stalled at " + JSON.stringify(dump) + ", wanted empty over " + entries + " entries");
   }
-  if ((await depth(page)) !== depthBefore) throw new Error("the walk over the kinds left entries");
+  if ((await depth(page)) !== 0) throw new Error("the walk to empty left entries");
+  // Redo to full: every kind back, then the save case.
   for (let index = 0; index < entries; index += 1) await redoKey(page);
   await page.waitForFunction((want) => {
     let count = 0;
@@ -780,19 +1084,55 @@ export async function observeKinds(page, seen) {
     if (note.splineType && back.splineType !== note.splineType) throw new Error("the spline lost its type token");
   }
   seen.push("kinds round tripped " + drawn.length + " marks over " + entries + " entries");
+  // AC5's save case: save the marks, undo to empty, redo to full, then
+  // load the saved document over the page. The rebuilt notes keep the
+  // saved report through the walk, so Load marks' replacement filter
+  // recognises the page's own marks and no duplicate appears.
+  const downloads = [];
+  const onDownload = (download) => {
+    const path = join(tmpdir(), "ocelli-f284-load-" + download.suggestedFilename());
+    downloads.push(download.saveAs(path).then(() => path));
+  };
+  page.on("download", onDownload);
+  await page.locator("#save-marks").click();
+  await page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || ""));
+  const saved = await page.evaluate(() => document.getElementById("status").textContent);
+  page.off("download", onDownload);
+  if (!saved.startsWith("Saved")) throw new Error("the kinds save said " + JSON.stringify(saved));
+  const paths = await Promise.all(downloads);
+  if (!paths.length) throw new Error("the kinds save wrote no file");
+  for (let index = 0; index < entries; index += 1) await undoKey(page);
+  await page.waitForFunction(() => {
+    let count = 0;
+    for (const [, list] of notes) count += list.length;
+    return count === 0;
+  });
+  for (let index = 0; index < entries; index += 1) await redoKey(page);
+  await page.waitForFunction((want) => {
+    let count = 0;
+    for (const [, list] of notes) count += list.length;
+    return count === want;
+  }, drawn.length);
+  await page.locator("#marks-file").setInputFiles(paths);
+  await page.waitForFunction(() => /^(Read|Nothing|There|Open)/u.test(document.getElementById("status").textContent || ""));
+  const afterLoad = await notesCount(page);
+  if (afterLoad !== drawn.length) {
+    throw new Error("the loaded document left " + afterLoad + " marks against the walked " + drawn.length + ", a duplicate");
+  }
+  seen.push("save, undo, redo and load left " + afterLoad + " marks with no duplicate");
 }
 
-/** One grey 64 by 64 OT instance with isotropic 0.5 mm Pixel Spacing, whole
- * and synthetic, for the ETDRS row. The grid needs Pixel Spacing with the
- * row and the column spacing equal, PS3.3 2026d C.7.6.2, and the synthetic
- * study's 0.7\0.5 is anisotropic, so this row carries its own calibrated
- * fixture. */
-function isotropicImage(uid, study, series) {
+/** One grey 64 by 64 OT instance with isotropic Pixel Spacing, whole and
+ * synthetic, for the ETDRS and history rows. `spacing` is the row and
+ * column spacing pair, and `omit` drops the SOP Class UID ("sopClass") or
+ * both SOP Instance UIDs ("sopInstance") for the no-UID images AC5's round
+ * trip rides. PS3.3 2026d C.7.6.2 for Pixel Spacing. */
+function isotropicImage(uid, study, series, spacing = "0.5", omit = []) {
   const sop = "1.2.840.10008.5.1.4.1.1.7";
   const meta = Buffer.concat([
     longEl(2, 1, "OB", Buffer.from([0, 1])),
     shortEl(2, 2, "UI", text(sop, true)),
-    shortEl(2, 3, "UI", text(uid, true)),
+    ...(omit.includes("sopInstance") ? [] : [shortEl(2, 3, "UI", text(uid, true))]),
     shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.1", true)),
     shortEl(2, 0x12, "UI", text("2.25.284", true))
   ]);
@@ -803,12 +1143,13 @@ function isotropicImage(uid, study, series) {
   }
   return Buffer.concat([
     Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
-    shortEl(8, 0x16, "UI", text(sop, true)), shortEl(8, 0x18, "UI", text(uid, true)),
+    ...(omit.includes("sopClass") ? [] : [shortEl(8, 0x16, "UI", text(sop, true))]),
+    ...(omit.includes("sopInstance") ? [] : [shortEl(8, 0x18, "UI", text(uid, true))]),
     shortEl(8, 0x60, "CS", text("OT")),
     shortEl(0x20, 0xd, "UI", text(study, true)), shortEl(0x20, 0xe, "UI", text(series, true)),
     shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
     shortEl(0x28, 0x10, "US", u16(64)), shortEl(0x28, 0x11, "US", u16(64)),
-    shortEl(0x28, 0x30, "DS", text("0.5\\0.5")),
+    shortEl(0x28, 0x30, "DS", text(spacing + "\\" + spacing)),
     shortEl(0x28, 0x100, "US", u16(16)), shortEl(0x28, 0x101, "US", u16(16)),
     shortEl(0x28, 0x102, "US", u16(15)), shortEl(0x28, 0x103, "US", u16(0)),
     shortEl(0x28, 0x1050, "DS", text("127.5")), shortEl(0x28, 0x1051, "DS", text("255")),
@@ -826,10 +1167,14 @@ export async function observeEtdrsHistory(page, seen) {
   const folder = mkdtempSync(join(tmpdir(), "ocelli-f284-"));
   try {
     writeFileSync(join(folder, "isotropic.dcm"), isotropicImage("2.25.2841", "2.25.2840", "2.25.2842"));
+    // Another series with its own isotropic spacing t, so the undo's
+    // rebuilt grid can be read against a displayed image whose spacing
+    // differs from the placement's s.
+    writeFileSync(join(folder, "coarse.dcm"), isotropicImage("2.25.2843", "2.25.2844", "2.25.2845", "0.9"));
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(
       (want) => (document.getElementById("status").textContent || "").startsWith(want),
-      "1 series.",
+      "2 series.",
     );
     await page.waitForFunction(() => {
       const vp = activeViewport();
@@ -878,7 +1223,73 @@ export async function observeEtdrsHistory(page, seen) {
     if (after.rect !== 0) throw new Error("the rectangle survived the undo");
     if (after.etdrsRings.length !== 1) throw new Error("the grid did not stay through the undo");
     if (JSON.stringify(after.etdrsRings[0]) !== JSON.stringify(grids[0].rings)) throw new Error("the rebuilt grid lost its rings");
-    seen.push("etdrs history kept the grid through one undo at row spacing " + grids[0].rowSpacing);
+    // AC5's ETDRS round trip: one more undo leaves no grid, and the redo
+    // brings it back with its rings and its stored row spacing.
+    await undoKey(page);
+    await settled(page);
+    const emptied = await page.evaluate(() => {
+      let grids = 0;
+      let length = 0;
+      for (const [, list] of notes) for (const note of list) {
+        if (note.type === "etdrs") grids += 1;
+        else if (note.type === "length") length += 1;
+      }
+      return { grids, length, undo: annState.undo.length };
+    });
+    if (emptied.grids !== 0 || emptied.length !== 1) throw new Error("the second undo left " + JSON.stringify(emptied));
+    await redoKey(page);
+    await settled(page);
+    const roundTrip = await page.evaluate(() => {
+      const found = [];
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") {
+        found.push({
+          rowSpacing: note.rowSpacing || null,
+          rings: (note.marks || []).map((ring) => ring.map((point) => ({ x: point.x, y: point.y })))
+        });
+      }
+      return found;
+    });
+    if (roundTrip.length !== 1) throw new Error("the redo did not bring the grid back: " + roundTrip.length);
+    if (roundTrip[0].rowSpacing !== 0.5) throw new Error("the round trip lost the row spacing: " + roundTrip[0].rowSpacing);
+    if (JSON.stringify(roundTrip[0].rings) !== JSON.stringify(grids[0].rings)) throw new Error("the round trip lost the rings");
+    // AC5's spacing case: erase the grid on the image with row spacing
+    // s, show the other series' image with spacing t, and press Ctrl+Z.
+    // The rebuilt rings come from the record's stored ETDRS ROW SPACING,
+    // not from the displayed image.
+    await redoKey(page);
+    await settled(page);
+    await page.locator("#tool-eraser").click();
+    // The 3 mm ring at 0.5 mm per image px sits six image px right of the
+    // centre, under the click.
+    await click(page, [38, 32]);
+    await page.waitForFunction(() => {
+      let grids = 0;
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") grids += 1;
+      return grids === 0;
+    });
+    await page.locator("#series-list button").nth(1).click();
+    await page.waitForFunction((want) => {
+      const vp = activeViewport();
+      const image = vp && typeof globalThis.displayedImage === "function" ? globalThis.displayedImage(vp) : null;
+      return Boolean(vp && vp.imageWidth && vp.scale && image && (image.info || {}).studyUid === want);
+    }, "2.25.2844");
+    await settled(page);
+    await undoKey(page);
+    await settled(page);
+    const across = await page.evaluate(() => {
+      const found = [];
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") {
+        found.push({
+          rowSpacing: note.rowSpacing || null,
+          rings: (note.marks || []).map((ring) => ring.map((point) => ({ x: point.x, y: point.y })))
+        });
+      }
+      return found;
+    });
+    if (across.length !== 1) throw new Error("the undo across series did not restore the grid: " + across.length);
+    if (across[0].rowSpacing !== 0.5) throw new Error("the rebuilt grid read the displayed image's spacing: " + across[0].rowSpacing);
+    if (JSON.stringify(across[0].rings) !== JSON.stringify(grids[0].rings)) throw new Error("the rebuilt grid's rings differ from the placement's");
+    seen.push("etdrs history kept the grid through one undo at row spacing " + grids[0].rowSpacing + ", round tripped it, and rebuilt it against a 0.9 mm display from its stored spacing");
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
@@ -929,6 +1340,110 @@ export async function observeUnsavedKind(page, seen) {
   if (after.count !== 3) throw new Error("the rebuild left " + after.count + " marks, not the angle, the length and the probe");
   if (JSON.stringify(after.angle) !== JSON.stringify(before.angle)) throw new Error("the unsaved angle did not survive the save and the rebuild: " + JSON.stringify(after.angle));
   seen.push("unsaved angle survived a save and a rebuild at " + JSON.stringify(after.angle));
+}
+
+// F-284 review pass 2, N3. An undo marks only the studies whose records
+// the entry actually changed, so the next Save rewrites only those: two
+// studies each save one file, a probe drawn and undone on the first study
+// leaves the second study's document alone, and the second save writes
+// one file. Marking every record's study would rewrite both.
+export async function observeHistoryStudy(page, seen) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f284-"));
+  try {
+    writeFileSync(join(folder, "a1.dcm"), isotropicImage("2.25.2861", "2.25.2860", "2.25.2862"));
+    writeFileSync(join(folder, "a2.dcm"), isotropicImage("2.25.2863", "2.25.2860", "2.25.2862"));
+    writeFileSync(join(folder, "b1.dcm"), isotropicImage("2.25.2871", "2.25.2870", "2.25.2872"));
+    writeFileSync(join(folder, "b2.dcm"), isotropicImage("2.25.2873", "2.25.2870", "2.25.2872"));
+    await page.locator("#folder").setInputFiles(folder);
+    await page.waitForFunction(
+      (want) => (document.getElementById("status").textContent || "").startsWith(want),
+      "2 series.",
+    );
+    await page.waitForFunction(() => {
+      const vp = activeViewport();
+      return Boolean(vp && vp.imageWidth && vp.scale);
+    });
+    await page.locator("#tool-probe").click();
+    await click(page, [20, 60]);
+    await settled(page);
+    await page.locator("#series-list button").nth(1).click();
+    await page.waitForFunction((want) => {
+      const vp = activeViewport();
+      const image = vp && typeof globalThis.displayedImage === "function" ? globalThis.displayedImage(vp) : null;
+      return Boolean(vp && vp.imageWidth && vp.scale && image && (image.info || {}).studyUid === want);
+    }, "2.25.2870");
+    await settled(page);
+    await click(page, [20, 60]);
+    await settled(page);
+    await page.locator("#save-marks").click();
+    await page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || ""));
+    const first = await page.evaluate(() => document.getElementById("status").textContent);
+    if (!first.includes("in 2 files.")) throw new Error("the first save wrote " + JSON.stringify(first) + ", not one file per study");
+    await page.locator("#series-list button").nth(0).click();
+    await page.waitForFunction((want) => {
+      const vp = activeViewport();
+      const image = vp && typeof globalThis.displayedImage === "function" ? globalThis.displayedImage(vp) : null;
+      return Boolean(vp && vp.imageWidth && vp.scale && image && (image.info || {}).studyUid === want);
+    }, "2.25.2860");
+    await settled(page);
+    await click(page, [40, 60]);
+    await settled(page);
+    const depthBefore = await depth(page);
+    await undoKey(page);
+    await settled(page);
+    if ((await depth(page)) !== depthBefore - 1) throw new Error("the probe's undo did not walk one entry");
+    await page.locator("#save-marks").click();
+    await page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || ""));
+    const second = await page.evaluate(() => document.getElementById("status").textContent);
+    if (!second.includes("in 1 file.")) throw new Error("the save after the undo wrote " + JSON.stringify(second) + ", not only the touched study's file");
+    seen.push("history saved one study: " + JSON.stringify(second));
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+// F-284 review pass 2, S1, AC5's two no-UID images. A mark on an image
+// with no SOP Instance UID and no (0020,0052), and a mark on an image with
+// a SOP Instance UID but no SOP Class UID, each draws, undoes and redoes
+// with its drawn geometry, and the record's IMAGE child is omitted without
+// either UID pair.
+export async function observeNoUid(page, seen) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f284-"));
+  try {
+    writeFileSync(join(folder, "noinstance.dcm"), isotropicImage("", "2.25.2880", "2.25.2881", "0.5", ["sopInstance"]));
+    writeFileSync(join(folder, "noclass.dcm"), isotropicImage("2.25.2883", "2.25.2880", "2.25.2881", "0.5", ["sopClass"]));
+    await page.locator("#folder").setInputFiles(folder);
+    await page.waitForFunction(
+      (want) => (document.getElementById("status").textContent || "").startsWith(want),
+      "1 series.",
+    );
+    await page.waitForFunction(() => {
+      const vp = activeViewport();
+      return Boolean(vp && vp.imageWidth && vp.scale);
+    });
+    for (const [index, name, at] of [[0, "no SOP Instance UID", [14, 44]], [1, "no SOP Class UID", [30, 44]]]) {
+      if (index > 0) {
+        await page.keyboard.press("ArrowDown");
+        await page.waitForFunction(() => Boolean(activeViewport() && activeViewport().viewIndex === 1));
+      }
+      await page.locator("#tool-length").click();
+      await drag(page, [at[0] - 0, 30], at);
+      await settled(page);
+      const drawn = (await notesOf(page, "length")).find((note) => Math.abs(note.points[0].x - at[0]) < 0.01);
+      if (!drawn) throw new Error("the length did not draw on the " + name + " image");
+      await undoKey(page);
+      await settled(page);
+      const gone = (await notesOf(page, "length")).filter((note) => JSON.stringify(note.points) === JSON.stringify(drawn.points));
+      if (gone.length) throw new Error("the undo left the length on the " + name + " image");
+      await redoKey(page);
+      await settled(page);
+      const back = (await notesOf(page, "length")).find((note) => JSON.stringify(note.points) === JSON.stringify(drawn.points));
+      if (!back) throw new Error("the redo did not restore the length on the " + name + " image");
+    }
+    seen.push("no-UID images round tripped their marks");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 }
 
 // F-284 review pass 1, D5. Before any folder opens neither module has
@@ -1077,6 +1592,8 @@ async function problemsOf(seen) {
   if (!seen.some((line) => line.startsWith("kinds round tripped"))) problems.push("the kinds row did not run");
   if (!seen.some((line) => line.startsWith("etdrs history kept"))) problems.push("the etdrs history row did not run");
   if (!seen.some((line) => line.startsWith("unsaved angle survived"))) problems.push("the unsaved kind row did not run");
+  if (!seen.some((line) => line.startsWith("history saved one study"))) problems.push("the history study row did not run");
+  if (!seen.some((line) => line.startsWith("no-UID images round tripped"))) problems.push("the no-UID row did not run");
   if (!seen.some((line) => line.startsWith("empty page history"))) problems.push("the before-open row did not run");
   if (!seen.some((line) => line.startsWith("absent build"))) problems.push("the absent build row did not run");
   if (!seen.some((line) => line.startsWith("remote refusals"))) problems.push("the remote row did not run");
@@ -1095,7 +1612,7 @@ async function main() {
   let failed = false;
   try {
     const browser = await chromium.launch({ headless: true });
-    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, acceptDownloads: true });
     page.setDefaultTimeout(30000);
     await page.goto(server.url);
     await observeBeforeOpen(page, seen);
@@ -1113,6 +1630,8 @@ async function main() {
     await observeKinds(page, seen);
     await observeEtdrsHistory(page, seen);
     await observeUnsavedKind(page, seen);
+    await observeHistoryStudy(page, seen);
+    await observeNoUid(page, seen);
     await browser.close();
     await observeAbsentBuild(server.url, chromium, seen);
     await observeRemote(chromium, binary, seen);
@@ -1122,7 +1641,7 @@ async function main() {
       failed = true;
     } else {
       for (const line of seen) console.log(line);
-      console.log("the eraser, the sculptor, the undo and redo controls, the cap, the kind round trip, the etdrs history, the absent build and the remote refusals all behave as the plan states, and the drawn grey bytes are unchanged");
+      console.log("the eraser, the sculptor, the undo and redo controls, the cap, the kind round trip with the save and load, the etdrs history and spacing, the unsaved kind, the history's study scope, the no-UID images, the absent build and the remote refusals all behave as the plan states, and the drawn grey bytes are unchanged");
     }
   } catch (error) {
     console.error(error);
