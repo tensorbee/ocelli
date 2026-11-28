@@ -690,6 +690,11 @@ const config = tseslint.config(
         seriesOf: "readonly",
         cacheKey: "readonly",
         PLAIN_VIEW: "readonly",
+        // F-246's interpolation.mjs builds the corner line the draw reports
+        // from the page's autoWords, and its refusal rows read the page's
+        // mask flag around the toggle press.
+        autoWords: "readonly",
+        showPresentationMask: "readonly",
         // F-205's preferences.mjs spies on the page's storage accessor,
         // reads the whole origin's stores and counts the page's greys.
         Storage: "readonly",

@@ -6811,8 +6811,13 @@ async function pumpMain(vp) {
           // a draw: the view index has advanced to an image the kept frame
           // does not show, so the mark stands and the first layout where the
           // refusal no longer holds re-asks the pump for the image the cell
-          // names. A break on the image already drawn owes nothing.
-          vp.owedDraw = vp.paintedImage !== image;
+          // names. Review pass 5, D1. A change to the painted key made while
+          // the refusal holds owes the same draw: an invert or an overlay
+          // toggle on the image already drawn changes the key the state now
+          // derives, so the mark compares that key with the key the kept
+          // frame was painted under, and the cleared refusal draws what the
+          // controls now name even when the extent matches.
+          vp.owedDraw = vp.paintedImage !== image || vp.paintedKey !== key;
           if (vp.cell === activeCell) status.textContent = capRefusal;
           break;
         }
@@ -8705,16 +8710,25 @@ function layoutViewport(vp) {
   // recovery the cleared sentence announces really happens. honourOwedDraw
   // is a no-op without the mark, so a viewport that names an undrawn image
   // for any other reason stays on its caller's own re-ask path.
+  // Review pass 5, D1. The honour compares the painted key, never the
+  // extent alone: a control that changed the drawn grey's key while a
+  // refusal held, an invert or an overlay toggle among them, is honoured at
+  // the first layout where the refusal no longer holds even when the kept
+  // raster's extent happens to match the re-derived one. The honour is
+  // additive: the extent check below keeps running on every layout, because
+  // a key mismatch without a mark standing, a plain zoom among them, still
+  // owes its own re-ask at the derived extent, and honourOwedDraw is a no-op
+  // without the mark.
   if (!vp.mainBusy && !vp.liveBusy && vp.grey) {
-    if (vp.paintedImage !== currentImage(vp)) {
+    const image = currentImage(vp);
+    const key = image ? cacheKey(image, vp) : null;
+    if (vp.paintedImage !== image || vp.paintedKey !== key) {
       honourOwedDraw(vp);
-    } else {
-      const image = currentImage(vp);
-      const display = image ? displayRequestFor(image, vp) : null;
-      const wantW = display ? display[1] : vp.imageWidth;
-      const wantH = display ? display[2] : vp.imageHeight;
-      if (vp.grey.width !== wantW || vp.grey.height !== wantH) scheduleDisplaySync();
     }
+    const display = image ? displayRequestFor(image, vp) : null;
+    const wantW = display ? display[1] : vp.imageWidth;
+    const wantH = display ? display[2] : vp.imageHeight;
+    if (vp.grey.width !== wantW || vp.grey.height !== wantH) scheduleDisplaySync();
   }
 }
 
@@ -8819,7 +8833,19 @@ function paintOverlays(vp) {
   const center = win ? win.center : (info.windowCenter || "");
   const width = win ? (win.width == null ? win.widthText : win.width) : (info.windowWidth || "");
   let windowLine = "WW " + width + "  WL " + center;
-  const word = pending || videoImage(image) ? vp.paintedWindowWord : windowWord(vp, image);
+  // F-246, review pass 5, D2. The corner names the window of the drawn grey,
+  // numbers and name together. With a draft or an override standing, the
+  // numbers name that window and windowWord names it with them. Without
+  // one, the numbers are the drawn grey's own, so the name is
+  // paintedWindowWord, the name recorded when this grey was drawn: a state
+  // that no longer names the drawn grey, the refused drag commit among
+  // them, cannot rename it. A viewport with no drawn grey yet derives its
+  // numbers from the file, so windowWord names that window.
+  const word = pending || videoImage(image)
+    ? vp.paintedWindowWord
+    : (vp.draftWindow || vp.overrideWindow || !vp.paintedImage
+      ? windowWord(vp, image)
+      : vp.paintedWindowWord);
   if (word) windowLine += "  " + word;
   if (vp.shownWindow && !vp.overrideWindow && !vp.draftWindow && !vp.activePreset) windowLine += autoWords(vp.shownWindow.auto);
   // The file window describes a picture this page does not show.
@@ -9371,6 +9397,16 @@ async function chooseWindow(vp, next, options = {}) {
   // the request the trial would send.
   const capRefusal = displayTargetRefusal(image, { ...vp, interpTrial: null });
   if (capRefusal) {
+    // F-246, review pass 5, D2. The commit the cap refuses keeps the drawn
+    // grey, so the corner is repainted to the window that grey used, numbers
+    // and name together: a drag end that cleared a draft the refusal never
+    // drew otherwise leaves the draft's undrawn numbers in the corner.
+    // Review pass 5, D1. A change to the painted key made while the refusal
+    // holds owes the same draw the pump's own refusal marks, so the first
+    // layout where the refusal no longer holds draws what the controls now
+    // name.
+    if (vp.paintedImage !== image || vp.paintedKey !== cacheKey(image, vp)) vp.owedDraw = true;
+    paintOverlays(vp);
     if (vp.cell === activeCell) status.textContent = capRefusal;
     return false;
   }

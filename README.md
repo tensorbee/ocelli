@@ -187,7 +187,8 @@ names, and the sentence leaves the status line when the refusal no longer
 holds. The canvas lays out at the drawn target's exact device-size extent
 so the browser adds no second filter, except while a ratio refusal holds,
 when the kept frame keeps the extent it was drawn at and each target pixel
-shows as the ratio's square of device pixels until the refusal clears.
+shows as a square of device pixels whose side is the new ratio over the
+ratio the kept frame was drawn at, until the refusal clears.
 While Linear is
 selected the magnify lens refuses with its own sentence, because its
 sampling is nearest only, and shows again on the return to Nearest. The Use

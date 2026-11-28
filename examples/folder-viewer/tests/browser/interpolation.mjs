@@ -146,16 +146,22 @@ function floorFraction(value) {
 // minus 0.5 on both axes, then blend_points' weights and operation order
 // over the corner display floats, then one display byte round. A corner
 // footprint that leaves the image draws opaque black and is never clamped.
-function linearByte(stored, columns, rows, sx, sy, windowPair) {
+// With the invert flag the draw is the inverted state's: the chain applies
+// PS3.3 C.11.6's INVERSE, the reflection about the VOI output range, to each
+// sample's display float before the blend reads it, so each corner float is
+// reflected, not the blended result.
+function linearByte(stored, columns, rows, sx, sy, windowPair, invert = false) {
   if (!Number.isFinite(sx) || sx < 0 || sx >= columns) return 0;
   if (!Number.isFinite(sy) || sy < 0 || sy >= rows) return 0;
   const x = fr(sx - 0.5);
   const y = fr(sy - 0.5);
   const [column, tx] = floorFraction(x);
   const [row, ty] = floorFraction(y);
-  const at = (cx, ry) => (cx < 0 || ry < 0 || cx >= columns || ry >= rows)
-    ? null
-    : windowFloat(windowPair[0], windowPair[1], stored[ry * columns + cx]);
+  const at = (cx, ry) => {
+    if (cx < 0 || ry < 0 || cx >= columns || ry >= rows) return null;
+    const value = windowFloat(windowPair[0], windowPair[1], stored[ry * columns + cx]);
+    return invert ? fr(255 - value) : value;
+  };
   const p00 = at(column, row);
   if (p00 === null) return 0;
   const p10 = tx === 0 ? 0 : at(column + 1, row);
@@ -1478,18 +1484,151 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     delayPreviews.on = false;
     await page.mouse.up();
     await page.waitForTimeout(300);
-    const dragEnd = await page.evaluate(() => ({
-      status: document.getElementById("status").textContent,
-      window: (viewports[0].dom.corners.br.textContent || "").split("\n")[0],
-    }));
-    assert.equal(dragEnd.window, midDrag.window,
-      "the refused commit keeps the drawn window the corner names");
+    // D2. The corner is compared with the window the draw reports it used,
+    // the numbers the reply carried and the name recorded at that draw,
+    // never with an earlier corner reading: the refused commit repainted the
+    // corner to the drawn window after the drag end cleared the draft the
+    // old reading named, a draft the refusal never drew.
+    const dragEnd = await page.evaluate(() => {
+      const vp = viewports[0];
+      const word = vp.paintedWindowWord;
+      return {
+        status: document.getElementById("status").textContent,
+        corner: (vp.dom.corners.br.textContent || "").split("\n")[0],
+        drawn: "WW " + vp.shownWindow.width + "  WL " + vp.shownWindow.center
+          + (word ? "  " + word : "") + autoWords(vp.shownWindow.auto),
+      };
+    });
+    assert.equal(dragEnd.corner, dragEnd.drawn,
+      "the refused commit repaints the corner to the window the draw used");
     assert.equal(dragEnd.status, CAP_SENTENCE, "the refused commit keeps the named sentence");
     await page.unroute("**/preview", delayRoute);
     await changeRatio(page, pass4Session, 1);
     await waitSettled(page, 0);
+    // D2, the cleared state. The refusal cleared without a draw: the drawn
+    // grey's extent is the one the state derives again and the refused
+    // commit left the committed window standing, so the drawn grey stays.
+    // The corner still names that drawn grey with its own name, compared
+    // with the window the draw reports, in the cleared state too.
+    const clearedDragCorner = await page.evaluate(() => {
+      const vp = viewports[0];
+      const word = vp.paintedWindowWord;
+      return {
+        corner: (vp.dom.corners.br.textContent || "").split("\n")[0],
+        drawn: "WW " + vp.shownWindow.width + "  WL " + vp.shownWindow.center
+          + (word ? "  " + word : "") + autoWords(vp.shownWindow.auto),
+      };
+    });
+    assert.equal(clearedDragCorner.corner, clearedDragCorner.drawn,
+      "the cleared refusal leaves the corner naming the window the draw used");
     observations.push({ case: "cap-refusal-mid-drag" });
     console.error("case done:", "cap-refusal-mid-drag");
+
+    // D1, review pass 5. A control that changes the painted key while a
+    // refusal holds is drawn when the refusal clears. The invert press and
+    // the overlay toggle land on the image already drawn, so the round 4
+    // mark, which compared images alone, owed nothing and the cleared
+    // refusal left the invert button active over pixels that were not
+    // inverted. The drawn bytes after the clear are the inverted Linear
+    // blend of the committed state the refused drag left standing, the file
+    // window, each sample's display float reflected about the output range
+    // before the blend, PS3.3 C.11.6 in the chain's stage order over
+    // C.11.2.1.2.1's identity window.
+    await changeRatio(page, pass4Session, 2);
+    await page.waitForFunction((sentence) => document.getElementById("status").textContent === sentence,
+      CAP_SENTENCE, { timeout: 20000 });
+    const invertMark = previews.headers.length;
+    const keptPixels = (await cellState(page, 0, pass4Points)).pixels;
+    await page.locator("#invert").click();
+    await page.waitForFunction(() => viewports[0].invert === true, null, { timeout: 20000 });
+    await page.waitForTimeout(300);
+    const invertRefused = await page.evaluate(() => ({
+      status: document.getElementById("status").textContent,
+      active: document.getElementById("invert").classList.contains("active"),
+      owed: viewports[0].owedDraw,
+    }));
+    assert.equal(invertRefused.status, CAP_SENTENCE, "the invert press lands in the held refusal");
+    assert.ok(invertRefused.active, "the invert button follows the pressed state");
+    assert.ok(invertRefused.owed, "the refused invert leaves the draw owed");
+    assert.deepEqual(previews.headers.slice(invertMark).filter((request) => request.mode === "1"), [],
+      "the invert press sends no display request over the cap");
+    assert.deepEqual((await cellState(page, 0, pass4Points)).pixels, keptPixels,
+      "the refused invert keeps the drawn bytes");
+    const maskMark = previews.headers.length;
+    const maskBefore = await page.evaluate(() => showPresentationMask);
+    await page.locator("#toggle-overlays").click();
+    await page.waitForFunction((on) => showPresentationMask === !on, maskBefore, { timeout: 20000 });
+    await page.waitForTimeout(300);
+    const maskRefused = await page.evaluate(() => ({
+      status: document.getElementById("status").textContent,
+      owed: viewports[0].owedDraw,
+    }));
+    assert.equal(maskRefused.status, CAP_SENTENCE, "the overlay toggle lands in the held refusal");
+    assert.ok(maskRefused.owed, "the refused overlay toggle leaves the draw owed");
+    assert.deepEqual(previews.headers.slice(maskMark).filter((request) => request.mode === "1"), [],
+      "the overlay toggle sends no display request over the cap");
+    await changeRatio(page, pass4Session, 1);
+    let invertedDraw = null;
+    for (let waited = 0; waited < 100; waited += 1) {
+      invertedDraw = await page.evaluate(() => {
+        const vp = viewports[0];
+        return {
+          key: vp.paintedKey === cacheKey(currentImage(vp), vp),
+          busy: vp.mainBusy || vp.liveBusy,
+          status: document.getElementById("status").textContent,
+        };
+      });
+      if (invertedDraw.key && !invertedDraw.busy) break;
+      await page.waitForTimeout(100);
+    }
+    assert.ok(invertedDraw.key && !invertedDraw.busy, "the cleared refusal draws the state the controls name");
+    assert.equal(invertedDraw.status, "", "the sentence left with the refusal");
+    const invertedState = await cellState(page, 0, pass4Points);
+    for (let index = 0; index < pass4Points.length; index += 1) {
+      const [dx, dy] = pass4Points[index];
+      const want = linearByte(rampA2Stored, 32, 32,
+        (dx + 0.5) * 32 / pass4Want, (dy + 0.5) * 32 / pass4Want, [128, 256], true);
+      assert.deepEqual(invertedState.pixels[index], [want, want, want, 255],
+        `the cleared refusal draws the inverted blend at (${dx}, ${dy})`);
+    }
+    // The cleared draw is the committed state's own, so the corner names the
+    // window that draw reports, the file window with its own name.
+    const invertedCorner = await page.evaluate(() => {
+      const vp = viewports[0];
+      const word = vp.paintedWindowWord;
+      return {
+        corner: (vp.dom.corners.br.textContent || "").split("\n")[0],
+        drawn: "WW " + vp.shownWindow.width + "  WL " + vp.shownWindow.center
+          + (word ? "  " + word : "") + autoWords(vp.shownWindow.auto),
+      };
+    });
+    assert.equal(invertedCorner.corner, invertedCorner.drawn,
+      "the cleared draw repaints the corner with the window it used");
+    // The state is restored for the rows that follow. The reset comes first,
+    // so the restore draws run at the fit extent instead of queueing more
+    // square-raster draws, and the reset itself is what clears the invert
+    // the refused press committed.
+    await page.keyboard.press("Shift+r");
+    await waitBacking(page, 0, pass4Fit);
+    await waitSettled(page, 0);
+    await page.waitForTimeout(300);
+    await page.locator("#toggle-overlays").click();
+    await page.waitForFunction((on) => showPresentationMask === on, maskBefore, { timeout: 20000 });
+    await page.waitForFunction(() => {
+      const vp = viewports[0];
+      return vp.paintedKey === cacheKey(currentImage(vp), vp) && !vp.mainBusy;
+    }, null, { timeout: 20000 });
+    assert.equal(await page.evaluate(() => viewports[0].invert), false,
+      "the reset cleared the refused invert");
+    const restoredState = await cellState(page, 0, points);
+    for (let index = 0; index < points.length; index += 1) {
+      const [x, y] = points[index];
+      const want = linearByte(rampA2Stored, 32, 32, sxOf(x), syOf(y), [128, 256]);
+      assert.deepEqual(restoredState.pixels[index], [want, want, want, 255],
+        `the restored state draws the uninverted blend at (${x}, ${y})`);
+    }
+    observations.push({ case: "cap-refusal-invert-overlay" });
+    console.error("case done:", "cap-refusal-invert-overlay");
 
     // The D2 ruling: a new series starts Nearest with no trial. The pass 2
     // D3 row: cell 0 first settles Linear at fit and re-chooses Linear so a
