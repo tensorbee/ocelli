@@ -50,7 +50,7 @@ use crate::gpu::{GpuContext, Recovered, SurfaceError, first_render_attachment};
 use crate::interpolation::Interpolation;
 pub use crate::labelmap::LabelmapDrawError;
 use crate::opacity::{OpacityPreset, OpacityTable};
-use crate::ortho::{self, Background, OrthoError};
+use crate::ortho::{self, Background, OrthoError, OrthoUploaded};
 use crate::probe::ResolvedAdapter;
 use crate::progressive::{self, ProgressError, ProgressReport};
 use crate::shade::{ShadeWeights, spacing_mm_ok};
@@ -3223,15 +3223,22 @@ impl RenderGraph {
         samples: &[f32],
     ) -> Result<(), UploadError> {
         // A non-orthographic stack upload carries no mask of its own. It
-        // binds the all-present one, so nothing it draws is refused.
-        self.upload_stored_present(ctx, adapter, id, width, height, samples, None)
+        // binds the all-present one, so nothing it draws is refused. The
+        // stack upload reports no drawn plane, so the answer's extent is
+        // the plane report's business only for `show_ortho`, D2's lead
+        // ruling after slice D review pass 8.
+        self.upload_stored_present(ctx, adapter, id, width, height, samples, None)?;
+        Ok(())
     }
 
     /// [`RenderGraph::upload_stored`] with the plane's own presence mask.
     ///
     /// `Some(mask)` is one `u8` per texel, `255` present and `0` absent, and
     /// rides the same upload as the samples. `None` rewrites the all-present
-    /// mask only when the slot's mask is not already all-present.
+    /// mask only when the slot's mask is not already all-present. The answer
+    /// names the extent the upload stored, D2's lead ruling after slice D
+    /// review pass 8: the plane report is derived from it, so a skipped
+    /// `show_ortho` produces no answer a report could name.
     // The shape is the upload path's own, with the mask the one addition, so
     // the width and the height stay the API rather than a bundle.
     #[allow(clippy::too_many_arguments)]
@@ -3244,7 +3251,7 @@ impl RenderGraph {
         height: u32,
         samples: &[f32],
         mask: Option<&[u8]>,
-    ) -> Result<(), UploadError> {
+    ) -> Result<OrthoUploaded, UploadError> {
         let current = self.remembered(id)?;
         let format = self.remembered_format(id)?;
         let upload = Upload::from_extent(
@@ -3294,7 +3301,10 @@ impl RenderGraph {
             state.orthographic = false;
         }
         self.apply_upload_decision(ctx, id, &decision)?;
-        Ok(())
+        Ok(OrthoUploaded {
+            width: upload.width(),
+            height: upload.height(),
+        })
     }
 
     /// Decide what an accepted upload writes and which flags it moves.
@@ -4280,7 +4290,11 @@ impl RenderGraph {
     /// the absent texels are uploaded with the viewport route's placeholder
     /// value, see `ortho::absent_placeholder`, and a presence mask beside
     /// the texture, in the same upload, and the plane shader draws display
-    /// byte 0 there after the LUT.
+    /// byte 0 there after the LUT. The answer names the extent the upload
+    /// stored, D2's lead ruling after slice D review pass 8: the caller's
+    /// draw report is derived from what the graph uploaded, not from the
+    /// request, so a skipped `show_ortho` with the tick kept writes no
+    /// report.
     ///
     /// # Errors
     ///
@@ -4292,7 +4306,7 @@ impl RenderGraph {
         id: ViewportId,
         image: &OrthoImage,
         background: Background,
-    ) -> Result<(), OrthoError> {
+    ) -> Result<OrthoUploaded, OrthoError> {
         if self.stack_interpolation(id) == Some(Interpolation::Linear) {
             return Err(OrthoError::SecondInterpolant);
         }
@@ -4308,7 +4322,7 @@ impl RenderGraph {
             .and_then(Option::as_ref)
             .map(|state| state.route)
             .unwrap_or(StoredRoute::PreApplied);
-        ortho::present_plane(tier, image, background, route, |samples, mask| {
+        let uploaded = ortho::present_plane(tier, image, background, route, |samples, mask| {
             self.upload_stored_present(
                 ctx,
                 adapter,
@@ -4322,7 +4336,7 @@ impl RenderGraph {
         if let Some(state) = self.registry.state_mut(id) {
             state.orthographic = true;
         }
-        Ok(())
+        Ok(uploaded)
     }
 
     /// Upload one host slab and select its compiled blend.

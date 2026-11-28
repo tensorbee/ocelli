@@ -771,4 +771,34 @@ describe("F203 slice D page halves", () => {
     expect(hidden.dom.fault.hidden).toBe(false);
     expect(stack.dom.fault.textContent).toBe("");
   });
+
+  it("re-asks the readout on every presented event, the unmatched one included, S1", () => {
+    // S1's lead ruling after slice D review pass 8: every drawn frame lands
+    // a presented event, a GPU draw whose record does not answer reports
+    // itself as unmatched, and the page's readout re-ask runs on that event
+    // too. The transcription forwards a matched event with the drawn
+    // plane's fields and an unmatched one with none, so both re-asks ride
+    // the same kind here. The event fields are `volume-worker.test.ts`'s
+    // forwarded shapes, and the values are synthetic.
+    const probes: Array<[unknown, number, number]> = [];
+    const vp = { cell: 3, mprResidency: 9 };
+    const p = page(["volumeEvents"], {
+      viewports: [null, null, null, vp] as unknown,
+      mprCell: () => true,
+      valueState: { cell: 3, column: 2, row: 1 },
+      volumeRequestProbe: (cell: unknown, column: number, row: number) => {
+        probes.push([cell, column, row]);
+      },
+    });
+    p.call("volumeEvents", [
+      {
+        kind: "presented", viewport: 3, residency: 9, seq: 1,
+        mode: 4, index: 16, horizontal: -30, vertical: 15,
+      },
+    ]);
+    p.call("volumeEvents", [
+      { kind: "presented", viewport: 3, residency: 9, seq: 2 },
+    ]);
+    expect(probes).toEqual([[vp, 2, 1], [vp, 2, 1]]);
+  });
 });

@@ -89,6 +89,19 @@ pub enum OrthoError {
     SecondInterpolant,
 }
 
+/// The plane one `show_ortho` uploaded, D2's lead ruling after slice D
+/// review pass 8: the upload's own answer, the stored extent it wrote, so
+/// the caller's draw report is derived from what the graph uploaded and
+/// not from the request. A skipped `show_ortho` produces no answer, so a
+/// report cannot name a plane the graph never stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrthoUploaded {
+    /// The uploaded plane's width in texels.
+    pub width: u32,
+    /// The uploaded plane's height in texels.
+    pub height: u32,
+}
+
 /// Upload one plane, refusing or masking absent samples as `background` names.
 ///
 /// Tier C returns [`OrthoError::TierCUnavailable`] before the image is read.
@@ -99,18 +112,20 @@ pub enum OrthoError {
 /// presence mask of one `u8` per texel, `255` present and `0` absent, so the
 /// exact length check `upload.accepts(samples)` still runs. The placeholder
 /// is `absent_placeholder` of `route`, the viewport's declared
-/// [`StoredRoute`].
+/// [`StoredRoute`]. The upload's own answer rides through, D2's lead ruling
+/// after slice D review pass 8, so `show_ortho` returns the plane it
+/// uploaded.
 ///
 /// # Errors
 ///
 /// [`OrthoError`].
-pub fn present_plane(
+pub fn present_plane<T>(
     tier: Tier,
     image: &OrthoImage,
     background: Background,
     route: StoredRoute,
-    upload: impl FnOnce(&[f32], &[u8]) -> Result<(), UploadError>,
-) -> Result<(), OrthoError> {
+    upload: impl FnOnce(&[f32], &[u8]) -> Result<T, UploadError>,
+) -> Result<T, OrthoError> {
     if tier == Tier::Cpu {
         return Err(OrthoError::TierCUnavailable);
     }

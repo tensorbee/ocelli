@@ -58,9 +58,9 @@ use ocelli_pixel::{
     VoiTransform, series_sample,
 };
 use ocelli_render::{
-    Background, BlendMode, CpuRaster, DeviceState, FrameOutcome, GpuContext, OrthoError, Pass,
-    RasterError, RasterQuality, RenderGraph, ResolvedAdapter, StackPass, StoredRoute, ViewportId,
-    VoiParams, present_cpu_plane, recovers_from,
+    Background, BlendMode, CpuRaster, DeviceState, FrameOutcome, GpuContext, OrthoError,
+    OrthoUploaded, Pass, RasterError, RasterQuality, RenderGraph, ResolvedAdapter, StackPass,
+    StoredRoute, ViewportId, VoiParams, present_cpu_plane, recovers_from,
 };
 use ocelli_viewport::boundary::{EVENT_HEADER_BYTES, EVENT_STRIDE};
 use ocelli_viewport::presentation::{Colormap, Presentation};
@@ -662,17 +662,28 @@ impl PlaneStamp {
             vertical: vertical as f32,
         }
     }
+
+    /// The stamp one drawn frame reports, D2's lead ruling after slice D
+    /// review pass 8: the report is derived from what the graph uploaded,
+    /// not from the request. `show_ortho`'s answer names the extent it
+    /// stored, and the stamp is the request's page fields only when that
+    /// answer names the requested plane's own extent, so a skipped
+    /// `show_ortho` with the tick kept writes no record and the plane
+    /// request lands no report of its own.
+    fn uploaded(self, answer: &OrthoUploaded, image: &OrthoImage) -> Option<Self> {
+        (answer.width == image.width && answer.height == image.height).then_some(self)
+    }
 }
 
 /// The plane the canvas table's graph last presented, with the draw attempt
 /// that presented it, D2's lead ruling after slice D review pass 7. The GPU
 /// arm's draw runs inside `plane_draw`'s worker borrow, so the arm cannot
 /// reach the worker's ring or cells and the record is the handoff back. It
-/// is written only where `show_ortho` and the tick actually ran and the
-/// tick presented, so a skipped `show_ortho` or a skipped tick leaves the
-/// previous draw's record standing, whose nonce cannot match, no event
-/// lands for the skipped draw, and the resize's redraw reports the plane
-/// the graph still holds.
+/// is written only where `show_ortho`'s own answer named the requested
+/// plane's extent and the tick presented, D2's pass 8 ruling, so a skipped
+/// `show_ortho` writes no record and leaves the previous draw's record
+/// standing, whose nonce cannot match, no event lands for the skipped
+/// draw, and the resize's redraw reports the plane the graph still holds.
 struct GraphDrawn {
     draw: u64,
     stamp: PlaneStamp,
@@ -697,6 +708,24 @@ fn take_graph_drawn(draw: u64) -> Option<PlaneStamp> {
             .filter(|taken| taken.draw == draw)
             .map(|taken| taken.stamp)
     })
+}
+
+/// The stamp one drawn frame reports, S1's lead ruling after slice D
+/// review pass 8: every drawn frame lands a presented event, so the page's
+/// readout re-ask runs on each draw and a draw path that forgets its
+/// record is reported, not silent. A tier C slot's present names the plane
+/// the request drew, a GPU tick's answering record names the plane the
+/// graph presented, and a GPU draw whose record does not answer reports
+/// itself as unmatched, the `None` whose event reads [`NO_PLANE_MODE`].
+fn drawn_report(
+    cpu_slot: bool,
+    taken: Option<PlaneStamp>,
+    request: PlaneStamp,
+) -> Option<PlaneStamp> {
+    match (cpu_slot, taken) {
+        (true, _) => Some(request),
+        (false, answered) => answered,
+    }
 }
 
 /// One cell's window: the numeric centre, width, invert flag and VOI LUT
@@ -943,8 +972,8 @@ struct VolumeWorker {
     /// The next last-use stamp the least-recently-used eviction orders by.
     next_use: u64,
     /// The next draw attempt's nonce, D2: the GPU arm's tick writes the
-    /// graph-drawn record under it, so a skipped `show_ortho` or a skipped
-    /// tick leaves the previous draw's record, whose nonce cannot match.
+    /// graph-drawn record under it, so a skipped `show_ortho` leaves the
+    /// previous draw's record, whose nonce cannot match.
     draw_nonce: u64,
     #[cfg(not(target_arch = "wasm32"))]
     next_address: u32,
@@ -978,8 +1007,8 @@ struct Cell {
     /// The page fields of the plane the cell's canvas last presented, what
     /// the presented event names and a resize's redraw reports, D2's lead
     /// ruling after slice D review pass 7. `None` until a draw landed: the
-    /// draw's own tick records it, so a skipped `show_ortho` or a skipped
-    /// tick leaves the previous plane's stamp standing.
+    /// draw's own tick records it, so a skipped `show_ortho` leaves the
+    /// previous plane's stamp standing.
     drawn: Option<PlaneStamp>,
     /// The last plane's facts, the reply the page's aspect path consumes.
     facts: Option<PlaneFacts>,
@@ -2151,8 +2180,9 @@ impl VolumeWorker {
         // D2's lead ruling after slice D review pass 7: the draw tick
         // reports the plane it drew. The stamp is the request's own page
         // fields, and the nonce marks this draw attempt, so the GPU arm's
-        // tick records the plane only when `show_ortho` and the tick
-        // actually ran and the tick presented.
+        // tick records the plane only where `show_ortho`'s own answer
+        // named the requested plane's extent and the tick presented, D2's
+        // pass 8 ruling.
         self.draw_nonce = self.draw_nonce.wrapping_add(1);
         let draw = self.draw_nonce;
         let stamp = PlaneStamp::of(mode, index, horizontal, vertical);
@@ -2228,22 +2258,30 @@ impl VolumeWorker {
                 if cell.cpu.is_none() {
                     cell.needs_chain = false;
                 }
-                // The presented event follows a drawn frame, S1's ruling.
-                // The tier C arm answers true on its own successful
-                // present, and its event names the plane the slot
-                // presented, D2. The GPU arm's event names the plane its
-                // own tick drew, D2: the tick's record answers with this
-                // draw's nonce, so a skipped `show_ortho` or a skipped tick
-                // lands no event, and the cell keeps the plane its canvas
-                // last presented, what the resize's redraw reports.
+                // The presented event follows a drawn frame, S1's pass 8
+                // ruling: every drawn frame lands one, and a draw whose
+                // record does not answer reports itself as unmatched, the
+                // no-plane stamp, so a forgotten record is reported and the
+                // page's readout re-ask runs on it, not silent. The tier C
+                // arm answers true on its own successful present, and its
+                // event names the plane the slot presented, D2. The GPU
+                // arm's event names the plane its own tick drew, D2: the
+                // tick's record answers with this draw's nonce only where
+                // `show_ortho`'s own answer named the requested plane's
+                // extent and the tick presented, so a skipped `show_ortho`
+                // lands no event naming the request, and the cell keeps the
+                // plane its canvas last presented, what the resize's redraw
+                // reports.
                 if drew {
-                    if cell.cpu.is_some() {
-                        cell.drawn = Some(stamp);
-                        self.push_presented(viewport, id, Some(stamp));
-                    } else if let Some(drawn) = take_graph_drawn(draw) {
-                        cell.drawn = Some(drawn);
-                        self.push_presented(viewport, id, Some(drawn));
+                    let report = if cell.cpu.is_some() {
+                        drawn_report(true, None, stamp)
+                    } else {
+                        drawn_report(false, take_graph_drawn(draw), stamp)
+                    };
+                    if let Some(reported) = report {
+                        cell.drawn = Some(reported);
                     }
+                    self.push_presented(viewport, id, report);
                 }
                 Ok(())
             }
@@ -4387,10 +4425,10 @@ mod glue {
     /// input, which is why the argument count passes the lint's default.
     /// The draw attempt's nonce and the plane's page fields ride with it,
     /// D2's lead ruling after slice D review pass 7: the tick reports the
-    /// plane it drew through the graph-drawn record, written only here
-    /// where `show_ortho` and the tick actually ran, so a skipped
-    /// `show_ortho` or a skipped tick writes no record and the plane
-    /// request lands no event of its own.
+    /// plane it drew through the graph-drawn record, written only where
+    /// `show_ortho`'s own answer named the requested plane's extent, D2's
+    /// pass 8 ruling, so a skipped `show_ortho` with the tick kept writes
+    /// no record and the plane request lands no event of its own.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn show_plane(
         viewport: u32,
@@ -4426,7 +4464,7 @@ mod glue {
                     dpr,
                 )
                 .map_err(graph_refusal)?;
-            graph
+            let uploaded = graph
                 .show_ortho(ctx, adapter, id, image, background)
                 .map_err(super::map_ortho)?;
             let outcome = graph.tick(ctx);
@@ -4436,12 +4474,15 @@ mod glue {
             let presented = super::tick_presented(graph, id, outcome);
             if presented {
                 // The tick drew this viewport's frame, so the draw reports
-                // the plane it drew, D2: the record rides this draw's nonce
-                // back to the plane request, and a skipped `show_ortho` or
-                // a skipped tick writes no record, lands no event and
-                // leaves the cell's last presented plane standing for the
-                // resize's redraw to report.
-                super::record_graph_drawn(draw, plane);
+                // the plane it drew, D2's pass 8 ruling: the report is
+                // derived from `show_ortho`'s own answer, the extent the
+                // upload stored, and a skipped `show_ortho` with the tick
+                // kept writes no record, lands no event and leaves the
+                // cell's last presented plane standing for the resize's
+                // redraw to report.
+                if let Some(stamp) = plane.uploaded(&uploaded, image) {
+                    super::record_graph_drawn(draw, stamp);
+                }
             }
             Ok(presented)
         })
@@ -9939,8 +9980,8 @@ mod tests {
 
     /// The graph-drawn record is the GPU arm's handoff back to the plane
     /// request, D2: it answers only its own draw's nonce, and a taken
-    /// record stays taken, so a skipped `show_ortho` or a skipped tick
-    /// leaves the previous draw's record, whose nonce cannot match.
+    /// record stays taken, so a skipped `show_ortho` leaves the previous
+    /// draw's record, whose nonce cannot match.
     #[test]
     fn the_graph_drawn_record_answers_only_its_own_nonce() {
         record_graph_drawn(7, PlaneStamp::of(4, 16.0, -30.0, 0.0));
@@ -9957,5 +9998,69 @@ mod tests {
             "the record answers its own nonce with the plane it names"
         );
         assert_eq!(take_graph_drawn(9), None, "a taken record stays taken");
+    }
+
+    /// S1's lead ruling after slice D review pass 8, hand-read: every drawn
+    /// frame lands a presented event, so a draw path that forgets its
+    /// record is reported, not silent. A tier C slot's present names the
+    /// plane the request drew, a GPU tick's answering record names the
+    /// plane the graph presented, and a GPU draw whose record does not
+    /// answer reports itself as unmatched, the `None` whose event reads
+    /// [`NO_PLANE_MODE`] and on which the page's readout re-ask still runs.
+    #[test]
+    fn every_drawn_frame_reports_and_an_unmatched_one_reports_no_plane() {
+        let request = PlaneStamp::of(4, 16.0, -30.0, 15.0);
+        assert_eq!(
+            drawn_report(true, None, request),
+            Some(request),
+            "a tier C slot's present names the plane the request drew"
+        );
+        let drawn = PlaneStamp::of(4, 16.0, -29.0, 0.0);
+        assert_eq!(
+            drawn_report(false, Some(drawn), request),
+            Some(drawn),
+            "a GPU draw whose record answers names the plane its tick presented"
+        );
+        assert_eq!(
+            drawn_report(false, None, request),
+            None,
+            "a GPU draw whose record does not answer reports itself as \
+             unmatched, the no-plane stamp, and not silence"
+        );
+    }
+
+    /// D2's lead ruling after slice D review pass 8, hand-read: the draw
+    /// report is derived from what the graph uploaded, not from the
+    /// request. `show_ortho`'s answer names the extent it stored, and the
+    /// stamp is the request's page fields only when that answer names the
+    /// requested plane's own extent, so a skipped `show_ortho` with the
+    /// tick kept writes no record and the plane request lands no report of
+    /// its own. The extents are hand-set: the cell's requested plane is the
+    /// test helper's 2 by 2 image, and the held plane a skipped
+    /// `show_ortho` leaves standing is not.
+    #[test]
+    fn the_draw_report_names_only_the_extent_the_upload_answered() {
+        let request = PlaneStamp::of(4, 16.0, -30.0, 15.0);
+        let image = plane_image();
+        let answered = OrthoUploaded {
+            width: image.width,
+            height: image.height,
+        };
+        assert_eq!(
+            request.uploaded(&answered, &image),
+            Some(request),
+            "the upload's answer names the requested plane's own extent, so the \
+             draw reports the request's page fields"
+        );
+        let held = OrthoUploaded {
+            width: 49,
+            height: 97,
+        };
+        assert_eq!(
+            request.uploaded(&held, &image),
+            None,
+            "the upload's answer names another plane, the held one a skipped \
+             `show_ortho` leaves standing, so the draw reports no plane of its own"
+        );
     }
 }
