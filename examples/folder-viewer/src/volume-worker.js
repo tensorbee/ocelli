@@ -81,7 +81,9 @@
  *
  * `plane` carries the mode, 0 acquired, 1 axial, 2 sagittal, 3 coronal, 4
  * oblique, the still index along the resolved axis, and the two oblique
- * angles in degrees. All three numbers travel on every plane message; the
+ * angles in degrees. On the acquired mode that index is the staged stack
+ * position the page holds, which the worker maps to the spatial slice the
+ * plane draws, D6. All three numbers travel on every plane message; the
  * modes that do not use one read zero. `window` carries the numeric centre,
  * width, invert flag and VOI LUT Function, wire code 0 LINEAR, 1
  * LINEAR_EXACT, 2 SIGMOID, and updates without a re-reslice. A
@@ -201,9 +203,10 @@ const KIND_RELEASED = 7;
  * `VolumeRefusal::code` and `VolumeRefusal::name` form in
  * `crates/ocelli-wasm/src/volume.rs`. A refused ring event carries a code
  * at payload bytes 8..12, and the reply names it from here. Code 44 is the
- * worker's own refusal, the window message's file window index, which the
- * module's table does not carry, S4: it refuses by its own name with its
- * own nonzero code, never 0. */
+ * worker's own refusal, the window message's file window index, and code
+ * 45 the bind's device-open refusal, D2: both now stand in the module's
+ * table too, review pass 3 S3, so the two vocabularies cannot collide and
+ * neither refusal can answer 0. */
 const REFUSAL_NAMES = new Map([
   [2, "not-staged"],
   [3, "parse"],
@@ -247,6 +250,7 @@ const REFUSAL_NAMES = new Map([
   [42, "graph-refused"],
   [43, "stack-positions"],
   [44, "file-window-index"],
+  [45, "device-open"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -745,9 +749,14 @@ async function runStage(request) {
     ).catch((error) => {
       // The canvas exports reject with the refusal's own name string, which
       // the caller maps, S2: a bind that cannot complete refuses by its own
-      // name, never the generic decode.
+      // name, never the generic decode. A rejection the vocabulary does not
+      // name, the canvas table's own text and the browser's consumed-adapter
+      // error among it, is the fixed device-open refusal with its own code,
+      // D2: raw exception text is never echoed and code 0 is never a bind
+      // reply's code.
       if (typeof error === "string") {
-        throw named(error, "the canvas bind refused by name");
+        throw named(refusalCodeOf(error) !== 0 ? error : "device-open",
+          "the canvas bind refused");
       }
       throw error;
     });

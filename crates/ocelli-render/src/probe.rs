@@ -192,7 +192,10 @@ pub async fn resolve(request: TierRequest, clock: &mut dyn FnMut() -> u64) -> Re
 /// a moment when two devices exist.** This function retains an `Adapter`, which
 /// is not a device. The probe's device is created, measured on and dropped
 /// inside `detect` before this returns, and the long-lived one is opened
-/// later, by [`ResolvedAdapter::open`], at the caller's choosing.
+/// later, by [`ResolvedAdapter::open`], at the caller's choosing. On wasm32
+/// that open asks the retained instance for a fresh adapter first, because
+/// the browser's WebGPU refuses a second device on the probe-consumed
+/// adapter, and the refusal rule is [`ResolvedAdapter::open`]'s own.
 ///
 /// **The recovery path is different and says so at the line that does it.**
 /// [`GpuContext::recover`] opens the replacement before it replaces the
@@ -212,6 +215,7 @@ pub async fn resolve_adapter(
             instance,
             adapter,
             resolution: detected.resolution,
+            compatible_surface: None,
         }),
         // A tier that opens a device and an adapter with no instance cannot
         // happen: the instance is created before enumeration, and the tier C
@@ -353,6 +357,15 @@ async fn detect_from(
 /// **This is not a device and holds none.** HLD section 31's one-device
 /// invariant is about `request_device`, and this type only makes it possible to
 /// call it again later without a second detection pass.
+///
+/// **On wasm32 the device does not open on this adapter.** The detection probe
+/// has already opened and dropped a device on it, and the browser's WebGPU
+/// enforces the pinned wgpu 30.0.1's one-device rule
+/// (`src/api/adapter.rs:44-47`), which wgpu-core does not. [`ResolvedAdapter::open`]
+/// asks the retained instance for a fresh adapter with the options the
+/// enumeration used and opens the device on that, refusing by its own name
+/// unless the fresh adapter's facts match the resolved candidate's. Natively
+/// the retained adapter opens the device itself, unchanged.
 #[derive(Debug)]
 pub struct ResolvedAdapter {
     /// The instance `adapter` was enumerated from. [`GpuContext`] keeps a
@@ -360,6 +373,14 @@ pub struct ResolvedAdapter {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     resolution: Resolution,
+    /// The surface the enumeration was asked against, WebGL2 only, where
+    /// `RequestAdapterOptions::default()` does not succeed. Kept so the
+    /// wasm32 fresh-adapter request in [`ResolvedAdapter::open`] uses the
+    /// options the enumeration used. `None` on every other path. The host
+    /// build compiles no reader, the fresh-adapter request is wasm32-only,
+    /// so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    compatible_surface: Option<wgpu::Surface<'static>>,
 }
 
 impl ResolvedAdapter {
@@ -404,6 +425,21 @@ impl ResolvedAdapter {
     /// "Two devices cannot share textures, which would defeat the entire
     /// point."
     ///
+    /// **On wasm32 the device opens on a fresh adapter, not the retained
+    /// one.** The detection probe has already opened and dropped a device on
+    /// the retained adapter, and the browser's WebGPU enforces the pinned
+    /// wgpu 30.0.1's one-device rule (`src/api/adapter.rs:44-47`), which
+    /// wgpu-core does not, so a second `request_device` on it fails with the
+    /// adapter's own "consumed" error in every browser. `open` asks the
+    /// retained instance for a fresh adapter with the options the
+    /// enumeration used, refuses [`DeviceError::FreshAdapterMismatch`] by
+    /// its own name unless the fresh adapter's facts match the resolved
+    /// candidate's, so the tier never changes silently, and opens the device
+    /// on the fresh adapter. [`GpuContext::recover`] goes through this
+    /// method, so recovery is fixed by the same path. Natively the retained
+    /// adapter opens the device itself, unchanged, because wgpu-core does
+    /// not enforce the rule.
+    ///
     /// The returned [`GpuContext`] is already watching itself for loss, because
     /// [`GpuContext::new`] registers the callback. There is no window in which
     /// a context exists and is unobserved.
@@ -411,8 +447,16 @@ impl ResolvedAdapter {
     /// # Errors
     ///
     /// [`DeviceError::Refused`] carrying wgpu's own diagnostic text, which is
-    /// explicitly unstable and is for a human.
+    /// explicitly unstable and is for a human. [`DeviceError::FreshAdapterMismatch`]
+    /// when the fresh adapter's facts do not match the resolved candidate's.
     pub async fn open(&self) -> Result<GpuContext, DeviceError> {
+        // The fresh adapter is asked for before the descriptor, because the
+        // descriptor's `required_limits` read the adapter that will open the
+        // device, and that is the fresh one on wasm32.
+        #[cfg(target_arch = "wasm32")]
+        let adapter = self.fresh_adapter().await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let adapter = &self.adapter;
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("ocelli device"),
             required_features: wgpu::Features::empty(),
@@ -429,11 +473,10 @@ impl ResolvedAdapter {
             // `Limits::default()`. The measurement is in
             // `docs/lld/tier-resolution.md`. F-X002 remains the story that
             // gets a software adapter into a test.
-            required_limits: self.adapter.limits(),
+            required_limits: adapter.limits(),
             ..Default::default()
         };
-        let (device, queue) = self
-            .adapter
+        let (device, queue) = adapter
             .request_device(&descriptor)
             .await
             // `RequestDeviceError` exposes its reason only through `Display`.
@@ -447,6 +490,38 @@ impl ResolvedAdapter {
             queue,
             self.resolution.caps,
         ))
+    }
+
+    /// The fresh adapter the device opens on, wasm32 only.
+    ///
+    /// The request carries the options the enumeration used: the compatible
+    /// surface the WebGL2 path was asked against, and the default options
+    /// everywhere else, which is what production WebGPU enumeration asked
+    /// with (`enumerate`). The fresh adapter's facts must match the resolved
+    /// candidate's, `fresh_adapter_decision`, so a browser that answers with
+    /// a different adapter refuses by the decision's own name instead of
+    /// opening a session on a tier the detection never chose.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::Refused`] when the instance offers no adapter, carrying
+    /// wgpu's own diagnostic text. [`DeviceError::FreshAdapterMismatch`]
+    /// when the fresh adapter's facts do not match.
+    #[cfg(target_arch = "wasm32")]
+    async fn fresh_adapter(&self) -> Result<wgpu::Adapter, DeviceError> {
+        let options = wgpu::RequestAdapterOptions {
+            compatible_surface: self.compatible_surface.as_ref(),
+            ..Default::default()
+        };
+        let fresh = self
+            .instance
+            .request_adapter(&options)
+            .await
+            .map_err(|error| DeviceError::Refused(error.to_string()))?;
+        let candidate = facts_of(&self.adapter);
+        let fresh_facts = facts_of(&fresh);
+        fresh_adapter_decision(&candidate, &fresh_facts)?;
+        Ok(fresh)
     }
 }
 
@@ -483,8 +558,6 @@ pub enum WebGlProbe {
 pub struct WebGlOpened {
     /// The session adapter. [`ResolvedAdapter::open`] is the long-lived device.
     pub adapter: ResolvedAdapter,
-    /// Kept alive for the request that needed it. Drawing does not present it.
-    pub surface: wgpu::Surface<'static>,
 }
 
 /// Resolve tier B on a GL-only instance.
@@ -552,8 +625,12 @@ pub async fn resolve_webgl(
                 instance,
                 adapter,
                 resolution: detected.resolution,
+                // The surface moves in with the adapter, so the wasm32
+                // fresh-adapter request can ask against it again. It stays
+                // alive exactly as long as the adapter does, which is the
+                // keep-alive this struct's old field provided.
+                compatible_surface: Some(surface),
             },
-            surface,
         })),
         _ => WebGlProbe::NoAdapter {
             reason: "the WebGL tier opened no adapter".to_owned(),
@@ -596,6 +673,7 @@ pub async fn resolve_native_gl(clock: &mut dyn FnMut() -> u64) -> Option<Resolve
             instance,
             adapter,
             resolution: detected.resolution,
+            compatible_surface: None,
         }),
         _ => None,
     }
@@ -632,6 +710,32 @@ async fn enumerate(
         .await
         .into_iter()
         .collect()
+}
+
+/// Whether the fresh adapter the browser answered with may open the
+/// session's device in place of the resolved candidate, and the refusal by
+/// its own name when it may not, the lead ruling after slice D review pass
+/// 3: the tier was decided on the candidate's facts, and the fresh adapter
+/// replaces it only when it is the same adapter by facts, so the tier
+/// never changes silently, D-07.
+///
+/// Pure so the host suite owns the decision, see
+/// `tests::a_fresh_adapter_matching_the_candidate_opens_and_a_different_one_refuses`
+/// for which half only the browser can show. The native build compiles no
+/// caller, because native opens the retained adapter itself, so the
+/// function exists beside the wasm32 request and this test alone.
+#[cfg(any(target_arch = "wasm32", test))]
+fn fresh_adapter_decision(
+    candidate: &AdapterFacts,
+    fresh: &AdapterFacts,
+) -> Result<(), DeviceError> {
+    if candidate == fresh {
+        return Ok(());
+    }
+    Err(DeviceError::FreshAdapterMismatch {
+        candidate: format!("{} {:?}", candidate.backend, candidate.name),
+        fresh: format!("{} {:?}", fresh.backend, fresh.name),
+    })
 }
 
 fn facts_of(adapter: &wgpu::Adapter) -> AdapterFacts {
@@ -1071,9 +1175,11 @@ mod tests {
     use super::{
         AttemptOutcome, CALIBRATION_BUDGET_NANOS, CALIBRATION_EDGE, CALIBRATION_PASSES, Edge,
         FULL_EDGE, FULL_PASSES, Passes, RUN_PLAN, WORKLOAD_WGSL, attempt_candidates,
-        fill_rate_after_wait, fragments, full_pass_is_affordable, measure_with,
+        fill_rate_after_wait, fragments, fresh_adapter_decision, full_pass_is_affordable,
+        measure_with,
     };
     use crate::caps::{AdapterFacts, FillRate, FillRateBands, SoftwareVerdict};
+    use crate::gpu::DeviceError;
 
     /// The backend guard in `detect` must be inert in every build the test
     /// suite runs in. The guard fires when the platform-filtered set of
@@ -1093,6 +1199,56 @@ mod tests {
             "no wgpu backend is compiled into this test build, so the \
              no-backend guard in `detect` would fire in development and \
              `gate gpu` would resolve tier C"
+        );
+    }
+
+    /// The fresh-adapter decision of the lead ruling after slice D review
+    /// pass 3, as a pure function: a fresh adapter whose facts equal the
+    /// resolved candidate's may open the session's device, and any other
+    /// adapter refuses by the decision's own name, because the tier was
+    /// decided on the candidate's facts and must never change silently,
+    /// D-07. The hand fixture is a tier A browser adapter's shape.
+    ///
+    /// **The other half of the ruling has no native test.** That the
+    /// browser's WebGPU refuses a second `request_device` on a consumed
+    /// adapter, and that the fresh `request_adapter` returns one no probe
+    /// has consumed, is enforced by the browser's WebGPU implementation
+    /// alone. The pinned wgpu 30.0.1 documents the one-device rule
+    /// (`src/api/adapter.rs:44-47`) and does not enforce it in wgpu-core,
+    /// which is why every native `gate gpu` run opens a device. The row
+    /// that shows the browser half is `mpr.mjs`'s tier row.
+    #[test]
+    fn a_fresh_adapter_matching_the_candidate_opens_and_a_different_one_refuses() {
+        let candidate = AdapterFacts {
+            backend: wgpu::Backend::BrowserWebGpu,
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            name: "Apple M3".to_owned(),
+            driver: String::new(),
+            driver_info: String::new(),
+            compute_shaders: true,
+            webgpu_compliant: true,
+            max_tex_3d: 8192,
+            max_buffer: 1 << 30,
+        };
+        assert_eq!(
+            fresh_adapter_decision(&candidate, &candidate.clone()),
+            Ok(()),
+            "a fresh adapter with the candidate's facts must open the device"
+        );
+        let mut different = candidate.clone();
+        different.name = "SwiftShader".to_owned();
+        let refused = fresh_adapter_decision(&candidate, &different);
+        assert!(
+            matches!(refused, Err(DeviceError::FreshAdapterMismatch { .. })),
+            "a fresh adapter with different facts must refuse by the \
+             decision's own variant, got {refused:?}"
+        );
+        let Err(refused) = fresh_adapter_decision(&candidate, &different) else {
+            unreachable!("the matches! assertion above proved the refusal arm");
+        };
+        assert!(
+            !refused.to_string().contains("did not open a device"),
+            "the facts refusal is not the raw request-device text, got {refused}"
         );
     }
 

@@ -178,6 +178,24 @@ pub enum VolumeRefusal {
     /// pool declared and an out-of-range position drops its slice. The
     /// construct refuses before any decode runs.
     StackPositions,
+    /// The window message's file window index, the worker's own refusal on
+    /// its own message path, S4's lead ruling after slice C2b review pass
+    /// 3. The module's table carries the name and code so the two
+    /// vocabularies cannot collide, review pass 3 S3: the next module-side
+    /// code takes 45, not 44. No Rust path constructs it, the message
+    /// layer refuses before any export runs, so the host check names this
+    /// dead.
+    #[allow(dead_code)]
+    FileWindowIndex,
+    /// The canvas bind's device-open failure, review pass 3 D2: the
+    /// canvas table's own rejection text, the browser's consumed-adapter
+    /// error among it, never crosses to the page. The bind refuses this
+    /// fixed name with its own nonzero code, and the raw text behind it
+    /// is wgpu's or the browser's own and is never echoed. The glue's
+    /// bind is its only constructor, and the wasm32 target alone compiles
+    /// the glue, so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    DeviceOpen,
 }
 
 impl VolumeRefusal {
@@ -253,6 +271,8 @@ impl VolumeRefusal {
             Self::TierCUnavailable => 41,
             Self::Graph(_) => 42,
             Self::StackPositions => 43,
+            Self::FileWindowIndex => 44,
+            Self::DeviceOpen => 45,
         }
     }
 
@@ -314,6 +334,8 @@ impl VolumeRefusal {
             Self::TierCUnavailable => "tier-c-unavailable",
             Self::Graph(_) => "graph-refused",
             Self::StackPositions => "stack-positions",
+            Self::FileWindowIndex => "file-window-index",
+            Self::DeviceOpen => "device-open",
         }
     }
 }
@@ -509,6 +531,11 @@ pub(crate) struct ReshowDraw {
     /// The cell draws on tier C, whose slot the host path already
     /// presented.
     pub(crate) cpu: bool,
+    /// The cell's CSS box and device pixel ratio at the re-show, D4's fit
+    /// input for the GPU arm's camera.
+    pub(crate) css_width: f64,
+    pub(crate) css_height: f64,
+    pub(crate) dpr: f64,
 }
 
 /// The recovery decision over the device state, AC22.
@@ -1873,6 +1900,9 @@ impl VolumeWorker {
                             photometric,
                             cell_window.as_ref(),
                             needs_chain,
+                            cell.css_width,
+                            cell.css_height,
+                            cell.dpr,
                         )
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -2191,6 +2221,24 @@ impl VolumeWorker {
         ocelli_render::device_extent(cell.css_width, cell.css_height, cell.dpr).ok()
     }
 
+    /// One cell's held plane fitted to the CSS box given, D4: the resize's
+    /// camera input. `None` when the cell holds no drawn plane yet, so
+    /// there is no camera to move, or when the viewport names no cell.
+    /// The glue is its only caller, and the wasm32 target alone compiles
+    /// the glue, so the host build compiles no call.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn held_plane_camera(
+        &self,
+        viewport: u32,
+        css_width: f64,
+        css_height: f64,
+    ) -> Option<[f32; 16]> {
+        let index = usize::try_from(viewport).ok()?;
+        let cell = self.cells.get(index).and_then(Option::as_ref)?;
+        let image = &cell.held.as_ref()?.image;
+        Some(plane_camera(css_width, css_height, image))
+    }
+
     /// The re-show list, AC22: one entry per cell the residency table
     /// still holds that has a drawn plane, each with a bumped generation.
     /// Computed from the residency table alone, so a cell whose residency
@@ -2282,6 +2330,12 @@ impl VolumeWorker {
         if cpu {
             self.re_present(index)?;
         }
+        let (css_width, css_height, dpr) = self
+            .cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|cell| (cell.css_width, cell.css_height, cell.dpr))
+            .unwrap_or((0.0, 0.0, 1.0));
         Ok(ReshowDraw {
             viewport: entry.viewport,
             residency: entry.residency,
@@ -2289,6 +2343,9 @@ impl VolumeWorker {
             background,
             chain,
             cpu,
+            css_width,
+            css_height,
+            dpr,
         })
     }
 
@@ -2486,6 +2543,20 @@ fn chain_of(
         evidence_of(window.invert),
     )
     .map_err(|_| VolumeRefusal::Window)
+}
+
+/// The GPU plane's fitted camera, the presentation rule the tier C slot
+/// runs applied to the GPU path's own camera uniform, D4: the plane draws
+/// at its own spacing, letterboxed into the cell's CSS box, never at its
+/// grid size in the surface's corner. `View::camera_matrix` is the
+/// column-major canvas-to-image matrix `set_view` uploads, so the GPU path
+/// and the CPU raster cannot disagree about the fit, and the page
+/// re-implements none of it.
+pub(crate) fn plane_camera(css_width: f64, css_height: f64, image: &OrthoImage) -> [f32; 16] {
+    let mut view = View::new();
+    view.set_spacing(image.column_mm, image.row_mm);
+    view.fit(css_width, css_height, image.width, image.height);
+    view.camera_matrix(image.width, image.height)
 }
 
 /// Present one plane into a tier C slot: rebuild the presentation when the
@@ -3568,8 +3639,9 @@ mod glue {
     ///
     /// # Errors
     ///
-    /// A named [`VolumeRefusal`] for a refused bind, or the canvas table's
-    /// own error text.
+    /// A named [`VolumeRefusal`] for a refused bind: the bind's own guards
+    /// name themselves, and every canvas-table rejection answers
+    /// `device-open`, review pass 3 D2.
     #[wasm_bindgen(js_name = attachVolumeCanvas)]
     pub async fn attach_volume_canvas(
         viewport: u32,
@@ -3599,7 +3671,14 @@ mod glue {
                 css_height,
                 dpr,
             )
-            .await?;
+            .await
+            // D2, review pass 3: the canvas table's own rejection text, the
+            // browser's consumed-adapter error among it, is never echoed.
+            // Every canvas-table rejection answers `device-open`, the fixed
+            // name and nonzero code the worker's transcription shares,
+            // because the bind's own guards above have already named every
+            // refusal the vocabulary names.
+            .map_err(|_| VolumeRefusal::DeviceOpen.name().to_owned())?;
             bind_gpu(viewport, css_width, css_height, dpr)?;
             // The canvas is retained for the recovery driver's re-attach,
             // AC22 and review D3, because `attach_offscreen_canvas`
@@ -3685,7 +3764,18 @@ mod glue {
             // name.
             worker_result(|worker| worker.resize_cell(viewport, css_width, css_height, dpr))?;
             crate::canvas::resize_offscreen_canvas(viewport, canvas, css_width, css_height, dpr)?;
+            // D4: the refit runs before the tick, so the held plane redraws
+            // fitted to the cell's new box, not stretched by the old
+            // camera. A cell with no held plane yet has no camera to move.
+            let camera =
+                with_worker(|worker| worker.held_plane_camera(viewport, css_width, css_height))
+                    .unwrap_or(None);
             let drew = crate::canvas::with_volume_graph(viewport, |graph, ctx, _adapter, id| {
+                if let Some(camera) = camera {
+                    graph
+                        .set_view(ctx, id, camera, dpr)
+                        .map_err(graph_refusal)?;
+                }
                 let outcome = graph.tick(ctx);
                 if outcome == FrameOutcome::DeviceLost {
                     return Err(VolumeRefusal::DeviceLost);
@@ -3906,11 +3996,14 @@ mod glue {
 
     /// The tiers A and B plane draw: `set_voi` with the series' chain
     /// before the first `show_ortho` of a viewport and of the first one
-    /// after a series replace, then `show_ortho`, then one tick. The answer
-    /// says whether the tick drew this viewport's frame, S1's ruling, the
-    /// caller's presented event follows it, and a lost device refuses by
-    /// name. Each named ortho refusal keeps its own code on the ring,
-    /// review D4.
+    /// after a series replace, the plane's fitted camera, D4, then
+    /// `show_ortho`, then one tick. The answer says whether the tick drew
+    /// this viewport's frame, S1's ruling, the caller's presented event
+    /// follows it, and a lost device refuses by name. Each named ortho
+    /// refusal keeps its own code on the ring, review D4. The cell's CSS
+    /// box and ratio ride as flat numbers beside the image, D4's fit
+    /// input, which is why the argument count passes the lint's default.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn show_plane(
         viewport: u32,
         image: &OrthoImage,
@@ -3919,6 +4012,9 @@ mod glue {
         photometric: PhotometricInterpretation,
         window: Option<&CellWindow>,
         needs_chain: bool,
+        css_width: f64,
+        css_height: f64,
+        dpr: f64,
     ) -> Result<bool, VolumeRefusal> {
         let window = window.ok_or(VolumeRefusal::Window)?;
         let chain = chain_of(modality, photometric, window)?;
@@ -3926,6 +4022,20 @@ mod glue {
             if needs_chain {
                 graph.set_voi(ctx, id, &chain).map_err(graph_refusal)?;
             }
+            // D4: the plane draws fitted to the cell from its first draw,
+            // the tier C slot's own fit rule, not at its grid size in the
+            // surface's corner. The entry's facts-aspect resize re-fits
+            // through the same `plane_camera`, so this call and the
+            // resize's refit stand together, and the tier row's pixel
+            // assertions watch the fitted draw they both produce.
+            graph
+                .set_view(
+                    ctx,
+                    id,
+                    super::plane_camera(css_width, css_height, image),
+                    dpr,
+                )
+                .map_err(graph_refusal)?;
             graph
                 .show_ortho(ctx, adapter, id, image, background)
                 .map_err(super::map_ortho)?;
@@ -3981,6 +4091,16 @@ mod glue {
                 .reconfigure_surface(ctx, adapter, id, extent)
                 .map_err(graph_refusal)?;
             graph.set_voi(ctx, id, &draw.chain).map_err(graph_refusal)?;
+            // D4: the re-shown plane draws fitted to the cell, the same
+            // camera the live draw ran.
+            graph
+                .set_view(
+                    ctx,
+                    id,
+                    super::plane_camera(draw.css_width, draw.css_height, &draw.image),
+                    draw.dpr,
+                )
+                .map_err(graph_refusal)?;
             graph
                 .show_ortho(ctx, adapter, id, &draw.image, draw.background)
                 .map_err(super::map_ortho)?;
@@ -4003,6 +4123,57 @@ mod glue {
 mod tests {
     use super::*;
     use ocelli_render::DeviceLoss;
+
+    /// D4's fit rule, hand-computed. The browser fixture's coronal plane is
+    /// 48 columns at 1 mm and 20 rows at 5 mm, PS3.3 C.7.6.2.1-1 for the
+    /// plane elements and the 5 mm slice step the IPP line carries. In a
+    /// 272 by 709 css cell the fit scale is min(272 / 48, 709 / 100) = 272
+    /// / 48, so the plane spans the full width and is letterboxed top and
+    /// bottom. The camera maps a canvas css pixel to an image coordinate:
+    /// the x coefficient is 48 / 272 and the constant is 24 - 136 * 48 /
+    /// 272 = 0, so image x 0 and 48 land on canvas x 0 and 272. The y
+    /// coefficient is 1 / (272 / 48 * 5) and the constant 10 - 354.5 times
+    /// it, so image y 20 lands on canvas y 638, the letterbox's bottom
+    /// edge, and image y 0 on 354.5 - 283.5 = 71, its top edge.
+    #[test]
+    fn the_gpu_plane_camera_fits_the_plane_to_the_cell() {
+        let image = OrthoImage {
+            width: 48,
+            height: 20,
+            column_mm: 1.0,
+            row_mm: 5.0,
+            samples: Vec::new(),
+        };
+        let camera = plane_camera(272.0, 709.0, &image);
+        let a = f64::from(camera[0]);
+        let e = f64::from(camera[5]);
+        let c = f64::from(camera[12]);
+        let f = f64::from(camera[13]);
+        assert!(
+            (a - 48.0 / 272.0).abs() < 1e-6,
+            "the x coefficient is the fit scale's reciprocal 48 / 272, got {a}"
+        );
+        assert!(c.abs() < 1e-3, "image x 0 lands on canvas x 0, got {c}");
+        assert!(
+            (e - 1.0 / (272.0 / 48.0 * 5.0)).abs() < 1e-6,
+            "the y coefficient follows the plane's own 5 mm rows, got {e}"
+        );
+        let expected_f = 10.0 - 354.5 / (272.0 / 48.0 * 5.0);
+        assert!(
+            (f - expected_f).abs() < 1e-3,
+            "the rows centre on the canvas, got {f}, expected {expected_f}"
+        );
+        assert!(
+            (a * 272.0 + c - 48.0).abs() < 1e-3,
+            "image x 48 lands on canvas x 272, the full width, got {}",
+            a * 272.0 + c
+        );
+        assert!(
+            (e * 638.0 + f - 20.0).abs() < 1e-2,
+            "image y 20 lands on canvas y 638, the letterbox's bottom edge, got {}",
+            e * 638.0 + f
+        );
+    }
 
     use ocelli_viewport::boundary::{
         EVENT_KIND_OFFSET, EVENT_PAYLOAD_OFFSET, EVENT_RING_PENDING_OFFSET, EVENT_VIEWPORT_OFFSET,

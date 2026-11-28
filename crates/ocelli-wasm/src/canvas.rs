@@ -11,7 +11,7 @@ use js_sys::Reflect;
 use js_sys::Uint8ClampedArray;
 use ocelli_render::{
     GpuContext, RasterResult, RenderGraph, ResolvedAdapter, TierRequest, ViewportId, device_extent,
-    resolve, resolve_adapter,
+    resolve_adapter,
 };
 // D1, the lead ruling after slice C2b review pass 3: these two name the
 // recovery accessors' types, which compile only beside the volume module.
@@ -468,11 +468,41 @@ async fn ensure_device() -> Result<(), String> {
 }
 
 async fn open_session() -> Result<Option<(ResolvedAdapter, GpuContext)>, String> {
-    let mut clock = browser_clock();
-    let Some(adapter) = resolve_adapter(TierRequest::Auto, &mut clock).await else {
-        return Ok(None);
+    // One detection per worker, the lead ruling after slice D review pass 3:
+    // the adapter `resolved_tier` kept opens the session, and only an
+    // unbound table resolves. The adapter is taken out so the borrow never
+    // crosses the await, and returns on a refusal, because on wasm32
+    // `ResolvedAdapter::open` asks for a fresh adapter, so a probe-consumed
+    // one is not a dead one.
+    let retained = TABLE.with(|table| {
+        table
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut table| table.adapter.take())
+    });
+    let adapter = match retained {
+        Some(adapter) => adapter,
+        None => {
+            let mut clock = browser_clock();
+            match resolve_adapter(TierRequest::Auto, &mut clock).await {
+                Some(adapter) => adapter,
+                None => return Ok(None),
+            }
+        }
     };
-    let context = adapter.open().await.map_err(|error| error.to_string())?;
+    let context = match adapter.open().await {
+        Ok(context) => context,
+        Err(error) => {
+            TABLE.with(|table| {
+                if let Ok(mut table) = table.try_borrow_mut()
+                    && table.adapter.is_none()
+                {
+                    table.adapter = Some(adapter);
+                }
+            });
+            return Err(error.to_string());
+        }
+    };
     Ok(Some((adapter, context)))
 }
 
@@ -1070,6 +1100,13 @@ fn stored_tier(table: &Table) -> Option<&'static str> {
 
 /// The tier `resolve` kept for this worker. A retained adapter wins, so the
 /// label is not replaced with the CPU canvas path.
+///
+/// **One detection per worker, the lead ruling after slice D review pass 3.**
+/// The tier resolves through [`resolve_adapter`], and the adapter the
+/// resolution kept is stored for `ensure_device`'s open, so a GPU bind never
+/// runs a second detection: HLD section 7's "resolves once at startup".
+/// `None` is exactly the tier that opens no device, `caps::opens_a_device`,
+/// and it stores the same tier C state `open_session` would have stored.
 #[wasm_bindgen(js_name = resolvedTier)]
 pub async fn resolved_tier() -> String {
     let cached = TABLE.with(|table| {
@@ -1082,14 +1119,26 @@ pub async fn resolved_tier() -> String {
         return label.to_owned();
     }
     let mut clock = browser_clock();
-    let resolution = resolve(TierRequest::Auto, &mut clock).await;
-    let label = crate::tier_label::tier_name(resolution.caps.tier);
+    let (label, resolved) = match resolve_adapter(TierRequest::Auto, &mut clock).await {
+        Some(adapter) => (
+            crate::tier_label::tier_name(adapter.resolution().caps.tier),
+            Some(adapter),
+        ),
+        None => ("C", None),
+    };
     TABLE.with(|table| {
         if let Ok(mut table) = table.try_borrow_mut()
             && table.adapter.is_none()
             && table.tier.is_none()
+            && !table.unavailable
         {
-            table.tier = Some(label);
+            match resolved {
+                Some(adapter) => table.adapter = Some(adapter),
+                None => {
+                    table.unavailable = true;
+                    table.tier = Some("C");
+                }
+            }
         }
     });
     let chosen = TABLE.with(|table| {

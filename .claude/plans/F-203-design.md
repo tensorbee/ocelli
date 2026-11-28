@@ -928,7 +928,9 @@ the kind's list, refused the F-230 way otherwise, the allowlist pattern of
   generation, residencyId, value, patientX, patientY, patientZ }. `trap` {
   kind, code }, the trap reply both existing workers send
   (`decode-worker.js:77`, `render-worker.js:221`). Ring events ride the
-  drained ring copy, not the postMessage channel.
+  drained ring copy, forwarded as the contract's `events` { kind, events }
+  reply, not a postMessage per event, the lead ruling after slice D review
+  pass 3 S2.
 - Every `status`, `facts` and `probe` reply and every ring event carries
   the residency id of the volume it describes (rewrite ruling 5). The ring
   payload is the volume worker's own 32-byte layout, defined per kind and

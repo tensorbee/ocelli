@@ -707,6 +707,34 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(refused.name).not.toBe("decode");
   });
 
+  it("answers a bind rejection the vocabulary does not name with device-open", async () => {
+    // D2, review pass 3: the canvas table's own rejection text, the
+    // browser's consumed-adapter error among it, never reaches the page as
+    // a name or as code 0. The bind answers the fixed device-open refusal
+    // with its own nonzero code, and no input text crosses anywhere in
+    // the reply.
+    const raw = 'the adapter did not open a device: JsValue(OperationError: ' +
+      'Failed to execute \'requestDevice\' on \'GPUAdapter\': adapter is "consumed"';
+    const fixture = makeGlue({
+      attachVolumeCanvas: async (viewport: number) => {
+        if (viewport !== 2) throw raw;
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    const canvas = new OffscreenCanvas(8, 8);
+    send(realm, {
+      kind: "stage", id: 61, viewport: 3, generation: 1,
+      canvas, width: 8, height: 8, dpr: 1,
+    });
+    const refused = await waitReply(61, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.name).toBe("device-open");
+    expect(refused.code).toBe(45);
+    expect(JSON.stringify(refused)).not.toContain("requestDevice");
+    expect(JSON.stringify(refused)).not.toContain("consumed");
+  });
+
   it("refuses a probe message's unknown own key the F-230 way", async () => {
     // S5's W1 row: the probe kind's allowlist is its own test, so adding
     // an own key to the probe allowlist goes red here and not only on

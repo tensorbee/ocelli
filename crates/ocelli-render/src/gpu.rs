@@ -39,6 +39,21 @@ pub enum DeviceError {
     #[error("the adapter did not open a device: {0}")]
     Refused(String),
 
+    /// The fresh adapter the browser answered with does not match the
+    /// resolved candidate's facts, so it may not open the session's
+    /// device, the lead ruling after slice D review pass 3. The tier was
+    /// decided on the candidate's facts and must never change silently,
+    /// D-07. The text names both adapters' own facts, which is stable
+    /// diagnostic text, not the raw exception text [`DeviceError::Refused`]
+    /// carries.
+    #[error("the fresh adapter is not the resolved candidate: {candidate} then {fresh}")]
+    FreshAdapterMismatch {
+        /// The resolved candidate's backend and name.
+        candidate: String,
+        /// The fresh adapter's backend and name.
+        fresh: String,
+    },
+
     /// Recovery was requested on a device that has not been lost.
     ///
     /// A separate arm from [`DeviceError::Unrecoverable`] on purpose. "There

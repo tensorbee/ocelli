@@ -6810,19 +6810,25 @@ mod tests {
 
     #[test]
     fn f202_trap_arming_unarmed_trap_routes_answer_test_arming() -> Result<(), String> {
-        // Without the arming setting nothing test-only is served: the two
-        // trap routes answer 404 with `X-Ocelli-Error: test-arming`, and
-        // the page is the literal. The unarmed state is passed in rather
-        // than read through `test_arming`, so the case cannot go red
-        // because the shell that ran cargo test exports the setting. The
-        // unarmed answer is decided before any filesystem read, so the
-        // root here is never touched.
+        // Without the arming setting nothing test-only is served: the trap
+        // routes, the decode and render pair and the volume pair, answer
+        // 404 with `X-Ocelli-Error: test-arming`, and the page is the
+        // literal. The unarmed state is passed in rather than read through
+        // `test_arming`, so the case cannot go red because the shell that
+        // ran cargo test exports the setting. The unarmed answer is decided
+        // before any filesystem read, so the root here is never touched.
+        // The volume pair's row is review pass 3 S1: the arming shape is
+        // F-202's exactly, and nothing in an unarmed build can arm it, so
+        // the fail-closed answer is what watches the volume routes for the
+        // wasm binary too.
         let root = std::path::Path::new("unused-unarmed-root");
         for path in [
             "/lib/decode-trap-probe/ocelli_wasm.js",
             "/lib/decode-trap-probe/ocelli_wasm_bg.wasm",
             "/lib/render-trap-probe/ocelli_wasm.js",
             "/lib/render-trap-probe/ocelli_wasm_bg.wasm",
+            "/lib/volume-trap-probe/ocelli_wasm.js",
+            "/lib/volume-trap-probe/ocelli_wasm_bg.wasm",
         ] {
             let reply = trap_probe_reply(root, path, false);
             if reply.status != 404 || reply.error != Some("test-arming") {

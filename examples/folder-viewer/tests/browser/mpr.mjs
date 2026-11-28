@@ -33,10 +33,13 @@
 //       the frame's one drain, at most one drain per animation frame,
 //       and a window commit's presented event is not held to the next
 //       scheduled frame.
-//   T   the tier row: with WebGPU enabled on this host, the bind answers
-//       and a plane draws. The row records the resolved tier and is open
-//       evidence, never a tier A pass, AC11's host-dependent evidence
-//       rule.
+//   T   the tier row, the pass 3 ruling: with WebGPU enabled on this host
+//       the bind answers a GPU tier, the facts arrive, and the plane's
+//       pixels match the hand-computed values, fitted to the cell, so a
+//       bind that refuses is a red row and not an untested tier. The
+//       worker realm's GPU calls are counted, so the row also asserts one
+//       detection per worker, the lead ruling. A host with no adapter
+//       ends on tier C and says so.
 //
 // The fixtures are two synthetic CT series of 20 axial slices, 48 columns
 // by 32 rows, built in this script with shortEl and longEl the way
@@ -62,7 +65,7 @@
 // config already grants the browser suites, viewports, showIndex,
 // chooseWindow, currentImage and notes among them, are not repeated here.
 /* global setTool, setLayout, windowInfo, positions, volumeWorker,
-   volumeProbePixel, volumeRequestProbe, OffscreenCanvas,
+   volumeProbePixel, volumeRequestProbe, OffscreenCanvas, navigator,
    requestAnimationFrame, PerformanceObserver */
 
 import assert from "node:assert/strict";
@@ -82,6 +85,39 @@ const ASC = "2.25.2031101";
 const REV = "2.25.2031102";
 const SLICES = 20;
 const GPU_ARGS = ["--enable-unsafe-webgpu", "--enable-features=WebGPU", "--use-angle=metal", "--ignore-gpu-blocklist"];
+
+/**
+ * The worker-realm GPU counter, the tier row's route prefix: every
+ * `GPU.requestAdapter` and `GPUAdapter.requestDevice` in the volume
+ * worker reports one console line, `[gpucount] ...`, so the row can assert
+ * one detection per worker and that no device request failed. A realm
+ * without WebGPU stays uninstrumented.
+ */
+const GPU_COUNT_WRAP = `
+(() => {
+  if (!self.navigator.gpu || !self.GPU) return;
+  const say = (line) => console.log("[gpucount] " + line);
+  let adapters = 0;
+  const GA = self.GPU.prototype.requestAdapter;
+  self.GPU.prototype.requestAdapter = async function (...args) {
+    const adapter = await GA.apply(this, args);
+    adapters += 1;
+    say("adapter " + adapters);
+    return adapter;
+  };
+  const RD = self.GPUAdapter.prototype.requestDevice;
+  self.GPUAdapter.prototype.requestDevice = async function (descriptor) {
+    try {
+      const device = await RD.call(this, descriptor);
+      say("device ok " + ((descriptor && descriptor.label) || ""));
+      return device;
+    } catch (error) {
+      say("device FAILED " + String(error).slice(0, 80));
+      throw error;
+    }
+  };
+})();
+`;
 const CORONAL_LETTERS = ["R", "L", "H", "F"];
 const SAGITTAL_LETTERS = ["A", "P", "H", "F"];
 const ASPECT = 48 / 32;
@@ -359,6 +395,20 @@ const planePixels = (page, cell) => page.evaluate((c) => {
   return { width: canvas.width, height: canvas.height, distinct: distinct.size };
 }, cell);
 
+/** The red display byte at device coordinates of the plane canvas, the
+ * tier row's hand-value read. The coordinates are computed in the test
+ * from the facts reply and the canvas extent, never in the page. */
+const planeBytesAt = (page, cell, points) => page.evaluate(([c, pts]) => {
+  const canvas = viewports[c].mprCanvas;
+  const copy = document.createElement("canvas");
+  copy.width = canvas.width;
+  copy.height = canvas.height;
+  const ctx = copy.getContext("2d");
+  ctx.drawImage(canvas, 0, 0);
+  const data = ctx.getImageData(0, 0, copy.width, copy.height).data;
+  return pts.map(([x, y]) => data[(y * copy.width + x) * 4]);
+}, [cell, points]);
+
 const canvasCenter = (page, cell) => page.evaluate((c) => {
   const rect = viewports[c].mprCanvas.getBoundingClientRect();
   return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
@@ -489,11 +539,11 @@ async function observeRows(url, chromium, folder) {
     assert.deepEqual(await edges(page, 0), CORONAL_LETTERS, "the edges repaint from the facts reply after the wheel, D3");
 
     // D1, the index runs over the plane's own axis and wraps against its
-    // extent 48, never the slice count 20.
+    // extent 32, never the slice count 20.
     await page.evaluate(() => showIndex(viewports[0], 30));
     await page.waitForTimeout(500);
     stepped = await state(page, 0);
-    assert.equal(stepped.index, 30, "showIndex 30 sends the sagittal axis index 30, D1");
+    assert.equal(stepped.index, 30, "showIndex 30 sends the coronal axis index 30, D1");
     await page.evaluate(() => showIndex(viewports[0], 50));
     await page.waitForTimeout(500);
     stepped = await state(page, 0);
@@ -663,16 +713,31 @@ async function observeRows(url, chromium, folder) {
 }
 
 /**
- * The tier row: with WebGPU enabled on this host the bind answers within
- * the wait and either a plane draws or the bind refuses by its own name,
- * never decode, S2. A bind that never answers at all is the row's red.
- * A drawn plane is open evidence, never a tier A pass, AC11's
- * host-dependent evidence rule.
+ * The tier row, the pass 3 ruling: with WebGPU enabled on this host the
+ * bind answers a GPU tier, the facts arrive, and the plane's pixels match
+ * the hand-computed values, fitted to the cell, so a bind that refuses is
+ * a red row and not an untested tier. The worker realm's GPU calls are
+ * counted by the route prefix, so the row also asserts one detection per
+ * worker, the lead ruling: three adapter requests, wgpu's own WebGPU
+ * availability request, the detection's enumeration and the session's
+ * fresh-adapter open, two device opens, the detection's probe and the
+ * session's, and no failure. A host with no adapter ends on tier C and
+ * says so.
  */
 async function observeTier(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
   try {
     const page = await openPage(browser, url, { folder });
+    const gpuLines = [];
+    page.on("console", (message) => {
+      const text = message.text();
+      if (text.startsWith("[gpucount]")) gpuLines.push(text.slice("[gpucount] ".length));
+    });
+    await page.route("**/volume-worker.js", async (route) => {
+      const response = await route.fetch();
+      const body = await response.text();
+      await route.fulfill({ response, body: GPU_COUNT_WRAP + body });
+    });
     await pickSeries(page, 0, 1);
     await mode(page, 0, "coronal");
     let bound = null;
@@ -684,33 +749,96 @@ async function observeTier(url, chromium, folder) {
       refused = entries.find((entry) => entry.dir === "in" && entry.m.kind === "status"
         && entry.m.ok === false && entry.m.viewport === 0) ?? null;
     }
-    assert.ok(bound !== null || refused !== null,
-      "the canvas bind answered within 45 s with WebGPU enabled, the tier row");
-    if (bound && bound.m.ok === true) {
-      await waitFacts(page, 0);
-      const drawn = await planePixels(page, 0);
-      assert.ok(drawn.width > 1 && drawn.height > 1, "the plane canvas has a device extent, the tier row");
-      assert.ok(drawn.distinct > 4, `the plane drew ${drawn.distinct} distinct display bytes, not a blank surface, the tier row`);
-      const events = await presentedEvents(page);
-      assert.ok(events.length > 0, "the presented event rode the ring's drain, the tier row");
-      console.log(`tier row: the bind answered with gpu ${bound.m.gpu}, ` +
-        `${bound.m.gpu === 1 ? "tiers A or B" : "tier C"}, open evidence, never a tier A pass, ` +
-        `${drawn.distinct} distinct display bytes`);
-    } else {
-      // The tier finding this host records: the bind answered with a
-      // refusal, by its own name, never decode, S2. The refusal text the
-      // canvas export answers carries the adapter error the detection
-      // probe left behind, so the row prints it as evidence.
-      assert.ok(refused, "the bind refused by name, the tier row");
-      const bindReplies = (await log(page))
-        .filter((entry) => entry.dir === "in" && entry.m.kind === "status" && "gpu" in entry.m);
-      const decoded = bindReplies.filter((entry) => entry.m.name === "decode");
-      assert.equal(decoded.length, 0, "the bind's refusal is never named decode, S2");
-      assert.ok(refused.m.name && refused.m.name !== "decode",
-        `the bind refused by its own name, got ${JSON.stringify(refused.m.name)}, S2`);
-      console.log(`tier row: the bind cannot complete on this host and refused by its own name, ` +
-        `never decode, S2. The refusal: ${String(refused.m.name).slice(0, 220)}`);
+    const hasAdapter = await page.evaluate(() => Boolean(navigator.gpu));
+    if (!hasAdapter) {
+      assert.ok(bound !== null && bound.m.gpu === 0,
+        "a host with no WebGPU adapter ends on tier C, the tier row");
+      console.log("tier row: no WebGPU adapter on this host, the cell ended on tier C "
+        + "and drew through the CPU raster");
+      await page.close();
+      return;
     }
+    assert.ok(bound !== null,
+      `the bind answers a GPU tier with WebGPU enabled, a refusal is a red row and not `
+      + `an untested tier, the tier row${refused ? `, got refusal ${JSON.stringify(refused.m).slice(0, 220)}` : ""}`);
+    assert.equal(bound.m.gpu, 1, "the bind answers a GPU tier, tiers A or B, the tier row");
+    await waitFacts(page, 0, 45000);
+    const shown = await state(page, 0);
+    assert.equal(shown.facts.width, 48, "the coronal plane is 48 columns wide, the tier row");
+    assert.equal(shown.facts.height, 20, "the coronal plane is 20 slices tall, the tier row");
+    assert.equal(shown.facts.columnMm, 1,
+      "the plane's columns step 1 mm, the fixture's PixelSpacing, PS3.3 C.7.6.2.1-1");
+    assert.equal(shown.facts.rowMm, 5,
+      "the plane's rows step 5 mm, the fixture's slice step, PS3.3 C.7.6.2.1-1");
+    const dpr = await page.evaluate(() => window.devicePixelRatio);
+    assert.equal(dpr, 1, "the tier row's hand computation runs at the page's dpr 1");
+    const drawn = await planePixels(page, 0);
+    // The fit, hand-computed from the facts the worker answered: the
+    // coronal plane is 48 columns at 1 mm and 20 rows at 5 mm, so its
+    // physical box is 48 by 100 mm, and the fit scale into the W by H
+    // device cell is min(W / 48, H / 100). The plane centres on the cell,
+    // image x 0 and 48 land on the canvas's left and right edges, and
+    // image y 0 and 20 on the letterbox edges, which on this cell are
+    // nearly the canvas's own edges because the plane's 48 to 100 aspect
+    // is nearly the cell's. Grid column c of plane row r centres at
+    // device x W / 2 + scale * (c + 0.5 - 24) and device y
+    // H / 2 + scale * 5 * (r + 0.5 - 10).
+    const scale = Math.min(drawn.width / 48, drawn.height / 100);
+    const at = (c, row) => [
+      Math.round(drawn.width / 2 + scale * (c + 0.5 - 24)),
+      Math.round(drawn.height / 2 + scale * 5 * (row + 0.5 - 10)),
+    ];
+    // Plane row r holds spatial slice k = 19 - r, feet F at the bottom,
+    // whose modality values are 10 * column + 20 * k, PS3.3 C.7.6.2.1-1.
+    // Under the plane's entry window 40 / 400 LINEAR the display byte is
+    // ((value - (40 - 0.5)) / (400 - 1) + 0.5) * 255 clamped and
+    // byte-rounded, PS3.3 C.11.2.1.2: the bottom row k=0 reads 102 at
+    // column 0 (value 0), 205 at column 16 (160, 204.51 rounded) and
+    // saturates at 255 from column 32 (320) to the right edge (470). The
+    // middle row k=9 reads 217 at column 0 (180) and the top row k=19
+    // saturates at column 0 (380), head H at the top. A plane that drew
+    // at its grid size in the corner, or stretched by another rule, lands
+    // these fitted positions on other texels or on the background.
+    const bytes = await planeBytesAt(page, 0, [
+      at(0, 19), at(16, 19), at(32, 19), at(47, 19), at(0, 10), at(0, 0),
+    ]);
+    assert.equal(bytes[0], 102,
+      "grid column 0 of the bottom plane row reads 102 under 40/400 LINEAR, PS3.3 C.11.2.1.2");
+    assert.equal(bytes[1], 205,
+      "grid column 16 of the bottom plane row reads 205, modality 160, PS3.3 C.11.2.1.2");
+    assert.equal(bytes[2], 255,
+      "grid column 32 of the bottom plane row saturates at 255, modality 320, PS3.3 C.11.2.1.2");
+    assert.equal(bytes[3], 255,
+      "the bottom plane row still saturates at its last grid column, modality 470, so the "
+      + "plane spans the full canvas width, fitted to the cell, D4");
+    assert.equal(bytes[4], 217,
+      "the middle plane row k=9 reads 217 at column 0, modality 180, PS3.3 C.11.2.1.2");
+    assert.equal(bytes[5], 255,
+      "the top plane row is k=19 with column 0 at 380, head H at the top, PS3.3 C.7.6.2.1-1");
+    const events = await presentedEvents(page);
+    assert.ok(events.length > 0, "the presented event rode the ring's drain, the tier row");
+    // One detection per worker, the lead ruling after slice D review pass
+    // 3: the tier probe opens exactly once, so a second detection is red
+    // here. The adapter requests are three, measured: wgpu's own WebGPU
+    // availability request inside the instance's detection setup, the
+    // detection's enumeration, and the session's fresh-adapter open. A
+    // failed open, the browser's consumed-adapter refusal, is red too.
+    const adapters = gpuLines.filter((line) => line.startsWith("adapter ")).length;
+    const devices = gpuLines.filter((line) => line.startsWith("device ok")).length;
+    const probes = gpuLines.filter((line) => line.startsWith("device ok ocelli tier probe")).length;
+    const failed = gpuLines.filter((line) => line.startsWith("device FAILED"));
+    assert.equal(probes, 1,
+      `one detection per worker: the tier probe opened once, got ${gpuLines.join(" | ")}`);
+    assert.equal(devices, 2,
+      "the detection's probe device and the session device are the only device opens");
+    assert.equal(adapters, 3,
+      "three adapter requests: wgpu's availability probe, the detection's enumeration "
+      + `and the session's fresh-adapter open, got ${gpuLines.join(" | ")}`);
+    assert.equal(failed.length, 0,
+      `no requestDevice failed, the consumed-adapter refusal is fixed, got ${failed.join(" | ")}`);
+    console.log(`tier row: the bind answered a GPU tier, gpu ${bound.m.gpu}, the facts arrived, `
+      + `the plane's pixels matched the hand values fitted to the cell, and the worker ran `
+      + `one detection with ${adapters} adapter requests and ${devices} device opens`);
     await page.close();
   } finally {
     await browser.close();
@@ -739,10 +867,12 @@ async function observeTrap(url, chromium, folder) {
     const faults = await page.evaluate(() => [0, 1, 2].map((c) => viewports[c].dom.fault.textContent));
     assert.ok(faults.every((line) => line.includes("volume worker hit a trap")),
       "every MPR cell learned of the trap, D8");
-    await page.evaluate(() => setLayout(1, 1));
-    await page.waitForTimeout(500);
 
-    // The mode change is the next use: the worker respawns, the plane
+    // The mode change is the next use, driven straight after the trap with
+    // no layout change or scroll before it, D3's pass 3 fix: a layout
+    // change runs showIndex on every shown cell, whose prepare clause
+    // respawns the worker first, and the mode change would then find a
+    // live worker and prove nothing. The worker respawns, the plane
     // redraws and the fault clears.
     await mode(page, 0, "sagittal");
     await waitFacts(page, 0, 40000);
