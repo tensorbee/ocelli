@@ -1306,3 +1306,22 @@ geometry disagree the drawn geometry wins.
   drag across empty image reshapes a distant contour, which is the quietly
   wrong edit this project avoids. The More row names this as a deliberate
   difference from the reference, with that reason.
+
+## Lead rulings after slice B review pass 2, 2026-11-28
+
+- **D1, the two S46 observations.** Each observation exists to prove a
+  guard against a late result. Where the new flow still has an async step
+  inside the window the observation names, between the Save press and the
+  write in `marks.mjs`, or between an open and its check hand-off in
+  `conformance.mjs`, the row holds that step and asserts the guard, so
+  deleting `saveMarks`' generation guard, or turning the pump's
+  left-generation `continue` into `break`, goes red. Where no async step
+  remains, the window no longer exists: the row is retired, the guard it
+  watched is kept only if another path reaches it, and the suite's header
+  records which observation was retired and why. No row asserts a shape
+  that would pass with the guard removed.
+- **S5, a push outside the picture.** The sculptor keeps the contour inside
+  the image: every pushed point is clamped to the image extent, columns 0
+  to the column count and rows 0 to the row count, so the area label
+  measures only image. A contour drawn wholly inside the picture never
+  gains a point outside it.
