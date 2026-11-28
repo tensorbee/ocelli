@@ -2100,3 +2100,13 @@ validity, with everything else it states unchanged.
 - **Runners.** Both runners land in this story while it is in progress, as
   `scripts/bench_check.py` allows, and no figure is recorded until the
   end-of-sprint batch.
+
+## Lead rulings after slice E review pass 2
+
+- **D1, the tier.** A run measures the tier it resolves and claims no other. The runner records the single resolved tier as `tier` in each sample's `detail` and in `instrument`, in the shape `tools/bench/src/browser_session.mjs` uses. A sample whose tier differs from the run's first sample is invalid and counted, never kept. The subjects' notes and `docs/lld/benchmarks.md` say that a headless run resolves tier C and fills only that row, and that the A and B rows are filled only by a run on a host that resolves them. No sentence claims a tier the runner does not observe.
+- **D2, the budget.** The workload module refuses a series whose bytes exceed the residency budget before it writes a file, with a named error, and a unit row proves it. The guard entry then states a refusal that exists.
+- **S1.** The page hooks record a discarded stale reply and a refusal as they arrive, and a live run counts them and ends that sample at once rather than waiting for the timeout.
+- **S2.** `withRun` creates the series and starts the viewer inside its `try`, and its `finally` removes the series and stops the viewer on every path.
+- **S3.** The hook test drives the installed hook against a stub viewport whose facts change and whose facts stay, and asserts each outcome, so inverting the comparison goes red.
+- **S4.** The test reads the residency budget from `crates/ocelli-volume/src/volume.rs` rather than restating the number.
+- **S5** closes when slice D merges into this branch.
