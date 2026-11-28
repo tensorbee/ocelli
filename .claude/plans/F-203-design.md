@@ -2088,3 +2088,9 @@ this story, and its rotation stays centred at the volume centre.
 - **D2.** The draw report is derived from what the graph uploaded, not from the request. `show_ortho` returns the plane it uploaded, and the tick reports that value, so skipping `show_ortho` with the tick kept leaves no report, or a report naming the old plane, and the row goes red. The comments say exactly that.
 - **S1.** Every draw pushes a presented event. A draw with no matching record reports itself as unmatched, and the page's readout re-ask runs on that event too, so a draw path that forgets its record is reported, not silent.
 - **N1.** The row compares the reported angles as `f32`, with `Math.fround` on the message's angle.
+
+## Lead rulings after slice D review pass 9
+
+- **D1.** The draw report reads the graph's state, never the request. `show_ortho` takes the plane's identity and the graph stores it with the texture it uploads. After the tick, the worker reads that identity back through a graph accessor and reports it. `OrthoUploaded` cannot be built outside the graph. The host test drives the real upload path. The comments say only what the code now does.
+- **S1.** The push decision is one function that returns the event for every draw, matched or not, and a host test over it goes red when an unmatched draw pushes nothing.
+- **S2.** The angle row asserts that the mark is still selected in the MPR mode before it presses the delete keys.
