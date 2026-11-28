@@ -2,9 +2,9 @@
 // after building @ocelli/core.
 // This uses the release viewer, the pinned Chromium and synthetic corpus rows.
 //
-// AC10 run records. The AC10 row names "the story evidence" for the recorded
-// runs, which is not a file this slice's write set carries, so the runs are
-// recorded here instead:
+// Probe runs observed while F-202's AC10 was closed. These lines are a
+// convenience: AC10's evidence of record, with the source tree and the
+// builds served, is F-202's AS_BUILT entry.
 //   2026-11-28, development host (macOS, Apple Silicon, Chromium
 //   151.0.7922.34), node examples/folder-viewer/csp-probe.mjs:
 //   PASS pages: six exact headers and static DOM hygiene, three pages loaded
