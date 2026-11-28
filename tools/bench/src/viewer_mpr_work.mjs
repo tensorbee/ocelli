@@ -1,0 +1,644 @@
+// Shared work for the two F-203 MPR subjects, `viewer.mpr_first_plane` and
+// `viewer.mpr_plane_step`. Each runner generates its own geometric CT series
+// in a temporary directory, drives the release folder viewer, and times the
+// page's own MPR route with performance.now() in the page, the clock the
+// page-timed rows state.
+//
+// The workload exists only inside the runner: the other viewer subjects'
+// 1,693-file series carries no Image Position, no Image Orientation, no
+// Pixel Spacing and no Frame of Reference UID, so `frame_plane` refuses it,
+// and at 887,619,584 bytes it sits far over `VOLUME_RESIDENCY_BYTES`. This
+// series is 128 axial slices of 256 by 256 16-bit pixels with full geometry,
+// 16,777,216 bytes assembled, and it is written to a temporary directory and
+// removed. No corpus data and no workload bytes land in git.
+
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Buffer } from "node:buffer";
+
+/** The browser handle the pages come from, set by `withRun`. */
+const browserState = { browser: null };
+
+/** The run's shared frame: the release binary, a fresh temporary workload,
+ * one viewer process and one browser, all torn down in the caller's sight. */
+async function withRun(options, body) {
+  await ensureVolumeGlueBuilt();
+  const binary = await ensureViewerBinary(options.profile, options.build);
+  const workload = await ensureMprWorkload();
+  const server = await startViewer(binary);
+  const { browser, chromium } = await launchBrowser();
+  browserState.browser = browser;
+  try {
+    const reported = await reportedBuild(server.url);
+    return await body({ workload, server, chromium, reported });
+  } finally {
+    browserState.browser = null;
+    await browser.close();
+    await stopViewer(server.child);
+    await rm(workload.dir, { recursive: true, force: true });
+  }
+}
+
+import { repoPath } from "./paths.mjs";
+import {
+  ensureViewerBinary,
+  filledPixels,
+  launchBrowser,
+  longEl,
+  median,
+  openFolder,
+  openPage,
+  reportedBuild,
+  shortEl,
+  startViewer,
+  stopViewer,
+} from "./viewer_work.mjs";
+
+/** The workload's extent. 128 slices of 256 by 256, one 16-bit sample each. */
+export const MPR_COUNT = 128;
+export const MPR_EDGE = 256;
+export const MPR_STORED = 50;
+/** 128 * 256 * 256 * 2 = 16,777,216 assembled bytes. */
+export const MPR_VOLUME_BYTES = MPR_COUNT * MPR_EDGE * MPR_EDGE * 2;
+/** `VOLUME_RESIDENCY_BYTES`, crates/ocelli-wasm/src/volume.rs. */
+export const VOLUME_RESIDENCY_BYTES = 268435456;
+/** One-index steps per page for the step subject, issued serially. */
+export const MPR_STEPS_PER_PAGE = 12;
+/** Fresh pages per recorded run, the figure both rows state. */
+export const MPR_PAGES = 5;
+/** One Frame of Reference UID for the whole series, PS3.3 C.7.4.1.1.1. */
+export const MPR_FRAME_UID = "2.25.2169000102";
+export const MPR_SERIES_UID = "2.25.2169000101";
+const MPR_SOP_CLASS = "1.2.840.10008.5.1.4.1.1.2";
+const MPR_MODALITY = "CT";
+
+function u16(value) {
+  const bytes = Buffer.alloc(2);
+  bytes.writeUInt16LE(value);
+  return bytes;
+}
+
+function u32(value) {
+  const bytes = Buffer.alloc(4);
+  bytes.writeUInt32LE(value);
+  return bytes;
+}
+
+function textPad(text) {
+  const bytes = Buffer.from(text, "latin1");
+  if (bytes.length % 2 === 0) return bytes;
+  return Buffer.concat([bytes, Buffer.from(" ")]);
+}
+
+function ui(text) {
+  const bytes = Buffer.from(text, "latin1");
+  if (bytes.length % 2 === 0) return bytes;
+  return Buffer.concat([bytes, Buffer.from([0])]);
+}
+
+/**
+ * Explicit VR little endian Part 10, one mono16 CT frame with the full image
+ * plane geometry. The elements the other CT workload omits are here, in
+ * ascending tag order, PS3.5:
+ *
+ * - Image Position (Patient) (0020,0032), PS3.3 C.7.6.2.1.1, the centre of
+ *   the first transmitted voxel, z at the slice spacing times the index.
+ * - Image Orientation (Patient) (0020,0037), PS3.3 C.7.6.2.1.1, an axial
+ *   stack: row direction along patient x, column direction along patient y.
+ * - Frame of Reference UID (0020,0052), PS3.3 C.7.4.1.1.1, one per series.
+ * - Pixel Spacing (0028,0030), PS3.3 C.7.6.2.1.1, row then column, 0.5 mm.
+ */
+export function geometricCtPart10({ index, pixels, sopUid }) {
+  if (!Number.isInteger(index) || index < 0) {
+    throw new Error("a geometric slice needs its stack index");
+  }
+  if (!Buffer.isBuffer(pixels) || pixels.length !== MPR_EDGE * MPR_EDGE * 2) {
+    throw new Error("a geometric slice needs one 256 by 256 16-bit pixel block");
+  }
+  const metaBody = Buffer.concat([
+    longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
+    shortEl(0x0002, 0x0002, "UI", ui(MPR_SOP_CLASS)),
+    shortEl(0x0002, 0x0003, "UI", ui(sopUid)),
+    shortEl(0x0002, 0x0010, "UI", ui("1.2.840.10008.1.2.1")),
+    shortEl(0x0002, 0x0012, "UI", ui("2.25.216")),
+  ]);
+  const position = `0\\0\\${index}`;
+  const orientation = "1\\0\\0\\0\\1\\0";
+  const spacing = "0.5\\0.5";
+  const dataset = Buffer.concat([
+    shortEl(0x0008, 0x0016, "UI", ui(MPR_SOP_CLASS)),
+    shortEl(0x0008, 0x0018, "UI", ui(sopUid)),
+    shortEl(0x0008, 0x0060, "CS", textPad(MPR_MODALITY)),
+    shortEl(0x0010, 0x0010, "PN", textPad("SYNTHETIC")),
+    shortEl(0x0020, 0x000e, "UI", ui(MPR_SERIES_UID)),
+    shortEl(0x0020, 0x0011, "IS", textPad("1")),
+    shortEl(0x0020, 0x0013, "IS", textPad(String(index + 1))),
+    shortEl(0x0020, 0x0032, "DS", textPad(position)),
+    shortEl(0x0020, 0x0037, "DS", textPad(orientation)),
+    shortEl(0x0020, 0x0052, "UI", ui(MPR_FRAME_UID)),
+    shortEl(0x0028, 0x0002, "US", u16(1)),
+    shortEl(0x0028, 0x0004, "CS", textPad("MONOCHROME2")),
+    shortEl(0x0028, 0x0010, "US", u16(MPR_EDGE)),
+    shortEl(0x0028, 0x0011, "US", u16(MPR_EDGE)),
+    shortEl(0x0028, 0x0030, "DS", textPad(spacing)),
+    shortEl(0x0028, 0x0100, "US", u16(16)),
+    shortEl(0x0028, 0x0101, "US", u16(16)),
+    shortEl(0x0028, 0x0102, "US", u16(15)),
+    shortEl(0x0028, 0x0103, "US", u16(0)),
+    shortEl(0x0028, 0x1050, "DS", textPad("40")),
+    shortEl(0x0028, 0x1051, "DS", textPad("400")),
+    shortEl(0x0028, 0x1052, "DS", textPad("0")),
+    shortEl(0x0028, 0x1053, "DS", textPad("1")),
+    shortEl(0x0028, 0x1056, "CS", textPad("LINEAR")),
+    longEl(0x7fe0, 0x0010, "OW", pixels),
+  ]);
+  return Buffer.concat([
+    Buffer.alloc(128),
+    Buffer.from("DICM"),
+    shortEl(0x0002, 0x0000, "UL", u32(metaBody.length)),
+    metaBody,
+    dataset,
+  ]);
+}
+
+/**
+ * The workload series, generated fresh in a temporary directory the caller
+ * removes. Nothing is cached between runs, because the workload exists only
+ * inside the runner and no corpus data lands in git.
+ */
+export async function ensureMprWorkload() {
+  const dir = await mkdtemp(join(tmpdir(), "ocelli-mpr-"));
+  const pixels = filledPixels(MPR_EDGE * MPR_EDGE, MPR_STORED);
+  for (let index = 0; index < MPR_COUNT; index += 1) {
+    const name = `mpr-${String(index).padStart(4, "0")}.dcm`;
+    const bytes = geometricCtPart10({
+      index,
+      pixels,
+      sopUid: `2.25.2169000103${index}`,
+    });
+    await writeFile(join(dir, name), bytes);
+  }
+  return {
+    dir,
+    count: MPR_COUNT,
+    rows: MPR_EDGE,
+    columns: MPR_EDGE,
+    volumeBytes: MPR_VOLUME_BYTES,
+  };
+}
+
+/**
+ * The page-side hooks, installed after the folder is open and before the
+ * first MPR mode is entered. They wrap three functions the page's own script
+ * declares at global scope, so the runner reads the route's real posts and
+ * the page's real consumption without the page carrying any bench code:
+ *
+ * - `volumeSend` records every outgoing message kind and id. The first
+ *   `stage` post is the first subject's start.
+ * - `volumeReply` records every incoming message, so a refusal status, which
+ *   answers as `kind: "status", ok: false`, is counted wherever it lands.
+ * - `volumePlaneReply` records what the page did with a plane reply. The
+ *   wrapper reads the cell's `mprFacts` before and after the page's own
+ *   handler, so a reply the page accepted is `consumed` and a reply it
+ *   discarded as stale, a left generation or a stale residency, is not.
+ */
+export function installMprHooks() {
+  const events = [];
+  window.__mprEvents = events;
+  const record = (entry) => events.push({ at: performance.now(), ...entry });
+  if (typeof window.volumeSend !== "function"
+    || typeof window.volumeReply !== "function"
+    || typeof window.volumePlaneReply !== "function") {
+    throw new Error("the page did not expose the volume route's functions");
+  }
+  const sendOriginal = window.volumeSend;
+  window.volumeSend = function hookedVolumeSend(message, transfer, onReply) {
+    if (message && typeof message.kind === "string") {
+      record({ dir: "out", kind: message.kind, id: message.id });
+    }
+    return sendOriginal.call(this, message, transfer, onReply);
+  };
+  const replyOriginal = window.volumeReply;
+  window.volumeReply = function hookedVolumeReply(message, source) {
+    if (message && typeof message.kind === "string") {
+      record({ dir: "in", kind: message.kind, id: message.id, ok: message.ok });
+    }
+    return replyOriginal.call(this, message, source);
+  };
+  const planeOriginal = window.volumePlaneReply;
+  window.volumePlaneReply = function hookedVolumePlaneReply(vp, generation, reply) {
+    const before = vp && vp.mprFacts ? vp.mprFacts : null;
+    planeOriginal.call(this, vp, generation, reply);
+    record({
+      dir: "in",
+      kind: "consumed",
+      id: reply && reply.id,
+      ok: Boolean(reply) && reply.ok === true,
+      consumed: Boolean(vp) && Boolean(vp.mprFacts) && vp.mprFacts !== before,
+    });
+  };
+}
+
+export async function instrumentMpr(page) {
+  await page.evaluate(installMprHooks);
+}
+
+/** Enter one named plane mode on the page's cell, and clear the recorded
+ * events in place, so the entry's own `stage` post is the first one kept. */
+export async function enterMprMode(page, mode) {
+  await page.evaluate((entered) => {
+    const select = document.querySelector(".mpr-select");
+    if (!select) throw new Error("the page has no plane control");
+    window.__mprEvents.length = 0;
+    select.value = entered;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }, mode);
+}
+
+/** Wait for the page to consume its first facts reply, or stop early on a
+ * refusal status. The construct's reply is a status, so the first consumed
+ * facts reply is the first plane's. */
+export async function waitForFirstFacts(page) {
+  const outcome = await page.waitForFunction(() => {
+    const events = window.__mprEvents || [];
+    if (events.some((event) => event.dir === "in"
+      && event.kind === "status" && event.ok === false)) {
+      return { refused: true };
+    }
+    const consumed = events.some((event) => event.dir === "in"
+      && event.kind === "consumed" && event.ok === true && event.consumed === true);
+    return consumed ? { ok: true } : false;
+  }, null, { timeout: 180000 });
+  if (outcome.refused) throw new Error("the volume route refused the first plane");
+}
+
+export async function readEvents(page) {
+  return page.evaluate(() => window.__mprEvents || []);
+}
+
+/**
+ * One one-index step, issued only after the previous reply, so animation-
+ * frame coalescing never folds two steps into one sample. ArrowDown is the
+ * page's own next-index key, `showIndex(vp, vp.viewIndex + 1)`, which marks
+ * the plane dirty and posts one `plane` message on the next animation frame.
+ */
+export async function takeStep(page) {
+  const baseline = await page.evaluate(() => (window.__mprEvents || []).length);
+  await page.keyboard.press("ArrowDown");
+  const outcome = await page.waitForFunction((start) => {
+    const fresh = (window.__mprEvents || []).slice(start);
+    if (fresh.some((event) => event.dir === "in"
+      && event.kind === "status" && event.ok === false)) {
+      return { refused: true };
+    }
+    const post = fresh.find((event) => event.dir === "out" && event.kind === "plane");
+    if (!post) return false;
+    const consumed = fresh.find((event) => event.dir === "in"
+      && event.kind === "consumed" && event.id === post.id
+      && event.ok === true && event.consumed === true);
+    return consumed ? { start: post.at, end: consumed.at } : false;
+  }, baseline, { timeout: 60000 });
+  if (outcome.refused) throw new Error("the step's plane post was refused");
+  return { start: outcome.start, end: outcome.end, ms: outcome.end - outcome.start };
+}
+
+/**
+ * The tier the volume worker itself resolved, read from the worker's own
+ * realm through the same glue namespace the worker's bind imported and the
+ * same instance's stored tier. The worker response carries the
+ * `'wasm-unsafe-eval'` the page policy keeps out, so this runs in the worker
+ * realm and not in the page. The URL below is the route the worker itself
+ * imports, examples/folder-viewer/src/volume-worker.js.
+ */
+export async function observeTier(page) {
+  const worker = page.workers().find((candidate) => candidate.url().endsWith("/volume-worker.js"));
+  if (!worker) throw new Error("the page has no volume worker to ask its tier");
+  return worker.evaluate(async () => {
+    const glue = await import("/lib/ocelli-volume/ocelli_wasm.js");
+    // The namespace wrapper, not the raw export: `default()` initialises the
+    // glue's own module state, and the wrapper reads the same instance the
+    // worker's bind resolved.
+    await glue.default();
+    return glue.resolvedTier();
+  });
+}
+
+/**
+ * The first subject's sample from one page's recorded events. The span runs
+ * from the first `stage` post, the moment the page enters an MPR mode on the
+ * cell, to the first consumed facts reply. A refusal status or a reply the
+ * page discarded as stale invalidates the sample, and both are counted.
+ */
+export function firstPlaneSampleOf(events) {
+  const counts = { refusals: 0, stale: 0 };
+  for (const event of events) {
+    if (event.dir !== "in") continue;
+    if (event.kind === "status" && event.ok === false) counts.refusals += 1;
+    else if (event.kind === "consumed" && event.ok === true && event.consumed === false) {
+      counts.stale += 1;
+    }
+  }
+  const stage = events.find((event) => event.dir === "out" && event.kind === "stage");
+  const consumed = events.find((event) => event.dir === "in"
+    && event.kind === "consumed" && event.ok === true && event.consumed === true);
+  if (!stage) {
+    return { valid: false, reason: "the page posted no stage message", counts };
+  }
+  if (!consumed) {
+    return { valid: false, reason: "the page consumed no facts reply", counts };
+  }
+  if (counts.refusals > 0) {
+    return { valid: false, reason: "the span carries a refusal status", counts };
+  }
+  if (counts.stale > 0) {
+    return { valid: false, reason: "the span carries a stale reply", counts };
+  }
+  return { valid: true, start: stage.at, end: consumed.at, ms: consumed.at - stage.at, counts };
+}
+
+/**
+ * The step subject's samples from one page's recorded events after
+ * `baseline`. Each `plane` post opens one window, closed by the consumed
+ * facts reply that matches its id. A refusal status or a stale reply inside
+ * a window invalidates that window's sample. A second post while one waits,
+ * or a post that never met its reply, is counted and produces no sample.
+ */
+export function stepSamplesOf(events, baseline) {
+  const fresh = events.slice(baseline);
+  const samples = [];
+  const counts = { refusals: 0, stale: 0, unmatchedPosts: 0 };
+  let post = null;
+  let windowEvents = null;
+  const close = (reply) => {
+    const refusals = windowEvents.filter((event) => event.dir === "in"
+      && event.kind === "status" && event.ok === false).length;
+    const stale = windowEvents.filter((event) => event.dir === "in"
+      && event.kind === "consumed" && event.ok === true && event.consumed === false).length;
+    counts.refusals += refusals;
+    counts.stale += stale;
+    let reason = null;
+    if (refusals > 0) reason = "the step window carries a refusal status";
+    else if (stale > 0) reason = "the step window carries a stale reply";
+    samples.push({
+      start: post.at,
+      end: reply.at,
+      ms: reply.at - post.at,
+      valid: reason === null,
+      reason,
+    });
+    post = null;
+    windowEvents = null;
+  };
+  for (const event of fresh) {
+    if (post === null) {
+      if (event.dir === "out" && event.kind === "plane") {
+        post = event;
+        windowEvents = [];
+      } else if (event.dir === "in" && event.kind === "status" && event.ok === false) {
+        counts.refusals += 1;
+      }
+      continue;
+    }
+    if (event.dir === "out" && event.kind === "plane") {
+      counts.unmatchedPosts += 1;
+      continue;
+    }
+    windowEvents.push(event);
+    const consumed = event.dir === "in" && event.kind === "consumed"
+      && event.id === post.id && event.ok === true && event.consumed === true;
+    const refusal = event.dir === "in" && event.kind === "status"
+      && event.ok === false && event.id === post.id;
+    if (consumed || refusal) close(event);
+  }
+  if (post !== null) counts.unmatchedPosts += 1;
+  return { samples, counts };
+}
+
+/**
+ * The recorded figure: the median over exactly the expected sample count,
+ * every one of them valid. A shorter set or an invalid sample is not a
+ * measurement and refuses by name, the shape the scroll row states.
+ */
+export function figureFromSamples(samples, expected, label) {
+  if (samples.length !== expected) {
+    throw new Error(`${label} took ${samples.length} samples, expected ${expected}`);
+  }
+  const invalid = samples.filter((sample) => !sample.valid);
+  if (invalid.length > 0) {
+    throw new Error(
+      `${label} has ${invalid.length} invalid samples: ${invalid[0].reason}`,
+    );
+  }
+  return median(samples.map((sample) => sample.ms));
+}
+
+/** The volume module build the served page fetches must be on disk. */
+async function ensureVolumeGlueBuilt() {
+  try {
+    await readFile(repoPath("crates", "ocelli-wasm", "pkg-volume", "ocelli_wasm.js"));
+  } catch {
+    throw new Error(
+      "the volume module build is not on disk. Run bin/ocelli.sh wasm-volume in the repository",
+    );
+  }
+}
+
+async function openMprPage(browser, server, workload) {
+  const page = await openPage(browser, server.url);
+  await openFolder(page, workload.dir);
+  await instrumentMpr(page);
+  await enterMprMode(page, "axial");
+  await waitForFirstFacts(page);
+  return page;
+}
+
+async function runFirstPlane(options) {
+  return withRun(options, async ({ workload, server, chromium, reported }) => {
+    const pages = MPR_PAGES;
+    const samples = [];
+    const tiers = [];
+    for (let index = 0; index < pages; index += 1) {
+      const page = await openPage(browserState.browser, server.url);
+      try {
+        await openFolder(page, workload.dir);
+        await instrumentMpr(page);
+        await enterMprMode(page, "axial");
+        await waitForFirstFacts(page);
+        const sample = firstPlaneSampleOf(await readEvents(page));
+        samples.push(sample);
+        // Each page spawns its own volume worker and resolves its own tier,
+        // so every page is asked. A run whose pages disagree records no
+        // figure, because a median over mixed tiers describes neither.
+        tiers.push(await observeTier(page));
+      } finally {
+        await page.close();
+      }
+    }
+    const figure = figureFromSamples(samples, pages, "the first plane");
+    if (new Set(tiers).size !== 1) {
+      throw new Error(`the pages resolved ${new Set(tiers).size} tiers, so no figure names one tier`);
+    }
+    return {
+      value: figure,
+      detail: {
+        profile: reported,
+        pages,
+        samples_ms: samples.map((sample) => sample.ms),
+        refusals: samples.reduce((total, sample) => total + sample.counts.refusals, 0),
+        stale: samples.reduce((total, sample) => total + sample.counts.stale, 0),
+        tier_observed: tiers,
+        workload: {
+          count: workload.count,
+          rows: workload.rows,
+          columns: workload.columns,
+          volume_bytes: workload.volumeBytes,
+        },
+      },
+      instrument: { chromium },
+    };
+  });
+}
+
+async function runPlaneStep(options) {
+  return withRun(options, async ({ workload, server, chromium, reported }) => {
+    const pages = MPR_PAGES;
+    const stepsPerPage = MPR_STEPS_PER_PAGE;
+    const pageResults = [];
+    const tiers = [];
+    for (let index = 0; index < pages; index += 1) {
+      const page = await openPage(browserState.browser, server.url);
+      try {
+        await openFolder(page, workload.dir);
+        await instrumentMpr(page);
+        await enterMprMode(page, "axial");
+        await waitForFirstFacts(page);
+        const baseline = await page.evaluate(() => (window.__mprEvents || []).length);
+        const arrivals = [];
+        for (let step = 0; step < stepsPerPage; step += 1) {
+          arrivals.push(await takeStep(page));
+        }
+        const audited = stepSamplesOf(await readEvents(page), baseline);
+        if (audited.samples.length !== stepsPerPage) {
+          throw new Error(
+            `the page recorded ${audited.samples.length} step samples, issued ${stepsPerPage}`,
+          );
+        }
+        if (audited.counts.unmatchedPosts !== 0) {
+          throw new Error(
+            `the page recorded ${audited.counts.unmatchedPosts} plane posts outside a serial step`,
+          );
+        }
+        pageResults.push(audited);
+        tiers.push(await observeTier(page));
+      } finally {
+        await page.close();
+      }
+    }
+    const samples = pageResults.flatMap((result) => result.samples);
+    const figure = figureFromSamples(samples, pages * stepsPerPage, "the plane step");
+    if (new Set(tiers).size !== 1) {
+      throw new Error(`the pages resolved ${new Set(tiers).size} tiers, so no figure names one tier`);
+    }
+    return {
+      value: figure,
+      detail: {
+        profile: reported,
+        pages,
+        steps_per_page: stepsPerPage,
+        samples_ms: samples.map((sample) => sample.ms),
+        refusals: pageResults.reduce((total, result) => total + result.counts.refusals, 0),
+        stale: pageResults.reduce((total, result) => total + result.counts.stale, 0),
+        tier_observed: tiers,
+        workload: {
+          count: workload.count,
+          rows: workload.rows,
+          columns: workload.columns,
+          volume_bytes: workload.volumeBytes,
+        },
+      },
+      instrument: { chromium },
+    };
+  });
+}
+
+/**
+ * The first subject, `viewer.mpr_first_plane`. The figure is the median of
+ * 5 fresh pages of one span each. `selfTest` runs one page and reports no
+ * figure, only the proof that the page reaches a matching facts reply.
+ */
+export async function measureMprFirstPlane(options = {}) {
+  if (options.selfTest === true) {
+    return withRun({}, async ({ workload, server, chromium, reported }) => {
+      const page = await openMprPage(browserState.browser, server, workload);
+      try {
+        const events = await readEvents(page);
+        const sample = firstPlaneSampleOf(events);
+        if (!sample.valid) throw new Error(`the first plane never completed: ${sample.reason}`);
+        const tier = await observeTier(page);
+        return {
+          selfTest: true,
+          profile: reported,
+          first_plane_ms: sample.ms,
+          refusals: sample.counts.refusals,
+          stale: sample.counts.stale,
+          tier_observed: tier,
+          workload: {
+            count: workload.count,
+            rows: workload.rows,
+            columns: workload.columns,
+            volume_bytes: workload.volumeBytes,
+          },
+          instrument: { chromium },
+        };
+      } finally {
+        await page.close();
+      }
+    });
+  }
+  return runFirstPlane(options);
+}
+
+/**
+ * The second subject, `viewer.mpr_plane_step`. The figure is the median of
+ * the step samples over 5 fresh pages, 12 serial one-index steps per page.
+ * `selfTest` runs one page with 3 steps and reports no figure.
+ */
+export async function measureMprPlaneStep(options = {}) {
+  if (options.selfTest === true) {
+    return withRun({}, async ({ workload, server, chromium, reported }) => {
+      const page = await openMprPage(browserState.browser, server, workload);
+      try {
+        const baseline = await page.evaluate(() => (window.__mprEvents || []).length);
+        for (let step = 0; step < 3; step += 1) await takeStep(page);
+        const audited = stepSamplesOf(await readEvents(page), baseline);
+        if (audited.samples.length !== 3) {
+          throw new Error(`the self test recorded ${audited.samples.length} step samples, issued 3`);
+        }
+        const invalid = audited.samples.filter((sample) => !sample.valid);
+        if (invalid.length > 0) {
+          throw new Error(`the self test recorded an invalid step sample: ${invalid[0].reason}`);
+        }
+        const tier = await observeTier(page);
+        return {
+          selfTest: true,
+          profile: reported,
+          step_ms: audited.samples.map((sample) => sample.ms),
+          refusals: audited.counts.refusals,
+          stale: audited.counts.stale,
+          tier_observed: tier,
+          workload: {
+            count: workload.count,
+            rows: workload.rows,
+            columns: workload.columns,
+            volume_bytes: workload.volumeBytes,
+          },
+          instrument: { chromium },
+        };
+      } finally {
+        await page.close();
+      }
+    });
+  }
+  return runPlaneStep(options);
+}

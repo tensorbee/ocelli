@@ -699,20 +699,30 @@ decode and its windowed control at the largest admitted frame, one fresh
 release process per case, and records no figure until an authorized
 acquisition run takes one.
 F-203 defines two subjects beside them, `viewer.mpr_first_plane` and
-`viewer.mpr_plane_step`. `viewer.mpr_first_plane` starts when the page posts
-the `construct` message to the volume worker, so the lazy module load is
-inside the measured span, and ends when the page consumes the matching
-`facts` reply. `viewer.mpr_plane_step` starts when the page posts one step's
-`plane` message and ends when the page consumes that step's matching `facts`
-reply. Both are timed with `performance.now()` in the page, the clock the
-page-timed rows state, over the 1,693-file CT series `viewer.open` opens,
-against the release wasm module, with no threshold, and the
-timings are the sprint's end-of-sprint batch. F-203 is pending in
-`docs/sprints/BACKLOG.md` while this file is written, so the two rows report
-unavailable and carry no runner yet, because the gate refuses a runner and a
-baseline entry for a pending story.
-The shared browser work lives in `tools/bench/src/viewer_work.mjs`, outside
-the runner directory, so the registry does not treat it as a subject. Each
+`viewer.mpr_plane_step`. `viewer.mpr_first_plane` starts when the page enters
+an MPR mode on a cell, the moment it posts the volume worker's first `stage`
+message, so the lazy module load is inside the measured span, and ends when
+the page consumes the first `facts` reply for that cell's plane.
+`viewer.mpr_plane_step` starts when the page posts one `plane` message for a
+one-index step and ends when the page consumes that step's matching `facts`
+reply, one step per sample, the step issued only after the previous reply, so
+animation-frame coalescing never folds two steps into one sample. Both are
+timed with `performance.now()` in the page, the clock the page-timed rows
+state, against the release wasm module, with no threshold, and the timings
+are the sprint's end-of-sprint batch. Each runner generates its own
+synthetic CT series with full geometry, Image Position, Image Orientation,
+Pixel Spacing and one Frame of Reference UID, 128 axial slices of 256 by 256
+16-bit pixels, 16,777,216 bytes assembled, well inside
+`VOLUME_RESIDENCY_BYTES`, written to a temporary directory and removed, so no
+corpus data lands in git. A sample is valid only when its end is the matching
+`facts` reply on the tier the row names: a refusal status, a reply the page
+discards as stale and a tier other than the row's each invalidate the sample,
+and the runner counts them. The two runners land in the story while it is in
+progress, as the gate allows, and no figure is recorded until the
+end-of-sprint batch.
+The shared browser work lives in `tools/bench/src/viewer_work.mjs` and, for
+the two MPR subjects, `tools/bench/src/viewer_mpr_work.mjs`, outside the
+runner directory, so the registry does not treat it as a subject. Each
 runner file only calls one measurement.
 
 `viewer.scroll_rate` dispatches one ArrowDown inside each
