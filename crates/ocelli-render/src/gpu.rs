@@ -40,12 +40,13 @@ pub enum DeviceError {
     Refused(String),
 
     /// The fresh adapter the browser answered with does not match the
-    /// resolved candidate's facts, so it may not open the session's
-    /// device, the lead ruling after slice D review pass 3. The tier was
-    /// decided on the candidate's facts and must never change silently,
-    /// D-07. The text names both adapters' own facts, which is stable
-    /// diagnostic text, not the raw exception text [`DeviceError::Refused`]
-    /// carries.
+    /// resolved candidate's facts, full limits and full feature set, so it
+    /// may not open the session's device, the lead ruling after slice D
+    /// review pass 3, widened to limits and features by pass 4's S2. The
+    /// tier was decided on the candidate's facts and must never change
+    /// silently, D-07. The text names both adapters' own facts, which is
+    /// stable diagnostic text, not the raw exception text
+    /// [`DeviceError::Refused`] carries.
     #[error("the fresh adapter is not the resolved candidate: {candidate} then {fresh}")]
     FreshAdapterMismatch {
         /// The resolved candidate's backend and name.

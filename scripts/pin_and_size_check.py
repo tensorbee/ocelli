@@ -745,6 +745,12 @@ VOLUME_EXPORTS = (
     "volume_facts",
     "volume_release",
     "volume_drain_events",
+    # F-203 slice D's own exports on the volume surface: the staged set's
+    # extents record, the residency id a reply echoes, and the last
+    # refusal's vocabulary code.
+    "volume_extents",
+    "volume_residency",
+    "volume_refusal_code",
     # The canvas binds the volume submodule adds: the one canvas bind per
     # cell, resolved per tier, and the recovery driver's entry.
     "attachVolumeCanvas",
@@ -784,6 +790,10 @@ VOLUME_EXPORTS = (
     "snapshot",
     "snapshot_error",
     "restore_snapshot",
+    # F-247's presentation-mask accept, which the volume build compiles
+    # because the session surface is render-worker implies and the volume
+    # feature does not name video-worker.
+    "accept_presentation_mask",
     # The panic surface every worker carries.
     "install_panic_hook",
     "ocelli_version",

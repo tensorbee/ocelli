@@ -926,8 +926,16 @@ async function runResize(request) {
     request.viewport, cells.get(request.viewport).canvas,
     request.width, request.height, request.dpr,
   ).catch((error) => {
+    // D1, review pass 4: the canvas exports reject with the refusal's own
+    // name string, which the caller maps, and a rejection the vocabulary
+    // does not name, the canvas table's own text and the surface
+    // reconfigure's wgpu text among it, is the fixed device-open refusal
+    // with its own code, the bind's own rule one message later. Raw
+    // exception text is never echoed and code 0 is never a resize reply's
+    // code.
     if (typeof error === "string") {
-      throw named(error, "the resize refused by name");
+      throw named(refusalCodeOf(error) !== 0 ? error : "device-open",
+        "the canvas resize refused");
     }
     throw error;
   });

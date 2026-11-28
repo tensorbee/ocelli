@@ -38,8 +38,14 @@
 //       pixels match the hand-computed values, fitted to the cell, so a
 //       bind that refuses is a red row and not an untested tier. The
 //       worker realm's GPU calls are counted, so the row also asserts one
-//       detection per worker, the lead ruling. A host with no adapter
-//       ends on tier C and says so.
+//       detection per worker, the lead ruling. A host whose worker
+//       resolves no adapter ends on tier C and says so.
+//   S3  the first-draw camera row, the pass 4 ruling: with the page's
+//       resize sender held over one coronal to oblique switch, the plane
+//       redraw stands under the camera show_plane installs, and the three
+//       hand-computed bands around and inside the fitted rect match, so a
+//       removed first-draw set_view is red here and not only behind the
+//       resize refit.
 //
 // The fixtures are two synthetic CT series of 20 axial slices, 48 columns
 // by 32 rows, built in this script with shortEl and longEl the way
@@ -65,7 +71,7 @@
 // config already grants the browser suites, viewports, showIndex,
 // chooseWindow, currentImage and notes among them, are not repeated here.
 /* global setTool, setLayout, windowInfo, positions, volumeWorker,
-   volumeProbePixel, volumeRequestProbe, OffscreenCanvas, navigator,
+   volumeProbePixel, volumeRequestProbe, volumeSendResize, OffscreenCanvas,
    requestAnimationFrame, PerformanceObserver */
 
 import assert from "node:assert/strict";
@@ -749,11 +755,19 @@ async function observeTier(url, chromium, folder) {
       refused = entries.find((entry) => entry.dir === "in" && entry.m.kind === "status"
         && entry.m.ok === false && entry.m.viewport === 0) ?? null;
     }
-    const hasAdapter = await page.evaluate(() => Boolean(navigator.gpu));
-    if (!hasAdapter) {
-      assert.ok(bound !== null && bound.m.gpu === 0,
-        "a host with no WebGPU adapter ends on tier C, the tier row");
-      console.log("tier row: no WebGPU adapter on this host, the cell ended on tier C "
+    // S1, the lead ruling after slice D review pass 4: the tier C branch
+    // keys on whether the worker resolved an adapter, the bind reply's own
+    // gpu field, not on whether navigator.gpu exists in the page. With
+    // --enable-unsafe-webgpu the object is present even when
+    // requestAdapter() answers null, a blocklisted GPU among them, and
+    // that host ends on tier C here rather than going red as an untested
+    // GPU host.
+    const workerResolved = bound !== null && bound.m.ok === true && bound.m.gpu === 1;
+    if (!workerResolved) {
+      assert.ok(bound !== null && bound.m.ok === true && bound.m.gpu === 0,
+        `a host whose worker resolves no WebGPU adapter ends on tier C, the tier row`
+        + `${bound === null ? ", the bind never answered" : `, got ${JSON.stringify(bound.m).slice(0, 220)}`}`);
+      console.log("tier row: the worker resolved no WebGPU adapter, the cell ended on tier C "
         + "and drew through the CPU raster");
       await page.close();
       return;
@@ -846,6 +860,144 @@ async function observeTier(url, chromium, folder) {
 }
 
 /**
+ * The S3 row, the lead ruling after slice D review pass 4: show_plane's
+ * first-draw set_view is watched by nothing, because the facts-aspect
+ * resize's refit re-fits every plane change that moves the canvas box, and
+ * the box-keeping oblique angle steps keep the grid and the millimetre
+ * steps too, so their own camera is unchanged. The row holds the page's
+ * resize sender across one plane change, coronal to the 0-degree oblique,
+ * so the first-draw camera stands: the plane redraws at the held canvas
+ * extent under the camera show_plane installs and no refit follows.
+ *
+ * The held draw is hand-computed from the reslice's own geometry and the
+ * fixture, PS3.3 C.7.6.2.1-1 for the plane elements and C.11.2.1.2 for the
+ * window bytes. The 0-degree oblique over the coronal base keeps the
+ * coronal view right and up, so its display row is patient +x and its
+ * display column is -z; the grid is symmetric about the volume centre
+ * (23.5, 15.5, 47.5) with 49 columns and 97 rows at 1 mm, so pixel (c, r)
+ * sits at patient (c - 0.5, 15.5, 95.5 - r), the plane equation PS3.3
+ * C.7.6.2.1.1 names. The trilinear read at i = c - 0.5 and
+ * k = (95.5 - r) / 5 gives the modality value 10c + 377 - 4r. Row 0 reads
+ * k 19.1, whose stencil touches slice 20 outside the 20-slice volume, and
+ * row 96 reads k -0.1 below it, and columns 0 and 48 read outside the
+ * 48-column grid, so the absent census is 49 + 49 + 95 + 95 = 288, the
+ * facts reply's own number. The held extent is the coronal box 340 by 709
+ * at dpr 1, so the fit scale is min(340 / 49, 709 / 97) = 6.939 device px
+ * per mm and the plane rect is 340 by 673 with its top edge at y 18. The
+ * rows above the rect and below its bottom edge are the clear byte 0, and
+ * image rows 1 to 33 read 387 - 4r or more, past the 239 saturation of the
+ * cell's 40 / 400 LINEAR window, so that band is display byte 255 beside
+ * the absent columns' 0. A stale camera, the mutation this row exists for,
+ * maps the oblique grid through the coronal camera's 5 mm rows and cannot
+ * keep all three bands at once. The row then releases the sender and
+ * asserts the resize refit lands at the facts box, pass 3 D4's watched
+ * path.
+ */
+async function observePlaneCamera(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "coronal");
+    await waitFacts(page, 0, 45000);
+    assert.equal(await page.evaluate(() => window.devicePixelRatio), 1,
+      "the first-draw row's hand computation runs at the page's dpr 1");
+    assert.deepEqual((await state(page, 0)).win, { center: 40, width: 400, fn: "LINEAR" },
+      "the cell's window is the fixture's 40 / 400 LINEAR, PS3.3 C.11.2");
+    const held = await page.evaluate((c) => {
+      const canvas = viewports[c].mprCanvas;
+      return { w: canvas.width, h: canvas.height };
+    }, 0);
+    assert.deepEqual([held.w, held.h], [340, 709],
+      "the coronal plane settled at its fitted 340 by 709 bitmap before the switch");
+
+    // The hold: the resize sender is the page's one resize path, so a
+    // no-op holds the refit while the first draw stands. The row restores
+    // it before it returns.
+    await page.evaluate(() => {
+      window.__realVolumeSendResize = volumeSendResize;
+      window.volumeSendResize = () => {};
+    });
+    await mode(page, 0, "oblique");
+    await waitFacts(page, 0, 45000);
+    const facts = (await state(page, 0)).facts;
+    assert.deepEqual(
+      [facts.width, facts.height, facts.columnMm, facts.rowMm], [49, 97, 1, 1],
+      "the 0-degree oblique over the coronal base is 49 by 97 at 1 mm, the odd "
+      + "sample counts over the 48 and 96 mm extents at the smallest spacing");
+    assert.equal(facts.absent, 288,
+      "the absent census is 49 + 49 + 95 + 95 = 288, rows 0 and 96 and "
+      + "columns 0 and 48 outside the grid");
+    const scale = Math.min(held.w / facts.width, held.h / facts.height);
+    const top = (held.h - facts.height * scale) / 2;
+    const bottom = top + facts.height * scale;
+    const bands = await page.evaluate(([cell, topEdge, bottomEdge, step, height]) => {
+      const canvas = viewports[cell].mprCanvas;
+      const copy = document.createElement("canvas");
+      copy.width = canvas.width;
+      copy.height = canvas.height;
+      const ctx = copy.getContext("2d");
+      ctx.drawImage(canvas, 0, 0);
+      const data = ctx.getImageData(0, 0, copy.width, copy.height).data;
+      const rowBytes = (y) => {
+        const set = new Set();
+        for (let x = 0; x < copy.width; x += 1) set.add(data[(y * copy.width + x) * 4]);
+        return set;
+      };
+      const allZero = (from, to) => {
+        for (let y = from; y <= to; y += 1) {
+          for (const b of rowBytes(y)) if (b !== 0) return false;
+        }
+        return true;
+      };
+      const has = (from, to, byte) => {
+        for (let y = from; y <= to; y += 1) {
+          if (rowBytes(y).has(byte)) return true;
+        }
+        return false;
+      };
+      const headFrom = Math.ceil(topEdge + step);
+      const headTo = Math.floor(topEdge + 2 * step);
+      return {
+        topClear: allZero(2, Math.floor(topEdge) - 2),
+        bottomClear: allZero(Math.ceil(bottomEdge) + 2, height - 3),
+        head255: has(headFrom, headTo, 255),
+        head0: has(headFrom, headTo, 0),
+      };
+    }, [0, top, bottom, scale, held.h]);
+    assert.ok(bands.topClear,
+      "the rows above the held plane rect are the clear byte 0, the first-draw "
+      + "camera letterboxed the 49 by 97 mm plane into the 340 by 709 bitmap");
+    assert.ok(bands.bottomClear,
+      "the rows below the held plane rect are the clear byte 0, the rect's "
+      + "bottom edge at y 691");
+    assert.ok(bands.head255 && bands.head0,
+      "the first image rows' band is display byte 255 at the saturated "
+      + "387 - 4r values beside the absent columns' 0, PS3.3 C.11.2.1.2");
+
+    await page.evaluate(() => { window.volumeSendResize = window.__realVolumeSendResize; });
+    const cellBox = await page.evaluate((c) => {
+      const box = viewports[c].dom.cell.getBoundingClientRect();
+      return { w: box.width, h: box.height };
+    }, 0);
+    const fit = Math.min(cellBox.w / facts.width, cellBox.h / facts.height);
+    const want = [Math.max(1, Math.floor(facts.width * fit)), Math.max(1, Math.floor(facts.height * fit))];
+    await page.waitForFunction(([cell, w, h]) => {
+      const rect = viewports[cell].mprCanvas.getBoundingClientRect();
+      return Math.round(rect.width) === w && Math.round(rect.height) === h;
+    }, [0, want[0], want[1]], { timeout: 30000 });
+    assert.deepEqual((await planeBox(page, 0)).canvas, want,
+      "the released resize refit lands at the facts box, the D9 fit the resize "
+      + `path owns, ${want[0]} by ${want[1]}`);
+    console.log("S3: the first-draw camera stood over the held coronal to oblique "
+      + "switch, the three hand bands matched, and the released refit landed at the facts box");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
  * The D8 trap row over the armed viewer, the F-202 AC25 and AC26 arming:
  * OCELLI_TEST_ARMING=1 serves the volume panic-probe build and the page's
  * one-shot query flag ocelli-test-trap-volume arms the volume spawn's
@@ -875,12 +1027,18 @@ async function observeTrap(url, chromium, folder) {
     // live worker and prove nothing. The worker respawns, the plane
     // redraws and the fault clears.
     await mode(page, 0, "sagittal");
+    // N1, review pass 4: the respawn itself is waited for and asserted by
+    // name before the facts wait, so a removed prepare fails this row with
+    // the D8 sentence and not with a 40 second waitFacts timeout.
+    await page.waitForFunction(() => volumeWorker !== null, null, { timeout: 40000 })
+      .catch(() => {});
+    assert.ok(await page.evaluate(() => volumeWorker !== null),
+      "the mode change respawned the volume worker, D8");
     await waitFacts(page, 0, 40000);
     const after = await page.evaluate(() => ({
       worker: volumeWorker !== null, residency: viewports[0].mprResidency,
       fault: viewports[0].dom.fault.hidden,
     }));
-    assert.ok(after.worker, "the mode change respawned the volume worker, D8");
     assert.ok(after.residency > 0, "the respawned worker reconstructed the residency, D8");
     assert.equal(after.fault, true, "the fault cleared on the redrawn cell, D8");
     assert.deepEqual(await edges(page, 0), SAGITTAL_LETTERS, "the redrawn cell's edges are the new plane's own, D8");
@@ -921,6 +1079,7 @@ async function main() {
     await observeRows(server.url, chromium, folder);
     console.log("D1, D2, D3, D4, D5, D6, D7 and the S1 drain rows: all asserted");
     await observeTier(server.url, chromium, folder);
+    await observePlaneCamera(server.url, chromium, folder);
 
     ensureVolumeTrapProbe();
     const armed = await startViewer(binary, { OCELLI_TEST_ARMING: "1" });

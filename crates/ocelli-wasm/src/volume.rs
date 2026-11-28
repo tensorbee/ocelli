@@ -3696,8 +3696,10 @@ mod glue {
     ///
     /// # Errors
     ///
-    /// A named [`VolumeRefusal`] for a refused resize, or the canvas
-    /// table's own error text.
+    /// A named [`VolumeRefusal`] for a refused resize. The canvas table's
+    /// own rejection text is never echoed, D1's review pass 4 ruling: the
+    /// resize's canvas-table rejections answer `device-open`, the bind's
+    /// own fixed name.
     #[wasm_bindgen(js_name = resizeVolumeCanvas)]
     pub async fn resize_volume_canvas(
         viewport: u32,
@@ -3763,7 +3765,15 @@ mod glue {
             // viewport's frame presents, and a lost device refuses by
             // name.
             worker_result(|worker| worker.resize_cell(viewport, css_width, css_height, dpr))?;
-            crate::canvas::resize_offscreen_canvas(viewport, canvas, css_width, css_height, dpr)?;
+            // D1, review pass 4: the canvas table's own rejection text, the
+            // surface reconfigure's wgpu text among it, is never echoed.
+            // Every canvas-table rejection here answers `device-open`, the
+            // fixed name and nonzero code the worker's transcription
+            // shares, the bind's own rule one message earlier, because the
+            // worker's resize above has already named every refusal the
+            // vocabulary names.
+            crate::canvas::resize_offscreen_canvas(viewport, canvas, css_width, css_height, dpr)
+                .map_err(|_| VolumeRefusal::DeviceOpen.name().to_owned())?;
             // D4: the refit runs before the tick, so the held plane redraws
             // fitted to the cell's new box, not stretched by the old
             // camera. A cell with no held plane yet has no camera to move.
@@ -4133,8 +4143,10 @@ mod tests {
     /// the x coefficient is 48 / 272 and the constant is 24 - 136 * 48 /
     /// 272 = 0, so image x 0 and 48 land on canvas x 0 and 272. The y
     /// coefficient is 1 / (272 / 48 * 5) and the constant 10 - 354.5 times
-    /// it, so image y 20 lands on canvas y 638, the letterbox's bottom
-    /// edge, and image y 0 on 354.5 - 283.5 = 71, its top edge.
+    /// it, so image y 20 lands on canvas y 637.83, the letterbox's bottom
+    /// edge, and image y 0 on 71.17, its top edge: the plane is 566.67
+    /// tall in the 709 cell, so each margin is 709/2 - 566.67/2 = 71.17
+    /// and the bottom edge sits at 709 - 71.17 = 637.83.
     #[test]
     fn the_gpu_plane_camera_fits_the_plane_to_the_cell() {
         let image = OrthoImage {
@@ -6733,6 +6745,11 @@ mod tests {
             VolumeRefusal::Graph("the graph refused".to_owned()).code(),
             42
         );
+        // N2, review pass 4: 43 to 45 stand in the same table, so a
+        // renumber in Rust cannot pass every row silent.
+        assert_eq!(VolumeRefusal::StackPositions.code(), 43);
+        assert_eq!(VolumeRefusal::FileWindowIndex.code(), 44);
+        assert_eq!(VolumeRefusal::DeviceOpen.code(), 45);
         // Every name is non-empty, so the status reply never carries a
         // blank refusal name.
         let named: [&str; 6] = [

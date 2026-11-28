@@ -448,7 +448,8 @@ impl ResolvedAdapter {
     ///
     /// [`DeviceError::Refused`] carrying wgpu's own diagnostic text, which is
     /// explicitly unstable and is for a human. [`DeviceError::FreshAdapterMismatch`]
-    /// when the fresh adapter's facts do not match the resolved candidate's.
+    /// when the fresh adapter's facts, full limits or full feature set do
+    /// not match the resolved candidate's.
     pub async fn open(&self) -> Result<GpuContext, DeviceError> {
         // The fresh adapter is asked for before the descriptor, because the
         // descriptor's `required_limits` read the adapter that will open the
@@ -497,8 +498,9 @@ impl ResolvedAdapter {
     /// The request carries the options the enumeration used: the compatible
     /// surface the WebGL2 path was asked against, and the default options
     /// everywhere else, which is what production WebGPU enumeration asked
-    /// with (`enumerate`). The fresh adapter's facts must match the resolved
-    /// candidate's, `fresh_adapter_decision`, so a browser that answers with
+    /// with (`enumerate`). The fresh adapter's facts, full limits and full
+    /// feature set must match the resolved candidate's,
+    /// `fresh_adapter_decision`, so a browser that answers with
     /// a different adapter refuses by the decision's own name instead of
     /// opening a session on a tier the detection never chose.
     ///
@@ -520,7 +522,18 @@ impl ResolvedAdapter {
             .map_err(|error| DeviceError::Refused(error.to_string()))?;
         let candidate = facts_of(&self.adapter);
         let fresh_facts = facts_of(&fresh);
-        fresh_adapter_decision(&candidate, &fresh_facts)?;
+        fresh_adapter_decision(
+            &candidate,
+            &fresh_facts,
+            // S2's lead ruling after review pass 4: the facts alone cannot
+            // separate two browser adapters whose description is empty and
+            // whose two recorded limits agree, so the full limits and the
+            // full feature set stand in the match beside them.
+            &self.adapter.limits(),
+            &fresh.limits(),
+            self.adapter.features(),
+            fresh.features(),
+        )?;
         Ok(fresh)
     }
 }
@@ -719,6 +732,16 @@ async fn enumerate(
 /// replaces it only when it is the same adapter by facts, so the tier
 /// never changes silently, D-07.
 ///
+/// What is compared, S2's lead ruling after review pass 4: the whole
+/// [`AdapterFacts`], which is backend, device type, name, driver, driver
+/// info, compute shaders, WebGPU compliance, `max_texture_dimension_3d`
+/// and `max_buffer_size`, and also the adapter's full limits and full
+/// feature set. On browser WebGPU wgpu 30.0.1 reports vendor and device as
+/// 0 and fills name and device type from `GPUAdapterInfo.description` and
+/// `isFallbackAdapter` alone, so two adapters whose description is empty
+/// and whose two recorded limits agree are equal by facts, and the full
+/// limits and features are what still separates them.
+///
 /// Pure so the host suite owns the decision, see
 /// `tests::a_fresh_adapter_matching_the_candidate_opens_and_a_different_one_refuses`
 /// for which half only the browser can show. The native build compiles no
@@ -728,8 +751,15 @@ async fn enumerate(
 fn fresh_adapter_decision(
     candidate: &AdapterFacts,
     fresh: &AdapterFacts,
+    candidate_limits: &wgpu::Limits,
+    fresh_limits: &wgpu::Limits,
+    candidate_features: wgpu::Features,
+    fresh_features: wgpu::Features,
 ) -> Result<(), DeviceError> {
-    if candidate == fresh {
+    if candidate == fresh
+        && candidate_limits == fresh_limits
+        && candidate_features == fresh_features
+    {
         return Ok(());
     }
     Err(DeviceError::FreshAdapterMismatch {
@@ -1230,25 +1260,114 @@ mod tests {
             max_tex_3d: 8192,
             max_buffer: 1 << 30,
         };
+        let limits = wgpu::Limits::default();
+        let features = wgpu::Features::empty();
         assert_eq!(
-            fresh_adapter_decision(&candidate, &candidate.clone()),
+            fresh_adapter_decision(
+                &candidate,
+                &candidate.clone(),
+                &limits,
+                &limits,
+                features,
+                features,
+            ),
             Ok(()),
             "a fresh adapter with the candidate's facts must open the device"
         );
         let mut different = candidate.clone();
         different.name = "SwiftShader".to_owned();
-        let refused = fresh_adapter_decision(&candidate, &different);
+        let refused =
+            fresh_adapter_decision(&candidate, &different, &limits, &limits, features, features);
         assert!(
             matches!(refused, Err(DeviceError::FreshAdapterMismatch { .. })),
             "a fresh adapter with different facts must refuse by the \
              decision's own variant, got {refused:?}"
         );
-        let Err(refused) = fresh_adapter_decision(&candidate, &different) else {
+        let Err(refused) =
+            fresh_adapter_decision(&candidate, &different, &limits, &limits, features, features)
+        else {
             unreachable!("the matches! assertion above proved the refusal arm");
         };
         assert!(
             !refused.to_string().contains("did not open a device"),
             "the facts refusal is not the raw request-device text, got {refused}"
+        );
+    }
+
+    #[test]
+    fn a_fresh_adapter_differing_in_one_limit_is_refused_by_name() {
+        // S2, the lead ruling after slice D review pass 4: on browser WebGPU
+        // wgpu 30.0.1 reports vendor and device as 0 and fills name and
+        // device type from `GPUAdapterInfo.description` and
+        // `isFallbackAdapter` alone, so two adapters whose description is
+        // empty and whose two recorded limits agree are equal by facts.
+        // The decision therefore also compares the adapter's full limits,
+        // and a fresh adapter that differs in one limit the facts never
+        // record refuses by the decision's own variant.
+        let candidate = AdapterFacts {
+            backend: wgpu::Backend::BrowserWebGpu,
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            name: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            compute_shaders: true,
+            webgpu_compliant: true,
+            max_tex_3d: 8192,
+            max_buffer: 1 << 30,
+        };
+        // The default's `max_bind_groups` is already 4, so the one limit
+        // the fresh adapter carries above the candidate is 8.
+        let limits = wgpu::Limits {
+            max_bind_groups: 8,
+            ..wgpu::Limits::default()
+        };
+        let fresh_limits = wgpu::Limits::default();
+        let features = wgpu::Features::empty();
+        let refused = fresh_adapter_decision(
+            &candidate,
+            &candidate.clone(),
+            &fresh_limits,
+            &limits,
+            features,
+            features,
+        );
+        assert!(
+            matches!(refused, Err(DeviceError::FreshAdapterMismatch { .. })),
+            "a fresh adapter one limit above the candidate must refuse by \
+             the decision's own variant, got {refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_fresh_adapter_differing_in_one_feature_is_refused_by_name() {
+        // S2, the lead ruling after slice D review pass 4: the decision also
+        // compares the adapter's full feature set, which no AdapterFacts
+        // field records, so a fresh adapter that differs in one feature
+        // refuses by the decision's own variant.
+        let candidate = AdapterFacts {
+            backend: wgpu::Backend::BrowserWebGpu,
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            name: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            compute_shaders: true,
+            webgpu_compliant: true,
+            max_tex_3d: 8192,
+            max_buffer: 1 << 30,
+        };
+        let limits = wgpu::Limits::default();
+        let refused = fresh_adapter_decision(
+            &candidate,
+            &candidate.clone(),
+            &limits,
+            &limits,
+            wgpu::Features::empty(),
+            wgpu::Features::TIMESTAMP_QUERY,
+        );
+        assert!(
+            matches!(refused, Err(DeviceError::FreshAdapterMismatch { .. })),
+            "a fresh adapter one feature above the candidate must refuse by \
+             the decision's own variant, got {refused:?}"
         );
     }
 

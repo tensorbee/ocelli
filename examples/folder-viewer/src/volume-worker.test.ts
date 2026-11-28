@@ -735,6 +735,31 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(JSON.stringify(refused)).not.toContain("consumed");
   });
 
+  it("answers a resize rejection the vocabulary does not name with device-open", async () => {
+    // D1, review pass 4: the resize is the next message on the same canvas
+    // the bind drew through, so the canvas table's own rejection text, the
+    // surface reconfigure's wgpu text among it, never reaches the page as
+    // a name or as code 0. The resize answers the fixed device-open
+    // refusal with its own nonzero code, and no input text crosses
+    // anywhere in the reply.
+    const raw = "viewport table is busy: wgpu surface reconfigure failed: " +
+      "the surface is outdated";
+    const fixture = makeGlue({
+      resizeVolumeCanvas: async (viewport: number) => {
+        if (viewport === 2) throw raw;
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "resize", id: 62, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+    const refused = await waitReply(62, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.name).toBe("device-open");
+    expect(refused.code).toBe(45);
+    expect(JSON.stringify(refused)).not.toContain("wgpu");
+    expect(JSON.stringify(refused)).not.toContain("outdated");
+  });
+
   it("refuses a probe message's unknown own key the F-230 way", async () => {
     // S5's W1 row: the probe kind's allowlist is its own test, so adding
     // an own key to the probe allowlist goes red here and not only on
@@ -840,6 +865,9 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(names.get(38)).toBe("oversize-plane");
     expect(names.get(40)).toBe("second-interpolant");
     expect(names.get(44)).toBe("file-window-index");
+    // N2, review pass 4: 45 is pinned beside the Rust table's own pin, so
+    // a renumber on either side goes red here.
+    expect(names.get(45)).toBe("device-open");
   });
 
   it("answers a wasm trap with the numeric code and poisons the worker", async () => {
