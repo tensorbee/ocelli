@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280
-**Last updated:** 2026-11-23
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203
+**Last updated:** 2026-11-28
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -300,6 +300,19 @@ absent sample or a raster refusal writes nothing. Under `Background::Mask`
 the absent texels enter the raster as the placeholder value, and the
 background is applied after `raster_into` from the raster's own
 source-to-device mapping. The mask is not a second GPU upload.
+
+The showcase consumer of this section is the folder viewer's Images page. Its
+volume worker owns each MPR cell's canvas, and a plane request draws through
+this file's entry points: the GPU arm uploads and draws through
+`show_ortho` on tier A and tier B, with the plane fitted to its cell from its
+first draw through the plane camera the cell's facts aspect names, and the
+tier C arm draws `present_cpu_plane` into the cell's own slot and publishes
+the presented bytes into the cell's canvas. The worker's module loads lazily
+at the first MPR mode. On wasm32 the device opens on a fresh adapter the
+browser answers with at bind time, refused by name unless the fresh adapter's
+facts, full limits and full feature set match the resolved candidate's, and
+the tier resolves once per worker, the adapter `resolvedTier` kept stored for
+the open, so a GPU bind never runs a second detection.
 
 ## Thick slab
 
