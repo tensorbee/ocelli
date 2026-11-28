@@ -656,3 +656,9 @@ prerequisite before CPU sampling changes.
   it changes any geometry, and they call the same check. A scroll made
   while a refusal holds is owed a draw: when the refusal clears, the cell
   draws the image it now names.
+
+## Lead rulings after slice C review pass 5
+
+- **D1.** A draw is owed for any change to the painted key made while a refusal holds, not only a change of image. An invert, an overlay toggle, a window change and a scroll each mark it, and `honourOwedDraw` compares the painted key, never the extent alone, so a cleared refusal draws what the controls now name even when the extent matches. Rows: invert on the drawn image while the refusal holds, then clear it, and assert the drawn bytes are inverted. The same row for the overlay toggle.
+- **D2.** The corner always names the window of the drawn grey, numbers and name together. A window commit the cap refuses repaints the corner to the window still drawn, with that window's own name, and a cleared refusal that draws a new window repaints the corner with it. Rows compare the corner with the window the draw reports it used, never with an earlier corner reading, in both the refused state and the cleared state.
+- **N1.** README, Use and More say that while a refusal holds each target pixel shows as a square of device pixels whose side is the new ratio over the ratio the kept frame was drawn at.
