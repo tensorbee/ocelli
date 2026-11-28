@@ -2118,3 +2118,9 @@ validity, with everything else it states unchanged.
 - **D2.** `ensureMprWorkload` runs inside `withRun`'s `try`, and it removes its own partial directory when any write fails. A unit row injects a failing write part way and asserts no directory is left.
 - **S1.** A unit row drives `ensureMprWorkload` itself over the budget and asserts it refuses before any file is written, so deleting its budget call goes red.
 - **N1.** `tierMismatches` is either read where the samples are judged or not returned. **N2.** A row at exactly the budget is accepted, matching the worker's `>`.
+
+## Lead rulings after slice E review pass 4
+
+- **D1 and D2.** A step's early end names the event that ended its wait. `takeStep` passes that event to `stepFailureOf`, which states its cause, refusal or stale reply, and counts it, wherever it falls against the windows. `stepSamplesOf` counts a stale reply outside a window as it already counts a refusal there. The fallback reason is kept only for a wait that ended on no event. The step rows assert the reason as well as the counts, for a stale reply in an open window, a refusal with another id, a stale reply before the plane post, and a refusal after a completed step.
+- **S1.** The `withRun` row keeps its source-order check, with a comment saying that ESM imports cannot be stubbed and that the order is proven by reading the source and by the self tests, not by running the failure path.
+- **N1.** The partial-directory row removes its directory in a `finally`. **N2.** `volumeBytes` reports the bytes actually written.
