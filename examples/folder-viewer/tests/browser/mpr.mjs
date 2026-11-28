@@ -38,14 +38,21 @@
 //       pixels match the hand-computed values, fitted to the cell, so a
 //       bind that refuses is a red row and not an untested tier. The
 //       worker realm's GPU calls are counted, so the row also asserts one
-//       detection per worker, the lead ruling. A host whose worker
-//       resolves no adapter ends on tier C and says so.
+//       detection per worker, the lead ruling. The tier C branch keys on
+//       the counted adapter results, the pass 5 ruling, never on the bind
+//       reply it is testing. A host whose worker resolves no adapter ends
+//       on tier C and says so.
 //   S3  the first-draw camera row, the pass 4 ruling: with the page's
 //       resize sender held over one coronal to oblique switch, the plane
 //       redraw stands under the camera show_plane installs, and the three
 //       hand-computed bands around and inside the fitted rect match, so a
 //       removed first-draw set_view is red here and not only behind the
-//       resize refit.
+//       resize refit. The release is watched by the bitmap extent and the
+//       resize count, the pass 5 S2 ruling.
+//   A   the oblique angle row, the pass 5 D2 ruling: the two .mpr-angle
+//       labels and their inputs are visible in the oblique mode, a filled
+//       angle sends its own plane message and the worker answers a new
+//       plane's facts.
 //
 // The fixtures are two synthetic CT series of 20 axial slices, 48 columns
 // by 32 rows, built in this script with shortEl and longEl the way
@@ -71,8 +78,8 @@
 // config already grants the browser suites, viewports, showIndex,
 // chooseWindow, currentImage and notes among them, are not repeated here.
 /* global setTool, setLayout, windowInfo, positions, volumeWorker,
-   volumeProbePixel, volumeRequestProbe, volumeSendResize, OffscreenCanvas,
-   requestAnimationFrame, PerformanceObserver */
+   volumeProbePixel, volumeRequestProbe, volumeSendResize, volumeSchedule,
+   OffscreenCanvas, requestAnimationFrame, PerformanceObserver */
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -96,8 +103,11 @@ const GPU_ARGS = ["--enable-unsafe-webgpu", "--enable-features=WebGPU", "--use-a
  * The worker-realm GPU counter, the tier row's route prefix: every
  * `GPU.requestAdapter` and `GPUAdapter.requestDevice` in the volume
  * worker reports one console line, `[gpucount] ...`, so the row can assert
- * one detection per worker and that no device request failed. A realm
- * without WebGPU stays uninstrumented.
+ * one detection per worker and that no device request failed. An adapter
+ * request's line says whether it resolved, D1's lead ruling after review
+ * pass 5: the tier C branch keys on those results, so a worker whose
+ * `requestAdapter` resolved can never take it. A realm without WebGPU
+ * stays uninstrumented.
  */
 const GPU_COUNT_WRAP = `
 (() => {
@@ -108,7 +118,7 @@ const GPU_COUNT_WRAP = `
   self.GPU.prototype.requestAdapter = async function (...args) {
     const adapter = await GA.apply(this, args);
     adapters += 1;
-    say("adapter " + adapters);
+    say("adapter " + adapters + (adapter ? " resolved" : " null"));
     return adapter;
   };
   const RD = self.GPUAdapter.prototype.requestDevice;
@@ -727,8 +737,10 @@ async function observeRows(url, chromium, folder) {
  * worker, the lead ruling: three adapter requests, wgpu's own WebGPU
  * availability request, the detection's enumeration and the session's
  * fresh-adapter open, two device opens, the detection's probe and the
- * session's, and no failure. A host with no adapter ends on tier C and
- * says so.
+ * session's, and no failure. The tier C branch keys on the counted
+ * adapter results themselves, D1's lead ruling after review pass 5, never
+ * on the bind reply the row is testing. A host whose worker resolves no
+ * adapter ends on tier C and says so.
  */
 async function observeTier(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
@@ -755,17 +767,22 @@ async function observeTier(url, chromium, folder) {
       refused = entries.find((entry) => entry.dir === "in" && entry.m.kind === "status"
         && entry.m.ok === false && entry.m.viewport === 0) ?? null;
     }
-    // S1, the lead ruling after slice D review pass 4: the tier C branch
-    // keys on whether the worker resolved an adapter, the bind reply's own
-    // gpu field, not on whether navigator.gpu exists in the page. With
-    // --enable-unsafe-webgpu the object is present even when
-    // requestAdapter() answers null, a blocklisted GPU among them, and
-    // that host ends on tier C here rather than going red as an untested
-    // GPU host.
-    const workerResolved = bound !== null && bound.m.ok === true && bound.m.gpu === 1;
+    // D1, the lead ruling after slice D review pass 5: the tier C branch
+    // keys on the worker realm's own requestAdapter results, the
+    // [gpucount] lines the route prefix collects, never on the bind reply
+    // the branch is testing. A resolved adapter in the worker demands a
+    // GPU tier, and only requests that all answered null may take the tier
+    // C branch. With --enable-unsafe-webgpu the page's navigator.gpu
+    // object is present even when requestAdapter() answers null, a
+    // blocklisted GPU among them, and that host ends on tier C here rather
+    // than going red as an untested GPU host.
+    await page.waitForTimeout(500);
+    const adapterLines = gpuLines.filter((line) => line.startsWith("adapter "));
+    const resolvedAdapters = adapterLines.filter((line) => line.endsWith(" resolved"));
+    const workerResolved = resolvedAdapters.length > 0;
     if (!workerResolved) {
       assert.ok(bound !== null && bound.m.ok === true && bound.m.gpu === 0,
-        `a host whose worker resolves no WebGPU adapter ends on tier C, the tier row`
+        `a host whose worker resolved no WebGPU adapter ends on tier C, the tier row`
         + `${bound === null ? ", the bind never answered" : `, got ${JSON.stringify(bound.m).slice(0, 220)}`}`);
       console.log("tier row: the worker resolved no WebGPU adapter, the cell ended on tier C "
         + "and drew through the CPU raster");
@@ -850,6 +867,9 @@ async function observeTier(url, chromium, folder) {
       + `and the session's fresh-adapter open, got ${gpuLines.join(" | ")}`);
     assert.equal(failed.length, 0,
       `no requestDevice failed, the consumed-adapter refusal is fixed, got ${failed.join(" | ")}`);
+    assert.equal(resolvedAdapters.length, adapters,
+      `every adapter request in the worker resolved, the tier C branch may not take a `
+      + `GPU host, got ${gpuLines.join(" | ")}`);
     console.log(`tier row: the bind answered a GPU tier, gpu ${bound.m.gpu}, the facts arrived, `
       + `the plane's pixels matched the hand values fitted to the cell, and the worker ran `
       + `one detection with ${adapters} adapter requests and ${devices} device opens`);
@@ -889,9 +909,10 @@ async function observeTier(url, chromium, folder) {
  * cell's 40 / 400 LINEAR window, so that band is display byte 255 beside
  * the absent columns' 0. A stale camera, the mutation this row exists for,
  * maps the oblique grid through the coronal camera's 5 mm rows and cannot
- * keep all three bands at once. The row then releases the sender and
- * asserts the resize refit lands at the facts box, pass 3 D4's watched
- * path.
+ * keep all three bands at once. The row then releases the sender, dirties
+ * the resize flag and schedules, and asserts the refit through the bitmap
+ * extent and the resize count the release moved, S2's lead ruling after
+ * review pass 5, beside the facts box, pass 3 D4's watched path.
  */
 async function observePlaneCamera(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
@@ -924,7 +945,8 @@ async function observePlaneCamera(url, chromium, folder) {
     assert.deepEqual(
       [facts.width, facts.height, facts.columnMm, facts.rowMm], [49, 97, 1, 1],
       "the 0-degree oblique over the coronal base is 49 by 97 at 1 mm, the odd "
-      + "sample counts over the 48 and 96 mm extents at the smallest spacing");
+      + "sample counts 48 and 96 over the 47 and 95 mm projected extents at "
+      + "the smallest spacing");
     assert.equal(facts.absent, 288,
       "the absent census is 49 + 49 + 95 + 95 = 288, rows 0 and 96 and "
       + "columns 0 and 48 outside the grid");
@@ -975,22 +997,123 @@ async function observePlaneCamera(url, chromium, folder) {
       "the first image rows' band is display byte 255 at the saturated "
       + "387 - 4r values beside the absent columns' 0, PS3.3 C.11.2.1.2");
 
+    // S2, the lead ruling after slice D review pass 5: the release only
+    // restores the sender. The held switch's facts reply already laid the
+    // canvas CSS box and recorded the sent extent, so restoring alone
+    // sends nothing and the last assertion would pass on the CSS box
+    // alone, hold.mjs measured that. The row dirties the resize flag and
+    // schedules after the restore, so the refit the page's one resize
+    // path owes actually runs, then reads the resize count and the bitmap
+    // extent, which a restore without a release cannot move.
+    const resizesBefore = (await log(page))
+      .filter((entry) => entry.dir === "out" && entry.m.kind === "resize").length;
     await page.evaluate(() => { window.volumeSendResize = window.__realVolumeSendResize; });
+    await page.evaluate((c) => {
+      viewports[c].mprResizeDirty = true;
+      volumeSchedule();
+    }, 0);
     const cellBox = await page.evaluate((c) => {
       const box = viewports[c].dom.cell.getBoundingClientRect();
       return { w: box.width, h: box.height };
     }, 0);
     const fit = Math.min(cellBox.w / facts.width, cellBox.h / facts.height);
     const want = [Math.max(1, Math.floor(facts.width * fit)), Math.max(1, Math.floor(facts.height * fit))];
-    await page.waitForFunction(([cell, w, h]) => {
-      const rect = viewports[cell].mprCanvas.getBoundingClientRect();
-      return Math.round(rect.width) === w && Math.round(rect.height) === h;
-    }, [0, want[0], want[1]], { timeout: 30000 });
+    let refit = null;
+    for (let waited = 0; waited < 60 && refit === null; waited += 1) {
+      await page.waitForTimeout(500);
+      refit = await page.evaluate(([w, h]) => {
+        const canvas = viewports[0].mprCanvas;
+        return canvas.width === w && canvas.height === h ? [canvas.width, canvas.height] : null;
+      }, want);
+    }
+    assert.ok(refit !== null,
+      "the released resize refit redraws the plane at the facts box's own bitmap "
+      + `extent, the D9 fit the resize path owns, wanted ${want[0]} by ${want[1]}`);
+    const resizesAfter = (await log(page))
+      .filter((entry) => entry.dir === "out" && entry.m.kind === "resize").length;
+    assert.ok(resizesAfter > resizesBefore,
+      `the release sent a resize message the held sender could not, ${resizesBefore} `
+      + `before the release and ${resizesAfter} after, S2`);
     assert.deepEqual((await planeBox(page, 0)).canvas, want,
       "the released resize refit lands at the facts box, the D9 fit the resize "
       + `path owns, ${want[0]} by ${want[1]}`);
     console.log("S3: the first-draw camera stood over the held coronal to oblique "
       + "switch, the three hand bands matched, and the released refit landed at the facts box");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * The oblique angle row, D2's lead ruling after slice D review pass 5:
+ * scope item 2 puts an oblique angle input among the per-cell controls,
+ * and the data-flow row "MPR cell, oblique requested" takes its two
+ * angles from it. The row enters the oblique mode over the coronal base,
+ * asserts the two .mpr-angle labels and their inputs are visible with a
+ * nonzero box, fills the horizontal angle with Playwright, and asserts
+ * the angle's own plane message and the facts reply that answers it, so
+ * labels left hidden time the fill out and go red here.
+ */
+async function observeObliqueAngles(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "coronal");
+    await waitFacts(page, 0, 45000);
+    await mode(page, 0, "oblique");
+    await waitFacts(page, 0, 45000);
+    const zeroDegree = (await state(page, 0)).facts;
+    assert.deepEqual(
+      [zeroDegree.width, zeroDegree.height, zeroDegree.columnMm, zeroDegree.rowMm],
+      [49, 97, 1, 1],
+      "the oblique row's 0-degree baseline is the S3 row's 49 by 97 at 1 mm grid");
+    const shown = await page.evaluate(() => {
+      const visible = (node) => {
+        const rect = node.getBoundingClientRect();
+        return Boolean(node.checkVisibility()) && rect.width > 0 && rect.height > 0;
+      };
+      const cell = document.querySelector('.cell[data-cell="0"]');
+      return {
+        labels: Array.from(cell.querySelectorAll(".mpr-angle")).map(visible),
+        inputs: Array.from(cell.querySelectorAll(".mpr-angle-x, .mpr-angle-y")).map(visible),
+      };
+    });
+    assert.deepEqual(shown.labels, [true, true],
+      "the two oblique angle labels are visible in the oblique mode, D2: the "
+      + "label carries the hidden attribute, so toggling the inputs alone "
+      + "leaves the angles unreachable");
+    assert.deepEqual(shown.inputs, [true, true],
+      "the two oblique angle inputs are visible in the oblique mode, D2");
+    await clearLog(page);
+    // Playwright's fill on an input[type=number] types the value and
+    // commits it, and the page's angle listener is the change event the
+    // commit fires, so the row presses Enter the way a user commits the
+    // field.
+    const angleInput = page.locator('.cell[data-cell="0"] .mpr-angle-x');
+    await angleInput.fill("30");
+    await angleInput.press("Enter");
+    let angleId = null;
+    for (let waited = 0; waited < 60 && angleId === null; waited += 1) {
+      await page.waitForTimeout(500);
+      const entries = await log(page);
+      const mine = entries.find((entry) => entry.dir === "out" && entry.m.kind === "plane"
+        && entry.m.mode === 4 && entry.m.horizontal === 30);
+      if (mine) angleId = mine.m.id;
+    }
+    assert.ok(angleId !== null,
+      "the 30 degree fill sent the oblique plane message carrying the angle, D2");
+    const answered = await page.waitForFunction((id) => window.__log.some((entry) => entry.dir === "in"
+      && entry.m.kind === "facts" && entry.m.ok === true && entry.m.id === id),
+    angleId, { timeout: 30000 });
+    assert.ok(answered, "the angle's plane request was answered by a facts reply, D2");
+    const rotated = (await state(page, 0)).facts;
+    assert.ok(rotated.width !== zeroDegree.width || rotated.height !== zeroDegree.height,
+      `the 30 degree oblique drew a new plane, its facts grid ${rotated.width} by `
+      + `${rotated.height} left the 0-degree 49 by 97, D2`);
+    console.log("D2: the oblique angle labels and inputs are visible, the 30 degree "
+      + "fill sent its plane message and the worker answered a new plane's facts");
     await page.close();
   } finally {
     await browser.close();
@@ -1080,7 +1203,8 @@ async function main() {
     console.log("D1, D2, D3, D4, D5, D6, D7 and the S1 drain rows: all asserted");
     await observeTier(server.url, chromium, folder);
     await observePlaneCamera(server.url, chromium, folder);
-
+    await observeObliqueAngles(server.url, chromium, folder);
+    console.log("the angle row: all asserted");
     ensureVolumeTrapProbe();
     const armed = await startViewer(binary, { OCELLI_TEST_ARMING: "1" });
     console.log(`armed viewer ${armed.url} pid ${armed.pid}`);

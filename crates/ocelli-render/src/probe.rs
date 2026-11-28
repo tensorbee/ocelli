@@ -729,8 +729,9 @@ async fn enumerate(
 /// session's device in place of the resolved candidate, and the refusal by
 /// its own name when it may not, the lead ruling after slice D review pass
 /// 3: the tier was decided on the candidate's facts, and the fresh adapter
-/// replaces it only when it is the same adapter by facts, so the tier
-/// never changes silently, D-07.
+/// replaces it only when it matches the candidate on every fact and
+/// hardware limit the comparison records, so the tier never changes
+/// silently, D-07.
 ///
 /// What is compared, S2's lead ruling after review pass 4: the whole
 /// [`AdapterFacts`], which is backend, device type, name, driver, driver
@@ -738,9 +739,11 @@ async fn enumerate(
 /// and `max_buffer_size`, and also the adapter's full limits and full
 /// feature set. On browser WebGPU wgpu 30.0.1 reports vendor and device as
 /// 0 and fills name and device type from `GPUAdapterInfo.description` and
-/// `isFallbackAdapter` alone, so two adapters whose description is empty
-/// and whose two recorded limits agree are equal by facts, and the full
-/// limits and features are what still separates them.
+/// `isFallbackAdapter` alone, so the comparison covers the full limits and
+/// features beside the facts. The match compares what wgpu reports on this
+/// browser and nothing else: two adapters equal on all three agree and one
+/// of them is opened, so the match does not establish identity and does
+/// not re-run the fill-rate evidence the resolution recorded.
 ///
 /// Pure so the host suite owns the decision, see
 /// `tests::a_fresh_adapter_matching_the_candidate_opens_and_a_different_one_refuses`

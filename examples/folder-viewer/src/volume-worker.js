@@ -206,7 +206,10 @@ const KIND_RELEASED = 7;
  * worker's own refusal, the window message's file window index, and code
  * 45 the bind's device-open refusal, D2: both now stand in the module's
  * table too, review pass 3 S3, so the two vocabularies cannot collide and
- * neither refusal can answer 0. */
+ * neither refusal can answer 0. Codes 46 to 48 are the resize's own
+ * refusals, S1's review pass 5 ruling: the canvas table's oversize
+ * surface, a refused device scale and the tier C extent failure each name
+ * their own cause, distinct from the bind's device-open. */
 const REFUSAL_NAMES = new Map([
   [2, "not-staged"],
   [3, "parse"],
@@ -251,6 +254,9 @@ const REFUSAL_NAMES = new Map([
   [43, "stack-positions"],
   [44, "file-window-index"],
   [45, "device-open"],
+  [46, "oversize-surface"],
+  [47, "device-scale"],
+  [48, "tier-c-extent"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -926,13 +932,15 @@ async function runResize(request) {
     request.viewport, cells.get(request.viewport).canvas,
     request.width, request.height, request.dpr,
   ).catch((error) => {
-    // D1, review pass 4: the canvas exports reject with the refusal's own
-    // name string, which the caller maps, and a rejection the vocabulary
-    // does not name, the canvas table's own text and the surface
-    // reconfigure's wgpu text among it, is the fixed device-open refusal
-    // with its own code, the bind's own rule one message later. Raw
-    // exception text is never echoed and code 0 is never a resize reply's
-    // code.
+    // D1, review pass 4, and S1, review pass 5: the canvas exports reject
+    // with the refusal's own name string, which the caller maps, and a
+    // rejection the vocabulary does not name, the canvas table's own text
+    // and the surface reconfigure's wgpu text among it, is still the fixed
+    // device-open refusal with its own code, the bind's own rule one
+    // message later. The resize's own refusals, the oversize surface, the
+    // refused device scale and the tier C extent failure, reject with
+    // their own names and codes and cross unchanged. Raw exception text is
+    // never echoed and code 0 is never a resize reply's code.
     if (typeof error === "string") {
       throw named(refusalCodeOf(error) !== 0 ? error : "device-open",
         "the canvas resize refused");

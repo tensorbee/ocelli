@@ -760,6 +760,26 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(JSON.stringify(refused)).not.toContain("outdated");
   });
 
+  it("keeps a resize rejection the vocabulary names with its own code", async () => {
+    // S1, review pass 5: the resize's canvas-table rejection answers the
+    // oversize surface's own name and code, not the bind's device-open,
+    // and a named rejection crosses to the reply unchanged, the same
+    // pass-through the bind's named refusals take.
+    const fixture = makeGlue({
+      resizeVolumeCanvas: async (viewport: number) => {
+        if (viewport === 2) throw "oversize-surface";
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, { kind: "resize", id: 63, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+    const refused = await waitReply(63, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.name).toBe("oversize-surface");
+    expect(refused.code).toBe(46);
+    expect(refused.name).not.toBe("device-open");
+  });
+
   it("refuses a probe message's unknown own key the F-230 way", async () => {
     // S5's W1 row: the probe kind's allowlist is its own test, so adding
     // an own key to the probe allowlist goes red here and not only on
@@ -868,6 +888,12 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     // N2, review pass 4: 45 is pinned beside the Rust table's own pin, so
     // a renumber on either side goes red here.
     expect(names.get(45)).toBe("device-open");
+    // S1, review pass 5: the resize's own refusals stand in the same
+    // table, each with its own nonzero code, distinct from the bind's
+    // device-open.
+    expect(names.get(46)).toBe("oversize-surface");
+    expect(names.get(47)).toBe("device-scale");
+    expect(names.get(48)).toBe("tier-c-extent");
   });
 
   it("answers a wasm trap with the numeric code and poisons the worker", async () => {

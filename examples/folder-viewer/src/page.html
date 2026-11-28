@@ -16051,6 +16051,14 @@ function syncVolumeBar(vp) {
   const mode = vp.mprMode || "stack";
   if (dom.mprSelect.value !== mode) dom.mprSelect.value = mode;
   const oblique = vp.mprMode === "oblique";
+  // D2, review pass 5: the label carries the hidden attribute the input
+  // sits in, so an oblique cell shows the whole label and a non-oblique
+  // cell hides it. Toggling the inputs alone left the labels hidden and
+  // the angle inputs unreachable, checkVisibility false and a zero box.
+  const angleXLabel = dom.mprAngleX.closest("label");
+  const angleYLabel = dom.mprAngleY.closest("label");
+  if (angleXLabel && angleXLabel.hidden !== !oblique) angleXLabel.hidden = !oblique;
+  if (angleYLabel && angleYLabel.hidden !== !oblique) angleYLabel.hidden = !oblique;
   if (dom.mprAngleX.hidden !== !oblique) dom.mprAngleX.hidden = !oblique;
   if (dom.mprAngleY.hidden !== !oblique) dom.mprAngleY.hidden = !oblique;
   if (dom.mprAngleX.value !== String(vp.mprHorizontal)) dom.mprAngleX.value = String(vp.mprHorizontal);
