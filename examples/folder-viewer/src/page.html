@@ -10081,7 +10081,14 @@ function sculptMove(event) {
     if (!image) return;
     back.push({ x: image.x, y: image.y });
   }
-  note.points = back;
+  // The lead ruling after review pass 2, S5. The sculptor keeps the
+  // contour inside the image: every pushed point is clamped to the image
+  // extent in the library, so the area label measures only image, and a
+  // contour drawn wholly inside the picture never gains a point outside
+  // it.
+  const clamped = coreModule.clampToImageExtent(back, vp.imageWidth, vp.imageHeight);
+  if (!clamped) return;
+  note.points = clamped;
   sculpt.moved = true;
   markStudyChanged(sculpt.key);
   const node = vp.dom.ink.querySelector('[data-id="' + note.id + '"]');
@@ -11893,11 +11900,14 @@ async function saveMarks() {
     status.textContent = "There are no marks or key images to save.";
     return;
   }
-  const generation = currentGeneration;
   const module = await loadMarksModule();
-  if (generation !== currentGeneration) return;
-  // Take one synchronous snapshot after loading, so edits made while the
-  // import was pending are included and another folder is never changed.
+  // Take one synchronous snapshot. The folder open awaits the same marks
+  // module before any image displays, so by the time a mark exists the
+  // import has settled and this snapshot is synchronous with the click:
+  // no edit can land between the press and the write, and the generation
+  // guard the pending-saves observation watched had no window left. The
+  // lead ruling after review pass 2 retired that observation for this
+  // reason and the guard with it.
   const entries = [];
   const saving = [];
   for (const image of allImages()) {

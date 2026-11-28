@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  clampToImageExtent,
   dropBelowSpacing,
   eraseNearest,
   markNearGeometry,
@@ -1499,5 +1500,37 @@ describe("sculptor push, F-284 slice A2b", () => {
       sculptApplySelections(externalRing, [selection, selection.slice()], true, 0, 0, 10),
     ).toBeNull();
     expect(externalRing).toEqual(untouched);
+  });
+
+  it("clamps points to the image extent, columns 0 to the column count and rows 0 to the row count", () => {
+    // The lead ruling after review pass 2, S5: the sculptor keeps the
+    // contour inside the image, every pushed point clamped to the image
+    // extent, so the area label measures only image. The extent is the
+    // Columns (0028,0011) and Rows (0028,0010) of PS3.3 C.7.6.3, the
+    // image pixel space the Pixel Spacing maps, the same 0 to Columns
+    // keep the page's drags ride, PS3.3 Table C.18.6-1. Hand values: a
+    // point at column 130 on a 128 column image clamps to 128, a point at
+    // row 100 on a 96 row image clamps to 96, and a point inside stands.
+    const clamped = clampToImageExtent(
+      [
+        { x: 5, y: 5 },
+        { x: 130, y: 7 },
+        { x: 9, y: 100 },
+        { x: 0, y: 0 },
+        { x: 128, y: 96 },
+      ],
+      128,
+      96,
+    );
+    expect(clamped).toEqual([
+      { x: 5, y: 5 },
+      { x: 128, y: 7 },
+      { x: 9, y: 96 },
+      { x: 0, y: 0 },
+      { x: 128, y: 96 },
+    ]);
+    expect(clampToImageExtent([{ x: -3, y: 50 }], 128, 96)).toEqual([{ x: 0, y: 50 }]);
+    expect(clampToImageExtent([{ x: Number.NaN, y: 50 }], 128, 96)).toBeNull();
+    expect(clampToImageExtent([{ x: 5, y: 5 }], Number.POSITIVE_INFINITY, 96)).toBeNull();
   });
 });

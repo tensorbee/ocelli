@@ -156,8 +156,8 @@ export function markToRecordGroup(mark: Mark): ContentItem | null;
 export function marksToRecord(marks: readonly Mark[], img?: MarkImage): ContentItem | null;
 /** The single-mark form of `marksToRecord`. */
 export function markToRecord(mark: Mark, img?: MarkImage): ContentItem | null;
-/** The mark one record group carries, read from the private items, or the reason it is refused. */
-export function recordGroupToMark(group: ContentItem | null): { mark: Mark } | { reason: string };
+/** The mark one record group carries, read from the private items, or the reason it is refused. `tracking` rides only when the group names a TRACKING_UID, F-284 review pass 2 N1, so it is optional here where the `Mark` shape itself requires it. */
+export function recordGroupToMark(group: ContentItem | null): { mark: Omit<Mark, "tracking"> & { tracking?: string } } | { reason: string };
 /** The tracking UID one record group carries, or "" when it names none. */
 export function groupTrackingUid(group: ContentItem | null): string;
 /** The tracking UIDs a rebuild must rebuild and may carry over, matched between the record trees. */

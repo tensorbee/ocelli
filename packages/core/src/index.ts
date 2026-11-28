@@ -237,6 +237,7 @@ export {
 export { cropDrag, cropPlanes } from "./crop.js";
 
 export {
+  clampToImageExtent,
   eraseNearest,
   markNearGeometry,
   mipIndex,

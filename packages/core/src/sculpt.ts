@@ -927,6 +927,44 @@ export function dropBelowSpacing(
 }
 
 /**
+ * Clamps every point to the image extent, columns 0 to the column count
+ * and rows 0 to the row count, the lead ruling after review pass 2, S5:
+ * the sculptor keeps the contour inside the image, so the area label
+ * measures only image. The extent is Columns (0028,0011) and Rows
+ * (0028,0010), PS3.3 C.7.6.3, the same 0 to Columns keep the page's drags
+ * ride, PS3.3 Table C.18.6-1. The points are caller numbers, the image
+ * pixel coordinates the page maps the pushed ring back to, so nothing
+ * converts here. A contour whose every point is inside stands unchanged.
+ * Non-finite input, a non-finite extent and a negative extent refuse with
+ * null. The caller list is not written.
+ */
+export function clampToImageExtent(
+  points: readonly { x: number; y: number }[],
+  columns: number,
+  rows: number,
+): readonly { x: number; y: number }[] | null {
+  if (
+    !Number.isFinite(columns) ||
+    !Number.isFinite(rows) ||
+    columns < 0 ||
+    rows < 0
+  ) {
+    return null;
+  }
+  const clamped: { x: number; y: number }[] = [];
+  for (const point of points) {
+    if (point === undefined || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+      return null;
+    }
+    clamped.push({
+      x: Math.min(Math.max(point.x, 0), columns),
+      y: Math.min(Math.max(point.y, 0), rows),
+    });
+  }
+  return clamped;
+}
+
+/**
  * The sculptor push, F-284 Scope 2. The points are the mark's closed
  * ring in client CSS px, x and y the cursor circle's client centre and
  * radius its client radius, and minSpacing the caller's spacing floor,

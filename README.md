@@ -722,7 +722,14 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    one undo step, and Undo brings it back. The sculptor pushes a freehand
    or spline mark to the edge of the cursor circle, the circle sized from
    the view and the distance to the contour, and the mark is measured
-   again. The eraser, the sculptor, Undo and Redo need the built
+   again. A sculpt drag that starts with no freehand or spline mark within
+   the cursor circle does nothing, a deliberate difference from
+   cornerstone3D 5.8.2, whose sculptor takes the nearest freehand mark at
+   any distance, so a stray drag across empty image would reshape a
+   distant contour, the quietly wrong edit this project avoids. Every
+   pushed point is clamped to the image extent, so a push cannot move a
+   contour outside the picture and the label measures only image. The
+   eraser, the sculptor, Undo and Redo need the built
    <code>packages/core/dist</code> like the region window, and say so when
    it is missing. Undo and Redo sit on buttons beside Save marks and ride
    Ctrl+Z and Ctrl+Shift+Z, Cmd+Z and Cmd+Shift+Z on a Mac, walking the
