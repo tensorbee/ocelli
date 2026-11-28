@@ -97,8 +97,9 @@ decode worker is `GET /decode-worker.js` and its render worker is
 the two leaf modules load lazily under `/lib/`: the render module from
 `/lib/ocelli-wasm/` and the decode module from `/lib/ocelli-wasm-decode/`, so
 a page that never displays a fetched instance never fetches the decode module.
-A listed file that is not on disk answers `X-Ocelli-Error: wasm` with the
-build command that provides it.
+A module build that is not on disk answers `X-Ocelli-Error: wasm` with the
+build command that provides it, and a listed library file that is not on
+disk answers `X-Ocelli-Error: library`.
 
 F-265 adds the viewer's `POST /waveform` route beside `POST /preview`. It
 takes a raw Part 10 body or an `X-Ocelli-File` id, never both, reads the

@@ -191,11 +191,14 @@ worker transfer, and the view exists only for that copy.
 ticketed sink's commit. The validated target fields travel beside the
 handoff, so the sink picks the export exactly as it does for `writeFrame`.
 F-202's decode worker reuses the same copy-out for the remote route: it
-copies the decoded samples and the 76-byte facts record out of the decode
-module's linear memory with `exportDecodedFrame` and transfers each fresh
-buffer to the render worker over the page-created `MessageChannel`, so a
-frame crosses workers as an owned buffer and the record travels as a plain
-object beside it, and nothing is posted back to the page.
+copies the decoded samples, the 76-byte facts record and, when the frame
+carries one, the frame's mask out of the decode module's linear memory with
+`exportDecodedFrame`, parses the record in the decode worker and never
+transfers it, and transfers the samples and the mask to the render worker
+over the page-created `MessageChannel`, so a frame crosses workers as an
+owned buffer and the record travels as a plain object beside it. The facts
+message is posted to the page as well as to the port, and no `ArrayBuffer`
+travels from either worker back to the page.
 `commit_cached_frame` takes a target carrying `stackIndex`, `stackEpoch` and
 `content`, `commit_selected_frame` takes the two stack keys without
 `content`, and `commit_frame` takes the generation otherwise. A stale index

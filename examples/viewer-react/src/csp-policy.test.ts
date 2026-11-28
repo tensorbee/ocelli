@@ -390,7 +390,7 @@ describe("the probe's decode-in-worker case", () => {
     ).toBe(true);
     expect(
       decodeWorker.includes("securitypolicyviolation"),
-      "F-202's AC10. The worker carries the violation collector, so silence under the policy is evidence and not an unread channel.",
+      "F-202's AC10. The worker carries the violation collector, so a securitypolicyviolation the policy does fire is reported and not dropped. A refused wasm compile fires no securitypolicyviolation in the worker, so the case's ok assertion is what catches the refusal.",
     ).toBe(true);
   });
 

@@ -207,8 +207,11 @@ A new intent or a cancel releases the staged body only. The fetch path itself
 still runs no decode or render. F-202's Display then draws the staged body in
 the active cell through the browser decode and render workers: the page takes
 the body once, transfers it to the decode worker, and `stage_body` there runs
-the bounded parse once and keeps the parsed attributes, so a re-display of
-the same instance needs a genuine refetch and the panel says so. The worker
+the bounded parse once and keeps the parsed attributes, so the body is taken
+once and Display is disabled until a genuine refetch of the remembered
+triple. Show local returns the panel to its idle line, "The DICOMweb panel
+is idle.", and a worker trap writes the refetch trap sentence, "The remote
+workers failed. Fetch the instance and display it again." The worker
 route refuses the body with named codes, the expected triple mismatch before
 decode and the transfer syntax and the declared window shape before any
 window is resolved, and a refused body draws nothing new.

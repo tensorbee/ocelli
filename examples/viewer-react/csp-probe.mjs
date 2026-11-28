@@ -52,6 +52,17 @@
  * Run:
  *
  *     node examples/viewer-react/csp-probe.mjs
+ *
+ * AC10 run records. The AC10 row names "the story evidence" for the
+ * recorded runs, which is not a file this slice's write set carries, so the
+ * runs are recorded here instead:
+ *
+ *     2026-11-28, development host (macOS, Apple Silicon, the probe's
+ *     pinned Chromium 151.0.7922.34), node examples/viewer-react/csp-probe.mjs:
+ *     csp-probe, 15 passed, 0 failed, 0 not run. decode-in-worker: samples 4
+ *     (one f32 modality sample), parse_count 1, page without
+ *     'wasm-unsafe-eval', worker and module with it, 9 requests, no render
+ *     module, no violation.
  */
 
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -1200,6 +1211,11 @@ try {
           result.samples,
           4,
           `the decode of the 1 by 1 monochrome instance draws 4 sample bytes, one f32 modality sample: ${JSON.stringify(result)}`,
+        );
+        assert.equal(
+          result.drawnByteLength,
+          4,
+          `the drawn frame's exported buffer holds the one f32 sample, 4 bytes: ${JSON.stringify(result)}`,
         );
         assert.equal(
           result.parseCount,

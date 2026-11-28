@@ -262,14 +262,14 @@ const config = tseslint.config(
     // `no-undef` live for the workers: a typo in one of these names is red.
     // Naming them is harmless to the TypeScript files, whose `no-undef` the
     // typescript-eslint recommended overrides already disable. The decode
-    // worker and the render worker exist and join here; the decode probe
-    // script is a later slice's file and joins the same lists when it
-    // exists. The two-file allowance list below is unchanged, and no third
+    // worker, the render worker and the decode probe script exist and join
+    // here. The two-file allowance list below is unchanged, and no third
     // allowance is granted.
     files: [
       "**/*.{ts,tsx}",
       "examples/folder-viewer/src/decode-worker.js",
       "examples/folder-viewer/src/render-worker.js",
+      "examples/viewer-react/probe-decode-worker.mjs",
     ],
     languageOptions: {
       parserOptions: {
@@ -280,6 +280,7 @@ const config = tseslint.config(
             "examples/viewer-react/vite.config.ts",
             "examples/folder-viewer/src/decode-worker.js",
             "examples/folder-viewer/src/render-worker.js",
+            "examples/viewer-react/probe-decode-worker.mjs",
           ],
         },
         tsconfigRootDir: import.meta.dirname,

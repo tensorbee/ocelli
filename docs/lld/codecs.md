@@ -1140,7 +1140,8 @@ The browser's decode route reaches the registry from the folder viewer's
 decode worker. F-202's `StagedDecode` in `crates/ocelli-wasm/src/remote.rs`,
 compiled into the decode module by the `decode-worker` feature, stages the
 transferred body, runs the bounded parse once at stage time and decodes each
-requested frame through the same registry the native preview uses, so a
+requested frame through a registry built from the same six registrations the
+native preview builds, so a
 transfer syntax the decode module's graph does not carry is refused with the
 route's own `unsupported-syntax` code.
 

@@ -37,7 +37,7 @@ const IMPLEMENTATION = "2.25.249099";
 const TRANSFER_SYNTAX = "1.2.840.10008.1.2.1";
 
 const violations = [];
-globalThis.addEventListener("securitypolicyviolation", (event) => {
+self.addEventListener("securitypolicyviolation", (event) => {
   violations.push(`${event.effectiveDirective} ${event.blockedURI}`);
 });
 
@@ -147,7 +147,7 @@ function buildBody(file) {
 }
 
 function fail(code, detail) {
-  globalThis.postMessage({ ok: false, code, detail, violations });
+  postMessage({ ok: false, code, detail, violations });
 }
 
 try {
@@ -183,10 +183,12 @@ try {
       const factsPtr = glue.facts_ptr();
       const record = bulk.exportDecodedFrame(instance, factsPtr, 76);
       // exportDecodedFrame returns a fresh ArrayBuffer, so the view is over
-      // it directly. Offset 68, little endian, PS3.5's byte order on wasm32.
+      // it directly. Offset 68 is the route's own 76-byte record layout,
+      // read little endian, the byte order the WebAssembly specification
+      // fixes for wasm32.
       const parseCount = new DataView(record).getUint32(68, true);
       glue.release_body();
-      globalThis.postMessage({
+      postMessage({
         ok: true,
         samples,
         drawnByteLength: drawn.byteLength,
