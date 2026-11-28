@@ -1368,3 +1368,8 @@ geometry disagree the drawn geometry wins.
 ## Lead ruling after slice B review pass 7
 
 - **D1.** `onPointerDown` refuses every press while a sculpt is held, near its top, so no second pointer starts a pan, zoom, window or any other drag under the held sculpt, whatever its button or modifier. A hold row presses a second pointer on the sculpt's own cell with Ctrl held and with button 2 and asserts that no drag starts, the view is unchanged and no point leaves the image.
+
+## Lead ruling after slice B review pass 8
+
+- **D1.** `beginGrip` refuses while a sculpt is held, before it stops propagation, and `sculptBegin` refuses while a grip, a move or a drag is held, so no two edits of a mark run at once. A hold row touches a handle of the selected ring during a held sculpt and asserts that no grip starts, the ring's points are only the sculpt's, and the drag commits one history entry.
+- **S1.** Each second pointer in the hold rows moves after its press, and the held sculpt then drives toward the picture's edge before the view and the ring are read, so the view and bounds assertions go red on their own when the guard is removed.
