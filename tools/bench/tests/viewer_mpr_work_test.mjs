@@ -93,7 +93,11 @@ test("the workload refuses a series the residency budget cannot hold before any 
 test("withRun creates the workload inside its try", () => {
   // D2: the series is created inside withRun's outer try, so a failure
   // while it is written sits inside the acquisition order the comment
-  // states, never outside every try.
+  // states, never outside every try. This row checks the order by reading
+  // the source, not by running the failure path: ESM imports cannot be
+  // stubbed, so withRun's acquisitions cannot be injected here, and the
+  // order is proven by reading the source and by the runners' self tests.
+  // Moving the call back before the try goes red here.
   const source = readFileSync(new URL("../src/viewer_mpr_work.mjs", import.meta.url), "utf8");
   const start = source.indexOf("async function withRun");
   const tryAt = source.indexOf("try {", start);
@@ -106,7 +110,9 @@ test("withRun creates the workload inside its try", () => {
 
 test("ensureMprWorkload removes its partial directory when a write fails part way", async () => {
   // D2: a write that fails after four files, a full disk being the likely
-  // case on this host, must leave no ocelli-mpr-* directory behind.
+  // case on this host, must leave no ocelli-mpr-* directory behind. The row
+  // removes what it made in a finally, so a failing assertion on this red
+  // path never leaks the directory the helper is being proven to remove.
   const made = [];
   const recordingMkdtemp = async (prefix) => {
     const dir = await mkdtemp(prefix);
@@ -119,14 +125,18 @@ test("ensureMprWorkload removes its partial directory when a write fails part wa
     if (writes === 5) throw new Error("injected write failure");
     return writeFile(path, data);
   };
-  await assert.rejects(
-    () => ensureMprWorkload({ mkdtemp: recordingMkdtemp, writeFile: failingWrite }),
-    /injected write failure/,
-  );
-  assert.equal(writes, 5, "the injected failure fired after four written files");
-  assert.equal(made.length, 1, "exactly one directory was created");
-  await assert.rejects(readdir(made[0]), { code: "ENOENT" },
-    "the partial directory is removed");
+  try {
+    await assert.rejects(
+      () => ensureMprWorkload({ mkdtemp: recordingMkdtemp, writeFile: failingWrite }),
+      /injected write failure/,
+    );
+    assert.equal(writes, 5, "the injected failure fired after four written files");
+    assert.equal(made.length, 1, "exactly one directory was created");
+    await assert.rejects(readdir(made[0]), { code: "ENOENT" },
+      "the partial directory is removed");
+  } finally {
+    if (made.length > 0) await rm(made[0], { recursive: true, force: true });
+  }
 });
 
 test("ensureMprWorkload refuses an over-budget series before any directory or file exists", async () => {
@@ -151,6 +161,29 @@ test("ensureMprWorkload refuses an over-budget series before any directory or fi
   );
   assert.equal(made.length, 0, "no directory is created");
   assert.equal(written.length, 0, "no file is written");
+});
+
+test("volumeBytes reports the bytes the written series has, not the size checked", async () => {
+  // N2: the injected size exists for the budget refusal alone, and only a
+  // test passes one. The descriptor's volumeBytes must claim what the 128
+  // written slices are, so a caller cannot read a size the series does not
+  // have. The makers are recorded, never real, so nothing is written.
+  const recordingMkdtemp = async (prefix) => `${prefix}recording`;
+  const written = [];
+  const recordingWrite = async (path) => { written.push(path); };
+  // One slice's bytes: under the budget, so the refusal never fires, and
+  // not the size the 128 written slices have.
+  const checkedBytes = MPR_EDGE * MPR_EDGE * 2;
+  const workload = await ensureMprWorkload({
+    bytes: checkedBytes,
+    mkdtemp: recordingMkdtemp,
+    writeFile: recordingWrite,
+  });
+  assert.equal(written.length, MPR_COUNT,
+    "the recorded writer saw the full series");
+  assert.equal(workload.volumeBytes, MPR_VOLUME_BYTES);
+  assert.notEqual(workload.volumeBytes, checkedBytes,
+    "the checked size is not reported as the series' size");
 });
 
 test("geometricCtPart10 refuses a slice without its index or without its pixel block", () => {
@@ -375,32 +408,81 @@ test("firstPlaneFailureOf names a stale discard with its count", () => {
 test("stepFailureOf names the stale reply inside a window that never closed", () => {
   // A stale discard never closes the window: the matching consumed reply
   // never arrives, so the step ends with the window open and no sample
-  // classified. Its stale reply is counted where unmatchedPosts is counted.
+  // classified. The wait ends on that stale reply, the event takeStep hands
+  // to the builder, and the reason names it, not the missing consumed reply
+  // every early end shares. Its stale reply is counted where unmatchedPosts
+  // is counted.
   const events = [
     { at: 10, dir: "out", kind: "plane", id: 5 },
     { at: 20, dir: "in", kind: "consumed", id: 5, ok: true, consumed: false },
   ];
-  const failure = stepFailureOf(events, 0);
+  const failure = stepFailureOf(events, 0, events[1]);
+  assert.equal(failure.reason, "the step wait ended on a stale reply");
   assert.equal(failure.counts.stale, 1);
   assert.equal(failure.counts.refusals, 0);
   assert.equal(failure.counts.unmatchedPosts, 1);
-  assert.match(failure.message, /^the step's sample is invalid:/);
-  assert.match(failure.message, /0 refusals and 1 stale replies/);
+  assert.equal(failure.message,
+    "the step's sample is invalid: the step wait ended on a stale reply"
+    + ", 0 refusals and 1 stale replies");
 });
 
 test("stepFailureOf names a refusal whose id is not the post's", () => {
   // A status with another id is not this post's refusal: it cannot close
-  // the window, and it is counted inside the window that never closed.
+  // the window, and it is counted inside the window that never closed. The
+  // wait ends on that status, so the reason names the refusal, wherever the
+  // status falls against the windows.
   const events = [
     { at: 10, dir: "out", kind: "plane", id: 5 },
     { at: 20, dir: "in", kind: "status", id: 6, ok: false },
   ];
-  const failure = stepFailureOf(events, 0);
+  const failure = stepFailureOf(events, 0, events[1]);
+  assert.equal(failure.reason, "the step wait ended on a refusal status");
   assert.equal(failure.counts.refusals, 1);
   assert.equal(failure.counts.stale, 0);
   assert.equal(failure.counts.unmatchedPosts, 1);
-  assert.match(failure.message, /^the step's sample is invalid:/);
-  assert.match(failure.message, /1 refusals and 0 stale replies/);
+  assert.equal(failure.message,
+    "the step's sample is invalid: the step wait ended on a refusal status"
+    + ", 1 refusals and 0 stale replies");
+});
+
+test("stepFailureOf names a refusal after a completed step", () => {
+  // The wait checks a refusal before it looks for the matching consumed
+  // reply, so a refusal that lands after the step's own reply ends the wait
+  // even though the step completed. The reason still names that refusal,
+  // and the classifier counts it, here outside every window because the
+  // matching reply closed the step's own window first.
+  const events = [
+    { at: 10, dir: "out", kind: "plane", id: 5 },
+    { at: 20, dir: "in", kind: "consumed", id: 5, ok: true, consumed: true },
+    { at: 30, dir: "in", kind: "status", id: 9, ok: false },
+  ];
+  const failure = stepFailureOf(events, 0, events[2]);
+  assert.equal(failure.reason, "the step wait ended on a refusal status");
+  assert.equal(failure.counts.refusals, 1);
+  assert.equal(failure.counts.stale, 0);
+  assert.equal(failure.counts.unmatchedPosts, 0);
+  assert.equal(failure.message,
+    "the step's sample is invalid: the step wait ended on a refusal status"
+    + ", 1 refusals and 0 stale replies");
+});
+
+test("stepFailureOf names a stale reply before the plane post", () => {
+  // A stale reply can land before this step's post, a previous step's late
+  // reply the page discards just after the baseline. The wait ends on it,
+  // so the classifier must count it outside any window, as it already
+  // counts a refusal there, and the reason must name it. Without the count
+  // the message reports 0 stale replies for the exact event that ended the
+  // wait.
+  const events = [
+    { at: 20, dir: "in", kind: "consumed", id: 4, ok: true, consumed: false },
+  ];
+  const failure = stepFailureOf(events, 0, events[0]);
+  assert.equal(failure.reason, "the step wait ended on a stale reply");
+  assert.equal(failure.counts.stale, 1);
+  assert.equal(failure.counts.refusals, 0);
+  assert.equal(failure.message,
+    "the step's sample is invalid: the step wait ended on a stale reply"
+    + ", 0 refusals and 1 stale replies");
 });
 
 test("figureFromSamples takes the median only over a full valid set", () => {

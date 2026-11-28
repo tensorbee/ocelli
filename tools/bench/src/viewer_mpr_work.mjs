@@ -195,7 +195,9 @@ export function refuseOverResidencyBudget(bytes) {
  * inside the runner and no corpus data lands in git. The size, the directory
  * maker and the writer are injectable so the unit rows can drive the budget
  * refusal and a failing write without touching the real temporary
- * directory: the defaults are the real ones.
+ * directory: the defaults are the real ones. The injected size is only the
+ * one checked against the budget, and the descriptor's `volumeBytes` always
+ * reports the bytes the written series has.
  */
 export async function ensureMprWorkload(options = {}) {
   const bytes = options.bytes ?? MPR_VOLUME_BYTES;
@@ -226,7 +228,10 @@ export async function ensureMprWorkload(options = {}) {
     count: MPR_COUNT,
     rows: MPR_EDGE,
     columns: MPR_EDGE,
-    volumeBytes: bytes,
+    // The bytes the written series has, not the injected size the budget
+    // refusal checked: a caller passing a different size must not read a
+    // claim the 128 written slices do not carry.
+    volumeBytes: MPR_VOLUME_BYTES,
   };
 }
 
@@ -343,14 +348,12 @@ export async function takeStep(page) {
   // the outcome is unwrapped before its fields are read.
   const outcome = await (await page.waitForFunction((start) => {
     const fresh = (window.__mprEvents || []).slice(start);
-    if (fresh.some((event) => event.dir === "in"
-      && event.kind === "status" && event.ok === false)) {
-      return { refused: true };
-    }
-    if (fresh.some((event) => event.dir === "in"
-      && event.kind === "consumed" && event.ok === true && event.consumed === false)) {
-      return { stale: true };
-    }
+    const refusal = fresh.find((event) => event.dir === "in"
+      && event.kind === "status" && event.ok === false);
+    if (refusal) return { ended: refusal };
+    const stale = fresh.find((event) => event.dir === "in"
+      && event.kind === "consumed" && event.ok === true && event.consumed === false);
+    if (stale) return { ended: stale };
     const post = fresh.find((event) => event.dir === "out" && event.kind === "plane");
     if (!post) return false;
     const consumed = fresh.find((event) => event.dir === "in"
@@ -361,10 +364,10 @@ export async function takeStep(page) {
   if (outcome.start !== undefined) {
     return { start: outcome.start, end: outcome.end, ms: outcome.end - outcome.start };
   }
-  // A refusal or a stale discard ends the step at once, and the pure
-  // builder names the cause and its counts instead of the wait running
-  // out against a silent page.
-  throw new Error(stepFailureOf(await readEvents(page), baseline).message);
+  // A refusal or a stale discard ends the step at once, and the pure builder
+  // names the event that ended the wait and its counts instead of the wait
+  // running out against a silent page.
+  throw new Error(stepFailureOf(await readEvents(page), baseline, outcome.ended).message);
 }
 
 /**
@@ -429,8 +432,10 @@ export function firstPlaneSampleOf(events) {
  * The step subject's samples from one page's recorded events after
  * `baseline`. Each `plane` post opens one window, closed by the consumed
  * facts reply that matches its id. A refusal status or a stale reply inside
- * a window invalidates that window's sample. A second post while one waits,
- * or a post that never met its reply, is counted and produces no sample.
+ * a window invalidates that window's sample, and a refusal or a stale reply
+ * outside any window is counted too, so every event the wait ends on is
+ * counted wherever it falls. A second post while one waits, or a post
+ * that never met its reply, is counted and produces no sample.
  */
 export function stepSamplesOf(events, baseline) {
   const fresh = events.slice(baseline);
@@ -465,6 +470,13 @@ export function stepSamplesOf(events, baseline) {
         windowEvents = [];
       } else if (event.dir === "in" && event.kind === "status" && event.ok === false) {
         counts.refusals += 1;
+      } else if (event.dir === "in" && event.kind === "consumed"
+        && event.ok === true && event.consumed === false) {
+        // The wait ends on a stale reply wherever it falls, so one outside
+        // any window is counted here, beside the refusal this branch
+        // already counted, and the failure message never reports 0 stale
+        // replies for the event that ended the wait.
+        counts.stale += 1;
       }
       continue;
     }
@@ -512,14 +524,23 @@ export function firstPlaneFailureOf(events) {
 
 /**
  * The step's early-end message, built from the recorded events after
- * `baseline` alone, in the same shape as the first plane's. A window that
- * never closed contributes its refusals and stale replies to the counts, and
- * a refusal whose id is not the post's is one of them.
+ * `baseline` alone, in the same shape as the first plane's. `ended` is the
+ * event the wait ended on, a refusal status or a stale reply, and the reason
+ * names it: the classifier counts that event wherever it falls against the
+ * windows. The fallback reason is kept only for a wait that ended on no
+ * event.
  */
-export function stepFailureOf(events, baseline) {
+export function stepFailureOf(events, baseline, ended = null) {
   const audited = stepSamplesOf(events, baseline);
-  const invalid = audited.samples.find((sample) => !sample.valid);
-  const reason = invalid ? invalid.reason : "no step sample was classified";
+  let reason = null;
+  if (ended !== null) {
+    reason = ended.kind === "status"
+      ? "the step wait ended on a refusal status"
+      : "the step wait ended on a stale reply";
+  } else {
+    const invalid = audited.samples.find((sample) => !sample.valid);
+    reason = invalid ? invalid.reason : "no step sample was classified";
+  }
   return {
     reason,
     counts: audited.counts,
