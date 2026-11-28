@@ -2251,6 +2251,140 @@ fn independent_rescale_slope_reaches_the_modality_samples() {
     assert_eq!(route.parse_count(), 1);
 }
 
+/// AC3's declared Rust half, slice V4. `stage_body`'s identity triple check
+/// refuses a wrong expected instance UID before any decode, PS3.3 C.11 and
+/// PS3.5 7.5's identity of an instance response. The body is a valid bounded
+/// Part 10 RLE Lossless instance whose codestream cannot decode: its one
+/// fragment declares 7 RLE segments where this 1 by 2 8-bit grey frame
+/// declares 1, PS3.5 G.5's one-to-fifteen segment rule, so an
+/// implementation that decoded first would answer `decode`, never
+/// `wrong-uid`. The positive control stages the same body under the correct
+/// identity and then fails the frame decode with `decode`, which proves the
+/// refusal the row names is the identity check's and not the codestream's.
+/// The expected mismatch is injected in the stage arguments alone, the
+/// page's `ocelli-test-wrong-uid` shape, so the body itself is never
+/// touched.
+#[test]
+fn stage_body_refuses_a_wrong_expected_uid_before_any_decode() {
+    let body = multipart(broken_rle_instance());
+    let len = u32::try_from(body.len()).unwrap_or_else(|_| unreachable!("tiny body"));
+    // The positive control: the correct identity stages the body, and the
+    // codestream itself is what fails the frame decode.
+    {
+        let mut route = StagedDecode::new();
+        let address = route.alloc(len);
+        assert_ne!(address, 0, "admit a small synthetic body before any write");
+        let ticket = route.bulk_ticket();
+        route
+            .bulk_mut(address)
+            .unwrap_or_else(|| unreachable!("admitted slot"))
+            .copy_from_slice(&body);
+        assert_eq!(
+            route
+                .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, INSTANCE)
+                .map_err(|error| error.code()),
+            Ok(1),
+            "the correct identity stages the RLE body whose codestream cannot decode"
+        );
+        assert_eq!(
+            route
+                .decode_staged(0, STUDY, SERIES, INSTANCE)
+                .map_err(|error| error.code()),
+            Err("decode"),
+            "the fragment's segment count is what refuses the frame decode"
+        );
+    }
+    // The row: the expected instance UID in the stage arguments alone is a
+    // different, well-formed UID, so the served body is never touched.
+    let mut route = StagedDecode::new();
+    let address = route.alloc(len);
+    assert_ne!(address, 0, "admit a small synthetic body before any write");
+    let ticket = route.bulk_ticket();
+    route
+        .bulk_mut(address)
+        .unwrap_or_else(|| unreachable!("admitted slot"))
+        .copy_from_slice(&body);
+    let wrong = "2.25.2029999";
+    assert_ne!(wrong, INSTANCE, "the expected UID must actually differ");
+    assert_eq!(
+        route
+            .stage_body(ticket, len, BOUNDARY, STUDY, SERIES, wrong)
+            .map_err(|error| error.code()),
+        Err("wrong-uid"),
+        "the identity triple check refuses the wrong expected UID before any decode"
+    );
+}
+
+/// A 1 by 2 8-bit MONOCHROME2 Part 10 file under RLE Lossless, PS3.5 Annex
+/// A's 1.2.840.10008.1.2.5, whose codestream cannot decode: the one
+/// fragment's first word declares 7 RLE segments, PS3.5 G.5's
+/// one-to-fifteen rule and the one segment a single-sample grey frame
+/// declares. The bounded parse and the stage's registry lookup both accept
+/// the file, so only the frame decode reads the codestream.
+fn broken_rle_instance() -> Vec<u8> {
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.5"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny meta"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    // The encapsulated Pixel Data element, PS3.5 A.4 and 7.5: OB with an
+    // undefined length, an empty Basic Offset Table item, one fragment and
+    // the sequence end. The fragment declares 7 segments and carries no
+    // valid RLE stream behind them.
+    let mut fragment = Vec::new();
+    fragment.extend(7_u32.to_le_bytes());
+    fragment.extend([0; 24]);
+    let mut pixel = vec![0xe0, 0x7f, 0x10, 0x00];
+    pixel.extend(b"OB");
+    pixel.extend([0, 0]);
+    pixel.extend(0xffff_ffff_u32.to_le_bytes());
+    pixel.extend(item(Vec::new()));
+    pixel.extend(item(fragment));
+    pixel.extend(0xfffe_u16.to_le_bytes());
+    pixel.extend(0xe0dd_u16.to_le_bytes());
+    pixel.extend(0_u32.to_le_bytes());
+    file.extend(
+        [
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 1),
+            us(0x11, 2),
+            us(0x100, 8),
+            us(0x101, 8),
+            us(0x102, 7),
+            us(0x103, 0),
+            text(0x28, 0x1050, "DS", "10"),
+            text(0x28, 0x1051, "DS", "20"),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            text(0x28, 0x1056, "CS", "LINEAR_EXACT"),
+            pixel,
+        ]
+        .concat(),
+    );
+    file
+}
+
 /// AC17. The record's `window_index` names the first slot holding both a
 /// centre and a width, PS3.3 C.11.2.1.2.2 and C.7.6.16.2.10. Both window
 /// attributes are multi-valued, and the split is asymmetric: centres

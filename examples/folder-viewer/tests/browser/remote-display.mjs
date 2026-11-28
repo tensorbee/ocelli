@@ -119,6 +119,71 @@ function windowedMonoInstance(uid, photometric) {
   ]);
 }
 
+// AC2, PS3.3 C.11.1 and C.11.2.1.2. A 2 by 1 unsigned instance stores 20
+// and 40, rescale slope 2 and intercept 0, so the modality values are 40
+// and 80, both exact in f32, and the same centre 40, width 400 LINEAR pair
+// draws them, hand-computed through C.11.2.1.2.1 as AC1's row:
+// ((80 - 39.5) / 399 + 0.5) * 255 = 153.383, drawn 153, and
+// ((40 - 39.5) / 399 + 0.5) * 255 = 127.819, drawn 128. Skipping the
+// rescale draws 115 and 128, a slope of 0.5 draws 109 and 115 and an
+// inverted slope draws 77 and 51, each distinct at the same positions.
+function slopeTwoInstance(uid) {
+  const stored = Buffer.alloc(4);
+  [20, 40].forEach((value, at) => stored.writeUInt16LE(value, at * 2));
+  return flatInstance(uid, [
+    ...monoHead({ uid, photometric: "MONOCHROME2", columns: 2, rows: 1, representation: 0, slope: "2", intercept: "0", center: "40", width: "400", fn: null }),
+    longEl(0x7fe0, 0x10, "OW", stored)
+  ]);
+}
+
+// AC3's invalid codestream, PS3.5 Annex A's 1.2.840.10008.1.2.5 and G.5.
+// A 1 by 2 8-bit MONOCHROME2 instance under RLE Lossless whose one
+// fragment's first word declares 7 RLE segments where the frame declares
+// 1, so the bounded parse and the stage's registry lookup accept the body
+// and only the frame decode reads the codestream. The armed wrong-uid case
+// stages it: the identity triple check refuses `wrong-uid` before any
+// decode, and an implementation that decoded first would answer `decode`,
+// never `wrong-uid`. Mirrors the broken RLE fixture of
+// crates/ocelli-wasm/tests/remote_independent.rs.
+function brokenRleInstance(uid) {
+  const meta = Buffer.concat([
+    longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", text(SC_SOP, true)),
+    shortEl(2, 3, "UI", text(uid, true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.5", true)),
+    shortEl(2, 0x12, "UI", text("2.25.202099", true))
+  ]);
+  const groupLength = Buffer.alloc(4); groupLength.writeUInt32LE(meta.length);
+  const item = (bytes) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt16LE(0xfffe, 0); header.writeUInt16LE(0xe000, 2);
+    header.writeUInt32LE(bytes.length, 4);
+    return Buffer.concat([header, bytes]);
+  };
+  const fragment = Buffer.alloc(28); fragment.writeUInt32LE(7);
+  const pixel = Buffer.concat([
+    Buffer.from([0xe0, 0x7f, 0x10, 0x00]), Buffer.from("OB"), Buffer.from([0, 0]),
+    Buffer.from([0xff, 0xff, 0xff, 0xff]),
+    item(Buffer.alloc(0)), item(fragment),
+    Buffer.from([0xfe, 0xff, 0xdd, 0xe0, 0, 0, 0, 0])
+  ]);
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
+    shortEl(8, 0x16, "UI", text(SC_SOP, true)), shortEl(8, 0x18, "UI", text(uid, true)),
+    shortEl(8, 0x60, "CS", text("OT")),
+    shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
+    shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
+    shortEl(0x28, 8, "IS", text("1")),
+    shortEl(0x28, 0x10, "US", u16(1)), shortEl(0x28, 0x11, "US", u16(2)),
+    shortEl(0x28, 0x100, "US", u16(8)), shortEl(0x28, 0x101, "US", u16(8)),
+    shortEl(0x28, 0x102, "US", u16(7)), shortEl(0x28, 0x103, "US", u16(0)),
+    shortEl(0x28, 0x1050, "DS", text("10")), shortEl(0x28, 0x1051, "DS", text("20")),
+    shortEl(0x28, 0x1052, "DS", text("0")), shortEl(0x28, 0x1053, "DS", text("1")),
+    shortEl(0x28, 0x1056, "CS", text("LINEAR_EXACT")),
+    pixel
+  ]);
+}
+
 // AC18, PS3.3 C.11.2.1.2.1 and C.11.2.1.3.2: AC1's four inputs plus 140,
 // the input that separates the two linear functions through the 1024-wide
 // ramp, LINEAR displaying 191.729 and drawing 192, LINEAR_EXACT displaying
@@ -203,6 +268,9 @@ const LEXACT = "2.25.202103";
 const SIGMOID = "2.25.202104";
 const MONO1 = "2.25.202105";
 const PALETTE = "2.25.202106";
+const MONO2 = "2.25.202107";
+const SLOPE2 = "2.25.202108";
+const BROKEN_RLE = "2.25.202109";
 
 function waveformImage(uid) {
   const sop = "1.2.840.10008.5.1.4.1.1.9.1.2";
@@ -551,7 +619,9 @@ async function main() {
     instances: [{ uid: A, part10: image(A, true) }, { uid: B, part10: image(B, false) }, { uid: C, part10: enhancedImage() }, { uid: D, part10: enhancedImage(D, true) }, { uid: E, part10: colourImage(E) }, { uid: WF, part10: waveformImage(WF) },
       { uid: AUTOWIN, part10: autoWindowInstance(AUTOWIN) }, { uid: MULTIVAL, part10: multiValuedWindowInstance(MULTIVAL) },
       { uid: LEXACT, part10: linearExactInstance(LEXACT) }, { uid: SIGMOID, part10: sigmoidInstance(SIGMOID) },
-      { uid: MONO1, part10: windowedMonoInstance(MONO1, "MONOCHROME1") }, { uid: PALETTE, part10: paletteInstance(PALETTE) }] });
+      { uid: MONO1, part10: windowedMonoInstance(MONO1, "MONOCHROME1") }, { uid: PALETTE, part10: paletteInstance(PALETTE) },
+      { uid: MONO2, part10: windowedMonoInstance(MONO2, "MONOCHROME2") }, { uid: SLOPE2, part10: slopeTwoInstance(SLOPE2) },
+      { uid: BROKEN_RLE, part10: brokenRleInstance(BROKEN_RLE) }] });
   const nativePort = await freePort();
   let viewer, browser, proxy;
   const observations = [];
@@ -1289,6 +1359,67 @@ async function main() {
         console.log("AC16: the windowless frame's first publish carries the automatic window, 0, 39, 125, 211, 253");
       }
 
+      // AC1 and AC2, HLD 18.2 and 18.3, PS3.3 C.11, C.11.1 and
+      // C.11.2.1.2, on their own page so the six-display counts the rows
+      // below assert for this context stay six. The same scratch-canvas
+      // read over the real transferred canvas, the pattern of readGrid.
+      {
+        const wpage = await sliceV.newPage();
+        wpage.setDefaultTimeout(30000);
+        const showOn = async (page, uid) => {
+          if (await page.evaluate(() => remoteOwner !== null && remoteOwner !== undefined)) {
+            await page.click("#remote-local");
+            await state(page, IDLE);
+          }
+          const button = page.locator("#remote-list button", { hasText: uid });
+          if (await button.count() === 0) {
+            await page.locator("#remote-list button", { hasText: STUDY }).click();
+            await page.locator("#remote-list button", { hasText: SERIES }).click();
+          }
+          await button.click();
+          await state(page, FETCHED);
+          await page.click("#remote-display");
+          await state(page, SHOWN);
+          await page.waitForFunction(() => remoteOwner?.publishedFrame === 0
+            && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+        };
+        const gridOn = (page, columns, rows, points) => page.evaluate(([columns, rows, marks]) => {
+          const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+          const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+          const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+          const scale = Math.min(canvas.width / columns, canvas.height / rows);
+          const width = columns * scale, height = rows * scale;
+          const left = (canvas.width - width) / 2, top = (canvas.height - height) / 2;
+          return marks.map(([x, y]) => [...ctx.getImageData(
+            Math.floor(left + (x + 0.5) * scale), Math.floor(top + (y + 0.5) * scale), 1, 1).data]);
+        }, [columns, rows, points]);
+        await wpage.goto(origin);
+        await wpage.click("#source-dicomweb");
+        // AC1: the MONOCHROME2 4 by 1 instance at the stored values -160,
+        // -60, 40, 240, rescale 1 and 0, window 40/400 LINEAR draws the
+        // four LINEAR rows of HLD 18.3 through the 1024-wide ramp: the
+        // hand values 0, 64, 128, 255 of V1's Rust fixture, read in the
+        // browser off the real transferred canvas. A decode route that
+        // also applied the file window would draw 102, 143, 184, 255 at
+        // the same positions.
+        await showOn(wpage, MONO2);
+        const mono = await gridOn(wpage, 4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]]);
+        assert.deepEqual(mono.map((rgba) => rgba[0]), [0, 64, 128, 255],
+          "the MONOCHROME2 LINEAR bytes at -160, -60, 40, 240");
+        console.log("AC1: the MONOCHROME2 instance draws the hand LINEAR bytes 0, 64, 128, 255, read in the browser");
+        // AC2: the slope 2 instance's stored values 20 and 40 reach the
+        // modality values 40 and 80 through the rescale and draw 128 and
+        // 153 through the same window pair, the hand values of V1's Rust
+        // fixture, read in the browser. Skipping the rescale draws 115
+        // and 128 at the same positions.
+        await showOn(wpage, SLOPE2);
+        const slope = await gridOn(wpage, 2, 1, [[0, 0], [1, 0]]);
+        assert.deepEqual(slope.map((rgba) => rgba[0]), [128, 153],
+          "the slope 2 modality values 40 and 80 draw 128 and 153");
+        console.log("AC2: the slope 2 instance draws 128 and 153 through the rescale, read in the browser");
+        await wpage.close();
+      }
+
       // AC17, PS3.3 C.11.2.1.2.2 and C.7.6.16.2.10. The multi-valued window
       // with an empty first width slot applies slot 1, and the decode
       // route's record names it: the browser reads window_index 1 off the
@@ -1611,11 +1742,15 @@ async function main() {
       const { chromium } = await loadPlaywright();
       armedBrowser = await chromium.launch();
       // AC3. The one-shot wrong-uid flag replaces the expected instance UID
-      // in the stage arguments only, so the served payload stays valid and
-      // the decode route's triple check refuses wrong-uid before decode.
-      // The status names the code and the previously drawn local frame is
-      // retained byte-identically. The flag is one shot: the next Display
-      // stages the valid pair and shows it.
+      // in the stage arguments only, so the provider's receipt and the
+      // native validation pass, and the decode route's triple check refuses
+      // wrong-uid before decode. The staged body is the broken RLE
+      // instance, whose codestream cannot decode, so an implementation that
+      // decoded first would answer `decode`, never `wrong-uid`: the stage
+      // sentence below pins the refusal before decode and the body that
+      // fails decode is not what answers. The status names the code and the
+      // previously drawn local frame is retained byte-identically. The flag
+      // is one shot: the next Display stages the valid pair and shows it.
       const wrongPage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
       wrongPage.setDefaultTimeout(30000);
       const wrongErrors = [];
@@ -1637,7 +1772,7 @@ async function main() {
       await wrongPage.click("#source-dicomweb");
       await wrongPage.locator("#remote-list button", { hasText: STUDY }).click();
       await wrongPage.locator("#remote-list button", { hasText: SERIES }).click();
-      await wrongPage.locator("#remote-list button", { hasText: B }).click();
+      await wrongPage.locator("#remote-list button", { hasText: BROKEN_RLE }).click();
       await state(wrongPage, FETCHED);
       await wrongPage.click("#remote-display");
       // The stage refusal is the stage sentence, not the decode sentence:

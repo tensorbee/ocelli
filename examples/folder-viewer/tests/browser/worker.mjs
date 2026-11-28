@@ -55,7 +55,7 @@
 // checks below assert.
 //
 // Browser globals inside page.evaluate callbacks.
-/* global remoteOwner, remotePairs, remoteFlushBatch, MessagePort, self, OffscreenCanvas, requestAnimationFrame, getComputedStyle */
+/* global remoteOwner, remotePairs, remoteFlushBatch, MessagePort, self, OffscreenCanvas, requestAnimationFrame, getComputedStyle, remoteNextRpcId, remotePost */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
@@ -1951,6 +1951,71 @@ async function main() {
       });
       assert.equal(labelsBack, true, "the local-derived labels did not return after the handback");
       console.log("AC6: the handback is byte-identical, the key image survives, cache.released is the render session's counted release, and the remote surface is gone");
+
+      // Slice V4, S1. The counted release wrapper resolves the release_series
+      // export once at instance setup and counts only a completed call. This
+      // page serves the render glue with the export's body replaced by a
+      // plain refusal, so the stage binds, the display draws, and the release
+      // is refused inside the wrapper itself. A wrapper that counted before
+      // the call, or re-resolved the export on every call, binds a glue
+      // without the export cleanly and answers this walk with one counted
+      // release thrown in the middle of the drop (audit 2, S1). The refused
+      // release is driven through the page's own pending entry, because the
+      // page's release path poisons the pair on a refusal and terminates the
+      // workers before the count could be read.
+      {
+        const releasePage = await sliceV.newPage();
+        releasePage.setDefaultTimeout(30000);
+        const releaseErrors = [];
+        releasePage.on("pageerror", (error) => { releaseErrors.push(error.message); console.error("page error", error.message); });
+        let doctored = 0;
+        await releasePage.route("**/lib/ocelli-wasm/ocelli_wasm.js", async (route) => {
+          const reply = await route.fetch();
+          const source = await reply.text();
+          const start = source.indexOf("export function release_series(series)");
+          assert.ok(start >= 0, "the served render glue carries no release_series export to refuse");
+          const end = source.indexOf("\n}", start);
+          assert.ok(end > start, "the render glue's release_series export has no closing brace");
+          doctored += 1;
+          await route.fulfill({ response: reply, contentType: "text/javascript; charset=utf-8",
+            body: source.slice(0, start) + "export function release_series(series) {\n"
+              + "    throw new Error(\"the suite refused the release\");\n" + source.slice(end) });
+        });
+        await releasePage.goto(origin);
+        await releasePage.click("#source-dicomweb");
+        await releasePage.locator("#remote-list button", { hasText: STUDY }).click();
+        await releasePage.locator("#remote-list button", { hasText: SERIES }).click();
+        await releasePage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+        await state(releasePage, FETCHED);
+        await releasePage.click("#remote-display");
+        await state(releasePage, SHOWN);
+        await releasePage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+          && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+        assert.ok(doctored >= 1, "the doctored render glue was never served, so this row read the real module");
+        const releaseWorker = releasePage.workers().find((worker) =>
+          new URL(worker.url()).pathname === "/render-worker.js");
+        assert.ok(releaseWorker, "the doctored route's render worker is observable");
+        const countBefore = await releaseWorker.evaluate(() => self.__ocelliReleaseCount());
+        assert.equal(countBefore, 0, "the display counted a release before any release ran");
+        await releasePage.evaluate(() => {
+          const pair = remotePairs.get(remoteOwner.spawn);
+          const id = remoteNextRpcId();
+          pair.pending.set(id, { worker: "render", kind: "release", handle: (reply) => {
+            window.__f202RefusedRelease = { ok: reply.ok, code: reply.code ?? null };
+          } });
+          remotePost(pair, "render", { kind: "release", id, generation: remoteOwner.renderGeneration });
+        });
+        await releasePage.waitForFunction(() => window.__f202RefusedRelease !== undefined, null, { timeout: 30000 });
+        const refused = await releasePage.evaluate(() => window.__f202RefusedRelease);
+        assert.equal(refused.ok, false, "the release the doctored glue refuses was answered ok");
+        const countAfter = await releaseWorker.evaluate(() => self.__ocelliReleaseCount());
+        assert.equal(countAfter, 0,
+          `the refused release moved the count to ${countAfter}, so the wrapper counted a release that never returned`);
+        await state(releasePage, SHOWN);
+        assert.deepEqual(releaseErrors, []);
+        await releasePage.close();
+        console.log("S1: the release_series export is resolved once at setup and a refused release does not count");
+      }
 
       assert.deepEqual(vErrors, []);
     } finally { await sliceV.close(); }

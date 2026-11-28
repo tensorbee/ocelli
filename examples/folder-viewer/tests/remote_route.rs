@@ -1287,6 +1287,122 @@ fn the_icc_kind_codes_are_one_to_fifteen_in_the_local_classification_s_order() {
     }
 }
 
+/// The stage refusal vocabulary, three copies read from their sources and
+/// pinned code by code against the canonical order restated here from
+/// `RemoteError::code` in crates/ocelli-wasm/src/remote.rs: the page's
+/// `remoteImageRefusalCode` closed list in examples/folder-viewer/src/page.html
+/// and the decode worker's `REMOTE_ERROR_CODES` set in
+/// examples/folder-viewer/src/decode-worker.js. The page names the code the
+/// decode route refused in its stage sentence, so a copy that drops or
+/// renames a code silently drops it from the sentence a user reads, and a
+/// worker set that admits a foreign string forwards it. The waveform arms
+/// are not part of this table: `Waveform(code)` forwards its own code and
+/// `waveform-none` travels with the waveform vocabulary the page and the
+/// worker keep beside this list. Slice V4, N1, on the ICC kind pin's
+/// pattern.
+#[test]
+fn the_page_refusal_codes_name_the_rust_table_and_the_worker_set() {
+    /// The canonical order restated from `RemoteError::code`'s image arms,
+    /// PS3.3 C.11 refusals and the route's own disposition codes.
+    const CANONICAL: [&str; 12] = [
+        "wrong-uid",
+        "not-part10",
+        "unsupported-syntax",
+        "too-large",
+        "decode",
+        "frame",
+        "voi-lut",
+        "modality-lut",
+        "attribute",
+        "staged",
+        "not-staged",
+        "not-image",
+    ];
+
+    let remote = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/ocelli-wasm/src/remote.rs"),
+    )
+    .unwrap_or_else(|error| unreachable!("remote.rs is readable: {error:?}"));
+    let from = remote
+        .find("pub const fn code(self) -> &'static str {")
+        .unwrap_or_else(|| unreachable!("RemoteError::code is in remote.rs"));
+    let to = remote[from..]
+        .find("impl From<FramePresentationError> for RemoteError {")
+        .map(|at| from + at)
+        .unwrap_or_else(|| unreachable!("RemoteError::code's impl closes"));
+    let native: Vec<&str> = remote[from..to]
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let rest = line.strip_prefix("Self::")?;
+            if rest.starts_with("Waveform") {
+                return None;
+            }
+            let at = rest.find("=> \"")?;
+            let code = &rest[at + 4..];
+            let end = code.find('"')?;
+            Some(&code[..end])
+        })
+        .collect();
+    assert_eq!(native.len(), 12, "twelve image arms in RemoteError::code");
+    for (index, code) in native.iter().enumerate() {
+        assert_eq!(
+            *code,
+            CANONICAL
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| unreachable!("twelve canonical codes")),
+            "RemoteError::code's arm at position {}",
+            index + 1
+        );
+    }
+
+    let worker = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/decode-worker.js"),
+    )
+    .unwrap_or_else(|error| unreachable!("decode-worker.js is readable: {error:?}"));
+    let from = worker
+        .find("const REMOTE_ERROR_CODES = new Set([")
+        .unwrap_or_else(|| unreachable!("REMOTE_ERROR_CODES is in decode-worker.js"));
+    let to = worker[from..]
+        .find("]);")
+        .map(|at| from + at)
+        .unwrap_or_else(|| unreachable!("REMOTE_ERROR_CODES closes"));
+    let worker_codes = quoted_strings(&worker[from..to]);
+    assert_eq!(worker_codes, native, "the worker set is the native table");
+
+    let page = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/page.html"),
+    )
+    .unwrap_or_else(|error| unreachable!("page.html is readable: {error:?}"));
+    let from = page
+        .find("function remoteImageRefusalCode(value) {")
+        .unwrap_or_else(|| unreachable!("remoteImageRefusalCode is in page.html"));
+    let to = page[from..]
+        .find("];")
+        .map(|at| from + at)
+        .unwrap_or_else(|| unreachable!("remoteImageRefusalCode's list closes"));
+    let page_codes = quoted_strings(&page[from..to]);
+    assert_eq!(page_codes, native, "the page's list is the native table");
+}
+
+/// Every double-quoted span in the slice, in order, so a list written one
+/// value per line or several per line reads the same way.
+fn quoted_strings(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('"') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        out.push(&rest[..end]);
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
 /// The classification the codes name, driven. The kind code the decode
 /// record carries for a present and refused profile comes from
 /// `icc_kind_of`'s match over the parse error and the profile bytes, the
