@@ -1325,3 +1325,21 @@ geometry disagree the drawn geometry wins.
   to the column count and rows 0 to the row count, so the area label
   measures only image. A contour drawn wholly inside the picture never
   gains a point outside it.
+
+## Lead rulings after slice B review pass 3, 2026-11-28
+
+- **D1, where the clamp lives.** The clamp is part of the sculptor rule, so
+  it moves into `packages/core/src/sculpt.ts`: `sculptPush` takes the image
+  extent and clamps each pushed point before its point-spacing pass, so no
+  two returned points sit under the spacing limit. Whether a push is
+  external or internal is decided once, at the press, and kept for the
+  drag, as the radius already is, so a boundary clamped on the image edge
+  never turns an outward drag into a bite back into the region. The page
+  calls the rule and clamps nothing itself.
+- **S1, a spline at the edge.** The clamp holds a spline's control points
+  inside the image. The evaluated curve between them can still cross the
+  edge, so README, use.html and more.html say the area label measures the
+  image for a freehand contour, and for a spline the controls stay inside
+  the image while the curve between them may leave it.
+- **S2, the retired hand-off.** A guard no path reaches is removed with its
+  comment, as `saveMarks`' was, rather than kept beside a retired row.
