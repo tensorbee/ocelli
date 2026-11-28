@@ -539,7 +539,7 @@ export function stepFailureOf(events, baseline, ended = null) {
       : "the step wait ended on a stale reply";
   } else {
     const invalid = audited.samples.find((sample) => !sample.valid);
-    reason = invalid ? invalid.reason : "no step sample was classified";
+    reason = invalid ? invalid.reason : "the step wait ended on no event";
   }
   return {
     reason,
@@ -586,6 +586,53 @@ export function figureFromSamples(samples, expected, label) {
     );
   }
   return median(samples.map((sample) => sample.ms));
+}
+
+/**
+ * The first plane run's recorded detail, built from the run's classified
+ * samples and the workload alone. First-plane samples carry the per-page
+ * counts, so the audited totals sum the samples.
+ */
+export function firstPlaneDetailOf({ reported, pages, run, workload }) {
+  return {
+    profile: reported,
+    pages,
+    samples_ms: run.samples.map((sample) => sample.ms),
+    refusals: run.samples.reduce((total, sample) => total + sample.counts.refusals, 0),
+    stale: run.samples.reduce((total, sample) => total + sample.counts.stale, 0),
+    tier: run.tier,
+    workload: {
+      count: workload.count,
+      rows: workload.rows,
+      columns: workload.columns,
+      volume_bytes: workload.volumeBytes,
+    },
+  };
+}
+
+/**
+ * The plane step run's recorded detail, built from the run's classified
+ * samples, the per-page classifier results and the workload alone. Step
+ * samples carry start, end, ms, valid and reason and no counts field, so
+ * the audited totals sum the per-page results the classifier returned and
+ * never a counts field read off the samples.
+ */
+export function planeStepDetailOf({ reported, pages, stepsPerPage, run, pageResults, workload }) {
+  return {
+    profile: reported,
+    pages,
+    steps_per_page: stepsPerPage,
+    samples_ms: run.samples.map((sample) => sample.ms),
+    refusals: pageResults.reduce((total, result) => total + result.counts.refusals, 0),
+    stale: pageResults.reduce((total, result) => total + result.counts.stale, 0),
+    tier: run.tier,
+    workload: {
+      count: workload.count,
+      rows: workload.rows,
+      columns: workload.columns,
+      volume_bytes: workload.volumeBytes,
+    },
+  };
 }
 
 /** The volume module build the served page fetches must be on disk. */
@@ -635,20 +682,7 @@ async function runFirstPlane(options) {
     const figure = figureFromSamples(run.samples, pages, "the first plane");
     return {
       value: figure,
-      detail: {
-        profile: reported,
-        pages,
-        samples_ms: run.samples.map((sample) => sample.ms),
-        refusals: run.samples.reduce((total, sample) => total + sample.counts.refusals, 0),
-        stale: run.samples.reduce((total, sample) => total + sample.counts.stale, 0),
-        tier: run.tier,
-        workload: {
-          count: workload.count,
-          rows: workload.rows,
-          columns: workload.columns,
-          volume_bytes: workload.volumeBytes,
-        },
-      },
+      detail: firstPlaneDetailOf({ reported, pages, run, workload }),
       instrument: { chromium, tier: run.tier },
     };
   });
@@ -697,21 +731,7 @@ async function runPlaneStep(options) {
     const figure = figureFromSamples(run.samples, pages * stepsPerPage, "the plane step");
     return {
       value: figure,
-      detail: {
-        profile: reported,
-        pages,
-        steps_per_page: stepsPerPage,
-        samples_ms: run.samples.map((sample) => sample.ms),
-        refusals: run.samples.reduce((total, sample) => total + sample.counts.refusals, 0),
-        stale: run.samples.reduce((total, sample) => total + sample.counts.stale, 0),
-        tier: run.tier,
-        workload: {
-          count: workload.count,
-          rows: workload.rows,
-          columns: workload.columns,
-          volume_bytes: workload.volumeBytes,
-        },
-      },
+      detail: planeStepDetailOf({ reported, pages, stepsPerPage, run, pageResults, workload }),
       instrument: { chromium, tier: run.tier },
     };
   });

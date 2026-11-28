@@ -10,6 +10,7 @@ import test from "node:test";
 import {
   ensureMprWorkload,
   figureFromSamples,
+  firstPlaneDetailOf,
   firstPlaneFailureOf,
   firstPlaneSampleOf,
   geometricCtPart10,
@@ -21,10 +22,12 @@ import {
   MPR_SERIES_UID,
   MPR_STEPS_PER_PAGE,
   MPR_VOLUME_BYTES,
+  planeStepDetailOf,
   refuseOverResidencyBudget,
   samplesOfRunTier,
   stepFailureOf,
   stepSamplesOf,
+  takeStep,
   VOLUME_RESIDENCY_BYTES,
 } from "../src/viewer_mpr_work.mjs";
 import { repoPath } from "../src/paths.mjs";
@@ -485,6 +488,74 @@ test("stepFailureOf names a stale reply before the plane post", () => {
     + ", 0 refusals and 1 stale replies");
 });
 
+test("stepFailureOf's fallback names a wait that ended on no event", () => {
+  // The fallback is reached only when `ended` is absent, a wait whose poll
+  // ended on no event at all, so the reason says that. The old fallback,
+  // "no step sample was classified", stated something untrue whenever a
+  // valid sample existed, and restoring it goes red here.
+  const events = [
+    { at: 10, dir: "out", kind: "plane", id: 5 },
+    { at: 20, dir: "in", kind: "consumed", id: 5, ok: true, consumed: true },
+  ];
+  const failure = stepFailureOf(events, 0, null);
+  assert.equal(failure.reason, "the step wait ended on no event");
+  assert.equal(failure.counts.refusals, 0);
+  assert.equal(failure.counts.stale, 0);
+  assert.equal(failure.message,
+    "the step's sample is invalid: the step wait ended on no event"
+    + ", 0 refusals and 0 stale replies");
+});
+
+test("takeStep hands the event that ended its wait to the failure builder", async () => {
+  // The stub page runs the wait's own callbacks in node against a stand-in
+  // window, the pattern the installMprHooks row uses, so the hand-off is
+  // proven without a browser. The keyboard appends the events the wait then
+  // classifies, and the handle unwraps the poll's answer the way
+  // Playwright's does. Deleting `outcome.ended` from the throw site goes red
+  // here: the stale row's message then names no event at all, because an
+  // unclosed window pushes no sample and the fallback fires, and the
+  // refusal row's names a window cause. Either way the reason is not the
+  // event the wait ended on, which is what the hand-off exists to name.
+  const stubPage = (appended) => {
+    // Two stubs exist beside each other, so each callback binds the
+    // stand-in window to its own page before it runs, the way a real page's
+    // realm would.
+    const page = {
+      __mprEvents: [],
+      evaluate(fn) {
+        globalThis.window = page;
+        return fn();
+      },
+      keyboard: { press: () => page.__mprEvents.push(...appended) },
+      waitForFunction(fn, start) {
+        globalThis.window = page;
+        return Promise.resolve({ jsonValue: async () => fn(start) });
+      },
+    };
+    return page;
+  };
+  // A stale reply the page discarded from this step's own open window.
+  const stalePage = stubPage([
+    { at: 10, dir: "out", kind: "plane", id: 5 },
+    { at: 20, dir: "in", kind: "consumed", id: 5, ok: true, consumed: false },
+  ]);
+  // A refusal status that closes the window, the id matching the post's.
+  const refusalPage = stubPage([
+    { at: 10, dir: "out", kind: "plane", id: 5 },
+    { at: 20, dir: "in", kind: "status", id: 5, ok: false },
+  ]);
+  try {
+    await assert.rejects(takeStep(stalePage), (error) => error.message
+      === "the step's sample is invalid: the step wait ended on a stale reply"
+      + ", 0 refusals and 1 stale replies");
+    await assert.rejects(takeStep(refusalPage), (error) => error.message
+      === "the step's sample is invalid: the step wait ended on a refusal status"
+      + ", 1 refusals and 0 stale replies");
+  } finally {
+    delete globalThis.window;
+  }
+});
+
 test("figureFromSamples takes the median only over a full valid set", () => {
   assert.equal(figureFromSamples(
     [{ ms: 10, valid: true }, { ms: 20, valid: true }, { ms: 30, valid: true }],
@@ -501,6 +572,99 @@ test("figureFromSamples takes the median only over a full valid set", () => {
     2,
     "the first plane",
   ), "invalid samples");
+});
+
+test("firstPlaneDetailOf builds the first plane's recorded detail from the run's samples", () => {
+  // First-plane samples carry the per-page counts, so the audited totals
+  // sum the samples. The builder is pure, so this row proves the detail
+  // the recorded run writes without running that run, whose browser half
+  // only the end-of-sprint batch reaches.
+  const run = samplesOfRunTier(
+    [
+      { valid: true, ms: 10, counts: { refusals: 1, stale: 0 } },
+      { valid: true, ms: 30, counts: { refusals: 0, stale: 2 } },
+    ],
+    ["C", "C"],
+  );
+  const detail = firstPlaneDetailOf({
+    reported: "debug",
+    pages: 2,
+    run,
+    workload: { count: 128, rows: 256, columns: 256, volumeBytes: MPR_VOLUME_BYTES },
+  });
+  assert.deepEqual(detail, {
+    profile: "debug",
+    pages: 2,
+    samples_ms: [10, 30],
+    refusals: 1,
+    stale: 2,
+    tier: "C",
+    workload: { count: 128, rows: 256, columns: 256, volume_bytes: 16777216 },
+  });
+});
+
+test("planeStepDetailOf sums the per-page audited counts, never the samples'", () => {
+  // A step sample carries start, end, ms, valid and reason and no counts
+  // field, so the audited totals come from the classifier results each page
+  // returned. Summing a counts field off the samples throws a TypeError
+  // inside the builder, the exact defect the recorded run carried: the line
+  // ran after figureFromSamples succeeded, so the batch threw on the one
+  // run that should have recorded a figure. Restoring that reduce here goes
+  // red without the batch.
+  const audited = stepSamplesOf([
+    { at: 10, dir: "out", kind: "plane", id: 5 },
+    { at: 20, dir: "in", kind: "consumed", id: 5, ok: true, consumed: true },
+    { at: 30, dir: "out", kind: "plane", id: 6 },
+    { at: 45, dir: "in", kind: "consumed", id: 6, ok: true, consumed: true },
+  ], 0);
+  assert.equal(audited.samples.length, 2);
+  assert.ok(audited.samples.every((sample) => sample.valid),
+    "the row's samples are valid, as a recorded run's must be");
+  assert.ok(audited.samples.every((sample) => !("counts" in sample)),
+    "a step sample carries no counts field");
+  // A second page whose own audit counted a refusal outside any window.
+  const second = stepSamplesOf([
+    { at: 10, dir: "out", kind: "plane", id: 5 },
+    { at: 20, dir: "in", kind: "consumed", id: 5, ok: true, consumed: true },
+    { at: 30, dir: "in", kind: "status", id: 9, ok: false },
+  ], 0);
+  const run = samplesOfRunTier(
+    [...audited.samples, ...second.samples],
+    ["C", "C", "C"],
+  );
+  const detail = planeStepDetailOf({
+    reported: "debug",
+    pages: 2,
+    stepsPerPage: 2,
+    run,
+    pageResults: [audited, second],
+    workload: { count: 128, rows: 256, columns: 256, volumeBytes: MPR_VOLUME_BYTES },
+  });
+  assert.deepEqual(detail, {
+    profile: "debug",
+    pages: 2,
+    steps_per_page: 2,
+    samples_ms: [10, 15, 10],
+    refusals: 1,
+    stale: 0,
+    tier: "C",
+    workload: { count: 128, rows: 256, columns: 256, volume_bytes: 16777216 },
+  });
+});
+
+test("each recorded run builds its detail through its pure builder", () => {
+  // Re-inlining a counts reduce inside a recorded run goes red here, the
+  // shape D1 took: the step samples carry no counts, so the inlined reduce
+  // threw only in the batch, past every self test.
+  const source = readFileSync(new URL("../src/viewer_mpr_work.mjs", import.meta.url), "utf8");
+  assert.match(source, /detail: firstPlaneDetailOf\(/);
+  const stepRun = source.slice(
+    source.indexOf("async function runPlaneStep"),
+    source.indexOf("export async function measureMprFirstPlane"),
+  );
+  assert.match(stepRun, /detail: planeStepDetailOf\(/);
+  assert.equal(stepRun.includes("reduce"), false,
+    "the step run sums counts through its builder, not inline");
 });
 
 test("the MPR page hooks wrap the page's own send, reply and plane-reply functions", () => {
