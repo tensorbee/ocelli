@@ -196,13 +196,13 @@ pub enum VolumeRefusal {
     /// the glue, so the host check names this dead.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     DeviceOpen,
-    /// The tiers A and B resize's canvas-table rejection, S1's lead ruling
-    /// after slice D review pass 5: the surface reconfigure's refusal on an
-    /// open device, the oversize extent among it, names its own cause
-    /// instead of the bind's `device-open`. The raw text behind it is
-    /// never echoed. The glue's resize arm is this variant's only
-    /// constructor, through [`resize_surface_refusal`], and the wasm32
-    /// target alone compiles the glue, so the host check names this dead.
+    /// The surface extent is longer than the device texture limit, S1's
+    /// lead ruling after slice D review pass 6: the one canvas-table
+    /// rejection that is an oversize surface names itself. Every other
+    /// rejection the resize can raise names its own cause beside it. The
+    /// glue's resize arm is this variant's only constructor, through
+    /// [`resize_surface_refusal`], and the wasm32 target alone compiles
+    /// the glue, so the host check names this dead.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     OversizeSurface,
     /// The tiers A and B resize's refused device scale, S1: a backing-store
@@ -220,6 +220,64 @@ pub enum VolumeRefusal {
     /// [`tier_c_extent_refusal`], so the host check names this dead.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     TierCExtent,
+    /// The canvas table's viewport index is outside the table, S1's lead
+    /// ruling after slice D review pass 6: every canvas-table rejection the
+    /// resize can raise names its own cause, and this one is a caller
+    /// address error, not a surface state. The glue's resize arm is this
+    /// variant's only constructor, through [`resize_surface_refusal`], so
+    /// the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    ViewportRange,
+    /// The canvas table's cell is borrowed, a re-entrant resize, S1's pass
+    /// 6 ruling. The glue's resize arm is this variant's only constructor,
+    /// through [`resize_surface_refusal`], so the host check names this
+    /// dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    TableBusy,
+    /// The viewport has no row, or the surface reconfigure found no surface
+    /// attached, S1's pass 6 ruling. The glue's resize arm is this
+    /// variant's only constructor, through [`resize_surface_refusal`], so
+    /// the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    NoSurface,
+    /// Tier C opens no device, so no surface was attached, S1's pass 6
+    /// ruling. The glue's resize arm is this variant's only constructor,
+    /// through [`resize_surface_refusal`], so the host check names this
+    /// dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    TierCNoDevice,
+    /// A surface extent of zero on one axis, S1's pass 6 ruling. The glue's
+    /// resize arm is this variant's only constructor, through
+    /// [`resize_surface_refusal`], so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    EmptyExtent,
+    /// The surface reported no format that can be a render attachment, S1's
+    /// pass 6 ruling. The glue's resize arm is this variant's only
+    /// constructor, through [`resize_surface_refusal`], so the host check
+    /// names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    NoRenderAttachment,
+    /// The surface reported no present mode, S1's pass 6 ruling. The glue's
+    /// resize arm is this variant's only constructor, through
+    /// [`resize_surface_refusal`], so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    NoPresentMode,
+    /// The surface reported no alpha mode, S1's pass 6 ruling. The glue's
+    /// resize arm is this variant's only constructor, through
+    /// [`resize_surface_refusal`], so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    NoAlphaMode,
+    /// The surface format is not the format the graph was compiled for,
+    /// S1's pass 6 ruling. The glue's resize arm is this variant's only
+    /// constructor, through [`resize_surface_refusal`], so the host check
+    /// names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    SurfaceFormat,
+    /// The surface could not be created, S1's pass 6 ruling. The glue's
+    /// resize arm is this variant's only constructor, through
+    /// [`resize_surface_refusal`], so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    SurfaceCreate,
 }
 
 impl VolumeRefusal {
@@ -300,6 +358,20 @@ impl VolumeRefusal {
             Self::OversizeSurface => 46,
             Self::DeviceScale => 47,
             Self::TierCExtent => 48,
+            // S1, review pass 6: every canvas-table rejection the resize
+            // can raise carries its own code, so a busy table, an absent
+            // surface, tier C with no device and each surface cause answer
+            // distinctly and never 0.
+            Self::ViewportRange => 49,
+            Self::TableBusy => 50,
+            Self::NoSurface => 51,
+            Self::TierCNoDevice => 52,
+            Self::EmptyExtent => 53,
+            Self::NoRenderAttachment => 54,
+            Self::NoPresentMode => 55,
+            Self::NoAlphaMode => 56,
+            Self::SurfaceFormat => 57,
+            Self::SurfaceCreate => 58,
         }
     }
 
@@ -366,17 +438,74 @@ impl VolumeRefusal {
             Self::OversizeSurface => "oversize-surface",
             Self::DeviceScale => "device-scale",
             Self::TierCExtent => "tier-c-extent",
+            // S1, review pass 6: each name is the cause's own word, so a
+            // busy table or an outdated surface never reads as an oversize
+            // surface to the reader.
+            Self::ViewportRange => "viewport-out-of-range",
+            Self::TableBusy => "table-busy",
+            Self::NoSurface => "no-surface",
+            Self::TierCNoDevice => "tier-c-no-device",
+            Self::EmptyExtent => "empty-extent",
+            Self::NoRenderAttachment => "no-render-attachment",
+            Self::NoPresentMode => "no-present-mode",
+            Self::NoAlphaMode => "no-alpha-mode",
+            Self::SurfaceFormat => "surface-format",
+            Self::SurfaceCreate => "surface-create",
         }
     }
 }
 
 /// The tiers A and B resize's canvas-table rejection as its own refusal, S1's
-/// lead ruling after slice D review pass 5: an oversize surface on an open
-/// device names itself, not the bind's `device-open`. The rejection's own
-/// text, the surface reconfigure's wgpu wording among it, is never echoed.
+/// lead ruling after slice D review pass 6: every cause the canvas table can
+/// raise names itself, and only the surface extent's `ExtentUnavailable` is
+/// the oversize surface. A busy table, an absent surface, tier C with no
+/// device and each surface cause are named for what they are. The
+/// rejection's own text, the surface reconfigure's wgpu wording among it,
+/// is never echoed.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn resize_surface_refusal(_rejection: String) -> String {
-    VolumeRefusal::OversizeSurface.name().to_owned()
+fn resize_surface_refusal(rejection: crate::canvas_rejection::ResizeRejection) -> String {
+    match rejection {
+        crate::canvas_rejection::ResizeRejection::Extent(error) => resize_scale_refusal(error),
+        crate::canvas_rejection::ResizeRejection::ViewportRange => {
+            VolumeRefusal::ViewportRange.name().to_owned()
+        }
+        crate::canvas_rejection::ResizeRejection::TableBusy => {
+            VolumeRefusal::TableBusy.name().to_owned()
+        }
+        crate::canvas_rejection::ResizeRejection::NoSurface => {
+            VolumeRefusal::NoSurface.name().to_owned()
+        }
+        crate::canvas_rejection::ResizeRejection::TierCNoDevice => {
+            VolumeRefusal::TierCNoDevice.name().to_owned()
+        }
+        crate::canvas_rejection::ResizeRejection::Surface(error) => surface_error_refusal(error),
+    }
+}
+
+/// The surface cause of a canvas-table resize rejection as its own refusal,
+/// S1's pass 6 ruling: each [`SurfaceError`] names itself, and only the
+/// extent limit is the oversize surface. `NotAttached` is the absent
+/// surface, the same cause the table's own row answer carries.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn surface_error_refusal(error: ocelli_render::SurfaceError) -> String {
+    match error {
+        ocelli_render::SurfaceError::ExtentUnavailable => {
+            VolumeRefusal::OversizeSurface.name().to_owned()
+        }
+        ocelli_render::SurfaceError::NotAttached => VolumeRefusal::NoSurface.name().to_owned(),
+        ocelli_render::SurfaceError::EmptyExtent => VolumeRefusal::EmptyExtent.name().to_owned(),
+        ocelli_render::SurfaceError::NoRenderAttachment => {
+            VolumeRefusal::NoRenderAttachment.name().to_owned()
+        }
+        ocelli_render::SurfaceError::NoPresentMode => {
+            VolumeRefusal::NoPresentMode.name().to_owned()
+        }
+        ocelli_render::SurfaceError::NoAlphaMode => VolumeRefusal::NoAlphaMode.name().to_owned(),
+        ocelli_render::SurfaceError::FormatDiffers => {
+            VolumeRefusal::SurfaceFormat.name().to_owned()
+        }
+        ocelli_render::SurfaceError::Create(_) => VolumeRefusal::SurfaceCreate.name().to_owned(),
+    }
 }
 
 /// The tiers A and B resize's refused device scale as its own refusal, S1:
@@ -3836,14 +3965,18 @@ mod glue {
             ocelli_render::device_extent(css_width, css_height, dpr)
                 .map_err(resize_scale_refusal)?;
             worker_result(|worker| worker.resize_cell(viewport, css_width, css_height, dpr))?;
-            // D1, review pass 4, and S1, review pass 5: the canvas table's
+            // D1, review pass 4, and S1, review pass 6: the canvas table's
             // own rejection text, the surface reconfigure's wgpu text among
-            // it, is never echoed. The rejection answers `oversize-surface`,
-            // the oversize extent on an open device's own fixed name and
-            // nonzero code the worker's transcription shares, distinct from
-            // the bind's device-open one message earlier.
-            crate::canvas::resize_offscreen_canvas(viewport, canvas, css_width, css_height, dpr)
-                .map_err(resize_surface_refusal)?;
+            // it, is never echoed. Each cause names itself through the
+            // typed rejection the export shares, and only the surface
+            // extent's ExtentUnavailable answers `oversize-surface`, its
+            // own fixed name and nonzero code the worker's transcription
+            // shares, distinct from the bind's device-open one message
+            // earlier.
+            crate::canvas::resize_offscreen_canvas_checked(
+                viewport, &canvas, css_width, css_height, dpr,
+            )
+            .map_err(resize_surface_refusal)?;
             // D4: the refit runs before the tick, so the held plane redraws
             // fitted to the cell's new box, not stretched by the old
             // camera. A cell with no held plane yet has no camera to move.
@@ -6835,20 +6968,108 @@ mod tests {
 
     #[test]
     fn the_resize_refusals_name_their_own_cause_not_the_binds_device_open() {
-        // S1, review pass 5: the resize's canvas-table rejection on an open
-        // device, the zero device scale and the tier C extent failure each
-        // answer their own nonzero code and fixed name, distinct from the
-        // bind's device-open. The map functions the glue's resize arms call
-        // are the half the worker guard cannot produce: the rejection's own
-        // text is never echoed, and the name string each function answers
-        // is the vocabulary's own word, so the worker's transcription
-        // resolves it to the code.
-        let rejection = "viewport table is busy: wgpu surface reconfigure failed: ".to_owned()
-            + "the surface is outdated";
-        let surface = super::resize_surface_refusal(rejection);
-        assert_eq!(surface, "oversize-surface");
+        // S1, review pass 5 and the pass 6 lead ruling: the resize's own
+        // refusals answer their own nonzero code and fixed name, distinct
+        // from the bind's device-open, and every canvas-table rejection the
+        // resize can raise is mapped on its own. The map function the
+        // glue's resize arm calls is the half the worker guard cannot
+        // produce: the rejection's own text is never echoed, and the name
+        // string it answers is the vocabulary's own word, so the worker's
+        // transcription resolves it to the code. Only the surface extent's
+        // ExtentUnavailable is the oversize surface, pass 6 S1: a busy
+        // table, an absent surface, tier C with no device and each surface
+        // cause are named for what they are.
+        let map = super::resize_surface_refusal;
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::ViewportRange),
+            VolumeRefusal::ViewportRange.name()
+        );
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::ViewportRange),
+            "viewport-out-of-range"
+        );
+        assert_eq!(VolumeRefusal::ViewportRange.code(), 49);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::TableBusy),
+            "table-busy"
+        );
+        assert_eq!(VolumeRefusal::TableBusy.code(), 50);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::NoSurface),
+            "no-surface"
+        );
+        assert_eq!(VolumeRefusal::NoSurface.code(), 51);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::TierCNoDevice),
+            "tier-c-no-device"
+        );
+        assert_eq!(VolumeRefusal::TierCNoDevice.code(), 52);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::ExtentUnavailable
+            )),
+            "oversize-surface"
+        );
         assert_eq!(VolumeRefusal::OversizeSurface.code(), 46);
         assert_eq!(VolumeRefusal::OversizeSurface.name(), "oversize-surface");
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::NotAttached
+            )),
+            "no-surface"
+        );
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::EmptyExtent
+            )),
+            "empty-extent"
+        );
+        assert_eq!(VolumeRefusal::EmptyExtent.code(), 53);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::NoRenderAttachment
+            )),
+            "no-render-attachment"
+        );
+        assert_eq!(VolumeRefusal::NoRenderAttachment.code(), 54);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::NoPresentMode
+            )),
+            "no-present-mode"
+        );
+        assert_eq!(VolumeRefusal::NoPresentMode.code(), 55);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::NoAlphaMode
+            )),
+            "no-alpha-mode"
+        );
+        assert_eq!(VolumeRefusal::NoAlphaMode.code(), 56);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::FormatDiffers
+            )),
+            "surface-format"
+        );
+        assert_eq!(VolumeRefusal::SurfaceFormat.code(), 57);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::Create(
+                    "wgpu surface reconfigure failed: the surface is outdated".to_owned()
+                )
+            )),
+            "surface-create"
+        );
+        assert_eq!(VolumeRefusal::SurfaceCreate.code(), 58);
+        // The extent cause is the scale refusal's, the same backing-store
+        // input the glue names device-scale before the table is touched.
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Extent(
+                ocelli_render::ExtentError::NonPositiveRatio
+            )),
+            "device-scale"
+        );
         let scale = super::resize_scale_refusal(ocelli_render::ExtentError::NonPositiveRatio);
         assert_eq!(scale, "device-scale");
         assert_eq!(VolumeRefusal::DeviceScale.code(), 47);
@@ -6859,16 +7080,41 @@ mod tests {
         assert_eq!(VolumeRefusal::TierCExtent.name(), "tier-c-extent");
         // Distinct from the bind's device-open, and never code 0.
         assert_eq!(VolumeRefusal::DeviceOpen.code(), 45);
-        assert_ne!(VolumeRefusal::OversizeSurface.code(), 45);
-        assert_ne!(VolumeRefusal::DeviceScale.code(), 45);
-        assert_ne!(VolumeRefusal::TierCExtent.code(), 45);
-        assert_ne!(VolumeRefusal::OversizeSurface.code(), 0);
-        assert_ne!(VolumeRefusal::DeviceScale.code(), 0);
-        assert_ne!(VolumeRefusal::TierCExtent.code(), 0);
-        // The rejection's own text is never echoed.
+        for refusal in [
+            VolumeRefusal::OversizeSurface,
+            VolumeRefusal::DeviceScale,
+            VolumeRefusal::TierCExtent,
+            VolumeRefusal::ViewportRange,
+            VolumeRefusal::TableBusy,
+            VolumeRefusal::NoSurface,
+            VolumeRefusal::TierCNoDevice,
+            VolumeRefusal::EmptyExtent,
+            VolumeRefusal::NoRenderAttachment,
+            VolumeRefusal::NoPresentMode,
+            VolumeRefusal::NoAlphaMode,
+            VolumeRefusal::SurfaceFormat,
+            VolumeRefusal::SurfaceCreate,
+        ] {
+            let name = refusal.clone().name();
+            assert_ne!(
+                refusal.clone().code(),
+                45,
+                "{} is not the bind's device-open",
+                name
+            );
+            assert_ne!(refusal.clone().code(), 0, "{} is never code 0", name);
+            assert!(!name.is_empty(), "{} is never a blank name", name);
+        }
+        // The rejection's own text is never echoed: the wgpu wording behind
+        // a surface create never reaches the name, and the mapped names are
+        // the vocabulary's own words.
+        let surface = map(crate::canvas_rejection::ResizeRejection::Surface(
+            ocelli_render::SurfaceError::Create(
+                "wgpu surface reconfigure failed: the surface is outdated".to_owned(),
+            ),
+        ));
         assert!(!surface.contains("wgpu"));
         assert!(!surface.contains("outdated"));
-        assert!(!surface.contains("busy"));
     }
 
     #[test]

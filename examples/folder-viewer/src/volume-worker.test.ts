@@ -761,10 +761,40 @@ describe("the volume worker's message contract, F-203 slice D", () => {
   });
 
   it("keeps a resize rejection the vocabulary names with its own code", async () => {
-    // S1, review pass 5: the resize's canvas-table rejection answers the
-    // oversize surface's own name and code, not the bind's device-open,
-    // and a named rejection crosses to the reply unchanged, the same
-    // pass-through the bind's named refusals take.
+    // S1, review pass 5 and the pass 6 lead ruling: the resize's canvas-table
+    // rejection answers each cause's own name and code, not the bind's
+    // device-open, and a named rejection crosses to the reply unchanged, the
+    // same pass-through the bind's named refusals take. Every name the
+    // vocabulary gains stands in this row, so a name the worker drops or
+    // spells differently is red here and not only in the vocabulary pin.
+    const names = [
+      ["viewport-out-of-range", 49],
+      ["table-busy", 50],
+      ["no-surface", 51],
+      ["tier-c-no-device", 52],
+      ["empty-extent", 53],
+      ["no-render-attachment", 54],
+      ["no-present-mode", 55],
+      ["no-alpha-mode", 56],
+      ["surface-format", 57],
+      ["surface-create", 58],
+    ];
+    for (const [index, [name, code]] of names.entries()) {
+      const fixture = makeGlue({
+        resizeVolumeCanvas: async (viewport: number) => {
+          if (viewport === 2) throw name;
+          return 1;
+        },
+      });
+      const realm = await bindCell(fixture);
+      send(realm, { kind: "resize", id: 63 + index, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+      const refused = await waitReply(63 + index, "status");
+      expect(refused.ok).toBe(false);
+      expect(refused.name).toBe(name);
+      expect(refused.code).toBe(code);
+      expect(refused.name).not.toBe("device-open");
+    }
+    // The oversize surface keeps its own pass 5 name and code beside them.
     const fixture = makeGlue({
       resizeVolumeCanvas: async (viewport: number) => {
         if (viewport === 2) throw "oversize-surface";
@@ -772,8 +802,8 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       },
     });
     const realm = await bindCell(fixture);
-    send(realm, { kind: "resize", id: 63, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
-    const refused = await waitReply(63, "status");
+    send(realm, { kind: "resize", id: 99, generation: 1, viewport: 2, width: 16, height: 8, dpr: 2 });
+    const refused = await waitReply(99, "status");
     expect(refused.ok).toBe(false);
     expect(refused.name).toBe("oversize-surface");
     expect(refused.code).toBe(46);
@@ -890,10 +920,21 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(names.get(45)).toBe("device-open");
     // S1, review pass 5: the resize's own refusals stand in the same
     // table, each with its own nonzero code, distinct from the bind's
-    // device-open.
+    // device-open. The pass 6 ruling names every canvas-table rejection
+    // the resize can raise, so the table lists every name.
     expect(names.get(46)).toBe("oversize-surface");
     expect(names.get(47)).toBe("device-scale");
     expect(names.get(48)).toBe("tier-c-extent");
+    expect(names.get(49)).toBe("viewport-out-of-range");
+    expect(names.get(50)).toBe("table-busy");
+    expect(names.get(51)).toBe("no-surface");
+    expect(names.get(52)).toBe("tier-c-no-device");
+    expect(names.get(53)).toBe("empty-extent");
+    expect(names.get(54)).toBe("no-render-attachment");
+    expect(names.get(55)).toBe("no-present-mode");
+    expect(names.get(56)).toBe("no-alpha-mode");
+    expect(names.get(57)).toBe("surface-format");
+    expect(names.get(58)).toBe("surface-create");
   });
 
   it("answers a wasm trap with the numeric code and poisons the worker", async () => {

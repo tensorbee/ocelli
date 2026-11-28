@@ -12482,7 +12482,12 @@ function typingTarget(event) {
   if (node.tagName === "TEXTAREA" || node.tagName === "SELECT") return true;
   if (node.tagName !== "INPUT") return false;
   const type = String(node.type || "text").toLowerCase();
-  return type === "text" || type === "search";
+  // D1, the lead ruling after slice D review pass 6: the oblique angle
+  // inputs are type="number", so without number here every key typed into
+  // one fell through to the shortcuts: the digits chose window rows, an
+  // arrow stepped the still index, "-" zoomed and Backspace deleted a
+  // selected mark while the reader edited the angle.
+  return type === "text" || type === "search" || type === "number";
 }
 
 function togglePlay() {

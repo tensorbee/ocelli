@@ -209,7 +209,11 @@ const KIND_RELEASED = 7;
  * neither refusal can answer 0. Codes 46 to 48 are the resize's own
  * refusals, S1's review pass 5 ruling: the canvas table's oversize
  * surface, a refused device scale and the tier C extent failure each name
- * their own cause, distinct from the bind's device-open. */
+ * their own cause, distinct from the bind's device-open. Codes 49 to 58
+ * are the canvas-table rejections the pass 6 S1 ruling names, each its own
+ * cause: the viewport range, a busy table, an absent surface, tier C with
+ * no device, and the surface causes whose extent limit alone is the
+ * oversize surface. */
 const REFUSAL_NAMES = new Map([
   [2, "not-staged"],
   [3, "parse"],
@@ -257,6 +261,16 @@ const REFUSAL_NAMES = new Map([
   [46, "oversize-surface"],
   [47, "device-scale"],
   [48, "tier-c-extent"],
+  [49, "viewport-out-of-range"],
+  [50, "table-busy"],
+  [51, "no-surface"],
+  [52, "tier-c-no-device"],
+  [53, "empty-extent"],
+  [54, "no-render-attachment"],
+  [55, "no-present-mode"],
+  [56, "no-alpha-mode"],
+  [57, "surface-format"],
+  [58, "surface-create"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */

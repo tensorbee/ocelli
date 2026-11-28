@@ -40,8 +40,10 @@
 //       worker realm's GPU calls are counted, so the row also asserts one
 //       detection per worker, the lead ruling. The tier C branch keys on
 //       the counted adapter results, the pass 5 ruling, never on the bind
-//       reply it is testing. A host whose worker resolves no adapter ends
-//       on tier C and says so.
+//       reply it is testing, and on the counter's own marker line, the
+//       pass 6 N1 ruling: a worker with no [gpucount] line at all is red
+//       here, not read as an adapter that answered null. A host whose
+//       worker resolves no adapter ends on tier C and says so.
 //   S3  the first-draw camera row, the pass 4 ruling: with the page's
 //       resize sender held over one coronal to oblique switch, the plane
 //       redraw stands under the camera show_plane installs, and the three
@@ -49,10 +51,13 @@
 //       removed first-draw set_view is red here and not only behind the
 //       resize refit. The release is watched by the bitmap extent and the
 //       resize count, the pass 5 S2 ruling.
-//   A   the oblique angle row, the pass 5 D2 ruling: the two .mpr-angle
-//       labels and their inputs are visible in the oblique mode, a filled
-//       angle sends its own plane message and the worker answers a new
-//       plane's facts.
+//   A   the oblique angle row, the pass 5 D2 ruling and the pass 6 D1
+//       ruling: the two .mpr-angle labels and their inputs are visible in
+//       the oblique mode, a typed angle, real key events on a clicked
+//       field committed by Tab and by Enter, sends its own plane message,
+//       the worker answers a new plane's facts, the redrawn bitmap left
+//       the 0-degree draw, and the window row, the still index, the zoom
+//       and the marks are unchanged.
 //
 // The fixtures are two synthetic CT series of 20 axial slices, 48 columns
 // by 32 rows, built in this script with shortEl and longEl the way
@@ -107,12 +112,17 @@ const GPU_ARGS = ["--enable-unsafe-webgpu", "--enable-features=WebGPU", "--use-a
  * request's line says whether it resolved, D1's lead ruling after review
  * pass 5: the tier C branch keys on those results, so a worker whose
  * `requestAdapter` resolved can never take it. A realm without WebGPU
- * stays uninstrumented.
+ * answers `absent` and a realm with it answers `installed` before anything
+ * else, N1's lead ruling after review pass 6: the marker is the
+ * instrumentation's own answer, so a realm the prefix never instrumented
+ * prints nothing and is red in the row instead of reading as an adapter
+ * that answered null.
  */
 const GPU_COUNT_WRAP = `
 (() => {
-  if (!self.navigator.gpu || !self.GPU) return;
   const say = (line) => console.log("[gpucount] " + line);
+  if (!self.navigator.gpu || !self.GPU) { say("absent"); return; }
+  say("installed");
   let adapters = 0;
   const GA = self.GPU.prototype.requestAdapter;
   self.GPU.prototype.requestAdapter = async function (...args) {
@@ -409,6 +419,28 @@ const planePixels = (page, cell) => page.evaluate((c) => {
   const stride = Math.max(4, Math.floor(data.length / 4 / 64) * 4);
   for (let at = 0; at < data.length; at += stride) distinct.add(data[at]);
   return { width: canvas.width, height: canvas.height, distinct: distinct.size };
+}, cell);
+
+/** The plane canvas's whole bitmap fingerprint, an FNV-1a over the copied
+ * draw's red bytes with the bitmap extent in front. S2's lead ruling after
+ * review pass 6: the angle row compares the redrawn bitmap with the
+ * 0-degree one, so a defect that answers new facts and leaves the canvas
+ * on the old draw, a skipped tick or a present that never lands, is red
+ * beside the facts grid. The canvas read is planePixels' copied draw. */
+const planeFingerprint = (page, cell) => page.evaluate((c) => {
+  const canvas = viewports[c].mprCanvas;
+  const copy = document.createElement("canvas");
+  copy.width = canvas.width;
+  copy.height = canvas.height;
+  const ctx = copy.getContext("2d");
+  ctx.drawImage(canvas, 0, 0);
+  const data = ctx.getImageData(0, 0, copy.width, copy.height).data;
+  let hash = 2166136261;
+  for (let at = 0; at < data.length; at += 4) {
+    hash ^= data[at];
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${canvas.width}x${canvas.height}:${(hash >>> 0).toString(16)}`;
 }, cell);
 
 /** The red display byte at device coordinates of the plane canvas, the
@@ -776,11 +808,21 @@ async function observeTier(url, chromium, folder) {
     // object is present even when requestAdapter() answers null, a
     // blocklisted GPU among them, and that host ends on tier C here rather
     // than going red as an untested GPU host.
+    // N1, the lead ruling after slice D review pass 6: the branch also
+    // demands the prefix's own marker line, `installed` or `absent`. A
+    // realm with no [gpucount] line at all, a route prefix that stopped
+    // applying or a worker script that changed underneath it, is red here,
+    // not silently read as an adapter that answered null.
     await page.waitForTimeout(500);
+    const marker = gpuLines.find((line) => line === "installed" || line === "absent");
+    assert.ok(marker !== undefined,
+      `the worker realm's GPU counter printed its marker line, installed or absent, N1: `
+      + `a worker with no [gpucount] line at all is uninstrumented and is red here, `
+      + `got ${JSON.stringify(gpuLines)}`);
     const adapterLines = gpuLines.filter((line) => line.startsWith("adapter "));
     const resolvedAdapters = adapterLines.filter((line) => line.endsWith(" resolved"));
-    const workerResolved = resolvedAdapters.length > 0;
-    if (!workerResolved) {
+    const everyAdapterNull = adapterLines.length > 0 && resolvedAdapters.length === 0;
+    if (marker === "absent" || everyAdapterNull) {
       assert.ok(bound !== null && bound.m.ok === true && bound.m.gpu === 0,
         `a host whose worker resolved no WebGPU adapter ends on tier C, the tier row`
         + `${bound === null ? ", the bind never answered" : `, got ${JSON.stringify(bound.m).slice(0, 220)}`}`);
@@ -1046,14 +1088,22 @@ async function observePlaneCamera(url, chromium, folder) {
 }
 
 /**
- * The oblique angle row, D2's lead ruling after slice D review pass 5:
+ * The oblique angle row, D1's lead ruling after slice D review pass 6:
  * scope item 2 puts an oblique angle input among the per-cell controls,
  * and the data-flow row "MPR cell, oblique requested" takes its two
  * angles from it. The row enters the oblique mode over the coronal base,
  * asserts the two .mpr-angle labels and their inputs are visible with a
- * nonzero box, fills the horizontal angle with Playwright, and asserts
- * the angle's own plane message and the facts reply that answers it, so
- * labels left hidden time the fill out and go red here.
+ * nonzero box, then clicks the horizontal field and types the angle with
+ * real key events, the way a reader edits it, and commits once by Tab and
+ * once by Enter, one field each. Playwright's fill sends no key events,
+ * so the pass 5 row could not see the page's shortcuts eat every digit
+ * typed into a type="number" field. The row asserts the typed angle's own
+ * plane message and the facts reply that answers it, that the value
+ * reached the cell's mprHorizontal and mprVertical, that the redrawn
+ * bitmap left the 0-degree draw, S2's pass 6 ruling, and that the window
+ * row, the still index, the zoom and the marks are exactly as they were
+ * with no window message of their own, so the typed keys went to the
+ * field and never to the page's shortcuts.
  */
 async function observeObliqueAngles(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
@@ -1086,14 +1136,29 @@ async function observeObliqueAngles(url, chromium, folder) {
       + "leaves the angles unreachable");
     assert.deepEqual(shown.inputs, [true, true],
       "the two oblique angle inputs are visible in the oblique mode, D2");
+    // The 0-degree baseline every unchanged row reads against: the window
+    // row, the still index, the zoom triple zoomAt leaves behind, the
+    // mark count and the whole drawn bitmap, S2's pass 6 ruling.
+    const before = await page.evaluate((c) => {
+      const vp = viewports[c];
+      return {
+        win: vp.mprWindow, index: vp.mprIndex,
+        zoomMode: vp.zoomMode, panX: vp.panX, panY: vp.panY, scale: vp.scale,
+      };
+    }, 0);
+    const marksBefore = await noteCount(page);
+    const zeroBits = await planeFingerprint(page, 0);
     await clearLog(page);
-    // Playwright's fill on an input[type=number] types the value and
-    // commits it, and the page's angle listener is the change event the
-    // commit fires, so the row presses Enter the way a user commits the
-    // field.
+    // A real reader's edit: the click that focuses the field, the
+    // Backspace that clears the 0, the digits, then the commit. The
+    // keyboard events are the point, D1: fill inserts text with no key
+    // events, so onKey never ran and the pass 5 row passed beside a page
+    // whose shortcuts ate every digit.
     const angleInput = page.locator('.cell[data-cell="0"] .mpr-angle-x');
-    await angleInput.fill("30");
-    await angleInput.press("Enter");
+    await angleInput.click();
+    await page.keyboard.press("Backspace");
+    await page.keyboard.type("30");
+    await page.keyboard.press("Tab");
     let angleId = null;
     for (let waited = 0; waited < 60 && angleId === null; waited += 1) {
       await page.waitForTimeout(500);
@@ -1103,17 +1168,84 @@ async function observeObliqueAngles(url, chromium, folder) {
       if (mine) angleId = mine.m.id;
     }
     assert.ok(angleId !== null,
-      "the 30 degree fill sent the oblique plane message carrying the angle, D2");
+      "the 30 degrees typed into the horizontal field sent the oblique plane "
+      + "message carrying the angle, D1");
     const answered = await page.waitForFunction((id) => window.__log.some((entry) => entry.dir === "in"
       && entry.m.kind === "facts" && entry.m.ok === true && entry.m.id === id),
     angleId, { timeout: 30000 });
-    assert.ok(answered, "the angle's plane request was answered by a facts reply, D2");
+    assert.ok(answered, "the angle's plane request was answered by a facts reply, D1");
+    // The typed value reached the cell's own state, and nothing the
+    // shortcuts own moved while the keys were falling: chooseRow would
+    // have sent a window message and moved the window row, an arrow would
+    // have stepped the still index, "-" and "_" would have zoomed, and
+    // Backspace with a selected mark would have deleted it, D1.
+    const afterX = await page.evaluate((c) => viewports[c].mprHorizontal, 0);
+    assert.equal(afterX, 30, "the typed 30 reached the cell's mprHorizontal, D1");
+    assert.deepEqual((await page.evaluate((c) => viewports[c].mprWindow, 0)), before.win,
+      "the window row is unchanged while the angle was typed, D1");
+    const windows = (await log(page))
+      .filter((entry) => entry.dir === "out" && entry.m.kind === "window");
+    assert.equal(windows.length, 0,
+      "no window message went out while the angle was typed, the keys never "
+      + "reached the page's shortcuts, D1");
+    assert.equal((await state(page, 0)).index, before.index,
+      "the still index is unchanged while the angle was typed, D1");
+    const zoomAfter = await page.evaluate((c) => {
+      const vp = viewports[c];
+      return { zoomMode: vp.zoomMode, panX: vp.panX, panY: vp.panY, scale: vp.scale };
+    }, 0);
+    assert.deepEqual(zoomAfter,
+      { zoomMode: before.zoomMode, panX: before.panX, panY: before.panY, scale: before.scale },
+      "the zoom is unchanged while the angle was typed, D1");
+    assert.equal(await noteCount(page), marksBefore,
+      "the marks are unchanged while the angle was typed, Backspace never "
+      + "reached deleteSelected, D1");
+    // S2, the pass 6 ruling: the row reads the redrawn bitmap and asserts
+    // that it changed, beside the facts grid, so a defect that answers new
+    // facts and leaves the canvas on the 0-degree draw is red here.
     const rotated = (await state(page, 0)).facts;
     assert.ok(rotated.width !== zeroDegree.width || rotated.height !== zeroDegree.height,
       `the 30 degree oblique drew a new plane, its facts grid ${rotated.width} by `
       + `${rotated.height} left the 0-degree 49 by 97, D2`);
-    console.log("D2: the oblique angle labels and inputs are visible, the 30 degree "
-      + "fill sent its plane message and the worker answered a new plane's facts");
+    const rotatedBits = await planeFingerprint(page, 0);
+    assert.notEqual(rotatedBits, zeroBits,
+      `the 30 degree oblique redrew the bitmap, its fingerprint ${rotatedBits} `
+      + `left the 0-degree ${zeroBits}, S2`);
+    // The vertical field commits by Enter, the keyboard's other way a
+    // reader commits the field, D1.
+    const angleY = page.locator('.cell[data-cell="0"] .mpr-angle-y');
+    await angleY.click();
+    await page.keyboard.press("Backspace");
+    await page.keyboard.type("15");
+    await page.keyboard.press("Enter");
+    let verticalId = null;
+    for (let waited = 0; waited < 60 && verticalId === null; waited += 1) {
+      await page.waitForTimeout(500);
+      const entries = await log(page);
+      const mine = entries.find((entry) => entry.dir === "out" && entry.m.kind === "plane"
+        && entry.m.mode === 4 && entry.m.vertical === 15);
+      if (mine) verticalId = mine.m.id;
+    }
+    assert.ok(verticalId !== null,
+      "the 15 degrees typed into the vertical field sent the oblique plane "
+      + "message carrying the angle, committed by Enter, D1");
+    const answeredY = await page.waitForFunction((id) => window.__log.some((entry) => entry.dir === "in"
+      && entry.m.kind === "facts" && entry.m.ok === true && entry.m.id === id),
+    verticalId, { timeout: 30000 });
+    assert.ok(answeredY, "the vertical angle's plane request was answered by a facts reply, D1");
+    const afterY = await page.evaluate((c) => viewports[c].mprVertical, 0);
+    assert.equal(afterY, 15, "the typed 15 reached the cell's mprVertical, D1");
+    assert.equal((await state(page, 0)).index, before.index,
+      "the still index is still unchanged after the Enter commit, D1");
+    assert.equal(await noteCount(page), marksBefore,
+      "the marks are still unchanged after the Enter commit, D1");
+    const finalBits = await planeFingerprint(page, 0);
+    assert.notEqual(finalBits, zeroBits,
+      "the vertical angle's commit redrew the bitmap away from the 0-degree "
+      + `draw, its fingerprint ${finalBits}, S2`);
+    console.log("D1: the typed angles commit by Tab and by Enter, reach mprHorizontal and "
+      + "mprVertical, and leave the window row, the still index, the zoom and the marks "
+      + "unchanged, and S2: the redrawn bitmap left the 0-degree draw");
     await page.close();
   } finally {
     await browser.close();

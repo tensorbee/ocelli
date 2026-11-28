@@ -30,6 +30,7 @@ use web_sys::ImageData;
 use web_sys::OffscreenCanvas;
 use web_sys::OffscreenCanvasRenderingContext2d;
 
+use crate::canvas_rejection::ResizeRejection;
 use crate::session::bind::with_session;
 
 /// Viewports one worker may attach. One context, not a pool.
@@ -90,8 +91,8 @@ pub async fn attach_offscreen_canvas(
     css_height: f64,
     dpr: f64,
 ) -> Result<(), String> {
-    let extent = sized(&canvas, css_width, css_height, dpr)?;
-    let index = row_index(viewport)?;
+    let extent = sized(&canvas, css_width, css_height, dpr).map_err(|error| error.to_string())?;
+    let index = row_index(viewport).map_err(|error| error.to_string())?;
     ensure_device().await?;
     TABLE.with(|table| {
         let Ok(mut table) = table.try_borrow_mut() else {
@@ -104,7 +105,10 @@ pub async fn attach_offscreen_canvas(
 /// Resize a viewport that was attached, using the same four numbers.
 ///
 /// The bitmap is updated even when no surface is bound. A bound surface is
-/// reconfigured. Stored-sample uploads are not counted again.
+/// reconfigured. Stored-sample uploads are not counted again. The typed
+/// rejection is [`crate::canvas_rejection::ResizeRejection`], named beside
+/// this module in name only so the volume module's host map test pins the
+/// same type the glue maps.
 #[wasm_bindgen(js_name = resizeOffscreenCanvas)]
 pub fn resize_offscreen_canvas(
     viewport: u32,
@@ -113,23 +117,41 @@ pub fn resize_offscreen_canvas(
     css_height: f64,
     dpr: f64,
 ) -> Result<(), String> {
-    let extent = sized(&canvas, css_width, css_height, dpr)?;
+    resize_offscreen_canvas_checked(viewport, &canvas, css_width, css_height, dpr)
+        .map_err(|error| error.to_string())
+}
+
+/// The typed resize path the export and the volume route's glue share, one
+/// implementation and two mappers, so the page's text and the worker's
+/// refusal name cannot disagree about what happened.
+pub(crate) fn resize_offscreen_canvas_checked(
+    viewport: u32,
+    canvas: &OffscreenCanvas,
+    css_width: f64,
+    css_height: f64,
+    dpr: f64,
+) -> Result<(), ResizeRejection> {
+    let extent = sized(canvas, css_width, css_height, dpr)?;
     let index = row_index(viewport)?;
     TABLE.with(|table| {
         let Ok(mut table) = table.try_borrow_mut() else {
-            return Err("viewport table is busy".to_owned());
+            return Err(ResizeRejection::TableBusy);
         };
         resize_bound(&mut table, index, extent)
     })
 }
 
-fn resize_bound(table: &mut Table, index: usize, extent: (u32, u32)) -> Result<(), String> {
+fn resize_bound(
+    table: &mut Table,
+    index: usize,
+    extent: (u32, u32),
+) -> Result<(), ResizeRejection> {
     if table.unavailable || table.context.is_none() {
-        return Err("tier C opens no device, so no surface was attached".to_owned());
+        return Err(ResizeRejection::TierCNoDevice);
     }
     let id = match table.rows.get(index).and_then(Option::as_ref) {
         Some(row) => row.id,
-        None => return Err("this viewport has no surface".to_owned()),
+        None => return Err(ResizeRejection::NoSurface),
     };
     let Table {
         context,
@@ -140,11 +162,11 @@ fn resize_bound(table: &mut Table, index: usize, extent: (u32, u32)) -> Result<(
     let (Some(context), Some(adapter), Some(graph)) =
         (context.as_ref(), adapter.as_ref(), graph.as_mut())
     else {
-        return Err("tier C opens no device, so no surface was attached".to_owned());
+        return Err(ResizeRejection::TierCNoDevice);
     };
     graph
         .reconfigure_surface(context, adapter, id, extent)
-        .map_err(|error| error.to_string())
+        .map_err(ResizeRejection::Surface)
 }
 
 fn sized(
@@ -152,17 +174,17 @@ fn sized(
     css_width: f64,
     css_height: f64,
     dpr: f64,
-) -> Result<(u32, u32), String> {
-    let extent = device_extent(css_width, css_height, dpr).map_err(|error| error.to_string())?;
+) -> Result<(u32, u32), ResizeRejection> {
+    let extent = device_extent(css_width, css_height, dpr).map_err(ResizeRejection::Extent)?;
     canvas.set_width(extent.0);
     canvas.set_height(extent.1);
     Ok(extent)
 }
 
-fn row_index(viewport: u32) -> Result<usize, String> {
+fn row_index(viewport: u32) -> Result<usize, ResizeRejection> {
     let index = usize::try_from(viewport).unwrap_or(usize::MAX);
     if index >= CAPACITY {
-        Err("viewport index is outside the table".to_owned())
+        Err(ResizeRejection::ViewportRange)
     } else {
         Ok(index)
     }
@@ -217,7 +239,8 @@ pub(crate) fn with_volume_graph<R>(
                 "viewport table is busy".to_owned(),
             ));
         };
-        let index = row_index(viewport).map_err(crate::volume::VolumeRefusal::Graph)?;
+        let index = row_index(viewport)
+            .map_err(|error| crate::volume::VolumeRefusal::Graph(error.to_string()))?;
         let Table {
             context,
             adapter,
@@ -357,7 +380,7 @@ pub(crate) fn volume_rebind_surface(
             rows,
             ..
         } = &mut *table;
-        let index = row_index(viewport)?;
+        let index = row_index(viewport).map_err(|error| error.to_string())?;
         let (Some(context), Some(adapter), Some(graph)) =
             (context.as_ref(), adapter.as_ref(), graph.as_mut())
         else {
@@ -1158,7 +1181,7 @@ pub fn bind_cpu_canvas(
     css_height: f64,
     dpr: f64,
 ) -> Result<(), String> {
-    let extent = sized(&canvas, css_width, css_height, dpr)?;
+    let extent = sized(&canvas, css_width, css_height, dpr).map_err(|error| error.to_string())?;
     let bound = with_session(|session| session.bind_cpu(css_width, css_height, dpr));
     let device = match bound {
         Some(Ok(device)) => device,
