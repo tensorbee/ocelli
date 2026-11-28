@@ -2891,7 +2891,7 @@ function remoteStageReply(pair, owner, reply) {
     || !Number.isSafeInteger(reply.generation) || reply.generation <= 0 || reply.generation > 0xffffffff) {
     owner.decodeGeneration = pair.decodeGeneration;
     remoteReleaseDecode(pair, owner);
-    const code = remoteWaveformRefusalCode(reply?.code);
+    const code = remoteWaveformRefusalCode(reply?.code) || remoteImageRefusalCode(reply?.code);
     remoteFailOwner(owner, pair, "The remote instance could not be staged." + (code ? " " + code + "." : ""));
     return;
   }
@@ -3236,6 +3236,18 @@ function remoteWaveformRefusalCode(value) {
   const codes = ["record", "class", "groups", "interpretation", "channels", "count", "too-large", "truncated",
     "extra", "frequency", "skew", "bits-stored", "sign-bits", "calibration", "vr", "none"];
   return codes.some(code => value === "waveform-" + code) ? value : null;
+}
+
+// The image route's stage refusal vocabulary, the decode worker's closed
+// native set of `remote.rs` codes. The stage sentence names the code the
+// decode route refused, exactly as it names the waveform route's codes
+// (review pass 1, D1), so the browser case reads a `wrong-uid` refusal by
+// its own name and a malformed UID refused under another name cannot pass
+// for it. A foreign string is never forwarded.
+function remoteImageRefusalCode(value) {
+  const codes = ["wrong-uid", "not-part10", "unsupported-syntax", "too-large", "decode", "frame",
+    "voi-lut", "modality-lut", "attribute", "staged", "not-staged", "not-image"];
+  return codes.some((code) => value === code) ? value : null;
 }
 
 function remoteWaveformRefused(pair, reply) {

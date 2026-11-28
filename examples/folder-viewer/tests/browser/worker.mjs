@@ -693,6 +693,19 @@ async function localPixels(page) {
   });
 }
 
+// The active cell's whole local canvas, every byte of it, for AC6's
+// byte-identical handback claim (review pass 1, S2), which four sample
+// points cannot carry.
+async function localCanvasBytes(page) {
+  return page.evaluate(() => {
+    const canvas = document.querySelector(".cell.active canvas.view");
+    if (!canvas) return null;
+    const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+    const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+    return [...ctx.getImageData(0, 0, canvas.width, canvas.height).data];
+  });
+}
+
 async function dragPoint(page) {
   // The cell template carries the hidden local stage's view canvas, four
   // tile canvases and the remote wrapper's canvas, so the bare canvas
@@ -874,11 +887,11 @@ async function main() {
     // F-202 AC8. A staged instance whose transfer syntax is JPEG XL JPEG
     // Recompression refuses `unsupported-syntax` by name, the workers stay
     // usable, and a following valid instance displays. The page's
-    // stage-refusal sentence is the one it writes today, the AC36
-    // precedent, and the code itself is read from the reply the page
-    // receives through the wrapped stage reply handler above, so a fixture
-    // refused as anything but `unsupported-syntax` goes red.
-    const refusal = "The remote instance could not be staged.";
+    // stage-refusal sentence names the decode route's own refusal code
+    // (review pass 1, D1), and the code itself is read from the reply the
+    // page receives through the wrapped stage reply handler above, so a
+    // fixture refused as anything but `unsupported-syntax` goes red.
+    const refusal = "The remote instance could not be staged. unsupported-syntax.";
     // After a settled draw. The quadrants frame above is published and
     // settled, so the release and the refusal run after a settled draw.
     await watchStageRefusalCodes(page);
@@ -1479,7 +1492,7 @@ async function main() {
     const sliceV = await browser.newContext({ viewport: { width: 1100, height: 800 } });
     try {
       await sliceV.addInitScript(() => {
-        window.__f202V = { outbound: [], inbound: [], sequence: [], releases: [],
+        window.__f202V = { outbound: [], inbound: [], sequence: [],
           publishes: 0, decodeFrames: [], decodePosts: [] };
         const kindOf = (value) => value instanceof ArrayBuffer ? "ArrayBuffer"
           : value instanceof MessagePort ? "MessagePort"
@@ -1495,7 +1508,6 @@ async function main() {
               const entry = { role: this.__role, kind: data?.kind ?? null, via: data?.via ?? null,
                 resident: typeof data?.resident === "boolean" ? data.resident : null,
                 published: typeof data?.published === "number" ? data.published : null,
-                released: typeof data?.released === "boolean" ? data.released : null,
                 parseCount: typeof facts?.parseCount === "number" ? facts.parseCount : null,
                 frame: typeof data?.frame === "number" ? data.frame : null };
               window.__f202V.inbound.push(entry);
@@ -1508,9 +1520,6 @@ async function main() {
               if (entry.kind === "status" && entry.published !== null) {
                 window.__f202V.publishes += 1;
                 window.__f202V.sequence.push({ dir: "in", kind: "publish" });
-              }
-              if (entry.kind === "status" && entry.released !== null && this.__role === "decode") {
-                window.__f202V.releases.push({ released: entry.released });
               }
             });
           }
@@ -1590,7 +1599,16 @@ async function main() {
       await vpage.locator("#remote-list button", { hasText: SERIES }).click();
       await vpage.locator("#remote-list button", { hasText: QUADRANTS }).click();
       await state(vpage, FETCHED);
-      await vpage.click("#remote-display");
+      // The panel-forced-visible check must not start from a page that
+      // itself opened the panel (review pass 1, S1). The source toggle
+      // closes the section again while nothing is displayed, and the
+      // Display action then runs from the hidden panel through the page's
+      // own button handler, so the activation's own forcing is what the
+      // panelHidden assertion below observes.
+      await vpage.click("#source-dicomweb");
+      assert.equal(await vpage.evaluate(() => document.getElementById("remote").hidden), true,
+        "the panel was not hidden before the display");
+      await vpage.evaluate(() => document.getElementById("remote-display").click());
       await state(vpage, SHOWN);
       await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
         && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
@@ -1743,8 +1761,11 @@ async function main() {
           canvasBox: canvas.getBoundingClientRect() };
       });
       assert.deepEqual(walk.unseen, [], `local-derived elements rendered over the remote frame: ${JSON.stringify(walk.unseen)}`);
-      assert.ok(walk.notice === null || walk.notice === "" || walk.notice.includes("remote"),
-        `the remote notice corner carries local-derived text: ${JSON.stringify(walk.notice)}`);
+      // QUADRANTS carries no overlay and no shutter, so the remote notice
+      // corner's exact expected value is the empty notice, not any text
+      // that merely contains "remote" (review pass 1, S3).
+      assert.equal(walk.notice, "",
+        `the remote notice corner carries ${JSON.stringify(walk.notice)}, not the empty notice`);
       assert.deepEqual(await remotePixels(vpage), [0, 64, 128, 255],
         "the remote frame's bytes under the toggles");
       console.log("AC31: the computed-visibility walk over the corners, scale, edges, ref-lines, ink, cross and magnifier is clean");
@@ -1772,17 +1793,22 @@ async function main() {
         const labels = [...cell.querySelectorAll(".tile-label")]
           .filter((label) => label.getBoundingClientRect().width > 0)
           .map((label) => label.getBoundingClientRect());
-        const inside = labels.every((box) => rect.left <= box.left + box.width / 2
-          && box.left + box.width / 2 <= rect.right
-          && rect.top <= box.top + box.height / 2 && box.top + box.height / 2 <= rect.bottom);
+        // The stacking read, not only box containment: the element on top
+        // at each label's centre is the wrapper or something inside it, so
+        // a wrapper the local layout paints under is caught whatever the
+        // boxes say (review pass 1, D5).
+        const onTop = labels.every((box) => {
+          const at = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+          return at !== null && wrap.contains(at);
+        });
         return { width: rect.width, height: rect.height, opacity: getComputedStyle(wrap).opacity,
-          labels: labels.length, inside };
+          labels: labels.length, onTop };
       });
       assert.ok(tileWalk.width > 0 && tileWalk.height > 0,
         `the wrapper's box in tile mode is ${tileWalk.width} by ${tileWalk.height}`);
       assert.equal(tileWalk.opacity, "1", "the wrapper is not opaque in tile mode");
-      assert.ok(tileWalk.labels > 0 && tileWalk.inside,
-        "a visible tile-label escaped the opaque wrapper");
+      assert.ok(tileWalk.labels > 0 && tileWalk.onTop,
+        "a visible tile-label is on top of the remote wrapper");
       assert.deepEqual(await remotePixels(vpage), [0, 64, 128, 255],
         "the remote frame survives tile mode");
       // The empty cell: the remote frame moves to a cell with no local
@@ -1808,31 +1834,95 @@ async function main() {
         const rect = wrap.getBoundingClientRect();
         const empty = cell.querySelector(".cell-empty");
         const box = empty?.getBoundingClientRect();
+        // The same stacking read as the tile case: the element on top at
+        // the empty state's centre is the wrapper (review pass 1, D5).
+        const at = box ? document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) : null;
         return { width: rect.width, height: rect.height,
           emptyShown: empty ? !empty.hidden : false,
-          beneath: box ? rect.left <= box.left && box.right <= rect.right
-            && rect.top <= box.top && box.bottom <= rect.bottom : false,
-          bytes: (activeViewport().dom.remoteWrap.querySelector("canvas") || { width: 0 }).width };
+          onTop: at !== null && wrap.contains(at) };
       });
       assert.ok(emptyWalk.width > 0 && emptyWalk.height > 0,
         `the wrapper's box in an empty cell is ${emptyWalk.width} by ${emptyWalk.height}`);
-      assert.equal(emptyWalk.emptyShown, true, "the empty cell showed no .cell-empty state");
-      assert.equal(emptyWalk.beneath, true, ".cell-empty escaped the opaque wrapper");
-      assert.ok(emptyWalk.bytes > 0, "the empty cell's remote canvas has no backing store");
+      assert.equal(emptyWalk.emptyShown, true, "the empty cell did not keep its .cell-empty state shown");
+      assert.equal(emptyWalk.onTop, true, ".cell-empty is on top of the remote wrapper");
+      // The byte read the row declares, not a width: the empty cell's
+      // remote canvas carries the drawn quadrants bytes.
+      assert.deepEqual(await remotePixels(vpage), [0, 64, 128, 255],
+        "the empty cell's remote canvas does not carry the drawn quadrants bytes");
       console.log("AC34: the wrapper's box is non-zero in tile mode and in an empty cell, over both labels");
 
-      // AC6: local A open, display remote B, open local A again. The local
-      // canvas is byte-identical, the key image survives, and the decode
-      // worker's release reply reads cache released. The local image is
-      // cell 0's, so the walk first activates that cell again.
+      // AC34's after-fault case, the honest route the review names: the
+      // page's own showFault runs from a local preview refused at the
+      // network layer, the pattern colour.mjs and forget.mjs use, and the
+      // remote display then lands in the faulted cell (review pass 1, D6).
+      // The local image is cell 0's, so the fault is armed there.
       await vpage.click("#remote-local");
       await state(vpage, IDLE);
       await vpage.locator('.cell[data-cell="0"]').click();
       await vpage.waitForFunction(() => activeViewport() === viewports[0], null, { timeout: 10000 });
       await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
-      const beforeBytes = await localPixels(vpage);
+      await vpage.route("**/preview", (route) => route.fulfill({ status: 500, body: "refused" }));
+      try {
+        await vpage.evaluate(() => { dropCache(); showIndex(activeViewport(), activeViewport().viewIndex); });
+        await vpage.waitForFunction(() => !activeViewport().dom.fault.hidden
+          && activeViewport().dom.fault.textContent.length > 0, null, { timeout: 30000 });
+        const faulted = await vpage.evaluate(() => ({ fault: !activeViewport().dom.fault.hidden,
+          text: activeViewport().dom.fault.textContent,
+          painted: activeViewport().paintedImage === null }));
+        assert.equal(faulted.fault, true, "the refused preview did not fault the cell");
+        assert.ok(faulted.text.includes("refused"),
+          `the fault text is ${JSON.stringify(faulted.text)}, not the refusal`);
+        assert.equal(faulted.painted, true, "the fault did not blank the cell's painted image");
+      } finally { await vpage.unroute("**/preview"); }
+      await vpage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+      await state(vpage, FETCHED);
+      await vpage.click("#remote-display");
+      await state(vpage, SHOWN);
+      await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+        && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      const faultWalk = await vpage.evaluate(() => {
+        const cell = activeViewport().dom.cell;
+        const wrap = activeViewport().dom.remoteWrap;
+        const rect = wrap.getBoundingClientRect();
+        const fault = cell.querySelector(".fault");
+        const box = fault?.getBoundingClientRect();
+        const at = box ? document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) : null;
+        return { width: rect.width, height: rect.height,
+          faultShown: fault ? !fault.hidden : false,
+          onTop: at !== null && wrap.contains(at) };
+      });
+      assert.ok(faultWalk.width > 0 && faultWalk.height > 0,
+        `the wrapper's box after a fault is ${faultWalk.width} by ${faultWalk.height}`);
+      assert.equal(faultWalk.faultShown, true, "the faulted cell did not keep its .fault state");
+      assert.equal(faultWalk.onTop, true, ".fault is on top of the remote wrapper");
+      assert.deepEqual(await remotePixels(vpage), [0, 64, 128, 255],
+        "the faulted cell's remote canvas does not carry the drawn quadrants bytes");
+      console.log("AC34: the wrapper's box is non-zero after a fault, over the fault state");
+      // Hand the cell back to AC6 healthy: the local route repaints from a
+      // served preview once the network refusal is gone.
+      await vpage.click("#remote-local");
+      await state(vpage, IDLE);
+      await vpage.evaluate(() => { dropCache(); showIndex(activeViewport(), activeViewport().viewIndex); });
+      await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+
+      // AC6: local A open, display remote B, open local A again. The local
+      // canvas is byte-identical as a whole snapshot, not four points, the
+      // key image survives, cache.released is the render session's own
+      // counted release read in the worker (review pass 1, D2), and the
+      // remote surface is gone from view (review pass 1, S2). The fault
+      // case above already released its display, so the walk starts idle
+      // and activates cell 0 again.
+      await state(vpage, IDLE);
+      await vpage.locator('.cell[data-cell="0"]').click();
+      await vpage.waitForFunction(() => activeViewport() === viewports[0], null, { timeout: 10000 });
+      await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+      const beforeBytes = await localCanvasBytes(vpage);
       const beforeStructure = await localStructure();
       assert.equal(beforeStructure.keys, 1, "the key image did not survive the earlier rows");
+      const renderWorker = vpage.workers().find((worker) =>
+        new URL(worker.url()).pathname === "/render-worker.js");
+      assert.ok(renderWorker, "the image route's render worker is observable");
+      const releasesBefore = await renderWorker.evaluate(() => self.__ocelliReleaseCount());
       await vpage.locator("#remote-list button", { hasText: QUADRANTS }).click();
       await state(vpage, FETCHED);
       await vpage.click("#remote-display");
@@ -1842,12 +1932,15 @@ async function main() {
       await vpage.click("#remote-local");
       await state(vpage, IDLE);
       await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
-      assert.deepEqual(await localPixels(vpage), beforeBytes, "the handback repainted the local image");
+      assert.deepEqual(await localCanvasBytes(vpage), beforeBytes,
+        "the handback did not repaint the local image byte-for-byte");
       assert.deepEqual(await localStructure(), beforeStructure, "the handback disturbed the local model");
       assert.equal(await vpage.evaluate(() => activeViewport().remoteDisplayed), false);
-      const releases = await vpage.evaluate(() => window.__f202V.releases);
-      assert.ok(releases.length > 0 && releases.at(-1).released === true,
-        `the decode worker's release replies are ${JSON.stringify(releases)}`);
+      assert.equal(await vpage.evaluate(() => activeViewport().dom.remoteWrap.hidden), true,
+        "the remote surface stayed in view after the handback");
+      const releasesAfter = await renderWorker.evaluate(() => self.__ocelliReleaseCount());
+      assert.equal(releasesAfter, releasesBefore + 1,
+        `the render session's counted cache releases read ${releasesBefore} before and ${releasesAfter} after the handback, not one cache.released`);
       const labelsBack = await vpage.evaluate(() => {
         const cell = activeViewport().dom.cell;
         // The bottom-right corner is the remote panel's own notice, hidden
@@ -1857,7 +1950,7 @@ async function main() {
           getComputedStyle(cell.querySelector(".overlay." + at)).display !== "none");
       });
       assert.equal(labelsBack, true, "the local-derived labels did not return after the handback");
-      console.log("AC6: the handback is byte-identical, the key image survives and cache.released is observed");
+      console.log("AC6: the handback is byte-identical, the key image survives, cache.released is the render session's counted release, and the remote surface is gone");
 
       assert.deepEqual(vErrors, []);
     } finally { await sliceV.close(); }

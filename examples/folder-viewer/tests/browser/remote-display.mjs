@@ -1,4 +1,4 @@
-/* global remoteDisplayBusy, remoteOwner, remotePairs, fileSerial, requestAnimationFrame, structuredClone, remoteFlushBatch, self, MessagePort, OffscreenCanvas, PointerEvent */
+/* global remoteDisplayBusy, remoteOwner, remotePairs, fileSerial, requestAnimationFrame, structuredClone, remoteFlushBatch, self, MessagePort, MessageChannel, OffscreenCanvas, PointerEvent */
 // F-202 normal-worker single and multiframe controls. Synthetic files remain in memory.
 // PS3.3 C.11.2.1.3.2: LINEAR_EXACT centre127.5/width255 maps stored
 // 0,64,128,255 to the same display bytes. Large quadrant interiors avoid
@@ -1055,13 +1055,17 @@ async function main() {
     try {
       await sliceV.addInitScript(() => {
         window.__f202V = { outbound: [], inbound: [], sequence: [], releases: [],
-          publishes: 0, decodeFrames: [] };
+          publishes: 0, decodeFrames: [], portPosts: [], portWrapLive: false };
         const kindOf = (value) => value instanceof ArrayBuffer ? "ArrayBuffer"
           : value instanceof MessagePort ? "MessagePort"
           : value instanceof OffscreenCanvas ? "OffscreenCanvas" : typeof value;
         const hasArrayBuffer = (value, depth) => {
           if (depth > 8 || value === null || typeof value !== "object") return false;
           if (value instanceof ArrayBuffer) return true;
+          // A typed array or a DataView is a view of its buffer, so a pixel
+          // export riding a message as a Uint8Array is caught here and not
+          // only as its numeric elements (review pass 1, D3).
+          if (ArrayBuffer.isView(value)) return true;
           if (Array.isArray(value)) return value.some((entry) => hasArrayBuffer(entry, depth + 1));
           return Object.values(value).some((entry) => hasArrayBuffer(entry, depth + 1));
         };
@@ -1115,6 +1119,22 @@ async function main() {
             return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
           }
         };
+        // AC12's port half. The row's init script wraps MessagePort too, so
+        // a page-relayed frame over a channel port is observed and not only
+        // the Worker posts (review pass 1, D3). The probe message proves
+        // the wrap is live on this page, so an empty record reads as an
+        // observed empty record and never as a dead wrap.
+        const OriginalPortPost = MessagePort.prototype.postMessage;
+        MessagePort.prototype.postMessage = function (...args) {
+          const transfer = Array.isArray(args[1]) ? args[1] : [];
+          window.__f202V.portPosts.push({ kind: args[0]?.kind ?? null, transfers: transfer.map(kindOf) });
+          return Reflect.apply(OriginalPortPost, this, args);
+        };
+        const probeChannel = new MessageChannel();
+        // The onmessage assignment is what enables a MessagePort's queue,
+        // so the probe's own reply proves both halves of the wrap.
+        probeChannel.port2.onmessage = () => { window.__f202V.portWrapLive = true; };
+        probeChannel.port1.postMessage({ kind: "wrap-probe" });
       });
       const vpage = await sliceV.newPage();
       vpage.setDefaultTimeout(30000);
@@ -1177,17 +1197,71 @@ async function main() {
           return ctx.getImageData(Math.floor(left + (point[0] + 0.5) * scale),
             Math.floor(top + (point[1] + 0.5) * scale), 1, 1).data[0] === expected;
         }, [columns, rows, point, expected], { timeout: 30000 });
+      // The same grid read against the pair's own canvas object, which
+      // exists from the bind onward, before the activation puts it in the
+      // wrapper. The bytes are the real transferred canvas's, never a stub.
+      const readPairGrid = (columns, rows, points) => vpage.evaluate(([columns, rows, marks]) => {
+        const canvas = remotePairs.get(remoteOwner.spawn).canvas;
+        const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+        const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+        const scale = Math.min(canvas.width / columns, canvas.height / rows);
+        const width = columns * scale, height = rows * scale;
+        const left = (canvas.width - width) / 2, top = (canvas.height - height) / 2;
+        return marks.map(([x, y]) => [...ctx.getImageData(
+          Math.floor(left + (x + 0.5) * scale), Math.floor(top + (y + 0.5) * scale), 1, 1).data]);
+      }, [columns, rows, points]);
+      // AC16 and AC20's settle hold, the way AC5 holds the flush. Only a
+      // flush that carries a prepared batch is held: the queued-frame flush
+      // that dispatches the show request passes through, so the display
+      // proceeds and the settle batch it schedules is the batch captured.
+      const holdSettle = () => vpage.evaluate(() => {
+        window.__f202VHold = { holding: true, held: false, pair: null };
+        if (!window.__f202VOriginalFlush) window.__f202VOriginalFlush = remoteFlushBatch;
+        window.remoteFlushBatch = (pair) => {
+          if (window.__f202VHold.holding && pair && pair.batch) {
+            window.__f202VHold.held = true;
+            window.__f202VHold.pair = pair;
+            return undefined;
+          }
+          return window.__f202VOriginalFlush(pair);
+        };
+      });
+      const releaseSettle = () => vpage.evaluate(() => {
+        window.__f202VHold.holding = false;
+        const heldPair = window.__f202VHold.pair;
+        window.remoteFlushBatch = window.__f202VOriginalFlush;
+        if (heldPair) remoteFlushBatch(heldPair);
+      });
 
       // AC16, PS3.3 C.11.2.1.3.2. The windowless frame's first publish
       // already carries the automatic window: the record's window_source is
       // 1 and the settle batch precedes the first publish, so no
-      // unwindowed frame is ever drawn. The drawn bytes at stored 0, 16,
+      // unwindowed frame is ever drawn. The settle batch is held the way
+      // AC5 holds the flush, and the real canvas is read while it is held,
+      // so the observation is the publish itself and not the status
+      // sequence (review pass 1, D4). The drawn bytes at stored 0, 16,
       // 49, 82 and 98 are the hand values 0, 39, 125, 211, 253 through the
       // 1024-wide ramp.
       {
         await vpage.click("#source-dicomweb");
+        await vpage.locator("#remote-list button", { hasText: STUDY }).click();
+        await vpage.locator("#remote-list button", { hasText: SERIES }).click();
+        await vpage.locator("#remote-list button", { hasText: AUTOWIN }).click();
+        await state(vpage, FETCHED);
         const seqMark = await vpage.evaluate(() => window.__f202V.sequence.length);
-        await show(AUTOWIN);
+        await holdSettle();
+        await vpage.click("#remote-display");
+        // The record's arrival means the commit ran. The settle batch it
+        // scheduled is still held on the page, so no settle can have
+        // published.
+        await vpage.waitForFunction((mark) => window.__f202V.sequence.slice(mark)
+          .some((e) => e.dir === "in" && e.kind === "facts"), seqMark, { timeout: 30000 });
+        await vpage.waitForFunction(() => window.__f202VHold.held && window.__f202VHold.pair !== null,
+          null, { timeout: 8000 });
+        const untouched = await readPairGrid(10, 10, [[0, 0], [6, 1], [9, 4], [2, 8], [8, 9]]);
+        assert.ok(untouched.every((rgba) => rgba[3] === 0),
+          `a frame was drawn before the settle batch left the page: ${JSON.stringify(untouched)}`);
+        await releaseSettle();
         // The canvas publish rides the settle batch's reply, so the slice
         // below is read only once that reply has landed.
         await vpage.waitForFunction((mark) => window.__f202V.sequence.slice(mark)
@@ -1265,9 +1339,36 @@ async function main() {
       // inputs draws inverted first, 255, 191, 127, 0, and the user's
       // invert toggle replaces the explicit shape: toggle-off draws the
       // LINEAR bytes 0, 64, 128, 255 and toggle-on restores 255, 191, 127,
-      // 0, one inverse in the chain each time.
+      // 0, one inverse in the chain each time. The settle hold reads the
+      // canvas before the first settle batch leaves, so a publish before
+      // the batch that carries KIND_SET_INVERT(true) is caught on the
+      // canvas itself (review pass 1, D4).
       {
-        await show(MONO1);
+        // The pair canvas still carries the previous display's published
+        // bytes here, which is exactly the baseline the hold compares
+        // against. Both reads target the pair's own canvas, because the
+        // release empties the wrapper and the activation repopulates it
+        // only at the settle reply.
+        const before = await readPairGrid(4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]]);
+        if (await vpage.evaluate(() => remoteOwner !== null && remoteOwner !== undefined)) {
+          await vpage.click("#remote-local");
+        }
+        await state(vpage, IDLE);
+        await vpage.locator("#remote-list button", { hasText: MONO1 }).click();
+        await state(vpage, FETCHED);
+        const seqMark = await vpage.evaluate(() => window.__f202V.sequence.length);
+        await holdSettle();
+        await vpage.click("#remote-display");
+        await vpage.waitForFunction((mark) => window.__f202V.sequence.slice(mark)
+          .some((e) => e.dir === "in" && e.kind === "facts"), seqMark, { timeout: 30000 });
+        await vpage.waitForFunction(() => window.__f202VHold.held && window.__f202VHold.pair !== null,
+          null, { timeout: 8000 });
+        const during = await readPairGrid(4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]]);
+        assert.deepEqual(during, before,
+          "a frame was published before the settle batch that carries KIND_SET_INVERT(true)");
+        await releaseSettle();
+        await vpage.waitForFunction((mark) => window.__f202V.sequence.slice(mark)
+          .some((e) => e.dir === "in" && e.kind === "publish"), seqMark, { timeout: 30000 });
         assert.equal(await vpage.evaluate(() => remoteOwner.remoteInvert), true,
           "the record's inversion opened the remote session inverted");
         assert.deepEqual((await readGrid(4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]])).map((rgba) => rgba[0]),
@@ -1307,21 +1408,21 @@ async function main() {
         assert.deepEqual(counters, { adapterRequests: 0, webglContextAttempts: 0 },
           "the image route's render worker requests no adapter and attempts no WebGL2 context");
         // AC14, the declared source check: the worker script names
-      // requestAdapter only inside the counted wrapper, once in its comment
-      // and once as the counted call inside countedRequestAdapter.
-      {
-        const { readFileSync } = await import("node:fs");
-        const lines = readFileSync(new URL("../../src/render-worker.js", import.meta.url), "utf8").split("\n");
-        const sites = lines.map((line, at) => [at + 1, line])
-          .filter(([, line]) => line.includes("requestAdapter"));
-        assert.equal(sites.length, 2,
-          `requestAdapter is named ${sites.length} times, not in one counted wrapper and its comment`);
-        const wrapper = lines.findIndex((line) => line.includes("function countedRequestAdapter"));
-        const counted = sites.find(([, line]) => line.includes("return navigator.gpu.requestAdapter"));
-        assert.ok(wrapper >= 0 && counted && counted[0] > wrapper && counted[0] - wrapper <= 4,
-          "the requestAdapter call site sits outside the counted wrapper");
-      }
-      console.log("AC14: the image route's render worker counters read zero in the worker");
+        // requestAdapter only inside the counted wrapper, once in its
+        // comment and once as the counted call inside countedRequestAdapter.
+        {
+          const { readFileSync } = await import("node:fs");
+          const lines = readFileSync(new URL("../../src/render-worker.js", import.meta.url), "utf8").split("\n");
+          const sites = lines.map((line, at) => [at + 1, line])
+            .filter(([, line]) => line.includes("requestAdapter"));
+          assert.equal(sites.length, 2,
+            `requestAdapter is named ${sites.length} times, not in one counted wrapper and its comment`);
+          const wrapper = lines.findIndex((line) => line.includes("function countedRequestAdapter"));
+          const counted = sites.find(([, line]) => line.includes("return navigator.gpu.requestAdapter"));
+          assert.ok(wrapper >= 0 && counted && counted[0] > wrapper && counted[0] - wrapper <= 4,
+            "the requestAdapter call site sits outside the counted wrapper");
+        }
+        console.log("AC14: the image route's render worker counters read zero in the worker");
       }
 
       // AC12's driver pin: five pointer events in one task join one batch,
@@ -1442,7 +1543,15 @@ async function main() {
         assert.deepEqual(other, [], "no other outbound post carried a transfer");
         const inboundBuffers = (await vpage.evaluate(() => window.__f202V.inbound))
           .filter((entry) => entry.buffer);
-        assert.deepEqual(inboundBuffers, [], "an inbound message carried an ArrayBuffer");
+        assert.deepEqual(inboundBuffers, [], "an inbound message carried an ArrayBuffer or a view of one");
+        // The port wrap's own half: the wrap is live, and no page-side port
+        // post carried a transfer, so a frame relayed over a channel port
+        // is impossible to miss here.
+        const ports = await vpage.evaluate(() => ({ live: window.__f202V.portWrapLive,
+          posts: window.__f202V.portPosts }));
+        assert.equal(ports.live, true, "the MessagePort postMessage wrap never ran on this page");
+        assert.ok(ports.posts.length >= 1 && ports.posts.every((post) => post.transfers.length === 0),
+          `a page-side port post carried a transfer: ${JSON.stringify(ports.posts)}`);
         console.log(`AC12: the image route's outbound set is exact over ${decodeStages.length} stages and ${commands.length} batches`);
       }
 
@@ -1451,7 +1560,10 @@ async function main() {
     } finally { await sliceV.close(); }
 
     // The unarmed page ignores the wrong-uid query flag: no arming
-    // bootstrap, no flag list, so the query string arms nothing.
+    // bootstrap, no flag list, so the query string arms nothing. The same
+    // holds for the probe-adapter flag (review pass 1, N2): the unarmed
+    // page displays a frame and the render worker's own counters still
+    // read zero, so the flag armed no counted attempt.
     {
       const unarmedFlag = await browser.newPage({ viewport: { width: 1100, height: 800 } });
       try {
@@ -1460,6 +1572,30 @@ async function main() {
           window.__ocelliTestArming === undefined && window.__ocelliTestFlags === undefined), true,
           "the unarmed page armed from the wrong-uid query flag");
       } finally { await unarmedFlag.close(); }
+      const unarmedProbe = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+      try {
+        await unarmedProbe.goto(origin + "/?ocelli-test-probe-adapter");
+        assert.equal(await unarmedProbe.evaluate(() =>
+          window.__ocelliTestArming === undefined && window.__ocelliTestFlags === undefined), true,
+          "the unarmed page armed from the probe-adapter query flag");
+        await unarmedProbe.click("#source-synthetic");
+        await unarmedProbe.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+        await unarmedProbe.click("#source-dicomweb");
+        await unarmedProbe.locator("#remote-list button", { hasText: STUDY }).click();
+        await unarmedProbe.locator("#remote-list button", { hasText: SERIES }).click();
+        await unarmedProbe.locator("#remote-list button", { hasText: A }).click();
+        await state(unarmedProbe, FETCHED);
+        await unarmedProbe.click("#remote-display");
+        await state(unarmedProbe, SHOWN);
+        await unarmedProbe.waitForFunction(() => remoteOwner?.publishedFrame === 0
+          && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+        const probeWorker = unarmedProbe.workers().find((worker) =>
+          new URL(worker.url()).pathname === "/render-worker.js");
+        assert.ok(probeWorker, "the unarmed probe page's render worker is observable");
+        const counters = await probeWorker.evaluate(() => self.__ocelliWorkerCounters());
+        assert.deepEqual(counters, { adapterRequests: 0, webglContextAttempts: 0 },
+          `the unarmed probe page's counters read ${JSON.stringify(counters)}, not zero`);
+      } finally { await unarmedProbe.close(); }
     }
 
     // AC3 and AC14's positive controls, over the same release binary with
@@ -1507,11 +1643,11 @@ async function main() {
       // The stage refusal is the stage sentence, not the decode sentence:
       // an implementation that decoded first would answer through
       // "The remote frame could not be decoded. Code ...", so the stage
-      // sentence is what pins the refusal before decode. The stage
-      // sentence names image codes only at the decode reply, the shape
-      // page-remote.test.ts:673 to :699 pins, so the code itself is read
-      // in the Rust refusal test, not here.
-      await state(wrongPage, "The remote instance could not be staged.");
+      // sentence is what pins the refusal before decode. The sentence now
+      // names the decode route's own refusal code (review pass 1, D1), so
+      // the case asserts `wrong-uid` by name and a malformed UID the
+      // worker refuses under another name cannot pass for it.
+      await state(wrongPage, "The remote instance could not be staged. wrong-uid.");
       assert.equal(await wrongPage.evaluate(() => activeViewport().remoteDisplayed), false,
         "the wrong-uid refusal left the cell remote");
       assert.deepEqual(await localSnapshot(), localBefore,
