@@ -3671,6 +3671,11 @@ function remoteLostPointerCapture(event) {
     remoteClearWaveformPoints(vp, waveform); remoteQueueWaveform(vp, waveform, false);
   }
   if (drag?.remote && drag.id === event.pointerId) remoteEndGesture(drag);
+  // The lead ruling after review pass 6, S1: a sculpt whose capture is
+  // lost without a pointerup ends here as on pointerup, through
+  // sculptEnd, so what was pushed commits with its one history entry and
+  // the keyboard is never left held.
+  if (sculpt && sculpt.pointer === event.pointerId) sculptEnd();
 }
 
 function remoteVisibilityChanged() {
@@ -10067,6 +10072,10 @@ function imageExtentClient(vp) {
 
 /** One sculptor press: the nearest mark within the cursor radius is the drag's target. */
 function sculptBegin(vp, event) {
+  // The lead ruling after review pass 6, D1: a held sculpt owns the
+  // pointer, so a second press neither replaces the held drag nor takes
+  // the commit its pointerup owes it.
+  if (sculpt) return;
   if (!buildsReady() || typeof coreModule.sculptPush !== "function") {
     status.textContent = SCULPT_LIBRARY_MISSING;
     return;
@@ -14140,9 +14149,11 @@ function closeLayoutPicker() {
 
 // A press in another cell makes it active. Play stops, a draft and a W/L
 // drag are cancelled, and every control is read again from that viewport.
+// A held sculpt owns the pointer, the lead ruling after review pass 6,
+// D1: a second pointer pressing another cell mid-drag changes nothing.
 function activateUnder(event) {
   if (event.target === noteInput) return;
-  if (drag || move || grip) return;
+  if (drag || move || grip || sculpt) return;
   const vp = viewportAt(event.clientX, event.clientY);
   if (vp && vp.cell !== activeCell) setActive(vp.cell);
 }

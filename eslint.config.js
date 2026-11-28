@@ -661,8 +661,11 @@ const config = tseslint.config(
         notes: "readonly",
         keyImages: "readonly",
         // F-284's hold row reads the page's active cell across its two
-        // cell wheel case.
+        // cell wheel case, and its pass 6 rows read the page's held
+        // sculpt drag and release its capture through the wrap.
         activeCell: "readonly",
+        sculpt: "readonly",
+        wrap: "readonly",
         // F-245 dicomweb.mjs hashes the canvas with crypto.subtle and reads the
         // page documents and cache generation to prove remote steps keep them.
         // The staged-release steps read the page's provider through

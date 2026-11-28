@@ -33,6 +33,10 @@
 //             spline mark within the cursor radius commits no entry, a
 //             push after Save marks re-measures only the pushed mark, and
 //             a press outside the picture is judged from the press point.
+//             A second pointer pressing the other cell mid-drag, and a
+//             second press on the drag's own cell, change nothing, and a
+//             capture lost without a pointerup ends the drag, commits its
+//             push and hands the keys back.
 //   undo      AC3 and AC7. Draw a length, draw a rectangle, move the
 //             length's handle, erase the rectangle: Ctrl+Z twice restores
 //             the rectangle and the unmoved handle, Ctrl+Shift+Z once
@@ -982,11 +986,12 @@ export async function observeSculptor(page, seen) {
     throw new Error("the clamped push's undo did not restore the drawn ring");
   }
   // F-284 review pass 4, D2, the lead ruling, reworked on the pass 5
-  // rulings for D1, D2 and S1. A sculpt drag holds the view and the image
-  // for every input, as a move drag does: the wheel's held set, the
-  // Ctrl+wheel zoom guard and the keyboard's view guard include the
-  // sculpt drag, so the extent captured at the press stays the image's
-  // extent for the whole drag and no wheel or view key during the drag
+  // rulings for D1, D2 and S1 and on the pass 6 rulings for D1 and S1.
+  // A sculpt drag holds the view and the image for every input, as a
+  // move drag does for the wheel: the wheel's held set, the Ctrl+wheel
+  // zoom guard and the keyboard's view guard include the sculpt drag,
+  // so the extent captured at the press stays the image's extent for the
+  // whole drag and no wheel or view key during the drag
   // changes anything. The row runs in a two cell layout, draws a contour
   // whose right side stands two columns from the picture's right edge on
   // the 128 column synthetic, presses one column inside that side, and
@@ -1056,11 +1061,113 @@ export async function observeSculptor(page, seen) {
       }
     }
   };
+  // The lead ruling after review pass 6, S1: the sculpt ends and commits
+  // when the capture is lost without a pointerup, as on pointerup, so the
+  // keyboard is never left held. The row presses the drag on the drawn
+  // ring, releases the capture through releasePointerCapture alone, and
+  // reads the drag ended, the push committed as its one history entry,
+  // and a slice key acting again. The pressed button then lifts, its
+  // pointerup ending nothing because the drag already ended, and one
+  // undo restores the drawn ring, so the hold row below starts from the
+  // ring it reads. Columns (0028,0011) and Rows (0028,0010) of PS3.3
+  // C.7.6.3 fix the picture the push is clamped to.
+  const s1DepthBefore = await depth(page);
+  const s1RingBefore = (await notesOf(page, "contour")).at(-1);
+  const [s1X, s1Y] = await client(page, 125, 64);
+  await page.mouse.move(s1X, s1Y);
+  await page.mouse.down();
+  await holdDrive(0, 4);
+  const s1Pointer = await page.evaluate(() => (sculpt ? sculpt.pointer : null));
+  if (s1Pointer === null) throw new Error("the capture loss row's press never held a sculpt drag");
+  await page.evaluate((pointer) => { wrap.releasePointerCapture(pointer); }, s1Pointer);
+  await page.mouse.move(s1X, s1Y);
+  if (await page.evaluate(() => sculpt !== null)) {
+    throw new Error("releasing the capture without a pointerup left the sculpt drag held");
+  }
+  await settled(page);
+  if ((await depth(page)) !== s1DepthBefore + 1) {
+    throw new Error("the capture loss commit added " + ((await depth(page)) - s1DepthBefore) + " history entries, not one");
+  }
+  const s1IndexBefore = await page.evaluate(() => activeViewport().viewIndex);
+  await page.keyboard.press("ArrowDown");
+  if ((await page.evaluate(() => activeViewport().viewIndex)) === s1IndexBefore) {
+    throw new Error("a key still did nothing after the capture loss ended the sculpt drag");
+  }
+  await page.keyboard.press("ArrowUp");
+  if ((await page.evaluate(() => activeViewport().viewIndex)) !== s1IndexBefore) {
+    throw new Error("the slice step back after the capture loss did not restore the index");
+  }
+  await page.mouse.up();
+  await undoKey(page);
+  await settled(page);
+  const s1RingUndone = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(s1RingUndone.points) !== JSON.stringify(s1RingBefore.points)) {
+    throw new Error("the capture loss commit's undo did not restore the drawn ring");
+  }
+  await page.locator("#tool-pan").click();
+  await click(page, [60, 12]);
+  await page.locator("#tool-sculpt").click();
   const [holdX, holdY] = await client(page, 125, 64);
   await page.mouse.move(holdX, holdY);
+  const holdDepthBefore = await depth(page);
   await page.mouse.down();
   await holdDrive(0, 5);
   const holdViewBefore = await readView();
+  // The lead ruling after review pass 6, D1: a held sculpt owns the
+  // pointer. A second pointer pressing the other cell mid-drag neither
+  // makes that cell active nor touches the held drag, and a second press
+  // on the drag's own cell neither replaces the held drag nor takes the
+  // commit its pointerup owes it. The other cell's centre sits clear of
+  // every mark, and the held drag's state and the ring read the same
+  // either side of both presses.
+  const holdSculptBefore = await page.evaluate(() => (sculpt ? {
+    pointer: sculpt.pointer, cell: sculpt.cell, key: sculpt.key, tracking: sculpt.tracking
+  } : null));
+  if (!holdSculptBefore) throw new Error("the hold row's press never held a sculpt drag");
+  const holdRingAtSecond = (await notesOf(page, "contour")).at(-1);
+  const holdCellAtSecond = await page.evaluate(() => activeCell);
+  const [holdSecondX, holdSecondY] = await page.evaluate(() => {
+    const box = document.querySelector('.cell[data-cell="1"]').getBoundingClientRect();
+    return [box.left + box.width / 2, box.top + box.height / 2];
+  });
+  await page.evaluate(([x, y]) => {
+    const cell = document.querySelector('.cell[data-cell="1"]');
+    const base = { bubbles: true, cancelable: true, pointerId: 7, pointerType: "touch", isPrimary: false };
+    cell.dispatchEvent(new window.PointerEvent("pointerdown", { ...base, button: 0, buttons: 1, clientX: x, clientY: y }));
+    cell.dispatchEvent(new window.PointerEvent("pointerup", { ...base, button: 0, buttons: 0, clientX: x, clientY: y }));
+  }, [holdSecondX, holdSecondY]);
+  if ((await page.evaluate(() => activeCell)) !== holdCellAtSecond) {
+    throw new Error("a second pointer's press on the other cell during the sculpt drag made that cell active");
+  }
+  const holdSculptAtSecond = await page.evaluate(() => (sculpt ? {
+    pointer: sculpt.pointer, cell: sculpt.cell, key: sculpt.key, tracking: sculpt.tracking
+  } : null));
+  if (JSON.stringify(holdSculptAtSecond) !== JSON.stringify(holdSculptBefore)) {
+    throw new Error("a second pointer's press on the other cell changed the held sculpt drag: " + JSON.stringify(holdSculptAtSecond) + " after " + JSON.stringify(holdSculptBefore));
+  }
+  const holdRingAfterSecond = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(holdRingAfterSecond.points) !== JSON.stringify(holdRingAtSecond.points)) {
+    throw new Error("a second pointer's press on the other cell changed the ring");
+  }
+  const [holdAgainX, holdAgainY] = await client(page, 127.5, 64);
+  await page.evaluate(([x, y]) => {
+    try {
+      document.querySelector('.cell[data-cell="' + activeCell + '"]').dispatchEvent(new window.PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, pointerId: 8, pointerType: "pen", isPrimary: false,
+        button: 0, buttons: 1, clientX: x, clientY: y
+      }));
+    } catch {
+      // A press that replaced the held drag would take the capture of a
+      // pointer the page has never seen and throw here. The state read
+      // after this one catches the replacement either way.
+    }
+  }, [holdAgainX, holdAgainY]);
+  const holdSculptAtAgain = await page.evaluate(() => (sculpt ? {
+    pointer: sculpt.pointer, cell: sculpt.cell, key: sculpt.key, tracking: sculpt.tracking
+  } : null));
+  if (JSON.stringify(holdSculptAtAgain) !== JSON.stringify(holdSculptBefore)) {
+    throw new Error("a second pointer's press on the drag's own cell replaced the held sculpt drag: " + JSON.stringify(holdSculptAtAgain) + " after " + JSON.stringify(holdSculptBefore));
+  }
   // The wheel's held set includes the sculpt drag, the pass 5 S1 ruling:
   // a wheel over the other cell mid-drag neither makes that cell active
   // nor touches the drag.
@@ -1099,6 +1206,26 @@ export async function observeSculptor(page, seen) {
   const holdRingAfter = (await notesOf(page, "contour")).at(-1);
   if (JSON.stringify(holdRingAfter.points) === JSON.stringify(holdRingBefore.points)) {
     throw new Error("the drag with the wheels and the keys moved nothing, so the row proves nothing");
+  }
+  // The lead ruling after review pass 6, D1: the first mark's history
+  // entry is unchanged by the second pointer's presses. The drag commits
+  // exactly one entry, one undo restores the drawn ring and one redo
+  // re-applies the push, so the row leaves the stacks as it found them.
+  const holdDepthAfter = await depth(page);
+  if (holdDepthAfter !== holdDepthBefore + 1) {
+    throw new Error("the sculpt drag committed " + (holdDepthAfter - holdDepthBefore) + " history entries, not one");
+  }
+  await undoKey(page);
+  await settled(page);
+  const holdRingUndone = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(holdRingUndone.points) !== JSON.stringify(holdRingBefore.points)) {
+    throw new Error("the sculpt drag's history entry did not restore the drawn ring");
+  }
+  await redoKey(page);
+  await settled(page);
+  const holdRingRedone = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(holdRingRedone.points) !== JSON.stringify(holdRingAfter.points)) {
+    throw new Error("the sculpt drag's redo did not re-apply the pushed ring");
   }
   await page.locator("#layout").click();
   await page.locator('#layout-picker [data-columns="1"][data-rows="1"]').click();
