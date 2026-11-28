@@ -2073,3 +2073,11 @@ this story, and its rotation stays centred at the volume centre.
 - **S1.** Each canvas-table rejection carries its own code and fixed name. Only ExtentUnavailable is `oversize-surface`. A busy table, an absent surface, tier C with no device, and a SurfaceError are each named for what they are. The Rust map test asserts each mapping on its own, and the JS vocabulary row lists every name.
 - **S2.** The angle row reads the redrawn bitmap and asserts that it changed, beside the facts.
 - **N1.** The tier C branch requires the worker's instrumentation marker, so an uninstrumented worker is red rather than read as an adapter that answered null.
+
+## Lead rulings after slice D review pass 7
+
+- **D1.** The angle row draws and selects a mark before it focuses the angle field, then types Backspace, Delete, a leading `-` and one ArrowUp as well as the digits, so each of its unchanged checks watches a key that would reach a shortcut. Restoring the old `typingTarget` turns each check red on its own.
+- **D2.** The worker's draw tick reports the plane it drew, and the angle row asserts that the report names the committed angle. A resize redraws only the held plane and reports that plane, so a skipped `show_ortho` or a skipped tick goes red. The fingerprint check stays beside it.
+- **S1.** The comments in `canvas_rejection.rs` and `lib.rs` say that the host pins the name map only, and that which variant each canvas-table site builds compiles for wasm32 alone and is watched by the browser rows.
+- **N1.** Enter commits the angle and returns focus to the cell, so the arrows step slices again.
+- **N2.** In an MPR cell, Backspace and Delete delete nothing the cell does not draw.
