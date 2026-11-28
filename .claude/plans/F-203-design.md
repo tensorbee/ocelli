@@ -2110,3 +2110,11 @@ validity, with everything else it states unchanged.
 - **S3.** The hook test drives the installed hook against a stub viewport whose facts change and whose facts stay, and asserts each outcome, so inverting the comparison goes red.
 - **S4.** The test reads the residency budget from `crates/ocelli-volume/src/volume.rs` rather than restating the number.
 - **S5** closes when slice D merges into this branch.
+
+## Lead rulings after slice E review pass 3
+
+- **Correction to the pass 2 ruling S4.** The residency budget lives in `crates/ocelli-wasm/src/volume.rs`, not `crates/ocelli-volume/src/volume.rs`. The test already reads the right file.
+- **D1.** Each early end's message is built by a pure function that names the cause, refusal or stale reply, with its count, including the events of a window that never closed and a refusal whose id is not the post's. Unit rows drive each shape, a refusal and a stale discard for the first plane and for a step, and assert the message and the count.
+- **D2.** `ensureMprWorkload` runs inside `withRun`'s `try`, and it removes its own partial directory when any write fails. A unit row injects a failing write part way and asserts no directory is left.
+- **S1.** A unit row drives `ensureMprWorkload` itself over the budget and asserts it refuses before any file is written, so deleting its budget call goes red.
+- **N1.** `tierMismatches` is either read where the samples are judged or not returned. **N2.** A row at exactly the budget is accepted, matching the worker's `>`.
