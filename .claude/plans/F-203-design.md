@@ -2020,3 +2020,31 @@ this story, and its rotation stays centred at the volume centre.
   the plan's contract gains it. `extents` crosses as a plain array of
   three numbers, the contract's shape. The `file-window-index` refusal
   carries its own nonzero code in the refusal table, never 0.
+
+## Lead rulings after slice D review pass 3, 2026-11-28
+
+- **The consumed adapter, fixed in ocelli-render.** Review pass 3 found the
+  cause of tiers A and B never binding: `resolve_adapter`
+  (`crates/ocelli-render/src/probe.rs`) keeps the winning adapter after
+  `measure_candidates` has already opened and dropped a probe device on it,
+  and `ResolvedAdapter::open` then asks that adapter for a second device.
+  The pinned wgpu 30.0.1 documents that an adapter creates one device
+  (`src/api/adapter.rs:44-47`), and the browser's WebGPU enforces it.
+  `GpuContext::recover` reuses the same adapter, so recovery fails the same
+  way. The fix is in `ocelli-render`, the only crate that may create a
+  device: on wasm32 `ResolvedAdapter::open` requests a fresh adapter from
+  the instance it kept, with the options the enumeration used, refuses by
+  its own name unless the fresh adapter's facts match the resolved
+  candidate, so the tier never changes silently, and opens the device on
+  the fresh adapter. Native behaviour is unchanged. `recover` goes through
+  the same path.
+- **One detection per worker.** `canvas::resolved_tier` reuses the adapter
+  the worker already resolved rather than running a second detection.
+- **The detection's busy wait** of about 5 s per timed run, from `run`
+  spinning on `device.poll`, is filed as its own story and is not this
+  slice.
+- **The tier row asserts a drawn plane.** With WebGPU enabled on this host
+  the row asserts the bind answers a GPU tier, the facts arrive and the
+  plane's pixels match the hand-computed values, fitted to the cell. A
+  refusal is a red row. A host with no adapter still ends on tier C and
+  says so.
