@@ -1062,7 +1062,9 @@ describe("local asynchronous work across remote activation and release", () => {
     let finishGrey: (value: unknown) => void = () => {};
     const fetchGrey = vi.fn(() => new Promise(resolve => { finishGrey = resolve; }));
     const showIndex = vi.fn(), copyWindow = vi.fn();
-    Object.assign(run.h.context, { fetchGrey, showIndex, copyWindow, setWindowNotice: vi.fn(), windowNotice: "" });
+    // F-246 review pass 3. chooseWindow now asks the cap refusal beside its
+    // trial, and this harness's image derives no display request.
+    Object.assign(run.h.context, { fetchGrey, showIndex, copyWindow, setWindowNotice: vi.fn(), windowNotice: "", displayTargetRefusal: () => "" });
     runInContext(functions.get("videoImage")!, run.h.context);
     runInContext(functions.get("chooseWindow")!, run.h.context);
     const original = { center: 40, width: 400, fn: "LINEAR" };

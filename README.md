@@ -179,8 +179,12 @@ chain's own values at the drawn size, Reset keeps the mode, and the window
 and zoom links never copy the choice. A waveform or a video frame refuses
 by name, and a Linear target that would exceed the device pixel cap refuses
 with its named sentence before any geometry changes, at the choice, the zoom
-gesture, a linked zoom, one to one and a device pixel ratio change alike,
-each keeping the committed mode and the last usable frame. While Linear is
+gesture, a linked zoom, one to one, a window drag or window choice and a
+device pixel ratio change alike, each keeping the committed mode and the
+last usable frame: the ratio change keeps the kept frame laid out at the
+zoom its label names, a refused window keeps the drawn window the corner
+names, and the sentence leaves the status line when the refusal no longer
+holds. While Linear is
 selected the magnify lens refuses with its own sentence, because its
 sampling is nearest only, and shows again on the return to Nearest. The Use
 book the viewer

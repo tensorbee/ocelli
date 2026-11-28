@@ -6794,8 +6794,9 @@ async function pumpMain(vp) {
         // over the cap, a device pixel ratio change among them, refuses
         // before the request is built. The committed mode and the last
         // usable frame stay, a trial ends, and the named refusal shows for
-        // the active cell. The choice, the gesture, the link and one to one
-        // refuse earlier through the same displayTargetRefusal.
+        // the active cell. The choice, the gesture, the link, one to one,
+        // the window drag and the window choice refuse earlier through the
+        // same displayTargetRefusal.
         const capRefusal = displayTargetRefusal(image, vp);
         if (capRefusal) {
           if (vp.interpTrial) {
@@ -7143,11 +7144,11 @@ const DISPLAY_TARGET_REFUSAL = "The display target is larger than this preview w
 
 // F-246, review pass 2 D1. The cap refusal beside the one derivation. Every
 // point that commits a display target, the choice, the zoom gesture, the
-// zoom link, one to one and the send the pump owes, asks this one function,
-// which derives the hypothetical or committed view's request through
-// displayRequestFor and names the refusal when its extent exceeds the cap.
-// A view that derives no display request, a Nearest among them, is never
-// refused here.
+// zoom link, one to one, the window drag and the window choice, and the
+// send the pump owes, asks this one function, which derives the
+// hypothetical or committed view's request through displayRequestFor and
+// names the refusal when its extent exceeds the cap. A view that derives no
+// display request, a Nearest among them, is never refused here.
 function displayTargetRefusal(image, view) {
   const display = displayRequestFor(image, view);
   if (display && display[1] * display[2] > DISPLAY_TARGET_CAP) return DISPLAY_TARGET_REFUSAL;
@@ -8513,8 +8514,16 @@ function layoutViewport(vp) {
   let drawnH = pictureH;
   const displayGrey = vp.grey && vp.grey.sourceWidth != null;
   if (!one && displayGrey && !vp.oneBacking) {
-    drawnW = vp.grey.width / ratio;
-    drawnH = vp.grey.height / ratio;
+    // F-246, review pass 3 D2. While the cap refusal holds, the pump sends
+    // no request the layout could relay out, so the kept raster keeps its
+    // CSS extent at the named zoom: the picture extent the scale names, not
+    // grey.width over the new ratio, which would halve the picture on
+    // screen while the zoom label stays true. The first layout where the
+    // refusal no longer holds relays out at the reply extent again.
+    if (!displayTargetRefusal(currentImage(vp), vp)) {
+      drawnW = vp.grey.width / ratio;
+      drawnH = vp.grey.height / ratio;
+    }
   }
   if (one && displayGrey) {
     vp.cssScaleX = extents.alongColumns / ratio / imageWidth;
@@ -8646,6 +8655,16 @@ function layoutViewport(vp) {
   syncTextScale(vp);
   paintSelection(vp);
   if (dom.lens) renderLens(vp);
+  // F-246, review pass 3 N1. The cap sentence leaves the status line at the
+  // first layout where the active cell's own view no longer derives an
+  // over-cap target, the same re-check the zoom refusal reason applies in
+  // the corner paint: a fit retry commits, a Nearest commit lands, a one to
+  // one is admitted, the ratio returns to 1, and the sentence does not
+  // outlive the refusal that named it.
+  if (vp.cell === activeCell && status.textContent === DISPLAY_TARGET_REFUSAL
+    && !displayTargetRefusal(currentImage(vp), vp)) {
+    status.textContent = "";
+  }
   vp.layoutDirty = false;
   vp.layoutStamp = stamp;
   // F-246. A layout whose raster the last grey does not match owes a
@@ -9302,6 +9321,19 @@ async function chooseWindow(vp, next, options = {}) {
   const propagate = options.propagate !== false;
   const image = currentImage(vp);
   if (!image || !drawable(image.info)) return false;
+  // F-246, review pass 3 D1. The window choice refuses before its trial is
+  // built or sent: a committed Linear whose target the current ratio
+  // derives over the cap keeps the committed window and the last usable
+  // frame, the named refusal shows for the active cell, and no over-cap
+  // request reaches the wire. The check reads the trial's own derivation:
+  // the trial overrides the window state only, and the window never enters
+  // the display extent, so the viewport's view without a trial mode derives
+  // the request the trial would send.
+  const capRefusal = displayTargetRefusal(image, { ...vp, interpTrial: null });
+  if (capRefusal) {
+    if (vp.cell === activeCell) status.textContent = capRefusal;
+    return false;
+  }
   const token = vp.loadToken;
   const index = vp.viewIndex;
   // F-280, round 2 ruling D10. Whether the source is the active cell is
@@ -9768,6 +9800,17 @@ async function scheduleLive(vp) {
   }
   const image = currentImage(vp);
   if (!image || !vp.draftWindow || vp.tileMode) return;
+  // F-246, review pass 3 D1. The live drag's request refuses before it is
+  // built: a view whose committed or trialled Linear derives a target over
+  // the cap sends nothing and keeps the last usable frame, and the named
+  // refusal shows for the active cell. The drag's move handler refuses
+  // before the draft is written, so this guard holds for a refusal that
+  // began after the drag did, and no path can send what the pump refuses.
+  const capRefusal = displayTargetRefusal(image, vp);
+  if (capRefusal) {
+    if (vp.cell === activeCell) status.textContent = capRefusal;
+    return;
+  }
   // A remote frame owns the cell: no local trial request is sent and no
   // local repaint follows.
   if (remoteOwns(vp)) return;
@@ -10103,6 +10146,17 @@ function onPointerMove(event) {
     while (drag.moved >= 24) { drag.moved -= 24; showIndex(vp, vp.viewIndex + 1); }
     while (drag.moved <= -24) { drag.moved += 24; showIndex(vp, vp.viewIndex - 1); }
   } else if (mode === "wl") {
+    // F-246, review pass 3 D1. The live drag refuses before the draft is
+    // written: an over-cap view keeps the drawn window, so the corner keeps
+    // naming the window the screen shows and no draft exists for the drag
+    // end to commit, and the named refusal shows. scheduleLive refuses the
+    // request beside this, so the two send paths of the drag both refuse.
+    const wlImage = currentImage(vp);
+    const wlRefusal = wlImage ? displayTargetRefusal(wlImage, vp) : "";
+    if (wlRefusal) {
+      if (vp.cell === activeCell) status.textContent = wlRefusal;
+      return;
+    }
     const speed = Math.max(0.5, Math.abs(drag.originWidth) / 200);
     const minWidth = drag.originFn === "LINEAR" ? 1 : 0.01;
     vp.draftWindow = {
@@ -15345,6 +15399,15 @@ function copyZoom(source) {
       // F-204. The source's mode propagates, and each target's own guards
       // run against its own frame, cell and ratio. An unsuitable target
       // keeps its own mode and scale.
+      // F-246, review pass 3 N2. The link's one-to-one entry refuses its
+      // over-cap target with the named sentence, the same sentence the
+      // target's own requesting entry shows, so a linked zoom refuses with
+      // its named sentence in the documents' words. A target unsuitable for
+      // other reasons keeps its own mode silently, the convention its own
+      // unsuitability follows.
+      const linkImage = currentImage(vp);
+      const linkRefusal = linkImage ? displayTargetRefusal(linkImage, { ...vp, zoomMode: "one" }) : "";
+      if (linkRefusal) { status.textContent = linkRefusal; continue; }
       enterOneToOne(vp, false);
       continue;
     }

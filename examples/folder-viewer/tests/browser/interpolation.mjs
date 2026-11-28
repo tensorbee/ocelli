@@ -1,4 +1,4 @@
-/* global remoteOwner, getComputedStyle */
+/* global remoteOwner, getComputedStyle, setActive */
 // F-246 slice C. The per-cell interpolation selector in the folder viewer,
 // through real preview replies and the real remote canvas.
 //
@@ -59,7 +59,13 @@
 // a new series starts Nearest with no trial, an over-cap Linear zoom
 // refuses before the zoom changes with the named refusal and the last
 // usable frame, a minified Nearest cell keeps nearest rendering, and AC1's
-// 2x2 fixture draws 139 on a real canvas at target 1x1.
+// 2x2 fixture draws 139 on a real canvas at target 1x1. The review pass 3
+// rows: a refused ratio change keeps the kept raster's extent at the named
+// zoom and the window drag and window choice refuse before they send, the
+// cap sentence leaves the status line when the refusal no longer holds, a
+// one-to-one entry over the cap refuses with the named sentence and so does
+// the zoom link's one-to-one entry, and the refused link keeps the linked
+// cell's own scale and label.
 //
 // The script starts the release viewer with OCELLI_PORT=0, reads the one
 // URL it prints and stops it by its PID, through tools/bench's pinned
@@ -525,6 +531,27 @@ function capturePreviews(page) {
   return state;
 }
 
+/**
+ * A device pixel ratio change with the CSS viewport held constant, one to
+ * one.mjs's changeRatio: a device scale factor only override updates
+ * window.devicePixelRatio and the query values but dispatches no
+ * MediaQueryList change event in this Chromium, and the pending change
+ * dispatches on the next evaluation pass. A clipped raw CDP page capture is
+ * one that neither resizes nor lays out, and unlike an unclipped one it
+ * dispatches the pending change reliably on every transition, so the
+ * override is followed by one.
+ */
+async function changeRatio(page, session, factor) {
+  const size = page.viewportSize();
+  await session.send("Emulation.setDeviceMetricsOverride", {
+    width: size.width, height: size.height, deviceScaleFactor: factor, mobile: false,
+  });
+  await session.send("Page.captureScreenshot", {
+    format: "png",
+    clip: { x: 0, y: 0, width: size.width, height: size.height, scale: 1 },
+  });
+}
+
 async function waitBacking(page, cell, want) {
   await page.waitForFunction(({ cell, want }) => {
     const canvas = viewports[cell].dom.canvas;
@@ -592,6 +619,14 @@ async function main() {
       part10("2.25.246121", sopSeriesB, sopSeriesB, 2, 1, 32, 32, rampB));
     writeFileSync(join(oneFolder, "f246-d1.dcm"),
       part10("2.25.246131", "2.25.246103", "2.25.246104", 3, 1, 128, 96, (x) => 2 * x, "0.7\\0.5"));
+    // F-246 review pass 3, S2 and N2. A frame whose identity target exceeds
+    // the preview's 8192 by 8192 device pixel cap: 700 by 1000 stored with
+    // Pixel Spacing 1\100, PS3.3 10.7.1.3's spacing order, so the identity
+    // target is 70000 by 1000 device pixels, 70 megapixels, over the page's
+    // own 8192 by 8192 cap.
+    writeFileSync(join(oneFolder, "f246-g1.dcm"),
+      part10("2.25.246141", "2.25.246141", "2.25.246105", 4, 1, 700, 1000,
+        (x, y) => (x + 3 * y) % 256, "1\\100"));
 
     const { chromium } = await loadPlaywright();
     const browser = await chromium.launch({ headless: true });
@@ -933,6 +968,11 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // The following legs derive their bytes at the fit extent again.
     await page.keyboard.press("Shift+r");
     await waitBacking(page, 0, fitWant);
+    // F-246 review pass 3, N1. The fit retry commits a display reply at the
+    // fit extent, and the cap sentence leaves the status line at that
+    // commit's paint, so it does not outlive the refusal that named it.
+    const capRetryStatus = await page.evaluate(() => document.getElementById("status").textContent);
+    assert.equal(capRetryStatus, "", "the cap sentence clears when the fit retry commits");
     observations.push({ case: "cap-refusal", usable, capWant });
     console.error("case done:", "cap-refusal");
 
@@ -1025,6 +1065,15 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     await page.waitForTimeout(300);
     const linkUsable = await cellState(page, 1, points);
     const linkStatus = await page.evaluate(() => document.getElementById("status").textContent);
+    // F-246 review pass 3, S1. The refused link's own claim is the linked
+    // cell's geometry: its scale and its zoom label, read after the last
+    // admitted zoom and asserted against the refused zoom's result below,
+    // so disabling the link's own refusal goes red on the geometry it
+    // would have kept.
+    const linkKeptView = await page.evaluate(() => ({
+      scale: viewports[1].scale,
+      zoom: (viewports[1].dom.corners.br.textContent || "").split("\n")[1],
+    }));
     const linkRun = await page.evaluate(() => {
       const rect = viewports[0].dom.canvas.getBoundingClientRect();
       zoomAt(viewports[0], rect.left + rect.width / 2, rect.top + rect.height / 2, 4);
@@ -1035,6 +1084,12 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
         sourceScale: viewports[0].scale,
       };
     });
+    assert.equal(linkRun.targetScale, linkKeptView.scale,
+      "the refused link keeps the linked cell's own scale");
+    const linkZoomAfter = await page.evaluate(() =>
+      (viewports[1].dom.corners.br.textContent || "").split("\n")[1]);
+    assert.equal(linkZoomAfter, linkKeptView.zoom,
+      "the refused link keeps the linked cell's zoom label");
     assert.equal(linkRun.status, CAP_SENTENCE, "the linked zoom shows the named cap refusal");
     const linkRefused = await cellState(page, 1, points);
     assert.equal(linkRefused.select, "1", "the refused link keeps the committed Linear");
@@ -1090,6 +1145,156 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     observations.push({ case: "cap-refusal-choice", scale: choiceCapRun.scale });
     console.error("case done:", "cap-refusal-choice");
 
+    // F-246 review pass 3, D1, D2 and N1. A device pixel ratio change
+    // re-derives the committed Linear cell's target over the cap: the pump's
+    // send point refuses, the kept raster keeps its CSS extent at the named
+    // zoom so the picture on screen stays the size the zoom label names,
+    // and the window drag and the window choice refuse before they send, so
+    // no over-cap request reaches the wire and the corner keeps naming the
+    // window actually drawn. The ratio returns to 1 and the sentence leaves
+    // with the refusal, and a Nearest commit and an admitted one to one
+    // clear it the same way.
+    await page.evaluate(() => setActive(1));
+    const ratioSession = await page.context().newCDPSession(page);
+    const ratioBefore = await page.evaluate(() => {
+      const vp = viewports[1];
+      const rect = vp.dom.canvas.getBoundingClientRect();
+      return {
+        stamp: vp.layoutStamp,
+        css: [rect.width, rect.height],
+        backing: [vp.dom.canvas.width, vp.dom.canvas.height],
+        scale: vp.scale,
+        aspectX: vp.aspectX,
+        imageWidth: vp.imageWidth,
+        fitted: fitScale(vp),
+        window: (vp.dom.corners.br.textContent || "").split("\n")[0],
+        label: (vp.dom.corners.br.textContent || "").split("\n")[1],
+      };
+    });
+    assert.ok(ratioBefore.scale * ratioBefore.imageWidth * ratioBefore.aspectX <= 8192
+      && ratioBefore.scale * 2 * ratioBefore.imageWidth * ratioBefore.aspectX > 8192,
+      "the cell is zoomed near the cap: under it at ratio 1, over it at ratio 2");
+    const ratioMark = previews.headers.length;
+    await changeRatio(page, ratioSession, 2);
+    await page.waitForFunction((stamp) => viewports[1].layoutStamp !== stamp,
+      ratioBefore.stamp, { timeout: 20000 });
+    await page.waitForFunction((sentence) => document.getElementById("status").textContent === sentence,
+      CAP_SENTENCE, { timeout: 20000 });
+    const ratioAtTwo = await page.evaluate(() => {
+      const vp = viewports[1];
+      const rect = vp.dom.canvas.getBoundingClientRect();
+      return {
+        stamp: vp.layoutStamp,
+        css: [rect.width, rect.height],
+        backing: [vp.dom.canvas.width, vp.dom.canvas.height],
+        scale: vp.scale,
+        status: document.getElementById("status").textContent,
+      };
+    });
+    assert.equal(ratioAtTwo.status, CAP_SENTENCE, "the ratio change shows the named cap refusal");
+    assert.deepEqual(ratioAtTwo.backing, ratioBefore.backing,
+      "the refused ratio change keeps the kept raster's backing");
+    // D2. The kept raster lays out at the extent the named zoom lays out,
+    // the picture extent the scale names, not grey.width over the new ratio,
+    // which would halve the picture on screen while the label stays true.
+    const namedExtent = ratioBefore.scale * ratioBefore.imageWidth * ratioBefore.aspectX;
+    assert.ok(Math.abs(ratioAtTwo.css[0] - namedExtent) <= 1
+      && Math.abs(ratioAtTwo.css[0] - ratioBefore.css[0]) <= 1,
+      "the kept raster keeps its CSS extent at the named zoom");
+    assert.equal(ratioAtTwo.scale, ratioBefore.scale, "the refused ratio change keeps the scale");
+    const labelAtTwo = await page.evaluate(() => Math.round(viewports[1].scale / fitScale(viewports[1]) * 100) + "%");
+    assert.equal(ratioBefore.label, "Zoom " + labelAtTwo, "the zoom label names the scale before the change");
+    const labelReadAtTwo = await page.evaluate(() =>
+      (viewports[1].dom.corners.br.textContent || "").split("\n")[1]);
+    assert.equal(labelReadAtTwo, "Zoom " + labelAtTwo, "the zoom label stays true across the refused change");
+    assert.deepEqual(previews.headers.slice(ratioMark).filter((request) => request.mode === "1"), [],
+      "the pump sends no display request at ratio 2");
+
+    // D1, the window drag. The live drag refuses before the draft is
+    // written and before its request is built: the corner keeps naming the
+    // window the screen shows, and no request rides the wire.
+    const dragMark = previews.headers.length;
+    await page.keyboard.press("w");
+    const dragBox = await page.evaluate(() => {
+      const rect = viewports[1].dom.canvas.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    });
+    await page.mouse.move(dragBox.x, dragBox.y);
+    await page.mouse.down();
+    await page.mouse.move(dragBox.x + 60, dragBox.y + 40, { steps: 8 });
+    await page.mouse.up();
+    const dragAtTwo = await page.evaluate(() => ({
+      window: (viewports[1].dom.corners.br.textContent || "").split("\n")[0],
+      status: document.getElementById("status").textContent,
+    }));
+    assert.deepEqual(previews.headers.slice(dragMark).filter((request) => request.mode === "1"), [],
+      "the window drag sends no display request over the cap");
+    assert.equal(dragAtTwo.window, ratioBefore.window,
+      "the corner keeps naming the window actually drawn");
+    assert.equal(dragAtTwo.status, CAP_SENTENCE, "the refused drag shows the named cap refusal");
+
+    // D1, the window choice. The trial refuses before it is sent: no
+    // request, the committed window stays, the corner stays true.
+    const choiceMark = previews.headers.length;
+    await page.evaluate(() => chooseWindow(viewports[1],
+      { override: { center: "90", width: "280", fn: "LINEAR" } }));
+    await page.waitForTimeout(300);
+    const choiceAtTwo = await page.evaluate(() => ({
+      window: (viewports[1].dom.corners.br.textContent || "").split("\n")[0],
+      status: document.getElementById("status").textContent,
+    }));
+    assert.deepEqual(previews.headers.slice(choiceMark).filter((request) => request.mode === "1"), [],
+      "the window choice sends no display request over the cap");
+    assert.equal(choiceAtTwo.window, ratioBefore.window,
+      "the refused choice keeps the drawn window in the corner");
+    assert.equal(choiceAtTwo.status, CAP_SENTENCE, "the refused choice shows the named cap refusal");
+
+    // N1, the ratio's return. The refusal no longer holds, and the sentence
+    // leaves the status line at the relayout's paint.
+    await changeRatio(page, ratioSession, 1);
+    await page.waitForFunction((stamp) => viewports[1].layoutStamp !== stamp,
+      ratioAtTwo.stamp, { timeout: 20000 });
+    const backAtOne = await page.evaluate(() => {
+      const vp = viewports[1];
+      const rect = vp.dom.canvas.getBoundingClientRect();
+      return {
+        status: document.getElementById("status").textContent,
+        css: [rect.width, rect.height],
+        backing: [vp.dom.canvas.width, vp.dom.canvas.height],
+      };
+    });
+    assert.equal(backAtOne.status, "", "the cap sentence clears when the ratio returns to 1");
+    assert.deepEqual(backAtOne.backing, ratioBefore.backing, "the return keeps the raster");
+    assert.ok(Math.abs(backAtOne.css[0] - ratioBefore.css[0]) <= 1,
+      "the return keeps the named extent");
+
+    // N1, the Nearest commit and the admitted one to one. The over-cap zoom
+    // refuses again under Linear, the Nearest commit draws the source-size
+    // reply and the sentence leaves at that paint, and the admitted
+    // one-to-one keeps it away.
+    await page.evaluate(() => {
+      const rect = viewports[1].dom.canvas.getBoundingClientRect();
+      zoomAt(viewports[1], rect.left + rect.width / 2, rect.top + rect.height / 2, 4);
+    });
+    const reRefused = await page.evaluate(() => document.getElementById("status").textContent);
+    assert.equal(reRefused, CAP_SENTENCE, "the over-cap zoom shows the sentence again");
+    await choose(page, 1, 0);
+    await page.waitForFunction(() => viewports[1].dom.interpSelect.value === "0"
+      && !viewports[1].interpTrial, null, { timeout: 20000 });
+    const nearestCleared = await page.evaluate(() => document.getElementById("status").textContent);
+    assert.equal(nearestCleared, "", "the cap sentence clears when the Nearest commit lands");
+    await page.keyboard.press("\\");
+    await page.waitForFunction(() => viewports[1].zoomMode === "one", null, { timeout: 20000 });
+    const oneToOneCleared = await page.evaluate(() => ({
+      status: document.getElementById("status").textContent,
+      mode: viewports[1].zoomMode,
+    }));
+    assert.equal(oneToOneCleared.mode, "one", "the Nearest one to one is admitted");
+    assert.equal(oneToOneCleared.status, "", "the admitted one to one keeps the sentence away");
+    await page.evaluate(() => setActive(0));
+    observations.push({ case: "ratio-refusal", atTwo: ratioAtTwo, backAtOne });
+    console.error("case done:", "ratio-refusal");
+
     // The D2 ruling: a new series starts Nearest with no trial. The pass 2
     // D3 row: cell 0 first settles Linear at fit and re-chooses Linear so a
     // trial is in flight when the other series loads, because only a Linear
@@ -1104,7 +1309,24 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     assert.equal(settledLinear.select, "1", "the cell settles Linear before the series change");
     assert.deepEqual(settledLinear.backing, fitWant, "the settled Linear draws at the fit target");
     const pendingMark = previews.headers.length;
-    await choose(page, 0, 1);
+    // The settled fit reply is cached, so an identical re-choose would take
+    // the cache and put no trial on the wire. The zoom moves the geometry
+    // and the re-choose rides it in the same task, before the zoom's own
+    // re-ask can run, so the trial's extent is one no reply has cached and
+    // its request is genuinely in flight when the other series loads.
+    await page.evaluate(() => {
+      const vp = viewports[0];
+      const rect = vp.dom.canvas.getBoundingClientRect();
+      zoomAt(vp, rect.left + rect.width / 2, rect.top + rect.height / 2, 1.1);
+      chooseInterpolation(vp, 1);
+    });
+    let trialRequests = [];
+    for (let waited = 0; waited < 100; waited += 1) {
+      trialRequests = previews.headers.slice(pendingMark);
+      if (trialRequests.length >= 1) break;
+      await page.waitForTimeout(100);
+    }
+    assert.ok(trialRequests.length >= 1, "the in-flight trial's request was sent");
     await page.locator("#series-list button", { hasText: "#2" }).click();
     await waitSettled(page, 0);
     const newSeries = await cellState(page, 0, points);
@@ -1202,6 +1424,80 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       } finally {
         await onePage.close();
       }
+    }
+
+    // F-246 review pass 3, S2 and N2. The one-to-one entry refuses over the
+    // cap with the named sentence before the mode changes, and the zoom
+    // link's one-to-one entry refuses its over-cap target with the same
+    // sentence. The G frame's identity target is 70000 by 1000 device
+    // pixels, PS3.3 10.7.1.3's spacing order, over the 8192 by 8192 cap.
+    const gPage = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
+    gPage.setDefaultTimeout(30000);
+    const gPreviews = capturePreviews(gPage);
+    try {
+      await gPage.goto(server.url);
+      await gPage.locator("#folder").setInputFiles(oneFolder);
+      await gPage.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
+      await gPage.locator("#layout").click();
+      await gPage.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
+      await gPage.waitForFunction(() => Boolean(viewports[1] && viewports[1].imageWidth === 700),
+        null, { timeout: 20000 });
+      await gPage.waitForTimeout(300);
+      await gPage.evaluate(() => setActive(1));
+      await choose(gPage, 1, 1);
+      await waitDisplayReply(gPage, 1);
+      const gFit = await gPage.evaluate(() => {
+        const vp = viewports[1];
+        return {
+          backing: [vp.dom.canvas.width, vp.dom.canvas.height],
+          stamp: vp.layoutStamp,
+          mode: vp.zoomMode,
+        };
+      });
+      const gMark = gPreviews.headers.length;
+      await gPage.keyboard.press("\\");
+      await gPage.waitForTimeout(200);
+      const gRefused = await gPage.evaluate(() => ({
+        status: document.getElementById("status").textContent,
+        mode: viewports[1].zoomMode,
+        backing: [viewports[1].dom.canvas.width, viewports[1].dom.canvas.height],
+        stamp: viewports[1].layoutStamp,
+      }));
+      assert.equal(gRefused.status, CAP_SENTENCE, "one to one over the cap shows the named refusal");
+      assert.equal(gRefused.mode, "fit", "the refused one to one keeps the fit mode");
+      assert.deepEqual(gRefused.backing, gFit.backing, "the refused one to one keeps the last usable frame");
+      assert.equal(gRefused.stamp, gFit.stamp, "the refused one to one changed no layout");
+      assert.deepEqual(gPreviews.headers.slice(gMark).filter((request) => request.mode === "1"), [],
+        "the refused one to one sends no display request");
+      observations.push({ case: "one-to-one-cap-refusal" });
+      console.error("case done:", "one-to-one-cap-refusal");
+
+      // N2. The source cell enters the mode and the link propagates it: the
+      // over-cap target refuses with the named sentence and keeps its own
+      // mode, so a linked zoom refuses with its named sentence in the
+      // documents' words.
+      await gPage.locator("#link").click();
+      await gPage.locator("#link-zoom").click();
+      await gPage.keyboard.press("Escape");
+      await gPage.evaluate(() => setActive(0));
+      const gLinkMark = gPreviews.headers.length;
+      await gPage.keyboard.press("\\");
+      await gPage.waitForTimeout(200);
+      const gLinked = await gPage.evaluate(() => ({
+        status: document.getElementById("status").textContent,
+        sourceMode: viewports[0].zoomMode,
+        targetMode: viewports[1].zoomMode,
+      }));
+      assert.equal(gLinked.sourceMode, "one", "the source cell enters one to one");
+      assert.equal(gLinked.targetMode, "fit", "the linked over-cap target keeps the fit mode");
+      assert.equal(gLinked.status, CAP_SENTENCE,
+        "the linked one-to-one entry refuses with the named sentence");
+      assert.deepEqual(gPreviews.headers.slice(gLinkMark).filter((request) => request.mode === "1"), [],
+        "the linked one-to-one refusal sends no display request");
+      observations.push({ case: "one-to-one-cap-link" });
+      console.error("case done:", "one-to-one-cap-link");
+    } finally {
+      await gPage.close();
     }
     assert.deepEqual(errors, [], "the local pages raised no page errors");
 
