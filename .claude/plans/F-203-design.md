@@ -2094,3 +2094,9 @@ this story, and its rotation stays centred at the volume centre.
 - **D1.** The draw report reads the graph's state, never the request. `show_ortho` takes the plane's identity and the graph stores it with the texture it uploads. After the tick, the worker reads that identity back through a graph accessor and reports it. `OrthoUploaded` cannot be built outside the graph. The host test drives the real upload path. The comments say only what the code now does.
 - **S1.** The push decision is one function that returns the event for every draw, matched or not, and a host test over it goes red when an unmatched draw pushes nothing.
 - **S2.** The angle row asserts that the mark is still selected in the MPR mode before it presses the delete keys.
+
+## Lead rulings after slice D review pass 10
+
+- **D1.** The plane stamp lives in `CellPlane` beside the image it names, and every GPU redraw, the recovery, resize and window redraws among them, reports the graph's `held_plane` rather than `cell.drawn`. A reshow draws and reports the same plane.
+- **D2.** `held_plane` is cleared wherever `stored_uploaded` is cleared, `install_recovered` and `rebind_stored` among them, so the accessor never names a plane the texture does not hold. A host test recovers the graph and asserts the accessor names nothing until the next upload.
+- **S1.** `report_drawn` builds and pushes the event in one function and returns nothing the caller could filter. Gating the caller's single call goes red in a host test.
