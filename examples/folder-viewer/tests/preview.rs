@@ -5296,6 +5296,55 @@ fn the_page_counts_its_link_sources_against_the_process_bound() -> Result<(), St
 }
 
 #[test]
+fn the_page_pins_the_navigation_row_and_the_new_control_ids() -> Result<(), String> {
+    // F-283 slice B, plan Compatibility and the Tests table's Pin row. The
+    // planar rotate tool joins NAV, so one pin holds over NAV's length and
+    // the new button ids and their help sentences in the same change that
+    // adds the buttons. The array is read whole from the served page, never
+    // copied, so a tool dropped from NAV, a new entry, or a control without
+    // its sentence turns red here.
+    let response = one_exchange(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let (header, body) = split_http(&response)?;
+    if !header.contains("200") {
+        return Err("the page response was not 200".to_owned());
+    }
+    let page = std::str::from_utf8(body).map_err(|_| "the page is not utf-8".to_owned())?;
+    let mark = "const NAV = ";
+    let at = page
+        .find(mark)
+        .ok_or_else(|| "the page declares no NAV".to_owned())?
+        + mark.len();
+    let end = page[at..]
+        .find(']')
+        .ok_or_else(|| "NAV does not close".to_owned())?
+        + at;
+    let nav = &page[at..=end];
+    let count = nav.matches('"').count() / 2;
+    if count != 6 {
+        return Err(format!(
+            "NAV carries {count} tools, not the six up to rotate-planar"
+        ));
+    }
+    for tool in ["scroll", "pan", "zoom", "wl", "wlregion", "rotate-planar"] {
+        if !nav.contains(&format!("\"{tool}\"")) {
+            return Err(format!("NAV does not name {tool}"));
+        }
+    }
+    require(
+        page,
+        &[
+            "<button type=\"button\" class=\"icon\" id=\"tool-rotate-planar\" aria-label=\"Rotate planar\">",
+            "<button type=\"button\" class=\"icon\" id=\"toggle-lens\" aria-label=\"Magnify lens\" aria-pressed=\"false\">",
+            "<select id=\"lens-factor\" aria-label=\"Lens factor\">",
+            "Press, then click the image to place one lens that re-renders its disc from the grey bytes at any angle.",
+            "Press and drag to turn the picture to any angle, and the wheel turns in steps of ten degrees.",
+        ],
+        "F-283 slice B, the new controls and their sentences",
+    )?;
+    Ok(())
+}
+
+#[test]
 fn the_page_sentences_every_reason_token_the_link_process_emits() -> Result<(), String> {
     // The page answers every reason token the link process can write with a
     // sentence beside the toggled viewport's notice, and an unmapped token

@@ -1,9 +1,11 @@
 // F-283 slice A2. The per-viewport slice intersection and overlay grid
 // toggles over the multi-source /link body, the hide paths they share with
-// the reference lines, and the refusals.
+// the reference lines, and the refusals. Slice B adds the planar rotate
+// tool (AC1), the advanced magnify lens (AC2) and its tile-mode hide and
+// refusal (AC16), with the remote refusals of the new controls.
 //
 // The page globals the scenarios drive are the viewer's own top-level names.
-/* global assignText, countLinkSources, drawLine, setReference, scheduleLink, remoteOwner, remotePairs, mprCell, SENTENCE, linkState */
+/* global assignText, countLinkSources, drawLine, getComputedStyle, setReference, scheduleLink, remoteOwner, remotePairs, mag, mprCell, SENTENCE, linkState */
 //
 // The synthetic folder holds four series in one Frame of Reference, PS3.3
 // C.7.4.1.1.1: series 1 axial at z = 0 to 3, series 2 coronal, series 3
@@ -536,6 +538,13 @@ async function remoteRefusals(page, url, folder) {
   const sliceState = await observe(page, 1);
   await page.locator("#toggle-overlaygrid").click();
   const gridWords = await remoteStateText(page);
+  // F-283 slice B, approach step 4: the lens button and the planar rotate
+  // tool refuse by name on #remote-state while the remote frame owns the
+  // cell, and neither changes the cell's state.
+  await page.locator("#toggle-lens").click();
+  const lensWords = await remoteStateText(page);
+  await page.locator("#tool-rotate-planar").click();
+  const rotateWords = await remoteStateText(page);
   // AC18: with the remote-owned cell active, the cuts from the local cell 0
   // stay, and the body omits only the ref line.
   link.holdAfter(link.bodies.length);
@@ -548,6 +557,8 @@ async function remoteRefusals(page, url, folder) {
   return {
     sliceWords,
     gridWords,
+    lensWords,
+    rotateWords,
     sliceState: { sliceInter: sliceState.sliceInter, overlayGrid: sliceState.overlayGrid },
     body: {
       refLines: (body.match(/source \d+ ref /g) ?? []).length,
@@ -851,6 +862,455 @@ async function greyIdentity(page, url, folder) {
   };
 }
 
+// F-283 slice B, AC1. The planar rotate tool over the synthetic study: the
+// AC1 drag sweeps about 30 degrees counter-clockwise and writes 330, the
+// stage transform turns with it, the corner letters hide, a pre-rotation
+// length's label is unchanged, the wheel steps 10 degrees a burst with
+// scroll down adding 10 without scrolling the frame, a held one-to-one
+// mode refuses entry at a non-quadrant angle and exits to Fit with the
+// named sentence, and the normalised 270 re-enters one to one.
+async function planarRotate(page, url) {
+  await page.goto(url);
+  await page.locator("#source-synthetic").click();
+  await page.waitForFunction(() => viewports.some((vp) => vp.paintedImage), null, { timeout: 20000 });
+  await page.waitForTimeout(400);
+  // A pre-rotation length whose label must survive the turn unchanged.
+  await page.locator("#tool-length").click();
+  const centre = await page.evaluate(() => {
+    const rect = viewports[0].dom.cell.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  await page.mouse.move(centre.x - 40, centre.y - 40);
+  await page.mouse.down();
+  await page.mouse.move(centre.x + 40, centre.y + 40, { steps: 4 });
+  await page.mouse.up();
+  // The length's label arrives from the local process's measurement, so it
+  // reads "measuring" until the reply lands. Wait for the settled words.
+  await page.waitForFunction(() => {
+    const words = [...viewports[0].dom.ink.querySelectorAll("text")].map((node) => node.textContent);
+    return Boolean(words.find((one) => one && one.includes("mm")));
+  }, null, { timeout: 10000 });
+  const labelBefore = await page.evaluate(() => {
+    const words = [...viewports[0].dom.ink.querySelectorAll("text")].map((node) => node.textContent);
+    return words.find((one) => one && one.trim()) ?? "";
+  });
+  await page.locator("#tool-rotate-planar").click();
+  // The AC1 drag, relative to the cell centre so the sweep is the AC's
+  // (473, 200) to (473, 100) around (300, 200), that is (+173, 0) to
+  // (+173, -100), whatever the cell's on-screen place. Hand arithmetic:
+  // atan2(0, 173) = 0 and atan2(-100, 173) = -30.0294 degrees, so the
+  // counter-clockwise sweep is +30.0294 and 0 - 30.0294 normalises to 330.
+  await page.mouse.move(centre.x + 173, centre.y);
+  await page.mouse.down();
+  await page.mouse.move(centre.x + 173, centre.y - 100, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  const rotated = await page.evaluate(() => ({
+    rotation: viewports[0].rotation,
+    stage: getComputedStyle(viewports[0].dom.stage).transform,
+    letters: ["left", "right", "top", "bottom"].map((side) => viewports[0].dom.edges[side].hidden),
+    labelAfter: [...viewports[0].dom.ink.querySelectorAll("text")].map((node) => node.textContent).find((one) => one && one.trim()) ?? "",
+  }));
+  // The wheel, two bursts of 120: 10 degrees each, scroll down adding 10,
+  // and the frame under the pointer does not scroll.
+  const indexBefore = await page.evaluate(() => viewports[0].viewIndex);
+  await page.mouse.move(centre.x, centre.y);
+  await page.mouse.wheel(0, 120);
+  await page.waitForTimeout(150);
+  await page.mouse.wheel(0, 120);
+  await page.waitForTimeout(150);
+  const wheeled = await page.evaluate(() => ({ rotation: viewports[0].rotation, viewIndex: viewports[0].viewIndex }));
+  // One to one refuses at 350, a non-quadrant angle, with the named sentence.
+  await page.locator("#one-to-one").click();
+  await page.waitForTimeout(150);
+  const refused = await page.evaluate(() => ({ mode: viewports[0].zoomMode, reason: viewports[0].zoomRefusal }));
+  // One burst reaches the quadrant 0 and the mode enters. The button click
+  // moved the pointer to the toolbar, so the wheel's viewport is brought
+  // back under the pointer first.
+  await page.mouse.move(centre.x, centre.y);
+  await page.mouse.wheel(0, 120);
+  await page.waitForTimeout(150);
+  const atQuadrant = await page.evaluate(() => viewports[0].rotation);
+  await page.locator("#one-to-one").click();
+  await page.waitForTimeout(200);
+  const held = await page.evaluate(() => ({ mode: viewports[0].zoomMode, backing: viewports[0].oneBacking }));
+  // The AC1 drag again: the held mode exits to Fit at the non-quadrant
+  // angle and the corner keeps the sentence.
+  await page.mouse.move(centre.x + 173, centre.y);
+  await page.mouse.down();
+  await page.mouse.move(centre.x + 173, centre.y - 100, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  const exited = await page.evaluate(() => ({
+    mode: viewports[0].zoomMode, rotation: viewports[0].rotation, reason: viewports[0].zoomRefusal,
+  }));
+  // Continuing the pointer to the -90 direction sweeps 60 more degrees
+  // counter-clockwise and lands on the normalised 270, where one to one
+  // re-enters and draws through the unchanged quadrant resample.
+  await page.mouse.move(centre.x + 173, centre.y - 100);
+  await page.mouse.down();
+  await page.mouse.move(centre.x, centre.y - 173, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  const at270 = await page.evaluate(() => ({ rotation: viewports[0].rotation }));
+  await page.locator("#one-to-one").click();
+  await page.waitForTimeout(200);
+  const reentered = await page.evaluate(() => ({
+    mode: viewports[0].zoomMode, rotation: viewports[0].rotation, backing: viewports[0].oneBacking,
+  }));
+  // AC1. The re-entered mode's drawn bytes: the -90 drag lands on the
+  // normalised 270 through the round and mod, and the mode must draw the
+  // same pixels a direct 270 draws, reached without the sweep.
+  const reenteredPixels = await page.evaluate(() => {
+    const vp = viewports[0];
+    return Array.from(vp.dom.canvas.getContext("2d").getImageData(0, 0, vp.dom.canvas.width, vp.dom.canvas.height).data);
+  });
+  const direct = await page.evaluate(() => {
+    const vp = viewports[0];
+    vp.zoomMode = "fit";
+    vp.rotation = 270;
+    layoutViewport(vp);
+    return vp.rotation;
+  });
+  await page.locator("#one-to-one").click();
+  await page.waitForTimeout(200);
+  const directEntered = await page.evaluate(() => ({
+    mode: viewports[0].zoomMode, rotation: viewports[0].rotation, backing: viewports[0].oneBacking,
+  }));
+  const directPixels = await page.evaluate(() => {
+    const vp = viewports[0];
+    return Array.from(vp.dom.canvas.getContext("2d").getImageData(0, 0, vp.dom.canvas.width, vp.dom.canvas.height).data);
+  });
+  return { labelBefore, rotated, indexBefore, wheeled, refused, atQuadrant, held, exited, at270, reentered, reenteredPixels, direct, directEntered, directPixels };
+}
+
+// F-283 slice B, AC2 and lead ruling 1. The plain magnifier's general
+// branch under a non-quadrant rotation: at 30 degrees the disc copies the
+// drawn canvas through the context rotation. Hand computation at scale 1,
+// power 2 (ratio 1) and aspectY 1.4, the pointer at the image point (64,
+// 48): the backing offset (-19.5, -19.5) device pixels, the read pixel
+// (-20, -20)'s centre, is rotated by minus 30 degrees and divided by the
+// power times the shown sizes, giving the drawn canvas point (50.681,
+// 45.451), stored cell (50, 45) inside the left lung at -800 HU, grey 0
+// (PS3.3 C.11.2.1.2.1, src/synthetic.rs sample_hu). The same offset
+// without the rotation samples (54, 41) in the body at grey 128, and with
+// the reversed sign (60, 38) on the ring at grey 255, so a wrong branch
+// reads a different byte.
+async function magRotated(page, url) {
+  await page.goto(url);
+  await page.locator("#source-synthetic").click();
+  await page.waitForFunction(() => viewports.some((vp) => vp.paintedImage), null, { timeout: 20000 });
+  await page.waitForTimeout(400);
+  await page.evaluate(() => {
+    const vp = activeViewport();
+    vp.zoomMode = "free";
+    vp.scale = 1;
+    vp.rotation = 30;
+    layoutViewport(vp);
+  });
+  await page.locator("#toggle-mag").click();
+  const at = await page.evaluate(() => imageToClient(activeViewport(), { x: 64, y: 48 }));
+  await page.mouse.move(at.x, at.y);
+  await page.waitForTimeout(200);
+  return await page.evaluate(() => {
+    const context = mag.getContext("2d");
+    const half = mag.width / 2;
+    return {
+      hidden: mag.hidden,
+      lung: Array.from(context.getImageData(half - 20, half - 20, 1, 1).data),
+    };
+  });
+}
+
+// F-283 slice B, AC2. The lens over the synthetic at viewport scale 1,
+// factor 2 and device ratio 2, the fixture rows read off the disc's own
+// backing: CSS offset +24 samples stored column 76 on the ring at grey
+// 255, odd +25 the centre of column 76 at grey 255, and columns 77 to 90
+// the lung at grey 0 (PS3.3 C.11.2.1.2.1). The canvas samples destination
+// pixel centres, so the read at device +52 lands on page x 77.125, column
+// 77 still, and the exact page x 77.0 floor tie is pinned on
+// lensSamplePoint in page-view-tools.test.ts, the function the drawing
+// itself maps through. The 30-degree rows are the ring texel (74, 43) at
+// grey 255 and the lung texel (52, 42) at grey 0, the read point chosen so
+// every wrong mapping of the one transform reads a cell and a byte other
+// than the lung's 0: no rotation samples stored cell (57, 39), distance
+// squared 130 from the ring centre, on the ring at 255, the reversed sign
+// (64, 38) on the ring at 255, and no aspect correction (52, 40) in the
+// body at 128 (src/synthetic.rs sample_hu). The vertical +34 reads the ring
+// texel (64, 60) at grey 255 through aspectY 1.4 (PS3.3 10.7.1.3). The
+// placing click is consumed before the tool dispatch and consumes the
+// arming while the button stays pressed with the lens shown, a later
+// primary press goes to the active tool, one press on the placed lens
+// removes it, a press outside the picture does not place, a window change
+// re-renders the disc from the new grey, one lens moves and resizes, a
+// press off the disc centre keeps its offset, the factor travels from the
+// select, and the removal row starts from the placed lens with no armed
+// leftover.
+async function lensFixture(page, url) {
+  await page.goto(url);
+  await page.locator("#source-synthetic").click();
+  await page.waitForFunction(() => viewports.some((vp) => vp.paintedImage), null, { timeout: 20000 });
+  await page.waitForTimeout(400);
+  await page.evaluate(() => {
+    const vp = activeViewport();
+    vp.zoomMode = "free";
+    vp.scale = 1;
+    layoutViewport(vp);
+  });
+  await page.locator("#tool-length").click();
+  await page.locator("#lens-factor").selectOption("2");
+  await page.locator("#toggle-lens").click();
+  const armed = await page.evaluate(() => ({
+    pressed: document.getElementById("toggle-lens").getAttribute("aria-pressed"),
+    active: document.getElementById("toggle-lens").classList.contains("active"),
+  }));
+  // The placing click at the image point (64, 48), consumed before the
+  // length tool's dispatch: the lens places and no mark is drawn.
+  const at = await page.evaluate(() => imageToClient(activeViewport(), { x: 64, y: 48 }));
+  await page.mouse.click(at.x, at.y);
+  await page.waitForTimeout(150);
+  const placed = await page.evaluate(() => {
+    const vp = activeViewport();
+    return {
+      lens: vp.lens ? { x: vp.lens.x, y: vp.lens.y, radius: vp.lens.radius, factor: vp.lens.factor } : null,
+      hidden: vp.dom.lens ? vp.dom.lens.hidden : null,
+      marks: vp.dom.ink.querySelectorAll("[data-id]").length,
+      draft: typeof draft === "undefined" || draft === null,
+      pressed: document.getElementById("toggle-lens").getAttribute("aria-pressed"),
+    };
+  });
+  // The fixture rows, each a hand-computed grey byte off the disc's backing.
+  const rows = await page.evaluate(() => {
+    const node = activeViewport().dom.lens;
+    const context = node.getContext("2d");
+    const centre = node.width / 2;
+    const read = (dx, dy) => Array.from(context.getImageData(centre + Math.round(dx * 2), centre + Math.round(dy * 2), 1, 1).data);
+    return { at24: read(24, 0), at25: read(25, 0), at26: read(26, 0), at40: read(40, 0), at52: read(52, 0) };
+  });
+  // A pointer move that changes no input draws nothing.
+  const stampBefore = await page.evaluate(() => activeViewport().dom.lens.dataset.lensStamp);
+  await page.mouse.move(at.x + 30, at.y + 10);
+  const stampAfter = await page.evaluate(() => activeViewport().dom.lens.dataset.lensStamp);
+  // The 30-degree rows: CSS offset (24, 0) samples the ring texel (74, 43),
+  // and CSS offset (-12.75, -23.75) the lung texel (52, 42), the read point
+  // where no rotation and the reversed sign both land on the ring at 255
+  // and the missing aspect correction lands in the body at 128, each a byte
+  // other than the lung's 0.
+  await page.evaluate(() => {
+    const vp = activeViewport();
+    vp.rotation = 30;
+    layoutViewport(vp);
+  });
+  const rotatedRow = await page.evaluate(() => {
+    const node = activeViewport().dom.lens;
+    const context = node.getContext("2d");
+    const half = node.width / 2;
+    return {
+      ring: Array.from(context.getImageData(half + 48, half, 1, 1).data),
+      lung: Array.from(context.getImageData(half - 26, half - 48, 1, 1).data),
+    };
+  });
+  // The anisotropic row at rotation 0: the vertical offset samples row 60
+  // through aspectY 1.4, where the uncorrected rule would land at row 65.
+  await page.evaluate(() => {
+    const vp = activeViewport();
+    vp.rotation = 0;
+    layoutViewport(vp);
+  });
+  const verticalRow = await page.evaluate(() => {
+    const node = activeViewport().dom.lens;
+    const context = node.getContext("2d");
+    return Array.from(context.getImageData(node.width / 2, node.width / 2 + 68, 1, 1).data);
+  });
+  // D1. After a window or invert change the lens reads the grey the cell
+  // now shows: the lens texel that samples stored cell (76, 48), on the
+  // ring at grey 255 before the invert, equals the picture's own texel
+  // there after it, which the inverted reply draws at 0. A disc one reply
+  // behind reads the old 255 against the picture's 0.
+  await page.locator("#invert").click();
+  await page.waitForFunction(() => activeViewport().dom.canvas.getContext("2d").getImageData(76, 48, 1, 1).data[0] !== 255, null, { timeout: 10000 });
+  await page.waitForTimeout(150);
+  const inverted = await page.evaluate(() => ({
+    lens: activeViewport().dom.lens.getContext("2d").getImageData(activeViewport().dom.lens.width / 2 + 48, activeViewport().dom.lens.width / 2, 1, 1).data[0],
+    picture: activeViewport().dom.canvas.getContext("2d").getImageData(76, 48, 1, 1).data[0],
+  }));
+  // One lens: shrink the placed disc by its rim first, because at scale 1
+  // and factor 2 the whole 128 by 96 picture sits inside a radius 125 disc.
+  const rimIn = await page.evaluate(() => ({
+    point: imageToClient(activeViewport(), activeViewport().lens),
+    radius: activeViewport().lens.radius,
+  }));
+  await page.mouse.move(rimIn.point.x + rimIn.radius - 3, rimIn.point.y);
+  await page.mouse.down();
+  await page.mouse.move(rimIn.point.x + 42, rimIn.point.y, { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(100);
+  const shrunk = await page.evaluate(() => activeViewport().lens?.radius ?? null);
+  // D2. The placing click consumed the arming, so a later primary press
+  // goes to the active tool, not the lens: a length drag from image (2, 94)
+  // draws its mark and the single lens stays where it was placed, while the
+  // button still reads pressed with the lens shown.
+  const second = await page.evaluate(() => imageToClient(activeViewport(), { x: 2, y: 94 }));
+  await page.mouse.move(second.x, second.y);
+  await page.mouse.down();
+  await page.mouse.move(second.x + 30, second.y, { steps: 3 });
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+  const replaced = await page.evaluate(() => ({
+    x: activeViewport().lens?.x ?? null,
+    y: activeViewport().lens?.y ?? null,
+    radius: activeViewport().lens?.radius ?? null,
+    nodes: document.querySelectorAll(".cell canvas.lens").length,
+    marks: activeViewport().dom.ink.querySelectorAll("[data-id]").length,
+    pressed: document.getElementById("toggle-lens").getAttribute("aria-pressed"),
+  }));
+  // D2. A press outside the picture does not place a lens either: with the
+  // button armed and no lens on screen, a click in the cell past the
+  // picture's edge is not the placing click, so no lens appears and the
+  // button stays armed. The row runs at the end of the fixture, from the
+  // arming the removal row's press left behind.
+  const outside = await page.evaluate(() => {
+    const rect = activeViewport().dom.cell.getBoundingClientRect();
+    return { x: rect.left + 4, y: rect.top + 4 };
+  });
+  // The lens drags by its disc and resizes at its rim. The null guard keeps
+  // a lost lens a red row in problems() instead of a TypeError here, so the
+  // disarm rows report through the assertions that own them.
+  const lensAt = await page.evaluate(() => {
+    const vp = activeViewport();
+    return vp.lens ? imageToClient(vp, vp.lens) : null;
+  });
+  let dragged = null;
+  let offsetFrom = null;
+  let offsetDragged = null;
+  let resized = { radius: null };
+  if (lensAt) {
+    await page.mouse.move(lensAt.x, lensAt.y);
+    await page.mouse.down();
+    await page.mouse.move(lensAt.x + 30, lensAt.y, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+    dragged = await page.evaluate(() => activeViewport().lens?.x ?? null);
+    // N1. A press off the disc centre keeps its offset: the press lands 20
+    // pixels right of the centre and the 30 pixel drag moves the centre by
+    // exactly 30, where dropping the offset snaps the centre to the pointer
+    // and moves it 50.
+    const held = await page.evaluate(() => {
+      const vp = activeViewport();
+      return vp.lens ? { centre: vp.lens.x, point: imageToClient(vp, vp.lens) } : null;
+    });
+    if (held) {
+      offsetFrom = held.centre;
+      await page.mouse.move(held.point.x + 20, held.point.y);
+      await page.mouse.down();
+      await page.mouse.move(held.point.x + 50, held.point.y, { steps: 4 });
+      await page.mouse.up();
+      await page.waitForTimeout(100);
+      offsetDragged = await page.evaluate(() => activeViewport().lens?.x ?? null);
+    }
+    const rim = await page.evaluate(() => {
+      const vp = activeViewport();
+      return vp.lens ? { point: imageToClient(vp, vp.lens), radius: vp.lens.radius } : null;
+    });
+    if (rim) {
+      await page.mouse.move(rim.point.x + rim.radius - 3, rim.point.y);
+      await page.mouse.down();
+      await page.mouse.move(rim.point.x + rim.radius + 27, rim.point.y, { steps: 4 });
+      await page.mouse.up();
+      await page.waitForTimeout(100);
+      resized = await page.evaluate(() => ({ radius: activeViewport().lens?.radius ?? null }));
+    }
+  }
+  // The factor travels from the select, and lensFactor refuses 1.7 by name.
+  await page.locator("#lens-factor").selectOption("2.5");
+  await page.waitForTimeout(100);
+  const factor = await page.evaluate(() => {
+    const refused = lensFactor(1.7);
+    const words = document.getElementById("status").textContent;
+    return { lens: activeViewport().lens?.factor ?? null, refused, words };
+  });
+  // D1. The removal row starts from the placed lens with no armed leftover:
+  // the placing click consumed the arming, so one press removes the lens
+  // and leaves the button unpressed.
+  await page.locator("#toggle-lens").click();
+  const removed = await page.evaluate(() => ({
+    lens: activeViewport().lens,
+    hidden: activeViewport().dom.lens ? activeViewport().dom.lens.hidden : null,
+    pressed: document.getElementById("toggle-lens").getAttribute("aria-pressed"),
+  }));
+  // Open evidence for the MPR refusal until F-203's MPR mode lands: the
+  // predicate this slice implements is driven on a real cell. The press
+  // arms, so the refusal is the arming path's own.
+  await page.evaluate(() => { activeViewport().mprMode = true; });
+  await page.locator("#toggle-lens").click();
+  const mprWords = await page.evaluate(() => document.getElementById("status").textContent);
+  await page.evaluate(() => { activeViewport().mprMode = false; });
+  // Arm again with no lens on screen for the outside-picture row.
+  await page.locator("#toggle-lens").click();
+  await page.mouse.click(outside.x, outside.y);
+  await page.waitForTimeout(150);
+  const outsideRow = await page.evaluate(() => {
+    const lens = activeViewport().lens;
+    return {
+      x: lens ? lens.x : null,
+      y: lens ? lens.y : null,
+      radius: lens ? lens.radius : null,
+      pressed: document.getElementById("toggle-lens").getAttribute("aria-pressed"),
+    };
+  });
+  return { armed, placed, rows, stampHeld: stampBefore === stampAfter, rotatedRow, verticalRow, inverted, shrunk, replaced, outsideRow, dragged, offsetFrom, offsetDragged, resized, factor, removed, mprWords };
+}
+
+// F-283 slice B, AC16. A placed lens is removed with the named sentence when its
+// cell enters tile mode, and the lens refuses by name in tile mode.
+async function lensTileHide(page, url) {
+  await page.goto(url);
+  await page.locator("#source-synthetic").click();
+  await page.waitForFunction(() => viewports.some((vp) => vp.paintedImage), null, { timeout: 20000 });
+  await page.waitForTimeout(400);
+  await page.locator("#toggle-lens").click();
+  const centre = await page.evaluate(() => {
+    const rect = viewports[0].dom.cell.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  await page.mouse.click(centre.x, centre.y);
+  await page.waitForTimeout(150);
+  const before = await page.evaluate(() => ({
+    lens: Boolean(activeViewport().lens),
+    hidden: activeViewport().dom.lens ? activeViewport().dom.lens.hidden : null,
+  }));
+  await page.locator("#tile-mode").click();
+  await page.waitForTimeout(300);
+  const hidden = await page.evaluate(() => ({
+    lens: activeViewport().lens,
+    nodeHidden: activeViewport().dom.lens ? activeViewport().dom.lens.hidden : null,
+    words: document.getElementById("status").textContent,
+    pressed: document.getElementById("toggle-lens").getAttribute("aria-pressed"),
+  }));
+  // The refusal by name while the cell is in tile mode.
+  await page.locator("#toggle-lens").click();
+  const refused = await page.evaluate(() => document.getElementById("status").textContent);
+  // Back out of tile mode, arm and place again, and enter tile mode once
+  // more: the hide path runs from a placed lens, not only from the entry
+  // state. The entry removed the lens and the placement had already
+  // consumed the arming, so arm it again first.
+  await page.locator("#tile-mode").click();
+  await page.waitForTimeout(300);
+  await page.locator("#toggle-lens").click();
+  await page.mouse.click(centre.x, centre.y);
+  await page.waitForTimeout(150);
+  const replaced = await page.evaluate(() => ({ lens: Boolean(activeViewport().lens) }));
+  await page.locator("#tile-mode").click();
+  await page.waitForTimeout(300);
+  const hiddenAgain = await page.evaluate(() => ({
+    lens: activeViewport().lens,
+    nodeHidden: activeViewport().dom.lens ? activeViewport().dom.lens.hidden : null,
+    words: document.getElementById("status").textContent,
+  }));
+  await page.locator("#tile-mode").click();
+  return { before, hidden, refused, replaced, hiddenAgain };
+}
+
 function problems(rows) {
   const found = [];
   const r1 = rows.oneHolder;
@@ -1090,6 +1550,150 @@ function problems(rows) {
   if (!r8.gridUnchanged) found.push("AC6: the overlay grid toggle changed the drawn grey bytes");
   if (!r8.afterUnchanged) found.push("AC6: removing the toggles changed the drawn grey bytes");
   if (r8.requestAdapter) found.push("AC6: the page names requestAdapter");
+  // F-283 slice B, AC1.
+  const rot = rows.planarRotate;
+  if (Math.abs(rot.rotated.rotation - 330) > 0.5) {
+    found.push(`AC1: the drag left rotation ${rot.rotated.rotation}, not 330 within half a degree`);
+  }
+  const matrix = rot.rotated.stage.match(/matrix\(([^)]+)\)/);
+  const b = matrix ? Number(matrix[1].split(",")[1]) : NaN;
+  if (!(Math.abs(b + 0.5) <= 1e-6)) {
+    found.push(`AC1: the stage transform at 330 degrees reads ${rot.rotated.stage}, not a 30 degree counter-clockwise turn`);
+  }
+  if (!rot.rotated.letters.every((hidden) => hidden)) {
+    found.push(`AC1: the corner letters did not all hide under the non-zero rotation: ${rot.rotated.letters}`);
+  }
+  if (!rot.rotated.labelAfter || rot.rotated.labelAfter !== rot.labelBefore) {
+    found.push(`AC1: the pre-rotation length label changed from ${rot.labelBefore} to ${rot.rotated.labelAfter}`);
+  }
+  if (rot.wheeled.rotation !== 350) {
+    found.push(`AC1: two wheel bursts left rotation ${rot.wheeled.rotation}, not 350 with 10 degrees a burst`);
+  }
+  if (rot.wheeled.viewIndex !== rot.indexBefore) {
+    found.push(`AC1: the wheel scrolled the frame from index ${rot.indexBefore} to ${rot.wheeled.viewIndex} while the rotate tool is active`);
+  }
+  if (rot.refused.mode !== "fit" || !rot.refused.reason.includes("multiple of 90")) {
+    found.push(`AC1: one to one at 350 degrees gave mode ${rot.refused.mode} with reason ${rot.refused.reason}, not Fit with the rotation sentence`);
+  }
+  if (rot.atQuadrant !== 0) found.push(`AC1: the wheel from 350 did not land on the normalised 0 (${rot.atQuadrant})`);
+  if (rot.held.mode !== "one" || !rot.held.backing) {
+    found.push(`AC1: one to one did not enter at the quadrant (mode ${rot.held.mode}, backing ${rot.held.backing})`);
+  }
+  if (rot.exited.mode !== "fit" || rot.exited.rotation !== 330 || !rot.exited.reason.includes("multiple of 90")) {
+    found.push(`AC1: the held mode did not exit to Fit at 330 with the sentence (mode ${rot.exited.mode}, rotation ${rot.exited.rotation}, reason ${rot.exited.reason})`);
+  }
+  if (rot.at270.rotation !== 270) found.push(`AC1: the drag to the -90 direction left ${rot.at270.rotation}, not the normalised 270`);
+  if (rot.reentered.mode !== "one" || rot.reentered.rotation !== 270 || !rot.reentered.backing) {
+    found.push(`AC1: one to one did not re-enter at the normalised 270 (mode ${rot.reentered.mode}, rotation ${rot.reentered.rotation}, backing ${rot.reentered.backing})`);
+  }
+  if (rot.direct !== 270 || rot.directEntered.mode !== "one" || !rot.directEntered.backing) {
+    found.push(`AC1: the direct 270 gave rotation ${rot.direct} with mode ${rot.directEntered.mode} and backing ${rot.directEntered.backing}, not one to one at 270`);
+  }
+  if (rot.reenteredPixels.length !== rot.directPixels.length
+    || rot.reenteredPixels.some((byte, at) => byte !== rot.directPixels[at])) {
+    found.push("AC1: the re-entered one to one at the normalised 270 does not draw the same pixels as a direct 270");
+  }
+  // D5. AC2 and lead ruling 1: the plain magnifier's general branch at a
+  // non-quadrant rotation.
+  const magRow = rows.magRotated;
+  if (magRow.hidden) found.push("AC2: the plain magnifier stayed hidden under the 30-degree rotation");
+  if (!magRow.lung || magRow.lung[0] !== 0) {
+    found.push(`AC2: the plain magnifier's rotated copy at the lung read reads ${magRow.lung ? magRow.lung[0] : "nothing"}, not grey 0`);
+  }
+  // F-283 slice B, AC2.
+  const lens = rows.lensFixture;
+  if (lens.armed.pressed !== "true" || !lens.armed.active) {
+    found.push(`AC2: arming the lens gave aria-pressed ${lens.armed.pressed} and active ${lens.armed.active}`);
+  }
+  if (!lens.placed.lens || lens.placed.lens.x !== 64 || lens.placed.lens.y !== 48
+    || lens.placed.lens.radius !== 125 || lens.placed.lens.factor !== 2) {
+    found.push(`AC2: the placing click left ${JSON.stringify(lens.placed.lens)}, not one lens of radius 125 and factor 2 at (64, 48)`);
+  }
+  if (lens.placed.pressed !== "true") {
+    found.push(`AC2: the placing click left the button aria-pressed ${lens.placed.pressed}, not still pressed while the lens is shown`);
+  }
+  if (lens.placed.hidden !== false || lens.placed.marks !== 0 || !lens.placed.draft) {
+    found.push(`AC2: the placing click was not consumed before the tool dispatch (hidden ${lens.placed.hidden}, marks ${lens.placed.marks}, draft free ${lens.placed.draft})`);
+  }
+  for (const [name, row, byte] of [
+    ["+24 the ring column 76", lens.rows.at24, 255],
+    ["+25 the centre of column 76", lens.rows.at25, 255],
+    ["+26 into column 77", lens.rows.at26, 0],
+    ["+40 the lung", lens.rows.at40, 0],
+    ["+52 the lung column 90", lens.rows.at52, 0],
+    ["the 30-degree ring texel (74, 43)", lens.rotatedRow.ring, 255],
+    ["the 30-degree lung texel (52, 42)", lens.rotatedRow.lung, 0],
+    ["the vertical row texel (64, 60)", lens.verticalRow, 255],
+  ]) {
+    if (!row || row[0] !== byte) {
+      found.push(`AC2: the lens row ${name} reads ${row ? row[0] : "nothing"}, not grey ${byte}`);
+    }
+  }
+  if (lens.inverted.picture !== 0 || lens.inverted.lens !== lens.inverted.picture) {
+    found.push(`D1: after the invert the lens texel reads ${lens.inverted.lens} against the picture's ${lens.inverted.picture}, not the grey the cell now shows`);
+  }
+  if (!lens.stampHeld) found.push("AC2: a pointer move that changes no lens input drew again");
+  if (lens.shrunk === null || Math.abs(lens.shrunk - 42) > 1) {
+    found.push(`AC2: the inward rim drag left radius ${lens.shrunk}, not 42 within a pixel`);
+  }
+  if (lens.replaced.nodes !== 1 || lens.replaced.x !== 64 || Math.abs(lens.replaced.y - 48) > 0.5
+    || lens.replaced.radius === null || Math.abs(lens.replaced.radius - 42) > 1) {
+    found.push(`AC2: the primary press after the placing click left ${JSON.stringify(lens.replaced)}, not the one lens untouched at (64, 48) with radius 42`);
+  }
+  if (lens.replaced.marks < 1) {
+    found.push(`AC2: the primary press after the placing click drew ${lens.replaced.marks} marks, not the active length tool's one`);
+  }
+  if (lens.replaced.pressed !== "true") {
+    found.push(`AC2: the primary press after the placing click left the button aria-pressed ${lens.replaced.pressed}, not still pressed while the lens is shown`);
+  }
+  if (lens.outsideRow.x !== null || lens.outsideRow.y !== null || lens.outsideRow.radius !== null) {
+    found.push(`AC2: the armed press outside the picture left ${JSON.stringify(lens.outsideRow)}, not no lens and no placement`);
+  }
+  if (lens.outsideRow.pressed !== "true") {
+    found.push(`AC2: the armed press outside the picture left the button aria-pressed ${lens.outsideRow.pressed}, not still armed`);
+  }
+  if (lens.dragged === null || Math.abs(lens.dragged - 94) > 0.5) {
+    found.push(`AC2: dragging the lens 30 canvas pixels left x ${lens.dragged}, not 94 within half a stored pixel`);
+  }
+  if (lens.offsetFrom === null || lens.offsetDragged === null
+    || Math.abs(lens.offsetDragged - (lens.offsetFrom + 30)) > 0.5) {
+    found.push(`AC2: the off-centre press drag left the lens at ${lens.offsetDragged}, not the ${lens.offsetFrom} centre carried by exactly the 30 pixel drag, the press offset dropped`);
+  }
+  if (!lens.resized.radius || Math.abs(lens.resized.radius - 69) > 1) {
+    found.push(`AC2: the outward rim drag from the 42 pixel disc left radius ${lens.resized.radius}, not 69 within a pixel`);
+  }
+  if (lens.factor.lens !== 2.5) found.push(`AC2: the select left the lens factor ${lens.factor.lens}, not 2.5`);
+  if (lens.factor.refused !== null || !lens.factor.words.includes("1.7")) {
+    found.push(`AC2: lensFactor(1.7) gave ${lens.factor.refused} with status ${lens.factor.words}, not a refusal naming 1.7`);
+  }
+  if (lens.removed.lens !== null || lens.removed.hidden !== true || lens.removed.pressed !== "false") {
+    found.push(`AC2: one press on the placed lens left lens ${JSON.stringify(lens.removed.lens)} hidden ${lens.removed.hidden} pressed ${lens.removed.pressed}, not removed with the button unpressed`);
+  }
+  if (!lens.mprWords.includes("lens") || !lens.mprWords.includes("MPR")) {
+    found.push(`AC14 open evidence: the lens refusal does not name itself in an MPR mode: ${lens.mprWords}`);
+  }
+  // F-283 slice B, AC16.
+  const tile = rows.lensTileHide;
+  if (!tile.before.lens || tile.before.hidden !== false) {
+    found.push(`AC16: the lens did not place before tile mode (${JSON.stringify(tile.before)})`);
+  }
+  if (tile.hidden.lens !== null || tile.hidden.nodeHidden !== true || !tile.hidden.words.includes("The placed lens is removed in tile mode")) {
+    found.push(`AC16: entering tile mode left lens ${JSON.stringify(tile.hidden.lens)} node hidden ${tile.hidden.nodeHidden} with status ${tile.hidden.words}`);
+  }
+  if (!tile.refused.includes("The lens is not available in tile mode")) {
+    found.push(`AC16: the lens press in tile mode does not refuse by name: ${tile.refused}`);
+  }
+  if (!tile.replaced.lens) found.push("AC16: the lens did not place again outside tile mode");
+  if (tile.hiddenAgain.lens !== null || tile.hiddenAgain.nodeHidden !== true || !tile.hiddenAgain.words.includes("The placed lens is removed in tile mode")) {
+    found.push(`AC16: the second tile entry left lens ${JSON.stringify(tile.hiddenAgain.lens)} node hidden ${tile.hiddenAgain.nodeHidden} with status ${tile.hiddenAgain.words}`);
+  }
+  // F-283 slice B, approach step 4: the new controls refuse on a remote-owned cell.
+  if (!rows.remoteRefusals.lensWords.includes("lens") || !rows.remoteRefusals.lensWords.includes("remote")) {
+    found.push(`AC2: the lens refusal does not name itself on #remote-state: ${rows.remoteRefusals.lensWords}`);
+  }
+  if (!rows.remoteRefusals.rotateWords.includes("rotate-planar") || !rows.remoteRefusals.rotateWords.includes("remote")) {
+    found.push(`AC1: the planar rotate refusal does not name itself on #remote-state: ${rows.remoteRefusals.rotateWords}`);
+  }
   return found;
 }
 
@@ -1149,8 +1753,8 @@ async function main() {
     writeFolder(folder);
     // Each scenario runs on its own page, closed when its row is taken, so
     // a scenario's pending loads never compete with the next one's.
-    const run = async (scenario) => {
-      const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    const run = async (scenario, options) => {
+      const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, ...options });
       page.on("pageerror", (error) => console.error("page error", error.message));
       page.on("console", (message) => { if (message.type() === "error") console.error("console", message.text()); });
       try {
@@ -1196,6 +1800,40 @@ async function main() {
     console.log(`N3: sentence ${rows.capClearsWhenUnwanted.words}, after the grid off ${rows.capClearsWhenUnwanted.afterToggleOff === "" ? "cleared" : rows.capClearsWhenUnwanted.afterToggleOff}, after one cell ${rows.capClearsWhenUnwanted.oneCell === "" ? "cleared" : rows.capClearsWhenUnwanted.oneCell}`);
     rows.noteClearsCorner = await run((page) => noteClearsCorner(page, localServer.url, folder));
     console.log(`S2: note shown ${rows.noteClearsCorner.shown}, corner ${rows.noteClearsCorner.cornerLines} lines, boxes intersect ${rows.noteClearsCorner.intersects}`);
+    rows.planarRotate = await run((page) => planarRotate(page, localServer.url));
+    console.log(`AC1: rotation ${rows.planarRotate.rotated.rotation}, stage ${rows.planarRotate.rotated.stage}, wheel ${rows.planarRotate.wheeled.rotation}, refused ${rows.planarRotate.refused.reason}, at 270 ${rows.planarRotate.at270.rotation}, reentered ${rows.planarRotate.reentered.mode} backing ${rows.planarRotate.reentered.backing}, direct 270 pixels equal ${rows.planarRotate.reenteredPixels.length === rows.planarRotate.directPixels.length && rows.planarRotate.reenteredPixels.every((byte, at) => byte === rows.planarRotate.directPixels[at])}`);
+    rows.magRotated = await run((page) => magRotated(page, localServer.url));
+    console.log(`AC2 lead ruling 1: the plain magnifier at 30 degrees hidden ${rows.magRotated.hidden}, lung read ${rows.magRotated.lung?.[0]}`);
+    rows.lensFixture = await run((page) => lensFixture(page, localServer.url), { deviceScaleFactor: 2 });
+    console.log(`AC2: lens ${JSON.stringify(rows.lensFixture.placed.lens)}, rows ${rows.lensFixture.rows.at24?.[0]}/${rows.lensFixture.rows.at25?.[0]}/${rows.lensFixture.rows.at26?.[0]}/${rows.lensFixture.rows.at52?.[0]}, rotated ${rows.lensFixture.rotatedRow.ring?.[0]}/${rows.lensFixture.rotatedRow.lung?.[0]}, vertical ${rows.lensFixture.verticalRow?.[0]}, inverted ${rows.lensFixture.inverted.lens}/${rows.lensFixture.inverted.picture}, moved ${rows.lensFixture.replaced.x}, dragged ${rows.lensFixture.dragged}, offset drag ${rows.lensFixture.offsetDragged}, radius ${rows.lensFixture.resized.radius}, factor ${rows.lensFixture.factor.lens}, removed ${rows.lensFixture.removed.lens === null}`);
+    rows.lensTileHide = await run((page) => lensTileHide(page, localServer.url));
+    console.log(`AC16: placed ${rows.lensTileHide.before.lens}, hidden ${rows.lensTileHide.hidden.nodeHidden} with ${rows.lensTileHide.hidden.words}, refused ${rows.lensTileHide.refused}, again ${rows.lensTileHide.hiddenAgain.nodeHidden}`);
+    // AC2's linear clause. F-246's display interpolation control is not on
+    // this branch, so the lens's linear-unavailable sentence has no trigger
+    // and the clause stays open evidence, never a pass, the way AC15's MPR
+    // rows are recorded. The check turns red when a control of any of the
+    // three shapes appears, which is when the clause must become a live
+    // case.
+    const linear = await run(async (page) => {
+      await page.goto(localServer.url);
+      return page.evaluate(() => {
+        // A select, a radio group or a button, with interpolation in its id,
+        // its name or its label, where a label is the aria-label, an
+        // associated label element's text or a button's own text.
+        const words = (node) => [node.id, node.getAttribute("name"), node.getAttribute("aria-label"),
+          ...Array.from(node.labels ?? []).map((item) => item.textContent ?? ""),
+          node.tagName === "BUTTON" ? node.textContent ?? "" : ""].join(" ").toLowerCase();
+        return {
+          control: [...document.querySelectorAll("select, input[type='radio'], button")]
+            .some((node) => words(node).includes("interpolation")),
+        };
+      });
+    });
+    console.log(`AC2 open evidence: the lens's linear-unavailable sentence needs F-246's linear display interpolation control and Rust provider, so it stays open until F-246's Rust provider serves the lens region. An interpolation control on the page: ${linear.control}.`);
+    if (linear.control) {
+      console.error("AC2: an interpolation control exists, so the lens's linear-unavailable sentence is reachable and this open row must become a live case");
+      process.exitCode = 1;
+    }
     // AC15. F-203's MPR mode is not on this branch, so the real MPR cell and
     // the mode-change clearing stay open evidence, never a pass. The
     // exclusion predicate this slice implements is driven directly, and the
@@ -1214,6 +1852,13 @@ async function main() {
       console.error("AC15: the MPR exclusion predicate or its named sentence is missing");
       process.exitCode = 1;
     }
+    // AC14. F-203's MPR mode is not on this branch either, so the controls
+    // on a real MPR cell stay open evidence, never a pass. Each open part is
+    // named here the way the other open rows are: planar rotate on the
+    // cell's drawn plane, the lens, and the slice-intersection and
+    // overlay-grid toggles. The lens refusal's predicate is driven in the
+    // fixture above through the arming path a real MPR cell will take.
+    console.log(`AC14 open evidence: F-203's MPR mode is not on this branch, so planar rotate on an MPR cell's drawn plane, the lens on an MPR cell and the slice-intersection and overlay-grid toggle refusals there are not proven in the browser and stay open. The lens refusal the plan names is driven: ${rows.lensFixture.mprWords}`);
   } finally {
     await browser.close();
     await stopByPid(localServer.pid);
@@ -1228,7 +1873,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  console.log("view tools: slice intersection, the overlay grid, the shared hide paths and the refusals hold");
+  console.log("view tools: slice intersection, the overlay grid, the shared hide paths, the refusals, planar rotate and the lens hold");
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

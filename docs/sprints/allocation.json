@@ -6421,6 +6421,44 @@
         "F-281"
       ],
       "notes": "Filed on 2026-11-27 with the operator-approved video re-baseline at 3,092,466. Ruled out: rustc 1.97.1, wasm-bindgen 0.2.127, Homebrew binaryen wasm-opt 125, the host-global cargo profile, target-directory path length and C dependencies. Not yet bisected: the wasm-bindgen CLI and wasm-opt stages against a pre-drift raw artifact, which none survives. One week is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
+    },
+    {
+      "fid": "F-291",
+      "eid": "E19.14",
+      "phase": "P1",
+      "epic": "E19 Hardening & release",
+      "epic_key": "E19",
+      "depends_eids": [
+        "E19.9"
+      ],
+      "story": "Adapter detection without a busy wait in the browser: ocelli-render's tier detection measures its candidates without spinning on device.poll, so a worker's detection on wasm32 answers in the time its GPU work takes rather than about 5 s per timed run, measured in a browser worker with WebGPU enabled",
+      "sprint": "",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M20",
+      "depends_fids": [
+        "F-203"
+      ],
+      "notes": "Filed on 2026-11-28 from F-203 slice D review pass 3. A browser probe timed two full detections in the volume worker at about 10 s each, because the measurement's run spins on device.poll and holds the event loop the completion callback needs. The consumed-adapter defect found beside it is fixed inside F-203. One week is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
+    },
+    {
+      "fid": "F-292",
+      "eid": "E38.76",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "depends_eids": [
+        "E38.72"
+      ],
+      "story": "Arrow labels survive Save and Load marks: a saved arrow's label is written to and read back from its DICOM SR TID 1500 group, so Load marks restores it as undo already does, with a round trip row for every labelled kind",
+      "sprint": "",
+      "weeks": 1,
+      "layer": "All",
+      "milestone": "M21",
+      "depends_fids": [
+        "F-284"
+      ],
+      "notes": "Filed on 2026-11-28 from F-284 slice B review pass 2. groupToMark restores the label only for the text kind, so a reloaded arrow comes back without it, F-263 phase 1 behaviour in a function F-284 does not change. After F-284 an arrow keeps its label through undo but loses it through save and load. One week is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
     }
   ]
 }

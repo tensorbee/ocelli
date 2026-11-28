@@ -394,7 +394,10 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    The arrow keys move one image in the outlined viewport. A wheel without
    Ctrl moves one image in the viewport under the pointer after about 40
    pixels of travel, and makes that viewport the outlined one, as a press in
-   it does. The scrubber reads `n / total` for the outlined viewport. Coming
+   it does. While the Rotate planar tool is chosen, the wheel turns the
+   viewport under the pointer instead, 10 degrees a step with scroll down
+   adding 10, after the same travel. The scrubber reads `n / total` for the
+   outlined viewport. Coming
    back to a series restores the image you left. With one viewport there is
    no outline.
 4. Drag a series row onto a viewport to open it there, or click or
@@ -461,12 +464,14 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    Bidirectional `B`, Rectangle, Ellipse, Freeform, Arrow `U`, Probe `X`,
    Circle ROI, Height, Spline ROI, Livewire contour, ETDRS grid, Drag
    probe and Text, whose six new controls have no key yet), the view (Invert,
-   Rotate 90, Flip horizontal, Flip vertical), the
-   display (Pointer cross, Magnifier, Corners, Orientation letters), the
+   Rotate 90, Rotate planar, Flip horizontal, Flip vertical), the
+   display (Pointer cross, Magnifier, Magnify lens with its factor list,
+   Corners, Orientation letters), the
    layout (Layout `G`, which opens a 3 by 3 picker, Four images `Shift G`,
    which shows four neighbouring images in the outlined viewport, Link,
    Reference lines, Slice intersection and Overlay grid, which have no key),
-   and Key image, Headers, Fit, One to one, Reset and Full screen. Key image
+   and Key image, Headers, Fit, One to one, Reset and Full screen. Rotate
+   planar and Magnify lens take no key. Key image
    flags the image, and Save marks
    writes the flags as a Key Object Selection. The view, window, Fit, Reset,
    Key image and Headers act on the outlined viewport. The mouse profile picks
@@ -481,7 +486,8 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    only. A monochrome image that stores no window lists one row, `Auto window`,
    after the presets on a CT, and it chooses the series' automatic window. The
    keys `1` to `9` choose rows 1 to 9, `0` stays Fit and `\` shows one stored
-   pixel on one device pixel. Each VOI LUT Sequence item is listed as a row
+   pixel on one device pixel, which needs the rotation at a multiple of 90
+   degrees. Each VOI LUT Sequence item is listed as a row
    that cannot be chosen, because this preview does not apply one, and while a
    file has one its other rows cannot be chosen either. A multiframe whose
    windows change per frame lists the
@@ -717,8 +723,10 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    and closes on a double click, Enter, or a click within ten canvas
    pixels of the first anchor. The ETDRS grid needs isotropic Pixel
    Spacing or Imager Pixel Spacing, and its pointer readout names the
-   region. The drag probe shows the column, row and modality value while
-   held and keeps nothing. Save marks downloads one DICOM SR TID 1500 file
+   region, with the nasal or temporal side when the image's Image
+   Laterality, or else its Laterality, names one. The drag probe shows
+   the column, row and modality value while held and keeps nothing. Save marks downloads one DICOM SR
+   TID 1500 file
    per study for the Freeform, Rectangle, Ellipse, Length, Text, Circle,
    Height, Cobb, Bidirectional, Arrow, Probe, Spline and Livewire marks,
    and one Key Object Selection file per study for the key images. Nothing

@@ -43,20 +43,20 @@
 //            route bends around an edge on the step-edge fixture,
 //            examples/folder-viewer/tests/measure.rs, D8. The bend case's
 //            own browser fixture stays with the coordinator's fixture
-//            work, like the ETDRS isotropic placement.
-//   etdrs    the synthetic is anisotropic, so the grid refuses with the
-//            plan's anisotropic-pair reason, P1-AC5's refusal case. The
-//            isotropic placement (D9) needs a second study the /synthetic
-//            dispatch cannot serve: the route's one-study grammar serves
-//            slice(index) of the fixed anisotropic series alone, and
-//            serve.rs is outside this slice's allowance beyond the
-//            /measure dispatch, so the missing provider is a second-study
-//            arm in that dispatch, for example an isotropic series under
-//            its own path, with the amendment the plan's write-set rule
-//            requires. The readout's laterality refusal needs an Image
-//            Laterality (0020,0062) header provider in preview.rs or
-//            serve.rs, the same class of amendment. Both stay open with
-//            the coordinator's fixture work.
+//            work.
+//   etdrs    the anisotropic route study refuses with the plan's
+//            anisotropic-pair reason, P1-AC5's refusal case. The
+//            placement case, F-283 slice C, runs over an isotropic
+//            0.5 mm synthetic built in the test and opened through the
+//            local folder route: the circles are 1, 3 and 6 px in
+//            radius, the spokes the diagonals from the central 0.5 mm
+//            circle to the 3 mm circle, and the readout names central,
+//            outer superior and outside, and the nasal or temporal side
+//            from Image Laterality (0020,0062) first and Laterality
+//            (0020,0060) second, PS3.3 C.7.6.1 and C.7.3.1, with
+//            temporal at +x for L and -x for R, the face-on fundus
+//            convention packages/core/src/marks.test.ts pins. The grid
+//            refuses the detector-spaced and anisotropic fixtures.
 //   probe    a press and drag shows the column and row, counted from 1,
 //            with the modality value, and releases with no mark and no
 //            ink, P1-AC6.
@@ -70,10 +70,18 @@
 // tools/bench's pinned Playwright. `bin/ocelli.sh gate viewer-browser` runs
 // it beside the other suites.
 
+import { Buffer } from "node:buffer";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { ensureViewerBinary, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
+import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+
+// The placement case reads the page's placed grid through the page's own
+// bindings, inside page.evaluate callbacks, as its neighbours do.
+/* global displayedImage, noteKey */
 
 export const SYNTHETIC_STATUS = "Synthetic study, not a patient. 1 series.";
 // The angle refusal's words are the plan's own prescription: the not-saved
@@ -516,27 +524,334 @@ export async function observeSave(url, chromium) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// F-283 slice C, AC10 and AC12. The isotropic placement fixture, built in
+// the test and written to a scratch directory, never corpus data in git.
+// Each case is one MONOCHROME2 Secondary Capture in a one-image series of
+// its own, 64 columns by 48 rows, an ophthalmic-shaped landscape frame
+// large enough that every offset the case reads at stays on the image.
+// The isotropic cases carry Pixel Spacing "0.5\0.5", row spacing then
+// column spacing, PS3.3 C.7.6.2, so the grid's circles are the
+// reference's 1, 3 and 6 mm diameters at 0.5 / 0.5 = 1, 1.5 / 0.5 = 3 and
+// 3 / 0.5 = 6 image px in radius. The laterality reading has three
+// variants, Image Laterality (0020,0062) "L", Laterality (0020,0060) "R"
+// with no (0020,0062), and neither, PS3.3 C.7.6.1 and C.7.3.1. The
+// detector case carries Imager Pixel Spacing (0018,1164) alone, PS3.3
+// C.7.6.16, which the calibration table answers with its detector row,
+// and the anisotropic case carries Pixel Spacing "0.5\0.7".
+const ETDRS_SOP_CLASS = "1.2.840.10008.5.1.4.1.1.7";
+
+function etdrsU16(value) { const out = Buffer.alloc(2); out.writeUInt16LE(value); return out; }
+function etdrsU32(value) { const out = Buffer.alloc(4); out.writeUInt32LE(value); return out; }
+function etdrsText(value) {
+  const bytes = Buffer.from(value, "ascii");
+  return bytes.length % 2 ? Buffer.concat([bytes, Buffer.from(" ")]) : bytes;
+}
+function etdrsUid(value) {
+  const bytes = Buffer.from(value, "ascii");
+  return bytes.length % 2 ? Buffer.concat([bytes, Buffer.from([0])]) : bytes;
+}
+
+function etdrsSlice(spec) {
+  const columns = 64, rows = 48;
+  const meta = Buffer.concat([
+    longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", etdrsUid(ETDRS_SOP_CLASS)),
+    shortEl(2, 3, "UI", etdrsUid(spec.sop)),
+    shortEl(2, 0x10, "UI", etdrsUid("1.2.840.10008.1.2.1")),
+    shortEl(2, 0x12, "UI", etdrsUid("2.25.283")),
+  ]);
+  // Two stored values in row bands, so the automatic window has a span to
+  // pool and the drawn frame is never a question in the placement case.
+  const pixels = Buffer.alloc(columns * rows * 2);
+  for (let y = 0; y < rows; y += 1) for (let x = 0; x < columns; x += 1) {
+    pixels.writeUInt16LE(y < 24 ? 40 : 200, (y * columns + x) * 2);
+  }
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", etdrsU32(meta.length)), meta,
+    shortEl(8, 0x16, "UI", etdrsUid(ETDRS_SOP_CLASS)), shortEl(8, 0x18, "UI", etdrsUid(spec.sop)),
+    shortEl(8, 0x60, "CS", etdrsText("OT")),
+    shortEl(8, 0x103e, "LO", etdrsText(spec.name)),
+    ...(spec.imagerSpacing ? [shortEl(0x18, 0x1164, "DS", etdrsText(spec.imagerSpacing))] : []),
+    shortEl(0x20, 0xe, "UI", etdrsUid(spec.series)),
+    shortEl(0x20, 0x11, "IS", etdrsText("1")), shortEl(0x20, 0x13, "IS", etdrsText("1")),
+    ...(spec.laterality ? [shortEl(0x20, 0x60, "CS", etdrsText(spec.laterality))] : []),
+    ...(spec.imageLaterality ? [shortEl(0x20, 0x62, "CS", etdrsText(spec.imageLaterality))] : []),
+    shortEl(0x28, 2, "US", etdrsU16(1)), shortEl(0x28, 4, "CS", etdrsText("MONOCHROME2")),
+    shortEl(0x28, 0x10, "US", etdrsU16(rows)), shortEl(0x28, 0x11, "US", etdrsU16(columns)),
+    ...(spec.pixelSpacing ? [shortEl(0x28, 0x30, "DS", etdrsText(spec.pixelSpacing))] : []),
+    shortEl(0x28, 0x100, "US", etdrsU16(16)), shortEl(0x28, 0x101, "US", etdrsU16(16)),
+    shortEl(0x28, 0x102, "US", etdrsU16(15)), shortEl(0x28, 0x103, "US", etdrsU16(0)),
+    shortEl(0x28, 0x1052, "DS", etdrsText("0")), shortEl(0x28, 0x1053, "DS", etdrsText("1")),
+    longEl(0x7fe0, 0x10, "OW", pixels),
+  ]);
+}
+
+// Five cases, five one-image series. The series description is the strip
+// row's text the observer clicks, and it is also what the wait reads off
+// the shown image's inspect info.
+function writeEtdrsFixtures(scratch) {
+  const cases = [
+    { name: "etdrs-l", imageLaterality: "L", pixelSpacing: "0.5\\0.5" },
+    { name: "etdrs-60-r", laterality: "R", pixelSpacing: "0.5\\0.5" },
+    { name: "etdrs-no-side", pixelSpacing: "0.5\\0.5" },
+    { name: "etdrs-detector", imagerSpacing: "0.5\\0.5" },
+    { name: "etdrs-anisotropic", pixelSpacing: "0.5\\0.7" },
+  ];
+  cases.forEach((spec, index) => {
+    writeFileSync(join(scratch, `${spec.name}.dcm`), etdrsSlice({
+      sop: `2.25.28301${index}`, series: `2.25.28302${index}`, imageLaterality: spec.imageLaterality,
+      laterality: spec.laterality, pixelSpacing: spec.pixelSpacing, imagerSpacing: spec.imagerSpacing,
+      name: spec.name,
+    }));
+  });
+  return scratch;
+}
+
+// The readout one image-space point names. The base "C n  R n" with the
+// region is written synchronously on the move, the modality value rides a
+// later reply, so the read returns the whole line and the assertions
+// compare substrings.
+async function etdrsReadout(page, at) {
+  const [x, y] = await client(page, at[0], at[1]);
+  await page.mouse.move(x, y);
+  await page.waitForFunction(() => /^C \d+\s+R \d+/u.test(document.getElementById("cross-read").textContent || ""));
+  return page.evaluate(() => (document.getElementById("cross-read").textContent || "").trim());
+}
+
+// One series' single image, opened through its strip row and waited for
+// until it is the drawn image, so the placement below reads the facts of
+// this image and never of the previous one.
+async function openEtdrsSeries(page, name) {
+  await page.locator("#series-list button").filter({ has: page.getByText(name, { exact: true }) }).click();
+  await page.waitForFunction((want) => {
+    const vp = activeViewport();
+    const image = currentImage(vp);
+    return Boolean(image && image.info && image.info.seriesDescription === want && vp.drawnKey === noteKey(image));
+  }, name);
+}
+
+// The placed grid of the shown image, or null. The note holds the clicked
+// centre and the library's display marks in image px.
+async function etdrsGrid(page) {
+  return page.evaluate(() => {
+    const key = noteKey(displayedImage(activeViewport()));
+    const grid = (notes.get(key) || []).find((note) => note.type === "etdrs");
+    return grid ? {
+      centre: { x: grid.points[0].x, y: grid.points[0].y },
+      laterality: grid.laterality,
+      marks: grid.marks,
+    } : null;
+  });
+}
+
+async function etdrsNotePlaced(page) {
+  return page.evaluate(() => {
+    const key = noteKey(displayedImage(activeViewport()));
+    return (notes.get(key) || []).some((note) => note.type === "etdrs");
+  });
+}
+
+async function placeEtdrsGrid(page, at) {
+  await page.locator("#tool-etdrs").click();
+  await click(page, at);
+  await page.waitForFunction(() => {
+    const key = noteKey(displayedImage(activeViewport()));
+    return (notes.get(key) || []).some((note) => note.type === "etdrs");
+  });
+}
+
+async function etdrsRefusal(page, at) {
+  const before = await page.evaluate(() => document.getElementById("status").textContent);
+  await page.locator("#tool-etdrs").click();
+  await click(page, at);
+  // A named wait: a grid that is not refused leaves the status unchanged,
+  // so the row fails by its own name rather than through a bare timeout.
+  const changed = await page.waitForFunction((previous) => document.getElementById("status").textContent !== previous,
+    before, { timeout: 5000 }).then(() => true, () => false);
+  if (!changed) throw new Error("the ETDRS grid was not refused: the status did not change");
+  return page.evaluate(() => document.getElementById("status").textContent);
+}
+
+// The drawn marks against the hand computation. The grid is three closed
+// circles and four diagonal spokes, the reference's 1, 3 and 6 mm
+// diameters and 45, 135, 225 and 315 degree spokes from the central
+// 0.5 mm circle's rim to the 3 mm circle's rim, F-263's N3. At 0.5 mm per
+// px the radii are 1, 3 and 6 px, and the diagonal's unit is
+// 0.7071067811865476, so each spoke runs from the centre plus or minus
+// 0.7071067811865476 px to the centre plus or minus 6 * 0.7071067811865476
+// = 4.242640687119286 px along both axes at once, in the image's own
+// space with rows growing downward. A circle runs 32 chords and closes on
+// its start, 33 points, the first at the centre plus its radius along x.
+// The degree-derived cos and sin differ from Math.SQRT1_2 by at most one
+// ulp, under 1e-15 even at radius 6, so the 1e-9 bound below leaves six
+// orders of margin.
+function etdrsGeometryProblems(grid) {
+  if (!grid) return ["no grid was placed on the Image Laterality L image"];
+  const problems = [];
+  const centre = grid.centre;
+  const at = (point, x, y, what) => {
+    if (Math.abs(point.x - x) > 1e-9 || Math.abs(point.y - y) > 1e-9) {
+      problems.push(`${what} drew (${point.x}, ${point.y}), not (${x}, ${y})`);
+    }
+  };
+  if (!Array.isArray(grid.marks) || grid.marks.length !== 7) {
+    return [`the grid drew ${JSON.stringify(grid.marks && grid.marks.length)} marks, not 3 circles and 4 spokes`];
+  }
+  [1, 3, 6].forEach((radius, index) => {
+    const circle = grid.marks[index];
+    if (!Array.isArray(circle) || circle.length !== 33) {
+      problems.push(`the ${radius} px circle drew ${JSON.stringify(circle && circle.length)} points, not 33`);
+      return;
+    }
+    for (const point of circle) {
+      if (Math.abs(Math.hypot(point.x - centre.x, point.y - centre.y) - radius) > 1e-9) {
+        problems.push(`the ${radius} px circle drew a point ${(Math.hypot(point.x - centre.x, point.y - centre.y)).toPrecision(12)} px from the centre`);
+        break;
+      }
+    }
+    at(circle[0], centre.x + radius, centre.y, `the ${radius} px circle's start`);
+    const last = circle[circle.length - 1];
+    if (last.x !== circle[0].x || last.y !== circle[0].y) problems.push(`the ${radius} px circle does not close on its start`);
+  });
+  const unit = Math.SQRT1_2;
+  const spokes = [
+    [[unit, unit], [6 * unit, 6 * unit]],
+    [[-unit, unit], [-6 * unit, 6 * unit]],
+    [[-unit, -unit], [-6 * unit, -6 * unit]],
+    [[unit, -unit], [6 * unit, -6 * unit]],
+  ];
+  spokes.forEach(([inner, outer], index) => {
+    const spoke = grid.marks[3 + index];
+    if (!Array.isArray(spoke) || spoke.length !== 2) {
+      problems.push(`spoke ${index} drew ${JSON.stringify(spoke && spoke.length)} points, not the rim to rim pair`);
+      return;
+    }
+    at(spoke[0], centre.x + inner[0], centre.y + inner[1], `spoke ${index}'s inner end`);
+    at(spoke[1], centre.x + outer[0], centre.y + outer[1], `spoke ${index}'s outer end`);
+  });
+  return problems;
+}
+
+// F-283 slice C, AC10 and AC12. The placement case: the grid places at
+// 0.5 mm per pixel on the local folder route, the drawn marks are the
+// reference's circles and diagonal spokes, the readout names central,
+// outer superior and outside, and the nasal or temporal side names from
+// Image Laterality (0020,0062) first and Laterality (0020,0060) second.
+// The readout offsets, each a hand computation at 0.5 mm per px with the
+// page's row-sign flip, F-263's N3, the page handing etdrsRegion -dyMm so
+// a point above the centre reads superior, all from the centre placed at
+// the image point (32, 24):
+//   (32.8, 24) is 0.8 px = 0.4 mm right, radius 0.4 mm < 0.5 mm, central.
+//   (32, 20) is 4 px = 2.0 mm up, dyMm -2.0 flips to +2.0, radius 2.0 mm
+//     in [1.5, 3), outer superior.
+//   (46, 24) is 14 px = 7 mm right, radius 7 mm >= 3 mm, outside.
+//   (36, 24) is 4 px = 2.0 mm right, radius 2.0 mm in [1.5, 3) with
+//     |dy| < |dx|, so the side names, outer temporal for L, outer nasal
+//     for R, and the no-side refusal for neither.
+async function observeEtdrsPlacement(url, chromium, directory) {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    page.setDefaultTimeout(30000);
+    await page.goto(url);
+    const served = await page.evaluate(async () => (await window.fetch("/lib/ocelli-core/index.js")).ok);
+    await page.locator("#folder").setInputFiles(directory);
+    await page.waitForFunction(() => Boolean(activeViewport() && activeViewport().scale > 0));
+    // The region readout rides the crosshair, so the toggle is switched on
+    // once and stays on for every readout below.
+    await page.locator("#toggle-cross").click();
+    const centre = [32, 24];
+    const seen = { served, cases: {} };
+    await openEtdrsSeries(page, "etdrs-l");
+    await placeEtdrsGrid(page, centre);
+    seen.cases.l = {
+      grid: await etdrsGrid(page),
+      readouts: {
+        central: await etdrsReadout(page, [32.8, 24]),
+        outerSuperior: await etdrsReadout(page, [32, 20]),
+        outside: await etdrsReadout(page, [46, 24]),
+        side: await etdrsReadout(page, [36, 24]),
+      },
+    };
+    await openEtdrsSeries(page, "etdrs-60-r");
+    await placeEtdrsGrid(page, centre);
+    seen.cases.r = { grid: await etdrsGrid(page), readouts: { side: await etdrsReadout(page, [36, 24]) } };
+    await openEtdrsSeries(page, "etdrs-no-side");
+    await placeEtdrsGrid(page, centre);
+    seen.cases.none = { grid: await etdrsGrid(page), readouts: { side: await etdrsReadout(page, [36, 24]) } };
+    await openEtdrsSeries(page, "etdrs-detector");
+    seen.cases.detector = { said: await etdrsRefusal(page, centre), gridPlaced: await etdrsNotePlaced(page) };
+    await openEtdrsSeries(page, "etdrs-anisotropic");
+    seen.cases.anisotropic = { said: await etdrsRefusal(page, centre), gridPlaced: await etdrsNotePlaced(page) };
+    return seen;
+  } finally {
+    await browser.close();
+  }
+}
+
+function etdrsPlacementProblems(seen) {
+  if (!seen.served) return ["the library build was not served, so the grid cannot place"];
+  const problems = [];
+  const l = seen.cases.l, r = seen.cases.r, none = seen.cases.none;
+  problems.push(...etdrsGeometryProblems(l.grid));
+  // The stored laterality pins the read-second rule's page half: L from
+  // (0020,0062), R from (0020,0060) when (0020,0062) is absent, and no
+  // side when neither is present.
+  for (const [name, grid, want] of [["Image Laterality L", l.grid, "L"], ["Laterality 0060 R", r.grid, "R"], ["no laterality tag", none.grid, ""]]) {
+    if (!grid) problems.push(`no grid was placed on the ${name} image`);
+    else if (grid.laterality !== want) problems.push(`the ${name} image stored laterality ${JSON.stringify(grid.laterality)}, not ${JSON.stringify(want)}`);
+  }
+  const readouts = [
+    ["l", { central: "central", outerSuperior: "outer superior", outside: "outside", side: "outer temporal" }],
+    ["r", { side: "outer nasal" }],
+    ["none", { side: "outer, no nasal or temporal name without Image Laterality or Laterality" }],
+  ];
+  for (const [name, wants] of readouts) {
+    for (const [key, want] of Object.entries(wants)) {
+      const got = seen.cases[name].readouts[key];
+      if (!got || !got.includes(want)) problems.push(`the ${name} readout ${key} read ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+    }
+  }
+  for (const [name, parts] of [["detector", ["uncalibrated", "detector"]], ["anisotropic", ["anisotropic", "spacing"]]]) {
+    const said = seen.cases[name].said;
+    for (const part of parts) {
+      if (!said || !said.includes(part)) problems.push(`the ${name} case said ${JSON.stringify(said)}, not naming ${JSON.stringify(part)}`);
+    }
+    if (seen.cases[name].gridPlaced) problems.push(`the ${name} case placed a grid`);
+  }
+  return problems;
+}
+
 async function main() {
   const { chromium } = await loadPlaywright();
   const binary = await ensureViewerBinary("release", true);
   const server = await startViewer(binary);
+  const scratch = mkdtempSync(join(tmpdir(), "ocelli-etdrs-"));
   try {
     const seen = await observeTools(server.url, chromium);
     const saving = await observeSave(server.url, chromium);
+    const folder = writeEtdrsFixtures(scratch);
+    const placement = await observeEtdrsPlacement(server.url, chromium, folder);
     console.log(`viewer ${server.url} pid ${server.pid}, library ${seen.served ? "served" : "not built"}`);
     console.log(`held ${JSON.stringify(seen.held)}`);
     console.log(`etdrs ${JSON.stringify(seen.etdrs)}`);
     console.log(`probe ${JSON.stringify(seen.probe)}`);
     console.log(`save ${JSON.stringify(saving.saved)}`);
-    const problems = toolsProblems(seen).concat(marksProblems(seen), saveProblems(saving));
+    console.log(`etdrs Image Laterality L read ${JSON.stringify(placement.cases.l.readouts)}`);
+    console.log(`etdrs Laterality 0060 R read ${JSON.stringify(placement.cases.r.readouts)}`);
+    console.log(`etdrs no side read ${JSON.stringify(placement.cases.none.readouts)}`);
+    console.log(`etdrs detector said ${JSON.stringify(placement.cases.detector.said)}, anisotropic said ${JSON.stringify(placement.cases.anisotropic.said)}`);
+    const problems = toolsProblems(seen).concat(marksProblems(seen), saveProblems(saving), etdrsPlacementProblems(placement));
     if (problems.length) {
       for (const problem of problems) console.error(problem);
       process.exitCode = 1;
       return;
     }
-    console.log("the six new controls place their marks, the spline gestures work, the drag probe keeps nothing, the ETDRS grid refuses the anisotropic synthetic, and the save names the angle's refusal");
+    console.log("the six new controls place their marks, the spline gestures work, the drag probe keeps nothing, the ETDRS grid refuses the anisotropic synthetic, places on the isotropic fixture with the reference's circles, spokes and readouts, refuses the detector and anisotropic fixtures, and the save names the angle's refusal");
   } finally {
     await stopByPid(server.pid);
+    rmSync(scratch, { recursive: true, force: true });
   }
 }
 
