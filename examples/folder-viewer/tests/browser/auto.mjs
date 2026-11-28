@@ -59,7 +59,7 @@ import { enhanced, heldCleanup, PAINT_PROBE } from "./window.mjs";
 // The page's own top-level bindings, read inside `page.evaluate` bodies,
 // which run in the page and not in Node. F-275's twice case calls
 // `markChanged` twice through `page.evaluate`.
-/* global setLayout, setLink,  activeCell, cellShown, seriesWindows, seriesWindowJobs, probeFiles, seriesFiles,  changedFiles, markChanged, queueMicrotask, seriesWindowWanted */
+/* global setLayout, setLink, cellShown, seriesWindows, seriesWindowJobs, probeFiles, seriesFiles,  changedFiles, markChanged, queueMicrotask, seriesWindowWanted */
 
 // Every viewer this run started, so the end of the run can confirm each is gone.
 const started = [];

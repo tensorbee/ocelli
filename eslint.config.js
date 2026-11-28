@@ -660,6 +660,9 @@ const config = tseslint.config(
         // fetches the synthetic study's slices under node.
         notes: "readonly",
         keyImages: "readonly",
+        // F-284's hold row reads the page's active cell across its two
+        // cell wheel case.
+        activeCell: "readonly",
         // F-245 dicomweb.mjs hashes the canvas with crypto.subtle and reads the
         // page documents and cache generation to prove remote steps keep them.
         // The staged-release steps read the page's provider through

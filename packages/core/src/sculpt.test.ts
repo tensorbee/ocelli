@@ -1479,10 +1479,12 @@ describe("sculptor push, F-284 slice A2b", () => {
     // The module's refusal style, the same non-finite and non-positive
     // refusals sculptVertex and eraseNearest apply, since the row gives
     // client space inputs only and names no further refusal. The rows
-    // whose refusal fires before any side is read, the press non-finite
-    // or the ring too short for sculptExternal to answer, pass the side
-    // sculptExternal gives for the same press on the intact ring, the
-    // literal true, external, and the others pass that answer itself.
+    // whose refusal fires before the side is read, the press non-finite,
+    // the ring too short for sculptExternal to answer or a ring point
+    // non-finite, pass the literal true for the side, because the
+    // refusal fires before external is read and the value never matters,
+    // and the others pass sculptExternal's own answer for the same
+    // press.
     expect(sculptPush(externalRing, Number.NaN, 0, 10, 1, true, UNBOUNDED)).toBeNull();
     expect(sculptPush(externalRing, 0, Number.NaN, 10, 1, true, UNBOUNDED)).toBeNull();
     expect(sculptPush(externalRing, 0, 0, 0, 1, pressSide(externalRing, 0, 0), UNBOUNDED)).toBeNull();

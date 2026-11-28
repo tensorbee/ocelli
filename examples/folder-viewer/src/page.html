@@ -12282,6 +12282,17 @@ function onKey(event) {
   }
   if (event.metaKey || event.ctrlKey || event.altKey) return;
   const vp = activeViewport();
+  // F-284 review pass 5, D1, the lead ruling: a held sculpt holds the
+  // view and the image for every input, not only the wheel. One guard
+  // refuses every key below, the slice step, Space, zoom, fit, reset,
+  // rotation, flips, the layout and panel keys among them, until the
+  // drag ends, so the extent captured at the press stays the image's
+  // extent for the whole drag and a slice step never reshapes a mark on
+  // an image no longer shown.
+  if (sculpt) {
+    event.preventDefault();
+    return;
+  }
   if (event.key === "ArrowRight" || event.key === "ArrowDown") {
     event.preventDefault();
     if (remoteOwns(vp)) remoteStepFrame(vp, 1);

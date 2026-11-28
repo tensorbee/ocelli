@@ -1061,8 +1061,9 @@ export function sculptPush(
   // float rounding of the client round trip, the lead ruling after
   // review pass 4, N2: the clamp runs in client px and the page maps the
   // ring back through its client to image transform, so a point clamped
-  // onto the edge reads a fraction of a client px past it in image
-  // space, the round trip's rounding and not a clamp miss.
+  // onto the edge reads past it by float rounding, about 6e-6 image px
+  // on the synthetic, review pass 4's B2 measurement, and not by a
+  // clamp miss, the pass 5 ruling for N2.
   const clamped = pushed.map((point) => ({
     x: Math.min(Math.max(point.x, extent.minX), extent.maxX),
     y: Math.min(Math.max(point.y, extent.minY), extent.maxY),

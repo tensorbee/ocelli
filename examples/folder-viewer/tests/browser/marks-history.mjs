@@ -981,35 +981,45 @@ export async function observeSculptor(page, seen) {
   if (JSON.stringify(edgeRingUndone.points) !== JSON.stringify(edgeRingBefore.points)) {
     throw new Error("the clamped push's undo did not restore the drawn ring");
   }
-  // F-284 review pass 4, D2, the lead ruling. A sculpt drag holds the
-  // view, as a move drag does: the wheel's held set and the Ctrl+wheel
-  // zoom guard include the sculpt drag, so the extent captured at the
-  // press stays the image's extent for the whole drag and a wheel during
-  // the drag changes nothing. The row draws a contour well inside the
-  // picture, presses just inside its top edge, and mid-drag zooms with
-  // two Control wheels and steps the slice with two plain wheels, then
-  // reads the view and the ring: the client mapping of the image's
-  // corners, the shown image and its index are the press's, and no
-  // pushed point leaves the picture, Columns (0028,0011) and Rows
-  // (0028,0010) of PS3.3 C.7.6.3. With the guards blind to the sculpt
-  // drag the Control wheel zooms mid-drag, the captured extent goes
-  // stale against the shrunken image and the push lands points past the
-  // edge. The commit selects the drawn mark and the selection paints a
-  // grip handle on every sampled vertex of the drag's path, so a sculpt
-  // press near the path would grab a handle and move one vertex instead
-  // of pushing the ring: a pan click on empty canvas clears the
-  // selection first, the fitted view unmoved. The press sits one
-  // half-column inside and one row below the ring's upper left corner,
-  // read from the drawn points so the drag's sampling cannot move it,
-  // and the drag's first step carries the cursor toward the near edge,
-  // so whatever vertex the sampling dropped nearest at the press is
-  // strictly inside the fixed press circle and the walk sees a
-  // crossing.
+  // F-284 review pass 4, D2, the lead ruling, reworked on the pass 5
+  // rulings for D1, D2 and S1. A sculpt drag holds the view and the image
+  // for every input, as a move drag does: the wheel's held set, the
+  // Ctrl+wheel zoom guard and the keyboard's view guard include the
+  // sculpt drag, so the extent captured at the press stays the image's
+  // extent for the whole drag and no wheel or view key during the drag
+  // changes anything. The row runs in a two cell layout, draws a contour
+  // whose right side stands two columns from the picture's right edge on
+  // the 128 column synthetic, presses one column inside that side, and
+  // mid-drag wheels over the other cell, zooms out with two Control
+  // wheels, steps the slice with two plain wheels, presses - and
+  // ArrowDown, then drives the cursor toward and past the right edge in
+  // the current view in half column steps and reads the ring after each
+  // step: the client mapping of the image's corners, the shown image and
+  // its index and the active cell are the press's, and no pushed point
+  // leaves the picture, Columns (0028,0011) and Rows (0028,0010) of
+  // PS3.3 C.7.6.3. With a guard blind to the sculpt drag the Control
+  // wheel or the - key zooms out mid-drag, the captured extent goes
+  // stale against the shrunken image, the cursor driven toward the edge
+  // in the shrunken view lands its push past the edge and the point
+  // check fails on its own, a plain wheel or ArrowDown moves the drag
+  // onto an image no longer shown, and the wheel over the other cell
+  // makes that cell active and stalls the push. The wheel over the other
+  // cell rides the captured pointer there in one jump, a position the
+  // fixed press circle cannot reach from the ring, so the ring read
+  // either side of that wheel is the wheel's own doing and nothing else.
+  // The commit selects the drawn mark and the selection paints a grip
+  // handle on every sampled vertex of the drag's path, so a sculpt press
+  // near the path would grab a handle and move one vertex instead of
+  // pushing the ring: a pan click on empty canvas clears the selection
+  // first, the fitted view unmoved.
+  await page.locator("#layout").click();
+  await page.locator('#layout-picker [data-columns="2"][data-rows="1"]').click();
+  await page.waitForTimeout(200);
   await page.locator("#tool-contour").click();
-  const [holdStartX, holdStartY] = await client(page, 30, 60);
+  const [holdStartX, holdStartY] = await client(page, 118, 60);
   await page.mouse.move(holdStartX, holdStartY);
   await page.mouse.down();
-  for (const at of [[38, 60], [38, 68], [30, 68], [30, 60]]) {
+  for (const at of [[126, 60], [126, 68], [118, 68], [118, 60]]) {
     const [x, y] = await client(page, at[0], at[1]);
     await page.mouse.move(x, y, { steps: 4 });
   }
@@ -1019,11 +1029,6 @@ export async function observeSculptor(page, seen) {
   await page.locator("#tool-pan").click();
   await click(page, [60, 12]);
   await page.locator("#tool-sculpt").click();
-  const holdCorner = holdRingBefore.points.reduce((best, point) => (
-    Math.hypot(point.x - 30, point.y - 60) < Math.hypot(best.x - 30, best.y - 60) ? point : best
-  ), holdRingBefore.points[0]);
-  const [holdX, holdY] = await client(page, holdCorner.x + 0.6, holdCorner.y + 1);
-  const [holdTowardX, holdTowardY] = await client(page, holdCorner.x + 0.2, holdCorner.y + 1);
   const readView = () => page.evaluate(() => {
     const vp = activeViewport();
     const image = typeof globalThis.displayedImage === "function" ? globalThis.displayedImage(vp) : null;
@@ -1034,33 +1039,70 @@ export async function observeSculptor(page, seen) {
       index: vp.viewIndex
     };
   });
+  // The drive steps the cursor toward and past the right edge in the
+  // current view, half a column at a time as the S5 edge row does, and
+  // reads the ring after each step, because the chained pushes only bite
+  // while the fixed press circle crosses the boundary. Every read ring
+  // must hold no point outside the picture in image px.
+  const holdDrive = async (from, to) => {
+    for (let step = from; step <= to; step += 1) {
+      const [x, y] = await client(page, 125 + step * 0.5, 64);
+      await page.mouse.move(x, y);
+      const ring = (await notesOf(page, "contour")).at(-1);
+      for (const point of ring.points) {
+        if (point.x < 0 || point.x > 128 || point.y < 0 || point.y > 96) {
+          throw new Error("drive step " + step + " let a push leave the picture: a point reads " + JSON.stringify(point));
+        }
+      }
+    }
+  };
+  const [holdX, holdY] = await client(page, 125, 64);
   await page.mouse.move(holdX, holdY);
   await page.mouse.down();
-  await page.mouse.move(holdTowardX, holdTowardY, { steps: 2 });
+  await holdDrive(0, 5);
   const holdViewBefore = await readView();
+  // The wheel's held set includes the sculpt drag, the pass 5 S1 ruling:
+  // a wheel over the other cell mid-drag neither makes that cell active
+  // nor touches the drag.
+  const holdCellBefore = await page.evaluate(() => activeCell);
+  const [otherX, otherY] = await page.evaluate(() => {
+    const box = document.querySelector('.cell[data-cell="1"]').getBoundingClientRect();
+    return [box.left + box.width / 2, box.top + box.height / 2];
+  });
+  await page.mouse.move(otherX, otherY);
+  const holdRingAtWheel = (await notesOf(page, "contour")).at(-1);
+  await page.mouse.wheel(0, -160);
+  if ((await page.evaluate(() => activeCell)) !== holdCellBefore) {
+    throw new Error("a wheel over the other cell during the sculpt drag made that cell active");
+  }
+  const holdRingAfterWheel = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(holdRingAfterWheel.points) !== JSON.stringify(holdRingAtWheel.points)) {
+    throw new Error("a wheel over the other cell during the sculpt drag changed the ring");
+  }
+  const [holdBackX, holdBackY] = await client(page, 127.5, 64);
+  await page.mouse.move(holdBackX, holdBackY);
   await page.keyboard.down("Control");
-  await page.mouse.wheel(0, -240);
-  await page.mouse.wheel(0, -240);
+  await page.mouse.wheel(0, 240);
+  await page.mouse.wheel(0, 240);
   await page.keyboard.up("Control");
   await page.mouse.wheel(0, 160);
   await page.mouse.wheel(0, 160);
-  await page.mouse.move(holdX + 10, holdY, { steps: 2 });
+  await page.keyboard.press("-");
+  await page.keyboard.press("ArrowDown");
   const holdViewAfter = await readView();
-  const holdRingMid = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(holdViewAfter) !== JSON.stringify(holdViewBefore)) {
+    throw new Error("a wheel or a view key during the sculpt drag moved the view: before " + JSON.stringify(holdViewBefore) + ", after " + JSON.stringify(holdViewAfter));
+  }
+  await holdDrive(6, 30);
   await page.mouse.up();
   await settled(page);
-  if (JSON.stringify(holdViewAfter) !== JSON.stringify(holdViewBefore)) {
-    throw new Error("a wheel during the sculpt drag moved the view: before " + JSON.stringify(holdViewBefore) + ", after " + JSON.stringify(holdViewAfter));
-  }
-  for (const point of holdRingMid.points) {
-    if (point.x < 0 || point.x > 128 || point.y < 0 || point.y > 96) {
-      throw new Error("the mid-drag wheels let a push leave the picture: " + JSON.stringify(holdRingMid.points));
-    }
-  }
   const holdRingAfter = (await notesOf(page, "contour")).at(-1);
   if (JSON.stringify(holdRingAfter.points) === JSON.stringify(holdRingBefore.points)) {
-    throw new Error("the drag with the wheels moved nothing, so the row proves nothing");
+    throw new Error("the drag with the wheels and the keys moved nothing, so the row proves nothing");
   }
+  await page.locator("#layout").click();
+  await page.locator('#layout-picker [data-columns="1"][data-rows="1"]').click();
+  await page.waitForTimeout(200);
 }
 
 // AC3 and AC7. The undo and redo walk, the guards, and the buttons.
