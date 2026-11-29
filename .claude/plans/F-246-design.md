@@ -695,3 +695,9 @@ prerequisite before CPU sampling changes.
 ## Lead ruling after slice C review pass 11
 
 - **D1.** The neighbour prefetch is scheduled only once the visible draw's reply has arrived with a status other than 410, never in the same task as the visible `fetch` (page.html around 5103), so the server admits the visible draw before any neighbour. A browser row with no route interception, observing requests through `page.on("request")` and `requestfinished`, near 4800 square, makes at least six changes and asserts that the visible request finishes before any neighbour on every one. The existing dispatch-order assertions stay, and their comments say they read the page's dispatch order, not the server's admission order.
+
+## Lead rulings after slice C review pass 12
+
+- **D1.** The prefetch scheduled from the visible reply runs only if the viewport has not moved since that request was sent: `sent: () => { if (!moved()) schedulePrefetch(vp); }` in pumpMain, so a stale reply after a second zoom schedules nothing. A row zooms twice inside one render near 4400 then 4800 square and asserts the new visible draw finishes before any neighbour.
+- **S1.** The ordering is pinned deterministically. A page-video.test.ts unit row stubs `sendPreview` with a promise the test resolves, and asserts `sent` is not called before the resolve, is called once after a 200, and is not called after a repeated 410, a rejection, or a reply for a moved viewport. Each case is red under the old ordering on every run. The probabilistic browser row stays as corroboration, with a comment saying the unit row carries the weight.
+- **N1.** The comments at page.html around 6727, 6848 to 6851 and 7953 describe the reply-time schedule.
