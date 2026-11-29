@@ -1,7 +1,7 @@
 # Frame open
 
-**F-IDs that contributed:** F-191, F-210, F-229, F-239, F-240
-**Last updated:** 2026-11-09
+**F-IDs that contributed:** F-191, F-210, F-229, F-239, F-240, F-202
+**Last updated:** 2026-11-28
 
 `open_frame` reads one Part 10 object and returns the inputs `LutChain`
 already accepts. It does not map samples. The example helper maps the
@@ -57,6 +57,33 @@ Representation. The second value of a VOI descriptor follows PS3.3 C.11.2.1.1.
 It is unsigned when a modality LUT is present. It follows Pixel Representation
 when rescale is absent. When rescale is present it is signed if the pixels are
 signed or either rescale term is negative.
+
+## The shared per-frame resolvers, F-202
+
+`frame_presentation.rs`, beside this file in `ocelli-dicom`, holds the
+per-frame presentation attributes as shared resolvers, so the local preview
+and the remote decode route read the same values through the same code. Each
+resolver asks the frame's own functional group first and falls back to the
+shared group and then the top level. `frame_rescale` reads the Pixel Value
+Transformation Sequence per frame, PS3.3 C.7.6.16.2.9 and C.11.1, with the
+identity for an absent pair and a refusal for a half pair or a non-finite
+value. `frame_window_slots` reads the frame's position-paired window centres
+and widths, PS3.3 C.7.6.16.2.10 and C.11.2.1.2.2, keeping an empty slot in
+place as `None` so the pairing survives, and `first_usable_window_index`
+selects the first slot that holds both a centre and a width.
+`frame_voi_function` reads the VOI LUT Function with the LINEAR default and a
+refusal for an unknown code. `group_has` and
+`frame_has_modality_lut_sequence` answer the sequence-presence questions the
+remote route refuses on, a VOI LUT Sequence per C.11.2.1.2.2 and a Modality
+LUT Sequence per C.11.1, before any window is resolved.
+`resolved_slots`, `resolved_decimals`, `decimal_slots` and `resolved_text`
+are the typed slot readers the others share.
+
+The call sites are the folder viewer's `preview.rs`, which resolves the same
+attributes for the local route, its `value.rs`, which reads the rescale type
+through `resolved_text`, and `ocelli-wasm`'s `remote.rs`, whose
+`StagedDecode` resolves the decode route's per-frame presentation through the
+same functions.
 
 ## Padding
 

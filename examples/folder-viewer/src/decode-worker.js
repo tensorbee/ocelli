@@ -74,7 +74,14 @@
  *   metadata { kind, id, requestToken, generation, decodeGeneration,
  *              study, series, instance, parseCount, rows }
  *                                              the staged instance's rows
- *   trap   { kind, code }                       a wasm trap, permanently
+ *   trap   { kind, code, recorded? }            a wasm trap, permanently.
+ *                                              `recorded` carries the panic
+ *                                              record's own location line
+ *                                              and is present only when a
+ *                                              record was read and the
+ *                                              served glue exports
+ *                                              panic_probe_trigger, the
+ *                                              test-only probe build
  *
  * Decode worker to render worker, on the bound port:
  *
@@ -84,11 +91,20 @@
  *   frame  { kind, frameId, buffer, meta }  with the transfer list
  *                                           `[buffer]`, the exact landed
  *                                           `FrameMessage` and
- *                                           `HandoffMeta` of `bulk.ts`
+ *                                           `HandoffMeta` of `bulk.ts`.
+ *                                           F-247: a masked frame carries
+ *                                           one more own field, `mask`,
+ *                                           whose buffer joins the
+ *                                           transfer list, and an
+ *                                           unmasked frame omits the
+ *                                           field whole
  *   facts  { kind, id, frame, facts, generation }
  *                                           plain, no transfer list, the
  *                                           facts association for the
- *                                           frame just sent
+ *                                           frame just sent. The facts
+ *                                           object's `presentation` is
+ *                                           the frame's plain notice
+ *                                           token and never a mask byte
  *
  * F-249. `metadata` asks for the Headers sheet's rows of the staged image
  * instance. `requestToken` is the page's sheet request token, a
@@ -126,11 +142,18 @@
  * `facts` is one plain object parsed from the 76-byte record at the
  * approved offsets: kind, columns, rows, frames, sampleLen, windowCenter,
  * windowWidth, windowFn, windowSource, windowIndex, invert, icc, iccKind,
- * content, series, parseCount. The two unaligned u64 fields, content at 52
+ * content, series, parseCount, presentation. The two unaligned u64 fields, content at 52
  * and series at 60, stay BigInt. `meta.series` and `meta.instance` are the
  * worker's own small numeric identities, assigned per staged series and per
  * successful stage, because `HandoffMeta` carries numbers and the record's
  * identities are u64.
+ *
+ * F-247. The record's reserved u32 at offset 72 carries the frame's
+ * presentation notice code, the closed vocabulary `remote.rs` writes. It is
+ * the plain `presentation` field of the facts object, one token string in
+ * the local route's `X-Ocelli-Shutter` vocabulary, and no mask byte ever
+ * rides inside the facts object. The mask itself, when the frame has one,
+ * travels as its own field on the frame message, never in facts.
  *
  * ## Codes
  *
@@ -152,7 +175,13 @@
  * further export call, posts the plain numeric trap code, and poisons this
  * worker permanently: every later message is answered with the same trap
  * and no export call. No `release_body` or `release_bulk` runs after a
- * trap. Recovery is owner respawn.
+ * trap. Recovery is owner respawn. Under arming only, when the served glue
+ * exports `panic_probe_trigger` and a record was read, the reply that
+ * reports the trap also carries the record's location line as `recorded`,
+ * so a reader can tell a read record from the fallback reply, which posts
+ * the same code with nothing read. Every later answer posts the plain code
+ * alone. Production glue never exports the probe, so the production reply
+ * keeps the plain shape.
  */
 
 const BULK_URL = "/lib/ocelli-core/bulk.js";
@@ -186,6 +215,28 @@ const OFFSET_SERIES = 60;
 const OFFSET_PARSE_COUNT = 68;
 const OFFSET_RESERVED = 72;
 
+/** F-247. The facts record's presentation notice code, the closed
+ * vocabulary remote.rs writes to the reserved u32, mapped to the token
+ * string the facts object carries. The first two are the local route's
+ * `X-Ocelli-Shutter` tokens for the same outcomes, and each refusal is
+ * `refused-` plus the reader reason's stable token. Code 8 is the reader's
+ * refusal with a reason this vocabulary does not name yet, its own
+ * `refused-reader` token (review pass 1, S4), so the page never reads it
+ * as the session's wire refusal. The page's notice sentences consume only
+ * the names that are problems. */
+const PRESENTATION_TOKENS = [
+  "none",
+  "absent-value",
+  "refused-metadata",
+  "refused-frame-out-of-range",
+  "refused-frame-overlay-unsupported",
+  "refused-bits-allocated",
+  "refused-polygon",
+  "refused-shutter",
+  "refused-reader",
+  "refused-mask-extent",
+];
+
 const WINDOW_FN_MAX = 2;
 const ICC_KIND_MIN = 1;
 const ICC_KIND_MAX = 15;
@@ -216,7 +267,7 @@ const WAVEFORM_ERROR_CODES = new Set([
 
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
-  stage: ["kind", "id", "body", "boundary", "study", "series", "instance", "port"],
+  stage: ["kind", "id", "body", "boundary", "study", "series", "instance", "port", "testTrap"],
   decode: ["kind", "id", "generation", "frame", "study", "series", "instance"],
   facts: ["kind", "id", "frame"],
   status: ["kind", "id"],
@@ -343,7 +394,17 @@ function takeTrap() {
   nativeOwned = false;
   ticket = 0;
   clearStageMetadata();
-  post({ kind: "trap", code: lastTrapCode });
+  // Under arming only, the reply carries what only a read record holds:
+  // the record's own location line. The probe build's glue exports
+  // panic_probe_trigger and production glue never does, so the production
+  // reply keeps its documented shape, and the AC25 and AC26 browser cases
+  // can tell a record the worker read from the fallback reply, which posts
+  // the same code with nothing read.
+  const reply = { kind: "trap", code: lastTrapCode };
+  if (record !== null && glue !== null && Object.hasOwn(glue, "panic_probe_trigger")) {
+    reply.recorded = record.location;
+  }
+  post(reply);
 }
 
 /**
@@ -458,12 +519,16 @@ function validateRequest(data) {
     ) {
       throw invalid("InvalidValue", "stage port is not a MessagePort");
     }
+    if (data.testTrap !== undefined && typeof data.testTrap !== "boolean") {
+      throw invalid("InvalidValue", "stage testTrap is not a boolean");
+    }
     request.body = data.body;
     request.boundary = data.boundary;
     request.study = data.study;
     request.series = data.series;
     request.instance = data.instance;
     request.port = data.port;
+    request.testTrap = data.testTrap;
   } else if (data.kind === "decode") {
     if (!Number.isSafeInteger(data.generation) || data.generation < 0 || data.generation > U32_MAX) {
       throw invalid("InvalidValue", "decode generation is not a u32");
@@ -540,7 +605,7 @@ function parseFactsRecord(record) {
   const content = view.getBigUint64(OFFSET_CONTENT, true);
   const series = view.getBigUint64(OFFSET_SERIES, true);
   const parseCount = view.getUint32(OFFSET_PARSE_COUNT, true);
-  const reserved = view.getUint32(OFFSET_RESERVED, true);
+  const presentationCode = view.getUint32(OFFSET_RESERVED, true);
 
   const pixels = columns * rows;
   const bytesPerSample = kind === 0 ? 4 : 12;
@@ -558,11 +623,14 @@ function parseFactsRecord(record) {
     !Number.isFinite(windowWidth) ||
     windowFn > WINDOW_FN_MAX ||
     invert > 1 ||
-    windowSource > 1 ||
+    // 2 is the image's own window refused, the local route's window refusal
+    // with the no-window disposition. The samples still transfer and the
+    // page applies a request window to them, so the code is admitted.
+    windowSource > 2 ||
     icc > 2 ||
     (icc === 2 ? iccKind < ICC_KIND_MIN || iccKind > ICC_KIND_MAX : iccKind !== 0) ||
     parseCount === 0 ||
-    reserved !== 0
+    presentationCode >= PRESENTATION_TOKENS.length
   ) {
     throw "attribute";
   }
@@ -583,6 +651,7 @@ function parseFactsRecord(record) {
     content,
     series,
     parseCount,
+    presentation: PRESENTATION_TOKENS[presentationCode],
   };
 }
 
@@ -812,7 +881,14 @@ async function runStage(request) {
   // not export panic_probe_trigger, the panic-probe build does, and the
   // call happens after stage_body succeeds, on the instance that now holds
   // the staged body. A trap here poisons the worker before any ok reply.
-  if (Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
+  // The page's one-shot arming flag states its decision on the armed page:
+  // the flag's first use sends true, and after it is consumed every later
+  // stage of the respawned pair sends false, which is what lets the
+  // recovery display run the same served module without trapping. Every
+  // production and shimmed message omits the field, which keeps the
+  // export-presence arming the S48 suites shim.
+  if (request.testTrap !== false &&
+    Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
     guarded("panic_probe_trigger")();
   }
   replyStatus(request);
@@ -855,10 +931,12 @@ async function runRelease(request) {
  * Decode one named frame and publish the section 24 handoff.
  *
  * The instance receives the frame index and the identity triple and
- * nothing else. The samples and the facts record are copied out through
+ * nothing else. The samples, the facts record and, when the frame carries
+ * one, the presentation mask's wire are copied out through
  * the landed `exportDecodedFrame`, the record is parsed and validated
- * before anything is published, and the buffer travels exactly once, on
- * the bound port, inside the exact landed `FrameMessage` shape.
+ * before anything is published, and each buffer travels exactly once, on
+ * the bound port: the mask as its own field on the frame message, omitted
+ * whole when its length is 0, and the record inside the facts message.
  */
 async function runDecode(request) {
   if (request.generation !== generation) {
@@ -901,6 +979,24 @@ async function runDecode(request) {
   if (facts.sampleLen !== sampleLen) {
     throw "attribute";
   }
+  // F-247. The frame's own presentation mask, written by `decode_staged`
+  // into the wire buffer reserved at the first masked decode of the
+  // staged instance, never at the stage itself. The length is 0 when the
+  // frame has no mask, so an unmasked frame copies nothing and the frame
+  // message omits the field whole. The buffer is the same
+  // `exportDecodedFrame` copy the samples and the record use, and it
+  // travels as its own field on the frame message, never inside facts.
+  const maskPtr = guarded("mask_ptr")();
+  const maskLen = guarded("mask_len")();
+  let mask = null;
+  if (maskLen > 0) {
+    const maskEnd = maskPtr + maskLen;
+    if (!Number.isSafeInteger(maskPtr) || maskPtr <= 0 || maskPtr > U32_MAX
+      || !Number.isSafeInteger(maskEnd) || maskEnd > memoryHolder.memory.buffer.byteLength) {
+      throw "attribute";
+    }
+    mask = bulkModule.exportDecodedFrame(memoryHolder, maskPtr, maskLen);
+  }
   const aspect = readDisplayAspect(request.frame);
   factsCache.set(request.frame, { facts, aspect });
   nextFrameId += 1;
@@ -910,6 +1006,10 @@ async function runDecode(request) {
     frame: request.frame,
     bytes: facts.sampleLen,
   });
+  if (mask !== null) {
+    handoff.message.mask = mask;
+    handoff.transfer.push(mask);
+  }
   postPort(handoff.message, handoff.transfer);
   const factsMessage = {
     kind: "facts",

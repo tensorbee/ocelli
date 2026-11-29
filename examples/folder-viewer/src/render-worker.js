@@ -22,8 +22,9 @@
  * correlatable reply.
  *
  *   stage    { kind, id, canvas?, width?, height?, dpr?, port?,
- *              probeAdapter?, decode? }
- *   commands { kind, id, generation, intent, buffer }
+ *              probeAdapter?, decode?, testTrap? }
+ *   commands { kind, id, generation, intent, buffer,
+ *              interpolation?, interpolationGeneration? }
  *   show     { kind, id, generation, frame }
  *   settle   { kind, id, frame, intent, refine? }
  *   ecg-view { kind, id, generation, intent, frame:0, view, readout, caliper }
@@ -36,6 +37,11 @@
  * when the page prepared the message. The worker checks them against its
  * current source and intent before anything is applied or retired, so an
  * old source's or an older intent's control cannot mutate a newer one.
+ * A batch that also carries F-246's `interpolation` and
+ * `interpolationGeneration`, present or absent together, applies its packed
+ * buffer, calls the raster's interpolation setter and publishes once through
+ * the owned canvas; `publishInterpolationTrial` below owns that trial's
+ * commit and recovery.
  * There is no unowned fallback: a message without its captured ownership is
  * refused. `id` is an arbitrary correlation, never an ownership token, and
  * its numeric order is immaterial.
@@ -206,9 +212,18 @@
  *                                          `intent` is the retained
  *                                          publication's own intent, never
  *                                          a minted one
- *   status { kind, ok: false, code, id? }  a refusal reply, `id` present
+ *   status { kind, ok: false, code, id?, generation?,
+ *            interpolationGeneration?, previousInterpolation? }
+ *                                          a refusal reply, `id` present
  *                                          when the message was well formed
- *                                          enough to correlate
+ *                                          enough to correlate. F-246's
+ *                                          interpolation trial refusals
+ *                                          also carry the current source
+ *                                          generation, the failed trial's
+ *                                          interpolation generation and,
+ *                                          when the trial was terminal and
+ *                                          the worker restored it, the
+ *                                          previous mode
  *   facts  { kind, id, frame, facts, intent, generation, via }
  *                                          via "decode": relayed only after
  *                                          the render commit succeeded, `id`
@@ -218,8 +233,14 @@
  *                                          hit. `intent` is the
  *                                          publication intent token the
  *                                          page echoes on settle.
- *   trap   { kind, code }                  a wasm trap, permanently
- *                                          poisoned
+ *   trap   { kind, code, recorded? }       a wasm trap, permanently
+ *                                          poisoned. `recorded` carries the
+ *                                          panic record's own location line
+ *                                          and is present only when a
+ *                                          record was read and the served
+ *                                          glue exports
+ *                                          panic_probe_trigger, the
+ *                                          test-only probe build
  *
  * Only the render worker's `facts` relay authorizes paint: the page settles
  * from it, and the worker publishes only on that settle. The decode
@@ -281,7 +302,13 @@
  * further export call, posts the plain numeric trap code, and poisons this
  * worker permanently: every later message, page or port, is answered with
  * the same trap and no export call. No release runs after a trap. Recovery
- * is owner respawn.
+ * is owner respawn. Under arming only, when the served glue exports
+ * `panic_probe_trigger` and a record was read, the reply that reports the
+ * trap also carries the record's location line as `recorded`, so a reader
+ * can tell a read record from the fallback reply, which posts the same code
+ * with nothing read. Every later answer posts the plain code alone.
+ * Production glue never exports the probe, so the production reply keeps
+ * the plain shape.
  *
  * ## The event ring
  *
@@ -365,8 +392,14 @@ const { EVENT_HEADER_BYTES, EVENT_RING_DROPPED_OFFSET } = generatedModule;
 
 /** The per-kind own-key allowlists. Anything else is refused the F-230 way. */
 const REQUEST_KEYS = {
-  stage: ["kind", "id", "canvas", "width", "height", "dpr", "port", "probeAdapter", "decode", "sourceKind"],
-  commands: ["kind", "id", "generation", "intent", "frame", "buffer"],
+  stage: ["kind", "id", "canvas", "width", "height", "dpr", "port", "probeAdapter", "decode", "sourceKind", "testTrap",
+    "mask"],
+  // F-247. `mask` is the optional flag-only form of the presentation-mask
+  // accept, independent of the `interpolation` pair: a batch may carry
+  // either, both or neither. A mask-only batch carries an empty command
+  // buffer.
+  commands: ["kind", "id", "generation", "intent", "frame", "buffer", "interpolation",
+    "interpolationGeneration", "mask"],
   show: ["kind", "id", "generation", "frame"],
   settle: ["kind", "id", "frame", "intent", "refine"],
   "ecg-view": ["kind", "id", "generation", "intent", "frame", "view", "readout", "caliper"],
@@ -376,8 +409,10 @@ const REQUEST_KEYS = {
 };
 
 /** The landed decode worker's two port message shapes, this worker's input
- * contract. Anything else is refused. */
-const PORT_FRAME_KEYS = ["kind", "frameId", "buffer", "meta"];
+ * contract. Anything else is refused. F-247: a masked frame carries one
+ * more own field, `mask`, the wire buffer the session accepts after the
+ * frame commit, and an unmasked frame omits the field whole. */
+const PORT_FRAME_KEYS = ["kind", "frameId", "buffer", "meta", "mask"];
 const PORT_FACTS_KEYS = ["kind", "id", "frame", "facts", "aspect", "generation"];
 const HANDOFF_META_KEYS = ["series", "instance", "frame", "bytes"];
 
@@ -407,6 +442,19 @@ let cacheAdapter = null;
 let boundPort = null;
 let canvasBound = false;
 let boundCanvas = null;
+/** F-247. The wasm export that accepts the displayed frame's presentation
+ * mask, or null when the loaded glue lacks it. Detected at instantiation
+ * like the two cached-frame routes. */
+let maskAccept = null;
+/** F-247. Whether the drawn frame applies its accepted mask. The page's
+ * toggle owns the flag, sent on the commands envelope's `mask` field, and
+ * the default is the page's own default, on. Each applied flag-only accept
+ * assigns it, so a fresh frame's own mask accept carries the flag the page
+ * last set, and toggling overlays off keeps a non-resident frame unmasked
+ * too (review pass 1, D2). Review pass 2, D1: the activating stage also
+ * carries the page's flag, and every remote frame's first replay repeats
+ * it, so the record matches the toggle with no press on this pair at all. */
+let maskEnabled = true;
 let waveformContext = null;
 let waveformModule = null;
 let sourceKind = null;
@@ -450,6 +498,16 @@ let pendingBuffer = null;
  * reinstall. Only a newer show, a replacement stage, a release, a trap or
  * a newer publication retires it. */
 let publication = null;
+/** The last interpolation this worker published successfully, with the
+ * envelope generation that carried it, F-246. Null before the first mode
+ * batch publishes, where the raster's own default is nearest. A source
+ * replacement clears it, because the next source's selection belongs to the
+ * page's own first mode batch. */
+let interpolationPublished = null;
+/** The interpolation trial the raster holds but has not published, F-246.
+ * A canvas failure leaves it here, so the next publish retries the same
+ * trial with the same generation; a terminal refusal cancels it. */
+let interpolationTrial = null;
 /** Page-packed batches admitted before the first stack install. The native
  * viewport has no stack yet, so a Scroll's selection cannot take effect
  * while camera and presentation setters can; their exact bytes are
@@ -469,6 +527,9 @@ let lastTrapCode = 0;
  */
 let adapterRequests = 0;
 let webglContextAttempts = 0;
+// AC6's counted cache releases. One increment per completed release_series
+// call the worker makes, read in the worker like the adapter counters.
+let cacheReleases = 0;
 
 /** One serialized operation queue. A stage, a show, a settle or a port
  * commit runs to completion before the next message is dispatched, so a
@@ -548,7 +609,17 @@ function takeTrap() {
   stackSeries = null;
   stackFrames = 0;
   disarmRingTimer();
-  post({ kind: "trap", code: lastTrapCode });
+  // Under arming only, the reply carries what only a read record holds:
+  // the record's own location line. The probe build's glue exports
+  // panic_probe_trigger and production glue never does, so the production
+  // reply keeps its documented shape, and the AC25 and AC26 browser cases
+  // can tell a record the worker read from the fallback reply, which posts
+  // the same code with nothing read.
+  const reply = { kind: "trap", code: lastTrapCode };
+  if (record !== null && glue !== null && Object.hasOwn(glue, "panic_probe_trigger")) {
+    reply.recorded = record.location;
+  }
+  post(reply);
 }
 
 /**
@@ -606,11 +677,16 @@ async function ensureInstance() {
     if (Object.hasOwn(glue, "commit_cached_frame") && typeof glue.commit_cached_frame === "function") {
       bulkExports.commit_cached_frame = guarded("commit_cached_frame");
     }
+    // F-247. Own-property detected like the cached-frame routes.
+    if (Object.hasOwn(glue, "accept_presentation_mask") && typeof glue.accept_presentation_mask === "function") {
+      maskAccept = guarded("accept_presentation_mask");
+    }
     bulkSinkAdapter = bulkModule.sessionBulkSink(bulkExports);
     const applySelection = requireExport("apply_commands");
     const applyFrame = Object.hasOwn(glue, "apply_frame_commands_with_aspect")
       && typeof glue.apply_frame_commands_with_aspect === "function"
       ? guarded("apply_frame_commands_with_aspect") : null;
+    const releaseSeries = requireExport("release_series");
     commandSinkAdapter = commandsModule.sessionCommandSink({
       memory: instanceExports.memory,
       alloc,
@@ -628,7 +704,21 @@ async function ensureInstance() {
       set_frame_budget: requireExport("set_frame_budget"),
       frame_resident: requireExport("frame_resident"),
       show_resident: requireExport("show_resident"),
-      release_series: requireExport("release_series"),
+      // AC6's counted release. The ring's own cache.released row reaches
+      // only this worker's drain_events copy, and drainRing reads the
+      // drained bytes' dropped count and discards the rows, so the event
+      // never reaches the page or any state the suites can read (slice V4,
+      // N3). The observation stays this wrapper: one increment per completed
+      // release_series call on the dropped source's cache, read through
+      // Worker.evaluate like the adapter counters (review pass 1, D2), never
+      // a status field. The export resolves once here, so a glue without it
+      // refuses the stage at setup and never reaches a release, and the
+      // count moves only after the call returns (slice V4, S1).
+      release_series: (...args) => {
+        const released = releaseSeries(...args);
+        cacheReleases += 1;
+        return released;
+      },
       request_frame_pressure: requireExport("request_frame_pressure"),
     };
     frameCacheModule.setFrameBudget(cacheAdapter, FRAME_BUDGET_BYTES);
@@ -637,6 +727,51 @@ async function ensureInstance() {
 
 function invalid(code, message) {
   return new errorModule.OcelliError(code, message);
+}
+
+/**
+ * F-247. The flag-only form of the mask accept, ticket 0: the session flips
+ * the enable flag and invalidates the raster, with no bytes re-sent and no
+ * slot consumed. 1 applied, 0 refused as stale.
+ */
+function acceptPresentationMaskFlagOnly(enable, current) {
+  if (maskAccept === null) {
+    throw invalid("ExportUnavailable", "the render glue lacks the presentation-mask accept");
+  }
+  return maskAccept(0, 0, enable, current.frame, stackEpoch, current.facts.content);
+}
+
+/**
+ * F-247. Copy the held mask wire into the session's bulk slot and accept it
+ * for the just-committed frame, the same ticketed shape
+ * `acceptTransferredFrame` commits frames by. The export answers 1 when the
+ * mask was accepted or applied, 0 when the identity is stale, 2 when the
+ * mask's wire form is refused and 3 when the wire's length is not the
+ * outstanding allocation's, each outcome its own code (review pass 2, N4).
+ * Every answer below 1 leaves the just-committed frame unmasked. The slot
+ * is released on any answer below 1, so a refusal never strands the
+ * outstanding allocation.
+ */
+function acceptPresentationMask(buffer, enable, frame, content) {
+  if (maskAccept === null) {
+    throw invalid("ExportUnavailable", "the render glue lacks the presentation-mask accept");
+  }
+  const len = buffer.byteLength;
+  const ptr = bulkSinkAdapter.alloc(len);
+  if (ptr === 0) {
+    throw invalid("AllocationRefused", "allocation refused");
+  }
+  const ticket = bulkSinkAdapter.allocationTicket?.() ?? 0;
+  try {
+    // Build the view AFTER the allocation. Use it immediately. Let it go.
+    new Uint8Array(instanceExports.memory.buffer, ptr, len).set(new Uint8Array(buffer));
+    const code = maskAccept(ticket, len, enable, frame, stackEpoch, content);
+    if (code !== 1) bulkSinkAdapter.releaseAllocated?.(ticket);
+    return code;
+  } catch (error) {
+    bulkSinkAdapter.releaseAllocated?.(ticket);
+    throw error;
+  }
 }
 
 /**
@@ -1016,8 +1151,20 @@ function validateRequest(data) {
     if (data.probeAdapter !== undefined && typeof data.probeAdapter !== "boolean") {
       throw invalid("InvalidValue", "stage probeAdapter is not a boolean");
     }
+    if (data.testTrap !== undefined && typeof data.testTrap !== "boolean") {
+      throw invalid("InvalidValue", "stage testTrap is not a boolean");
+    }
     if (data.sourceKind !== undefined && data.sourceKind !== 0 && data.sourceKind !== 1) {
       throw invalid("InvalidValue", "stage source kind is not a native disposition");
+    }
+    // F-247, review pass 2 D1. The page's mask flag rides the activating
+    // stage, so a session whose owner pressed the toggle before Display
+    // starts with the page's own record, never the worker's default.
+    if (Object.hasOwn(data, "mask")) {
+      if (data.mask !== 0 && data.mask !== 1) {
+        throw invalid("InvalidValue", "stage mask flag is not 0 or 1");
+      }
+      request.mask = data.mask;
     }
     if ((data.canvas !== undefined || canvasBound) && data.sourceKind === undefined) {
       throw invalid("InvalidValue", "an activating stage requires its native source kind");
@@ -1029,6 +1176,7 @@ function validateRequest(data) {
     request.dpr = data.dpr;
     request.port = data.port;
     request.probeAdapter = data.probeAdapter;
+    request.testTrap = data.testTrap;
     if (data.decode !== undefined) {
       request.decode = u32IndexOf(data.decode, "stage decode generation");
     }
@@ -1036,10 +1184,34 @@ function validateRequest(data) {
     request.generation = u32IndexOf(data.generation, "commands generation");
     request.intent = u32IndexOf(data.intent, "commands intent");
     if (Object.hasOwn(data, "frame")) request.frame = frameIndexOf(data);
+    // F-247. The optional flag-only mask accept, the page toggle's field.
+    if (Object.hasOwn(data, "mask")) {
+      if (data.mask !== 0 && data.mask !== 1) {
+        throw invalid("InvalidValue", "commands mask flag is not 0 or 1");
+      }
+      request.mask = data.mask;
+    }
     if (!(data.buffer instanceof ArrayBuffer)) {
       throw invalid("InvalidValue", "commands message buffer is not an ArrayBuffer");
     }
     request.buffer = data.buffer;
+    // F-246. The interpolation trial rides the batch as two optional fields
+    // that are present or absent together, beside the transferred buffer.
+    const hasMode = Object.hasOwn(data, "interpolation");
+    const hasTrial = Object.hasOwn(data, "interpolationGeneration");
+    if (hasMode !== hasTrial) {
+      throw invalid("InvalidValue", "commands interpolation fields are present or absent together");
+    }
+    if (hasMode) {
+      if (data.interpolation !== 0 && data.interpolation !== 1) {
+        throw invalid("InvalidValue", "commands interpolation is not 0 or 1");
+      }
+      request.interpolation = data.interpolation;
+      request.interpolationGeneration = u32IndexOf(
+        data.interpolationGeneration,
+        "commands interpolationGeneration",
+      );
+    }
   } else if (data.kind === "ecg-view") {
     request.generation = u32IndexOf(data.generation, "waveform render generation");
     request.intent = u32IndexOf(data.intent, "waveform intent");
@@ -1107,7 +1279,10 @@ function validateFacts(facts) {
     !Number.isFinite(facts.windowWidth) ||
     (facts.windowFn !== 0 && facts.windowFn !== 1 && facts.windowFn !== 2) ||
     (facts.invert !== 0 && facts.invert !== 1) ||
-    (facts.windowSource !== 0 && facts.windowSource !== 1) ||
+    // 2 is the image's own window refused, the local route's window refusal
+    // with the no-window disposition. The page applies a request window to
+    // the transferred samples, so the code is admitted here.
+    (facts.windowSource !== 0 && facts.windowSource !== 1 && facts.windowSource !== 2) ||
     !Number.isSafeInteger(facts.windowIndex) ||
     facts.windowIndex < 0 ||
     facts.windowIndex > U32_MAX ||
@@ -1174,6 +1349,17 @@ function replyRefusal(id, error) {
   if (id !== null) {
     reply.id = id;
   }
+  // F-246. An interpolation trial's refusal names its interpolation
+  // generation, the current remote source generation and, when the trial was
+  // terminal, the mode the worker restored, so the page restores its
+  // selector only when that failed generation is still current.
+  if (error instanceof Error && Number.isSafeInteger(error.interpolationGeneration)) {
+    reply.interpolationGeneration = error.interpolationGeneration;
+    reply.generation = generation;
+    if (error.previousInterpolation !== undefined) {
+      reply.previousInterpolation = error.previousInterpolation;
+    }
+  }
   post(reply);
 }
 
@@ -1230,6 +1416,8 @@ function disarmRingTimer() {
  * release, always through the guarded export, and never after a trap.
  */
 function dropSource() {
+  const published = interpolationPublished !== null;
+  const trial = interpolationTrial !== null;
   heldWaveform = null;
   waveformTerminal = false;
   if (sourceKind === 0 && sourceReady && cacheAdapter !== null) {
@@ -1244,6 +1432,21 @@ function dropSource() {
   stackEpoch = 0;
   stackSeries = null;
   stackFrames = 0;
+  interpolationPublished = null;
+  interpolationTrial = null;
+  // F-246. The canvas binds exactly once per spawn, so the raster persists
+  // across stages and releases and keeps the previous source's mode while
+  // the records above forget it. The raster only ever leaves Nearest
+  // through this worker's own setter calls, and each of them leaves a
+  // record in one of those two slots, so a record of either mode before
+  // the drop is the one signal that the raster may hold a mode the next
+  // source must not inherit. Reset it to Nearest, the mode the null record
+  // names, before the next source's first draw. The reset also runs when
+  // the published record itself names Nearest, and the setter's own
+  // transaction makes that call a no-op that invalidates nothing.
+  if (canvasBound && (published || trial)) {
+    requireExport("setCpuInterpolation")(0);
+  }
 }
 
 /**
@@ -1310,10 +1513,20 @@ async function runStage(request) {
     // not export panic_probe_trigger, the panic-probe build does, and the
     // call happens after the bind succeeds, on the instance that now owns
     // the canvas. A trap here poisons the worker before any ok reply.
-    if (Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
+    // The page's one-shot arming flag states its decision on the armed
+    // page: the flag's first use sends true, and after it is consumed every
+    // later spawn sends false, which is what lets the respawned pair bind
+    // and display. Every production and shimmed message omits the field,
+    // which keeps the export-presence arming the S48 suites shim.
+    if (request.testTrap !== false &&
+      Object.hasOwn(glue, "panic_probe_trigger") && typeof glue.panic_probe_trigger === "function") {
       guarded("panic_probe_trigger")();
     }
   }
+  // F-247, review pass 2 D1. A successful stage that carries the page's
+  // mask flag records it, so the next fresh frame's accept holds the
+  // page's own record. A refused stage records nothing.
+  if (request.mask !== undefined) maskEnabled = request.mask === 1;
   replyStatus(request);
 }
 
@@ -1432,18 +1645,119 @@ async function runCommands(request) {
     }
     current.eligible = false;
     frameCommandContext = current;
+    let maskApplied = false;
     try {
       // Empty input remains the existing successful no-op status, but its
       // zero count never applies geometry or grants publication eligibility.
       const count = applyPackedBatch(request.buffer);
-      if (count > 0 && publication === current) current.eligible = true;
+      // F-247. The flag-only mask accept, the page toggle's field: the
+      // session flips the enable flag and invalidates, with no bytes
+      // re-sent. It grants publication eligibility like any applied
+      // presentation change. The applied flag is the worker's own record
+      // of the page's toggle, so the next fresh frame's accept carries it.
+      if (request.mask !== undefined) {
+        const enable = request.mask === 1;
+        const code = acceptPresentationMaskFlagOnly(enable, current);
+        if (code === 1) maskEnabled = enable;
+        maskApplied = code === 1;
+      }
+      if ((count > 0 || maskApplied) && publication === current) current.eligible = true;
     } finally { frameCommandContext = null; }
   } else {
+    if (request.mask !== undefined) {
+      throw invalid("InvalidValue", "the flag-only mask accept names the frame it toggles");
+    }
     if (publication !== null) publication.eligible = false;
     applyPackedBatch(request.buffer);
     if (!sourceReady) preStackBatches.push(request.buffer);
   }
+  if (request.interpolation !== undefined) {
+    publishInterpolationTrial(request);
+  }
   replyStatus(request);
+}
+
+/**
+ * Apply one commands envelope's interpolation trial and publish it once, F-246.
+ *
+ * The setter is the trial: it validates the mode against the raster's own
+ * table and refuses transactionally, and it marks the frame dirty only when
+ * the mode changes, so an identical repeat invalidates nothing and the
+ * publish draws nothing and blits nothing. The publish is the one redraw and
+ * blit through the worker's owned canvas, the route the current publication's
+ * kind selects, and it runs only when a publication exists: before the first
+ * shown frame there is nothing to publish and the trial simply commits.
+ * Success commits the trial as the published record, the record a later
+ * refusal restores from. A canvas failure keeps the trial unsettled, so the
+ * next publish retries the same trial with the same generation, and its
+ * refusal names the trial's interpolation generation and the current source
+ * generation but no previous mode, so the page keeps its selector. A raster
+ * refusal, the draw and validation vocabulary the raster's own errors speak,
+ * is terminal: the trial is cancelled, the raster is restored to the
+ * published mode, and the refusal names that mode, so the page restores its
+ * selector only when the failed generation is still current. A newer intent
+ * is never rolled back by an old failure, because the envelope reports the
+ * failed trial's own generation.
+ */
+function publishInterpolationTrial(request) {
+  requireExport("setCpuInterpolation")(request.interpolation);
+  interpolationTrial = {
+    mode: request.interpolation,
+    generation: request.interpolationGeneration,
+  };
+  if (publication !== null) {
+    try {
+      if (publication.facts.kind === 0) {
+        requireExport("publishCpuCanvas")();
+      } else {
+        requireExport("publishCpuColor")(COLOUR_PHOTOMETRIC);
+      }
+    } catch (error) {
+      const terminal = rasterRefusal(error);
+      if (terminal) {
+        cancelInterpolationTrial();
+      }
+      throw interpolationRefusal(error, request, terminal);
+    }
+  }
+  interpolationPublished = interpolationTrial;
+  interpolationTrial = null;
+}
+
+/**
+ * Whether one caught error is the raster's own refusal vocabulary. The
+ * canvas exports surface the draw's RasterError strings verbatim and every
+ * one of them names the cpu raster, while canvas, blit and session-busy
+ * failures never do, so the prefix is the whole classification. A raster
+ * refusal is deterministic, so retrying that trial would refuse again.
+ */
+function rasterRefusal(error) {
+  return typeof error === "string" && error.startsWith("cpu raster ");
+}
+
+/**
+ * Cancel one pending trial: the raster returns to the last published mode
+ * and the trial is never retried. The restore is the setter's own
+ * transaction, so a refused restore leaves the state it refused.
+ */
+function cancelInterpolationTrial() {
+  requireExport("setCpuInterpolation")(interpolationPublished?.mode ?? 0);
+  interpolationTrial = null;
+}
+
+/**
+ * The refusal one interpolation trial reports. It extends the existing error
+ * status, never a successful acknowledgement: the envelope carries the
+ * failed trial's interpolation generation and the current source generation,
+ * and, for a terminal trial, the previous mode the worker restored.
+ */
+function interpolationRefusal(error, request, terminal) {
+  const refusal = error instanceof Error ? error : new Error(String(error));
+  refusal.interpolationGeneration = request.interpolationGeneration;
+  if (terminal) {
+    refusal.previousInterpolation = interpolationPublished?.mode ?? 0;
+  }
+  return refusal;
 }
 
 /**
@@ -1483,6 +1797,16 @@ async function runSettle(request) {
     // A colour frame has no interaction publisher: the colour route is the
     // only path, refined or settled.
     requireExport("publishCpuColor")(COLOUR_PHOTOMETRIC);
+  }
+  // F-246. A successful publish is the plan's commit point for the mode it
+  // drew with. A trial left pending by an earlier retryable blit failure
+  // holds the raster's actual mode, so this very publish put that mode's
+  // pixels on the canvas: the published record commits it here, and a
+  // later terminal refusal restores and reports the mode the canvas
+  // actually shows, never the pre-trial one.
+  if (interpolationTrial !== null) {
+    interpolationPublished = interpolationTrial;
+    interpolationTrial = null;
   }
   // The publication authority is retained after publishing: a newer show,
   // a replacement stage or a release retires it, never a successful settle.
@@ -1575,6 +1899,30 @@ function commitHeld(held, factsMessage, miss) {
       content: facts.content,
     },
   );
+  // F-247. The frame's own mask, accepted after the frame commit with the
+  // same frame identity. A refused wire leaves the just-committed frame
+  // unmasked and names the refusal on the relayed facts, and an omitted
+  // mask field leaves the commit's own clear standing, so the frame draws
+  // unmasked. Each outcome its own token (review pass 1, S4): code 2 is
+  // the session's wire refusal, code 0 a stale accept, which is not a mask
+  // refusal, code 3 a length mismatch, its own token for its own outcome
+  // (review pass 2, N4), and a throw from the export after the commit is
+  // caught, so the frame still publishes, draws unmasked, and names the
+  // refusal (review pass 1, S6). The mask is never relayed to the page: the
+  // relayed facts object carries only the plain `presentation` notice
+  // field.
+  if (held.mask instanceof ArrayBuffer) {
+    try {
+      const code = acceptPresentationMask(held.mask, maskEnabled, held.frame, facts.content);
+      if (code === 2) facts.presentation = "refused-mask";
+      else if (code === 3) facts.presentation = "wrong-length";
+      else if (code !== 1) facts.presentation = "stale-mask";
+    } catch {
+      // The accept released its own slot on the way out, so the refusal
+      // never strands the outstanding allocation.
+      facts.presentation = "refused-mask";
+    }
+  }
   keptFrames.set(held.frame, { facts, aspect });
   outstandingMiss = null;
   publication = { frame: held.frame, facts, aspect, epoch: stackEpoch, eligible: false, intent: miss.intent, generation };
@@ -1633,7 +1981,20 @@ function validatePortMessage(data) {
     if (meta.bytes !== data.buffer.byteLength) {
       throw invalid("LengthMismatch", "render port frame length disagrees with its handoff meta");
     }
-    return { kind: "frame", frameId, buffer: data.buffer, meta };
+    // F-247. A masked frame's own field. The buffer is the mask's wire
+    // form, at least its 44-byte header, and it goes to the session after
+    // the frame commit. It is never relayed to the page.
+    let mask;
+    if (Object.hasOwn(data, "mask")) {
+      if (!(data.mask instanceof ArrayBuffer)) {
+        throw invalid("InvalidValue", "render port frame mask is not an ArrayBuffer");
+      }
+      if (data.mask.byteLength < 44) {
+        throw invalid("LengthMismatch", "render port frame mask is shorter than its header");
+      }
+      mask = data.mask;
+    }
+    return { kind: "frame", frameId, buffer: data.buffer, meta, mask };
   }
   if (data.kind === "facts") {
     optionsModule.refuseUnknownOptions("RenderPortFacts", data, PORT_FACTS_KEYS);
@@ -1727,6 +2088,7 @@ async function dispatchPort(data) {
       frame: message.meta.frame,
       buffer: message.buffer,
       meta: message.meta,
+      mask: message.mask,
     };
   } catch (error) {
     // A failed port envelope retires the FIFO-held buffer: a rejected frame
@@ -1832,6 +2194,9 @@ if (
 self.__ocelliWorkerCounters = () => {
   return { adapterRequests, webglContextAttempts };
 };
+
+/** The named release probe (AC6): the counted render session cache releases. */
+self.__ocelliReleaseCount = () => cacheReleases;
 
 // Definitions and leaf modules are ready. Release the queued first messages
 // into the same FIFO used for every later request.

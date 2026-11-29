@@ -103,6 +103,9 @@ pub use colour::{
     mask_display_bytes,
 };
 pub use contour::{ContourDrawError, ContourView};
+// F-247. `CpuRaster::set_mask` takes the mask type, so the session that
+// names the mask's own type reaches it through this crate's surface, the
+// one edge the render-worker feature already declares.
 pub use cpu::{
     CpuRaster, RasterColor, RasterError, RasterGrid, RasterQuality, RasterResult,
     byte_from_channel, colour_bytes_into, converted_rgb_bytes_into,
@@ -127,8 +130,11 @@ pub use interpolation::{
     Interpolation, InterpolationError, TierSample, available, available_when, blend_display,
     blend_on_tier, blend_points, write_sample,
 };
+pub use ocelli_pixel::PresentationMask;
 pub use opacity::{OpacityError, OpacityPreset, OpacityTable};
-pub use ortho::{Background, OrthoError, copy_plane_stored, present_cpu_plane, present_plane};
+pub use ortho::{
+    Background, OrthoError, PlaneStamp, copy_plane_stored, present_cpu_plane, present_plane,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use probe::resolve_native_gl;
 pub use probe::{

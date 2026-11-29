@@ -1,0 +1,10530 @@
+//! The volume worker's staging, construction and residency, F-203 slice C2a.
+//!
+//! One thread-local [`VolumeWorker`] holds the ticketed bulk slot, the
+//! staged sets keyed by the page's series key, the reference-counted
+//! residencies and the event ring. The page posts each instance's encoded
+//! bytes into linear memory through the bulk channel, one `alloc` and one
+//! ticketed `stage` per instance, and the worker parses, decodes, converts,
+//! groups and constructs with `ocelli-volume`, so slice spacing comes from
+//! projected IPPs and Pixel Spacing is applied as PS3.3 C.7.6.2.1.1 states,
+//! in Rust only.
+//!
+//! The module split is the plan's: the exports that touch no canvas compile
+//! beside the host tests here, so the native tests drive the exports
+//! directly, and the canvas accessor, the OffscreenCanvas calls and the
+//! recovery driver join the wasm32-only submodule slice C2b adds. Slice C2b
+//! also adds `volume_plane`, `volume_window`, `volume_probe`, the facts
+//! post-pass, the per-viewport CPU canvas table, the GPU upload and
+//! `recovery_action`, none of which exist here.
+//!
+//! Pixel and geometry arithmetic exists once, in `ocelli-pixel` and
+//! `ocelli-volume`: [`ocelli_volume::frame_plane`] validates the extracted
+//! geometry, [`ocelli_volume::group_planes`] runs the header-only size
+//! check and the modality agreement checks,
+//! [`ocelli_volume::Volume::assemble_planes`] assembles, and
+//! [`ocelli_pixel::StoredPixelDescription::unpack`] is the one
+//! mask-and-sign-extend reader, PS3.3 C.7.6.3. Nothing here re-derives a
+//! formula. Pixels never leave the worker: bytes go in through the bulk
+//! channel, and no export returns pixel bytes.
+//!
+//! The decode reads every Pixel Data through the one codec edge in
+//! [`crate::decode_support`]: native containers through the registry's
+//! `RawDecoder`, chosen per dispatch path, and encapsulated frames through
+//! `Registry::decode`. A transfer syntax the registry does not register
+//! refuses [`VolumeRefusal::UnsupportedSyntax`] by name, so the limit is
+//! visible and never a silent wrong value.
+//!
+//! Refusals keep the last plane. Every construct refusal is answered by
+//! name in a status reply (the message layer is slice D) and lands a
+//! refused event on the ring, and the resident state is untouched:
+//! eviction chooses its victims before removing anything, so a refused
+//! construct evicts nothing and the refused event is the only event
+//! about it.
+
+use std::cell::RefCell;
+
+use crate::decode_support;
+use ocelli_cache::{KIND_EVICTED, KIND_REFUSED, KIND_RELEASED, RingEvent};
+use ocelli_codec::{Capability, FrameDesc, FrameDescInput, PixelDataVr, Registry};
+use ocelli_core::Stored;
+use ocelli_dicom::{
+    DicomwebSource, DispatchPath, MetadataSet, MetadataValue, ParsedDicom, SourceBatch,
+    SourceResponseKind, SourceResponseLimits, Tag, VR, parse_part10, project_metadata,
+};
+use ocelli_pixel::{
+    AutoWindowError, AutoWindowPool, ByteOrder, ImageDimensions, LutChain, ModalityTransform,
+    PhotometricInterpretation, PixelRepresentation, PlanarConfiguration, PresentationLutEvidence,
+    PresentationLutShape, SampleLayout, StoredBits, StoredPixelDescription, VoiFunction,
+    VoiTransform, series_sample,
+};
+use ocelli_render::{
+    Background, BlendMode, CpuRaster, DeviceState, FrameOutcome, GpuContext, OrthoError, Pass,
+    PlaneStamp, RasterError, RasterQuality, RenderGraph, ResolvedAdapter, StackPass, StoredRoute,
+    ViewportId, VoiParams, present_cpu_plane, recovers_from,
+};
+use ocelli_viewport::boundary::{EVENT_HEADER_BYTES, EVENT_STRIDE};
+use ocelli_viewport::presentation::{Colormap, Presentation};
+use ocelli_viewport::ring::{EventRing, RING_CAPACITY};
+use ocelli_viewport::view::View;
+use ocelli_volume::{
+    FrameOfReferenceUid, ModalityLutKind, ObliquePlane, OrthoImage, PlaneName, PlaneRecord,
+    PlaneSample, Volume, VolumeError, VoxelKind, frame_plane, group_planes, named_plane,
+    oblique_plane,
+};
+
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::prelude::wasm_bindgen;
+
+#[cfg(target_arch = "wasm32")]
+use web_sys::OffscreenCanvas;
+
+/// The worker's residency budget, in bytes of assembled volume.
+///
+/// The largest volume-eligible series in the corpus measured 6,242,400
+/// stored bytes on 2026-11-25: `corpus/data/real/ct_cmb_mml`, 27
+/// instances of 340 by 340, 16-bit, summed over Rows * Columns *
+/// NumberOfFrames * SamplesPerPixel * BitsAllocated / 8 with pydicom 3.0.2
+/// stop-before-pixels, grouped by SeriesInstanceUID, video modalities
+/// excluded. 256 MiB holds that series more than forty times over, holds
+/// the staged copy beside the assembled volume inside one wasm worker's
+/// linear memory, and refuses a series that cannot fit before any decode
+/// runs. The pin test holds the measured figure.
+///
+/// The budget bounds the resident set, not the worker's peak. The
+/// coordinator ruling on slice C2a review N3: eviction runs after the new
+/// volume decodes, so one construct can hold the resident set, its staged
+/// bytes and the new volume beside each other, a peak of about twice this
+/// budget. No sentence claims a peak equal to the budget.
+pub const VOLUME_RESIDENCY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Modality LUT Sequence, PS3.3 C.11.1. Its presence refuses the series.
+const MODALITY_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
+/// Number of Frames, PS3.3 C.7.6.6. Above one the source is multiframe.
+const NUMBER_OF_FRAMES: Tag = Tag(0x0028, 0x0008);
+
+/// Why a construct or a stage answer is a refusal.
+///
+/// The status reply carries the refusal's name and the refused ring event
+/// carries [`VolumeRefusal::code`] at payload bytes 8..12, so the two
+/// vocabularies live in this one table. The codes are the volume worker's
+/// own, defined by the plan's 32-byte payload layout, and 0 is never a
+/// code, because payload bytes 0..8 hold the residency id, which is 0 on a
+/// refusal before any volume exists.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VolumeRefusal {
+    /// No staged set exists for the series key yet.
+    NotStaged,
+    /// A staged body is not a readable Part 10 instance response, raw or
+    /// multipart.
+    Parse,
+    /// A staged instance declares more than one frame, PS3.3 C.7.6.6.
+    Multiframe,
+    /// Image pixel attributes this route cannot resolve.
+    Attribute,
+    /// A Pixel Data whose transfer syntax the registry does not register,
+    /// PS3.5 8.2 and PS3.6 Table A-1. A video stream syntax is one of
+    /// these: no frame of a video decodes alone.
+    UnsupportedSyntax,
+    /// A slice failed to decode, convert or place.
+    Decode,
+    /// Every named [`VolumeError`] the crate refuses, with its own code.
+    Volume(VolumeError),
+    /// No cell is bound for the viewport, AC23's ninth included.
+    NoCell,
+    /// The residency handle names no residency.
+    UnknownResidency,
+    /// The cell's residency is not the handle's, a stale plane request.
+    WrongResidency,
+    /// The GPU device is lost. Plane draws refuse by name and keep each
+    /// cell's last plane until the recovery driver rebuilds, AC22.
+    DeviceLost,
+    /// The orientation mode is not 0 acquired, 1 axial, 2 sagittal,
+    /// 3 coronal or 4 oblique.
+    PlaneMode,
+    /// The ninth cell of the worker's own table, AC23: the bind refuses
+    /// before any canvas bind on every tier.
+    Capacity,
+    /// The window the request named is outside the VOI domain, PS3.3
+    /// C.11.2, or no window exists to draw the plane with yet.
+    Window,
+    /// The probed pixel is outside the plane's grid or reads an absent
+    /// sample, so no modality value exists for it.
+    NoSample,
+    /// A named plane somehow carries an absent sample, AC16's named-plane
+    /// guard. `named_plane` never produces one, so this refuses the draw
+    /// and keeps the last plane.
+    PlaneIncomplete,
+    /// The plane is wider or taller than the device's
+    /// `max_texture_dimension_2d` through `Upload::from_extent`, AC12.
+    /// The last plane stays and nothing is downsampled.
+    OversizePlane,
+    /// The raster refused the frame or the bind's CSS box.
+    Raster(RasterError),
+    /// The viewport is sampling linearly. The reslice is not blended
+    /// again, and the refusal comes before the image is read.
+    SecondInterpolant,
+    /// Tier C holds no device image. Unreachable on the worker's own
+    /// routes, which dispatch by tier before any present, and named so a
+    /// new variant asks for its own code instead of inheriting silently.
+    TierCUnavailable,
+    /// The render graph refused a call the plane or window path made, the
+    /// graph's own error text carried for the status reply's detail.
+    Graph(String),
+    /// The staged set's stack positions are not exactly `0..dims[2]` once
+    /// each, S3's lead ruling after slice C2b review pass 3. The positions
+    /// are the automatic window's sample set's addresses, PS3.3
+    /// C.11.2.1.3.2, so a duplicate or an out-of-range position silently
+    /// changes the pooled set: a duplicate pushes more frames than the
+    /// pool declared and an out-of-range position drops its slice. The
+    /// construct refuses before any decode runs.
+    StackPositions,
+    /// The window message's file window index, the worker's own refusal on
+    /// its own message path, S4's lead ruling after slice C2b review pass
+    /// 3. The module's table carries the name and code so the two
+    /// vocabularies cannot collide, review pass 3 S3: the next module-side
+    /// code takes 45, not 44. No Rust path constructs it, the message
+    /// layer refuses before any export runs, so the host check names this
+    /// dead.
+    #[allow(dead_code)]
+    FileWindowIndex,
+    /// The canvas bind's device-open failure, review pass 3 D2: the
+    /// canvas table's own rejection text, the browser's consumed-adapter
+    /// error among it, never crosses to the page. The bind refuses this
+    /// fixed name with its own nonzero code, and the raw text behind it
+    /// is wgpu's or the browser's own and is never echoed. The glue's
+    /// bind is its only constructor, and the wasm32 target alone compiles
+    /// the glue, so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    DeviceOpen,
+    /// The surface extent is longer than the device texture limit, S1's
+    /// lead ruling after slice D review pass 6: the one canvas-table
+    /// rejection that is an oversize surface names itself. Every other
+    /// rejection the resize can raise names its own cause beside it. The
+    /// glue's resize arm is this variant's only constructor, through
+    /// [`resize_surface_refusal`], and the wasm32 target alone compiles
+    /// the glue, so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    OversizeSurface,
+    /// The tiers A and B resize's refused device scale, S1: a backing-store
+    /// input the resize cannot carry, the zero ratio among it, names its
+    /// own cause before the canvas table is touched, instead of the bind's
+    /// `device-open`. The glue's resize arm is this variant's only
+    /// constructor, through [`resize_scale_refusal`], so the host check
+    /// names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    DeviceScale,
+    /// The tier C resize's refused extent, S1: the tier C arm computes the
+    /// backing-store extent before any device work, and its failure names
+    /// its own cause instead of the bind's `device-open`. The glue's tier C
+    /// resize arm is this variant's only constructor, through
+    /// [`tier_c_extent_refusal`], so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    TierCExtent,
+    /// The canvas table's viewport index is outside the table, S1's lead
+    /// ruling after slice D review pass 6: every canvas-table rejection the
+    /// resize can raise names its own cause, and this one is a caller
+    /// address error, not a surface state. The glue's resize arm is this
+    /// variant's only constructor, through [`resize_surface_refusal`], so
+    /// the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    ViewportRange,
+    /// The canvas table's cell is borrowed, a re-entrant resize, S1's pass
+    /// 6 ruling. The glue's resize arm is this variant's only constructor,
+    /// through [`resize_surface_refusal`], so the host check names this
+    /// dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    TableBusy,
+    /// The viewport has no row, or the surface reconfigure found no surface
+    /// attached, S1's pass 6 ruling. The glue's resize arm is this
+    /// variant's only constructor, through [`resize_surface_refusal`], so
+    /// the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    NoSurface,
+    /// Tier C opens no device, so no surface was attached, S1's pass 6
+    /// ruling. The glue's resize arm is this variant's only constructor,
+    /// through [`resize_surface_refusal`], so the host check names this
+    /// dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    TierCNoDevice,
+    /// A surface extent of zero on one axis, S1's pass 6 ruling. The glue's
+    /// resize arm is this variant's only constructor, through
+    /// [`resize_surface_refusal`], so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    EmptyExtent,
+    /// The surface reported no format that can be a render attachment, S1's
+    /// pass 6 ruling. The glue's resize arm is this variant's only
+    /// constructor, through [`resize_surface_refusal`], so the host check
+    /// names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    NoRenderAttachment,
+    /// The surface reported no present mode, S1's pass 6 ruling. The glue's
+    /// resize arm is this variant's only constructor, through
+    /// [`resize_surface_refusal`], so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    NoPresentMode,
+    /// The surface reported no alpha mode, S1's pass 6 ruling. The glue's
+    /// resize arm is this variant's only constructor, through
+    /// [`resize_surface_refusal`], so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    NoAlphaMode,
+    /// The surface format is not the format the graph was compiled for,
+    /// S1's pass 6 ruling. The glue's resize arm is this variant's only
+    /// constructor, through [`resize_surface_refusal`], so the host check
+    /// names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    SurfaceFormat,
+    /// The surface could not be created, S1's pass 6 ruling. The glue's
+    /// resize arm is this variant's only constructor, through
+    /// [`resize_surface_refusal`], so the host check names this dead.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    SurfaceCreate,
+}
+
+impl VolumeRefusal {
+    /// The refusal code the refused ring event carries at bytes 8..12.
+    ///
+    /// Code 1 was `RepeatedIndex`, retired when a stage of an index a
+    /// series already holds became a replacement of that slot instead of a
+    /// refusal. Code 6 was `Encapsulated`, whose name widened to
+    /// `UnsupportedSyntax` when the decode grew the registry edge, and the
+    /// number stayed. The plane path's own renumber, 26 and 27 named out
+    /// of the lump they shared and the level, brick and slab errors moved
+    /// from 26 to 28, happened before any page read these codes: no volume
+    /// worker script exists yet, so no page's event vocabulary could
+    /// shift underneath it.
+    #[must_use]
+    pub fn code(self) -> u32 {
+        match self {
+            Self::NotStaged => 2,
+            Self::Parse => 3,
+            Self::Multiframe => 4,
+            Self::Attribute => 5,
+            Self::UnsupportedSyntax => 6,
+            Self::Decode => 7,
+            Self::Volume(error) => match error {
+                VolumeError::TooFewSlices => 8,
+                VolumeError::DuplicatePosition { .. } => 9,
+                VolumeError::NonUniformSpacing { .. } => 10,
+                VolumeError::ShearedVolume { .. } => 11,
+                VolumeError::InconsistentShear { .. } => 12,
+                VolumeError::OrthogonalStack => 13,
+                VolumeError::NotOneVolume => 14,
+                VolumeError::InconsistentDimensions => 15,
+                VolumeError::InconsistentSpacing => 16,
+                VolumeError::UnsupportedVoxelKind { .. } => 17,
+                VolumeError::SliceOutOfRange { .. } => 18,
+                VolumeError::SliceSizeMismatch { .. } => 19,
+                VolumeError::ModalityDisagreement => 20,
+                VolumeError::ModalityLutSequence => 21,
+                VolumeError::ResidencyExceeded { .. } => 22,
+                VolumeError::FrameAttributes(_) => 23,
+                VolumeError::MissingFrameOfReference => 24,
+                VolumeError::DescriptionMismatch { .. } => 25,
+                // 26 and 27 are the plane path's own refusals, named out
+                // of the lump they shared when the plane path could not
+                // produce them.
+                VolumeError::PlaneOutOfRange { .. } => 26,
+                VolumeError::ObliquePlane => 27,
+                // The level, brick and slab refusals are the slab and
+                // level stories' own exports on this module and cannot
+                // arise on the construct or plane paths, which assemble
+                // and reslice level 0 only. Named here so a new variant
+                // asks for its own code instead of inheriting silently.
+                VolumeError::LevelAbsent { .. }
+                | VolumeError::LevelShape
+                | VolumeError::BrickNotReady { .. }
+                | VolumeError::SliceNotPresent { .. }
+                | VolumeError::BrickCut { .. }
+                | VolumeError::SlabThickness
+                | VolumeError::SlabNormal => 28,
+            },
+            Self::NoCell => 29,
+            Self::UnknownResidency => 30,
+            Self::WrongResidency => 31,
+            Self::DeviceLost => 32,
+            Self::PlaneMode => 33,
+            Self::Capacity => 34,
+            Self::Window => 35,
+            Self::NoSample => 36,
+            Self::PlaneIncomplete => 37,
+            Self::OversizePlane => 38,
+            Self::Raster(_) => 39,
+            Self::SecondInterpolant => 40,
+            Self::TierCUnavailable => 41,
+            Self::Graph(_) => 42,
+            Self::StackPositions => 43,
+            Self::FileWindowIndex => 44,
+            Self::DeviceOpen => 45,
+            Self::OversizeSurface => 46,
+            Self::DeviceScale => 47,
+            Self::TierCExtent => 48,
+            // S1, review pass 6: every canvas-table rejection the resize
+            // can raise carries its own code, so a busy table, an absent
+            // surface, tier C with no device and each surface cause answer
+            // distinctly and never 0.
+            Self::ViewportRange => 49,
+            Self::TableBusy => 50,
+            Self::NoSurface => 51,
+            Self::TierCNoDevice => 52,
+            Self::EmptyExtent => 53,
+            Self::NoRenderAttachment => 54,
+            Self::NoPresentMode => 55,
+            Self::NoAlphaMode => 56,
+            Self::SurfaceFormat => 57,
+            Self::SurfaceCreate => 58,
+        }
+    }
+
+    /// The refusal name the status reply carries.
+    ///
+    /// The status reply names the refusal and the refused ring event
+    /// carries [`VolumeRefusal::code`], so the two vocabularies live in
+    /// this one table and neither can drift from the other.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NotStaged => "not-staged",
+            Self::Parse => "parse",
+            Self::Multiframe => "multiframe",
+            Self::Attribute => "attribute",
+            Self::UnsupportedSyntax => "unsupported-syntax",
+            Self::Decode => "decode",
+            Self::Volume(error) => match error {
+                VolumeError::TooFewSlices => "too-few-slices",
+                VolumeError::DuplicatePosition { .. } => "duplicate-position",
+                VolumeError::NonUniformSpacing { .. } => "non-uniform-spacing",
+                VolumeError::ShearedVolume { .. } => "sheared-volume",
+                VolumeError::InconsistentShear { .. } => "inconsistent-shear",
+                VolumeError::OrthogonalStack => "orthogonal-stack",
+                VolumeError::NotOneVolume => "not-one-volume",
+                VolumeError::InconsistentDimensions => "inconsistent-dimensions",
+                VolumeError::InconsistentSpacing => "inconsistent-spacing",
+                VolumeError::UnsupportedVoxelKind { .. } => "unsupported-voxel-kind",
+                VolumeError::SliceOutOfRange { .. } => "slice-out-of-range",
+                VolumeError::SliceSizeMismatch { .. } => "slice-size-mismatch",
+                VolumeError::ModalityDisagreement => "modality-disagreement",
+                VolumeError::ModalityLutSequence => "modality-lut-sequence",
+                VolumeError::ResidencyExceeded { .. } => "residency-exceeded",
+                VolumeError::FrameAttributes(_) => "frame-attributes",
+                VolumeError::MissingFrameOfReference => "missing-frame-of-reference",
+                VolumeError::DescriptionMismatch { .. } => "description-mismatch",
+                VolumeError::PlaneOutOfRange { .. } => "plane-out-of-range",
+                VolumeError::ObliquePlane => "oblique-plane",
+                VolumeError::LevelAbsent { .. } => "level-absent",
+                VolumeError::LevelShape => "level-shape",
+                VolumeError::BrickNotReady { .. } => "brick-not-ready",
+                VolumeError::SliceNotPresent { .. } => "slice-not-present",
+                VolumeError::BrickCut { .. } => "brick-cut",
+                VolumeError::SlabThickness => "slab-thickness",
+                VolumeError::SlabNormal => "slab-normal",
+            },
+            Self::NoCell => "no-cell",
+            Self::UnknownResidency => "unknown-residency",
+            Self::WrongResidency => "wrong-residency",
+            Self::DeviceLost => "device-lost",
+            Self::PlaneMode => "plane-mode",
+            Self::Capacity => "capacity",
+            Self::Window => "window",
+            Self::NoSample => "no-sample",
+            Self::PlaneIncomplete => "plane-incomplete",
+            Self::OversizePlane => "oversize-plane",
+            Self::Raster(_) => "raster-refused",
+            Self::SecondInterpolant => "second-interpolant",
+            Self::TierCUnavailable => "tier-c-unavailable",
+            Self::Graph(_) => "graph-refused",
+            Self::StackPositions => "stack-positions",
+            Self::FileWindowIndex => "file-window-index",
+            Self::DeviceOpen => "device-open",
+            Self::OversizeSurface => "oversize-surface",
+            Self::DeviceScale => "device-scale",
+            Self::TierCExtent => "tier-c-extent",
+            // S1, review pass 6: each name is the cause's own word, so a
+            // busy table or an outdated surface never reads as an oversize
+            // surface to the reader.
+            Self::ViewportRange => "viewport-out-of-range",
+            Self::TableBusy => "table-busy",
+            Self::NoSurface => "no-surface",
+            Self::TierCNoDevice => "tier-c-no-device",
+            Self::EmptyExtent => "empty-extent",
+            Self::NoRenderAttachment => "no-render-attachment",
+            Self::NoPresentMode => "no-present-mode",
+            Self::NoAlphaMode => "no-alpha-mode",
+            Self::SurfaceFormat => "surface-format",
+            Self::SurfaceCreate => "surface-create",
+        }
+    }
+}
+
+/// The tiers A and B resize's canvas-table rejection as its own refusal, S1's
+/// lead ruling after slice D review pass 6: every cause the canvas table can
+/// raise names itself, and only the surface extent's `ExtentUnavailable` is
+/// the oversize surface. A busy table, an absent surface, tier C with no
+/// device and each surface cause are named for what they are. The
+/// rejection's own text, the surface reconfigure's wgpu wording among it,
+/// is never echoed.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn resize_surface_refusal(rejection: crate::canvas_rejection::ResizeRejection) -> String {
+    match rejection {
+        crate::canvas_rejection::ResizeRejection::Extent(error) => resize_scale_refusal(error),
+        crate::canvas_rejection::ResizeRejection::ViewportRange => {
+            VolumeRefusal::ViewportRange.name().to_owned()
+        }
+        crate::canvas_rejection::ResizeRejection::TableBusy => {
+            VolumeRefusal::TableBusy.name().to_owned()
+        }
+        crate::canvas_rejection::ResizeRejection::NoSurface => {
+            VolumeRefusal::NoSurface.name().to_owned()
+        }
+        crate::canvas_rejection::ResizeRejection::TierCNoDevice => {
+            VolumeRefusal::TierCNoDevice.name().to_owned()
+        }
+        crate::canvas_rejection::ResizeRejection::Surface(error) => surface_error_refusal(error),
+    }
+}
+
+/// The surface cause of a canvas-table resize rejection as its own refusal,
+/// S1's pass 6 ruling: each [`SurfaceError`] names itself, and only the
+/// extent limit is the oversize surface. `NotAttached` is the absent
+/// surface, the same cause the table's own row answer carries.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn surface_error_refusal(error: ocelli_render::SurfaceError) -> String {
+    match error {
+        ocelli_render::SurfaceError::ExtentUnavailable => {
+            VolumeRefusal::OversizeSurface.name().to_owned()
+        }
+        ocelli_render::SurfaceError::NotAttached => VolumeRefusal::NoSurface.name().to_owned(),
+        ocelli_render::SurfaceError::EmptyExtent => VolumeRefusal::EmptyExtent.name().to_owned(),
+        ocelli_render::SurfaceError::NoRenderAttachment => {
+            VolumeRefusal::NoRenderAttachment.name().to_owned()
+        }
+        ocelli_render::SurfaceError::NoPresentMode => {
+            VolumeRefusal::NoPresentMode.name().to_owned()
+        }
+        ocelli_render::SurfaceError::NoAlphaMode => VolumeRefusal::NoAlphaMode.name().to_owned(),
+        ocelli_render::SurfaceError::FormatDiffers => {
+            VolumeRefusal::SurfaceFormat.name().to_owned()
+        }
+        ocelli_render::SurfaceError::Create(_) => VolumeRefusal::SurfaceCreate.name().to_owned(),
+    }
+}
+
+/// The tiers A and B resize's refused device scale as its own refusal, S1:
+/// a backing-store input the resize cannot carry, the zero ratio among it,
+/// names itself, not the bind's `device-open`. The error's own text is
+/// never echoed.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn resize_scale_refusal(_error: ocelli_render::ExtentError) -> String {
+    VolumeRefusal::DeviceScale.name().to_owned()
+}
+
+/// The tier C resize's refused extent as its own refusal, S1: the tier C
+/// arm computes the backing-store extent before any device work, and its
+/// failure names itself, not the bind's `device-open`. The error's own
+/// text is never echoed.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn tier_c_extent_refusal(_error: ocelli_render::ExtentError) -> String {
+    VolumeRefusal::TierCExtent.name().to_owned()
+}
+
+/// One staged instance's bytes and the framing its parse needs.
+struct StagedBody {
+    bytes: Vec<u8>,
+    /// 0 raw local file bytes, 1 a multipart WADO-RS instance body.
+    kind: u32,
+    /// The multipart boundary, empty for kind 0.
+    boundary: String,
+}
+
+/// One staged instance's slot: its index key, its position in the page's
+/// stack order, and the body. The stack position is the slice's index in
+/// the order the page posts a series in, Instance Number, then file name,
+/// then frame, the order S3's lead ruling after slice C2b review pass 2
+/// names the stack order. The page half of computing it is slice D's, so
+/// the volume route takes it as a staging argument.
+struct StagedInstance {
+    index: u32,
+    stack: u32,
+    body: StagedBody,
+}
+
+/// The staged set of one series key, in arrival order.
+struct StagedSeries {
+    series: u32,
+    instances: Vec<StagedInstance>,
+}
+
+/// One constructed volume, held by the viewports that asked for it.
+struct Residency {
+    series: u32,
+    /// The id every reply and ring event about this volume carries. Ids are
+    /// u32-ranged so the construct export can return one, and the ring
+    /// payload still carries each as a `u64` at bytes 0..8.
+    id: u64,
+    volume: Volume,
+    /// The viewports holding this residency, one entry per viewport, so a
+    /// second construct from the same viewport does not count twice.
+    holds: Vec<u32>,
+    /// The assembled volume's byte size, the summed residency budget's
+    /// unit, read from the store's own allocation length.
+    bytes: u64,
+    /// The last-use stamp the least-recently-used eviction orders by.
+    last_used: u64,
+    /// The series' agreed modality transform, slope and intercept, PS3.3
+    /// C.11.1. The chain the worker builds owns it on every tier and the
+    /// probe applies it once, so the host never applies it itself.
+    modality: ModalityTransform,
+    /// The photometric interpretation the chain's presentation stage
+    /// resolves from, PS3.3 C.7.6.3.1.2 and C.11.6.
+    photometric: PhotometricInterpretation,
+    /// The plane's initial window: sorted slice 0's file window with its
+    /// VOI LUT Function when present, LINEAR when that element is absent,
+    /// otherwise the automatic window under LINEAR_EXACT, PS3.3 C.11.2,
+    /// the pooled sampled slices' values with each slice's own padding
+    /// range left out, PS3.3 C.7.5.1.1.2.
+    initial_window: Option<CellWindow>,
+    /// The assembled volume's extents, columns, rows and slices, D8's
+    /// reply: a named plane's still index runs over that plane's own axis
+    /// and the page learns each axis's extent from the construct reply.
+    dims: [u32; 3],
+    /// The volume slice that holds each staged stack position, D6's
+    /// ruling: the volume's slices are in spatial order and the page's
+    /// staged positions are in stack order, so the acquired plane's index
+    /// is always mapped from the stack position to the spatial slice,
+    /// never sent as the stack position. Entry `p` is the sorted slice
+    /// that holds stack position `p`, `u32::MAX` where no slice holds it.
+    stack_slice: Vec<u32>,
+    /// The automatic window's sample set, the stack route's own
+    /// `series_sample` over the slice count, PS3.3 C.11.2.1.3.2, S3's lead
+    /// ruling after slice C2b review pass 2. Kept so the pooled window's
+    /// provenance is readable instead of recomputed. Compiled out of the
+    /// shipped module, which reads it nowhere: the set names no reply the
+    /// page consumes.
+    #[cfg(test)]
+    sampled: Vec<usize>,
+}
+
+/// The outstanding bulk slot. The ticket, not the address, is the
+/// authorization, in the session's shape. The address is not stored: the
+/// alloc export already returned it, and the page writes through it in
+/// linear memory.
+struct Bulk {
+    ticket: u32,
+    bytes: Vec<u8>,
+}
+
+/// The worker's own per-cell capacity, AC23. The ninth cell refuses before
+/// any canvas bind, on every tier. On tiers A and B the canvas table's
+/// `row_index` refusal at the same bound stands behind this one as the
+/// second line of defence.
+const CAPACITY: usize = 8;
+
+/// The orientation mode one plane request names: 0 acquired, 1 axial,
+/// 2 sagittal, 3 coronal, 4 oblique.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PlaneRequest {
+    /// One of the named patient planes at an integral still index.
+    Named(PlaneName, u32),
+    /// The user oblique at two angles in degrees, built over the cell's
+    /// current named plane.
+    Oblique { horizontal: f64, vertical: f64 },
+}
+
+/// The mode byte a presented event carries when the worker cannot name the
+/// plane it presented, the window tick's present before any plane drew. No
+/// plane request carries it, the modes are 0 to 4, so the page's
+/// transcription forwards no plane fields for it.
+const NO_PLANE_MODE: u32 = u32::MAX;
+
+// The plane identity type is the render crate's `PlaneStamp`, D2's lead
+// ruling after slice D review pass 9: the graph stores the identity beside
+// the texture it uploads, so the type lives where the upload runs. The
+// fields are the plane message's own, the request the cell committed, in
+// the page's terms.
+
+/// The plane the canvas table's graph last presented, with the draw attempt
+/// that presented it, D2's lead ruling after slice D review pass 7. The GPU
+/// arm's draw runs inside `plane_draw`'s worker borrow, so the arm cannot
+/// reach the worker's ring or cells and the record is the handoff back. It
+/// is written after the tick from the graph's `held_plane` accessor, D2's
+/// pass 9 ruling, so the report names the plane the graph holds and a
+/// skipped `show_ortho` writes the previous upload's identity, never the
+/// request.
+struct GraphDrawn {
+    draw: u64,
+    stamp: PlaneStamp,
+}
+
+thread_local! {
+    static GRAPH_DRAWN: std::cell::Cell<Option<GraphDrawn>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Record the plane one GPU tick presented, under the draw attempt's nonce.
+fn record_graph_drawn(draw: u64, stamp: PlaneStamp) {
+    GRAPH_DRAWN.with(|slot| slot.set(Some(GraphDrawn { draw, stamp })));
+}
+
+/// Take the recorded plane back, and only when it names this draw's nonce:
+/// a draw whose tick never ran takes nothing, D2.
+fn take_graph_drawn(draw: u64) -> Option<PlaneStamp> {
+    GRAPH_DRAWN.with(|slot| {
+        let record = slot.take();
+        record
+            .filter(|taken| taken.draw == draw)
+            .map(|taken| taken.stamp)
+    })
+}
+
+/// The inputs of one drawn frame's push decision, S1's lead ruling after
+/// slice D review pass 10: the caller passes what the draw produced, never
+/// a report it could filter, so the push decision is `report_drawn`'s alone
+/// and gating the caller's single call on the event's presence has nothing
+/// to read. Every drawn frame lands a presented event, so the page's
+/// readout re-ask runs on each draw and a draw path that forgets its
+/// record is reported, not silent.
+enum DrawnFrame {
+    /// A tier C slot's own present. The event names the request the slot
+    /// drew, the frame's own stamp.
+    Slot(PlaneStamp),
+    /// A GPU tick, the plane draw's or a redraw's. The event names the
+    /// record the tick answered, the graph's own held identity read inside
+    /// the tick's closure, D1's pass 10 ruling, and a record that does not
+    /// answer reports the frame as unmatched, the [`NO_PLANE_MODE`] event.
+    Gpu(Option<PlaneStamp>),
+}
+
+/// One cell's window: the numeric centre, width, invert flag and VOI LUT
+/// Function the window message carries, PS3.3 C.11.2.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CellWindow {
+    centre: f32,
+    width: f32,
+    invert: bool,
+    function: VoiFunction,
+}
+
+/// One cell's held plane: the geometry the probe's patient point and the
+/// facts' edge letters read, the image the tier C re-present draws without
+/// a re-reslice, the background choice the worker made,
+/// [`Background::Refuse`] for a named plane and [`Background::Mask`] for
+/// an oblique, and the plane stamp naming that image, D1's lead ruling
+/// after slice D review pass 10: the stamp lives in `CellPlane` beside the
+/// image it names, so a re-show draws and reports the same plane and the
+/// graph's held identity never labels an image it does not hold. The
+/// presence mask itself is the image's own absent samples, which
+/// `present_cpu_plane` and the plane shader apply after the LUT.
+struct CellPlane {
+    geometry: ObliquePlane,
+    image: OrthoImage,
+    background: Background,
+    /// The page fields of the request the image answers, the identity
+    /// `show_ortho` stores beside the texture it uploads.
+    stamp: PlaneStamp,
+}
+
+/// The tier C draw slot of one cell: the pre-sized raster, the output
+/// bytes the wasm32 glue blits into the cell's canvas, and the
+/// presentation a window or residency change rebuilds before the next
+/// present. Host-compiled, so the native tests drive the whole tier C
+/// path.
+struct CpuSlot {
+    raster: CpuRaster,
+    bytes: Vec<u8>,
+    presentation: Option<Presentation>,
+    presentation_stale: bool,
+}
+
+/// The plane facts one successful plane leaves behind for its reply, the
+/// post-pass's own spacing from the `OrthoImage` and the edge letters from
+/// the plane's own display cosines. D9 adds the window the plane was drawn
+/// under, the reply the page's shown-window record adopts.
+#[derive(Clone, Debug, PartialEq)]
+struct PlaneFacts {
+    residency: u64,
+    viewport: u32,
+    width: u32,
+    height: u32,
+    column_mm: f64,
+    row_mm: f64,
+    absent: u32,
+    /// Left, right, top, bottom, PS3.3 C.7.6.1.1.1's letters.
+    letters: [&'static str; 4],
+    /// The window the worker applied to the plane, D9: the centre, the
+    /// width and the VOI LUT Function the drawn pixels name, `None` only
+    /// when no window was applied at all.
+    window: Option<(f32, f32, VoiFunction)>,
+}
+
+/// The probe reply's fixed record, copied out in the `copy_state` pattern:
+/// the residency id as a `u64` at 0..8, the modality value as an `f32` at
+/// 8..12, and the patient point of the pixel as three `f64` at 12..36.
+struct ProbeRecord {
+    residency: u64,
+    value: f32,
+    patient: [f64; 3],
+}
+
+/// What the recovery planner re-shows, AC22: one cell's held plane with a
+/// bumped generation, computed from the residency table alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReshowEntry {
+    pub(crate) viewport: u32,
+    pub(crate) residency: u64,
+    pub(crate) request: PlaneRequest,
+    /// The named plane an oblique entry rotates over.
+    pub(crate) base: PlaneName,
+    pub(crate) generation: u32,
+    /// The page fields of the plane the entry's request draws, the stamp
+    /// beside the cell's held image, D1's lead ruling after slice D review
+    /// pass 10: the re-show draws and reports the same plane, so the graph's
+    /// held identity never labels the image the re-show uploads with the
+    /// last plane that presented.
+    pub(crate) stamp: PlaneStamp,
+}
+
+/// What the recovery driver draws for one entry, the re-resliced plane
+/// from the still-resident host volume and the chain to set before it.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct ReshowDraw {
+    pub viewport: u32,
+    pub residency: u64,
+    pub image: OrthoImage,
+    pub background: Background,
+    pub chain: LutChain,
+    /// The cell draws on tier C, whose slot the host path already
+    /// presented.
+    pub(crate) cpu: bool,
+    /// The cell's CSS box and device pixel ratio at the re-show, D4's fit
+    /// input for the GPU arm's camera.
+    pub(crate) css_width: f64,
+    pub(crate) css_height: f64,
+    pub(crate) dpr: f64,
+    /// The page fields of the plane the re-show presents, the stamp beside
+    /// the held image it uploads, what its presented event names, D1's lead
+    /// ruling after slice D review pass 10.
+    pub(crate) stamp: PlaneStamp,
+}
+
+/// The recovery decision over the device state, AC22.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryAction {
+    /// No loss was reported.
+    Live,
+    /// A recoverable loss, `caps::recovers_from`: rebuild and re-show the
+    /// cells' planes from the still-resident host volume.
+    Rebuild,
+    /// A deliberate destroy, which the worker does not rebuild from.
+    Unavailable,
+}
+
+/// One step of the recovery driver's order, AC22, host-testable because
+/// none of it touches the canvas table, review D3.
+#[derive(Clone, Debug)]
+pub(crate) enum RecoveryStep {
+    /// `install_recovered` with the rebuilt device's `Recovered`, gpu.rs
+    /// recover's contract line "The caller reinstalls the pipelines".
+    Install,
+    /// Re-attach one GPU cell's surface on the rebuilt device:
+    /// `install_recovered` dropped every surface and every GPU slot.
+    Reattach(u32),
+    /// Re-show one entry's plane from the still-resident host volume.
+    Reshow(ReshowEntry),
+}
+
+/// The recovery driver's order, AC22 and review D3: the recovered
+/// resources install first, then each GPU cell's surface re-attaches, then
+/// the re-show list's planes draw in the list's order. No re-show draw
+/// runs ahead of the install, so none meets the dead device's pipelines,
+/// and a GPU cell's surface is back before its own re-show reconfigures
+/// it. The wasm32 driver runs exactly these steps.
+pub(crate) fn recovery_steps(
+    entries: Vec<ReshowEntry>,
+    gpu_viewports: Vec<u32>,
+) -> Vec<RecoveryStep> {
+    let mut steps = vec![RecoveryStep::Install];
+    for viewport in gpu_viewports {
+        steps.push(RecoveryStep::Reattach(viewport));
+    }
+    for entry in entries {
+        steps.push(RecoveryStep::Reshow(entry));
+    }
+    steps
+}
+
+/// One step of the re-attach driver's order, N3's review note after slice
+/// C2b review pass 3, host-testable because none of it touches the canvas
+/// table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RebindStep {
+    /// The surface configures at the cell's extent before the graph binds
+    /// it, `bind_surface`'s documented contract, D2's ruling after slice
+    /// C2b review pass 2, and the configured format is checked against the
+    /// graph's.
+    Configure,
+    /// The graph binds the configured surface.
+    Bind,
+    /// The row's GPU slot is recreated through `rebind_stored`, D1's
+    /// ruling, because `rebind` refuses `StoredNeedsRebind` for every
+    /// viewport that owns a stored texture, and the recreated slot holds a
+    /// zero texture the caller uploads again through the re-show's
+    /// `show_ortho`.
+    RebindStored,
+}
+
+/// The re-attach driver's order, N3: the surface configures, then the
+/// graph binds it, then the stored slot is recreated. The wasm32 driver in
+/// `canvas.rs` runs exactly these steps in this order, so the order is
+/// pinned here and consumed there instead of checked by reading.
+pub(crate) fn rebind_steps() -> Vec<RebindStep> {
+    vec![
+        RebindStep::Configure,
+        RebindStep::Bind,
+        RebindStep::RebindStored,
+    ]
+}
+
+/// One step of the tier C resize driver's order, N2's review note after
+/// slice C2b review pass 3, host-testable because none of it touches the
+/// publications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TierCResizeStep {
+    /// The worker's own resize re-presents the held plane at the new
+    /// extent. The canvas clears only after this check passes, N2: a
+    /// worker refusal, `NoCell` among them, leaves the canvas as it was.
+    WorkerResize,
+    /// The canvas bitmap takes the new extent, which clears it.
+    ResizeBitmap,
+    /// The publication rebuilds at this extent before the blit reads it,
+    /// D3's ruling after slice C2b review pass 2. The step is absent when
+    /// the extent did not move, `publication_rebuild_extent`'s answer.
+    Rebuild([u32; 2]),
+    /// The blit presents the publication's bytes after the publish step
+    /// re-presented the held plane into the worker's bytes, D2.
+    Blit,
+}
+
+/// The tier C resize driver's order, N2: the worker's resize check passes
+/// first, then the bitmap clears, then a moved extent rebuilds the
+/// publication at the new extent, then the blit. The wasm32 branch runs
+/// exactly these steps in this order, so removing the rebuild's `retain`
+/// call there leaves a step the branch no longer performs, and the step
+/// list itself is pinned by the host test.
+pub(crate) fn tier_c_resize_steps(
+    recorded: Option<[u32; 2]>,
+    extent: [u32; 2],
+) -> Vec<TierCResizeStep> {
+    let mut steps = vec![TierCResizeStep::WorkerResize, TierCResizeStep::ResizeBitmap];
+    if let Some(rebuild) = publication_rebuild_extent(recorded, extent) {
+        steps.push(TierCResizeStep::Rebuild(rebuild));
+    }
+    steps.push(TierCResizeStep::Blit);
+    steps
+}
+
+/// The volume worker's state. One worker, one wasm instance, one thread.
+struct VolumeWorker {
+    bulk: Option<Bulk>,
+    staged: Vec<StagedSeries>,
+    residencies: Vec<Residency>,
+    /// The worker's own per-cell table, `CAPACITY` slots indexed by
+    /// viewport, AC23.
+    cells: Vec<Option<Cell>>,
+    ring: EventRing,
+    next_ticket: u32,
+    next_residency_id: u32,
+    /// The summed residency budget eviction enforces, in bytes. The
+    /// production value is [`VOLUME_RESIDENCY_BYTES`], and the per-series
+    /// `ResidencyExceeded` check reads the same field, so the size refusal
+    /// and the eviction agree on what fits. A native test has no fixture
+    /// large enough to move tiny volumes near 256 MiB, so the eviction
+    /// tests shrink the field through `set_residency_budget`.
+    residency_budget: u64,
+    /// The code of the refusal the most recent construct, plane or window
+    /// call answered, 0 after a call that drew, S2's reply the worker names
+    /// without a ring read, S3: the ring drains once per animation frame,
+    /// never after each message.
+    last_refusal: u32,
+    /// The next last-use stamp the least-recently-used eviction orders by.
+    next_use: u64,
+    /// The next draw attempt's nonce, D2: the GPU arm's tick writes the
+    /// graph-drawn record under it, so a draw whose tick never ran takes
+    /// nothing, D2's pass 9 ruling keeps the record's contents the graph's
+    /// own held identity.
+    draw_nonce: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    next_address: u32,
+    /// Each GPU cell's retained canvas, one slot per viewport, AC22 and
+    /// review D3: the recovery driver re-attaches each GPU cell's surface
+    /// from it, and `attach_offscreen_canvas` consumes the canvas, so the
+    /// worker keeps its own reference. wasm32 only, because web-sys is.
+    #[cfg(target_arch = "wasm32")]
+    gpu_canvases: Vec<Option<web_sys::OffscreenCanvas>>,
+}
+
+/// One MPR cell's state: the residency it draws from, its orientation
+/// request and window, the plane it holds, and its tier C slot when the
+/// worker drew it on the CPU surface.
+struct Cell {
+    viewport: u32,
+    /// The residency id the cell draws from, 0 until a construct links one.
+    residency: u64,
+    /// The cell's current named plane, the base an oblique request rotates
+    /// over, axial by default.
+    base: PlaneName,
+    /// The cell's current orientation request, the re-show list's held
+    /// plane, None until the first drawn plane.
+    request: Option<PlaneRequest>,
+    /// The cell's current window, initialised from the residency's initial
+    /// window when the construct links.
+    window: Option<CellWindow>,
+    /// The last drawn plane, what a refused request keeps and a window
+    /// change re-presents without a re-reslice.
+    held: Option<CellPlane>,
+    /// The page fields of the plane the cell's canvas last presented, what
+    /// the presented event names. `None` until a draw landed: every drawn
+    /// frame's own report records it through the one push decision, the
+    /// tier C slot's request stamp or the graph's own held identity, D1's
+    /// lead ruling after slice D review pass 10, so a skipped `show_ortho`
+    /// leaves the previous plane's stamp standing.
+    drawn: Option<PlaneStamp>,
+    /// The last plane's facts, the reply the page's aspect path consumes.
+    facts: Option<PlaneFacts>,
+    /// The generation the recovery planner bumps. No export returns it
+    /// and no path compares it yet: the page replies that carry it are
+    /// slice D's, so the stale-against-the-re-show rule describes nothing
+    /// a page can read today, review N5.
+    generation: u32,
+    /// The CSS box the cell presents at, the view's fit input.
+    css_width: f64,
+    css_height: f64,
+    dpr: f64,
+    /// The tier C slot, present exactly when the cell drew on the CPU
+    /// surface. A cell without one draws through the canvas table's graph
+    /// on tiers A and B, wasm32 only.
+    cpu: Option<CpuSlot>,
+    /// True until `set_voi` has run for the current residency's chain, the
+    /// stale rule that puts the series pair ahead of the first
+    /// `show_ortho` of a viewport and of the first one after a series
+    /// replace, `graph.rs:2825-2834`.
+    #[cfg(target_arch = "wasm32")]
+    needs_chain: bool,
+}
+
+impl VolumeWorker {
+    fn new() -> Self {
+        Self {
+            bulk: None,
+            staged: Vec::new(),
+            residencies: Vec::new(),
+            cells: {
+                let mut cells = Vec::new();
+                cells.resize_with(CAPACITY, || None);
+                cells
+            },
+            ring: EventRing::new(),
+            next_ticket: 1,
+            next_residency_id: 1,
+            residency_budget: VOLUME_RESIDENCY_BYTES,
+            last_refusal: 0,
+            next_use: 0,
+            draw_nonce: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            next_address: 1,
+            #[cfg(target_arch = "wasm32")]
+            gpu_canvases: (0..CAPACITY).map(|_| None).collect(),
+        }
+    }
+
+    /// Point the residency budget at a test value. The production value is
+    /// the named constant the construct export reads; this seam exists so
+    /// the eviction tests can exceed the summed bytes with tiny fixtures.
+    #[cfg(test)]
+    fn set_residency_budget(&mut self, budget: u64) {
+        self.residency_budget = budget;
+    }
+
+    /// Advance and return the last-use stamp counter, never through 0.
+    fn next_use_stamp(&mut self) -> u64 {
+        self.next_use = if self.next_use == u64::MAX {
+            1
+        } else {
+            self.next_use + 1
+        };
+        self.next_use
+    }
+
+    fn fresh_ticket(&mut self) -> u32 {
+        let ticket = self.next_ticket;
+        self.next_ticket = next_nonzero(self.next_ticket);
+        ticket
+    }
+
+    /// Reserve `len` bytes and return the write address.
+    ///
+    /// `0` means refused and no slot was created. A second call while one
+    /// allocation is outstanding returns `0` and keeps the first. An
+    /// instance larger than the residency budget can never construct, so
+    /// the slot refuses it here.
+    fn alloc(&mut self, len: u32) -> u32 {
+        if self.bulk.is_some() || u64::from(len) > VOLUME_RESIDENCY_BYTES {
+            return 0;
+        }
+        let Ok(size) = usize::try_from(len) else {
+            return 0;
+        };
+        let bytes = vec![0_u8; size];
+        let address = self.address_for(&bytes);
+        if address == 0 {
+            return 0;
+        }
+        let ticket = self.fresh_ticket();
+        self.bulk = Some(Bulk { ticket, bytes });
+        address
+    }
+
+    /// Lifetime ticket for the outstanding allocation. `0` when there is none.
+    const fn bulk_ticket(&self) -> u32 {
+        match &self.bulk {
+            Some(bulk) => bulk.ticket,
+            None => 0,
+        }
+    }
+
+    /// Drop the outstanding slot when `ticket` is current. A foreign ticket
+    /// leaves the slot.
+    fn release_bulk(&mut self, ticket: u32) -> bool {
+        match &self.bulk {
+            Some(bulk) if ticket != 0 && ticket == bulk.ticket => self.bulk = None,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Copy test bytes into the outstanding allocation.
+    ///
+    /// Wasm writes the same bytes through the address `alloc` returned,
+    /// which a native test has no view of, so the tests copy through this
+    /// seam instead.
+    #[cfg(test)]
+    fn write_bulk(&mut self, ticket: u32, bytes: &[u8]) -> bool {
+        let Some(bulk) = self.bulk.as_mut() else {
+            return false;
+        };
+        if bulk.ticket != ticket || bulk.bytes.len() != bytes.len() {
+            return false;
+        }
+        bulk.bytes.copy_from_slice(bytes);
+        true
+    }
+
+    /// Stage the outstanding bytes as one instance of one series key.
+    ///
+    /// `kind` is 0 for raw local file bytes and 1 for a multipart WADO-RS
+    /// instance body, whose boundary is required. `stack` is the slice's
+    /// position in the page's stack order, Instance Number, then file name,
+    /// then frame, S3's lead ruling after slice C2b review pass 2: the
+    /// automatic window's sample set is chosen over these positions, the
+    /// stack route's own selection rule, not over the spatial order along
+    /// the slice normal. The slot is consumed on success and left in place
+    /// on every refusal, the foreign-ticket rule the session's release
+    /// export states. A later stage of the same index replaces that slot,
+    /// the legitimate-replacement rule of decode's stage, so a series'
+    /// staged set never holds a repeated index and the set cannot refuse
+    /// one at construct.
+    // The stack position is S3's staging argument, so the call grows by
+    // one and the argument list reaches eight, the graph registration's
+    // own shape.
+    #[allow(clippy::too_many_arguments)]
+    fn stage(
+        &mut self,
+        ticket: u32,
+        len: u32,
+        series: u32,
+        instance: u32,
+        stack: u32,
+        kind: u32,
+        boundary: &str,
+    ) -> bool {
+        if kind > 1 || (kind == 1 && boundary.is_empty()) {
+            return false;
+        }
+        {
+            let Some(bulk) = self.bulk.as_ref() else {
+                return false;
+            };
+            if ticket == 0 || ticket != bulk.ticket {
+                return false;
+            }
+            if bulk.bytes.len() != usize::try_from(len).unwrap_or(usize::MAX) {
+                return false;
+            }
+        }
+        let bulk = match self.bulk.take() {
+            Some(bulk) => bulk,
+            None => return false,
+        };
+        let body = StagedBody {
+            bytes: bulk.bytes,
+            kind,
+            boundary: boundary.to_owned(),
+        };
+        match self.staged.iter_mut().find(|set| set.series == series) {
+            Some(set) => match set
+                .instances
+                .iter_mut()
+                .find(|staged| staged.index == instance)
+            {
+                Some(slot) => {
+                    slot.stack = stack;
+                    slot.body = body;
+                }
+                None => set.instances.push(StagedInstance {
+                    index: instance,
+                    stack,
+                    body,
+                }),
+            },
+            None => self.staged.push(StagedSeries {
+                series,
+                instances: vec![StagedInstance {
+                    index: instance,
+                    stack,
+                    body,
+                }],
+            }),
+        }
+        true
+    }
+
+    /// Construct the staged set of one series key, or refuse by name.
+    ///
+    /// A construct for a series whose residency already exists adopts that
+    /// residency and adds the calling viewport's hold, a second construct
+    /// from the same viewport not counting twice, because three cells
+    /// asking for one series key serialize in the single-threaded worker
+    /// and one construction runs. Otherwise the staged set is parsed,
+    /// decoded, converted, grouped and constructed: the header-only
+    /// grouping runs the size check over the plane records before any
+    /// decode, the volume is assembled, and slices decode one at a time
+    /// and are placed in the public order, so the decoded series is never
+    /// held whole. A refusal keeps the staged set, so the retry AC16 asks
+    /// for can construct it unchanged. A successful construct drops the
+    /// series' staged slots, the plan's ownership ruling, on the build
+    /// path and on the adopt path alike, so the bytes are not held
+    /// resident beside the volume and the same indices can be staged
+    /// again after a release or an eviction.
+    fn construct(&mut self, series: u32, viewport: u32) -> Result<u32, VolumeRefusal> {
+        // A construct is a use of the series' residency, whichever path
+        // answers, so the stamp is drawn once here and the eviction reads
+        // it least-recently-used first.
+        let stamp = self.next_use_stamp();
+        if let Some(residency) = self
+            .residencies
+            .iter_mut()
+            .find(|residency| residency.series == series)
+        {
+            residency.last_used = stamp;
+            if !residency.holds.contains(&viewport) {
+                residency.holds.push(viewport);
+            }
+            // An adopt is a successful construct of the series, so its
+            // staged slots drop here too. A residency exists only after a
+            // construct already consumed a staged set, so anything staged
+            // since is superseded and never held beside the volume.
+            self.staged.retain(|set| set.series != series);
+            let id = residency.id;
+            self.link_cell(viewport, id);
+            return Ok(u32::try_from(id).unwrap_or(0));
+        }
+        let Some(position) = self.staged.iter().position(|set| set.series == series) else {
+            return Err(VolumeRefusal::NotStaged);
+        };
+        let Some(staged) = self.staged.get(position) else {
+            return Err(VolumeRefusal::NotStaged);
+        };
+        // Pass 1, headers only, one instance at a time: parse, project,
+        // refuse a multiframe source, refuse a syntax the registry does
+        // not register, and extract the plane record. No samples exist
+        // yet, so no decode has run.
+        let mut records = Vec::new();
+        let mut registry: Option<Registry> = None;
+        for staged in &staged.instances {
+            let body = &staged.body;
+            let parsed = parse_body(body)?;
+            if parsed.transfer_syntax().dispatch_path() == DispatchPath::Encapsulated {
+                // The coordinator ruling on D2: volume_construct decodes
+                // compressed transfer syntaxes, parsing and decoding as the
+                // plan says. The registry is built once per construct, and
+                // only when an encapsulated instance needs it, and a
+                // syntax it does not register refuses by name before any
+                // decode.
+                if registry.is_none() {
+                    registry = Some(decode_support::build_registry().map_err(map_codec_support)?);
+                }
+                let built = registry.as_ref().ok_or(VolumeRefusal::Decode)?;
+                if built.capability(parsed.transfer_syntax().uid()) != Capability::Available {
+                    return Err(VolumeRefusal::UnsupportedSyntax);
+                }
+            }
+            let metadata = project_metadata(&parsed).map_err(|_| VolumeRefusal::Attribute)?;
+            refuse_multiframe(&metadata)?;
+            records.push(plane_record(&metadata)?);
+        }
+        // The header-computed size check runs here, over the plane-only
+        // records, and refuses ResidencyExceeded before any decode runs.
+        // It reads the same budget field eviction enforces, so the size
+        // refusal and the eviction agree on what fits.
+        let candidate =
+            group_planes(records, self.residency_budget).map_err(VolumeRefusal::Volume)?;
+        let mut volume =
+            Volume::assemble_planes(candidate.clone()).map_err(VolumeRefusal::Volume)?;
+        // S3, the lead ruling after slice C2b review pass 3: the staged
+        // stack positions are the automatic window's sample set's
+        // addresses, PS3.3 C.11.2.1.3.2, so the set is refused by name
+        // unless it is exactly `0..dims[2]` once each. A duplicate pushes
+        // more frames than the pool declared and an out-of-range position
+        // drops its slice, and either changes the pooled sample set
+        // silently, which is the quietly wrong pixel. Slice D is the
+        // caller that computes the positions, so the check belongs at this
+        // boundary before any decode runs.
+        let slices = usize::try_from(volume.dims[2]).map_err(|_| VolumeRefusal::Decode)?;
+        let mut seen = vec![false; slices];
+        for instance in &staged.instances {
+            let position =
+                usize::try_from(instance.stack).map_err(|_| VolumeRefusal::StackPositions)?;
+            match seen.get_mut(position) {
+                Some(slot) if !*slot => *slot = true,
+                _ => return Err(VolumeRefusal::StackPositions),
+            }
+        }
+        if seen.iter().any(|seen| !seen) {
+            return Err(VolumeRefusal::StackPositions);
+        }
+        // D6's ruling: the page stages each slice at its stack position
+        // and the volume's slices sit in spatial order, so the residency
+        // records which sorted slice holds each stack position. The check
+        // above refuses unless the positions are exactly 0..slices once
+        // each, so every entry is written. `volume.order[n]` is the
+        // arrival index of the slice at sorted position n, and the
+        // arrivals index the staged set's own slots.
+        let mut stack_slice = vec![u32::MAX; slices];
+        for (sorted, arrival) in volume.order.iter().enumerate() {
+            let Some(entry) = staged.instances.get(*arrival) else {
+                return Err(VolumeRefusal::Decode);
+            };
+            let position =
+                usize::try_from(entry.stack).map_err(|_| VolumeRefusal::StackPositions)?;
+            let Some(slot) = stack_slice.get_mut(position) else {
+                return Err(VolumeRefusal::StackPositions);
+            };
+            *slot = u32::try_from(sorted).map_err(|_| VolumeRefusal::Decode)?;
+        }
+        // The series' agreed modality transform and photometric
+        // interpretation, from the grouped records' first slice. The
+        // grouping refuses a Modality LUT Sequence and a disagreement, so
+        // the rescale pair is one and the same on every slice. The chain
+        // the worker builds owns this transform on every tier and the
+        // probe applies it once, so the host never applies it itself.
+        let first = candidate.records.first().ok_or(VolumeRefusal::Decode)?;
+        let series_modality = ModalityTransform::new(
+            None,
+            Some(first.rescale_slope),
+            Some(first.rescale_intercept),
+        )
+        .map_err(|_| VolumeRefusal::Decode)?;
+        let series_photometric = first.description.layout.photometric_interpretation();
+        // The automatic window's sampled slices, the stack route's own
+        // series_sample over the staged stack positions, S3's lead ruling
+        // after slice C2b review pass 2, PS3.3 C.11.2.1.3.2. Each slice
+        // carries its position in the page's stack order, Instance Number,
+        // then file name, then frame, so the sample set is the same set of
+        // slices the stack route pools, whatever the spatial order along
+        // the slice normal is.
+        let sampled = series_sample(usize::try_from(volume.dims[2]).unwrap_or(0))
+            .map_err(|_| VolumeRefusal::Decode)?;
+        let mut slice_zero_window: Option<(f32, f32)> = None;
+        let mut slice_zero_function: Option<VoiFunction> = None;
+        // The pool exists only when sorted slice 0 carries no file window,
+        // the branch that needs it. A failed frame leaves the pool
+        // unchanged, the pool's own contract, and is skipped.
+        let mut auto_pool: Option<AutoWindowPool> = None;
+        // Pass 2, one slice at a time in the public order: parse again for
+        // the Pixel Data, decode the frame through the one codec edge,
+        // native or encapsulated, unpack through the library's one reader,
+        // convert to the volume's kind, and place.
+        for (sorted, arrival) in volume.order.clone().into_iter().enumerate() {
+            let body = staged
+                .instances
+                .get(arrival)
+                .map(|entry| &entry.body)
+                .ok_or(VolumeRefusal::Decode)?;
+            let parsed = parse_body(body)?;
+            // The plane's initial window reads sorted slice 0's file window
+            // and its VOI LUT Function, PS3.3 C.11.2, from the projected
+            // headers the plane records came from.
+            if sorted == 0 {
+                let metadata = project_metadata(&parsed).map_err(|_| VolumeRefusal::Attribute)?;
+                slice_zero_window = window_pair_of(&metadata);
+                slice_zero_function = voi_function_of(&metadata);
+            }
+            let description = candidate
+                .records
+                .get(arrival)
+                .map(|record| record.description)
+                .ok_or(VolumeRefusal::Decode)?;
+            let containers = decode_slice_frame(&parsed, &description, registry.as_ref())?;
+            let count = description
+                .sample_count()
+                .map_err(|_| VolumeRefusal::Attribute)?;
+            let mut stored = vec![Stored(0.0); count];
+            description
+                .unpack(&containers, ByteOrder::LittleEndian, &mut stored)
+                .map_err(|_| VolumeRefusal::Decode)?;
+            // The automatic window branch: sorted slice 0 carried no file
+            // window, so the sampled slices' stored samples pool through
+            // the stack route's own pool, PS3.3 C.11.2.1.3.2. The sampled
+            // positions are stack-order positions, S3's ruling, so the
+            // slice's own staged position decides, not its spatial rank.
+            // The pool is created at the first sampled slice and a failed
+            // frame leaves it unchanged and is skipped. Each sampled
+            // slice's own padding range, PS3.3 C.7.5.1.1.2, feeds the pool
+            // through the remote route's reader shared in decode_support,
+            // so a padded series windows identically in MPR and in its
+            // stack view. A slice whose padding cannot be read is skipped,
+            // the local route's fold rule, so a malformed padding element
+            // costs that slice's samples, not the series' window.
+            let stack_position = staged
+                .instances
+                .get(arrival)
+                .map(|entry| entry.stack)
+                .unwrap_or(u32::MAX);
+            if sampled.contains(&usize::try_from(stack_position).unwrap_or(usize::MAX))
+                && slice_zero_window.is_none()
+            {
+                if auto_pool.is_none()
+                    && let Ok(pool) = AutoWindowPool::new(sampled.len())
+                {
+                    auto_pool = Some(pool);
+                }
+                if let Some(pool) = auto_pool.as_mut() {
+                    let metadata =
+                        project_metadata(&parsed).map_err(|_| VolumeRefusal::Attribute)?;
+                    let padding = decode_support::padding_stored_range(
+                        &metadata,
+                        description.layout.photometric_interpretation(),
+                        description.bits.pixel_representation() == PixelRepresentation::Signed,
+                        u16::from(description.bits.bits_stored()),
+                    );
+                    if let Ok(padding) = padding {
+                        // The pool's own contract: a refused frame leaves
+                        // the pool unchanged and is skipped, the local
+                        // route's fold rule. The declared count is the
+                        // sampled set's, and the staged positions are a
+                        // permutation of `0..dims[2]`, S3's ruling, so
+                        // `TooManyFrames` cannot name a frame the set
+                        // legitimately holds. It is refused, not skipped,
+                        // because swallowing it would pool the first
+                        // frames in spatial order and silently change the
+                        // window.
+                        match pool.add_frame(&stored, &series_modality, padding) {
+                            Ok(()) => {}
+                            Err(AutoWindowError::TooManyFrames) => {
+                                return Err(VolumeRefusal::StackPositions);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+            let bytes = voxel_bytes(volume.voxel, &stored)?;
+            let index = u32::try_from(sorted).map_err(|_| VolumeRefusal::Decode)?;
+            volume.place(index, &bytes).map_err(VolumeRefusal::Volume)?;
+        }
+        let bytes = u64::try_from(volume.data.len()).map_err(|_| VolumeRefusal::Decode)?;
+        // The coordinator ruling on slice C2a review D1: eviction runs
+        // only here, on a successful construct after the last slice is
+        // placed, so a construct refusal still leaves the resident state
+        // untouched and the decode never pays for a volume that a later
+        // refusal would strand. The ruling's own refusal: when even all
+        // the evictable residencies together free too little, the
+        // construct refuses ResidencyExceeded by name and evicts
+        // nothing, keeping the staged set for the retry.
+        self.evict_for(bytes, viewport)
+            .map_err(VolumeRefusal::Volume)?;
+        let id = u64::from(self.next_residency_id);
+        self.next_residency_id = next_nonzero(self.next_residency_id);
+        // The assembled volume's extents, D8's reply.
+        let dims = volume.dims;
+        // The plan's ownership ruling: the series' staged slots drop after
+        // its successful construct. A refusal above returned early and kept
+        // them for the retry.
+        self.staged.remove(position);
+        // The plane's initial window, PS3.3 C.11.2: sorted slice 0's file
+        // window with its VOI LUT Function when present, LINEAR when that
+        // element is absent, otherwise the automatic window under
+        // LINEAR_EXACT.
+        let initial_window = match slice_zero_window {
+            Some((centre, width)) => Some(CellWindow {
+                centre,
+                width,
+                invert: false,
+                function: slice_zero_function.unwrap_or(VoiFunction::Linear),
+            }),
+            // A pool the finish refuses leaves the initial window None,
+            // review N2: the stderr sink on wasm32 is a no-op, so a print
+            // would name nothing, and a failed automatic window is the
+            // same no-window disposition a series without one has: every
+            // first plane draw refuses `window` by name until the page
+            // sends one.
+            None => auto_pool
+                .and_then(|pool| pool.finish().ok())
+                .map(|auto| CellWindow {
+                    centre: auto.center,
+                    width: auto.width,
+                    invert: false,
+                    function: VoiFunction::LinearExact,
+                }),
+        };
+        self.residencies.push(Residency {
+            series,
+            id,
+            volume,
+            holds: vec![viewport],
+            bytes,
+            last_used: stamp,
+            modality: series_modality,
+            photometric: series_photometric,
+            initial_window,
+            dims,
+            stack_slice,
+            #[cfg(test)]
+            sampled,
+        });
+        self.link_cell(viewport, id);
+        Ok(u32::try_from(id).unwrap_or(0))
+    }
+
+    /// Construct, and land a refused event on the ring when the construct
+    /// refuses. The handle or 0, the export's own answer.
+    fn construct_or_refuse(&mut self, series: u32, viewport: u32) -> u32 {
+        let outcome = self.construct(series, viewport);
+        match outcome {
+            Ok(handle) => {
+                self.record_refusal(None);
+                handle
+            }
+            Err(refusal) => {
+                self.record_refusal(Some(refusal.clone()));
+                // A construct refusal names no volume, so the residency id
+                // at 0..8 stays 0.
+                self.push_refused(viewport, refusal, 0);
+                0
+            }
+        }
+    }
+
+    /// Record the refusal code the most recent construct, plane or window
+    /// call answered, or clear the record when the call drew, S3: the ring
+    /// drains once per animation frame, never after each message, so a
+    /// refusal reply names itself from this record, never from a ring
+    /// event read.
+    fn record_refusal(&mut self, refusal: Option<VolumeRefusal>) {
+        self.last_refusal = refusal.map_or(0, VolumeRefusal::code);
+    }
+
+    /// The recorded code, 0 when the last call drew.
+    pub(crate) fn refusal_code(&self) -> u32 {
+        self.last_refusal
+    }
+
+    /// Release one viewport's hold on one series' residency.
+    ///
+    /// A release from a viewport that holds nothing changes nothing. The
+    /// residency drops only when the last holding viewport releases, so
+    /// replacing the series in one preset cell never pulls the volume out
+    /// from under the other two. Every hold release lands a released event
+    /// on the ring, not only the last one: the plan's ruling is that
+    /// residency is reference-counted per viewport and released per
+    /// viewport, so kind 7 names one viewport's hold release and never
+    /// means the volume is gone. The payload's residency id is what ties
+    /// the event to the volume that may still be resident.
+    fn release(&mut self, series: u32, viewport: u32) -> bool {
+        let Some(position) = self
+            .residencies
+            .iter()
+            .position(|residency| residency.series == series)
+        else {
+            return false;
+        };
+        let Some(residency) = self.residencies.get_mut(position) else {
+            return false;
+        };
+        let Some(hold) = residency.holds.iter().position(|held| *held == viewport) else {
+            return false;
+        };
+        residency.holds.remove(hold);
+        let id = residency.id;
+        let last = residency.holds.is_empty();
+        if last {
+            self.residencies.remove(position);
+        }
+        self.push_released(viewport, id);
+        true
+    }
+
+    /// Copy the ring the same way `EventRing::copy_pending` does.
+    fn drain_events(&mut self, out: &mut [u8]) -> usize {
+        self.ring.copy_pending(out)
+    }
+
+    /// A refusal lands a refused event on the ring, with the residency id
+    /// of the volume it describes at 0..8, which is 0 when no volume
+    /// exists to name, and the refusal code at 8..12. Both ranges sit
+    /// inside the fixed 32-byte layout, so the `get_mut` guards cannot
+    /// skip a write. A construct refusal names no volume, so its id is 0.
+    fn push_refused(&mut self, viewport: u32, refusal: VolumeRefusal, residency: u64) {
+        let mut payload = [0_u8; 32];
+        if let Some(slot) = payload.get_mut(0..8) {
+            slot.copy_from_slice(&residency.to_le_bytes());
+        }
+        if let Some(slot) = payload.get_mut(8..12) {
+            slot.copy_from_slice(&refusal.code().to_le_bytes());
+        }
+        self.ring.push_with_seq(|seq| RingEvent {
+            kind: KIND_REFUSED,
+            viewport,
+            seq,
+            payload,
+        });
+    }
+
+    /// A release lands a released event on the ring, with the residency id
+    /// at 0..8.
+    fn push_released(&mut self, viewport: u32, id: u64) {
+        let mut payload = [0_u8; 32];
+        if let Some(slot) = payload.get_mut(0..8) {
+            slot.copy_from_slice(&id.to_le_bytes());
+        }
+        self.ring.push_with_seq(|seq| RingEvent {
+            kind: KIND_RELEASED,
+            viewport,
+            seq,
+            payload,
+        });
+    }
+
+    /// Make room for `needed` bytes among the residencies, evicting the
+    /// least recently used first until the summed residency bytes plus
+    /// `needed` fit the budget.
+    ///
+    /// The coordinator ruling on slice C2a review D1: eviction is a cost
+    /// the asking cell pays and never one it imposes on another cell, so
+    /// the only evictable residencies are the ones no viewport holds and
+    /// the ones only the constructing viewport holds. Each eviction drops
+    /// the residency and lands an evicted event on the ring carrying the
+    /// residency id at payload bytes 0..8. When no evictable residency
+    /// frees enough, the construct refuses `ResidencyExceeded` against
+    /// the summed budget instead: the refused event lands from the
+    /// construct's own refusal path, the cell keeps drawing its last
+    /// plane, and the resident state is untouched.
+    ///
+    /// Fix round 4, the same review's measured defect: the victims are
+    /// chosen before anything is removed. The evictable residencies are
+    /// walked least recently used first and summed until they free
+    /// enough, and when even all of them together free too little the
+    /// refusal returns with the residency table and the ring untouched,
+    /// so a construct that is then refused has evicted nothing and the
+    /// refused event is the only event about it.
+    fn evict_for(&mut self, needed: u64, viewport: u32) -> Result<(), VolumeError> {
+        let resident = self.residencies.iter().fold(0_u64, |total, residency| {
+            total.saturating_add(residency.bytes)
+        });
+        if resident.saturating_add(needed) <= self.residency_budget {
+            return Ok(());
+        }
+        // The candidates, least recently used first. A stable sort keeps
+        // the table's order between equal stamps, the order the removed
+        // one-at-a-time sweep read them in.
+        let mut candidates: Vec<(usize, u64, u64, u64)> = self
+            .residencies
+            .iter()
+            .enumerate()
+            // `all` over an empty `holds` is true, so a residency no
+            // viewport holds is a candidate beside one only the
+            // constructing viewport holds.
+            .filter(|(_, residency)| residency.holds.iter().all(|held| *held == viewport))
+            .map(|(position, residency)| {
+                (position, residency.id, residency.bytes, residency.last_used)
+            })
+            .collect();
+        candidates.sort_by_key(|&(.., last_used)| last_used);
+        // Sum the candidates until they free enough. If they run out
+        // first, refuse with the table untouched, so nothing has been
+        // removed and no evicted event has landed.
+        let mut freed = 0_u64;
+        let mut chosen = 0_usize;
+        for (index, &(_, _, bytes, _)) in candidates.iter().enumerate() {
+            freed = freed.saturating_add(bytes);
+            chosen = index + 1;
+            if resident.saturating_sub(freed).saturating_add(needed) <= self.residency_budget {
+                break;
+            }
+        }
+        if resident.saturating_sub(freed).saturating_add(needed) > self.residency_budget {
+            return Err(VolumeError::ResidencyExceeded {
+                bytes: resident.saturating_add(needed),
+                budget: self.residency_budget,
+            });
+        }
+        candidates.truncate(chosen);
+        // Remove the chosen victims highest position first, so every
+        // remaining position still addresses the table, then land one
+        // evicted event each.
+        candidates.sort_by_key(|&(position, ..)| core::cmp::Reverse(position));
+        for &(position, id, _, _) in &candidates {
+            self.residencies.remove(position);
+            self.push_evicted(id);
+        }
+        Ok(())
+    }
+
+    /// An eviction lands an evicted event on the ring, with the residency
+    /// id at 0..8. The event belongs to no viewport, so the viewport field
+    /// carries `u32::MAX`, the cache event's own rule: zero is a valid
+    /// viewport id.
+    fn push_evicted(&mut self, id: u64) {
+        let mut payload = [0_u8; 32];
+        if let Some(slot) = payload.get_mut(0..8) {
+            slot.copy_from_slice(&id.to_le_bytes());
+        }
+        self.ring.push_with_seq(|seq| RingEvent {
+            kind: KIND_EVICTED,
+            viewport: u32::MAX,
+            seq,
+            payload,
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn address_for(&self, bytes: &[u8]) -> u32 {
+        let addr = match bytes.first() {
+            Some(byte) => core::ptr::from_ref(byte).addr(),
+            None => 0,
+        };
+        u32::try_from(addr).unwrap_or(0)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn address_for(&mut self, bytes: &[u8]) -> u32 {
+        let _ = bytes;
+        let address = self.next_address;
+        self.next_address = next_nonzero(self.next_address);
+        address
+    }
+}
+
+impl VolumeWorker {
+    /// The cell slot index for `viewport`, or the named refusal.
+    fn cell_index(&self, viewport: u32) -> Result<usize, VolumeRefusal> {
+        let index = usize::try_from(viewport).map_err(|_| VolumeRefusal::NoCell)?;
+        if index >= CAPACITY {
+            return Err(VolumeRefusal::NoCell);
+        }
+        if self.cells.get(index).and_then(Option::as_ref).is_none() {
+            return Err(VolumeRefusal::NoCell);
+        }
+        Ok(index)
+    }
+
+    /// Bind the cell to the tier C surface: the per-viewport CPU canvas
+    /// table's slot, pre-sized at bind, AC23's capacity guard first.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeRefusal::Capacity`] for the ninth cell, [`VolumeRefusal::Raster`]
+    /// for a CSS box the raster refuses.
+    pub(crate) fn bind_cpu_cell(
+        &mut self,
+        viewport: u32,
+        css_width: f64,
+        css_height: f64,
+        dpr: f64,
+    ) -> Result<(), VolumeRefusal> {
+        let index = usize::try_from(viewport).map_err(|_| VolumeRefusal::Capacity)?;
+        if index >= CAPACITY {
+            return Err(VolumeRefusal::Capacity);
+        }
+        if self.cells.get(index).and_then(Option::as_ref).is_some() {
+            return Err(VolumeRefusal::Capacity);
+        }
+        let raster = CpuRaster::open(css_width, css_height, dpr).map_err(VolumeRefusal::Raster)?;
+        let cell = Cell {
+            viewport,
+            residency: 0,
+            base: PlaneName::Axial,
+            request: None,
+            window: None,
+            held: None,
+            drawn: None,
+            facts: None,
+            generation: 0,
+            css_width,
+            css_height,
+            dpr,
+            cpu: Some(CpuSlot {
+                raster,
+                bytes: Vec::new(),
+                presentation: None,
+                presentation_stale: false,
+            }),
+            #[cfg(target_arch = "wasm32")]
+            needs_chain: false,
+        };
+        if let Some(slot) = self.cells.get_mut(index) {
+            *slot = Some(cell);
+        }
+        Ok(())
+    }
+
+    /// The GPU bind's own guards, run before any canvas-table change so a
+    /// refused bind, AC23's ninth cell or a double bind, replaces no
+    /// surface, review N3. The bind itself repeats them.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeRefusal::Capacity`] for the ninth cell or a double bind.
+    pub(crate) fn ensure_gpu_bindable(&self, viewport: u32) -> Result<(), VolumeRefusal> {
+        let index = usize::try_from(viewport).map_err(|_| VolumeRefusal::Capacity)?;
+        if index >= CAPACITY {
+            return Err(VolumeRefusal::Capacity);
+        }
+        if self.cells.get(index).and_then(Option::as_ref).is_some() {
+            return Err(VolumeRefusal::Capacity);
+        }
+        Ok(())
+    }
+
+    /// Bind the cell to the GPU surface, tiers A and B. The canvas itself
+    /// binds through the canvas table; this records the cell the volume
+    /// plane path draws from. A double bind refuses, the one canvas bind
+    /// per cell. Host tests bind GPU cells to drive the worker half of the
+    /// resize and the bind guards, which never touch a canvas.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeRefusal::Capacity`] for the ninth cell or a double bind.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn bind_gpu_cell(
+        &mut self,
+        viewport: u32,
+        css_width: f64,
+        css_height: f64,
+        dpr: f64,
+    ) -> Result<(), VolumeRefusal> {
+        self.ensure_gpu_bindable(viewport)?;
+        let index = usize::try_from(viewport).map_err(|_| VolumeRefusal::Capacity)?;
+        let cell = Cell {
+            viewport,
+            residency: 0,
+            base: PlaneName::Axial,
+            request: None,
+            window: None,
+            held: None,
+            drawn: None,
+            facts: None,
+            generation: 0,
+            css_width,
+            css_height,
+            dpr,
+            cpu: None,
+            #[cfg(target_arch = "wasm32")]
+            needs_chain: false,
+        };
+        if let Some(slot) = self.cells.get_mut(index) {
+            *slot = Some(cell);
+        }
+        Ok(())
+    }
+
+    /// One cell's residency id, `None` for an unbound viewport. The
+    /// resize tick's presented event carries it.
+    pub(crate) fn cell_residency(&self, viewport: u32) -> Option<u64> {
+        let index = usize::try_from(viewport).ok()?;
+        self.cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|cell| cell.residency)
+    }
+
+    /// The page fields of the plane the cell's canvas last presented, what
+    /// a tier C re-present or a tier C resize blit reports. The GPU ticks
+    /// read the graph's `held_plane` instead, D1's lead ruling after slice
+    /// D review pass 10. `None` before any plane drew.
+    pub(crate) fn cell_drawn(&self, viewport: u32) -> Option<PlaneStamp> {
+        let index = usize::try_from(viewport).ok()?;
+        self.cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.drawn)
+    }
+
+    /// One residency's extents, columns, rows and slices, D8's reply the
+    /// construct status carries: a named plane's still index runs over that
+    /// plane's own axis, and the page learns each axis's extent from the
+    /// construct reply, never by computing it. Unknown handle, no extents.
+    pub(crate) fn extents(&self, handle: u32) -> Vec<u32> {
+        self.residencies
+            .iter()
+            .find(|residency| residency.id == u64::from(handle))
+            .map(|residency| residency.dims.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// One series' residency handle, the conformed contract's own
+    /// resolution for the plane, window and probe messages, S2. An unknown
+    /// series answers 0.
+    pub(crate) fn residency_of_series(&self, series: u32) -> u32 {
+        self.residencies
+            .iter()
+            .find(|residency| residency.series == series)
+            .and_then(|residency| u32::try_from(residency.id).ok())
+            .unwrap_or(0)
+    }
+
+    /// Retain one GPU cell's canvas for the recovery driver's surface
+    /// re-attach, AC22 and review D3. wasm32 only, because web-sys is.
+    #[cfg(target_arch = "wasm32")]
+    fn retain_gpu_canvas(&mut self, viewport: u32, canvas: OffscreenCanvas) {
+        if let Ok(index) = usize::try_from(viewport)
+            && index < CAPACITY
+            && let Some(slot) = self.gpu_canvases.get_mut(index)
+        {
+            *slot = Some(canvas);
+        }
+    }
+
+    /// Each GPU cell's retained canvas as `(viewport, canvas)`, the
+    /// recovery driver's re-attach list, AC22 and review D3. wasm32 only,
+    /// because web-sys is.
+    #[cfg(target_arch = "wasm32")]
+    fn gpu_surfaces(&self) -> Vec<(u32, OffscreenCanvas)> {
+        self.gpu_canvases
+            .iter()
+            .zip(self.cells.iter())
+            .filter_map(|(canvas, cell)| {
+                let cell = cell.as_ref()?;
+                if cell.cpu.is_some() {
+                    return None;
+                }
+                let canvas = canvas.as_ref()?;
+                Some((cell.viewport, canvas.clone()))
+            })
+            .collect()
+    }
+
+    /// Resize one cell's surface. The tier C slot resizes its raster and
+    /// re-presents the held plane at the new device extent without a
+    /// re-reslice, AC24. A GPU cell reconfigures through the canvas table,
+    /// wasm32 only, and records the new box.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeRefusal::NoCell`] for an unbound viewport,
+    /// [`VolumeRefusal::Raster`] for a box the raster refuses.
+    pub(crate) fn resize_cell(
+        &mut self,
+        viewport: u32,
+        css_width: f64,
+        css_height: f64,
+        dpr: f64,
+    ) -> Result<(), VolumeRefusal> {
+        let index = self.cell_index(viewport)?;
+        let cell = self
+            .cells
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(VolumeRefusal::NoCell)?;
+        cell.css_width = css_width;
+        cell.css_height = css_height;
+        cell.dpr = dpr;
+        match cell.cpu.as_mut() {
+            Some(slot) => {
+                slot.raster
+                    .resize(css_width, css_height, dpr)
+                    .map_err(VolumeRefusal::Raster)?;
+            }
+            // No tier C slot: the GPU surface reconfigures through the
+            // canvas table, wasm32 only.
+            None => return Ok(()),
+        }
+        // D2: the worker's step publishes nothing. The publication still
+        // holds the attach extent, so a blit here would refuse
+        // `Raster(Length)` and strand the resize; the seam's Blit step
+        // presents the held plane after the rebuild and blits then.
+        Ok(())
+    }
+
+    /// The seam's tier C publish step, D2: re-present the held plane into
+    /// the slot's bytes at the raster's current extent and answer whether a
+    /// plane was drawn. The resize's worker step resizes the raster and
+    /// publishes nothing; this step runs after the publication rebuild, and
+    /// the blit takes the bytes after it.
+    pub(crate) fn present_held_plane(&mut self, viewport: u32) -> Result<bool, VolumeRefusal> {
+        let index = self.cell_index(viewport)?;
+        self.re_present(index)
+    }
+
+    /// Link one cell to a residency: the construct's own answer. The
+    /// cell's window initialises from the residency's initial window and
+    /// the previous volume's plane, facts and presentation go, so no stale
+    /// plane of the old source survives the replace.
+    fn link_cell(&mut self, viewport: u32, id: u64) {
+        let Ok(index) = usize::try_from(viewport) else {
+            return;
+        };
+        if index >= CAPACITY {
+            return;
+        }
+        let Some(cell) = self.cells.get_mut(index).and_then(Option::as_mut) else {
+            return;
+        };
+        if cell.residency == id {
+            return;
+        }
+        let initial = self
+            .residencies
+            .iter()
+            .find(|residency| residency.id == id)
+            .and_then(|residency| residency.initial_window);
+        cell.residency = id;
+        cell.window = initial;
+        cell.request = None;
+        cell.held = None;
+        cell.facts = None;
+        if let Some(slot) = cell.cpu.as_mut() {
+            slot.presentation = None;
+            slot.presentation_stale = false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            cell.needs_chain = true;
+        }
+    }
+
+    /// Request one plane: resolve, draw, and land the presented event. A
+    /// refusal lands a refused event carrying the refusal code and the
+    /// residency id, and the cell keeps its last drawn plane.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeRefusal`], named.
+    pub(crate) fn plane(
+        &mut self,
+        handle: u32,
+        viewport: u32,
+        mode: u32,
+        index: f64,
+        horizontal: f64,
+        vertical: f64,
+    ) -> Result<(), VolumeRefusal> {
+        match self.plane_draw(handle, viewport, mode, index, horizontal, vertical) {
+            Ok(()) => Ok(()),
+            Err((refusal, residency)) => {
+                self.push_refused(viewport, refusal.clone(), residency);
+                Err(refusal)
+            }
+        }
+    }
+
+    fn plane_draw(
+        &mut self,
+        handle: u32,
+        viewport: u32,
+        mode: u32,
+        index: f64,
+        horizontal: f64,
+        vertical: f64,
+    ) -> Result<(), (VolumeRefusal, u64)> {
+        let id = u64::from(handle);
+        if handle == 0 {
+            return Err((VolumeRefusal::UnknownResidency, 0));
+        }
+        let Some(position) = self
+            .residencies
+            .iter()
+            .position(|residency| residency.id == id)
+        else {
+            return Err((VolumeRefusal::UnknownResidency, 0));
+        };
+        let cell_index = self.cell_index(viewport).map_err(|refusal| (refusal, id))?;
+        {
+            let cell = self
+                .cells
+                .get(cell_index)
+                .and_then(Option::as_ref)
+                .ok_or((VolumeRefusal::NoCell, id))?;
+            if cell.residency != id {
+                return Err((VolumeRefusal::WrongResidency, id));
+            }
+            // Device loss refuses the draw by name before any draw runs,
+            // AC22, and the cell keeps its last plane. The check reads the
+            // canvas table's device state, wasm32 only.
+            #[cfg(target_arch = "wasm32")]
+            if cell.cpu.is_none() && glue::device_lost() {
+                return Err((VolumeRefusal::DeviceLost, id));
+            }
+        }
+        let base = self
+            .cells
+            .get(cell_index)
+            .and_then(Option::as_ref)
+            .map(|cell| cell.base)
+            .unwrap_or(PlaneName::Axial);
+        let request = parse_request(mode, index, horizontal, vertical).map_err(|r| (r, id))?;
+        // D6's ruling: the acquired plane's index is the page's staged
+        // stack position, and the volume's slices are in spatial order, so
+        // it is mapped through the residency's stack positions to the
+        // volume slice that holds the image, never sent as the stack
+        // position. The named patient planes take spatial indices
+        // directly and pass through unmapped.
+        let request = match request {
+            PlaneRequest::Named(PlaneName::Acquired, stack) => {
+                let out_of_range = || {
+                    (
+                        VolumeRefusal::Volume(VolumeError::PlaneOutOfRange { axis: 2, index }),
+                        id,
+                    )
+                };
+                let residency = self
+                    .residencies
+                    .get(position)
+                    .ok_or((VolumeRefusal::UnknownResidency, id))?;
+                let stack = usize::try_from(stack).map_err(|_| out_of_range())?;
+                let mapped = residency
+                    .stack_slice
+                    .get(stack)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                if mapped == u32::MAX {
+                    return Err(out_of_range());
+                }
+                PlaneRequest::Named(PlaneName::Acquired, mapped)
+            }
+            other => other,
+        };
+        let (geometry, image, background) = {
+            let volume = self
+                .residencies
+                .get(position)
+                .map(|residency| &residency.volume)
+                .ok_or((VolumeRefusal::UnknownResidency, id))?;
+            resolve_plane(volume, base, request).map_err(|r| (r, id))?
+        };
+        let applied_window = self
+            .cells
+            .get(cell_index)
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.window);
+        let facts = plane_facts(id, viewport, &geometry, &image, applied_window.as_ref());
+        // The stamp is the request's own page fields and rides as the
+        // identity `show_ortho` stores beside the texture, D1's pass 10
+        // ruling: it lives in `CellPlane` beside the image it names, so a
+        // re-show draws and reports the same plane.
+        let stamp = PlaneStamp::new(mode, index, horizontal, vertical);
+        let cell_plane = CellPlane {
+            geometry,
+            image,
+            background,
+            stamp,
+        };
+        let residency = self
+            .residencies
+            .get(position)
+            .ok_or((VolumeRefusal::UnknownResidency, id))?;
+        let modality = residency.modality.clone();
+        let photometric = residency.photometric;
+        let cell_window = self
+            .cells
+            .get(cell_index)
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.window);
+        let needs_chain = {
+            let cell = self.cells.get(cell_index).and_then(Option::as_ref);
+            #[cfg(target_arch = "wasm32")]
+            {
+                cell.map(|cell| cell.cpu.is_none() && cell.needs_chain)
+                    .unwrap_or(false)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let _ = cell;
+                false
+            }
+        };
+        // D2's lead ruling after slice D review pass 7, pass 9's own: the
+        // draw tick reports the plane the graph holds. The nonce marks this
+        // draw attempt, so the record answers only the draw whose tick ran.
+        self.draw_nonce = self.draw_nonce.wrapping_add(1);
+        let draw = self.draw_nonce;
+        let outcome = {
+            let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
+                return Err((VolumeRefusal::NoCell, id));
+            };
+            match cell.cpu.as_mut() {
+                Some(slot) => {
+                    let css_width = cell.css_width;
+                    let css_height = cell.css_height;
+                    let presented = present_cpu_slot(
+                        slot,
+                        css_width,
+                        css_height,
+                        cell_window.as_ref(),
+                        &modality,
+                        photometric,
+                        &cell_plane,
+                    );
+                    match presented {
+                        Ok(()) => {
+                            #[cfg(target_arch = "wasm32")]
+                            glue::blit(viewport, &slot.bytes).map_err(|r| (r, id))?;
+                            // The tier C slot presented its plane; the
+                            // tick rule is the GPU arm's, S1's ruling.
+                            Ok(true)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                None => {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        glue::show_plane(
+                            viewport,
+                            &cell_plane.image,
+                            cell_plane.background,
+                            &modality,
+                            photometric,
+                            cell_window.as_ref(),
+                            needs_chain,
+                            cell.css_width,
+                            cell.css_height,
+                            cell.dpr,
+                            draw,
+                            stamp,
+                        )
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let _ = (&modality, photometric, &cell_plane, needs_chain);
+                        let _ = (draw, stamp);
+                        unreachable!(
+                            "a cell without a tier C slot is bound only by the wasm32 glue"
+                        )
+                    }
+                }
+            }
+        };
+        match outcome {
+            Ok(drew) => {
+                let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
+                    return Err((VolumeRefusal::NoCell, id));
+                };
+                cell.request = Some(request);
+                if let PlaneRequest::Named(name, _) = request {
+                    cell.base = name;
+                }
+                cell.held = Some(cell_plane);
+                cell.facts = Some(facts);
+                #[cfg(target_arch = "wasm32")]
+                if cell.cpu.is_none() {
+                    cell.needs_chain = false;
+                }
+                // The presented event follows a drawn frame, S1's pass 8
+                // ruling: every drawn frame lands one, and a draw whose
+                // record does not answer reports itself as unmatched, the
+                // no-plane stamp, so a forgotten record is reported and the
+                // page's readout re-ask runs on it, not silent. The tier C
+                // arm answers true on its own successful present, and its
+                // event names the plane the slot presented, D2. The GPU
+                // arm's event names the plane the graph holds, D2's lead
+                // ruling after slice D review pass 9: the tick's record is
+                // the identity `show_ortho` stored beside the texture, read
+                // back through `held_plane`, so a skipped `show_ortho`
+                // reports the plane the graph still holds, never the
+                // request, and the row waiting for the committed angle's
+                // report never sees it. The caller passes the decision's
+                // inputs, never a report it could filter, S1's pass 10
+                // ruling, and the push is `report_drawn`'s alone.
+                if drew {
+                    let frame = if cell.cpu.is_some() {
+                        DrawnFrame::Slot(stamp)
+                    } else {
+                        DrawnFrame::Gpu(take_graph_drawn(draw))
+                    };
+                    self.report_drawn(viewport, id, Some(cell_index), frame);
+                }
+                Ok(())
+            }
+            Err(refusal) => Err((refusal, id)),
+        }
+    }
+
+    /// Set one cell's window without a re-reslice, the `window` message's
+    /// worker side. On tier C the slot's presentation is rebuilt and the
+    /// held plane re-presented; on tiers A and B the uniform updates
+    /// through `set_voi` and redraws on the next tick, the call never
+    /// changing the rescale pair, `graph.rs:2825-2834`.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeRefusal`], named.
+    pub(crate) fn window(
+        &mut self,
+        handle: u32,
+        viewport: u32,
+        centre: f64,
+        width: f64,
+        invert: u32,
+        function: u32,
+    ) -> Result<(), VolumeRefusal> {
+        match self.window_draw(handle, viewport, centre, width, invert, function) {
+            Ok(()) => Ok(()),
+            Err((refusal, residency)) => {
+                self.push_refused(viewport, refusal.clone(), residency);
+                Err(refusal)
+            }
+        }
+    }
+
+    fn window_draw(
+        &mut self,
+        handle: u32,
+        viewport: u32,
+        centre: f64,
+        width: f64,
+        invert: u32,
+        function: u32,
+    ) -> Result<(), (VolumeRefusal, u64)> {
+        let id = u64::from(handle);
+        if handle == 0 {
+            return Err((VolumeRefusal::UnknownResidency, 0));
+        }
+        let Some(position) = self
+            .residencies
+            .iter()
+            .position(|residency| residency.id == id)
+        else {
+            return Err((VolumeRefusal::UnknownResidency, 0));
+        };
+        let cell_index = self.cell_index(viewport).map_err(|refusal| (refusal, id))?;
+        {
+            let cell = self
+                .cells
+                .get(cell_index)
+                .and_then(Option::as_ref)
+                .ok_or((VolumeRefusal::NoCell, id))?;
+            if cell.residency != id {
+                return Err((VolumeRefusal::WrongResidency, id));
+            }
+        }
+        let window = parse_window(centre, width, invert, function).map_err(|r| (r, id))?;
+        let residency = self
+            .residencies
+            .get(position)
+            .ok_or((VolumeRefusal::UnknownResidency, id))?;
+        // The window is validated against the VOI domain before the cell's
+        // window moves, so a refused window keeps the last one beside the
+        // last plane, the refusal rule the presentation layer states.
+        chain_of(&residency.modality, residency.photometric, &window)
+            .map_err(|refusal| (refusal, id))?;
+        let modality = residency.modality.clone();
+        let photometric = residency.photometric;
+        // The window moves now, because the tier C re-present rebuilds the
+        // slot's presentation from it, and a refused present restores the
+        // previous one, review N4: a refused window never sits beside the
+        // old drawn bytes.
+        let previous = {
+            let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
+                return Err((VolumeRefusal::NoCell, id));
+            };
+            let previous = cell.window;
+            cell.window = Some(window);
+            if let Some(slot) = cell.cpu.as_mut() {
+                slot.presentation_stale = true;
+            }
+            (previous, cell.cpu.is_some())
+        };
+        let (previous, cpu) = previous;
+        if cpu {
+            // The tier C slot re-presents its held plane with the new
+            // presentation, no re-reslice. A cell with no plane yet only
+            // stores the window, so nothing is presented and no presented
+            // event lands.
+            let drew = match self.re_present(cell_index) {
+                Ok(drew) => drew,
+                Err(refusal) => {
+                    self.restore_cell_window(cell_index, previous);
+                    return Err((refusal, id));
+                }
+            };
+            if drew {
+                // The slot re-presented the held plane, and the event names
+                // the plane the cell's canvas last presented, D2's lead
+                // ruling after slice D review pass 7.
+                let drawn = self.cell_drawn(viewport);
+                self.push_presented(viewport, id, drawn);
+            }
+        } else {
+            #[cfg(target_arch = "wasm32")]
+            match glue::set_window(viewport, &modality, photometric, &window) {
+                Ok((drew, report)) => {
+                    // The uniform updated and the tick ran. The presented
+                    // event follows a tick that drew this viewport's frame,
+                    // S1's ruling, and the event names the plane the graph
+                    // holds, the identity its own tick read inside the
+                    // closure, D1's lead ruling after slice D review pass
+                    // 10, routed through the one push decision every drawn
+                    // frame shares, S1's pass 10 ruling.
+                    if drew {
+                        self.report_drawn(viewport, id, Some(cell_index), DrawnFrame::Gpu(report));
+                    }
+                }
+                Err(refusal) => {
+                    self.restore_cell_window(cell_index, previous);
+                    return Err((refusal, id));
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let _ = (&modality, photometric, &window);
+            }
+        }
+        Ok(())
+    }
+
+    /// Put one cell's window back after a refused present or tick, review
+    /// N4, and mark the tier C slot's presentation stale so its next
+    /// present rebuilds from the restored window.
+    fn restore_cell_window(&mut self, cell_index: usize, previous: Option<CellWindow>) {
+        if let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) {
+            cell.window = previous;
+            if let Some(slot) = cell.cpu.as_mut() {
+                slot.presentation_stale = true;
+            }
+        }
+    }
+
+    /// Re-present one cell's held plane into its tier C slot, the path a
+    /// window change and a resize share. No re-reslice: the held image is
+    /// drawn as it stands. Returns whether a plane was presented, so the
+    /// caller lands the presented event only on a real draw.
+    fn re_present(&mut self, cell_index: usize) -> Result<bool, VolumeRefusal> {
+        let (modality, photometric) = {
+            let residency_id = self
+                .cells
+                .get(cell_index)
+                .and_then(Option::as_ref)
+                .map(|cell| cell.residency)
+                .ok_or(VolumeRefusal::NoCell)?;
+            let residency = self
+                .residencies
+                .iter()
+                .find(|residency| residency.id == residency_id)
+                .ok_or(VolumeRefusal::UnknownResidency)?;
+            (residency.modality.clone(), residency.photometric)
+        };
+        let drew = {
+            let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
+                return Err(VolumeRefusal::NoCell);
+            };
+            let css_width = cell.css_width;
+            let css_height = cell.css_height;
+            #[cfg(target_arch = "wasm32")]
+            let viewport = cell.viewport;
+            let Cell {
+                cpu, held, window, ..
+            } = cell;
+            match (cpu.as_mut(), held.as_ref()) {
+                (Some(slot), Some(plane)) => {
+                    present_cpu_slot(
+                        slot,
+                        css_width,
+                        css_height,
+                        window.as_ref(),
+                        &modality,
+                        photometric,
+                        plane,
+                    )?;
+                    #[cfg(target_arch = "wasm32")]
+                    glue::blit(viewport, &slot.bytes)?;
+                    true
+                }
+                // No held plane yet: the window is stored and the next
+                // plane draws with it.
+                _ => false,
+            }
+        };
+        Ok(drew)
+    }
+
+    /// Probe one pixel of the cell's held plane: the modality value, the
+    /// series' `ModalityTransform` applied once, and the patient point
+    /// from the plane equation, AC8. The record is copied out, never a JS
+    /// object graph. A probe refusal answers in the probe's own 32-byte
+    /// refusal record, the code, the name and the residency id the request
+    /// named, and lands no ring event: the pointer's batched moves would
+    /// flood the ring the plan caps at 256 events.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeRefusal`], named.
+    pub(crate) fn probe(
+        &self,
+        handle: u32,
+        viewport: u32,
+        column: u32,
+        row: u32,
+    ) -> Result<Vec<u8>, VolumeRefusal> {
+        let id = u64::from(handle);
+        let residency = self
+            .residencies
+            .iter()
+            .find(|residency| residency.id == id)
+            .ok_or(VolumeRefusal::UnknownResidency)?;
+        let index = usize::try_from(viewport).map_err(|_| VolumeRefusal::NoCell)?;
+        let cell = self
+            .cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(VolumeRefusal::NoCell)?;
+        if cell.residency != id {
+            return Err(VolumeRefusal::WrongResidency);
+        }
+        let held = cell.held.as_ref().ok_or(VolumeRefusal::NoSample)?;
+        if column >= held.image.width || row >= held.image.height {
+            return Err(VolumeRefusal::NoSample);
+        }
+        let width = usize::try_from(held.image.width).unwrap_or(0);
+        let offset = usize::try_from(row)
+            .unwrap_or(0)
+            .saturating_mul(width)
+            .saturating_add(usize::try_from(column).unwrap_or(0));
+        let sample = match held.image.samples.get(offset) {
+            Some(PlaneSample::Present(value)) => *value,
+            Some(PlaneSample::Absent) | None => return Err(VolumeRefusal::NoSample),
+        };
+        let patient = held.geometry.pixel_world(column, row);
+        let record = ProbeRecord {
+            residency: id,
+            value: residency.modality.apply(ocelli_core::Stored(sample)).0,
+            patient: [patient.x, patient.y, patient.z],
+        };
+        Ok(record.encode())
+    }
+
+    /// One cell's plane facts, the reply the page's aspect path consumes.
+    pub(crate) fn facts(&self, viewport: u32) -> Option<PlaneFacts> {
+        let index = usize::try_from(viewport).ok()?;
+        self.cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.facts.clone())
+    }
+
+    /// One tier C cell's presented bytes, the wasm32 blit's source.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn cpu_bytes(&self, viewport: u32) -> Vec<u8> {
+        usize::try_from(viewport)
+            .ok()
+            .and_then(|index| self.cells.get(index))
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.cpu.as_ref())
+            .map(|slot| slot.bytes.clone())
+            .unwrap_or_default()
+    }
+
+    /// One cell's device extent, the recovery reconfigure's input and the
+    /// resize's. Host tests read it to pin the extent the canvas table's
+    /// reconfigure consumes.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn gpu_extent(&self, viewport: u32) -> Option<(u32, u32)> {
+        let index = usize::try_from(viewport).ok()?;
+        let cell = self.cells.get(index).and_then(Option::as_ref)?;
+        ocelli_render::device_extent(cell.css_width, cell.css_height, cell.dpr).ok()
+    }
+
+    /// One cell's held plane fitted to the CSS box given, D4: the resize's
+    /// camera input. `None` when the cell holds no drawn plane yet, so
+    /// there is no camera to move, or when the viewport names no cell.
+    /// The glue is its only caller, and the wasm32 target alone compiles
+    /// the glue, so the host build compiles no call.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn held_plane_camera(
+        &self,
+        viewport: u32,
+        css_width: f64,
+        css_height: f64,
+    ) -> Option<[f32; 16]> {
+        let index = usize::try_from(viewport).ok()?;
+        let cell = self.cells.get(index).and_then(Option::as_ref)?;
+        let image = &cell.held.as_ref()?.image;
+        Some(plane_camera(css_width, css_height, image))
+    }
+
+    /// The re-show list, AC22: one entry per cell the residency table
+    /// still holds that has a drawn plane, each with a bumped generation.
+    /// Computed from the residency table alone, so a cell whose residency
+    /// left the table is not named. The entry's stamp is the held plane's
+    /// own, D1's pass 10 ruling, so the re-show draws and reports the same
+    /// plane.
+    pub(crate) fn reshow_entries(&mut self) -> Vec<ReshowEntry> {
+        let live: Vec<u64> = self.residencies.iter().map(|r| r.id).collect();
+        let mut entries = Vec::new();
+        for index in 0..CAPACITY {
+            let Some(cell) = self.cells.get_mut(index).and_then(Option::as_mut) else {
+                continue;
+            };
+            let Some(request) = cell.request else {
+                continue;
+            };
+            if !live.contains(&cell.residency) {
+                continue;
+            }
+            // The request and the held plane move together: every draw sets
+            // both and every clear clears both, so the held plane's own
+            // stamp is the request's identity, D1's pass 10 ruling. The
+            // entry names it, never the last plane that presented.
+            let Some(plane) = cell.held.as_ref() else {
+                continue;
+            };
+            let stamp = plane.stamp;
+            cell.generation = cell.generation.wrapping_add(1);
+            entries.push(ReshowEntry {
+                viewport: cell.viewport,
+                residency: cell.residency,
+                request,
+                base: cell.base,
+                generation: cell.generation,
+                stamp,
+            });
+        }
+        entries
+    }
+
+    /// Re-show one entry's plane from the still-resident host volume, the
+    /// recovery driver's host half, AC22. The plane re-resolves from the
+    /// residency, the cell's held plane and facts refresh, and a tier C
+    /// cell re-presents through its slot. The GPU draw is the driver's own
+    /// half.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeRefusal`], named.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn reshow_draw(&mut self, entry: &ReshowEntry) -> Result<ReshowDraw, VolumeRefusal> {
+        let Some(position) = self
+            .residencies
+            .iter()
+            .position(|residency| residency.id == entry.residency)
+        else {
+            return Err(VolumeRefusal::UnknownResidency);
+        };
+        let index = self.cell_index(entry.viewport)?;
+        // The residency was found by `position` above, so the `get` always
+        // answers, but the workspace denies `indexing_slicing`, so the read
+        // goes through `get` and names the refusal it cannot reach.
+        let Some(residency) = self.residencies.get(position) else {
+            return Err(VolumeRefusal::UnknownResidency);
+        };
+        let (geometry, image, background) =
+            resolve_plane(&residency.volume, entry.base, entry.request)?;
+        let window = self
+            .cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|cell| cell.window)
+            .ok_or(VolumeRefusal::Window)?;
+        let chain = chain_of(&residency.modality, residency.photometric, &window)?;
+        let facts = plane_facts(
+            entry.residency,
+            entry.viewport,
+            &geometry,
+            &image,
+            Some(&window),
+        );
+        let cpu = self
+            .cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|cell| cell.cpu.is_some())
+            .unwrap_or(false);
+        {
+            let Some(cell) = self.cells.get_mut(index).and_then(Option::as_mut) else {
+                return Err(VolumeRefusal::NoCell);
+            };
+            cell.request = Some(entry.request);
+            cell.held = Some(CellPlane {
+                geometry,
+                image: image.clone(),
+                background,
+                // The re-show draws the entry's request, whose identity is
+                // the entry's own stamp, D1's pass 10 ruling: the held
+                // stamp names the image it rides beside.
+                stamp: entry.stamp,
+            });
+            cell.facts = Some(facts);
+        }
+        if cpu {
+            self.re_present(index)?;
+        }
+        let (css_width, css_height, dpr) = self
+            .cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|cell| (cell.css_width, cell.css_height, cell.dpr))
+            .unwrap_or((0.0, 0.0, 1.0));
+        Ok(ReshowDraw {
+            viewport: entry.viewport,
+            residency: entry.residency,
+            image,
+            background,
+            chain,
+            cpu,
+            css_width,
+            css_height,
+            dpr,
+            stamp: entry.stamp,
+        })
+    }
+
+    /// One drawn frame's report and its presented event, S1's lead ruling
+    /// after slice D review pass 9 and pass 10's own: the push decision is
+    /// this method's alone, built from the frame's inputs in the same
+    /// function that pushes, and it pushes on every drawn frame, matched or
+    /// not, so a draw whose record does not answer lands the no-plane event
+    /// and the page's readout re-ask runs on it, never silence. A matched
+    /// report also becomes the cell's drawn plane, what a refused request
+    /// keeps and a redraw reports. The cell index is the viewport's own,
+    /// and a cell the table no longer holds still lands its event.
+    fn report_drawn(
+        &mut self,
+        viewport: u32,
+        id: u64,
+        cell_index: Option<usize>,
+        frame: DrawnFrame,
+    ) {
+        let report = match frame {
+            DrawnFrame::Slot(request) => Some(request),
+            DrawnFrame::Gpu(answered) => answered,
+        };
+        if let Some(index) = cell_index
+            && let Some(cell) = self.cells.get_mut(index).and_then(Option::as_mut)
+            && let Some(reported) = report
+        {
+            cell.drawn = Some(reported);
+        }
+        self.push_presented(viewport, id, report);
+    }
+
+    /// A GPU redraw's report and its presented event, D1's lead ruling
+    /// after slice D review pass 10: the resize's tick reports the graph's
+    /// held identity through the same push decision every drawn frame
+    /// shares, S1's. The cell index is the viewport's own, and a cell the
+    /// table no longer holds still lands its event, what the redraw pushed
+    /// before it.
+    pub(crate) fn report_redraw(&mut self, viewport: u32, id: u64, frame: DrawnFrame) {
+        let cell_index = self.cell_index(viewport).ok();
+        self.report_drawn(viewport, id, cell_index, frame);
+    }
+
+    /// A presented event on the ring, with the residency id at payload
+    /// bytes 0..8 and the presented plane's page fields at 8..28, published
+    /// after a successful present or tick. D2's lead ruling after slice D
+    /// review pass 7: the draw tick reports the plane it drew, so the
+    /// event names the plane's mode, index and two oblique angles. A
+    /// present whose plane the worker cannot name, the window tick's
+    /// present before any plane drew, names none: the mode reads
+    /// [`NO_PLANE_MODE`], which no plane request carries, and the page's
+    /// transcription forwards no plane fields for it.
+    fn push_presented(&mut self, viewport: u32, id: u64, plane: Option<PlaneStamp>) {
+        let mut payload = [0_u8; 32];
+        if let Some(slot) = payload.get_mut(0..8) {
+            slot.copy_from_slice(&id.to_le_bytes());
+        }
+        let mode = plane.map_or(NO_PLANE_MODE, PlaneStamp::mode);
+        if let Some(slot) = payload.get_mut(8..12) {
+            slot.copy_from_slice(&mode.to_le_bytes());
+        }
+        if let Some(stamp) = plane {
+            let mut bytes = [0_u8; 16];
+            bytes[0..8].copy_from_slice(&stamp.index().to_le_bytes());
+            bytes[8..12].copy_from_slice(&stamp.horizontal().to_le_bytes());
+            bytes[12..16].copy_from_slice(&stamp.vertical().to_le_bytes());
+            if let Some(slot) = payload.get_mut(12..28) {
+                slot.copy_from_slice(&bytes);
+            }
+        }
+        self.ring.push_with_seq(|seq| RingEvent {
+            kind: ocelli_viewport::boundary::KIND_PRESENTED,
+            viewport,
+            seq,
+            payload,
+        });
+    }
+}
+
+/// Parse the plane request's mode and index, PS3.3 C.7.6.2.1-1: an index
+/// is an integral slice count, so a fractional, negative or non-finite
+/// index is not representable and refuses
+/// [`VolumeError::PlaneOutOfRange`]. The synthetic error names the
+/// acquired plane's axis; the code is what the page reads, and
+/// `named_plane` remains the range authority.
+fn parse_request(
+    mode: u32,
+    index: f64,
+    horizontal: f64,
+    vertical: f64,
+) -> Result<PlaneRequest, VolumeRefusal> {
+    let named = |name| match plane_index(index) {
+        Ok(index) => Ok(PlaneRequest::Named(name, index)),
+        Err(error) => Err(error),
+    };
+    match mode {
+        0 => named(PlaneName::Acquired),
+        1 => named(PlaneName::Axial),
+        2 => named(PlaneName::Sagittal),
+        3 => named(PlaneName::Coronal),
+        4 => Ok(PlaneRequest::Oblique {
+            horizontal,
+            vertical,
+        }),
+        _ => Err(VolumeRefusal::PlaneMode),
+    }
+}
+
+fn plane_index(index: f64) -> Result<u32, VolumeRefusal> {
+    let refused = || VolumeRefusal::Volume(VolumeError::PlaneOutOfRange { axis: 2, index });
+    if !index.is_finite() || index < 0.0 || index.fract() != 0.0 || index > f64::from(u32::MAX) {
+        return Err(refused());
+    }
+    // The index is checked finite, non-negative, integral and inside the
+    // u32 range above, so the conversion is exact.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the index is checked finite, non-negative, integral and inside the u32 range above, so the cast is exact"
+    )]
+    Ok(index as u32)
+}
+
+/// Resolve one plane from the resident volume: the named planes through
+/// `named_plane`, the user oblique through `oblique_plane` and
+/// `reslice_oblique`, with the background choice the worker makes,
+/// [`Background::Refuse`] for a named plane and [`Background::Mask`] for
+/// an oblique. The geometry is the plane equation's own, the one home of
+/// the probe's patient point.
+fn resolve_plane(
+    volume: &Volume,
+    base: PlaneName,
+    request: PlaneRequest,
+) -> Result<(ObliquePlane, OrthoImage, Background), VolumeRefusal> {
+    match request {
+        PlaneRequest::Named(name, index) => {
+            let plane = named_plane(volume, name, index).map_err(VolumeRefusal::Volume)?;
+            let geometry = ObliquePlane {
+                origin: plane.origin,
+                row: plane.row,
+                column: plane.column,
+                columns: plane.image.width,
+                rows: plane.image.height,
+                column_mm: plane.image.column_mm,
+                row_mm: plane.image.row_mm,
+            };
+            Ok((geometry, plane.image, Background::Refuse))
+        }
+        PlaneRequest::Oblique {
+            horizontal,
+            vertical,
+        } => {
+            let geometry =
+                oblique_plane(volume, base, horizontal, vertical).map_err(VolumeRefusal::Volume)?;
+            let image = volume
+                .reslice_oblique(geometry)
+                .map_err(VolumeRefusal::Volume)?;
+            Ok((geometry, image, Background::Mask))
+        }
+    }
+}
+
+/// The VOI LUT Function's wire code, 0 LINEAR, 1 LINEAR_EXACT, 2 SIGMOID,
+/// the inverse of `parse_window`'s match and the facts record's own byte,
+/// D9's applied window's function field.
+fn function_wire(function: VoiFunction) -> u32 {
+    match function {
+        VoiFunction::Linear => 0,
+        VoiFunction::LinearExact => 1,
+        VoiFunction::Sigmoid => 2,
+    }
+}
+
+/// The window the request named, PS3.3 C.11.2: a finite centre and width,
+/// the invert flag, and the VOI LUT Function, wire code 0 LINEAR,
+/// 1 LINEAR_EXACT, 2 SIGMOID, the three functions
+/// `function_label` spells.
+fn parse_window(
+    centre: f64,
+    width: f64,
+    invert: u32,
+    function: u32,
+) -> Result<CellWindow, VolumeRefusal> {
+    let function = match function {
+        0 => VoiFunction::Linear,
+        1 => VoiFunction::LinearExact,
+        2 => VoiFunction::Sigmoid,
+        _ => return Err(VolumeRefusal::Window),
+    };
+    let invert = match invert {
+        0 => false,
+        1 => true,
+        _ => return Err(VolumeRefusal::Window),
+    };
+    if !centre.is_finite() || !width.is_finite() {
+        return Err(VolumeRefusal::Window);
+    }
+    // The VOI domain's own width rule is the chain's to enforce; a width
+    // it refuses surfaces as the same named window refusal at chain build.
+    // The f32 narrowing is the domain the VOI transform and the uniform
+    // work in, the same precision the session's window path keeps.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the window centre and width are display parameters whose domain, the VOI transform and the graph uniform, is f32"
+    )]
+    let centre = centre as f32;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the window centre and width are display parameters whose domain, the VOI transform and the graph uniform, is f32"
+    )]
+    let width = width as f32;
+    Ok(CellWindow {
+        centre,
+        width,
+        invert,
+        function,
+    })
+}
+
+/// The presentation evidence the invert flag names, PS3.3 C.11.6: an
+/// explicit inverse shape, or the absent evidence the photometric
+/// interpretation resolves alone.
+fn evidence_of(invert: bool) -> PresentationLutEvidence {
+    if invert {
+        PresentationLutEvidence::Shape(PresentationLutShape::Inverse)
+    } else {
+        PresentationLutEvidence::Absent
+    }
+}
+
+/// The `LutChain` the worker builds: the series' `ModalityTransform` into
+/// stage 1, the requested window into stage 2, the photometric
+/// interpretation and the inversion into stage 3. The chain owns the
+/// transform on every tier and the host never applies it itself, PS3.3
+/// C.11.1, C.11.2 and C.11.6.
+fn chain_of(
+    modality: &ModalityTransform,
+    photometric: PhotometricInterpretation,
+    window: &CellWindow,
+) -> Result<LutChain, VolumeRefusal> {
+    let voi = VoiTransform::new(
+        None,
+        &[window.centre],
+        &[window.width],
+        0,
+        window.function,
+        0.0,
+        255.0,
+    )
+    .map_err(|_| VolumeRefusal::Window)?;
+    LutChain::new(
+        modality.clone(),
+        voi,
+        photometric,
+        evidence_of(window.invert),
+    )
+    .map_err(|_| VolumeRefusal::Window)
+}
+
+/// The GPU plane's fitted camera, the presentation rule the tier C slot
+/// runs applied to the GPU path's own camera uniform, D4: the plane draws
+/// at its own spacing, letterboxed into the cell's CSS box, never at its
+/// grid size in the surface's corner. `View::camera_matrix` is the
+/// column-major canvas-to-image matrix `set_view` uploads, so the GPU path
+/// and the CPU raster cannot disagree about the fit, and the page
+/// re-implements none of it.
+pub(crate) fn plane_camera(css_width: f64, css_height: f64, image: &OrthoImage) -> [f32; 16] {
+    let mut view = View::new();
+    view.set_spacing(image.column_mm, image.row_mm);
+    view.fit(css_width, css_height, image.width, image.height);
+    view.camera_matrix(image.width, image.height)
+}
+
+/// Present one plane into a tier C slot: rebuild the presentation when the
+/// window or the residency changed, fit the view to the cell's box at the
+/// plane's own spacing, and run `present_cpu_plane` at the plane's
+/// background choice. No re-reslice: the image is drawn as it stands.
+fn present_cpu_slot(
+    slot: &mut CpuSlot,
+    css_width: f64,
+    css_height: f64,
+    window: Option<&CellWindow>,
+    modality: &ModalityTransform,
+    photometric: PhotometricInterpretation,
+    plane: &CellPlane,
+) -> Result<(), VolumeRefusal> {
+    let Some(window) = window else {
+        return Err(VolumeRefusal::Window);
+    };
+    if slot.presentation.is_none() || slot.presentation_stale {
+        let chain = chain_of(modality, photometric, window)?;
+        slot.presentation = Some(Presentation::new(
+            chain,
+            photometric,
+            evidence_of(window.invert),
+            Colormap::Grey,
+        ));
+        slot.presentation_stale = false;
+    }
+    let presentation = slot.presentation.as_ref().ok_or(VolumeRefusal::Window)?;
+    let mut view = View::new();
+    view.set_spacing(plane.image.column_mm, plane.image.row_mm);
+    view.fit(css_width, css_height, plane.image.width, plane.image.height);
+    slot.raster.invalidate();
+    let quality = RasterQuality::Settled {
+        generation: slot.raster.generation(),
+    };
+    // The output is the raster's device extent, the target the gate
+    // checks, not the plane's own grid.
+    let device = slot.raster.device();
+    let expected = usize::try_from(device[0])
+        .unwrap_or(0)
+        .saturating_mul(usize::try_from(device[1]).unwrap_or(0))
+        .saturating_mul(4);
+    if slot.bytes.len() != expected {
+        slot.bytes.resize(expected, 0);
+    }
+    present_cpu_plane(
+        &mut slot.raster,
+        &view,
+        presentation,
+        &plane.image,
+        plane.background,
+        quality,
+        &mut slot.bytes,
+    )
+    .map_err(map_ortho)?;
+    Ok(())
+}
+
+/// The plane facts one successful plane leaves behind, the post-pass's
+/// own: width, height and the two millimetre steps from the `OrthoImage`
+/// itself, the absent count, and the edge letters from the plane's own
+/// display row and column cosines with the direction-to-letter rule and
+/// left, right, top, bottom order, PS3.3 C.7.6.2.1-1 and C.7.6.1.1.1. D9
+/// adds the window the plane was drawn under, the applied window the page
+/// holds as the cell's shown window.
+fn plane_facts(
+    residency: u64,
+    viewport: u32,
+    geometry: &ObliquePlane,
+    image: &OrthoImage,
+    window: Option<&CellWindow>,
+) -> PlaneFacts {
+    let absent = image
+        .samples
+        .iter()
+        .filter(|sample| matches!(sample, PlaneSample::Absent))
+        .count();
+    let right = direction_letter(geometry.row.x, geometry.row.y, geometry.row.z);
+    let bottom = direction_letter(geometry.column.x, geometry.column.y, geometry.column.z);
+    PlaneFacts {
+        residency,
+        viewport,
+        width: image.width,
+        height: image.height,
+        column_mm: image.column_mm,
+        row_mm: image.row_mm,
+        absent: u32::try_from(absent).unwrap_or(u32::MAX),
+        letters: [
+            opposite_letter(right),
+            right,
+            opposite_letter(bottom),
+            bottom,
+        ],
+        window: window.map(|applied| (applied.centre, applied.width, applied.function)),
+    }
+}
+
+/// The letter of one patient direction, PS3.3 C.7.6.1.1.1: +x toward the
+/// patient's left, +y toward the posterior, +z toward the head, the
+/// strongest component naming the axis and its sign the letter. The native
+/// preview's rule, re-derived here because the preview crate is
+/// native-only and cannot cross the boundary. The components arrive
+/// separately, so this file never names the volume crate's vector type.
+#[must_use]
+pub(crate) fn direction_letter(x: f64, y: f64, z: f64) -> &'static str {
+    let ax = x.abs();
+    let ay = y.abs();
+    let az = z.abs();
+    if ax >= ay && ax >= az {
+        if x.is_sign_negative() { "R" } else { "L" }
+    } else if ay >= az {
+        if y.is_sign_negative() { "A" } else { "P" }
+    } else if z.is_sign_negative() {
+        "F"
+    } else {
+        "H"
+    }
+}
+
+/// The opposite patient letter, the pairs C.7.6.1.1.1 names: L and R, A
+/// and P, H and F.
+#[must_use]
+pub(crate) fn opposite_letter(letter: &str) -> &'static str {
+    match letter {
+        "L" => "R",
+        "R" => "L",
+        "A" => "P",
+        "P" => "A",
+        "H" => "F",
+        _ => "H",
+    }
+}
+
+/// The ortho draw's refusal mapping, the plane draw's named codes, AC12
+/// and review D4: the oversize refusal is `ExtentUnavailable` alone, the
+/// upload error the oversize case is, and every other named ortho refusal
+/// keeps its own name and code, so the ring never carries a flattened
+/// graph-refused for a refusal the table names. Host-reachable because it
+/// is pure, so the AC12 worker-half test pins it beside the code table.
+pub(crate) fn map_ortho(error: OrthoError) -> VolumeRefusal {
+    match error {
+        OrthoError::SecondInterpolant => VolumeRefusal::SecondInterpolant,
+        OrthoError::PlaneIncomplete => VolumeRefusal::PlaneIncomplete,
+        OrthoError::Upload(error) => match error {
+            ocelli_render::UploadError::ExtentUnavailable => VolumeRefusal::OversizePlane,
+            other => VolumeRefusal::Graph(other.to_string()),
+        },
+        OrthoError::Raster(error) => VolumeRefusal::Raster(error),
+        OrthoError::TierCUnavailable => VolumeRefusal::TierCUnavailable,
+    }
+}
+
+/// The pure recovery decision over the device state, AC22. A live device
+/// needs nothing, a loss `caps::recovers_from` accepts rebuilds, and a
+/// deliberate destroy falls to [`RecoveryAction::Unavailable`].
+#[must_use]
+pub(crate) fn recovery_action(state: &DeviceState) -> RecoveryAction {
+    match state {
+        DeviceState::Live => RecoveryAction::Live,
+        DeviceState::Lost(loss) => {
+            if recovers_from(loss.reason) {
+                RecoveryAction::Rebuild
+            } else {
+                RecoveryAction::Unavailable
+            }
+        }
+    }
+}
+
+/// The file window pair of one parsed instance, PS3.3 C.11.2.1.2: the
+/// first Window Center and Window Width values when both parse. A missing
+/// or malformed element leaves `None` and the automatic window branch
+/// answers instead.
+fn window_pair_of(metadata: &MetadataSet) -> Option<(f32, f32)> {
+    let centre = first_decimal_of(metadata, Tag(0x0028, 0x1050))?;
+    let width = first_decimal_of(metadata, Tag(0x0028, 0x1051))?;
+    Some((centre, width))
+}
+
+/// The file's VOI LUT Function, PS3.3 C.11.2.1.3, one of the three tokens
+/// `function_label` spells. An absent or unrecognised element leaves
+/// `None` and the caller's LINEAR default holds, the function PS3.3
+/// C.11.2.1.2 names when VOI LUT Function is unspecified.
+fn voi_function_of(metadata: &MetadataSet) -> Option<VoiFunction> {
+    let text = metadata.get(Tag(0x0028, 0x1056))?.semantic_text()?;
+    let token = text.first()?.trim();
+    match token {
+        "LINEAR" => Some(VoiFunction::Linear),
+        "LINEAR_EXACT" => Some(VoiFunction::LinearExact),
+        "SIGMOID" => Some(VoiFunction::Sigmoid),
+        _ => None,
+    }
+}
+
+fn first_decimal_of(metadata: &MetadataSet, tag: Tag) -> Option<f32> {
+    let text = metadata.get(tag)?.semantic_text()?;
+    text.first()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+}
+
+impl ProbeRecord {
+    /// The fixed record's bytes: the residency id as a `u64` at 0..8, the
+    /// modality value as an `f32` at 8..12, and the patient point as three
+    /// `f64` at 12..36, little-endian throughout.
+    fn encode(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(36);
+        out.extend_from_slice(&self.residency.to_le_bytes());
+        out.extend_from_slice(&self.value.to_le_bytes());
+        for axis in self.patient {
+            out.extend_from_slice(&axis.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// The refused probe's fixed record, the lead ruling after slice C2b
+/// review pass 1: the handle the request named as a `u64` at 0..8, the
+/// refusal's code as a `u32` at 8..12, and the refusal's name as ASCII,
+/// NUL-padded to 20 bytes, at 12..32, little-endian throughout. The
+/// 36-byte value record and this 32-byte refusal record are told apart by
+/// length, so the page can tell an absent sample, where it shows no
+/// value, from a stale residency, where it discards the reply.
+struct ProbeRefusal {
+    residency: u64,
+    refusal: VolumeRefusal,
+}
+
+impl ProbeRefusal {
+    /// The refusal record's 32 bytes. The name field is 20 bytes; the
+    /// longest name the probe can answer is `unknown-residency`, 17
+    /// bytes, and the test pins each probe-reachable name inside it.
+    fn encode(self) -> Vec<u8> {
+        // `code` and `name` both take the refusal by value, so the
+        // callers that need both read them off one clone, the refusal's
+        // own `Clone`.
+        let code = self.refusal.clone().code();
+        let name = self.refusal.name();
+        debug_assert!(
+            name.len() <= 20,
+            "the probe's refusal names fit the 20-byte field"
+        );
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(&self.residency.to_le_bytes());
+        out.extend_from_slice(&code.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.resize(32, 0);
+        out
+    }
+}
+
+impl PlaneFacts {
+    /// The fixed record's bytes: the residency id as a `u64` at 0..8, the
+    /// viewport as a `u32` at 8..12, width and height as `u32` at 12..20,
+    /// the two millimetre steps as `f64` at 20..36, the absent count as a
+    /// `u32` at 36..40, the four letters as single ASCII bytes at 40..44 in
+    /// left, right, top, bottom order, and D9's applied window: the centre
+    /// as an `f32` at 44..48, the width as an `f32` at 48..52, the VOI LUT
+    /// Function wire code as a `u8` at 52, and three zero bytes at 53..56.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(56);
+        out.extend_from_slice(&self.residency.to_le_bytes());
+        out.extend_from_slice(&self.viewport.to_le_bytes());
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.column_mm.to_le_bytes());
+        out.extend_from_slice(&self.row_mm.to_le_bytes());
+        out.extend_from_slice(&self.absent.to_le_bytes());
+        for letter in self.letters {
+            let bytes = letter.as_bytes();
+            out.push(bytes.first().copied().unwrap_or(b'?'));
+        }
+        let (centre, width, function) = self
+            .window
+            .map(|(centre, width, function)| (centre, width, function_wire(function)))
+            .unwrap_or((0.0, 0.0, 0_u32));
+        out.extend_from_slice(&centre.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.push(u8::try_from(function).unwrap_or(0));
+        out.extend_from_slice(&[0_u8; 3]);
+        out
+    }
+}
+
+/// Advance a ticket or id counter, never through 0.
+const fn next_nonzero(value: u32) -> u32 {
+    if value == u32::MAX { 1 } else { value + 1 }
+}
+
+thread_local! {
+    static WORKER: RefCell<VolumeWorker> = RefCell::new(VolumeWorker::new());
+}
+
+fn with_worker<T>(body: impl FnOnce(&mut VolumeWorker) -> T) -> Option<T> {
+    WORKER.with(|slot| {
+        let Ok(mut worker) = slot.try_borrow_mut() else {
+            return None;
+        };
+        Some(body(&mut worker))
+    })
+}
+
+/// Parse one staged body exactly as its kind names: kind 0 a raw Part 10
+/// file, kind 1 a multipart WADO-RS instance body parsed through the
+/// bounded `DicomwebSource` seam with the staged boundary, one part.
+fn parse_body(body: &StagedBody) -> Result<ParsedDicom, VolumeRefusal> {
+    match body.kind {
+        0 => parse_part10(&body.bytes).map_err(|_| VolumeRefusal::Parse),
+        1 => {
+            let limits = SourceResponseLimits {
+                encoded_body_max: usize::try_from(VOLUME_RESIDENCY_BYTES).unwrap_or(usize::MAX),
+                decoded_max: usize::try_from(VOLUME_RESIDENCY_BYTES).unwrap_or(usize::MAX),
+                max_parts: 1,
+                max_rows: 0,
+            };
+            let kind = SourceResponseKind::WadoRsInstances {
+                boundary: body.boundary.clone(),
+            };
+            match DicomwebSource.consume_borrowed(&body.bytes, &kind, &limits) {
+                Ok(SourceBatch::Instances(mut instances)) => match instances.pop() {
+                    Some(parsed) if instances.is_empty() => Ok(parsed),
+                    _ => Err(VolumeRefusal::Parse),
+                },
+                _ => Err(VolumeRefusal::Parse),
+            }
+        }
+        // Stage refused every other kind, so no staged body carries one.
+        _ => Err(VolumeRefusal::Parse),
+    }
+}
+
+/// Refuse a multiframe source by name, PS3.3 C.7.6.6, before any
+/// attribute extraction. A present NumberOfFrames of 1 is a single frame.
+fn refuse_multiframe(metadata: &MetadataSet) -> Result<(), VolumeRefusal> {
+    let Some(element) = metadata.get(NUMBER_OF_FRAMES) else {
+        return Ok(());
+    };
+    let text = element.semantic_text().ok_or(VolumeRefusal::Attribute)?;
+    let frames = text
+        .first()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .ok_or(VolumeRefusal::Attribute)?;
+    if frames > 1 {
+        return Err(VolumeRefusal::Multiframe);
+    }
+    Ok(())
+}
+
+/// One unsigned 16-bit value out of the projected metadata.
+fn unsigned_value(metadata: &MetadataSet, tag: Tag) -> Result<u16, VolumeRefusal> {
+    match metadata.get(tag).map(|element| element.value()) {
+        Some(MetadataValue::Unsigned16(values)) => {
+            values.first().copied().ok_or(VolumeRefusal::Attribute)
+        }
+        _ => Err(VolumeRefusal::Attribute),
+    }
+}
+
+/// `N` decimal string values out of one DS element, PS3.5 6.2.
+///
+/// A missing element, a wrong value count or an unparseable value refuses
+/// with the attribute error a non-finite value produces in `frame_plane`,
+/// so missing and malformed geometry share one named refusal. The values
+/// come back as a fixed array, so no caller slices them apart.
+fn fixed_decimals<const N: usize>(
+    metadata: &MetadataSet,
+    tag: Tag,
+    malformed: ocelli_pixel::PixelError,
+) -> Result<[f64; N], VolumeRefusal> {
+    let refused = VolumeRefusal::Volume(VolumeError::FrameAttributes(malformed));
+    let Some(element) = metadata.get(tag) else {
+        return Err(refused);
+    };
+    let Some(text) = element.semantic_text() else {
+        return Err(refused);
+    };
+    if text.len() != N {
+        return Err(refused);
+    }
+    let mut values = [0.0_f64; N];
+    for (slot, piece) in values.iter_mut().zip(text) {
+        match piece.trim().parse::<f64>() {
+            Ok(value) => *slot = value,
+            Err(_) => return Err(refused),
+        }
+    }
+    Ok(values)
+}
+
+/// One optional decimal f32, or the default PS3.3 C.11.1 gives an absent
+/// rescale: slope 1, intercept 0, no transform.
+fn optional_rescale(metadata: &MetadataSet, tag: Tag, default: f32) -> Result<f32, VolumeRefusal> {
+    let Some(element) = metadata.get(tag) else {
+        return Ok(default);
+    };
+    let Some(text) = element.semantic_text() else {
+        return Err(VolumeRefusal::Attribute);
+    };
+    text.first()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .ok_or(VolumeRefusal::Attribute)
+}
+
+/// The Photometric Interpretation the layout needs, PS3.3 C.7.6.3.1.2.
+fn photometric_of(metadata: &MetadataSet) -> Result<PhotometricInterpretation, VolumeRefusal> {
+    let element = metadata
+        .get(Tag(0x0028, 0x0004))
+        .ok_or(VolumeRefusal::Attribute)?;
+    let parts = element.semantic_text().ok_or(VolumeRefusal::Attribute)?;
+    let code = parts
+        .into_iter()
+        .find(|part| !part.is_empty())
+        .ok_or(VolumeRefusal::Attribute)?;
+    match code {
+        "MONOCHROME1" => Ok(PhotometricInterpretation::Monochrome1),
+        "MONOCHROME2" => Ok(PhotometricInterpretation::Monochrome2),
+        "PALETTE COLOR" => Ok(PhotometricInterpretation::PaletteColor),
+        "RGB" => Ok(PhotometricInterpretation::Rgb),
+        "YBR_FULL" => Ok(PhotometricInterpretation::YbrFull),
+        "YBR_FULL_422" => Ok(PhotometricInterpretation::YbrFull422),
+        "YBR_PARTIAL_422" => Ok(PhotometricInterpretation::YbrPartial422),
+        "YBR_ICT" => Ok(PhotometricInterpretation::YbrIct),
+        "YBR_RCT" => Ok(PhotometricInterpretation::YbrRct),
+        _ => Err(VolumeRefusal::Attribute),
+    }
+}
+
+/// Extract one instance's header-only plane record from its projection.
+///
+/// The geometry, the modality transform attributes and the duplicate-index
+/// evidence all come from the parsed headers alone, and the attribute
+/// refusals are the named ones `frame_plane` produces: a missing or
+/// non-finite IPP, IOP or PixelSpacing, a zero spacing on a non-singleton
+/// dimension, and a missing Frame of Reference UID.
+fn plane_record(metadata: &MetadataSet) -> Result<PlaneRecord, VolumeRefusal> {
+    let rows = unsigned_value(metadata, Tag(0x0028, 0x0010))?;
+    let columns = unsigned_value(metadata, Tag(0x0028, 0x0011))?;
+    let samples = unsigned_value(metadata, Tag(0x0028, 0x0002))?;
+    let photometric = photometric_of(metadata)?;
+    let planar = if samples == 3 {
+        Some(match unsigned_value(metadata, Tag(0x0028, 0x0006))? {
+            0 => PlanarConfiguration::Interleaved,
+            1 => PlanarConfiguration::Planar,
+            _ => return Err(VolumeRefusal::Attribute),
+        })
+    } else {
+        None
+    };
+    let bits_allocated = unsigned_value(metadata, Tag(0x0028, 0x0100))?;
+    let bits_stored = unsigned_value(metadata, Tag(0x0028, 0x0101))?;
+    let high_bit = unsigned_value(metadata, Tag(0x0028, 0x0102))?;
+    let representation = match unsigned_value(metadata, Tag(0x0028, 0x0103))? {
+        0 => PixelRepresentation::Unsigned,
+        1 => PixelRepresentation::Signed,
+        _ => return Err(VolumeRefusal::Attribute),
+    };
+    let dimensions = ImageDimensions::new(u32::from(rows), u32::from(columns))
+        .map_err(|_| VolumeRefusal::Attribute)?;
+    let layout = SampleLayout::new(
+        u8::try_from(samples).map_err(|_| VolumeRefusal::Attribute)?,
+        photometric,
+        planar,
+    )
+    .map_err(|_| VolumeRefusal::Attribute)?;
+    let bits = StoredBits::new(
+        u8::try_from(bits_allocated).map_err(|_| VolumeRefusal::Attribute)?,
+        u8::try_from(bits_stored).map_err(|_| VolumeRefusal::Attribute)?,
+        u8::try_from(high_bit).map_err(|_| VolumeRefusal::Attribute)?,
+        representation,
+    )
+    .map_err(|_| VolumeRefusal::Attribute)?;
+    let description = StoredPixelDescription::new(dimensions, layout, bits);
+    // PS3.3 C.7.6.2.1-1: Image Position (Patient), then Image Orientation
+    // (Patient) as the row cosine triplet then the column cosine triplet,
+    // and PixelSpacing as Table C.7-10 words it, the spacing between
+    // adjacent rows, then the spacing between adjacent columns, the order
+    // `frame_plane` keeps.
+    let position = fixed_decimals::<3>(
+        metadata,
+        Tag(0x0020, 0x0032),
+        ocelli_pixel::PixelError::InvalidImagePosition,
+    )?;
+    let [row0, row1, row2, col0, col1, col2] = fixed_decimals::<6>(
+        metadata,
+        Tag(0x0020, 0x0037),
+        ocelli_pixel::PixelError::InvalidImageOrientation,
+    )?;
+    let spacing = fixed_decimals::<2>(
+        metadata,
+        Tag(0x0028, 0x0030),
+        ocelli_pixel::PixelError::InvalidPixelSpacing,
+    )?;
+    let frame_of_reference = metadata
+        .get(Tag(0x0020, 0x0052))
+        .and_then(|element| element.semantic_text())
+        .and_then(|values| values.first().map(|value| (*value).to_string()))
+        .unwrap_or_default();
+    let modality_lut = if metadata.get(MODALITY_LUT_SEQUENCE).is_some() {
+        ModalityLutKind::Sequence
+    } else {
+        ModalityLutKind::Rescale
+    };
+    let rescale_slope = optional_rescale(metadata, Tag(0x0028, 0x1053), 1.0)?;
+    let rescale_intercept = optional_rescale(metadata, Tag(0x0028, 0x1052), 0.0)?;
+    let plane = frame_plane(
+        position,
+        [row0, row1, row2],
+        [col0, col1, col2],
+        spacing,
+        u32::from(rows),
+        u32::from(columns),
+        &frame_of_reference,
+        &description,
+    )
+    .map_err(VolumeRefusal::Volume)?;
+    Ok(PlaneRecord {
+        frame_of_reference: FrameOfReferenceUid(frame_of_reference.clone()),
+        plane,
+        description,
+        rescale_slope,
+        rescale_intercept,
+        modality_lut,
+    })
+}
+
+/// Map the shared codec helpers' refusals onto this route's vocabulary.
+fn map_codec_support(error: decode_support::SharedCodecError) -> VolumeRefusal {
+    match error {
+        decode_support::SharedCodecError::Attribute => VolumeRefusal::Attribute,
+        decode_support::SharedCodecError::Decode | decode_support::SharedCodecError::TooLarge => {
+            VolumeRefusal::Decode
+        }
+    }
+}
+
+/// One codec frame description out of the stored pixel description the
+/// headers produced and the Pixel Data VR the parse kept, PS3.5 8.2.
+fn frame_desc(
+    description: &StoredPixelDescription,
+    pixel_vr: VR,
+) -> Result<FrameDesc, VolumeRefusal> {
+    let pixel_data_vr = match pixel_vr {
+        VR::OB => PixelDataVr::Ob,
+        VR::OW => PixelDataVr::Ow,
+        _ => return Err(VolumeRefusal::Attribute),
+    };
+    let representation = match description.bits.pixel_representation() {
+        PixelRepresentation::Unsigned => ocelli_codec::PixelRepresentation::Unsigned,
+        PixelRepresentation::Signed => ocelli_codec::PixelRepresentation::Signed,
+    };
+    FrameDesc::new(FrameDescInput {
+        rows: u16::try_from(description.dimensions.rows()).map_err(|_| VolumeRefusal::Attribute)?,
+        columns: u16::try_from(description.dimensions.columns())
+            .map_err(|_| VolumeRefusal::Attribute)?,
+        samples_per_pixel: u16::from(description.layout.samples_per_pixel()),
+        bits_allocated: u16::from(description.bits.bits_allocated()),
+        bits_stored: u16::from(description.bits.bits_stored()),
+        high_bit: u16::from(description.bits.high_bit()),
+        pixel_representation: representation,
+        photometric_interpretation: decode_support::photometric_name(
+            description.layout.photometric_interpretation(),
+        )
+        .to_owned(),
+        pixel_data_vr,
+    })
+    .map_err(|_| VolumeRefusal::Attribute)
+}
+
+/// Decode one slice's frame into canonical little-endian containers
+/// through the one codec edge the remote route also uses.
+///
+/// Every registry and native decoder emits canonical LE containers, so the
+/// unpack reader always reads little-endian, the rule `remote.rs` states.
+/// A native slice re-serializes the parsed value into the syntax's own
+/// word order through `decode_support::cache_native_words` and reads it
+/// through the registry's `RawDecoder`, which resolves an 8-bit OW pair's
+/// ordering, so Explicit VR Big Endian behaves as the remote route does.
+/// An encapsulated slice decodes its one frame through `Registry::decode`
+/// with the frame description the headers describe.
+fn decode_slice_frame(
+    parsed: &ParsedDicom,
+    description: &StoredPixelDescription,
+    registry: Option<&Registry>,
+) -> Result<Vec<u8>, VolumeRefusal> {
+    let element = parsed
+        .object()
+        .get(decode_support::PIXEL_DATA)
+        .ok_or(VolumeRefusal::Attribute)?;
+    let desc = frame_desc(description, element.vr())?;
+    match parsed.transfer_syntax().dispatch_path() {
+        DispatchPath::Encapsulated => {
+            let registry = registry.ok_or(VolumeRefusal::Decode)?;
+            let uid = parsed.transfer_syntax().uid();
+            let encoded = decode_support::cache_encoded_frames(parsed, 1)
+                .map_err(map_codec_support)?
+                .ok_or(VolumeRefusal::Decode)?;
+            let range = encoded.ranges.first().ok_or(VolumeRefusal::Decode)?;
+            let encoded = encoded
+                .bytes
+                .get(range.clone())
+                .ok_or(VolumeRefusal::Decode)?;
+            let mut frame = vec![0_u8; desc.output_len()];
+            registry
+                .decode(uid, encoded, &desc, &mut frame)
+                .map_err(|_| VolumeRefusal::Decode)?;
+            Ok(frame)
+        }
+        path => {
+            let decoder = decode_support::native_decoder(path).map_err(map_codec_support)?;
+            let native = decode_support::cache_native_words(
+                parsed,
+                decode_support::byte_order_for(path),
+                usize::try_from(VOLUME_RESIDENCY_BYTES).unwrap_or(usize::MAX),
+            )
+            .map_err(map_codec_support)?;
+            let index = decoder
+                .index_native_value(&native, 1, &desc)
+                .map_err(|_| VolumeRefusal::Decode)?;
+            let mut frame = vec![0_u8; desc.output_len()];
+            index
+                .decode_frame(0, &mut frame)
+                .map_err(|_| VolumeRefusal::Decode)?;
+            Ok(frame)
+        }
+    }
+}
+
+/// Convert one slice's stored samples into the volume's voxel bytes.
+///
+/// The unpack reader masked every stored sample to Bits Stored and
+/// sign-extended it, PS3.3 C.7.6.3, so each value is inside its kind's
+/// range: an 8-bit unsigned description masks to 0..=255, a 16-bit one to
+/// 0..=65535 or -32768..=32767. `std` has no `f32` to integer conversion
+/// that refuses an out-of-range value, and that masked derivation is what
+/// justifies the casts below, in `narrow`'s pattern. The float kind is
+/// unreachable, because `assemble_planes` refuses any description whose
+/// kind `VoxelKind` cannot name before this runs.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the unpack reader masked each stored sample to Bits Stored and sign-extended it, so the value is inside its kind's range and the cast is exact"
+)]
+fn voxel_bytes(kind: VoxelKind, stored: &[Stored]) -> Result<Vec<u8>, VolumeRefusal> {
+    let mut out = Vec::new();
+    match kind {
+        VoxelKind::U8 => {
+            out.try_reserve(stored.len())
+                .map_err(|_| VolumeRefusal::Decode)?;
+            for sample in stored {
+                out.push(sample.0 as u8);
+            }
+        }
+        VoxelKind::I16 => {
+            out.try_reserve(stored.len() * 2)
+                .map_err(|_| VolumeRefusal::Decode)?;
+            for sample in stored {
+                out.extend_from_slice(&(sample.0 as i16).to_le_bytes());
+            }
+        }
+        VoxelKind::U16 => {
+            out.try_reserve(stored.len() * 2)
+                .map_err(|_| VolumeRefusal::Decode)?;
+            for sample in stored {
+                out.extend_from_slice(&(sample.0 as u16).to_le_bytes());
+            }
+        }
+        VoxelKind::F32 => return Err(VolumeRefusal::Decode),
+    }
+    Ok(out)
+}
+
+/// Reserve `len` bytes in linear memory and return the write address.
+/// `0` means refused and no slot was created.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_alloc))]
+#[must_use]
+pub fn volume_alloc(len: u32) -> u32 {
+    with_worker(|worker| worker.alloc(len)).unwrap_or(0)
+}
+
+/// Lifetime ticket for the outstanding allocation. `0` when there is none.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_bulk_ticket))]
+#[must_use]
+pub fn volume_bulk_ticket() -> u32 {
+    with_worker(|worker| worker.bulk_ticket()).unwrap_or(0)
+}
+
+/// Drop the outstanding slot when `ticket` is current. A foreign ticket
+/// returns 0 and leaves the slot.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_release_bulk))]
+#[must_use]
+pub fn volume_release_bulk(ticket: u32) -> u32 {
+    let released = with_worker(|worker| worker.release_bulk(ticket)).unwrap_or(false);
+    u32::from(released)
+}
+
+/// Stage the outstanding bytes as one instance of one series key.
+///
+/// `kind` is 0 for raw local file bytes and 1 for a multipart WADO-RS
+/// instance body, whose boundary is `boundary`. `stack` is the slice's
+/// position in the page's stack order, Instance Number, then file name,
+/// then frame, S3's lead ruling after slice C2b review pass 2: the volume
+/// route's automatic window samples the positions the stack route's own
+/// rule names over this order, so the two routes pool the same slices. The
+/// page half of computing the position is slice D's. Returns 1 on success
+/// and 0 on a refusal, which leaves the slot in place.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_stage))]
+#[must_use]
+pub fn volume_stage(
+    ticket: u32,
+    len: u32,
+    series: u32,
+    instance: u32,
+    stack: u32,
+    kind: u32,
+    boundary: &str,
+) -> u32 {
+    let staged =
+        with_worker(|worker| worker.stage(ticket, len, series, instance, stack, kind, boundary))
+            .unwrap_or(false);
+    u32::from(staged)
+}
+
+/// Construct the staged set of one series key and add the calling
+/// viewport's hold on the residency.
+///
+/// Returns the residency handle, or 0 on a refusal, which lands a refused
+/// event on the ring and leaves the resident state untouched: the victims
+/// are chosen before anything is removed, so the refused event is the only
+/// event a refusal lands.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_construct))]
+#[must_use]
+pub fn volume_construct(series: u32, viewport: u32) -> u32 {
+    with_worker(|worker| worker.construct_or_refuse(series, viewport)).unwrap_or(0)
+}
+
+/// Release one viewport's hold on one series' residency. Returns 1 when a
+/// hold was released, 0 when there was nothing to release.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_release))]
+#[must_use]
+pub fn volume_release(series: u32, viewport: u32) -> u32 {
+    let released = with_worker(|worker| worker.release(series, viewport)).unwrap_or(false);
+    u32::from(released)
+}
+
+/// One residency's extents as columns, rows and slices, D8's reply the
+/// construct status carries: a named plane's still index runs over that
+/// plane's own axis, the 2026-11-24 ruling on `named_plane`, and the page
+/// learns each axis's extent from the construct reply. An unknown handle
+/// answers no extents.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_extents))]
+#[must_use]
+pub fn volume_extents(handle: u32) -> Vec<u32> {
+    with_worker(|worker| worker.extents(handle)).unwrap_or_default()
+}
+
+/// One series' residency handle, S2's reply the conformed contract's
+/// plane, window and probe messages resolve: those messages carry
+/// `series`, and the worker names the volume they ask for from it. An
+/// unknown series answers 0.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_residency))]
+#[must_use]
+pub fn volume_residency(series: u32) -> u32 {
+    with_worker(|worker| worker.residency_of_series(series)).unwrap_or(0)
+}
+
+/// The code of the refusal the most recent construct, plane or window call
+/// answered, 0 after a call that drew, S3: the ring drains once per
+/// animation frame, never after each message, so a refusal reply names
+/// itself from this record instead of reading a refused ring event.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_refusal_code))]
+#[must_use]
+pub fn volume_refusal_code() -> u32 {
+    with_worker(|worker| worker.refusal_code()).unwrap_or(0)
+}
+
+/// Header plus pending events, already copied out of the ring. There is no
+/// `ring_ptr`. A pointer would be a view over linear memory.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_drain_events))]
+#[must_use]
+pub fn volume_drain_events() -> Vec<u8> {
+    let capacity = usize::try_from(RING_CAPACITY).unwrap_or(0);
+    let mut out =
+        vec![0_u8; EVENT_HEADER_BYTES.saturating_add(capacity.saturating_mul(EVENT_STRIDE))];
+    let copied = with_worker(|worker| worker.drain_events(&mut out)).unwrap_or(0);
+    out.truncate(copied);
+    out
+}
+
+/// Copy test bytes into the outstanding allocation. Wasm writes the same
+/// bytes through the address `volume_alloc` returned, which a native test
+/// has no view of, so the native tests copy through this seam instead.
+#[cfg(test)]
+fn volume_write_bulk(ticket: u32, bytes: &[u8]) -> bool {
+    with_worker(|worker| worker.write_bulk(ticket, bytes)).unwrap_or(false)
+}
+
+/// Request one plane of the residency `handle` for one cell: mode 0
+/// acquired, 1 axial, 2 sagittal, 3 coronal, 4 oblique, the still index or
+/// the two oblique angles in degrees as `f64`. Returns 1 on a drawn plane
+/// and 0 on a refusal, which lands a refused event carrying the refusal
+/// code and the residency id, and keeps the cell's last drawn plane. The
+/// facts reply rides `volume_facts`.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_plane))]
+#[must_use]
+pub fn volume_plane(
+    handle: u32,
+    viewport: u32,
+    mode: u32,
+    index: f64,
+    horizontal: f64,
+    vertical: f64,
+) -> u32 {
+    let drawn = with_worker(|worker| {
+        let outcome = worker.plane(handle, viewport, mode, index, horizontal, vertical);
+        let ok = outcome.is_ok();
+        worker.record_refusal(outcome.err());
+        ok
+    })
+    .unwrap_or(false);
+    u32::from(drawn)
+}
+
+/// Set one cell's window without a re-reslice: the numeric centre, width,
+/// invert flag and VOI LUT Function, wire code 0 LINEAR, 1 LINEAR_EXACT,
+/// 2 SIGMOID. On tiers A and B the uniform updates through `set_voi` and
+/// redraws on the next tick; on tier C the slot's presentation rebuilds
+/// and the held plane re-presents. Returns 1 on an updated window and 0 on
+/// a refusal, which keeps the last drawn plane.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_window))]
+#[must_use]
+pub fn volume_window(
+    handle: u32,
+    viewport: u32,
+    centre: f64,
+    width: f64,
+    invert: u32,
+    function: u32,
+) -> u32 {
+    let updated = with_worker(|worker| {
+        let outcome = worker.window(handle, viewport, centre, width, invert, function);
+        let ok = outcome.is_ok();
+        worker.record_refusal(outcome.err());
+        ok
+    })
+    .unwrap_or(false);
+    u32::from(updated)
+}
+
+/// Probe one pixel of the cell's held plane, AC8: the modality value, the
+/// series' `ModalityTransform` applied once, and the patient point of the
+/// plane pixel from the plane equation, PS3.3 C.7.6.2.1-1 and C.11.1. The
+/// reply is the fixed 36-byte record; a refused probe answers the fixed
+/// 32-byte refusal record carrying the refusal's code, its name and the
+/// residency id the request named, the lead ruling after slice C2b review
+/// pass 1, and is empty only when the worker itself is unreachable. One
+/// value and one patient point, never a pixel buffer.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_probe))]
+#[must_use]
+pub fn volume_probe(handle: u32, viewport: u32, column: u32, row: u32) -> Vec<u8> {
+    match with_worker(|worker| worker.probe(handle, viewport, column, row)) {
+        Some(Ok(record)) => record,
+        Some(Err(refusal)) => ProbeRefusal {
+            residency: u64::from(handle),
+            refusal,
+        }
+        .encode(),
+        None => Vec::new(),
+    }
+}
+
+/// One cell's last plane's facts, the post-pass's own spacing from the
+/// plane and the edge letters from its own cosines, PS3.3 C.7.6.2.1-1 and
+/// C.7.6.1.1.1. The fixed 44-byte record, empty when the cell holds no
+/// plane.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_facts))]
+#[must_use]
+pub fn volume_facts(viewport: u32) -> Vec<u8> {
+    with_worker(|worker| worker.facts(viewport).map(|facts| facts.encode()))
+        .unwrap_or(None)
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// The canvas table's graph-side volume row, host-compiled so the native tests
+// drive the exact functions the wasm32 canvas paths call. The surface half of
+// these paths stays in the canvas module, because the browser type is named
+// there and nowhere else.
+// ---------------------------------------------------------------------------
+
+/// The volume row's pass: one stack pass with the neutral VOI, the pass
+/// `show_plane`'s chain overwrites when the first draw needs it, and the
+/// route the canvas table registered rows with before the stored ruling.
+fn volume_row_pass() -> Pass {
+    Pass::Stack(StackPass {
+        voi: VoiParams {
+            center: 0.0,
+            width: 1.0,
+            slope: 1.0,
+            intercept: 0.0,
+            ymin: 0.0,
+            ymax: 255.0,
+            fn_kind: 0,
+            invert: 0,
+        },
+        blend: BlendMode::Composite,
+    })
+}
+
+/// The placeholder target view a volume row registers and rebinds with: one
+/// 1 by 1 render-attachment texture in the graph's colour format, the
+/// stand-in for the surface texture the row draws into until its first
+/// frame, and the view `bind_surface_configured` and the re-show replace.
+fn placeholder_target(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::TextureView {
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ocelli canvas placeholder"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    target.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// Register one canvas-table row at `extent`, the attach path's
+/// registration, D1's ruling after slice C2b review pass 2: the row
+/// registers as a stored texture, so `show_ortho`'s upload finds a stored
+/// extent and the volume plane draws, and the recovery's `rebind_stored`
+/// finds the row it recreates.
+///
+/// # Errors
+///
+/// The registration refusal's own text, the same error the graph's
+/// registration answers.
+pub(crate) fn register_volume_row(
+    graph: &mut RenderGraph,
+    context: &GpuContext,
+    adapter: &ResolvedAdapter,
+    extent: (u32, u32),
+) -> Result<ViewportId, String> {
+    let target = placeholder_target(context.device(), graph.color_format());
+    graph
+        .register_stored(
+            context,
+            adapter,
+            target,
+            extent.0,
+            extent.1,
+            volume_row_pass(),
+            StoredRoute::PreApplied,
+        )
+        .map_err(|error| error.to_string())
+}
+
+/// Recreate one stored row's GPU slot after `install_recovered`, the
+/// recovery re-attach's graph half, D1's ruling: the rebind goes through
+/// `rebind_stored`, because `rebind` refuses
+/// [`ocelli_render::GraphError::StoredNeedsRebind`] for every viewport that
+/// owns a stored texture, which is the first GPU cell that ever drew, the
+/// case recovery exists for. `rebind_stored` leaves the caller to upload
+/// again, and `reshow_gpu`'s `show_ortho` is that upload.
+///
+/// # Errors
+///
+/// The rebind refusal's own text, the same error the graph's rebind
+/// answers.
+pub(crate) fn rebind_volume_row(
+    graph: &mut RenderGraph,
+    context: &GpuContext,
+    adapter: &ResolvedAdapter,
+    id: ViewportId,
+) -> Result<(), String> {
+    let target = placeholder_target(context.device(), graph.color_format());
+    graph
+        .rebind_stored(context, adapter, id, target)
+        .map_err(|error| error.to_string())
+}
+
+/// Whether one tick's outcome drew this viewport's frame, S1's ruling after
+/// slice C2b review pass 2: a presented event is pushed only when the tick
+/// reports a drawn frame. `Submitted` alone is not enough, because a dirty
+/// surface viewport whose surface yields no texture keeps its dirt while
+/// other viewports submit, so the decision also reads the viewport's own
+/// dirt: a drawn frame cleared it. A lost device, an undrawn tick and an
+/// unavailable pass all answer false.
+pub(crate) fn tick_presented(graph: &RenderGraph, id: ViewportId, outcome: FrameOutcome) -> bool {
+    if !matches!(outcome, FrameOutcome::Submitted { .. }) {
+        return false;
+    }
+    // A drawn frame cleared this viewport's dirt. A dirty surface viewport
+    // whose surface yielded no texture keeps its dirt while other viewports
+    // submit, so `Submitted` alone does not name this viewport's frame.
+    graph.dirty(id).is_ok_and(|dirty| !dirty.any())
+}
+
+/// The tier C resize's publication decision, D3's ruling after slice C2b
+/// review pass 2: the canvas bitmap resize clears the 2d bitmap, so a
+/// publication still holding the attach extent's image data refuses the
+/// blit with `Raster(Length)` and leaves the canvas cleared. The
+/// publication rebuilds its image data at the new extent before the blit,
+/// and only then: a resize that keeps the extent, an idempotent repeat,
+/// rebuilds nothing.
+///
+/// The answer is the extent to rebuild at, or `None` to keep the
+/// publication as it is.
+pub(crate) fn publication_rebuild_extent(
+    recorded: Option<[u32; 2]>,
+    extent: [u32; 2],
+) -> Option<[u32; 2]> {
+    if recorded == Some(extent) {
+        return None;
+    }
+    Some(extent)
+}
+
+// ---------------------------------------------------------------------------
+// The wasm32-only canvas edge: the OffscreenCanvas binds, the GPU plane
+// draw through the canvas table's graph, and the recovery driver. Everything
+// above this line is host-compiled and native-testable; nothing below
+// compiles on the host, and the real-device path is open evidence, AC11,
+// AC12 and AC22.
+// ---------------------------------------------------------------------------
+#[cfg(target_arch = "wasm32")]
+mod glue {
+    use super::{
+        CAPACITY, CellWindow, DrawnFrame, ModalityTransform, PhotometricInterpretation, PlaneStamp,
+        RecoveryAction, RecoveryStep, TierCResizeStep, VolumeRefusal, chain_of, recovery_action,
+        recovery_steps, resize_scale_refusal, resize_surface_refusal, tier_c_extent_refusal,
+        tier_c_resize_steps, with_worker,
+    };
+    use js_sys::Uint8ClampedArray;
+    use ocelli_render::{Background, DeviceState, FrameOutcome};
+    use ocelli_volume::OrthoImage;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::wasm_bindgen;
+    use web_sys::{ImageData, OffscreenCanvas, OffscreenCanvasRenderingContext2d};
+
+    /// One worker call with the String error the async exports answer in,
+    /// the named refusal's own word.
+    fn worker_result<T>(
+        body: impl FnOnce(&mut super::VolumeWorker) -> Result<T, VolumeRefusal>,
+    ) -> Result<T, String> {
+        match with_worker(body) {
+            Some(Ok(value)) => Ok(value),
+            Some(Err(error)) => Err(error.name().to_owned()),
+            None => Err("the volume worker is busy".to_owned()),
+        }
+    }
+
+    fn refusal_string(error: VolumeRefusal) -> String {
+        error.name().to_owned()
+    }
+
+    /// One tier C cell's retained publication: the 2d context, the image
+    /// and its clamped pixels, the blit target the presented bytes copy
+    /// into. One per cell, never one shared slot, AC13.
+    struct Publication {
+        context: OffscreenCanvasRenderingContext2d,
+        image: ImageData,
+        pixels: Uint8ClampedArray,
+        extent: [u32; 2],
+    }
+
+    thread_local! {
+        static PUBLICATIONS: std::cell::RefCell<Vec<Option<Publication>>> =
+            std::cell::RefCell::new((0..CAPACITY).map(|_| None).collect());
+    }
+
+    /// Resolve the tier once at startup and bind the cell's canvas: tier C
+    /// holds the canvas in the worker's own publication table and binds a
+    /// CPU slot, tiers A and B attach through the canvas table and bind a
+    /// GPU cell, whose canvas the worker retains for the recovery driver's
+    /// re-attach, AC22. Returns 1 for a GPU surface and 0 for tier C, so
+    /// the message layer knows which path the cell draws on.
+    ///
+    /// # Errors
+    ///
+    /// A named [`VolumeRefusal`] for a refused bind: the bind's own guards
+    /// name themselves, and every canvas-table rejection answers
+    /// `device-open`, review pass 3 D2.
+    #[wasm_bindgen(js_name = attachVolumeCanvas)]
+    pub async fn attach_volume_canvas(
+        viewport: u32,
+        canvas: OffscreenCanvas,
+        css_width: f64,
+        css_height: f64,
+        dpr: f64,
+    ) -> Result<u32, String> {
+        let tier = crate::canvas::resolved_tier().await;
+        if tier == "C" {
+            let extent = ocelli_render::device_extent(css_width, css_height, dpr)
+                .map_err(|error| error.to_string())?;
+            canvas.set_width(extent.0);
+            canvas.set_height(extent.1);
+            bind_cpu(viewport, css_width, css_height, dpr)?;
+            retain(viewport, &canvas, [extent.0, extent.1])?;
+            Ok(0)
+        } else {
+            // Review N3: the bind's own guards run before any canvas-table
+            // change, so a refused bind, the ninth cell or a double bind,
+            // replaces no surface.
+            worker_result(|worker| worker.ensure_gpu_bindable(viewport))?;
+            crate::canvas::attach_offscreen_canvas(
+                viewport,
+                canvas.clone(),
+                css_width,
+                css_height,
+                dpr,
+            )
+            .await
+            // D2, review pass 3: the canvas table's own rejection text, the
+            // browser's consumed-adapter error among it, is never echoed.
+            // Every canvas-table rejection answers `device-open`, the fixed
+            // name and nonzero code the worker's transcription shares,
+            // because the bind's own guards above have already named every
+            // refusal the vocabulary names.
+            .map_err(|_| VolumeRefusal::DeviceOpen.name().to_owned())?;
+            bind_gpu(viewport, css_width, css_height, dpr)?;
+            // The canvas is retained for the recovery driver's re-attach,
+            // AC22 and review D3, because `attach_offscreen_canvas`
+            // consumed its own reference.
+            with_worker(|worker| worker.retain_gpu_canvas(viewport, canvas));
+            Ok(1)
+        }
+    }
+
+    /// Resize one cell's canvas: the tier C publication re-presents at the
+    /// new device extent through the worker's own resize, tiers A and B
+    /// resize the bitmap through the same four numbers, reconfigure the
+    /// canvas table's surface and redraw the held plane on the tick, AC24
+    /// and review D2. Returns 1 for a GPU surface and 0 for tier C.
+    ///
+    /// # Errors
+    ///
+    /// A named [`VolumeRefusal`] for a refused resize. The canvas table's
+    /// own rejection text is never echoed, D1's review pass 4 ruling, and
+    /// each resize refusal names its own cause, S1's review pass 5 ruling:
+    /// the canvas-table rejection answers `oversize-surface`, a refused
+    /// device scale `device-scale` on tiers A and B, the tier C extent
+    /// step `tier-c-extent`, each with its own nonzero code, distinct from
+    /// the bind's `device-open`.
+    #[wasm_bindgen(js_name = resizeVolumeCanvas)]
+    pub async fn resize_volume_canvas(
+        viewport: u32,
+        canvas: OffscreenCanvas,
+        css_width: f64,
+        css_height: f64,
+        dpr: f64,
+    ) -> Result<u32, String> {
+        let tier = crate::canvas::resolved_tier().await;
+        if tier == "C" {
+            // S1, review pass 5: the tier C resize's extent step names its
+            // own failure, not the bind's device-open the worker guard
+            // answered for the free text this map_err used to produce.
+            let extent = ocelli_render::device_extent(css_width, css_height, dpr)
+                .map_err(tier_c_extent_refusal)?;
+            // N2, the lead ruling after slice C2b review pass 3: the
+            // branch runs exactly the seam's steps in the seam's order, so
+            // the canvas bitmap clears only after the worker's resize
+            // check passes, and a moved extent rebuilds the publication
+            // before the blit, D3's ruling. The publication extent is read
+            // before the steps, which the worker's resize does not move.
+            let recorded = publication_extent(viewport);
+            for step in tier_c_resize_steps(recorded, [extent.0, extent.1]) {
+                match step {
+                    TierCResizeStep::WorkerResize => {
+                        worker_result(|worker| {
+                            worker.resize_cell(viewport, css_width, css_height, dpr)
+                        })?;
+                    }
+                    TierCResizeStep::ResizeBitmap => {
+                        canvas.set_width(extent.0);
+                        canvas.set_height(extent.1);
+                    }
+                    TierCResizeStep::Rebuild(rebuild) => {
+                        retain(viewport, &canvas, rebuild)?;
+                    }
+                    TierCResizeStep::Blit => {
+                        // D2: the publish step presents the held plane into
+                        // the worker's bytes at the rebuilt publication's
+                        // extent, and only a presented plane blits. The
+                        // presented event follows a publish that drew.
+                        let drew = worker_result(|worker| worker.present_held_plane(viewport))?;
+                        if drew {
+                            let bytes = with_worker(|worker| Some(worker.cpu_bytes(viewport)))
+                                .unwrap_or(None)
+                                .unwrap_or_default();
+                            blit(viewport, &bytes).map_err(refusal_string)?;
+                            let id = with_worker(|worker| worker.cell_residency(viewport))
+                                .unwrap_or(None)
+                                .unwrap_or(0);
+                            if id != 0 {
+                                // The slot presented the held plane, and the
+                                // event names the plane the cell's canvas
+                                // last presented, D2's lead ruling after
+                                // slice D review pass 7.
+                                let drawn = with_worker(|worker| worker.cell_drawn(viewport))
+                                    .unwrap_or(None);
+                                with_worker(|worker| worker.push_presented(viewport, id, drawn));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        } else {
+            // AC24's tiers A and B row, review D2: the bitmap resizes, the
+            // canvas table's surface reconfigures at the new extent, and
+            // the tick redraws the held plane in it. Review N3: the
+            // worker's own resize runs first, so a worker refusal, `NoCell`
+            // among them, reconfigures no surface. The presented event
+            // follows the tick, S1's ruling: only a tick that drew this
+            // viewport's frame presents, and a lost device refuses by
+            // name.
+            // S1, review pass 5: a device scale the resize cannot carry
+            // names its own cause before anything is touched, so a zero or
+            // negative ratio does not borrow the bind's device-open, and
+            // neither the worker's cell nor the canvas table's bitmap is
+            // moved by a resize that cannot carry its input.
+            ocelli_render::device_extent(css_width, css_height, dpr)
+                .map_err(resize_scale_refusal)?;
+            worker_result(|worker| worker.resize_cell(viewport, css_width, css_height, dpr))?;
+            // D1, review pass 4, and S1, review pass 6: the canvas table's
+            // own rejection text, the surface reconfigure's wgpu text among
+            // it, is never echoed. Each cause names itself through the
+            // typed rejection the export shares, and only the surface
+            // extent's ExtentUnavailable answers `oversize-surface`, its
+            // own fixed name and nonzero code the worker's transcription
+            // shares, distinct from the bind's device-open one message
+            // earlier.
+            crate::canvas::resize_offscreen_canvas_checked(
+                viewport, &canvas, css_width, css_height, dpr,
+            )
+            .map_err(resize_surface_refusal)?;
+            // D4: the refit runs before the tick, so the held plane redraws
+            // fitted to the cell's new box, not stretched by the old
+            // camera. A cell with no held plane yet has no camera to move.
+            let camera =
+                with_worker(|worker| worker.held_plane_camera(viewport, css_width, css_height))
+                    .unwrap_or(None);
+            let (drew, report) =
+                crate::canvas::with_volume_graph(viewport, |graph, ctx, _adapter, id| {
+                    if let Some(camera) = camera {
+                        graph
+                            .set_view(ctx, id, camera, dpr)
+                            .map_err(graph_refusal)?;
+                    }
+                    let outcome = graph.tick(ctx);
+                    if outcome == FrameOutcome::DeviceLost {
+                        return Err(VolumeRefusal::DeviceLost);
+                    }
+                    let drew = super::tick_presented(graph, id, outcome);
+                    let report = if drew {
+                        // The tick redrew the plane the graph holds, so the
+                        // report reads the graph's held identity, never the
+                        // cell's last presented copy, D1's lead ruling
+                        // after slice D review pass 10.
+                        graph.held_plane(id)
+                    } else {
+                        None
+                    };
+                    Ok((drew, report))
+                })
+                .map_err(refusal_string)?;
+            let id = with_worker(|worker| worker.cell_residency(viewport))
+                .unwrap_or(None)
+                .unwrap_or(0);
+            if id != 0 && drew {
+                // The resize's tick redrew the plane the graph holds, and
+                // the event names that plane, the graph's own held identity,
+                // routed through the one push decision every drawn frame
+                // shares, S1's pass 10 ruling.
+                with_worker(|worker| worker.report_redraw(viewport, id, DrawnFrame::Gpu(report)));
+            }
+            Ok(1)
+        }
+    }
+
+    /// The recovery driver, AC22: read the device state, decide, and on a
+    /// rebuild run the driver plan's steps, review D3: the recovered
+    /// resources install, each GPU cell's surface re-attaches from the
+    /// canvas the worker retained, then the re-show list's planes draw
+    /// from the still-resident host volume. Returns 0 for a live device,
+    /// 1 after a rebuild, and refuses by name for a deliberate destroy.
+    ///
+    /// # Errors
+    ///
+    /// The rebuild's, an install or re-attach's, or a re-show's own error
+    /// text.
+    #[wasm_bindgen(js_name = volumeRecover)]
+    pub async fn volume_recover() -> Result<u32, String> {
+        let state = crate::canvas::volume_device_state();
+        match recovery_action(&state) {
+            RecoveryAction::Live => Ok(0),
+            RecoveryAction::Unavailable => Err(
+                "the device loss is a deliberate destroy, which this worker \
+                 does not rebuild from, see caps::recovers_from"
+                    .to_owned(),
+            ),
+            RecoveryAction::Rebuild => {
+                let recovered = crate::canvas::volume_recover_device().await?;
+                let entries = with_worker(|worker| Some(worker.reshow_entries()))
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                let surfaces = with_worker(|worker| Some(worker.gpu_surfaces()))
+                    .unwrap_or(None)
+                    .unwrap_or_default();
+                for step in recovery_steps(
+                    entries,
+                    surfaces.iter().map(|(viewport, _)| *viewport).collect(),
+                ) {
+                    match step {
+                        RecoveryStep::Install => {
+                            crate::canvas::volume_install_recovered(&recovered)?;
+                        }
+                        RecoveryStep::Reattach(viewport) => {
+                            let canvas = surfaces
+                                .iter()
+                                .find(|(cell_viewport, _)| *cell_viewport == viewport)
+                                .map(|(_, canvas)| canvas)
+                                .ok_or_else(|| {
+                                    "the re-attach names no retained canvas".to_owned()
+                                })?;
+                            let extent = with_worker(|worker| worker.gpu_extent(viewport))
+                                .unwrap_or(None)
+                                .unwrap_or((0, 0));
+                            crate::canvas::volume_rebind_surface(viewport, canvas, extent)?;
+                        }
+                        RecoveryStep::Reshow(entry) => {
+                            let draw = with_worker(|worker| worker.reshow_draw(&entry));
+                            match draw {
+                                Some(Ok(draw)) => {
+                                    // S1's ruling: the presented event
+                                    // follows a tick that drew this
+                                    // viewport's frame. A tier C re-show's
+                                    // blit drew, and its event names the
+                                    // held plane's own stamp, the plane
+                                    // the slot presented, D1's pass 10
+                                    // ruling. A GPU re-show's tick answers,
+                                    // and its report is the graph's own
+                                    // held identity read inside the tick's
+                                    // closure.
+                                    let (drew, report) = if draw.cpu {
+                                        let bytes = with_worker(|worker| {
+                                            Some(worker.cpu_bytes(draw.viewport))
+                                        })
+                                        .unwrap_or(None)
+                                        .unwrap_or_default();
+                                        blit(draw.viewport, &bytes).map_err(refusal_string)?;
+                                        (true, Some(draw.stamp))
+                                    } else {
+                                        reshow_gpu(&draw).await.map_err(refusal_string)?
+                                    };
+                                    if drew {
+                                        // The re-show redrew the cell's own
+                                        // held plane, and the event names
+                                        // that plane, routed through the
+                                        // one push decision every drawn
+                                        // frame shares, S1's pass 10
+                                        // ruling.
+                                        with_worker(|worker| {
+                                            let frame = if draw.cpu {
+                                                DrawnFrame::Slot(draw.stamp)
+                                            } else {
+                                                DrawnFrame::Gpu(report)
+                                            };
+                                            worker.report_redraw(
+                                                draw.viewport,
+                                                draw.residency,
+                                                frame,
+                                            );
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    return Err(
+                                        "a re-show entry refused, the cell keeps its last plane"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(1)
+            }
+        }
+    }
+
+    /// Whether the device behind the canvas table is lost. The plane draw
+    /// refuses by name before any draw when it is, AC22.
+    pub(crate) fn device_lost() -> bool {
+        crate::canvas::volume_device_state() != DeviceState::Live
+    }
+
+    fn bind_cpu(viewport: u32, css_width: f64, css_height: f64, dpr: f64) -> Result<(), String> {
+        worker_result(|worker| worker.bind_cpu_cell(viewport, css_width, css_height, dpr))
+    }
+
+    fn bind_gpu(viewport: u32, css_width: f64, css_height: f64, dpr: f64) -> Result<(), String> {
+        worker_result(|worker| worker.bind_gpu_cell(viewport, css_width, css_height, dpr))
+    }
+
+    /// Copy the presented bytes into one cell's retained image and blit.
+    /// There is no pixel getter and no readback.
+    pub(crate) fn blit(viewport: u32, bytes: &[u8]) -> Result<(), VolumeRefusal> {
+        let index = usize::try_from(viewport).unwrap_or(CAPACITY);
+        PUBLICATIONS.with(|table| {
+            let Ok(mut table) = table.try_borrow_mut() else {
+                return Err(VolumeRefusal::Raster(
+                    ocelli_render::RasterError::Unavailable,
+                ));
+            };
+            let Some(publication) = table.get_mut(index).and_then(|slot| slot.as_ref()) else {
+                return Err(VolumeRefusal::Raster(
+                    ocelli_render::RasterError::Unavailable,
+                ));
+            };
+            if publication.pixels.length() as usize != bytes.len() {
+                return Err(VolumeRefusal::Raster(ocelli_render::RasterError::Length));
+            }
+            publication.pixels.copy_from(bytes);
+            // The `web_sys_unstable_apis` cfg resolves `put_image_data` to
+            // the integer form; the render build compiles the float form.
+            #[cfg(not(web_sys_unstable_apis))]
+            let blitted = publication
+                .context
+                .put_image_data(&publication.image, 0.0, 0.0)
+                .map_err(|_| VolumeRefusal::Raster(ocelli_render::RasterError::Unavailable));
+            #[cfg(web_sys_unstable_apis)]
+            let blitted = publication
+                .context
+                .put_image_data(&publication.image, 0, 0)
+                .map_err(|_| VolumeRefusal::Raster(ocelli_render::RasterError::Unavailable));
+            blitted
+        })
+    }
+
+    /// One publication's recorded extent, the tier C resize's rebuild
+    /// guard, D3: the publication rebuilds its image data only when the
+    /// resize moved the extent it was sized at.
+    fn publication_extent(viewport: u32) -> Option<[u32; 2]> {
+        let index = usize::try_from(viewport).ok()?;
+        PUBLICATIONS.with(|table| {
+            let Ok(table) = table.try_borrow() else {
+                return None;
+            };
+            table
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(|publication| publication.extent)
+        })
+    }
+
+    fn retain(viewport: u32, canvas: &OffscreenCanvas, extent: [u32; 2]) -> Result<(), String> {
+        if extent[0] == 0 || extent[1] == 0 {
+            return Err("the volume canvas extent is zero".to_owned());
+        }
+        let context_value = canvas
+            .get_context("2d")
+            .map_err(js_error)?
+            .ok_or_else(|| "the volume canvas has no 2d context".to_owned())?;
+        let context: OffscreenCanvasRenderingContext2d =
+            context_value.dyn_into().map_err(|_| {
+                "the volume canvas context is not an OffscreenCanvas 2d context".to_owned()
+            })?;
+        let image = ImageData::new_with_sw(extent[0], extent[1]).map_err(js_error)?;
+        let value = js_sys::Reflect::get(image.as_ref(), &wasm_bindgen::JsValue::from_str("data"))
+            .map_err(js_error)?;
+        let pixels = value
+            .dyn_into::<Uint8ClampedArray>()
+            .map_err(|_| "the volume image data is not a clamped array".to_owned())?;
+        PUBLICATIONS.with(|table| {
+            let Ok(mut table) = table.try_borrow_mut() else {
+                return Err("the volume publication table is busy".to_owned());
+            };
+            let Some(slot) = usize::try_from(viewport)
+                .ok()
+                .filter(|index| *index < CAPACITY)
+                .and_then(|index| table.get_mut(index))
+            else {
+                return Err("the viewport index is outside the table".to_owned());
+            };
+            *slot = Some(Publication {
+                context,
+                image,
+                pixels,
+                extent,
+            });
+            Ok(())
+        })
+    }
+
+    fn js_error(value: wasm_bindgen::JsValue) -> String {
+        value
+            .as_string()
+            .unwrap_or_else(|| "an unnamed JavaScript error".to_owned())
+    }
+
+    /// The tiers A and B plane draw: `set_voi` with the series' chain
+    /// before the first `show_ortho` of a viewport and of the first one
+    /// after a series replace, the plane's fitted camera, D4, then
+    /// `show_ortho`, then one tick. The answer says whether the tick drew
+    /// this viewport's frame, S1's ruling, the caller's presented event
+    /// follows it, and a lost device refuses by name. Each named ortho
+    /// refusal keeps its own code on the ring, review D4. The cell's CSS
+    /// box and ratio ride as flat numbers beside the image, D4's fit
+    /// input, which is why the argument count passes the lint's default.
+    /// The draw attempt's nonce and the plane's page fields ride with it,
+    /// D2's lead ruling after slice D review pass 7, pass 9's own: the
+    /// plane's identity goes into `show_ortho` and the graph stores it with
+    /// the texture it uploads, and after the tick the record reads the
+    /// graph's `held_plane` accessor, so the report names what the graph
+    /// holds and never the request. A skipped `show_ortho` with the tick
+    /// kept leaves the previous upload's identity standing, and the row
+    /// waiting for the committed angle's report never sees it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn show_plane(
+        viewport: u32,
+        image: &OrthoImage,
+        background: Background,
+        modality: &ModalityTransform,
+        photometric: PhotometricInterpretation,
+        window: Option<&CellWindow>,
+        needs_chain: bool,
+        css_width: f64,
+        css_height: f64,
+        dpr: f64,
+        draw: u64,
+        plane: PlaneStamp,
+    ) -> Result<bool, VolumeRefusal> {
+        let window = window.ok_or(VolumeRefusal::Window)?;
+        let chain = chain_of(modality, photometric, window)?;
+        crate::canvas::with_volume_graph(viewport, |graph, ctx, adapter, id| {
+            if needs_chain {
+                graph.set_voi(ctx, id, &chain).map_err(graph_refusal)?;
+            }
+            // D4: the plane draws fitted to the cell from its first draw,
+            // the tier C slot's own fit rule, not at its grid size in the
+            // surface's corner. The entry's facts-aspect resize re-fits
+            // through the same `plane_camera`, so this call and the
+            // resize's refit stand together, and the tier row's pixel
+            // assertions watch the fitted draw they both produce.
+            graph
+                .set_view(
+                    ctx,
+                    id,
+                    super::plane_camera(css_width, css_height, image),
+                    dpr,
+                )
+                .map_err(graph_refusal)?;
+            graph
+                .show_ortho(ctx, adapter, id, image, background, Some(plane))
+                .map_err(super::map_ortho)?;
+            let outcome = graph.tick(ctx);
+            if outcome == FrameOutcome::DeviceLost {
+                return Err(VolumeRefusal::DeviceLost);
+            }
+            let presented = super::tick_presented(graph, id, outcome);
+            if presented {
+                // The tick drew this viewport's frame, so the draw reports
+                // the plane the graph holds, D2's lead ruling after slice D
+                // review pass 9: the record is the identity `show_ortho`
+                // stored beside the texture it uploaded, read back through
+                // `held_plane`, never the request. A skipped `show_ortho`
+                // with the tick kept leaves the previous upload's identity
+                // standing, and the committed angle's report never comes.
+                if let Some(stamp) = graph.held_plane(id) {
+                    super::record_graph_drawn(draw, stamp);
+                }
+            }
+            Ok(presented)
+        })
+    }
+
+    /// The tiers A and B window change: the uniform updates through
+    /// `set_voi` and redraws on the next tick, no re-reslice and no
+    /// rescale-pair change, `graph.rs:2825-2834`. A window change during a
+    /// device loss refuses `DeviceLost` by name before any draw, review
+    /// D4, so the cell keeps its last window and its last plane and never
+    /// meets the dead device. The answer says whether the tick drew this
+    /// viewport's frame, S1's ruling, and the report the event names is the
+    /// graph's own held identity read inside the tick's closure, D1's lead
+    /// ruling after slice D review pass 10, `None` when the tick drew
+    /// nothing or the graph names no plane.
+    pub(crate) fn set_window(
+        viewport: u32,
+        modality: &ModalityTransform,
+        photometric: PhotometricInterpretation,
+        window: &CellWindow,
+    ) -> Result<(bool, Option<PlaneStamp>), VolumeRefusal> {
+        let chain = chain_of(modality, photometric, window)?;
+        if device_lost() {
+            return Err(VolumeRefusal::DeviceLost);
+        }
+        crate::canvas::with_volume_graph(viewport, |graph, ctx, _adapter, id| {
+            graph.set_voi(ctx, id, &chain).map_err(graph_refusal)?;
+            let outcome = graph.tick(ctx);
+            if outcome == FrameOutcome::DeviceLost {
+                return Err(VolumeRefusal::DeviceLost);
+            }
+            let drew = super::tick_presented(graph, id, outcome);
+            let report = if drew {
+                // The tick redrew the plane the graph holds, so the report
+                // reads the graph's held identity, never the cell's last
+                // presented copy, D1's pass 10 ruling.
+                graph.held_plane(id)
+            } else {
+                None
+            };
+            Ok((drew, report))
+        })
+    }
+
+    /// The recovery driver's GPU half: reconfigure the cell's surface on
+    /// the rebuilt device at the cell's extent, re-show the plane through
+    /// `show_ortho`, and tick. The upload rides under the held plane's own
+    /// stamp, the identity the entry carries beside the image it names,
+    /// D1's lead ruling after slice D review pass 10, and the report the
+    /// driver's event names is the graph's own held identity read inside
+    /// the tick's closure, never the caller's stamp. The graph's recovered
+    /// resources are
+    /// installed and the surface re-attached before this runs, the driver
+    /// plan's order, review D3. The answer says whether the tick drew this
+    /// viewport's frame, S1's ruling, the driver's presented event follows
+    /// it. Open evidence on a real device, AC22.
+    async fn reshow_gpu(
+        draw: &super::ReshowDraw,
+    ) -> Result<(bool, Option<PlaneStamp>), VolumeRefusal> {
+        let extent = with_worker(|worker| worker.gpu_extent(draw.viewport))
+            .unwrap_or(None)
+            .unwrap_or((0, 0));
+        crate::canvas::with_volume_graph(draw.viewport, |graph, ctx, adapter, id| {
+            graph
+                .reconfigure_surface(ctx, adapter, id, extent)
+                .map_err(graph_refusal)?;
+            graph.set_voi(ctx, id, &draw.chain).map_err(graph_refusal)?;
+            // D4: the re-shown plane draws fitted to the cell, the same
+            // camera the live draw ran.
+            graph
+                .set_view(
+                    ctx,
+                    id,
+                    super::plane_camera(draw.css_width, draw.css_height, &draw.image),
+                    draw.dpr,
+                )
+                .map_err(graph_refusal)?;
+            graph
+                .show_ortho(
+                    ctx,
+                    adapter,
+                    id,
+                    &draw.image,
+                    draw.background,
+                    Some(draw.stamp),
+                )
+                .map_err(super::map_ortho)?;
+            let outcome = graph.tick(ctx);
+            if outcome == FrameOutcome::DeviceLost {
+                return Err(VolumeRefusal::DeviceLost);
+            }
+            let drew = super::tick_presented(graph, id, outcome);
+            let report = if drew {
+                // The tick redrew the plane the graph holds, so the report
+                // reads the graph's held identity, never the entry's stamp,
+                // D1's pass 10 ruling: a reshow draws and reports the same
+                // plane.
+                graph.held_plane(id)
+            } else {
+                None
+            };
+            Ok((drew, report))
+        })
+    }
+
+    /// One render-graph error as the graph refusal it is, the name and
+    /// code the status reply and the ring carry, review D4's own arm.
+    fn graph_refusal<E: core::fmt::Display>(error: E) -> VolumeRefusal {
+        VolumeRefusal::Graph(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocelli_render::DeviceLoss;
+
+    /// D4's fit rule, hand-computed. The browser fixture's coronal plane is
+    /// 48 columns at 1 mm and 20 rows at 5 mm, PS3.3 C.7.6.2.1-1 for the
+    /// plane elements and the 5 mm slice step the IPP line carries. In a
+    /// 272 by 709 css cell the fit scale is min(272 / 48, 709 / 100) = 272
+    /// / 48, so the plane spans the full width and is letterboxed top and
+    /// bottom. The camera maps a canvas css pixel to an image coordinate:
+    /// the x coefficient is 48 / 272 and the constant is 24 - 136 * 48 /
+    /// 272 = 0, so image x 0 and 48 land on canvas x 0 and 272. The y
+    /// coefficient is 1 / (272 / 48 * 5) and the constant 10 - 354.5 times
+    /// it, so image y 20 lands on canvas y 637.83, the letterbox's bottom
+    /// edge, and image y 0 on 71.17, its top edge: the plane is 566.67
+    /// tall in the 709 cell, so each margin is 709/2 - 566.67/2 = 71.17
+    /// and the bottom edge sits at 709 - 71.17 = 637.83.
+    #[test]
+    fn the_gpu_plane_camera_fits_the_plane_to_the_cell() {
+        let image = OrthoImage {
+            width: 48,
+            height: 20,
+            column_mm: 1.0,
+            row_mm: 5.0,
+            samples: Vec::new(),
+        };
+        let camera = plane_camera(272.0, 709.0, &image);
+        let a = f64::from(camera[0]);
+        let e = f64::from(camera[5]);
+        let c = f64::from(camera[12]);
+        let f = f64::from(camera[13]);
+        assert!(
+            (a - 48.0 / 272.0).abs() < 1e-6,
+            "the x coefficient is the fit scale's reciprocal 48 / 272, got {a}"
+        );
+        assert!(c.abs() < 1e-3, "image x 0 lands on canvas x 0, got {c}");
+        assert!(
+            (e - 1.0 / (272.0 / 48.0 * 5.0)).abs() < 1e-6,
+            "the y coefficient follows the plane's own 5 mm rows, got {e}"
+        );
+        let expected_f = 10.0 - 354.5 / (272.0 / 48.0 * 5.0);
+        assert!(
+            (f - expected_f).abs() < 1e-3,
+            "the rows centre on the canvas, got {f}, expected {expected_f}"
+        );
+        assert!(
+            (a * 272.0 + c - 48.0).abs() < 1e-3,
+            "image x 48 lands on canvas x 272, the full width, got {}",
+            a * 272.0 + c
+        );
+        assert!(
+            (e * 638.0 + f - 20.0).abs() < 1e-2,
+            "image y 20 lands on canvas y 638, the letterbox's bottom edge, got {}",
+            e * 638.0 + f
+        );
+    }
+
+    use ocelli_viewport::boundary::{
+        EVENT_KIND_OFFSET, EVENT_PAYLOAD_OFFSET, EVENT_RING_PENDING_OFFSET, EVENT_VIEWPORT_OFFSET,
+    };
+
+    /// The largest volume-eligible corpus series, measured on 2026-11-25
+    /// with pydicom 3.0.2 stop-before-pixels over `corpus/data`, grouped by
+    /// SeriesInstanceUID with the video modalities excluded. The largest is
+    /// `corpus/data/real/ct_cmb_mml`, 27 instances of 340 by 340,
+    /// 16-bit. The budget holds it more than forty times over.
+    const CORPUS_LARGEST_SERIES_BYTES: u64 = 6_242_400;
+
+    const FRAME_OF_REFERENCE: &str = "2.25.203";
+    const CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+    const EXPLICIT_LE: &str = "1.2.840.10008.1.2.1";
+    const EXPLICIT_BE: &str = "1.2.840.10008.1.2.2";
+    const RLE: &str = "1.2.840.10008.1.2.5";
+    /// MPEG-2 Main Profile / Main Level, PS3.6 Table A-1. A stream syntax
+    /// the registry does not register.
+    const MPEG2: &str = "1.2.840.10008.1.2.4.100";
+    const BOUNDARY: &str = "ocelli-f203-volume";
+    /// Rows 2 by Columns 3, one 8-bit sample per pixel, PS3.3 C.7.6.2.
+    const PIXELS: usize = 6;
+
+    fn reset() {
+        WORKER.with(|slot| *slot.borrow_mut() = VolumeWorker::new());
+    }
+
+    fn el(group: u16, element: u16, vr: &str, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(group.to_le_bytes());
+        out.extend(element.to_le_bytes());
+        out.extend(vr.as_bytes());
+        if ["OB", "OW", "SQ"].contains(&vr) {
+            out.extend([0, 0]);
+            let len = u32::try_from(value.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+            out.extend(len.to_le_bytes());
+        } else {
+            let len = u16::try_from(value.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+            out.extend(len.to_le_bytes());
+        }
+        out.extend(value);
+        out
+    }
+
+    fn text(group: u16, element: u16, vr: &str, value: &str) -> Vec<u8> {
+        let mut bytes = value.as_bytes().to_vec();
+        if !bytes.len().is_multiple_of(2) {
+            bytes.push(if vr == "UI" { 0 } else { b' ' });
+        }
+        el(group, element, vr, &bytes)
+    }
+
+    fn us(group: u16, element: u16, value: u16) -> Vec<u8> {
+        el(group, element, "US", &value.to_le_bytes())
+    }
+
+    /// Big-endian forms of the fixture writers, for the retired Explicit
+    /// VR Big Endian data set, PS3.5 7.1: tags, lengths and US values
+    /// encode big-endian while text values stay byte strings.
+    fn el_be(group: u16, element: u16, vr: &str, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(group.to_be_bytes());
+        out.extend(element.to_be_bytes());
+        out.extend(vr.as_bytes());
+        if ["OB", "OW", "SQ"].contains(&vr) {
+            out.extend([0, 0]);
+            let len = u32::try_from(value.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+            out.extend(len.to_be_bytes());
+        } else {
+            let len = u16::try_from(value.len()).unwrap_or_else(|_| unreachable!("tiny fixture"));
+            out.extend(len.to_be_bytes());
+        }
+        out.extend(value);
+        out
+    }
+
+    fn text_be(group: u16, element: u16, vr: &str, value: &str) -> Vec<u8> {
+        let mut bytes = value.as_bytes().to_vec();
+        if !bytes.len().is_multiple_of(2) {
+            bytes.push(if vr == "UI" { 0 } else { b' ' });
+        }
+        el_be(group, element, vr, &bytes)
+    }
+
+    fn us_be(group: u16, element: u16, value: u16) -> Vec<u8> {
+        el_be(group, element, "US", &value.to_be_bytes())
+    }
+
+    /// One multipart WADO-RS instance body carrying one Part 10 part,
+    /// PS3.18 F.4's framing with its three part headers, in the dicomweb
+    /// test helper's shape.
+    fn multipart(boundary: &str, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend(b"--");
+        body.extend(boundary.as_bytes());
+        body.extend(b"\r\nContent-Type: application/dicom\r\n");
+        body.extend(b"Content-Location: /studies/1/series/1/instances/1\r\n");
+        body.extend(b"Content-Length: ");
+        body.extend(payload.len().to_string().as_bytes());
+        body.extend(b"\r\n\r\n");
+        body.extend(payload);
+        body.extend(b"\r\n");
+        body.extend(b"--");
+        body.extend(boundary.as_bytes());
+        body.extend(b"--");
+        body
+    }
+
+    /// One synthetic axial slice, PS3.3 C.7.6.2.1-1 geometry: IOP
+    /// `1\0\0\0\1\0`, PixelSpacing `0.8\1.6`, so the spacing between
+    /// adjacent rows is 0.8 and between adjacent columns is 1.6,
+    /// Table C.7-10's row-then-column order.
+    struct SliceSpec {
+        instance: u32,
+        ipp: [f64; 3],
+        pixel: Vec<u8>,
+        rows: u16,
+        columns: u16,
+        bits_allocated: u16,
+        bits_stored: u16,
+        high_bit: u16,
+        signed: bool,
+        pixel_vr: &'static str,
+        syntax: &'static str,
+        encapsulated_pixel: bool,
+        spacing_between_slices: Option<&'static str>,
+        slope: &'static str,
+        intercept: &'static str,
+        number_of_frames: Option<&'static str>,
+        frame_of_reference: &'static str,
+        modality_lut_sequence: bool,
+        drop_frame_of_reference: bool,
+        /// Image Orientation (Patient), PS3.3 C.7.6.2.1-1, the row cosine
+        /// triplet then the column cosine triplet.
+        iop: &'static str,
+        /// Pixel Spacing, PS3.3 Table C.7-10, between rows then columns.
+        spacing: &'static str,
+        /// The file's Window Center and Window Width, PS3.3 C.11.2.1.2,
+        /// when the fixture plants them.
+        window: Option<(&'static str, &'static str)>,
+        /// The file's VOI LUT Function, PS3.3 C.11.2.1.3.
+        voi_function: Option<&'static str>,
+        /// Pixel Padding Value, PS3.3 C.7.5.1.1.2, VR US, when the fixture
+        /// plants it.
+        padding_value: Option<u16>,
+        /// Pixel Padding Range Limit, PS3.3 C.7.5.1.1.2, VR US, when the
+        /// fixture plants it.
+        padding_limit: Option<u16>,
+    }
+
+    impl Default for SliceSpec {
+        fn default() -> Self {
+            Self {
+                instance: 0,
+                ipp: [0.0, 0.0, 0.0],
+                pixel: vec![10, 11, 12, 13, 14, 15],
+                rows: 2,
+                columns: 3,
+                bits_allocated: 8,
+                bits_stored: 8,
+                high_bit: 7,
+                signed: false,
+                pixel_vr: "OB",
+                syntax: EXPLICIT_LE,
+                encapsulated_pixel: false,
+                spacing_between_slices: None,
+                slope: "1",
+                intercept: "0",
+                number_of_frames: None,
+                frame_of_reference: FRAME_OF_REFERENCE,
+                modality_lut_sequence: false,
+                drop_frame_of_reference: false,
+                iop: "1\\0\\0\\0\\1\\0",
+                spacing: "0.8\\1.6",
+                window: None,
+                voi_function: None,
+                padding_value: None,
+                padding_limit: None,
+            }
+        }
+    }
+
+    fn slice_file(spec: &SliceSpec) -> Vec<u8> {
+        let ipp_text = format!("{}\\{}\\{}", spec.ipp[0], spec.ipp[1], spec.ipp[2]);
+        let instance_uid = format!("2.25.203.{}", spec.instance);
+        let meta = [
+            el(0x0002, 0x0001, "OB", &[0, 1]),
+            text(0x0002, 0x0002, "UI", CT_IMAGE_STORAGE),
+            text(0x0002, 0x0003, "UI", &instance_uid),
+            text(0x0002, 0x0010, "UI", spec.syntax),
+            text(0x0002, 0x0012, "UI", "2.25.249099"),
+        ]
+        .concat();
+        let mut file = vec![0_u8; 128];
+        file.extend(b"DICM");
+        file.extend(el(
+            0x0002,
+            0x0000,
+            "UL",
+            &u32::try_from(meta.len())
+                .unwrap_or_else(|_| unreachable!("tiny fixture"))
+                .to_le_bytes(),
+        ));
+        file.extend(meta);
+        // The data set follows its transfer syntax's byte order, PS3.5
+        // 7.1: the retired Explicit VR Big Endian encodes every tag,
+        // length and US value big-endian, while text values stay byte
+        // strings. File Meta Information stays little-endian, PS3.10 7.1,
+        // which the block above already wrote.
+        let be = spec.syntax == EXPLICIT_BE;
+        let el = |group: u16, element: u16, vr: &str, value: &[u8]| {
+            if be {
+                el_be(group, element, vr, value)
+            } else {
+                el(group, element, vr, value)
+            }
+        };
+        let text = |group: u16, element: u16, vr: &str, value: &str| {
+            if be {
+                text_be(group, element, vr, value)
+            } else {
+                text(group, element, vr, value)
+            }
+        };
+        let us = |group: u16, element: u16, value: u16| {
+            if be {
+                us_be(group, element, value)
+            } else {
+                us(group, element, value)
+            }
+        };
+        file.extend(text(0x0008, 0x0016, "UI", CT_IMAGE_STORAGE));
+        file.extend(text(0x0008, 0x0018, "UI", &instance_uid));
+        file.extend(text(0x0020, 0x0032, "DS", &ipp_text));
+        file.extend(text(0x0020, 0x0037, "DS", spec.iop));
+        if !spec.drop_frame_of_reference {
+            file.extend(text(0x0020, 0x0052, "UI", spec.frame_of_reference));
+        }
+        file.extend(us(0x0028, 0x0002, 1));
+        file.extend(text(0x0028, 0x0004, "CS", "MONOCHROME2"));
+        if let Some(frames) = spec.number_of_frames {
+            // Number of Frames, PS3.3 C.7.6.6, VR IS.
+            file.extend(text(0x0028, 0x0008, "IS", frames));
+        }
+        file.extend(us(0x0028, 0x0010, spec.rows));
+        file.extend(us(0x0028, 0x0011, spec.columns));
+        file.extend(text(0x0028, 0x0030, "DS", spec.spacing));
+        if let Some((center, width)) = spec.window {
+            // Window Center and Window Width, PS3.3 C.11.2.1.2, VR DS.
+            file.extend(text(0x0028, 0x1050, "DS", center));
+            file.extend(text(0x0028, 0x1051, "DS", width));
+        }
+        if let Some(function) = spec.voi_function {
+            // VOI LUT Function, PS3.3 C.11.2.1.3, VR CS.
+            file.extend(text(0x0028, 0x1056, "CS", function));
+        }
+        if let Some(value) = spec.padding_value {
+            // Pixel Padding Value, PS3.3 C.7.5.1.1.2, VR US.
+            file.extend(us(0x0028, 0x0120, value));
+        }
+        if let Some(limit) = spec.padding_limit {
+            // Pixel Padding Range Limit, PS3.3 C.7.5.1.1.2, VR US.
+            file.extend(us(0x0028, 0x0121, limit));
+        }
+        if let Some(gap) = spec.spacing_between_slices {
+            file.extend(text(0x0018, 0x0088, "DS", gap));
+        }
+        file.extend(us(0x0028, 0x0100, spec.bits_allocated));
+        file.extend(us(0x0028, 0x0101, spec.bits_stored));
+        file.extend(us(0x0028, 0x0102, spec.high_bit));
+        file.extend(us(0x0028, 0x0103, u16::from(spec.signed)));
+        file.extend(text(0x0028, 0x1052, "DS", spec.intercept));
+        file.extend(text(0x0028, 0x1053, "DS", spec.slope));
+        if spec.modality_lut_sequence {
+            file.extend(el(0x0028, 0x3010, "SQ", &[]));
+        }
+        if spec.encapsulated_pixel {
+            file.extend(encapsulated_pixel(&spec.pixel));
+        } else {
+            file.extend(el(0x7FE0, 0x0010, spec.pixel_vr, &spec.pixel));
+        }
+        file
+    }
+
+    /// Encapsulated Pixel Data, PS3.5 8.2: an OB element of undefined
+    /// length, an empty Basic Offset Table item, one fragment item, and the
+    /// Sequence Delimiter.
+    fn encapsulated_pixel(fragment: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0x7FE0_u16.to_le_bytes());
+        out.extend(0x0010_u16.to_le_bytes());
+        out.extend(b"OB");
+        out.extend([0, 0]);
+        out.extend(0xFFFF_FFFF_u32.to_le_bytes());
+        out.extend(0xFFFE_u16.to_le_bytes());
+        out.extend(0xE000_u16.to_le_bytes());
+        out.extend(0_u32.to_le_bytes());
+        out.extend(0xFFFE_u16.to_le_bytes());
+        out.extend(0xE000_u16.to_le_bytes());
+        out.extend(
+            u32::try_from(fragment.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(fragment);
+        out.extend(0xFFFE_u16.to_le_bytes());
+        out.extend(0xE0DD_u16.to_le_bytes());
+        out.extend(0_u32.to_le_bytes());
+        out
+    }
+
+    /// One RLE Lossless fragment, PS3.5 Annex G: the 64-byte header of the
+    /// little-endian segment count followed by fifteen little-endian
+    /// segment offsets, then the segments. One segment starts at the
+    /// header's end, offset 64, and the fourteen unused offsets are 0 as
+    /// Annex G's unused-entry rule reads.
+    fn rle_fragment(segment: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(1_u32.to_le_bytes());
+        out.extend(64_u32.to_le_bytes());
+        for _ in 1..15 {
+            out.extend(0_u32.to_le_bytes());
+        }
+        out.extend_from_slice(segment);
+        out
+    }
+
+    /// Two RLE segments in one fragment, PS3.5 Annex G: the 64-byte header
+    /// declares two segments, the first at offset 64 and the second directly
+    /// after it, and the thirteen unused offsets are 0. The offsets and both
+    /// segment lengths stay even, which Annex G's padding rule and the
+    /// codec's own header check require.
+    fn rle_two_segment_fragment(first: &[u8], second: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(2_u32.to_le_bytes());
+        out.extend(64_u32.to_le_bytes());
+        let second_offset = 64_u32 + u32::try_from(first.len()).unwrap_or(u32::MAX);
+        out.extend(second_offset.to_le_bytes());
+        for _ in 2..15 {
+            out.extend(0_u32.to_le_bytes());
+        }
+        out.extend_from_slice(first);
+        out.extend_from_slice(second);
+        out
+    }
+
+    /// Stage one instance's bytes through the exported surface, the way
+    /// the page's bulk channel does: one `volume_alloc`, the bytes written
+    /// at the returned address, one ticketed `volume_stage`. `stack` is the
+    /// slice's position in the page's stack order, S3's staging argument.
+    fn stage(series: u32, instance: u32, stack: u32, bytes: &[u8], kind: u32, boundary: &str) {
+        let address = volume_alloc(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
+        assert_ne!(address, 0, "the allocation was refused");
+        let ticket = volume_bulk_ticket();
+        assert_ne!(ticket, 0, "the ticket was refused");
+        assert!(volume_write_bulk(ticket, bytes), "the write was refused");
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        assert_eq!(
+            volume_stage(ticket, len, series, instance, stack, kind, boundary),
+            1,
+            "the stage was refused"
+        );
+    }
+
+    /// Stage one slice with the stack order the instance numbers give, the
+    /// helper fixtures' own order: the instance number is the slice's
+    /// position in the page's stack order, which for every fixture whose
+    /// instance numbers run in the page's order is the stack order itself.
+    /// The S3 tests stage explicit stack positions through `stage` instead.
+    fn stage_slice(series: u32, instance: u32, spec: &SliceSpec) {
+        stage(series, instance, instance, &slice_file(spec), 0, "");
+    }
+
+    /// The plan's AC1 fixture, Tests row 1: three axial slices, IOP
+    /// `1\0\0\0\1\0`, PixelSpacing `0.8\1.6` (adjacent rows 0.8, adjacent
+    /// columns 1.6, PS3.3 Table C.7-10), IPP of slice k `(0, 0, 10k)`,
+    /// rows 3 by columns 4, the stored value of voxel `(i, j, k)`
+    /// `100k + 10j + i`, PS3.3 C.7.6.2.1-1. Expected volume dims
+    /// `[4, 3, 3]`, spacing `[1.6, 0.8, 10.0]`, origin `(0, 0, 0)`.
+    fn stage_ac1(series: u32, slope: &'static str, intercept: &'static str) {
+        for k in 0..3_u32 {
+            stage_slice(
+                series,
+                k,
+                &SliceSpec {
+                    instance: k,
+                    ipp: [0.0, 0.0, f64::from(k) * 10.0],
+                    rows: 3,
+                    columns: 4,
+                    pixel: ac1_pixels(k),
+                    slope,
+                    intercept,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+    }
+
+    /// One AC1 slice's pixel bytes, row-major: row j then column i, the
+    /// stored value `100k + 10j + i`.
+    fn ac1_pixels(k: u32) -> Vec<u8> {
+        let mut pixel = Vec::new();
+        for j in 0..3_u32 {
+            for i in 0..4_u32 {
+                let value = 100 * k + 10 * j + i;
+                pixel.push(
+                    u8::try_from(value).unwrap_or_else(|_| {
+                        unreachable!("the fixture value {value} is at most 223")
+                    }),
+                );
+            }
+        }
+        pixel
+    }
+
+    /// The plan's Fixture P, Tests row 6: a coronally acquired stack, IOP
+    /// `1\0\0\0\0\-1`, three slices with IPP `(0, 10k, 0)`, the same
+    /// PixelSpacing. Voxel `(i, j, k)` sits at `(1.6i, 10k, -0.8j)` and
+    /// holds `100k + 10j + i`.
+    fn stage_fixture_p(series: u32) {
+        for k in 0..3_u32 {
+            let mut pixel = Vec::new();
+            for j in 0..3_u32 {
+                for i in 0..4_u32 {
+                    let value = 100 * k + 10 * j + i;
+                    pixel.push(u8::try_from(value).unwrap_or_else(|_| {
+                        unreachable!("the fixture value {value} is at most 223")
+                    }));
+                }
+            }
+            stage_slice(
+                series,
+                k,
+                &SliceSpec {
+                    instance: k,
+                    ipp: [0.0, f64::from(k) * 10.0, 0.0],
+                    rows: 3,
+                    columns: 4,
+                    pixel,
+                    iop: "1\\0\\0\\0\\0\\-1",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+    }
+
+    /// One little-endian `u32` read back out of a byte run, without
+    /// indexing. The workspace runs clippy with `-D warnings` and
+    /// `indexing_slicing` is a warning, so a test that indexes is a test
+    /// that fails the gate.
+    fn le_u32(bytes: &[u8], offset: usize) -> u32 {
+        bytes
+            .get(offset..offset + 4)
+            .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+            .map_or(0, u32::from_le_bytes)
+    }
+
+    /// `N` bytes read back out of one event's 32-byte payload.
+    fn payload_bytes<const N: usize>(payload: &[u8; 32], offset: usize) -> [u8; N] {
+        payload
+            .get(offset..offset + N)
+            .and_then(|slot| <[u8; N]>::try_from(slot).ok())
+            .unwrap_or([0; N])
+    }
+
+    /// One event by index, or a zero event the assertions refuse. The
+    /// test's own reads go through `get`, the workspace denying
+    /// `indexing_slicing`.
+    fn event(events: &[(u32, u32, [u8; 32])], index: usize) -> (u32, u32, [u8; 32]) {
+        events.get(index).copied().unwrap_or((0, 0, [0; 32]))
+    }
+
+    /// The refusal code at one event's payload bytes 8..12.
+    fn refusal_code(events: &[(u32, u32, [u8; 32])], index: usize) -> u32 {
+        u32::from_le_bytes(payload_bytes::<4>(&event(events, index).2, 8))
+    }
+
+    /// The pending events as `(kind, viewport, payload)` triples.
+    fn drained_events() -> Vec<(u32, u32, [u8; 32])> {
+        let drained = volume_drain_events();
+        // The copy's head field is the pending count, so the reader walks
+        // a linear prefix of `pending` events after the 16-byte header.
+        let pending = le_u32(&drained, EVENT_RING_PENDING_OFFSET);
+        let mut events = Vec::new();
+        for index in 0..usize::try_from(pending).unwrap_or(0) {
+            let start = EVENT_HEADER_BYTES + index * EVENT_STRIDE;
+            let kind = le_u32(&drained, start + EVENT_KIND_OFFSET);
+            let viewport = le_u32(&drained, start + EVENT_VIEWPORT_OFFSET);
+            let payload: [u8; 32] = drained
+                .get(start + EVENT_PAYLOAD_OFFSET..start + EVENT_PAYLOAD_OFFSET + 32)
+                .and_then(|slot| <[u8; 32]>::try_from(slot).ok())
+                .unwrap_or([0; 32]);
+            events.push((kind, viewport, payload));
+        }
+        events
+    }
+
+    /// One residency's id and holds by series key, or empty evidence the
+    /// assertions refuse. The reads go through `iter().find()`, the
+    /// workspace denying `indexing_slicing`.
+    fn residency_holds(series: u32) -> (u64, Vec<u32>) {
+        with_worker(|worker| {
+            worker
+                .residencies
+                .iter()
+                .find(|residency| residency.series == series)
+                .map(|residency| (residency.id, residency.holds.clone()))
+        })
+        .unwrap_or(None)
+        .unwrap_or((0, Vec::new()))
+    }
+
+    /// How many residencies the table holds.
+    fn residency_count() -> usize {
+        with_worker(|worker| Some(worker.residencies.len()))
+            .unwrap_or(Some(0))
+            .unwrap_or(0)
+    }
+
+    /// One residency's initial window as `(centre, width, function)`, or
+    /// `None` the assertions refuse.
+    fn residency_window(handle: u64) -> Option<(f32, f32, VoiFunction)> {
+        with_worker(|worker| {
+            worker
+                .residencies
+                .iter()
+                .find(|residency| residency.id == handle)
+                .and_then(|residency| residency.initial_window)
+                .map(|window| (window.centre, window.width, window.function))
+        })
+        .unwrap_or(None)
+    }
+
+    /// One residency's own sample set, the set the construct pooled, or
+    /// empty evidence the assertions refuse. N1: the set is read from the
+    /// residency, never recomputed beside the window it explains.
+    fn residency_sampled(handle: u64) -> Vec<usize> {
+        with_worker(|worker| {
+            worker
+                .residencies
+                .iter()
+                .find(|residency| residency.id == handle)
+                .map(|residency| residency.sampled.clone())
+        })
+        .unwrap_or(None)
+        .unwrap_or_default()
+    }
+
+    /// One residency's volume geometry by series key, or zero evidence the
+    /// assertions refuse.
+    fn residency_geometry(series: u32) -> ([u32; 3], [f64; 3], [f64; 3]) {
+        with_worker(|worker| {
+            worker
+                .residencies
+                .iter()
+                .find(|residency| residency.series == series)
+                .map(|residency| {
+                    (
+                        residency.volume.dims,
+                        residency.volume.spacing,
+                        [
+                            residency.volume.origin.x,
+                            residency.volume.origin.y,
+                            residency.volume.origin.z,
+                        ],
+                    )
+                })
+        })
+        .unwrap_or(None)
+        .unwrap_or(([0; 3], [0.0; 3], [0.0; 3]))
+    }
+
+    /// One residency's slice bytes by series key and sorted slice index, or
+    /// None the assertions refuse. The reads go through `iter().find()`,
+    /// the workspace denying `indexing_slicing`.
+    fn residency_slice(series: u32, index: usize) -> Option<Vec<u8>> {
+        with_worker(|worker| {
+            worker
+                .residencies
+                .iter()
+                .find(|residency| residency.series == series)
+                .and_then(|residency| {
+                    let index = u32::try_from(index).ok()?;
+                    residency
+                        .volume
+                        .data
+                        .slice(index)
+                        .map(|slice| slice.to_vec())
+                })
+        })
+        .unwrap_or(None)
+    }
+
+    /// One series' staged instance count, or None when nothing is staged.
+    /// The reads go through `iter().find()`, the workspace denying
+    /// `indexing_slicing`.
+    fn staged_count(series: u32) -> Option<usize> {
+        with_worker(|worker| {
+            worker
+                .staged
+                .iter()
+                .find(|set| set.series == series)
+                .map(|set| set.instances.len())
+        })
+        .unwrap_or(None)
+    }
+
+    /// One viewport's facts as the cell holds them, the test's own view.
+    #[derive(Clone, Debug, PartialEq)]
+    struct FactsView {
+        residency: u64,
+        width: u32,
+        height: u32,
+        column_mm: f64,
+        row_mm: f64,
+        absent: u32,
+        letters: [char; 4],
+    }
+
+    /// One viewport's facts, or evidence the assertions refuse. The reads
+    /// go through `get` and `iter().find()`, the workspace denying
+    /// `indexing_slicing`.
+    fn cell_facts(viewport: u32) -> Option<FactsView> {
+        with_worker(|worker| {
+            let index = usize::try_from(viewport).ok()?;
+            let cell = worker.cells.get(index).and_then(Option::as_ref)?;
+            let facts = cell.facts.as_ref()?;
+            let letter = |at: usize| facts.letters.get(at).and_then(|l| l.chars().next());
+            Some(FactsView {
+                residency: facts.residency,
+                width: facts.width,
+                height: facts.height,
+                column_mm: facts.column_mm,
+                row_mm: facts.row_mm,
+                absent: facts.absent,
+                letters: match (letter(0), letter(1), letter(2), letter(3)) {
+                    (Some(a), Some(b), Some(c), Some(d)) => [a, b, c, d],
+                    _ => return None,
+                },
+            })
+        })
+        .unwrap_or(None)
+    }
+
+    /// Unwrap an `Option` the assertions have already argued for, the
+    /// test module's one escape hatch, the workspace denying
+    /// `expect_used`.
+    fn require<T>(value: Option<T>, label: &str) -> T {
+        match value {
+            Some(value) => value,
+            None => unreachable!("{label}"),
+        }
+    }
+
+    /// One viewport's presented RGBA bytes, the tier C slot's output.
+    fn cell_bytes(viewport: u32) -> Vec<u8> {
+        with_worker(|worker| {
+            let index = usize::try_from(viewport).ok()?;
+            let cell = worker.cells.get(index).and_then(Option::as_ref)?;
+            let slot = cell.cpu.as_ref()?;
+            Some(slot.bytes.clone())
+        })
+        .unwrap_or(None)
+        .unwrap_or_default()
+    }
+
+    /// One viewport's held plane's sample bits, the evidence a window
+    /// change did not re-reslice. The samples are f32 bits, x-fastest.
+    fn cell_sample_bits(viewport: u32) -> Vec<u32> {
+        with_worker(|worker| {
+            let index = usize::try_from(viewport).ok()?;
+            let cell = worker.cells.get(index).and_then(Option::as_ref)?;
+            let held = cell.held.as_ref()?;
+            Some(
+                held.image
+                    .samples
+                    .iter()
+                    .map(|sample| match *sample {
+                        PlaneSample::Present(value) => value.to_bits(),
+                        PlaneSample::Absent => 0,
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or(None)
+        .unwrap_or_default()
+    }
+
+    /// One viewport's cell generation.
+    fn cell_generation(viewport: u32) -> u32 {
+        with_worker(|worker| {
+            let index = usize::try_from(viewport).ok()?;
+            worker
+                .cells
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(|cell| cell.generation)
+        })
+        .unwrap_or(None)
+        .unwrap_or(0)
+    }
+
+    /// One cell's recorded CSS box as `(css_width, css_height, dpr)`, the
+    /// evidence the worker half of a resize leaves behind.
+    fn cell_css_box(viewport: u32) -> Option<(f64, f64, f64)> {
+        with_worker(|worker| {
+            let index = usize::try_from(viewport).ok()?;
+            let cell = worker.cells.get(index).and_then(Option::as_ref)?;
+            Some((cell.css_width, cell.css_height, cell.dpr))
+        })
+        .unwrap_or(None)
+    }
+
+    /// The probe record decoded: residency id, modality value, patient
+    /// point. The offsets are the fixed record's own.
+    fn decoded_probe(record: &[u8]) -> (u64, f32, [f64; 3]) {
+        let residency = bytes_to_u64(record, 0);
+        let value = f32::from_le_bytes(
+            record
+                .get(8..12)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        let x = f64::from_le_bytes(
+            record
+                .get(12..20)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        let y = f64::from_le_bytes(
+            record
+                .get(20..28)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        let z = f64::from_le_bytes(
+            record
+                .get(28..36)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        (residency, value, [x, y, z])
+    }
+
+    fn bytes_to_u64(record: &[u8], offset: usize) -> u64 {
+        u64::from_le_bytes(
+            record
+                .get(offset..offset + 8)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        )
+    }
+
+    /// Bind `count` tier C cells at one CSS box, the host test's way.
+    fn bind_cpu_cells(count: u32, css_width: f64, css_height: f64) {
+        for viewport in 0..count {
+            let bound = with_worker(|worker| {
+                worker
+                    .bind_cpu_cell(viewport, css_width, css_height, 1.0)
+                    .is_ok()
+            })
+            .unwrap_or(false);
+            assert!(bound, "the cell bind was refused");
+        }
+    }
+
+    /// One viewport's held plane image, the direct reference's input.
+    fn cell_held_image(viewport: u32) -> OrthoImage {
+        with_worker(|worker| {
+            let index = usize::try_from(viewport).ok()?;
+            let cell = worker.cells.get(index).and_then(Option::as_ref)?;
+            Some(cell.held.as_ref()?.image.clone())
+        })
+        .unwrap_or(None)
+        .unwrap_or(OrthoImage {
+            width: 0,
+            height: 0,
+            column_mm: 0.0,
+            row_mm: 0.0,
+            samples: Vec::new(),
+        })
+    }
+
+    /// The identity-modality presentation under one hand-computed window,
+    /// PS3.3 C.11.1 and C.11.2.1.2, the reference chain of the fixtures
+    /// whose slices carry no rescale.
+    fn identity_presentation(centre: f32, width: f32) -> Presentation {
+        let modality = match ModalityTransform::new(None, Some(1.0), Some(0.0)) {
+            Ok(value) => value,
+            Err(_) => unreachable!("the identity rescale is in domain"),
+        };
+        let window = match VoiTransform::new(
+            None,
+            &[centre],
+            &[width],
+            0,
+            VoiFunction::Linear,
+            0.0,
+            255.0,
+        ) {
+            Ok(value) => value,
+            Err(_) => unreachable!("the fixture window is in domain"),
+        };
+        let chain = match LutChain::new(
+            modality,
+            window,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        ) {
+            Ok(value) => value,
+            Err(_) => unreachable!("the monochrome chain is in domain"),
+        };
+        Presentation::new(
+            chain,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+            Colormap::Grey,
+        )
+    }
+
+    #[test]
+    fn the_residency_budget_is_pinned_and_holds_the_largest_corpus_series() {
+        // The plan's residency ruling: the value is chosen by the
+        // implementer from the largest corpus series the worker must hold,
+        // recorded with its reason beside the constant and pinned by a
+        // test. 256 MiB against the measured 6,242,400 bytes. The pins are
+        // const, so they hold at compile time and the test names them.
+        const BUDGET_IS_256_MIB: () = assert!(VOLUME_RESIDENCY_BYTES == 268_435_456);
+        const BUDGET_HOLDS_THE_CORPUS_SERIES: () =
+            assert!(VOLUME_RESIDENCY_BYTES > CORPUS_LARGEST_SERIES_BYTES);
+        let () = BUDGET_IS_256_MIB;
+        let () = BUDGET_HOLDS_THE_CORPUS_SERIES;
+    }
+
+    #[test]
+    fn staging_takes_a_ticketed_slot_and_a_foreign_ticket_is_refused() {
+        reset();
+        let bytes = [10_u8, 11, 12, 13, 14, 15];
+        let address = volume_alloc(u32::try_from(bytes.len()).unwrap_or(0));
+        assert_ne!(address, 0);
+        let ticket = volume_bulk_ticket();
+        assert_ne!(ticket, 0);
+        assert!(volume_write_bulk(ticket, &bytes));
+
+        // A second allocation while one is outstanding is refused and
+        // keeps the first, in the session's shape.
+        assert_eq!(volume_alloc(6), 0);
+
+        // A foreign ticket is refused by 0 and leaves the slot, the
+        // session's release_bulk rule. Ticket 0 is never current.
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        assert_eq!(volume_stage(ticket.wrapping_add(1), len, 9, 0, 0, 0, ""), 0);
+        assert_eq!(volume_stage(0, len, 9, 0, 0, 0, ""), 0);
+        assert_eq!(volume_bulk_ticket(), ticket);
+
+        // A length that is not the allocated one is refused.
+        assert_eq!(volume_stage(ticket, 5, 9, 0, 0, 0, ""), 0);
+        assert_eq!(volume_bulk_ticket(), ticket);
+
+        // A kind that is neither 0 nor 1 is refused, and a multipart body
+        // without its boundary is refused.
+        assert_eq!(volume_stage(ticket, 6, 9, 0, 0, 2, ""), 0);
+        assert_eq!(volume_stage(ticket, 6, 9, 0, 0, 1, ""), 0);
+        assert_eq!(volume_bulk_ticket(), ticket);
+
+        // The current ticket stages the bytes and consumes the slot.
+        assert_eq!(volume_stage(ticket, 6, 9, 0, 0, 0, ""), 1);
+        assert_eq!(volume_bulk_ticket(), 0);
+
+        // The consumed slot frees the next allocation.
+        assert_ne!(volume_alloc(1), 0);
+        assert_ne!(volume_bulk_ticket(), 0);
+        assert_eq!(volume_release_bulk(0), 0);
+    }
+
+    #[test]
+    fn construct_refuses_an_empty_staged_set_by_name() {
+        reset();
+        assert_eq!(volume_construct(42, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event(&events, 0).0, 3, "the refused kind");
+        assert_eq!(event(&events, 0).1, 1, "the asking viewport");
+        assert_eq!(refusal_code(&events, 0), 2, "NotStaged");
+        assert!(with_worker(|worker| worker.residencies.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn restaging_an_index_replaces_its_slot() {
+        // The plan's ownership row: a later stage of the same index
+        // replaces the slot, the legitimate-replacement rule of decode's
+        // stage, so the constructed volume holds the second bytes. A
+        // refusal that kept both copies would answer RepeatedIndex, and a
+        // replacement that kept the first bytes would fail the assertion.
+        reset();
+        stage_slice(
+            3,
+            0,
+            &SliceSpec {
+                ipp: [0.0, 0.0, 0.0],
+                ..SliceSpec::default()
+            },
+        );
+        stage_slice(
+            3,
+            1,
+            &SliceSpec {
+                instance: 1,
+                ipp: [0.0, 0.0, 10.0],
+                pixel: vec![20, 21, 22, 23, 24, 25],
+                ..SliceSpec::default()
+            },
+        );
+        // The second stage of index 0 replaces the first: same geometry,
+        // different bytes.
+        stage_slice(
+            3,
+            0,
+            &SliceSpec {
+                ipp: [0.0, 0.0, 0.0],
+                pixel: vec![50, 51, 52, 53, 54, 55],
+                ..SliceSpec::default()
+            },
+        );
+        assert_ne!(volume_construct(3, 1), 0);
+        // Sorted position 0 is the z = 0 slice, arrival index 0, the
+        // replaced slot.
+        assert_eq!(
+            residency_slice(3, 0),
+            Some(vec![50, 51, 52, 53, 54, 55]),
+            "the replaced bytes"
+        );
+    }
+
+    #[test]
+    fn staged_slots_drop_after_each_successful_construct() {
+        // The plan's ownership row: the series' staged slots drop after its
+        // successful construct, so the evicted cell that re-stages and
+        // re-constructs, the retry after a transient refusal and the
+        // re-entry after the last release can all stage the same indices
+        // again. A construct that kept the set would answer RepeatedIndex
+        // on the second pass, and a refusal must keep the set for that
+        // retry.
+        reset();
+        for instance in 0..2_u32 {
+            stage_slice(
+                16,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(staged_count(16), Some(2));
+        assert_ne!(volume_construct(16, 1), 0);
+        assert_eq!(staged_count(16), None, "the staged set dropped");
+        // Release the only hold, re-stage the same indices, construct
+        // again.
+        assert_eq!(volume_release(16, 1), 1);
+        for instance in 0..2_u32 {
+            stage_slice(
+                16,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(staged_count(16), Some(2));
+        assert_ne!(volume_construct(16, 1), 0);
+        assert_eq!(staged_count(16), None);
+        // A construct that adopts the still-resident residency is a
+        // successful construct of the series too, so staging before it
+        // drops the staged slots at the adopt as well.
+        for instance in 0..2_u32 {
+            stage_slice(
+                16,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(staged_count(16), Some(2));
+        assert_ne!(volume_construct(16, 1), 0);
+        assert_eq!(staged_count(16), None);
+    }
+
+    #[test]
+    fn a_single_slice_refuses_too_few_slices() {
+        reset();
+        stage_slice(
+            4,
+            0,
+            &SliceSpec {
+                ipp: [0.0, 0.0, 0.0],
+                ..SliceSpec::default()
+            },
+        );
+        assert_eq!(volume_construct(4, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 8, "TooFewSlices");
+    }
+
+    #[test]
+    fn two_instances_of_one_file_refuse_duplicate_position() {
+        // Two staged instances of one file's bytes hold two slices at one
+        // position, and `Volume::assemble_planes` refuses DuplicatePosition
+        // at the 1e-9 mm bound.
+        reset();
+        let file = slice_file(&SliceSpec {
+            ipp: [0.0, 0.0, 0.0],
+            ..SliceSpec::default()
+        });
+        stage(5, 0, 0, &file, 0, "");
+        stage(5, 1, 1, &file, 0, "");
+        assert_eq!(volume_construct(5, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 9, "DuplicatePosition");
+    }
+
+    #[test]
+    fn a_sheared_stack_refuses_sheared_volume() {
+        // A lateral step of 0.5 mm per slice is millimetres of shear, far
+        // above the crate's 1e-6 mm bound, so the inter-slice vector is not
+        // parallel to the slice normal.
+        reset();
+        for instance in 0_u32..3 {
+            stage_slice(
+                6,
+                instance,
+                &SliceSpec {
+                    ipp: [0.5 * f64::from(instance), 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![20, 21, 22, 23, 24, 25],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(6, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 11, "ShearedVolume");
+    }
+
+    #[test]
+    fn a_modality_lut_sequence_refuses_by_name() {
+        // PS3.3 C.11.1.1: a Modality LUT Sequence table would floor a
+        // fractional sample onto a table step, so the series refuses before
+        // construction.
+        reset();
+        for instance in 0..3_u32 {
+            stage_slice(
+                7,
+                instance,
+                &SliceSpec {
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![20, 21, 22, 23, 24, 25],
+                    modality_lut_sequence: instance == 1,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(7, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 21, "ModalityLutSequence");
+    }
+
+    #[test]
+    fn a_modality_disagreement_refuses_by_name() {
+        // Slice 1 carries Rescale Slope 2 while slices 0 and 2 carry 1, so
+        // no one modality transform exists for the series.
+        reset();
+        for instance in 0..3_u32 {
+            stage_slice(
+                8,
+                instance,
+                &SliceSpec {
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![20, 21, 22, 23, 24, 25],
+                    slope: if instance == 1 { "2" } else { "1" },
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(8, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 20, "ModalityDisagreement");
+    }
+
+    #[test]
+    fn signed_sixteen_bit_samples_convert_with_their_stored_sign() {
+        // PS3.3 C.7.6.3.1: Pixel Data is interpreted through Bits
+        // Allocated, Bits Stored, High Bit and Pixel Representation. With
+        // Bits Stored 16 and High Bit 15 every bit is a stored bit, so
+        // each little-endian word is its own two's-complement signed
+        // value. The stored slice-0 values, hand-computed:
+        //   -1000  = 0xFC18 -> bytes 24, 252
+        //   1000   = 0x03E8 -> bytes 232, 3
+        //   -1     = 0xFFFF -> bytes 255, 255
+        //   0      = 0x0000 -> bytes 0, 0
+        //   32767  = 0x7FFF -> bytes 255, 127
+        //   -32768 = 0x8000 -> bytes 0, 128
+        // The OW containers carry those same little-endian words, and the
+        // volume's I16 bytes are the same values re-emitted. A conversion
+        // that clamped negatives to zero would turn 24, 252 into 0, 0 and
+        // this test would see it.
+        reset();
+        let pixels: Vec<u8> = [24_u8, 252, 232, 3, 255, 255, 0, 0, 255, 127, 0, 128].to_vec();
+        for instance in 0..2_u32 {
+            stage_slice(
+                17,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: pixels.clone(),
+                    bits_allocated: 16,
+                    bits_stored: 16,
+                    high_bit: 15,
+                    signed: true,
+                    pixel_vr: "OW",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(17, 1), 0);
+        assert_eq!(
+            residency_slice(17, 0),
+            Some(vec![24, 252, 232, 3, 255, 255, 0, 0, 255, 127, 0, 128]),
+            "the signed bytes as stored"
+        );
+    }
+
+    #[test]
+    fn signed_twelve_bit_samples_sign_extend_from_bit_eleven() {
+        // PS3.3 C.7.6.3.1: with Bits Stored 12 and High Bit 11 the stored
+        // value is the twelve bits ending at High Bit, so a signed sample
+        // with bit 11 set is negative and the bits above 11 are not part
+        // of the value. The stored slice-0 words, hand-computed with the
+        // mask to 12 bits and the sign extension from bit 11:
+        //   0x0FFF  twelve set bits, bit 11 set  -> -1    -> 255, 255
+        //   0x0800  only bit 11 set              -> -2048 -> 0, 248
+        //   0xF7FF  garbage 0xF000 above bit 11, masked to 0x07FF
+        //                                         -> 2047  -> 255, 7
+        //   0x0001  bit 11 clear                 -> 1     -> 1, 0
+        //   0x1000  garbage bit 12, masked to 0x0000
+        //                                         -> 0     -> 0, 0
+        //   0x07FF  bit 11 clear                 -> 2047  -> 255, 7
+        // A conversion that read the whole word, or that shifted the sign
+        // from bit 15, would answer 4095, -2048, -2049, 1, 4096, 2047 and
+        // this test would see it.
+        reset();
+        let pixels: Vec<u8> = [255_u8, 15, 0, 8, 255, 247, 1, 0, 0, 16, 255, 7].to_vec();
+        for instance in 0..2_u32 {
+            stage_slice(
+                18,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: pixels.clone(),
+                    bits_allocated: 16,
+                    bits_stored: 12,
+                    high_bit: 11,
+                    signed: true,
+                    pixel_vr: "OW",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(18, 1), 0);
+        assert_eq!(
+            residency_slice(18, 0),
+            Some(vec![255, 255, 0, 248, 255, 7, 1, 0, 0, 0, 255, 7]),
+            "masked to 12 bits, sign-extended from bit 11"
+        );
+    }
+
+    #[test]
+    fn unsigned_sixteen_bit_samples_above_32767_keep_their_stored_value() {
+        // PS3.3 C.7.6.3.1: Pixel Representation 0 is unsigned, so a sample
+        // above 32767 is its own large value and never a negative
+        // two's-complement one. The stored slice-0 values, hand-computed:
+        //   40000 = 0x9C40 -> bytes 64, 156
+        //   65535 = 0xFFFF -> bytes 255, 255
+        //   0     = 0x0000 -> bytes 0, 0
+        //   1     = 0x0001 -> bytes 1, 0
+        //   32768 = 0x8000 -> bytes 0, 128
+        //   1000  = 0x03E8 -> bytes 232, 3
+        // A conversion that shifted the unsigned range down by 32768 would
+        // turn 64, 156 into 64, 28 and this test would see it.
+        reset();
+        let pixels: Vec<u8> = [64_u8, 156, 255, 255, 0, 0, 1, 0, 0, 128, 232, 3].to_vec();
+        for instance in 0..2_u32 {
+            stage_slice(
+                19,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: pixels.clone(),
+                    bits_allocated: 16,
+                    bits_stored: 16,
+                    high_bit: 15,
+                    signed: false,
+                    pixel_vr: "OW",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(19, 1), 0);
+        assert_eq!(
+            residency_slice(19, 0),
+            Some(vec![64, 156, 255, 255, 0, 0, 1, 0, 0, 128, 232, 3]),
+            "the unsigned bytes as stored"
+        );
+    }
+
+    #[test]
+    fn the_volume_holds_stored_values_and_not_the_rescaled_ones() {
+        // AC7, PS3.3 C.11.1. The volume holds stored values and the worker
+        // applies no modality transform: C2b's LutChain applies the series
+        // transform once at draw time, so an application here would be the
+        // double application AC7 names. Rescale Slope 2 and Intercept
+        // -1024 turn the stored 10 into 2 * 10 - 1024 = -1004, so bytes
+        // converted from rescaled values would not be 10, 11, 12, 13, 14,
+        // 15 and this test would see it.
+        reset();
+        for instance in 0..2_u32 {
+            stage_slice(
+                20,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    slope: "2",
+                    intercept: "-1024",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(20, 1), 0);
+        assert_eq!(
+            residency_slice(20, 0),
+            Some(vec![10, 11, 12, 13, 14, 15]),
+            "the stored bytes, not the rescaled ones"
+        );
+    }
+
+    #[test]
+    fn a_multiframe_source_refuses_by_name() {
+        // PS3.3 C.7.6.6: NumberOfFrames above one is an enhanced multiframe
+        // source, refused by name in this story.
+        reset();
+        for instance in 0..2_u32 {
+            stage_slice(
+                21,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    number_of_frames: Some("2"),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(21, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 4, "Multiframe");
+        assert!(with_worker(|worker| worker.residencies.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn a_missing_frame_of_reference_refuses_by_name() {
+        // PS3.3 C.7.6.2.1-1: a slice without its Frame of Reference UID
+        // cannot be grouped into a patient-space volume, so the construct
+        // refuses by name.
+        reset();
+        for instance in 0..2_u32 {
+            stage_slice(
+                22,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    drop_frame_of_reference: true,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(22, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 24, "MissingFrameOfReference");
+        assert!(with_worker(|worker| worker.residencies.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn two_frame_of_reference_uids_refuse_not_one_volume() {
+        // PS3.3 C.7.6.2.1-1: two slices under two Frame of Reference UIDs
+        // are two volumes' evidence, so the grouping refuses by name
+        // instead of assembling one volume out of both.
+        reset();
+        stage_slice(
+            23,
+            0,
+            &SliceSpec {
+                instance: 0,
+                ipp: [0.0, 0.0, 0.0],
+                frame_of_reference: "2.25.203",
+                ..SliceSpec::default()
+            },
+        );
+        stage_slice(
+            23,
+            1,
+            &SliceSpec {
+                instance: 1,
+                ipp: [0.0, 0.0, 10.0],
+                frame_of_reference: "2.25.777",
+                ..SliceSpec::default()
+            },
+        );
+        assert_eq!(volume_construct(23, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 14, "NotOneVolume");
+        assert!(with_worker(|worker| worker.residencies.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn a_series_over_the_residency_budget_refuses_from_the_headers_before_any_decode() {
+        // Three 8192 by 8192 unsigned 16-bit slices need 8192 * 8192 * 2
+        // bytes * 3 slices = 402,653,184 bytes, over the 268,435,456 byte
+        // budget and under twice it, so the fixture pins the constant
+        // itself and not merely any larger budget. The staged Pixel Data
+        // is 2 bytes, so a construct that reached decode would answer
+        // SliceSizeMismatch, code 19, and this test would see it: the
+        // refusal must come from the header-computed size alone.
+        reset();
+        for instance in 0..3_u32 {
+            stage_slice(
+                9,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![0, 1],
+                    rows: 8192,
+                    columns: 8192,
+                    bits_allocated: 16,
+                    bits_stored: 16,
+                    high_bit: 15,
+                    pixel_vr: "OW",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(9, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 22, "ResidencyExceeded");
+        assert!(with_worker(|worker| worker.residencies.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn slice_spacing_comes_from_projected_ipps_and_not_spacing_between_slices() {
+        // AC3. Three axial slices with IPP gaps of 10.0 and a
+        // SpacingBetweenSlices element of 5.0 in the bytes. PS3.3
+        // C.7.6.2.1.1: spacing between slices comes from the projected
+        // Image Position (Patient) values, and reading (0018,0088) would
+        // produce 5.0. PixelSpacing `0.8\1.6` is row millimetres 0.8 then
+        // column millimetres 1.6, PS3.3 Table C.7-10, so the volume
+        // spacing is between columns 1.6, between rows 0.8, between
+        // slices 10.0, and the dimensions are columns 3, rows 2, slices 3.
+        reset();
+        for instance in 0..3_u32 {
+            stage_slice(
+                10,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![20, 21, 22, 23, 24, 25],
+                    spacing_between_slices: Some("5"),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        let handle = volume_construct(10, 1);
+        assert_ne!(handle, 0);
+        let (id, holds) = residency_holds(10);
+        assert_eq!(u32::try_from(id).unwrap_or(0), handle);
+        assert_eq!(holds, vec![1]);
+        let (dims, spacing, origin) = residency_geometry(10);
+        assert_eq!(dims, [3, 2, 3]);
+        // Hand-computed from PS3.3 Table C.7-10 and the projected IPP gaps,
+        // compared within 1e-12 as the crate's own construct test does.
+        assert!(
+            spacing
+                .iter()
+                .zip([1.6, 0.8, 10.0])
+                .all(|(held, want)| (held - want).abs() < 1e-12)
+        );
+        assert_eq!((origin[0], origin[1], origin[2]), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_reversed_arrival_still_places_slice_zero_first() {
+        // AC4. The files arrive in order slice 2, 1, 0. The assembled
+        // volume has origin (0, 0, 0) and sorted position 0 holds slice
+        // 0's values, `order[0]` being arrival index 2.
+        reset();
+        let pixels: [u8; PIXELS] = [30, 31, 32, 33, 34, 35];
+        stage_slice(
+            11,
+            0,
+            &SliceSpec {
+                instance: 0,
+                ipp: [0.0, 0.0, 20.0],
+                pixel: pixels.to_vec(),
+                ..SliceSpec::default()
+            },
+        );
+        stage_slice(
+            11,
+            1,
+            &SliceSpec {
+                instance: 1,
+                ipp: [0.0, 0.0, 10.0],
+                pixel: vec![20, 21, 22, 23, 24, 25],
+                ..SliceSpec::default()
+            },
+        );
+        stage_slice(
+            11,
+            2,
+            &SliceSpec {
+                instance: 2,
+                ipp: [0.0, 0.0, 0.0],
+                pixel: vec![10, 11, 12, 13, 14, 15],
+                ..SliceSpec::default()
+            },
+        );
+        let handle = volume_construct(11, 1);
+        assert_ne!(handle, 0);
+        let (_, _, origin) = residency_geometry(11);
+        assert_eq!((origin[0], origin[1], origin[2]), (0.0, 0.0, 0.0));
+        let (order, slice_zero) = with_worker(|worker| {
+            worker.residencies.first().map(|residency| {
+                (
+                    residency.volume.order.clone(),
+                    residency.volume.data.slice(0).map(|slice| slice.to_vec()),
+                )
+            })
+        })
+        .unwrap_or(None)
+        .unwrap_or((Vec::new(), None));
+        assert_eq!(order, vec![2, 1, 0]);
+        assert_eq!(slice_zero, Some(vec![10, 11, 12, 13, 14, 15]));
+    }
+
+    #[test]
+    fn a_multipart_body_stages_through_its_boundary() {
+        // The remote route's framing: one multipart WADO-RS instance body
+        // staged as kind 1 with its boundary parses at construct the way
+        // the raw kind does.
+        reset();
+        stage(
+            12,
+            0,
+            0,
+            &multipart(
+                BOUNDARY,
+                &slice_file(&SliceSpec {
+                    ipp: [0.0, 0.0, 0.0],
+                    ..SliceSpec::default()
+                }),
+            ),
+            1,
+            BOUNDARY,
+        );
+        stage(
+            12,
+            1,
+            1,
+            &multipart(
+                BOUNDARY,
+                &slice_file(&SliceSpec {
+                    instance: 1,
+                    ipp: [0.0, 0.0, 10.0],
+                    pixel: vec![20, 21, 22, 23, 24, 25],
+                    ..SliceSpec::default()
+                }),
+            ),
+            1,
+            BOUNDARY,
+        );
+        assert_ne!(volume_construct(12, 1), 0);
+        assert!(drained_events().is_empty());
+    }
+
+    #[test]
+    fn an_rle_lossless_series_decodes_its_hand_computed_voxels() {
+        // D2, the coordinator ruling: volume_construct decodes compressed
+        // transfer syntaxes through the registry, so an RLE Lossless
+        // series, PS3.5 Annex G, decodes instead of refusing. Each
+        // fragment is one RLE segment hand-computed against Annex G's
+        // control bytes, where a control of 0 to 127 copies that many
+        // literals plus one and 129 to 255 repeats 257 minus the control.
+        //
+        // Slice 0's segment [255, 10, 0, 11, 2, 13, 14, 15] walks two rows
+        // of three columns. Control 255 repeats 257 - 255 = 2 times the
+        // value 10, so row 0 starts 10, 10. Control 0 copies 1 literal,
+        // 11, so row 0 is 10, 10, 11. Control 2 copies 3 literals,
+        // 13, 14, 15, so row 1 is 13, 14, 15 and the frame is
+        // 10, 10, 11, 13, 14, 15.
+        //
+        // Slice 1's segment [2, 20, 21, 22, 255, 23, 0, 24] is the literal
+        // run 20, 21, 22 for row 0, then the repeat 2 of 23 and the
+        // literal 24, so row 1 is 23, 23, 24 and the frame is
+        // 20, 21, 22, 23, 23, 24.
+        reset();
+        stage_slice(
+            16,
+            0,
+            &SliceSpec {
+                ipp: [0.0, 0.0, 0.0],
+                pixel: rle_fragment(&[255, 10, 0, 11, 2, 13, 14, 15]),
+                syntax: RLE,
+                encapsulated_pixel: true,
+                ..SliceSpec::default()
+            },
+        );
+        stage_slice(
+            16,
+            1,
+            &SliceSpec {
+                instance: 1,
+                ipp: [0.0, 0.0, 10.0],
+                pixel: rle_fragment(&[2, 20, 21, 22, 255, 23, 0, 24]),
+                syntax: RLE,
+                encapsulated_pixel: true,
+                ..SliceSpec::default()
+            },
+        );
+        assert_ne!(volume_construct(16, 1), 0, "the RLE series decodes");
+        assert_eq!(
+            residency_slice(16, 0),
+            Some(vec![10, 10, 11, 13, 14, 15]),
+            "slice 0's hand-computed voxels"
+        );
+        assert_eq!(
+            residency_slice(16, 1),
+            Some(vec![20, 21, 22, 23, 23, 24]),
+            "slice 1's hand-computed voxels"
+        );
+        assert!(drained_events().is_empty());
+    }
+
+    #[test]
+    fn a_sixteen_bit_rle_series_decodes_its_two_byte_planes_most_significant_first() {
+        // Slice C2a review N1, PS3.5 Annex G.2: a 16-bit RLE frame carries
+        // two byte planes per sample, the most significant byte plane in
+        // the first segment and the least significant in the second, so
+        // the volume route exercises the plane order that the 8-bit
+        // fixture's one segment cannot. The header is G.5's, two segments
+        // with the first at offset 64 and the second directly after it.
+        // Each row is PackBits encoded separately, G.3.1, where a control
+        // of 0 to 127 copies that many literals plus one and 129 to 255
+        // repeats 257 minus the control.
+        //
+        // Slice 0's segments, hand-computed:
+        //   high plane [2, 1, 3, 5, 254, 9]: control 2 copies the three
+        //     literals 1, 3, 5 for row 0, then control 254 repeats 9,
+        //     257 - 254 = 3 times, for row 1.
+        //   low plane  [2, 2, 4, 6, 254, 10]: row 0 is the literals 2, 4,
+        //     6 and row 1 is 10 repeated three times.
+        //   The voxels are high plane shifted over low plane: row 0 is
+        //   (1<<8)|2 = 258, (3<<8)|4 = 772 and (5<<8)|6 = 1286, and row 1
+        //   is (9<<8)|10 = 2314 three times.
+        //
+        // Slice 1's segments [2, 16, 32, 127, 2, 128, 0, 255] and
+        // [2, 0, 0, 255, 2, 0, 1, 255] give row 0 as (16<<8)|0 = 4096,
+        // (32<<8)|0 = 8192 and (127<<8)|255 = 32767, and row 1 as
+        // (128<<8)|0 = 32768, (0<<8)|1 = 1 and (255<<8)|255 = 65535, the
+        // values above 255 and past 32767 that a swapped plane order
+        // would answer wrongly.
+        reset();
+        stage_slice(
+            44,
+            0,
+            &SliceSpec {
+                ipp: [0.0, 0.0, 0.0],
+                pixel: rle_two_segment_fragment(&[2, 1, 3, 5, 254, 9], &[2, 2, 4, 6, 254, 10]),
+                bits_allocated: 16,
+                bits_stored: 16,
+                high_bit: 15,
+                pixel_vr: "OW",
+                syntax: RLE,
+                encapsulated_pixel: true,
+                ..SliceSpec::default()
+            },
+        );
+        stage_slice(
+            44,
+            1,
+            &SliceSpec {
+                instance: 1,
+                ipp: [0.0, 0.0, 10.0],
+                pixel: rle_two_segment_fragment(
+                    &[2, 16, 32, 127, 2, 128, 0, 255],
+                    &[2, 0, 0, 255, 2, 0, 1, 255],
+                ),
+                bits_allocated: 16,
+                bits_stored: 16,
+                high_bit: 15,
+                pixel_vr: "OW",
+                syntax: RLE,
+                encapsulated_pixel: true,
+                ..SliceSpec::default()
+            },
+        );
+        assert_ne!(volume_construct(44, 1), 0, "the 16-bit RLE series decodes");
+        assert_eq!(
+            residency_slice(44, 0),
+            Some(vec![2, 1, 4, 3, 6, 5, 10, 9, 10, 9, 10, 9]),
+            "slice 0's hand-computed voxels as little-endian u16 bytes"
+        );
+        assert_eq!(
+            residency_slice(44, 1),
+            Some(vec![0, 16, 0, 32, 255, 127, 0, 128, 1, 0, 255, 255]),
+            "slice 1's hand-computed voxels as little-endian u16 bytes"
+        );
+        assert!(drained_events().is_empty());
+    }
+
+    #[test]
+    fn eight_bit_ow_under_explicit_big_endian_decodes_hand_computed_voxels() {
+        // S4: native slices read through the registry's `RawDecoder`, the
+        // same reader the remote route uses, so the pair ordering of
+        // 8-bit cells in OW under Explicit VR Big Endian is the codec
+        // frame index's answer and not a second reader's. PS3.5 8.1.1 and
+        // 8.2: the 16-bit words follow the transfer syntax's byte order,
+        // so the word holding the adjacent samples s and s + 1 stores the
+        // high byte first, which exchanges each pair, and a Value whose
+        // sample bytes are odd in count pads to the even word with one
+        // trailing 0x00 that fills the last word's first byte. One row of
+        // three columns makes each frame three sample bytes, one padded
+        // word. The canonical samples are 10, 11, 12 on slice 0 and
+        // 20, 21, 22 on slice 1, so the Value's physical bytes are
+        // 11, 10, 0, 12 and 21, 20, 0, 22, and the decoded voxels come
+        // back in the canonical order, the pad dropped with the word.
+        reset();
+        for instance in 0..2_u32 {
+            let pixel = if instance == 0 {
+                vec![11, 10, 0, 12]
+            } else {
+                vec![21, 20, 0, 22]
+            };
+            stage_slice(
+                18,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel,
+                    rows: 1,
+                    columns: 3,
+                    pixel_vr: "OW",
+                    syntax: EXPLICIT_BE,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(18, 1), 0, "the big-endian series decodes");
+        assert_eq!(
+            residency_slice(18, 0),
+            Some(vec![10, 11, 12]),
+            "slice 0's canonical sample order"
+        );
+        assert_eq!(
+            residency_slice(18, 1),
+            Some(vec![20, 21, 22]),
+            "slice 1's canonical sample order"
+        );
+        assert!(drained_events().is_empty());
+    }
+
+    #[test]
+    fn a_third_series_exceeding_the_summed_budget_evicts_the_least_recently_used() {
+        // S3, the plan's residency ruling at F-203-design.md 640-641 and
+        // the ownership row at 1065: resident volumes evict
+        // least-recently-used under the summed VOLUME_RESIDENCY_BYTES, and
+        // eviction lands an evicted event on the ring. Three 12-byte
+        // series against a 30-byte budget: two fit, the third exceeds the
+        // sum and evicts series 21, the least recently used of the two
+        // residents. The budget is shrunk through the test seam; the rule
+        // it exercises is the constant's own in production.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for series in [21_u32, 22, 23] {
+            for instance in 0..2_u32 {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+        }
+        let first = volume_construct(21, 1);
+        assert_ne!(first, 0);
+        let second = volume_construct(22, 1);
+        assert_ne!(second, 0);
+        let first_id = residency_holds(21).0;
+        assert!(drained_events().is_empty(), "no events before the pressure");
+        let third = volume_construct(23, 1);
+        assert_ne!(third, 0, "the third series fits after the eviction");
+        assert_eq!(
+            residency_holds(21),
+            (0, Vec::new()),
+            "the least recently used residency was evicted"
+        );
+        assert_ne!(residency_holds(22).0, 0, "the newer residency stays");
+        let events = drained_events();
+        assert_eq!(events.len(), 1, "one evicted event");
+        assert_eq!(event(&events, 0).0, KIND_EVICTED, "the evicted kind");
+        assert_eq!(
+            event(&events, 0).1,
+            u32::MAX,
+            "an eviction belongs to no viewport, the cache event's rule"
+        );
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            first_id.to_le_bytes(),
+            "the evicted residency id"
+        );
+        // The size refusal reads the same shrunk budget field: a series
+        // whose header-computed size exceeds it refuses ResidencyExceeded
+        // from the headers before any decode, exactly as the 256 MiB
+        // constant refuses in production.
+        for instance in 0..2_u32 {
+            stage_slice(
+                24,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    rows: u16::MAX,
+                    columns: u16::MAX,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(24, 1), 0, "over the shrunk budget");
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 22, "ResidencyExceeded");
+        // The refusal keeps the resident state untouched: the two residents
+        // stay, and the refused series' staged set stays for the retry.
+        assert_eq!(
+            with_worker(|worker| worker.residencies.len()).unwrap_or(0),
+            2
+        );
+        assert_ne!(residency_holds(22).0, 0);
+        assert_ne!(residency_holds(23).0, 0);
+        assert_eq!(staged_count(24), Some(2));
+    }
+
+    #[test]
+    fn a_volume_other_cells_hold_survives_a_refused_over_budget_construct() {
+        // Slice C2a review D1, the coordinator ruling: eviction is a cost
+        // the asking cell pays and never one it imposes on another cell,
+        // so a construct that needs room evicts only residencies no
+        // viewport holds or only the constructing viewport holds. Three
+        // cells hold series A and cell 1 constructs series B over the
+        // summed budget: A's every hold is another cell's, so A is not
+        // evictable and the construct refuses ResidencyExceeded by name
+        // instead, landing the refused event, keeping every holder's
+        // residency and evicting nothing.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for instance in 0..2_u32 {
+            stage_slice(
+                51,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        for instance in 0..2_u32 {
+            stage_slice(
+                52,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+                    rows: 3,
+                    columns: 4,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(51, 1), 0);
+        assert_ne!(volume_construct(51, 2), 0);
+        assert_ne!(volume_construct(51, 3), 0);
+        assert_eq!(residency_holds(51).1, vec![1, 2, 3], "three cells hold A");
+        assert!(drained_events().is_empty(), "no events before the pressure");
+        // B's 24 bytes plus A's 12 exceed the 30-byte budget, and no
+        // residency is evictable by the constructing viewport 1.
+        assert_eq!(volume_construct(52, 1), 0, "over the summed budget");
+        let events = drained_events();
+        assert_eq!(events.len(), 1, "one refused event, no evicted event");
+        assert_eq!(event(&events, 0).0, KIND_REFUSED, "the refused kind");
+        assert_eq!(event(&events, 0).1, 1, "the asking viewport");
+        assert_eq!(refusal_code(&events, 0), 22, "ResidencyExceeded");
+        // Every holder keeps its residency, so each cell keeps its last
+        // plane, and the refused series' staged set stays for the retry.
+        let (id, holds) = residency_holds(51);
+        assert_ne!(id, 0, "series A stays resident");
+        assert_eq!(holds, vec![1, 2, 3], "every holder keeps it");
+        assert_eq!(
+            with_worker(|worker| worker.residencies.len()).unwrap_or(0),
+            1
+        );
+        assert_eq!(staged_count(52), Some(2));
+    }
+
+    #[test]
+    fn a_volume_only_the_constructing_viewport_holds_is_evicted_for_its_own_construct() {
+        // Slice C2a review D1, the ruling's replace case: a residency only
+        // the constructing viewport holds is the volume that viewport is
+        // about to stop drawing, so its own construct evicts it least
+        // recently used first. Series 60 is stamped earlier than series
+        // 61 but held by viewport 2, so the unfiltered least-recently-used
+        // sweep this ruling replaces would evict 60 out from under
+        // viewport 2 and this test would see it.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for series in [60_u32, 61] {
+            for instance in 0..2_u32 {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+        }
+        assert_ne!(volume_construct(60, 2), 0);
+        assert_ne!(volume_construct(61, 1), 0);
+        assert_eq!(residency_holds(60).1, vec![2], "viewport 2 holds 60");
+        assert_eq!(residency_holds(61).1, vec![1], "viewport 1 holds 61 alone");
+        let evicted_id = residency_holds(61).0;
+        for instance in 0..2_u32 {
+            stage_slice(
+                62,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        // B's 12 bytes plus the 24 resident exceed the 30-byte budget, and
+        // the constructing viewport's own residency is the only candidate:
+        // evicting it frees exactly the room the construct needs, while
+        // viewport 2's 12 bytes stay beyond reach.
+        assert_ne!(
+            volume_construct(62, 1),
+            0,
+            "the construct evicts its own residency and fits"
+        );
+        let (kept_id, kept_holds) = residency_holds(60);
+        assert_ne!(kept_id, 0, "the other cell's volume stays resident");
+        assert_eq!(kept_holds, vec![2]);
+        assert_eq!(
+            residency_holds(61),
+            (0, Vec::new()),
+            "the constructing viewport's own residency was evicted"
+        );
+        assert_eq!(residency_holds(62).1, vec![1]);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event(&events, 0).0, KIND_EVICTED);
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            evicted_id.to_le_bytes(),
+            "the evicted residency id is the constructing viewport's own"
+        );
+    }
+
+    #[test]
+    fn a_construct_whose_evictable_residencies_free_too_little_refuses_without_evicting() {
+        // Slice C2a review D1, fix round 4: the victims are chosen before
+        // anything is removed, so when every evictable residency together
+        // still frees too little the construct refuses ResidencyExceeded
+        // with the residency table and the ring untouched: no evicted
+        // event lands, then the construct's own refusal path lands the
+        // refused event. Budget 30: viewport 1 holds series 80 at 8 bytes
+        // and viewport 2 holds series 81 at 16. Viewport 1 constructs
+        // series 82 at 16, which is 24 + 16 = 40 over 30, and the only
+        // evictable residency, series 80, frees 8, which leaves
+        // 16 + 16 = 32, still over 30. The construct refuses and viewport
+        // 1's volume must still be resident with its id. The three
+        // fixtures are native 8-bit OB, one sample per pixel, so each
+        // slice's bytes are Rows times Columns, PS3.3 C.7.6.3, and the
+        // series' residency bytes are that summed over the two instances.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for instance in 0..2_u32 {
+            stage_slice(
+                80,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![10, 11, 12, 13],
+                    rows: 2,
+                    columns: 2,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        for instance in 0..2_u32 {
+            stage_slice(
+                81,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![10, 11, 12, 13, 14, 15, 16, 17],
+                    rows: 2,
+                    columns: 4,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(volume_construct(80, 1), 0);
+        assert_ne!(volume_construct(81, 2), 0);
+        let own_id = residency_holds(80).0;
+        let other_id = residency_holds(81).0;
+        assert_eq!(residency_holds(80).1, vec![1], "viewport 1 holds its own");
+        assert_eq!(residency_holds(81).1, vec![2], "viewport 2 holds its own");
+        assert!(drained_events().is_empty(), "no events before the pressure");
+        for instance in 0..2_u32 {
+            stage_slice(
+                82,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![10, 11, 12, 13, 14, 15, 16, 17],
+                    rows: 2,
+                    columns: 4,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(
+            volume_construct(82, 1),
+            0,
+            "the evictable residencies free too little, so the refusal"
+        );
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "only the refused event, never an evicted event first"
+        );
+        assert_eq!(event(&events, 0).0, KIND_REFUSED, "the refused kind");
+        assert_eq!(event(&events, 0).1, 1, "the asking viewport");
+        assert_eq!(refusal_code(&events, 0), 22, "ResidencyExceeded");
+        // The refused construct keeps the resident state untouched: the
+        // constructing viewport's own volume is still resident under the
+        // id it carried before, and so is the other cell's.
+        assert_eq!(
+            residency_holds(80),
+            (own_id, vec![1]),
+            "viewport 1's volume survives its own refused construct"
+        );
+        assert_eq!(
+            residency_holds(81),
+            (other_id, vec![2]),
+            "viewport 2's volume was never a candidate"
+        );
+        assert_eq!(
+            staged_count(82),
+            Some(2),
+            "the staged set stays for the retry"
+        );
+    }
+
+    #[test]
+    fn a_residency_held_by_nobody_is_evicted_first() {
+        // Slice C2a review D1, the ruling's first arm: a residency no
+        // viewport holds is evictable, least recently used first. No
+        // public surface leaves one in the table, the last release drops
+        // the residency outright, so this test plants the state the
+        // ruling names through the same seam the budget uses and pins
+        // the arm against a reading that would evict only the
+        // constructing viewport's own volume.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for series in [71_u32, 72] {
+            for instance in 0..2_u32 {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+        }
+        assert_ne!(volume_construct(71, 1), 0);
+        assert_ne!(volume_construct(72, 1), 0);
+        let kept_id = residency_holds(71).0;
+        let evicted_id = residency_holds(72).0;
+        // The planted hold-free residency is stamped below every construct
+        // stamp, so it is the least recently used candidate too.
+        with_worker(|worker| {
+            if let Some(residency) = worker
+                .residencies
+                .iter_mut()
+                .find(|residency| residency.series == 72)
+            {
+                residency.holds.clear();
+                residency.last_used = 0;
+            }
+        });
+        for instance in 0..2_u32 {
+            stage_slice(
+                73,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(
+            volume_construct(73, 1),
+            0,
+            "the hold-free residency made room"
+        );
+        assert_eq!(
+            residency_holds(72),
+            (0, Vec::new()),
+            "the residency held by nobody was evicted first"
+        );
+        assert_eq!(residency_holds(71).0, kept_id, "the held residency stays");
+        assert_eq!(residency_holds(73).1, vec![1]);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event(&events, 0).0, KIND_EVICTED);
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            evicted_id.to_le_bytes(),
+            "the evicted residency id is the hold-free one"
+        );
+    }
+
+    #[test]
+    fn an_adopt_refreshes_the_recency_the_eviction_reads() {
+        // S3: a construct for a resident series is a use of that residency,
+        // so the adopt refreshes its recency and the next pressure evicts
+        // the other resident, not the adopted one. The ruling's filter
+        // holds alongside it: the constructing viewport holds both
+        // residents alone, so both are evictable and the refreshed
+        // recency is what decides between them.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(30));
+        for series in [41_u32, 42, 43] {
+            for instance in 0..2_u32 {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+        }
+        let first = volume_construct(41, 1);
+        assert_ne!(first, 0);
+        let second = volume_construct(42, 1);
+        assert_ne!(second, 0);
+        assert_eq!(residency_holds(41).1, vec![1]);
+        assert_eq!(residency_holds(42).1, vec![1]);
+        // The adopt from the holding viewport itself refreshes 41's stamp.
+        assert_eq!(volume_construct(41, 1), first);
+        let third = volume_construct(43, 1);
+        assert_ne!(third, 0);
+        assert_ne!(residency_holds(41).0, 0, "the refreshed residency stays");
+        assert_eq!(
+            residency_holds(42),
+            (0, Vec::new()),
+            "the unrefreshed residency was evicted"
+        );
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event(&events, 0).0, KIND_EVICTED);
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            u64::from(second).to_le_bytes(),
+            "the evicted residency id is the second series'"
+        );
+    }
+
+    #[test]
+    fn one_construct_evicts_exactly_the_two_least_recently_used_residencies() {
+        // Slice C2a review pass 4 S1. Two victims in one construct, with a
+        // non-victim residency placed after the victims in the table. The
+        // victims are chosen before anything is removed, so the removal
+        // must run highest table position first: an ascending removal
+        // would shift every later position and evict the non-victim while
+        // the events still name the victims. Budget 36. Viewport 1
+        // constructs series 30, 31 and 32, 12 bytes each, residency ids 1,
+        // 2 and 3, the table holding them in that order. Series 34 is 24
+        // bytes, so two victims free exactly enough, and they are 30 and
+        // 31, the two least recently used. PS3.3 C.7.6.2.1.1 geometry, the
+        // shared slice fixture.
+        reset();
+        with_worker(|worker| worker.set_residency_budget(36));
+        for series in [30_u32, 31, 32] {
+            for instance in 0..2_u32 {
+                stage_slice(
+                    series,
+                    instance,
+                    &SliceSpec {
+                        instance,
+                        ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                        ..SliceSpec::default()
+                    },
+                );
+            }
+        }
+        assert_eq!(volume_construct(30, 1), 1, "the first residency id");
+        assert_eq!(volume_construct(31, 1), 2, "the second residency id");
+        assert_eq!(volume_construct(32, 1), 3, "the third residency id");
+        assert!(drained_events().is_empty(), "no events before the pressure");
+        for instance in 0..4_u32 {
+            stage_slice(
+                34,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_ne!(
+            volume_construct(34, 1),
+            0,
+            "the construct fits after two evictions"
+        );
+        // The two victims are gone, each by id, and the non-victim that
+        // the table placed after them keeps its residency and its hold.
+        assert_eq!(
+            residency_holds(30),
+            (0, Vec::new()),
+            "the least recently used residency was evicted"
+        );
+        assert_eq!(
+            residency_holds(31),
+            (0, Vec::new()),
+            "the second least recently used residency was evicted"
+        );
+        assert_eq!(
+            residency_holds(32),
+            (3, vec![1]),
+            "the non-victim stays with its id and its hold"
+        );
+        // Exactly two evicted events, naming exactly the two victims' ids.
+        // The plan fixes no event order, so the pair is compared as a set.
+        let events = drained_events();
+        assert_eq!(events.len(), 2, "one evicted event per victim");
+        assert_eq!(event(&events, 0).0, KIND_EVICTED, "the evicted kind");
+        assert_eq!(event(&events, 1).0, KIND_EVICTED, "the evicted kind");
+        let mut evicted = [
+            u64::from_le_bytes(payload_bytes::<8>(&event(&events, 0).2, 0)),
+            u64::from_le_bytes(payload_bytes::<8>(&event(&events, 1).2, 0)),
+        ];
+        evicted.sort_unstable();
+        assert_eq!(
+            evicted,
+            [1, 2],
+            "the events name the two victims and not the non-victim"
+        );
+        assert_eq!(
+            residency_count(),
+            2,
+            "the two survivors are the non-victim and the new volume"
+        );
+    }
+
+    #[test]
+    fn a_syntax_the_registry_does_not_register_refuses_by_name() {
+        // D2, the named refusal: the registry registers the image syntaxes
+        // only, so an encapsulated Pixel Data whose transfer syntax it
+        // does not register refuses by name during the header pass
+        // instead of decoding or drawing a wrong value. MPEG-2 MP@ML,
+        // PS3.6 Table A-1, is a stream syntax no frame decoder covers,
+        // PS3.5 8.2. The refusal keeps the staged set, so the retry AC16
+        // asks for can construct it unchanged.
+        reset();
+        for instance in 0..2_u32 {
+            stage_slice(
+                17,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![20, 21, 22, 23, 24, 25],
+                    syntax: MPEG2,
+                    encapsulated_pixel: true,
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(17, 1), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 6, "UnsupportedSyntax");
+        assert!(with_worker(|worker| worker.residencies.is_empty()).unwrap_or(false));
+        assert_eq!(
+            staged_count(17),
+            Some(2),
+            "the refusal keeps the staged set"
+        );
+    }
+
+    #[test]
+    fn a_residency_reference_counts_viewports_and_frees_on_the_last_release() {
+        reset();
+        for instance in 0..2_u32 {
+            stage_slice(
+                13,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![20, 21, 22, 23, 24, 25],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        // The first construct builds and holds for viewport 1.
+        let first = volume_construct(13, 1);
+        assert_ne!(first, 0);
+        // A construct from a second viewport adopts the same residency and
+        // adds its hold.
+        assert_eq!(volume_construct(13, 2), first);
+        assert_eq!(residency_holds(13), (u64::from(first), vec![1, 2]));
+        // A second construct from the same viewport does not count twice.
+        assert_eq!(volume_construct(13, 1), first);
+        assert_eq!(residency_holds(13).1, vec![1, 2]);
+
+        // Releasing a holding viewport leaves the residency for the other,
+        // and the release still lands its released event: kind 7 is a
+        // per-viewport hold release, the plan's released-per-viewport
+        // ruling, never a statement that the volume is gone.
+        assert_eq!(volume_release(13, 1), 1);
+        assert_eq!(residency_holds(13).1, vec![2]);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event(&events, 0).0, 7, "the released kind");
+        assert_eq!(event(&events, 0).1, 1, "the releasing viewport");
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            u64::from(first).to_le_bytes(),
+            "the still-resident residency id"
+        );
+        // The residency survives the non-last release.
+        assert_ne!(residency_holds(13).0, 0);
+        // Releasing a viewport that holds nothing changes nothing.
+        assert_eq!(volume_release(13, 1), 0);
+        // The last hold frees the volume.
+        assert_eq!(volume_release(13, 2), 1);
+        assert!(with_worker(|worker| worker.residencies.is_empty()).unwrap_or(false));
+        // Nothing is left to release.
+        assert_eq!(volume_release(13, 2), 0);
+    }
+
+    #[test]
+    fn ring_events_carry_the_residency_id_payload() {
+        // The ring payload is the volume worker's own 32-byte layout: the
+        // residency id is a u64 at bytes 0..8 on every kind, and the
+        // refused kind 3 adds the refusal code as a u32 at bytes 8..12.
+        reset();
+        // One refusal with no residency: id bytes all zero, code NotStaged.
+        assert_eq!(volume_construct(14, 3), 0);
+        // One construct and one release with residency id 1.
+        for instance in 0..2_u32 {
+            stage_slice(
+                14,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    pixel: vec![20, 21, 22, 23, 24, 25],
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        assert_eq!(volume_construct(14, 3), 1);
+        assert_eq!(volume_release(14, 3), 1);
+        let events = drained_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(event(&events, 0).0, 3, "the refused kind");
+        assert_eq!(event(&events, 0).1, 3, "the asking viewport");
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            [0_u8; 8],
+            "no residency exists"
+        );
+        assert_eq!(refusal_code(&events, 0), 2, "NotStaged");
+        assert_eq!(
+            payload_bytes::<20>(&event(&events, 0).2, 12),
+            [0_u8; 20],
+            "the rest stays zero"
+        );
+        assert_eq!(event(&events, 1).0, 7, "the released kind");
+        assert_eq!(event(&events, 1).1, 3, "the releasing viewport");
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 1).2, 0),
+            1_u64.to_le_bytes(),
+            "the residency id"
+        );
+        assert_eq!(
+            payload_bytes::<24>(&event(&events, 1).2, 8),
+            [0_u8; 24],
+            "the rest stays zero"
+        );
+    }
+
+    #[test]
+    fn volume_write_bulk_refuses_a_foreign_ticket_and_a_wrong_length() {
+        reset();
+        assert_ne!(volume_alloc(6), 0);
+        let ticket = volume_bulk_ticket();
+        assert!(!volume_write_bulk(ticket.wrapping_add(1), &[0; 6]));
+        assert!(!volume_write_bulk(ticket, &[0; 5]));
+        assert!(volume_write_bulk(ticket, &[1, 2, 3, 4, 5, 6]));
+        // The staged bytes are the written ones, read back through the
+        // slot the construct will parse.
+        let staged = with_worker(|worker| worker.bulk.as_ref().map(|bulk| bulk.bytes.clone()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        assert_eq!(staged, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    // ------------------------------------------------------------------
+    // Slice C2b: the plane, window, probe and recovery. Every expected
+    // value below is hand-computed from the plan's fixtures and cites its
+    // DICOM section, never read from the implementation.
+    // ------------------------------------------------------------------
+
+    /// The reference chain of AC7's fixture: the worker builds the series'
+    /// ModalityTransform, slope 2 and intercept -1024, into stage 1 and the
+    /// requested window into stage 2, PS3.3 C.11.1 and C.11.2. The hand
+    /// computations: stored 100.5 arrives as `100.5 * 2 - 1024` = -823;
+    /// LINEAR, PS3.3 C.11.2.1.2.1, `c' = c - 0.5` = -823.5 and
+    /// `w' = w - 1` = 3, `y = ((x - c')/w' + 0.5) * 255` puts -823 at
+    /// 170.0 and `display_index` at 170; under invert the presentation
+    /// reflects it to 85; LINEAR_EXACT, PS3.3 C.11.2.1.3.2,
+    /// `y = ((x - c)/w + 0.5) * 255` puts -823 at 127.5 and the byte at
+    /// 128.
+    fn fixture_chain(centre: f32, width: f32, invert: bool, function: VoiFunction) -> Presentation {
+        let modality = ModalityTransform::new(None, Some(2.0), Some(-1024.0));
+        let Ok(modality) = modality else {
+            unreachable!("slope 2 and intercept -1024 are finite")
+        };
+        let voi = VoiTransform::new(None, &[centre], &[width], 0, function, 0.0, 255.0);
+        let Ok(voi) = voi else {
+            unreachable!("the fixture window is inside the VOI domain")
+        };
+        let evidence = if invert {
+            PresentationLutEvidence::Shape(PresentationLutShape::Inverse)
+        } else {
+            PresentationLutEvidence::Absent
+        };
+        let chain = LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            evidence,
+        );
+        let Ok(chain) = chain else {
+            unreachable!("the monochrome chain is in domain")
+        };
+        Presentation::new(
+            chain,
+            PhotometricInterpretation::Monochrome2,
+            evidence,
+            Colormap::Grey,
+        )
+    }
+
+    /// One direct `present_cpu_plane` reference at a 1:1 texel box, the
+    /// expected tier C frame for `image` under the named window.
+    fn direct_frame(
+        css_width: f64,
+        css_height: f64,
+        column_mm: f64,
+        row_mm: f64,
+        presentation: &Presentation,
+        image: &OrthoImage,
+        background: Background,
+    ) -> Vec<u8> {
+        let mut raster = match CpuRaster::open(css_width, css_height, 1.0) {
+            Ok(raster) => raster,
+            Err(_) => unreachable!("the reference box is finite and positive"),
+        };
+        let mut view = View::new();
+        view.set_spacing(column_mm, row_mm);
+        view.fit(css_width, css_height, image.width, image.height);
+        raster.invalidate();
+        let quality = RasterQuality::Settled {
+            generation: raster.generation(),
+        };
+        let device = raster.device();
+        let mut out = vec![
+            9_u8;
+            usize::try_from(device[0])
+                .unwrap_or(0)
+                .saturating_mul(usize::try_from(device[1]).unwrap_or(0))
+                .saturating_mul(4)
+        ];
+        let drawn = present_cpu_plane(
+            &mut raster,
+            &view,
+            presentation,
+            image,
+            background,
+            quality,
+            &mut out,
+        );
+        match drawn {
+            Ok(result) => assert!(result.wrote, "the reference frame was written"),
+            Err(_) => unreachable!("the reference present was asserted ok"),
+        }
+        out
+    }
+
+    /// The AC2 first plane's fractional sample, Tests row 2 and AC7's
+    /// second plane: pixel (0, 0) of a plane with origin `(0.8, 0, 10)`
+    /// sits at index `(0.5, 0, 1)` and trilinear-reads `(100 + 101) / 2` =
+    /// 100.5 stored, PS3.3 C.7.6.2.1-1. The one-texel pin carries exactly
+    /// that sample.
+    fn fractional_sample() -> OrthoImage {
+        OrthoImage {
+            width: 1,
+            height: 1,
+            column_mm: 1.0,
+            row_mm: 1.0,
+            samples: vec![PlaneSample::Present(100.5)],
+        }
+    }
+
+    #[test]
+    fn direction_letter_follows_the_patient_axes() {
+        // PS3.3 C.7.6.1.1.1's patient axes: +x is toward the patient's
+        // left, +y toward the posterior, +z toward the head. The
+        // direction-to-letter rule names the letter of the direction
+        // itself, and the edges take the opposites in left, right, top,
+        // bottom order, the native preview's rule re-derived here.
+        let cases: [(f64, f64, f64, &str); 6] = [
+            (1.0, 0.0, 0.0, "L"),
+            (-1.0, 0.0, 0.0, "R"),
+            (0.0, 1.0, 0.0, "P"),
+            (0.0, -1.0, 0.0, "A"),
+            (0.0, 0.0, 1.0, "H"),
+            (0.0, 0.0, -1.0, "F"),
+        ];
+        for (x, y, z, want) in cases {
+            assert_eq!(direction_letter(x, y, z), want);
+        }
+        for (letter, opposite) in [
+            ("L", "R"),
+            ("R", "L"),
+            ("A", "P"),
+            ("P", "A"),
+            ("H", "F"),
+            ("F", "H"),
+        ] {
+            assert_eq!(opposite_letter(letter), opposite);
+        }
+    }
+
+    #[test]
+    fn the_plane_refusal_vocabulary_keeps_one_code_per_name() {
+        // The ring event carries the code at payload bytes 8..12 and the
+        // status reply the name, so the two vocabularies live in one table.
+        // 26 and 27 are the plane path's own VolumeError refusals, moved
+        // out of the unreachable lump they shared, and 29 upward are the
+        // plane, window, probe and recovery refusals this slice adds.
+        assert_eq!(VolumeRefusal::NotStaged.code(), 2);
+        assert_eq!(VolumeRefusal::Decode.code(), 7);
+        assert_eq!(
+            VolumeRefusal::Volume(VolumeError::PlaneOutOfRange {
+                axis: 2,
+                index: 9.0
+            })
+            .code(),
+            26
+        );
+        assert_eq!(VolumeRefusal::Volume(VolumeError::ObliquePlane).code(), 27);
+        assert_eq!(VolumeRefusal::NoCell.code(), 29);
+        assert_eq!(VolumeRefusal::UnknownResidency.code(), 30);
+        assert_eq!(VolumeRefusal::WrongResidency.code(), 31);
+        assert_eq!(VolumeRefusal::DeviceLost.code(), 32);
+        assert_eq!(VolumeRefusal::PlaneMode.code(), 33);
+        assert_eq!(VolumeRefusal::Capacity.code(), 34);
+        assert_eq!(VolumeRefusal::Window.code(), 35);
+        assert_eq!(VolumeRefusal::NoSample.code(), 36);
+        assert_eq!(VolumeRefusal::PlaneIncomplete.code(), 37);
+        assert_eq!(VolumeRefusal::OversizePlane.code(), 38);
+        assert_eq!(
+            VolumeRefusal::Raster(ocelli_render::RasterError::Length).code(),
+            39
+        );
+        assert_eq!(VolumeRefusal::SecondInterpolant.code(), 40);
+        assert_eq!(VolumeRefusal::TierCUnavailable.code(), 41);
+        assert_eq!(
+            VolumeRefusal::Graph("the graph refused".to_owned()).code(),
+            42
+        );
+        // N2, review pass 4: 43 to 45 stand in the same table, so a
+        // renumber in Rust cannot pass every row silent.
+        assert_eq!(VolumeRefusal::StackPositions.code(), 43);
+        assert_eq!(VolumeRefusal::FileWindowIndex.code(), 44);
+        assert_eq!(VolumeRefusal::DeviceOpen.code(), 45);
+        // Every name is non-empty, so the status reply never carries a
+        // blank refusal name.
+        let named: [&str; 6] = [
+            VolumeRefusal::NoCell.name(),
+            VolumeRefusal::UnknownResidency.name(),
+            VolumeRefusal::DeviceLost.name(),
+            VolumeRefusal::PlaneMode.name(),
+            VolumeRefusal::NoSample.name(),
+            VolumeRefusal::Graph("the graph refused".to_owned()).name(),
+        ];
+        assert!(named.iter().all(|name| !name.is_empty()));
+    }
+
+    #[test]
+    fn the_resize_refusals_name_their_own_cause_not_the_binds_device_open() {
+        // S1, review pass 5 and the pass 6 lead ruling: the resize's own
+        // refusals answer their own nonzero code and fixed name, distinct
+        // from the bind's device-open, and every canvas-table rejection the
+        // resize can raise is mapped on its own. The map function the
+        // glue's resize arm calls is the half the worker guard cannot
+        // produce: the rejection's own text is never echoed, and the name
+        // string it answers is the vocabulary's own word, so the worker's
+        // transcription resolves it to the code. Only the surface extent's
+        // ExtentUnavailable is the oversize surface, pass 6 S1: a busy
+        // table, an absent surface, tier C with no device and each surface
+        // cause are named for what they are.
+        let map = super::resize_surface_refusal;
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::ViewportRange),
+            VolumeRefusal::ViewportRange.name()
+        );
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::ViewportRange),
+            "viewport-out-of-range"
+        );
+        assert_eq!(VolumeRefusal::ViewportRange.code(), 49);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::TableBusy),
+            "table-busy"
+        );
+        assert_eq!(VolumeRefusal::TableBusy.code(), 50);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::NoSurface),
+            "no-surface"
+        );
+        assert_eq!(VolumeRefusal::NoSurface.code(), 51);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::TierCNoDevice),
+            "tier-c-no-device"
+        );
+        assert_eq!(VolumeRefusal::TierCNoDevice.code(), 52);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::ExtentUnavailable
+            )),
+            "oversize-surface"
+        );
+        assert_eq!(VolumeRefusal::OversizeSurface.code(), 46);
+        assert_eq!(VolumeRefusal::OversizeSurface.name(), "oversize-surface");
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::NotAttached
+            )),
+            "no-surface"
+        );
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::EmptyExtent
+            )),
+            "empty-extent"
+        );
+        assert_eq!(VolumeRefusal::EmptyExtent.code(), 53);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::NoRenderAttachment
+            )),
+            "no-render-attachment"
+        );
+        assert_eq!(VolumeRefusal::NoRenderAttachment.code(), 54);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::NoPresentMode
+            )),
+            "no-present-mode"
+        );
+        assert_eq!(VolumeRefusal::NoPresentMode.code(), 55);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::NoAlphaMode
+            )),
+            "no-alpha-mode"
+        );
+        assert_eq!(VolumeRefusal::NoAlphaMode.code(), 56);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::FormatDiffers
+            )),
+            "surface-format"
+        );
+        assert_eq!(VolumeRefusal::SurfaceFormat.code(), 57);
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Surface(
+                ocelli_render::SurfaceError::Create(
+                    "wgpu surface reconfigure failed: the surface is outdated".to_owned()
+                )
+            )),
+            "surface-create"
+        );
+        assert_eq!(VolumeRefusal::SurfaceCreate.code(), 58);
+        // The extent cause is the scale refusal's, the same backing-store
+        // input the glue names device-scale before the table is touched.
+        assert_eq!(
+            map(crate::canvas_rejection::ResizeRejection::Extent(
+                ocelli_render::ExtentError::NonPositiveRatio
+            )),
+            "device-scale"
+        );
+        let scale = super::resize_scale_refusal(ocelli_render::ExtentError::NonPositiveRatio);
+        assert_eq!(scale, "device-scale");
+        assert_eq!(VolumeRefusal::DeviceScale.code(), 47);
+        assert_eq!(VolumeRefusal::DeviceScale.name(), "device-scale");
+        let extent = super::tier_c_extent_refusal(ocelli_render::ExtentError::NonFinite);
+        assert_eq!(extent, "tier-c-extent");
+        assert_eq!(VolumeRefusal::TierCExtent.code(), 48);
+        assert_eq!(VolumeRefusal::TierCExtent.name(), "tier-c-extent");
+        // Distinct from the bind's device-open, and never code 0.
+        assert_eq!(VolumeRefusal::DeviceOpen.code(), 45);
+        for refusal in [
+            VolumeRefusal::OversizeSurface,
+            VolumeRefusal::DeviceScale,
+            VolumeRefusal::TierCExtent,
+            VolumeRefusal::ViewportRange,
+            VolumeRefusal::TableBusy,
+            VolumeRefusal::NoSurface,
+            VolumeRefusal::TierCNoDevice,
+            VolumeRefusal::EmptyExtent,
+            VolumeRefusal::NoRenderAttachment,
+            VolumeRefusal::NoPresentMode,
+            VolumeRefusal::NoAlphaMode,
+            VolumeRefusal::SurfaceFormat,
+            VolumeRefusal::SurfaceCreate,
+        ] {
+            let name = refusal.clone().name();
+            assert_ne!(
+                refusal.clone().code(),
+                45,
+                "{} is not the bind's device-open",
+                name
+            );
+            assert_ne!(refusal.clone().code(), 0, "{} is never code 0", name);
+            assert!(!name.is_empty(), "{} is never a blank name", name);
+        }
+        // The rejection's own text is never echoed: the wgpu wording behind
+        // a surface create never reaches the name, and the mapped names are
+        // the vocabulary's own words.
+        let surface = map(crate::canvas_rejection::ResizeRejection::Surface(
+            ocelli_render::SurfaceError::Create(
+                "wgpu surface reconfigure failed: the surface is outdated".to_owned(),
+            ),
+        ));
+        assert!(!surface.contains("wgpu"));
+        assert!(!surface.contains("outdated"));
+    }
+
+    #[test]
+    fn named_planes_report_their_own_spacing_facts_and_edge_letters() {
+        // AC6 on the AC1 fixture. The sagittal plane of the volume holds
+        // axis 0 still and steps axis 1 along the display row and axis 2
+        // down the display column: width 3, height 3, `column_mm` 0.8 and
+        // `row_mm` 10.0 from the OrthoImage itself, not the acquired
+        // slice's 0.8 and 1.6, PS3.3 C.7.6.2.1-1. The letters come from
+        // the plane's own cosines: display row (0,1,0) names P on the
+        // right and A on the left, display column (0,0,-1) names F at the
+        // bottom and H at the top, the plan's left A, right P, top H,
+        // bottom F. Superior is at the top: row 0 is the largest patient
+        // z of the two ends. Every named plane has zero absent samples.
+        // The coronal plane at j = 1 pixel (3, 0) holds voxel (3, 1, 2) =
+        // 213, the plan's far-corner value.
+        reset();
+        stage_ac1(10, "1", "0");
+        bind_cpu_cells(1, 8.0, 8.0);
+        let handle = volume_construct(10, 0);
+        assert_ne!(handle, 0, "the AC1 volume constructs");
+        // Acquired.
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let facts = require(cell_facts(0), "the acquired plane's facts");
+        assert_eq!((facts.width, facts.height), (4, 3));
+        assert!((facts.column_mm - 1.6).abs() < 1e-12);
+        assert!((facts.row_mm - 0.8).abs() < 1e-12);
+        assert_eq!(facts.absent, 0, "the acquired plane is complete");
+        assert_eq!(facts.letters, ['R', 'L', 'A', 'P']);
+        // Patient axial, the same plane under its patient name.
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        let facts = require(cell_facts(0), "the axial plane's facts");
+        assert_eq!((facts.width, facts.height), (4, 3));
+        assert!((facts.column_mm - 1.6).abs() < 1e-12);
+        assert!((facts.row_mm - 0.8).abs() < 1e-12);
+        assert_eq!(facts.absent, 0);
+        assert_eq!(facts.letters, ['R', 'L', 'A', 'P']);
+        // Patient sagittal at i = 2.
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
+        let facts = require(cell_facts(0), "the sagittal plane's facts");
+        assert_eq!(facts.residency, u64::from(handle));
+        assert_eq!((facts.width, facts.height), (3, 3));
+        assert!((facts.column_mm - 0.8).abs() < 1e-12);
+        assert!((facts.row_mm - 10.0).abs() < 1e-12);
+        assert_eq!(facts.absent, 0, "the sagittal plane is complete");
+        assert_eq!(facts.letters, ['A', 'P', 'H', 'F']);
+        // The sagittal reply's aspect through the page's greyAspect is
+        // aspectX 1 and aspectY 12.5: row_mm over column_mm.
+        assert!((facts.row_mm / facts.column_mm - 12.5).abs() < 1e-9);
+        // Superior at the top: pixel (0, 0) is at patient z 20, the larger
+        // end, and pixel (0, 2) at z 0.
+        let record = volume_probe(handle, 0, 0, 0);
+        let (_, _, patient) = decoded_probe(&record);
+        assert!((patient[2] - 20.0).abs() < 1e-9, "row 0 is superior");
+        let record = volume_probe(handle, 0, 0, 2);
+        let (_, _, patient) = decoded_probe(&record);
+        assert!(patient[2].abs() < 1e-9, "row 2 is inferior");
+        // The sagittal readout of the AC8 cross-check: pixel (1, 0) is
+        // voxel (2, 1, 2) = 212 at (3.2, 0.8, 20.0).
+        let record = volume_probe(handle, 0, 1, 0);
+        let (id, value, patient) = decoded_probe(&record);
+        assert_eq!(id, u64::from(handle));
+        assert!((value - 212.0).abs() < 1e-4);
+        assert!((patient[0] - 3.2).abs() < 1e-9);
+        assert!((patient[1] - 0.8).abs() < 1e-9);
+        assert!((patient[2] - 20.0).abs() < 1e-9);
+        // Patient coronal at j = 1: width 4, height 3, `column_mm` 1.6,
+        // `row_mm` 10.0, the letters left R, right L, top H, bottom F, and
+        // the far corner pixel (3, 0) holds voxel (3, 1, 2) = 213 at
+        // (4.8, 0.8, 20.0).
+        assert_eq!(volume_plane(handle, 0, 3, 1.0, 0.0, 0.0), 1);
+        let facts = require(cell_facts(0), "the coronal plane's facts");
+        assert_eq!((facts.width, facts.height), (4, 3));
+        assert!((facts.column_mm - 1.6).abs() < 1e-12);
+        assert!((facts.row_mm - 10.0).abs() < 1e-12);
+        assert_eq!(facts.absent, 0, "the coronal plane is complete");
+        assert_eq!(facts.letters, ['R', 'L', 'H', 'F']);
+        let record = volume_probe(handle, 0, 3, 0);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!((value - 213.0).abs() < 1e-4);
+        assert!((patient[0] - 4.8).abs() < 1e-9);
+        assert!((patient[1] - 0.8).abs() < 1e-9);
+        assert!((patient[2] - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_coronally_acquired_volume_shows_its_own_plane_under_acquired() {
+        // AC6 on Fixture P. IOP `1\0\0\0\0\-1`, IPP `(0, 10k, 0)`, so the
+        // slice normal is `(1,0,0) x (0,0,-1)` = `(0,1,0)` and the IPP step
+        // lies along it, PS3.3 C.7.6.2.1-1. Voxel (i, j, k) sits at
+        // (1.6i, 10k, -0.8j) and holds 100k + 10j + i. "Acquired" at k = 1
+        // reads voxel (2, 0, 1) = 102 at pixel (2, 0); the patient
+        // sagittal at i = 2 reads voxel (2, 1, 2) = 212 at pixel (2, 1),
+        // which a volume-axis sagittal would answer 122; the patient axial
+        // at j = 1 reads voxel (2, 1, 0) = 12 at pixel (2, 0). Every
+        // named plane is complete.
+        reset();
+        stage_fixture_p(11);
+        bind_cpu_cells(1, 8.0, 8.0);
+        let handle = volume_construct(11, 0);
+        assert_ne!(handle, 0, "Fixture P constructs");
+        // Acquired at k = 1: the acquisition's own plane.
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let facts = require(cell_facts(0), "the acquired plane's facts");
+        assert_eq!((facts.width, facts.height), (4, 3));
+        assert!((facts.column_mm - 1.6).abs() < 1e-12);
+        assert!((facts.row_mm - 0.8).abs() < 1e-12);
+        assert_eq!(facts.absent, 0);
+        assert_eq!(facts.letters, ['R', 'L', 'H', 'F']);
+        let record = volume_probe(handle, 0, 2, 0);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!((value - 102.0).abs() < 1e-4, "voxel (2, 0, 1) = 102");
+        assert!((patient[0] - 3.2).abs() < 1e-9);
+        assert!((patient[1] - 10.0).abs() < 1e-9);
+        assert!(patient[2].abs() < 1e-9);
+        // Patient sagittal at i = 2: display row along the normal (0,1,0),
+        // display column along the column cosine (0,0,-1), width 3,
+        // height 3, `column_mm` 10, `row_mm` 0.8, pixel (2, 1) = voxel
+        // (2, 1, 2) = 212 at (3.2, 20, -0.8).
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
+        let facts = require(cell_facts(0), "the sagittal plane's facts");
+        assert_eq!((facts.width, facts.height), (3, 3));
+        assert!((facts.column_mm - 10.0).abs() < 1e-12);
+        assert!((facts.row_mm - 0.8).abs() < 1e-12);
+        assert_eq!(facts.absent, 0);
+        assert_eq!(facts.letters, ['A', 'P', 'H', 'F']);
+        let record = volume_probe(handle, 0, 2, 1);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!((value - 212.0).abs() < 1e-4, "voxel (2, 1, 2) = 212");
+        assert!((patient[0] - 3.2).abs() < 1e-9);
+        assert!((patient[1] - 20.0).abs() < 1e-9);
+        assert!((patient[2] + 0.8).abs() < 1e-9);
+        // Patient axial at j = 1: width 4, height 3, `column_mm` 1.6,
+        // `row_mm` 10, pixel (2, 0) = voxel (2, 1, 0) = 12.
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        let facts = require(cell_facts(0), "the axial plane's facts");
+        assert_eq!((facts.width, facts.height), (4, 3));
+        assert!((facts.column_mm - 1.6).abs() < 1e-12);
+        assert!((facts.row_mm - 10.0).abs() < 1e-12);
+        assert_eq!(facts.absent, 0);
+        let record = volume_probe(handle, 0, 2, 0);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!((value - 12.0).abs() < 1e-4, "voxel (2, 1, 0) = 12");
+        // Voxel (2, 1, 0) sits at (1.6 * 2, 10 * 0, -0.8 * 1), the plan's
+        // fixture P placement, PS3.3 C.7.6.2.1-1.
+        assert!((patient[0] - 3.2).abs() < 1e-9);
+        assert!(patient[1].abs() < 1e-9);
+        assert!((patient[2] + 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_acquired_index_is_mapped_from_the_stack_position_to_the_spatial_slice() {
+        // D6's ruling, the reversed series: four axial slices whose
+        // Instance Numbers ascend while z descends, PS3.3 C.7.6.2.1-1.
+        // Slice k carries IPP z (3-k)*5, so the stack position k and the
+        // spatial slice 3-k name different slices, and the voxel value
+        // 10k + i names its own slice. The acquired plane at the stack
+        // position p must draw the slice that holds k=p, whose probe at
+        // column 0 reads 10p at patient z (3-p)*5, never the spatial
+        // slice at the same index.
+        reset();
+        for k in 0..4_u32 {
+            let mut pixel = Vec::new();
+            for _j in 0..2_u32 {
+                for i in 0..3_u32 {
+                    pixel.push(
+                        u8::try_from(10 * k + i)
+                            .unwrap_or_else(|_| unreachable!("the fixture value is at most 32")),
+                    );
+                }
+            }
+            stage(
+                20,
+                k,
+                k,
+                &slice_file(&SliceSpec {
+                    instance: k,
+                    ipp: [0.0, 0.0, f64::from(3 - k) * 5.0],
+                    pixel,
+                    rows: 2,
+                    columns: 3,
+                    iop: "1\\0\\0\\0\\1\\0",
+                    spacing: "1.0\\1.0",
+                    ..SliceSpec::default()
+                }),
+                0,
+                "",
+            );
+        }
+        bind_cpu_cells(1, 8.0, 8.0);
+        let handle = volume_construct(20, 0);
+        assert_ne!(handle, 0, "the reversed volume constructs");
+        // The acquired plane at stack position 1 draws k=1: the probe at
+        // column 0 reads 10 and the patient z is 5. The stack position
+        // sent as the spatial index would draw sorted slice 1, k=2, value
+        // 20 at z 10, the quietly wrong slice.
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let record = volume_probe(handle, 0, 0, 0);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!(
+            (value - 10.0).abs() < 1e-4,
+            "stack position 1 holds k=1, probe {value}"
+        );
+        assert!(
+            (patient[2] - 10.0).abs() < 1e-9,
+            "k=1 sits at z (3-1)*5 = 10, got z {}",
+            patient[2]
+        );
+        // Every stack position maps, in both directions of the reversal.
+        for p in 0..4_u32 {
+            assert_eq!(volume_plane(handle, 0, 0, f64::from(p), 0.0, 0.0), 1);
+            let record = volume_probe(handle, 0, 0, 0);
+            let (_, value, patient) = decoded_probe(&record);
+            assert!(
+                (f64::from(value) - f64::from(10 * p)).abs() < 1e-4,
+                "stack position {p} holds k={p}, probe {value}"
+            );
+            assert!(
+                (patient[2] - f64::from((3 - p) * 5)).abs() < 1e-9,
+                "k={p} sits at z {}, got z {}",
+                (3 - p) * 5,
+                patient[2]
+            );
+        }
+        // The named patient planes take spatial indices directly: axial
+        // slice 0 is the sorted first slice, k=3, whose probe reads 30.
+        assert_eq!(volume_plane(handle, 0, 1, 0.0, 0.0, 0.0), 1);
+        let record = volume_probe(handle, 0, 0, 0);
+        let (_, value, _) = decoded_probe(&record);
+        assert!(
+            (value - 30.0).abs() < 1e-4,
+            "axial slice 0 is k=3, probe {value}"
+        );
+        // A stack position past the staged count refuses by the plane
+        // index's own name, code 26, and keeps the last plane.
+        let _ = drained_events();
+        let facts_before = cell_facts(0);
+        assert_eq!(volume_plane(handle, 0, 0, 4.0, 0.0, 0.0), 0);
+        assert_eq!(refusal_code(&drained_events(), 0), 26, "PlaneOutOfRange");
+        assert_eq!(cell_facts(0), facts_before, "the last plane stays");
+    }
+
+    #[test]
+    fn the_oblique_constructor_matches_the_hand_computed_thirty_degree_table() {
+        // AC2's constructor fixture, Tests row: `oblique_plane` on the AC1
+        // volume with base axial, 30 and 30 degrees. The first rotation
+        // turns axial viewUp (0,-1,0) about viewRight (1,0,0) by 30
+        // degrees to (0, -0.866025, -0.5), so the display column is
+        // (0, 0.866025, 0.5), and the second turns the display row
+        // (1,0,0) about that rotated viewUp to (0.866025, -0.25,
+        // 0.433013). Output spacing 0.8, half extents 6.6086 mm along the
+        // row and 5.6928 mm along the column, so 19 columns and 17 rows,
+        // PS3.3 C.7.6.2.1-1. The centre pixel (9, 8) is the volume centre
+        // (2.4, 0.8, 10.0) and holds 111.5, pixel (10, 8) holds 112.8971,
+        // pixel (9, 9) holds 124.1603, the stored value being linear in
+        // the index as 100k + 10j + i. Every grid corner is outside the
+        // volume and reads absent.
+        reset();
+        stage_ac1(12, "1", "0");
+        bind_cpu_cells(1, 24.0, 24.0);
+        let handle = volume_construct(12, 0);
+        assert_ne!(handle, 0);
+        // The base plane is the cell's current named plane, axial by
+        // default, so request axial first.
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        assert_eq!(volume_plane(handle, 0, 4, 0.0, 30.0, 30.0), 1);
+        let facts = require(cell_facts(0), "the oblique plane's facts");
+        assert_eq!(
+            (facts.width, facts.height),
+            (19, 17),
+            "the projected bounding box"
+        );
+        assert!(
+            (facts.column_mm - 0.8).abs() < 1e-12,
+            "the smallest spacing"
+        );
+        assert!((facts.row_mm - 0.8).abs() < 1e-12);
+        assert!(facts.absent >= 4, "the grid corners are outside the volume");
+        let record = volume_probe(handle, 0, 9, 8);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!(
+            (value - 111.5).abs() < 1e-3,
+            "the centre pixel, got {value}"
+        );
+        assert!((patient[0] - 2.4).abs() < 1e-6);
+        assert!((patient[1] - 0.8).abs() < 1e-6);
+        assert!((patient[2] - 10.0).abs() < 1e-6);
+        let record = volume_probe(handle, 0, 10, 8);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!(
+            (value - 112.8971).abs() < 1e-3,
+            "the plan's pixel (10, 8), got {value}"
+        );
+        assert!((patient[0] - 3.092820).abs() < 1e-6);
+        assert!((patient[1] - 0.6).abs() < 1e-6);
+        assert!((patient[2] - 10.346410).abs() < 1e-6);
+        let record = volume_probe(handle, 0, 9, 9);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!(
+            (value - 124.1603).abs() < 1e-3,
+            "the plan's pixel (9, 9), got {value}"
+        );
+        assert!((patient[0] - 2.4).abs() < 1e-6);
+        assert!((patient[1] - 1.492820).abs() < 1e-6);
+        assert!((patient[2] - 10.4).abs() < 1e-6);
+        // The corners read absent: the probe refuses them by name in the
+        // 32-byte refusal record, NoSample with the handle the request
+        // named, the lead ruling after slice C2b review pass 1.
+        for (column, row) in [(0_u32, 0_u32), (18, 0), (0, 16), (18, 16)] {
+            let record = volume_probe(handle, 0, column, row);
+            assert_eq!(
+                record.len(),
+                32,
+                "the corner pixel ({column}, {row}) refuses in the fixed record"
+            );
+            assert_eq!(le_u32(&record, 8), 36, "NoSample");
+        }
+    }
+
+    #[test]
+    fn the_probe_replies_the_modality_value_and_the_patient_point() {
+        // AC8. The probe applies the series' ModalityTransform once, slope
+        // 2 and intercept -1024, so stored 112 reads -800 and stored 212
+        // reads -600, and answers the patient point of plane pixel (c, r)
+        // from the plane equation, PS3.3 C.7.6.2.1-1 and PS3.3 C.11.1.
+        // The three planes meet at voxel (2, 1, 1): the axial plane at
+        // k = 1 pixel (2, 1), the sagittal plane at i = 2 pixel (1, 1) and
+        // the coronal plane at j = 1 pixel (2, 1) all read (3.2, 0.8,
+        // 10.0) and -800. A probe that replied the stored number would
+        // answer 112 and 212.
+        reset();
+        stage_ac1(13, "2", "-1024");
+        bind_cpu_cells(1, 8.0, 8.0);
+        let handle = volume_construct(13, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        let record = volume_probe(handle, 0, 2, 1);
+        let (id, value, patient) = decoded_probe(&record);
+        assert_eq!(id, u64::from(handle));
+        assert!((value + 800.0).abs() < 1e-3, "stored 112 reads -800");
+        assert!((patient[0] - 3.2).abs() < 1e-9);
+        assert!((patient[1] - 0.8).abs() < 1e-9);
+        assert!((patient[2] - 10.0).abs() < 1e-9);
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
+        let record = volume_probe(handle, 0, 1, 0);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!((value + 600.0).abs() < 1e-3, "stored 212 reads -600");
+        assert!((patient[0] - 3.2).abs() < 1e-9);
+        assert!((patient[1] - 0.8).abs() < 1e-9);
+        assert!((patient[2] - 20.0).abs() < 1e-9);
+        let record = volume_probe(handle, 0, 1, 1);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!((value + 800.0).abs() < 1e-3);
+        assert!((patient[0] - 3.2).abs() < 1e-9);
+        assert!((patient[1] - 0.8).abs() < 1e-9);
+        assert!((patient[2] - 10.0).abs() < 1e-9);
+        assert_eq!(volume_plane(handle, 0, 3, 1.0, 0.0, 0.0), 1);
+        let record = volume_probe(handle, 0, 2, 1);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!((value + 800.0).abs() < 1e-3);
+        assert!((patient[0] - 3.2).abs() < 1e-9);
+        assert!((patient[1] - 0.8).abs() < 1e-9);
+        assert!((patient[2] - 10.0).abs() < 1e-9);
+        // A pixel outside the grid refuses the probe. The record carries
+        // the refusal instead of being empty, the lead ruling after slice
+        // C2b review pass 1: the handle the request named as a u64 at
+        // 0..8, the refusal's code as a u32 at 8..12 and its name
+        // NUL-padded to 20 bytes at 12..32, so the page can tell an
+        // absent sample, where it shows no value, from a stale residency,
+        // where it discards the reply. The 36-byte value record and this
+        // 32-byte refusal record are told apart by length.
+        let refused = volume_probe(handle, 0, 99, 99);
+        assert_eq!(refused.len(), 32, "the fixed refusal record's length");
+        assert_eq!(bytes_to_u64(&refused, 0), u64::from(handle));
+        assert_eq!(le_u32(&refused, 8), 36, "NoSample");
+        let name = b"no-sample";
+        for (at, byte) in name.iter().enumerate() {
+            assert_eq!(refused.get(12 + at), Some(byte), "the refusal's name");
+        }
+        assert_eq!(
+            refused.get(12 + name.len()),
+            Some(&0),
+            "the name is NUL-padded"
+        );
+        // A stale residency answers wrong-residency and carries the
+        // handle the request named, not the cell's own: the second
+        // series' construct binds cell 0 to no residency of its own, so
+        // probing cell 0 with its handle is stale.
+        stage_ac1(16, "1", "0");
+        let stale = volume_construct(16, 1);
+        assert_ne!(stale, 0);
+        assert_ne!(stale, handle, "the second series is its own residency");
+        let record = volume_probe(stale, 0, 2, 1);
+        assert_eq!(record.len(), 32, "the stale reply is a refusal record too");
+        assert_eq!(bytes_to_u64(&record, 0), u64::from(stale));
+        assert_eq!(le_u32(&record, 8), 31, "WrongResidency");
+        let stale_name = b"wrong-residency";
+        for (at, byte) in stale_name.iter().enumerate() {
+            assert_eq!(record.get(12 + at), Some(byte), "the refusal's name");
+        }
+        assert_eq!(record.get(12 + stale_name.len()), Some(&0));
+        // A handle of 0 names no residency, the longest name the probe can
+        // answer, 17 bytes, inside the 20-byte field, and the residency id
+        // stays 0 because no residency exists to name.
+        let unknown = volume_probe(0, 0, 0, 0);
+        assert_eq!(unknown.len(), 32);
+        assert_eq!(bytes_to_u64(&unknown, 0), 0);
+        assert_eq!(le_u32(&unknown, 8), 30, "UnknownResidency");
+        let unknown_name = b"unknown-residency";
+        for (at, byte) in unknown_name.iter().enumerate() {
+            assert_eq!(unknown.get(12 + at), Some(byte), "the refusal's name");
+        }
+        assert_eq!(unknown.get(12 + unknown_name.len()), Some(&0));
+        // The value record beside them stays 36 bytes and answers the
+        // modality value, so the two shapes cannot be confused.
+        let value_record = volume_probe(handle, 0, 2, 1);
+        assert_eq!(value_record.len(), 36);
+        assert_eq!(bytes_to_u64(&value_record, 0), u64::from(handle));
+    }
+
+    #[test]
+    fn tier_c_window_bytes_follow_the_chain_and_the_function() {
+        // AC7's tier C rows. The 0-degree oblique over the AC1 volume is
+        // built by the constructor at the smallest spacing 0.8, its
+        // display row the axial view right and its display column the
+        // axial view up negated, PS3.3 C.7.6.2.1-1. The half extent along
+        // the row is |1.6 * 3 - 1.6 * 1.5| = 2.4000000000000004 in the
+        // fixture's own floating point, the extent 4.800000000000001, so
+        // the sample count is the ceiling of 4.800000000000001 / 0.8 + 1 =
+        // 7.000000000000002 rounded up to an odd count, 9 columns, and
+        // along the column |0.8 * 2 - 0.8 * 1| = 0.8 gives 1.6 / 0.8 + 1 =
+        // 3 rows exactly. Column 0 sits at patient x about -0.8 and
+        // column 8 at about 5.6, both outside the 0..4.8 volume, so their
+        // samples read absent; column 2 sits at about 0.8 and samples
+        // index i about 0.5, the fractional trilinear read
+        // (100 + 101) / 2 = 100.5 stored. With the fixture chain, slope 2
+        // and intercept -1024, the modality value is -823, and the
+        // hand-computed window bytes are 170 under LINEAR, 85 under
+        // invert and 128 under LINEAR_EXACT, PS3.3 C.11.2.1.2.1 and
+        // C.11.2.1.3.2. A window message changes the bytes without a
+        // re-reslice: the held samples' bits are identical before and
+        // after.
+        reset();
+        stage_ac1(14, "2", "-1024");
+        bind_cpu_cells(1, 9.0, 3.0);
+        let handle = volume_construct(14, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 4, 0.0, 0.0, 0.0), 1);
+        // The fixture window, set before the byte rows so the frame is the
+        // hand-computed one.
+        assert_eq!(volume_window(handle, 0, -823.0, 4.0, 0, 0), 1);
+        let facts = require(cell_facts(0), "the oblique facts");
+        assert_eq!((facts.width, facts.height), (9, 3));
+        assert!(facts.absent >= 6, "columns 0 and 8 are outside the volume");
+        let before = cell_sample_bits(0);
+        assert_eq!(before.len(), 27);
+        // The centre pixel (4, 1) is the volume centre and reads stored
+        // 100 * 1 + 10 * 1 + 1.5 = 111.5, the modality value
+        // 111.5 * 2 - 1024 = -801 through the fixture chain, PS3.3 C.11.1.
+        let record = volume_probe(handle, 0, 4, 1);
+        let (_, value, patient) = decoded_probe(&record);
+        assert!(
+            (value + 801.0).abs() < 1e-3,
+            "the centre pixel, got {value}"
+        );
+        assert!((patient[0] - 2.4).abs() < 1e-6);
+        assert!((patient[1] - 0.8).abs() < 1e-6);
+        assert!((patient[2] - 10.0).abs() < 1e-6);
+        // The 1x1 pins, each the hand computation itself through
+        // present_cpu_plane at a one-texel box.
+        let one = fractional_sample();
+        let linear = fixture_chain(-823.0, 4.0, false, VoiFunction::Linear);
+        let mut raster = match CpuRaster::open(1.0, 1.0, 1.0) {
+            Ok(raster) => raster,
+            Err(_) => unreachable!("the one-texel box is finite"),
+        };
+        raster.invalidate();
+        let mut pinned = vec![9_u8; 4];
+        let quality = RasterQuality::Settled {
+            generation: raster.generation(),
+        };
+        let drawn = present_cpu_plane(
+            &mut raster,
+            &View::new(),
+            &linear,
+            &one,
+            Background::Mask,
+            quality,
+            &mut pinned,
+        );
+        assert!(matches!(drawn, Ok(result) if result.wrote));
+        assert_eq!(
+            pinned.first().copied(),
+            Some(170_u8),
+            "PS3.3 C.11.2.1.2.1: y 170.0 at the modality value -823"
+        );
+        let inverted = fixture_chain(-823.0, 4.0, true, VoiFunction::Linear);
+        let mut raster = match CpuRaster::open(1.0, 1.0, 1.0) {
+            Ok(raster) => raster,
+            Err(_) => unreachable!("the one-texel box is finite"),
+        };
+        raster.invalidate();
+        let mut inverted_pin = vec![9_u8; 4];
+        let quality = RasterQuality::Settled {
+            generation: raster.generation(),
+        };
+        let drawn = present_cpu_plane(
+            &mut raster,
+            &View::new(),
+            &inverted,
+            &one,
+            Background::Mask,
+            quality,
+            &mut inverted_pin,
+        );
+        assert!(matches!(drawn, Ok(result) if result.wrote));
+        assert_eq!(
+            inverted_pin.first().copied(),
+            Some(85_u8),
+            "the inverted window reflects 170 to 85"
+        );
+        let exact = fixture_chain(-823.0, 4.0, false, VoiFunction::LinearExact);
+        let mut raster = match CpuRaster::open(1.0, 1.0, 1.0) {
+            Ok(raster) => raster,
+            Err(_) => unreachable!("the one-texel box is finite"),
+        };
+        raster.invalidate();
+        let mut exact_pin = vec![9_u8; 4];
+        let quality = RasterQuality::Settled {
+            generation: raster.generation(),
+        };
+        let drawn = present_cpu_plane(
+            &mut raster,
+            &View::new(),
+            &exact,
+            &one,
+            Background::Mask,
+            quality,
+            &mut exact_pin,
+        );
+        assert!(matches!(drawn, Ok(result) if result.wrote));
+        assert_eq!(
+            exact_pin.first().copied(),
+            Some(128_u8),
+            "PS3.3 C.11.2.1.3.2: y 127.5 and the byte 128"
+        );
+        // The worker's own frame at the same box equals the direct
+        // reference built from the same hand-computed chain, and it
+        // carries the pinned byte.
+        let reference = direct_frame(
+            9.0,
+            3.0,
+            0.8,
+            0.8,
+            &linear,
+            &cell_held_image(0),
+            Background::Mask,
+        );
+        let drawn = cell_bytes(0);
+        assert_eq!(drawn.len(), reference.len());
+        assert_eq!(
+            drawn, reference,
+            "the worker handed the chain to the raster"
+        );
+        assert!(
+            drawn.contains(&170),
+            "the pinned LINEAR byte is in the frame"
+        );
+        // The window message: invert, no re-reslice, byte 85.
+        assert_eq!(volume_window(handle, 0, -823.0, 4.0, 1, 0), 1);
+        assert_eq!(cell_sample_bits(0), before, "no re-reslice happened");
+        let reference = direct_frame(
+            9.0,
+            3.0,
+            0.8,
+            0.8,
+            &inverted,
+            &cell_held_image(0),
+            Background::Mask,
+        );
+        let drawn = cell_bytes(0);
+        assert_eq!(drawn, reference, "the inverted chain reached the raster");
+        assert!(
+            drawn.contains(&85),
+            "the pinned inverted byte is in the frame"
+        );
+        // LINEAR_EXACT, byte 128.
+        assert_eq!(volume_window(handle, 0, -823.0, 4.0, 0, 1), 1);
+        assert_eq!(cell_sample_bits(0), before, "still no re-reslice");
+        let reference = direct_frame(
+            9.0,
+            3.0,
+            0.8,
+            0.8,
+            &exact,
+            &cell_held_image(0),
+            Background::Mask,
+        );
+        let drawn = cell_bytes(0);
+        assert_eq!(
+            drawn, reference,
+            "the LINEAR_EXACT chain reached the raster"
+        );
+        assert!(
+            drawn.contains(&128),
+            "the pinned LINEAR_EXACT byte is in the frame"
+        );
+    }
+
+    #[test]
+    fn an_oblique_draws_byte_zero_at_its_out_of_volume_corners() {
+        // AC7's background rows on tier C. The 30-degree oblique's grid
+        // corners are outside the volume. Under the window centre -900 and
+        // width 400 the centre pixel's modality value -801 sits at
+        // y = ((-801 + 900.5)/399 + 0.5) * 255 = 191.09 and the byte 191,
+        // reflected to 64 under invert, while the background rule draws
+        // every absent texel display byte 0 under both windows, applied
+        // after the LUT. The worker chose Background::Mask for the
+        // oblique: a Refuse present would have refused the whole plane.
+        reset();
+        stage_ac1(15, "2", "-1024");
+        bind_cpu_cells(1, 19.0, 17.0);
+        let handle = volume_construct(15, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        assert_eq!(volume_plane(handle, 0, 4, 0.0, 30.0, 30.0), 1);
+        assert_eq!(volume_window(handle, 0, -900.0, 400.0, 0, 0), 1);
+        let drawn = cell_bytes(0);
+        assert!(
+            drawn.chunks(4).any(|pixel| pixel == [0, 0, 0, 255]),
+            "the background byte 0 reached the frame"
+        );
+        assert!(
+            drawn.chunks(4).any(|pixel| pixel != [0, 0, 0, 255]),
+            "the present samples are not the background"
+        );
+        let reference = direct_frame(
+            19.0,
+            17.0,
+            0.8,
+            0.8,
+            &fixture_chain(-900.0, 400.0, false, VoiFunction::Linear),
+            &cell_held_image(0),
+            Background::Mask,
+        );
+        assert_eq!(drawn, reference);
+        // Under invert the corners stay byte 0 and the present samples
+        // reflect: the centre pixel's byte 64, not 0.
+        assert_eq!(volume_window(handle, 0, -900.0, 400.0, 1, 0), 1);
+        let drawn = cell_bytes(0);
+        assert!(
+            drawn.chunks(4).any(|pixel| pixel == [0, 0, 0, 255]),
+            "the background byte 0 survives invert"
+        );
+        assert!(
+            drawn.contains(&64),
+            "the reflected present byte 64 is in the frame"
+        );
+        let reference = direct_frame(
+            19.0,
+            17.0,
+            0.8,
+            0.8,
+            &fixture_chain(-900.0, 400.0, true, VoiFunction::Linear),
+            &cell_held_image(0),
+            Background::Mask,
+        );
+        assert_eq!(drawn, reference);
+    }
+
+    #[test]
+    fn the_plane_request_default_window_is_sorted_slice_zero_s_file_window() {
+        // AC4's worker twin and AC7's initial-window row. The slices
+        // arrive in order 2, 1, 0 and carry different window pairs: slice
+        // 0's file window is centre 11, width 4, LINEAR, slice 2's is
+        // centre 211, width 4. With the identity transform, stored 11
+        // under centre 11 width 4 LINEAR sits at y = ((11 - 10.5)/3 +
+        // 0.5) * 255 = 170, and under centre 211 every slice-0 value
+        // falls below the window and reads byte 0. The plane request's
+        // default window is sorted slice 0's file window, which rejects
+        // reading the first slice in arrival order.
+        reset();
+        stage_slice(
+            16,
+            0,
+            &SliceSpec {
+                instance: 0,
+                ipp: [0.0, 0.0, 20.0],
+                rows: 3,
+                columns: 4,
+                pixel: ac1_pixels(2),
+                window: Some(("211", "4")),
+                ..SliceSpec::default()
+            },
+        );
+        stage_slice(
+            16,
+            1,
+            &SliceSpec {
+                instance: 1,
+                ipp: [0.0, 0.0, 10.0],
+                rows: 3,
+                columns: 4,
+                pixel: ac1_pixels(1),
+                window: Some(("111", "4")),
+                ..SliceSpec::default()
+            },
+        );
+        stage_slice(
+            16,
+            2,
+            &SliceSpec {
+                instance: 2,
+                ipp: [0.0, 0.0, 0.0],
+                rows: 3,
+                columns: 4,
+                pixel: ac1_pixels(0),
+                window: Some(("11", "4")),
+                voi_function: Some("LINEAR"),
+                ..SliceSpec::default()
+            },
+        );
+        bind_cpu_cells(1, 4.0, 3.0);
+        let handle = volume_construct(16, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 1, 0.0, 0.0, 0.0), 1);
+        let drawn = cell_bytes(0);
+        // The identity transform: the reference chain is stage 1 identity
+        // and stage 2 the file window of sorted slice 0.
+        let identity = Presentation::new(
+            match LutChain::new(
+                match ModalityTransform::new(None, Some(1.0), Some(0.0)) {
+                    Ok(value) => value,
+                    Err(_) => unreachable!("identity rescale"),
+                },
+                match VoiTransform::new(None, &[11.0], &[4.0], 0, VoiFunction::Linear, 0.0, 255.0) {
+                    Ok(value) => value,
+                    Err(_) => unreachable!("the file window is in domain"),
+                },
+                PhotometricInterpretation::Monochrome2,
+                PresentationLutEvidence::Absent,
+            ) {
+                Ok(value) => value,
+                Err(_) => unreachable!("the monochrome chain is in domain"),
+            },
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+            Colormap::Grey,
+        );
+        let image = cell_held_image(0);
+        let reference = direct_frame(4.0, 3.0, 1.6, 0.8, &identity, &image, Background::Refuse);
+        assert_eq!(drawn, reference, "the default window is slice 0's");
+        assert!(drawn.contains(&170), "stored 11 sits at byte 170");
+        // The wrong window, slice 2's, draws nothing above byte 0.
+        let wrong = Presentation::new(
+            match LutChain::new(
+                match ModalityTransform::new(None, Some(1.0), Some(0.0)) {
+                    Ok(value) => value,
+                    Err(_) => unreachable!("identity rescale"),
+                },
+                match VoiTransform::new(None, &[211.0], &[4.0], 0, VoiFunction::Linear, 0.0, 255.0)
+                {
+                    Ok(value) => value,
+                    Err(_) => unreachable!("the file window is in domain"),
+                },
+                PhotometricInterpretation::Monochrome2,
+                PresentationLutEvidence::Absent,
+            ) {
+                Ok(value) => value,
+                Err(_) => unreachable!("the monochrome chain is in domain"),
+            },
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+            Colormap::Grey,
+        );
+        let wrong_frame = direct_frame(4.0, 3.0, 1.6, 0.8, &wrong, &image, Background::Refuse);
+        assert_ne!(drawn, wrong_frame, "slice 2's window is not the default");
+    }
+
+    #[test]
+    fn the_plane_request_default_window_is_the_automatic_window_without_a_file_window() {
+        // AC7's initial-window row, the automatic branch: no slice carries
+        // a window pair, so the plane's initial window is the automatic
+        // window under LINEAR_EXACT, PS3.3 C.11.2.1.3.2, the window the
+        // stack route computes through the same pool over the series'
+        // stored samples. The expected window here is that pool over the
+        // fixture's hand-known stored slices, identity rescale, PS3.3
+        // C.11.1. The slices arrive in reverse order, and the pool still
+        // pools the sorted slices' values.
+        reset();
+        for (instance, k) in [(0_u32, 2_u32), (1, 1), (2, 0)] {
+            stage_slice(
+                24,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(k) * 10.0],
+                    rows: 3,
+                    columns: 4,
+                    pixel: ac1_pixels(k),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        bind_cpu_cells(1, 4.0, 3.0);
+        let handle = volume_construct(24, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 1, 0.0, 0.0, 0.0), 1);
+        // The expected window: the stack route's own pool over the three
+        // sorted slices' stored values.
+        let modality = match ModalityTransform::new(None, Some(1.0), Some(0.0)) {
+            Ok(value) => value,
+            Err(_) => unreachable!("the identity rescale is in domain"),
+        };
+        let mut pool = match AutoWindowPool::new(3) {
+            Ok(pool) => pool,
+            Err(_) => unreachable!("three frames are inside the pool's bound"),
+        };
+        for k in 0..3_u32 {
+            let stored: Vec<ocelli_core::Stored> = ac1_pixels(k)
+                .iter()
+                .map(|value| Stored(f32::from(*value)))
+                .collect();
+            match pool.add_frame(&stored, &modality, None) {
+                Ok(()) => {}
+                Err(_) => unreachable!("the fixture slices pool cleanly"),
+            }
+        }
+        let auto = match pool.finish() {
+            Ok(auto) => auto,
+            Err(_) => unreachable!("the fixture pool finishes"),
+        };
+        let presentation = Presentation::new(
+            match LutChain::new(
+                modality,
+                match auto.transform(0.0, 255.0) {
+                    Ok(value) => value,
+                    Err(_) => unreachable!("the automatic window is in domain"),
+                },
+                PhotometricInterpretation::Monochrome2,
+                PresentationLutEvidence::Absent,
+            ) {
+                Ok(value) => value,
+                Err(_) => unreachable!("the monochrome chain is in domain"),
+            },
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+            Colormap::Grey,
+        );
+        let reference = direct_frame(
+            4.0,
+            3.0,
+            1.6,
+            0.8,
+            &presentation,
+            &cell_held_image(0),
+            Background::Refuse,
+        );
+        let drawn = cell_bytes(0);
+        assert_eq!(drawn, reference, "the initial window is the automatic one");
+        assert!(
+            drawn.iter().any(|byte| *byte != 0 && *byte != 255),
+            "the automatic window draws a gradient, not a saturated frame"
+        );
+    }
+
+    #[test]
+    fn the_volume_automatic_window_reads_the_padding_range() {
+        // D1, the lead ruling after slice C2b review pass 1: the volume
+        // route's automatic window reads Pixel Padding Value and Pixel
+        // Padding Range Limit, PS3.3 C.7.5.1.1.2, through the remote
+        // route's padding reader shared with this module, so a padded
+        // series windows identically in MPR and in its stack view. The
+        // fixture: three axial slices of 4 by 9, 16-bit stored, identity
+        // rescale, no file window. Each slice carries two padding samples
+        // of stored 4095 and the slices carry the counted stored values
+        // 1024 to 1121 with two extra 2048 samples, 100 counted values in
+        // all. The nearest-rank ranks are 100.div_ceil(100) = 1 and
+        // (99 * 100).div_ceil(100) = 99, so the percentiles are 1024 and
+        // 2048, PS3.3 C.11.2.1.3.2. The margin moves each 16 f32 units
+        // toward the other, one next_up or next_down at a time:
+        // 1024 + 16 * 2^-13 = 1024.001953125 and
+        // 2048 - 16 * 2^-13 = 2047.998046875, because the spacing below
+        // the power of two 2048 is the binade [1024, 2048)'s own 2^-13.
+        // The first width is the moved pair's difference, 1023.99609375,
+        // and the centre is low_moved + width / 2 = 1536.0, every value
+        // f32-exact, so the LINEAR_EXACT transform draws the moved pair
+        // exactly on the output minimum and maximum and the search
+        // accepts the first width. A window computed over the padding
+        // would count 108 values, whose ranks land on 1025 and 4095, so a
+        // route that ignored the padding cannot answer these values. The
+        // series has three slices, all sampled, so the projected-IPP
+        // order the volume route samples in and the page's image order
+        // the stack route samples in pick the same slices.
+        reset();
+        let counted: [Vec<u16>; 3] = [
+            (1024..=1057).collect::<Vec<_>>(),
+            (1058..=1091).collect::<Vec<_>>(),
+            (1092..=1121).chain([2048_u16, 2048]).collect::<Vec<_>>(),
+        ];
+        // Each slice is 36 samples: the counted values above plus padding
+        // samples, four on the third slice, so the grid stays square with
+        // Rows and Columns while the counted total stays 100.
+        let padding: [Vec<u16>; 3] = [
+            vec![4095_u16, 4095],
+            vec![4095_u16, 4095],
+            vec![4095_u16, 4095, 4095, 4095],
+        ];
+        for (instance, (values, padding)) in counted.iter().zip(padding.iter()).enumerate() {
+            let mut pixel = Vec::new();
+            for value in values.iter().chain(padding.iter()) {
+                pixel.extend_from_slice(&value.to_le_bytes());
+            }
+            let instance = u32::try_from(instance).unwrap_or(u32::MAX);
+            stage_slice(
+                27,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    rows: 4,
+                    columns: 9,
+                    pixel,
+                    bits_allocated: 16,
+                    bits_stored: 16,
+                    high_bit: 15,
+                    pixel_vr: "OW",
+                    padding_value: Some(4095),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        bind_cpu_cells(1, 9.0, 4.0);
+        let handle = volume_construct(27, 0);
+        assert_ne!(handle, 0);
+        // The hand-computed window, PS3.3 C.11.2.1.3.2 over the
+        // non-padding values.
+        let window = require(
+            residency_window(u64::from(handle)),
+            "the residency's initial window",
+        );
+        assert_eq!(
+            window,
+            (1536.0_f32, 1023.9961_f32, VoiFunction::LinearExact),
+            "the automatic window leaves the padding out"
+        );
+        // The window the plane drew with: the axial plane's bytes are the
+        // direct reference through the same hand-computed window, so the
+        // pair above is not a record nobody reads.
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        let modality = match ModalityTransform::new(None, Some(1.0), Some(0.0)) {
+            Ok(value) => value,
+            Err(_) => unreachable!("the identity rescale is in domain"),
+        };
+        let voi = match VoiTransform::new(
+            None,
+            &[1536.0_f32],
+            &[1023.9961_f32],
+            0,
+            VoiFunction::LinearExact,
+            0.0,
+            255.0,
+        ) {
+            Ok(value) => value,
+            Err(_) => unreachable!("the hand window is in domain"),
+        };
+        let chain = match LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        ) {
+            Ok(value) => value,
+            Err(_) => unreachable!("the monochrome chain is in domain"),
+        };
+        let presentation = Presentation::new(
+            chain,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+            Colormap::Grey,
+        );
+        let reference = direct_frame(
+            9.0,
+            4.0,
+            1.6,
+            0.8,
+            &presentation,
+            &cell_held_image(0),
+            Background::Refuse,
+        );
+        assert_eq!(
+            cell_bytes(0),
+            reference,
+            "the plane drew the padded series at the padding-aware window"
+        );
+    }
+
+    #[test]
+    fn the_volume_automatic_window_reads_the_padding_range_limit() {
+        // S2, the lead ruling after slice C2b review pass 2: the volume
+        // call site's two watched-by-nothing arguments get a fixture that
+        // goes red when either moves. The counted values are the padding
+        // fixture's own, whose hand window the pass 2 review recomputed:
+        // 100 counted values, ranks 1 and 99 over 100, percentiles 1024
+        // and 2048, margin pair 1024.001953125 and 2047.998046875, width
+        // 1023.99609375, centre 1536.0, PS3.3 C.11.2.1.3.2. The padding
+        // differs: Pixel Padding Value 63000 with Pixel Padding Range
+        // Limit 63536, PS3.3 C.7.5.1.1.2, and the padding samples hold
+        // 63200, inside the declared range and outside the value-only
+        // range. So a reader that drops the limit counts the padding, and
+        // a reader that flips the signed flag at the call site reinterprets
+        // the US pair as i16, -2536 and -2000, a range the 63200 samples
+        // are outside, and counts them too. Either way the 99th percentile
+        // lands on a padding sample and the window is not these values.
+        // The signed flag is the call site's own argument,
+        // Pixel Representation, PS3.3 C.7.6.3.1.1: the fixture declares
+        // unsigned and plants US elements, VR US, PS3.6 6.2.
+        reset();
+        let counted: [Vec<u16>; 3] = [
+            (1024..=1057).collect::<Vec<_>>(),
+            (1058..=1091).collect::<Vec<_>>(),
+            (1092..=1121).chain([2048_u16, 2048]).collect::<Vec<_>>(),
+        ];
+        // Each slice is 36 samples: the counted values above plus padding
+        // samples, four on the third slice, so the grid stays square with
+        // Rows and Columns while the counted total stays 100.
+        let padding: [Vec<u16>; 3] = [
+            vec![63200_u16, 63200],
+            vec![63200_u16, 63200],
+            vec![63200_u16, 63200, 63200, 63200],
+        ];
+        for (instance, (values, padding)) in counted.iter().zip(padding.iter()).enumerate() {
+            let mut pixel = Vec::new();
+            for value in values.iter().chain(padding.iter()) {
+                pixel.extend_from_slice(&value.to_le_bytes());
+            }
+            let instance = u32::try_from(instance).unwrap_or(u32::MAX);
+            stage_slice(
+                28,
+                instance,
+                &SliceSpec {
+                    instance,
+                    ipp: [0.0, 0.0, f64::from(instance) * 10.0],
+                    rows: 4,
+                    columns: 9,
+                    pixel,
+                    bits_allocated: 16,
+                    bits_stored: 16,
+                    high_bit: 15,
+                    pixel_vr: "OW",
+                    padding_value: Some(63000),
+                    padding_limit: Some(63536),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        bind_cpu_cells(1, 9.0, 4.0);
+        let handle = volume_construct(28, 0);
+        assert_ne!(handle, 0);
+        // The hand-computed window, PS3.3 C.11.2.1.3.2 over the
+        // non-padding values, the same values the pass 2 review recomputed
+        // for the padding fixture's counted set.
+        let window = require(
+            residency_window(u64::from(handle)),
+            "the residency's initial window",
+        );
+        assert_eq!(
+            window,
+            (1536.0_f32, 1023.9961_f32, VoiFunction::LinearExact),
+            "the automatic window leaves the declared padding range out"
+        );
+    }
+
+    /// The S3 fixture's slice values: spatial slice `s` holds `s + 1`
+    /// everywhere, except the slice named by `peak`, which holds 255, and
+    /// the slice named by `second`, which holds 254, the two 8-bit
+    /// extremes. The automatic window's percentiles read the pooled set's
+    /// minimum and maximum, so a set change moves a window only through an
+    /// extreme, which is what makes the two orders' windows
+    /// distinguishable and what pins both ends: the peak and the second
+    /// value sit on opposite sides of the two orders' difference, so
+    /// dropping either one from either route's set moves that route's
+    /// window.
+    fn stack_slice_value(s: u32, peak: u32, second: u32) -> u8 {
+        if s == peak {
+            255
+        } else if s == second {
+            254
+        } else {
+            u8::try_from(s + 1).unwrap_or_else(|_| unreachable!("17 slices stay inside u8"))
+        }
+    }
+
+    /// Stage the S3 fixture: `stack_of` names each spatial slice's position
+    /// in the page's stack order, S3's staging argument. The slices are 2
+    /// by 2, 8-bit, identity rescale, no file window, IPP of slice s
+    /// `(0, 0, 10s)`, PS3.3 C.7.6.2.1-1 geometry, one sample value per
+    /// slice, so the pooled set's minimum and maximum name the sample set's
+    /// extreme slices.
+    fn stage_stack_series(series: u32, peak: u32, second: u32, stack_of: &[u32]) {
+        for (s, stack) in stack_of.iter().enumerate() {
+            let s = u32::try_from(s).unwrap_or_else(|_| unreachable!("17 slices fit u32"));
+            let value = stack_slice_value(s, peak, second);
+            stage(
+                series,
+                s,
+                *stack,
+                &slice_file(&SliceSpec {
+                    instance: s,
+                    ipp: [0.0, 0.0, f64::from(s) * 10.0],
+                    rows: 2,
+                    columns: 2,
+                    pixel: vec![value; 4],
+                    ..SliceSpec::default()
+                }),
+                0,
+                "",
+            );
+        }
+    }
+
+    /// The stack route's own automatic window, the shape
+    /// `examples/folder-viewer/src/series_window.rs` runs and nothing
+    /// reimplemented: `series_sample` names the positions, PS3.3
+    /// C.11.2.1.3.2, `AutoWindowPool` folds each named slice's frame
+    /// through its own modality stage, PS3.3 C.11.1, and the pool finishes
+    /// once. `stack_of[s]` is spatial slice `s`'s stack position and
+    /// `values[s]` its frame, so the same fixture serves both routes: the
+    /// stack route pools the frames the staged positions name and the
+    /// spatial route is the same call over the identity stack order.
+    fn pooled_window(stack_of: &[u32], values: &[Vec<u8>]) -> (f32, f32, VoiFunction) {
+        let sampled = series_sample(values.len()).unwrap_or_default();
+        let modality = match ModalityTransform::new(None, Some(1.0), Some(0.0)) {
+            Ok(value) => value,
+            Err(_) => unreachable!("the identity rescale is in domain"),
+        };
+        let mut pool = match AutoWindowPool::new(sampled.len()) {
+            Ok(pool) => pool,
+            Err(_) => unreachable!("the fixture's sampled count is inside the pool's bound"),
+        };
+        for (s, stack) in stack_of.iter().enumerate() {
+            let position = usize::try_from(*stack).unwrap_or(usize::MAX);
+            if !sampled.contains(&position) {
+                continue;
+            }
+            let frame = values
+                .get(s)
+                .unwrap_or_else(|| unreachable!("the fixture stages one frame per spatial slice"));
+            let stored: Vec<ocelli_core::Stored> = frame
+                .iter()
+                .map(|value| ocelli_core::Stored(f32::from(*value)))
+                .collect();
+            match pool.add_frame(&stored, &modality, None) {
+                Ok(()) => {}
+                Err(_) => unreachable!("the fixture frames pool cleanly"),
+            }
+        }
+        match pool.finish() {
+            Ok(auto) => (auto.center, auto.width, VoiFunction::LinearExact),
+            Err(_) => unreachable!("the fixture pool finishes"),
+        }
+    }
+
+    #[test]
+    fn the_volume_route_samples_the_stack_order_when_it_reverses_the_spatial_order() {
+        // S3, the lead ruling after slice C2b review pass 2, N1 of pass 3:
+        // for a series of more than 16 slices whose stack order reverses
+        // its spatial order, the volume route's automatic window samples
+        // the slices the stack route's own selection rule names over the
+        // staged stack positions, not the positions the spatial order
+        // along the slice normal gives. series_sample(17) is, by its
+        // documented rule i_k = k * (M - 1) / (K - 1) with M = 17 and
+        // K = 16, the positions 0 to 14 and 16, so position 15 is left
+        // out. The fixture's stack order reverses the spatial order,
+        // stack(s) = 16 - s, so the left-out position is spatial slice 1,
+        // the fixture's peak. The spatial order's own selection would
+        // leave out spatial slice 15, which holds the fixture's second
+        // extreme, so the two routes' pooled maxima differ through both
+        // ends: the stack route pools 254 and not 255, the spatial route
+        // pools 255 and not 254.
+        reset();
+        const SLICES: usize = 17;
+        let stack_of: Vec<u32> = (0..SLICES)
+            .map(|s| u32::try_from(SLICES - 1 - s).unwrap_or_else(|_| unreachable!("u32")))
+            .collect();
+        stage_stack_series(31, 1, 15, &stack_of);
+        bind_cpu_cells(1, 2.0, 2.0);
+        let handle = volume_construct(31, 0);
+        assert_ne!(handle, 0);
+        // The stack route's sample set, hand-derived from series_sample's
+        // documented rule and asserted so the rule's own output is pinned.
+        let sampled = series_sample(SLICES).unwrap_or_default();
+        assert_eq!(
+            sampled,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16],
+            "series_sample(17) leaves out stack position 15"
+        );
+        // The residency's sample set is stack positions, the same
+        // `series_sample` call the stack route makes, so this equality
+        // only pins that the residency records it. The evidence that the
+        // positions name the same slices is the two windows below, whose
+        // extremes sit at slices only the stack order pools.
+        assert_eq!(
+            residency_sampled(u64::from(handle)),
+            sampled,
+            "the volume route's own sample set is the stack route's"
+        );
+        // The two routes' windows, both through the stack route's own
+        // window function: the stack route pools the frames the staged
+        // stack positions name, the spatial route the same call over the
+        // identity stack order.
+        let frames: Vec<Vec<u8>> = (0..SLICES)
+            .map(|s| {
+                let s = u32::try_from(s).unwrap_or_else(|_| unreachable!("u32"));
+                vec![stack_slice_value(s, 1, 15); 4]
+            })
+            .collect();
+        let expected = pooled_window(&stack_of, &frames);
+        let spatial_stack_of: Vec<u32> = (0..SLICES)
+            .map(|s| u32::try_from(s).unwrap_or_else(|_| unreachable!("u32")))
+            .collect();
+        let spatial = pooled_window(&spatial_stack_of, &frames);
+        assert_ne!(
+            expected, spatial,
+            "the two orders pool different extremes, or the fixture proves nothing"
+        );
+        let window = require(
+            residency_window(u64::from(handle)),
+            "the residency's initial window",
+        );
+        assert_eq!(
+            window, expected,
+            "the volume route sampled the stack order's slices"
+        );
+        assert_ne!(
+            window, spatial,
+            "the volume route did not sample the spatial order's slices"
+        );
+    }
+
+    #[test]
+    fn the_volume_route_samples_a_non_monotonic_stack_order() {
+        // S3's second series: the stack order is a non-monotonic
+        // permutation of the spatial order, stack(s) = (7s + 3) mod 17,
+        // a bijection because 7 and 17 share no factor. The left-out stack
+        // position 15 names spatial slice 9, the fixture's peak, so the
+        // stack route's pooled maximum is slice 16's value of 17 with the
+        // second extreme's 254, while the spatial order's own selection
+        // leaves out spatial slice 15, the second extreme, and pools the
+        // peak's 255.
+        reset();
+        const SLICES: usize = 17;
+        let stack_of: Vec<u32> = (0..SLICES)
+            .map(|s| u32::try_from((7 * s + 3) % SLICES).unwrap_or_else(|_| unreachable!("u32")))
+            .collect();
+        stage_stack_series(32, 9, 15, &stack_of);
+        bind_cpu_cells(1, 2.0, 2.0);
+        let handle = volume_construct(32, 0);
+        assert_ne!(handle, 0);
+        // As in the reversed case, this equality only pins that the
+        // residency records the stack-position sample, and the windows
+        // below are the evidence.
+        let sampled = series_sample(SLICES).unwrap_or_default();
+        assert_eq!(
+            residency_sampled(u64::from(handle)),
+            sampled,
+            "the volume route's own sample set is the stack route's"
+        );
+        let frames: Vec<Vec<u8>> = (0..SLICES)
+            .map(|s| {
+                let s = u32::try_from(s).unwrap_or_else(|_| unreachable!("u32"));
+                vec![stack_slice_value(s, 9, 15); 4]
+            })
+            .collect();
+        let expected = pooled_window(&stack_of, &frames);
+        let spatial_stack_of: Vec<u32> = (0..SLICES)
+            .map(|s| u32::try_from(s).unwrap_or_else(|_| unreachable!("u32")))
+            .collect();
+        let spatial = pooled_window(&spatial_stack_of, &frames);
+        assert_ne!(
+            expected, spatial,
+            "the two orders pool different extremes, or the fixture proves nothing"
+        );
+        let window = require(
+            residency_window(u64::from(handle)),
+            "the residency's initial window",
+        );
+        assert_eq!(
+            window, expected,
+            "the volume route sampled the stack order's slices"
+        );
+        assert_ne!(
+            window, spatial,
+            "the volume route did not sample the spatial order's slices"
+        );
+    }
+
+    /// The S3 refusal fixtures' staging: `slices` 2 by 2, 8-bit, identity
+    /// rescale, no file window, IPP of slice s `(0, 0, 10s)`, PS3.3
+    /// C.7.6.2.1-1 geometry, one value per slice, each staged at the stack
+    /// position `stack_of` names.
+    fn stage_position_series(series: u32, stack_of: &[u32]) {
+        for (s, stack) in stack_of.iter().enumerate() {
+            let s = u32::try_from(s).unwrap_or_else(|_| unreachable!("3 slices fit u32"));
+            stage(
+                series,
+                s,
+                *stack,
+                &slice_file(&SliceSpec {
+                    instance: s,
+                    ipp: [0.0, 0.0, f64::from(s) * 10.0],
+                    rows: 2,
+                    columns: 2,
+                    pixel: vec![
+                        u8::try_from(s + 1)
+                            .unwrap_or_else(|_| unreachable!("3 slices stay inside u8"));
+                        4
+                    ],
+                    ..SliceSpec::default()
+                }),
+                0,
+                "",
+            );
+        }
+    }
+
+    #[test]
+    fn a_duplicate_stack_position_refuses_the_construct_by_name() {
+        // S3, the lead ruling after slice C2b review pass 3: the staged
+        // stack positions are the automatic window's sample set's
+        // addresses, PS3.3 C.11.2.1.3.2. A duplicate pushes more frames
+        // than the pool declared, the extra `add_frame` used to answer
+        // `TooManyFrames` into a discarded `let _ =`, and the first frames
+        // in spatial order won, a different pooled set with no refusal.
+        // The construct refuses by name before any decode runs, keeps the
+        // staged set for the retry, and lands one refused event carrying
+        // the new code.
+        reset();
+        stage_position_series(33, &[0, 0, 2]);
+        bind_cpu_cells(1, 2.0, 2.0);
+        assert_eq!(
+            volume_construct(33, 0),
+            0,
+            "a duplicated stack position refuses the construct"
+        );
+        let events = drained_events();
+        assert_eq!(events.len(), 1, "one refused event, nothing else");
+        assert_eq!(event(&events, 0).0, KIND_REFUSED, "the refused kind");
+        assert_eq!(event(&events, 0).1, 0, "the asking viewport");
+        assert_eq!(
+            refusal_code(&events, 0),
+            VolumeRefusal::StackPositions.code(),
+            "the refusal is StackPositions by name"
+        );
+        assert_eq!(residency_count(), 0, "no residency exists");
+        assert_eq!(
+            staged_count(33),
+            Some(3),
+            "the staged set stays for the retry"
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_stack_position_refuses_the_construct_by_name() {
+        // S3's second case: stack position 3 for a 3-slice series is out
+        // of range, so the slice it names drops from the pooled set
+        // silently, `sampled.contains` never matching it. The construct
+        // refuses by name for the same reason the duplicate does.
+        reset();
+        stage_position_series(34, &[0, 1, 3]);
+        bind_cpu_cells(1, 2.0, 2.0);
+        assert_eq!(
+            volume_construct(34, 0),
+            0,
+            "an out-of-range stack position refuses the construct"
+        );
+        let events = drained_events();
+        assert_eq!(events.len(), 1, "one refused event, nothing else");
+        assert_eq!(event(&events, 0).0, KIND_REFUSED, "the refused kind");
+        assert_eq!(
+            refusal_code(&events, 0),
+            VolumeRefusal::StackPositions.code(),
+            "the refusal is StackPositions by name"
+        );
+        assert_eq!(residency_count(), 0, "no residency exists");
+        assert_eq!(
+            staged_count(34),
+            Some(3),
+            "the staged set stays for the retry"
+        );
+    }
+
+    /// One 1 by 1 `Rgba8Unorm` target's bytes, the S4 GPU row's readback:
+    /// copy into a map-read buffer, wait for the map, and read the first
+    /// four bytes. Zero-initialised bytes are the render graph's black
+    /// clear.
+    fn read_target_bytes(context: &GpuContext, target: &wgpu::Texture) -> [u8; 4] {
+        let device = context.device();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ocelli volume plane-less cell readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ocelli volume plane-less cell readback"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        context.queue().submit(std::iter::once(encoder.finish()));
+        let slice = buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let _ = receiver.recv();
+        let Ok(data) = slice.get_mapped_range() else {
+            return [0; 4];
+        };
+        let Some(row) = data
+            .get(0..4)
+            .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+        else {
+            return [0; 4];
+        };
+        row
+    }
+
+    /// One real adapter and device, the render tests' own session shape.
+    /// `None` on a machine that resolves tier C, which the GPU rows print
+    /// and pass on, D-04.
+    fn gpu_session() -> Option<(ResolvedAdapter, GpuContext)> {
+        let start = std::time::Instant::now();
+        let mut clock = move || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let adapter = pollster::block_on(ocelli_render::resolve_adapter(
+            ocelli_render::TierRequest::Auto,
+            &mut clock,
+        ))?;
+        let context = pollster::block_on(adapter.open()).ok()?;
+        Some((adapter, context))
+    }
+
+    /// One seam answer or the assertion's own refusal, the test module's
+    /// `require` shape for a Result.
+    fn require_row<T>(value: Result<T, String>, label: &str) -> T {
+        match value {
+            Ok(value) => value,
+            Err(error) => unreachable!("{label}: {error}"),
+        }
+    }
+
+    /// One 2 by 2 plane image, the plane `show_plane` draws through
+    /// `show_ortho`, identity-modality stored samples.
+    fn plane_image() -> OrthoImage {
+        OrthoImage {
+            width: 2,
+            height: 2,
+            column_mm: 1.0,
+            row_mm: 1.0,
+            samples: vec![
+                PlaneSample::Present(100.0),
+                PlaneSample::Present(200.0),
+                PlaneSample::Present(300.0),
+                PlaneSample::Present(400.0),
+            ],
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn a_registered_volume_row_reaches_the_draw_path_without_not_stored() {
+        // D1, the lead ruling after slice C2b review pass 2: the canvas
+        // table's row registers as a stored texture at the cell's extent,
+        // because `show_ortho` uploads through the stored extent and
+        // refuses `NotStored` for a viewport with none, which refused every
+        // tier A and B volume plane draw before the ruling. The
+        // registration here is the function the wasm32 attach path calls.
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let id = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the volume row registration was refused",
+        );
+        let uploaded = graph.show_ortho(
+            &context,
+            &adapter,
+            id,
+            &plane_image(),
+            Background::Refuse,
+            None,
+        );
+        assert!(uploaded.is_ok(), "the plane upload refused: {uploaded:?}");
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            },
+            "the registered row drew the volume plane"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn the_recovery_rebind_does_not_refuse_stored_needs_rebind() {
+        // D1's recovery half: after `install_recovered` drops the stored
+        // texture with the rest of the slot, the re-attach's graph half
+        // goes through `rebind_stored`, because `rebind` refuses
+        // `StoredNeedsRebind` for every viewport that owns a stored extent,
+        // which is the first GPU cell that ever drew. `rebind_stored` then
+        // leaves the caller to upload again, and `show_ortho` is that
+        // upload, the plan's AC22 sentence.
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let id = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the volume row registration was refused",
+        );
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    None
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
+        // The recovery install's graph half, the graph tests' own synthetic
+        // rebuild: install_recovered drops every per-viewport object and
+        // keeps the registry's stored extent.
+        let recovered = ocelli_render::Recovered {
+            caps: *context.caps(),
+            graph: Some(ocelli_render::GraphResources {
+                pipelines_restored: 1,
+                cache_generation: 2,
+            }),
+        };
+        graph.install_recovered(&context, &recovered);
+        require_row(
+            rebind_volume_row(&mut graph, &context, &adapter, id),
+            "the recovery rebind refused",
+        );
+        // S4 after recovery: the rebound stored texture is zero-initialised
+        // and holds no upload, so the row is not scheduled for the LUT pass
+        // until the re-show uploads, and the cell never shows the neutral
+        // window's white in between.
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Unavailable { viewport: id },
+            "the rebound row was drawn before its upload"
+        );
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    None
+                )
+                .is_ok(),
+            "the re-show's upload after the stored rebind"
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            },
+            "the recovered row drew again"
+        );
+    }
+
+    /// D2's lead ruling after slice D review pass 10, on the real upload
+    /// path: `held_plane` is cleared wherever `stored_uploaded` is, so the
+    /// accessor never names a plane the stored texture does not hold. The
+    /// recovery recreates the stored texture zero-initialised twice, the
+    /// install's drop and the rebind's recreation, and both leave the
+    /// accessor silent until the next upload names a plane again.
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn the_recovered_graph_names_no_plane_until_the_next_upload() {
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let id = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the volume row registration was refused",
+        );
+        let first = PlaneStamp::new(4, 16.0, 0.0, 0.0);
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    Some(first)
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            Some(first),
+            "the upload's own identity stands before the recovery"
+        );
+        let recovered = ocelli_render::Recovered {
+            caps: *context.caps(),
+            graph: Some(ocelli_render::GraphResources {
+                pipelines_restored: 1,
+                cache_generation: 2,
+            }),
+        };
+        graph.install_recovered(&context, &recovered);
+        assert_eq!(
+            graph.held_plane(id),
+            None,
+            "the recovery dropped the stored texture, so the accessor names \
+             no plane, D2"
+        );
+        require_row(
+            rebind_volume_row(&mut graph, &context, &adapter, id),
+            "the recovery rebind refused",
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            None,
+            "the rebind recreated the stored texture zero-initialised, so \
+             the accessor still names no plane, D2"
+        );
+        let second = PlaneStamp::new(4, 16.0, -30.0, 15.0);
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    Some(second)
+                )
+                .is_ok(),
+            "the next upload after the recovery"
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            Some(second),
+            "the next upload's own identity stands, what a draw report reads"
+        );
+    }
+
+    /// S1's ruling after slice D review pass 11, on the real upload path:
+    /// the rebind clears the graph's held plane on a live graph too, with
+    /// no recovery in between. `rebind_stored` has no precondition that the
+    /// slot was dropped; it recreates the stored texture zero-initialised
+    /// on a live graph as well, so the accessor must not keep naming the
+    /// previous upload's plane against the zeroed texture, D2's pass 10
+    /// ruling.
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn the_live_rebind_after_an_upload_clears_the_held_plane() {
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let id = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the volume row registration was refused",
+        );
+        let first = PlaneStamp::new(4, 16.0, 0.0, 0.0);
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    Some(first)
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            Some(first),
+            "the upload's own identity stands before the rebind"
+        );
+        require_row(
+            rebind_volume_row(&mut graph, &context, &adapter, id),
+            "the live rebind refused",
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            None,
+            "the rebind on a live graph recreated the stored texture \
+             zero-initialised, so the accessor names no plane, S1"
+        );
+    }
+
+    #[test]
+    fn a_tier_c_resize_rebuilds_the_publication_at_the_new_extent() {
+        // D3, the lead ruling after slice C2b review pass 2: the tier C
+        // resize sets the canvas bitmap's width and height, which clears
+        // the bitmap, and the worker's own resize re-presents the held
+        // plane at the new device extent, so the presented bytes have the
+        // new length. The publication's pixel array was sized once at
+        // attach, so the blit compared the new length with the old array
+        // and refused `Raster(Length)`, leaving the canvas cleared. The
+        // decision the resize runs therefore rebuilds the publication at
+        // the new extent, and keeps it when the extent did not move.
+        assert_eq!(
+            publication_rebuild_extent(Some([8, 6]), [12, 9]),
+            Some([12, 9]),
+            "a resize to a new extent rebuilds the publication"
+        );
+        assert_eq!(
+            publication_rebuild_extent(None, [12, 9]),
+            Some([12, 9]),
+            "a missing publication rebuilds at the new extent"
+        );
+        assert_eq!(
+            publication_rebuild_extent(Some([12, 9]), [12, 9]),
+            None,
+            "an idempotent resize rebuilds nothing"
+        );
+    }
+
+    #[test]
+    fn the_reattach_driver_configures_then_binds_then_rebinds_stored() {
+        // N3, the lead ruling after slice C2b review pass 3: the
+        // re-attach's order is pinned at a seam the way `recovery_steps`
+        // pins AC22's, and the wasm32 driver in `canvas.rs` consumes
+        // exactly this list in a match that must name every step, so the
+        // configure, bind and stored-rebind order is checked here instead
+        // of by reading.
+        assert_eq!(
+            rebind_steps(),
+            vec![
+                RebindStep::Configure,
+                RebindStep::Bind,
+                RebindStep::RebindStored,
+            ],
+            "the surface configures, the graph binds it, then the stored slot is recreated"
+        );
+    }
+
+    #[test]
+    fn the_tier_c_resize_checks_the_worker_before_it_clears_the_canvas() {
+        // N2, the lead ruling after slice C2b review pass 3: the tier C
+        // branch runs exactly the seam's steps in the seam's order, so the
+        // canvas bitmap clears only after the worker's resize check passes,
+        // and a moved extent rebuilds the publication before the blit,
+        // D3's ruling. A worker refusal at the first step leaves every
+        // later step unrun, the canvas as it was.
+        assert_eq!(
+            tier_c_resize_steps(Some([8, 6]), [12, 9]),
+            vec![
+                TierCResizeStep::WorkerResize,
+                TierCResizeStep::ResizeBitmap,
+                TierCResizeStep::Rebuild([12, 9]),
+                TierCResizeStep::Blit,
+            ],
+            "a moved extent rebuilds the publication between the clear and the blit"
+        );
+        assert_eq!(
+            tier_c_resize_steps(None, [12, 9]),
+            vec![
+                TierCResizeStep::WorkerResize,
+                TierCResizeStep::ResizeBitmap,
+                TierCResizeStep::Rebuild([12, 9]),
+                TierCResizeStep::Blit,
+            ],
+            "a missing publication rebuilds at the new extent"
+        );
+        assert_eq!(
+            tier_c_resize_steps(Some([12, 9]), [12, 9]),
+            vec![
+                TierCResizeStep::WorkerResize,
+                TierCResizeStep::ResizeBitmap,
+                TierCResizeStep::Blit,
+            ],
+            "an idempotent resize rebuilds nothing"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn a_presented_event_follows_only_a_drawn_tick() {
+        // S1, the lead ruling after slice C2b review pass 2: the presented
+        // event is pushed only when the tick reports that a frame was
+        // drawn. The decision the glue's four push sites run is this
+        // function, so the ruling's three answers are pinned here: a
+        // submitted frame that drew, an undrawn tick, and a lost device.
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let id = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the volume row registration was refused",
+        );
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    None
+                )
+                .is_ok()
+        );
+        let outcome = graph.tick(&context);
+        assert_eq!(
+            outcome,
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
+        assert!(
+            tick_presented(&graph, id, outcome),
+            "a submitted frame that drew this viewport presents"
+        );
+        // Nothing is dirty now, so the next tick draws nothing.
+        let outcome = graph.tick(&context);
+        assert_eq!(outcome, FrameOutcome::Noop);
+        assert!(
+            !tick_presented(&graph, id, outcome),
+            "an undrawn tick pushes no presented event"
+        );
+        assert!(
+            !tick_presented(&graph, id, FrameOutcome::DeviceLost),
+            "a lost device pushes no presented event"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn a_submitted_tick_that_drew_only_the_other_row_presents_nothing_here() {
+        // S2, the lead ruling after slice C2b review pass 3: the dirt half
+        // of `tick_presented` is watched by a row that keeps its dirt under
+        // a `Submitted` outcome. Two rows register, and only the second
+        // uploads a plane, so the S4 ruling leaves the first unencodable
+        // and its dirt stays. The tick submits the frame the second row
+        // drew, and the decision answers false for the row whose dirt
+        // remains: a surface that yields no texture keeps its dirt while
+        // other viewports submit, and that viewport presents nothing.
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let planeless = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the plane-less row registration was refused",
+        );
+        let drawn = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the drawn row registration was refused",
+        );
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    drawn,
+                    &plane_image(),
+                    Background::Refuse,
+                    None
+                )
+                .is_ok()
+        );
+        let outcome = graph.tick(&context);
+        assert_eq!(
+            outcome,
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            },
+            "only the uploaded row encodes, the S4 ruling's skip"
+        );
+        assert!(
+            !tick_presented(&graph, planeless, outcome),
+            "a submitted frame that drew only the other row presents nothing here"
+        );
+        assert!(
+            tick_presented(&graph, drawn, outcome),
+            "the row the submitted frame drew presents"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn a_plane_less_row_is_never_drawn_and_its_target_stays_untouched() {
+        // S4, the lead ruling after slice C2b review pass 3: a bound row
+        // that holds no plane is never drawn through the LUT pass, so it
+        // never paints the neutral window over a zero texture, and its
+        // target stays untouched, so the cell shows the page's own cell
+        // background, until a plane is stored. The row is
+        // registered exactly as the canvas table's attach path registers
+        // one, through `volume_row_pass` and `StoredRoute::PreApplied`,
+        // with the one difference that the target texture is the test's,
+        // so the readback reads the cell's own bytes.
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let target = context.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocelli volume plane-less cell target"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let id = require_row(
+            graph
+                .register_stored(
+                    &context,
+                    &adapter,
+                    view,
+                    2,
+                    2,
+                    volume_row_pass(),
+                    StoredRoute::PreApplied,
+                )
+                .map_err(|error| error.to_string()),
+            "the plane-less row registration was refused",
+        );
+        // The row is fully dirty but holds no upload, so the tick does not
+        // schedule it: no frame submits, and the refusal names the row.
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Unavailable { viewport: id },
+            "the plane-less row is not scheduled for the LUT pass"
+        );
+        // Nothing touches the target, so it keeps the zero the device
+        // initialised it with, transparent, and the page's cell background
+        // shows through, never the neutral window's white.
+        assert_eq!(
+            read_target_bytes(&context, &target),
+            [0, 0, 0, 0],
+            "a plane-less cell's target is left untouched"
+        );
+        // A plane arrives, the upload lands, and the row draws.
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    None
+                )
+                .is_ok(),
+            "the plane upload after the S4 skip"
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            },
+            "the row draws once a plane is stored"
+        );
+        let drawn = read_target_bytes(&context, &target);
+        let [red, green, blue, _alpha] = drawn;
+        assert_eq!(
+            [red, green, blue],
+            [255, 255, 255],
+            "the stored plane's samples all map to ymax under the neutral window"
+        );
+        // S4 after a live-device rebind, with no recovery in between: the
+        // recreated stored texture is zero-initialised and holds no upload,
+        // so the row is unavailable again until the caller uploads, and the
+        // drawn white is never repainted from a zero texture.
+        let rebound = graph.rebind_stored(
+            &context,
+            &adapter,
+            id,
+            target.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+        assert!(
+            rebound.is_ok(),
+            "the live-device stored rebind refused: {rebound:?}"
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Unavailable { viewport: id },
+            "the rebound row was drawn before its upload"
+        );
+    }
+
+    #[test]
+    fn the_facts_record_layout_is_fixed() {
+        // The facts reply's fixed record: the residency id as a u64 at
+        // 0..8, the viewport as a u32 at 8..12, width and height as u32 at
+        // 12..20, the two millimetre steps as f64 at 20..36, the absent
+        // count as a u32 at 36..40, the four letters as single ASCII bytes
+        // at 40..44 in left, right, top, bottom order, and D9's applied
+        // window: the centre as an f32 at 44..48, the width as an f32 at
+        // 48..52, the VOI LUT Function wire code as a u8 at 52, 0 LINEAR,
+        // 1 LINEAR_EXACT, 2 SIGMOID, and three zero bytes at 53..56. The
+        // AC1 sagittal plane's facts are the hand-computed ones: width 3,
+        // height 3, column_mm 0.8, row_mm 10.0, no absent sample, letters
+        // A, P, H, F, PS3.3 C.7.6.2.1-1 and C.7.6.1.1.1. The window is the
+        // one the worker applied to the drawn plane, D9: the file window
+        // the construct set, centre 11 and width 4 under LINEAR, PS3.3
+        // C.11.2.
+        reset();
+        for k in 0..3_u32 {
+            stage_slice(
+                25,
+                k,
+                &SliceSpec {
+                    instance: k,
+                    ipp: [0.0, 0.0, f64::from(k) * 10.0],
+                    rows: 3,
+                    columns: 4,
+                    pixel: ac1_pixels(k),
+                    window: Some(("11", "4")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        bind_cpu_cells(1, 8.0, 8.0);
+        let handle = volume_construct(25, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
+        let record = volume_facts(0);
+        assert_eq!(record.len(), 56, "the fixed record's length");
+        let residency = bytes_to_u64(&record, 0);
+        assert_eq!(residency, u64::from(handle));
+        let viewport = le_u32(&record, 8);
+        assert_eq!(viewport, 0);
+        let width = le_u32(&record, 12);
+        let height = le_u32(&record, 16);
+        assert_eq!((width, height), (3, 3));
+        let column_mm = f64::from_le_bytes(
+            record
+                .get(20..28)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        let row_mm = f64::from_le_bytes(
+            record
+                .get(28..36)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        assert!((column_mm - 0.8).abs() < 1e-12);
+        assert!((row_mm - 10.0).abs() < 1e-12);
+        let absent = le_u32(&record, 36);
+        assert_eq!(absent, 0);
+        let letters: Vec<u8> = record
+            .get(40..44)
+            .map(|slot| slot.to_vec())
+            .unwrap_or_default();
+        assert_eq!(letters, b"APHF".to_vec(), "left, right, top, bottom");
+        // D9's applied window, the window the plane was drawn under.
+        let centre = f32::from_le_bytes(
+            record
+                .get(44..48)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        let width = f32::from_le_bytes(
+            record
+                .get(48..52)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        assert!((centre - 11.0).abs() < 1e-6, "the applied centre");
+        assert!((width - 4.0).abs() < 1e-6, "the applied width");
+        assert_eq!(record.get(52), Some(&0_u8), "the applied function, LINEAR");
+        assert!(
+            record
+                .get(53..56)
+                .unwrap_or(&[1, 1, 1])
+                .iter()
+                .all(|byte| *byte == 0),
+            "the reserved bytes are zero"
+        );
+        // A window the reader set answers as the applied window: the same
+        // values the next plane would draw under, D9.
+        assert_eq!(volume_window(handle, 0, 40.0, 400.0, 0, 2), 1);
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
+        let record = volume_facts(0);
+        let centre = f32::from_le_bytes(
+            record
+                .get(44..48)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        let width = f32::from_le_bytes(
+            record
+                .get(48..52)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        assert!(
+            (centre - 40.0).abs() < 1e-6,
+            "the reader's centre is applied"
+        );
+        assert!(
+            (width - 400.0).abs() < 1e-6,
+            "the reader's width is applied"
+        );
+        assert_eq!(
+            record.get(52),
+            Some(&2_u8),
+            "the reader's function, SIGMOID"
+        );
+        // An unbound viewport answers an empty record.
+        assert!(volume_facts(5).is_empty());
+    }
+
+    #[test]
+    fn the_construct_reply_names_the_volume_s_axis_extents() {
+        // D8's reply half. A named plane's still index runs over that
+        // plane's own axis, the 2026-11-24 ruling on `named_plane`, so the
+        // page learns each axis's extent from the construct reply and never
+        // wraps a still index by the slice count. The AC1 volume's extents
+        // are its dims: columns 4, rows 3, slices 3, so a sagittal plane's
+        // still axis holds 3 positions and a coronal one 3, while a wider
+        // fixture's sagittal axis holds its column count, not its slice
+        // count.
+        reset();
+        stage_ac1(63, "1", "0");
+        let handle = volume_construct(63, 0);
+        assert_ne!(handle, 0, "the AC1 volume constructs");
+        assert_eq!(
+            volume_extents(handle),
+            vec![4, 3, 3],
+            "columns, rows, slices"
+        );
+        // An unknown handle answers no extents.
+        assert!(volume_extents(9999).is_empty());
+    }
+
+    #[test]
+    fn the_series_resolves_to_its_residency_and_a_refusal_names_its_code() {
+        // S2's reply halves. The conformed contract's plane, window and
+        // probe messages carry `series`, not a residency handle, so the
+        // worker resolves the series' residency by name, and S3's one-drain
+        // ruling means a refusal's name comes from the record the failed
+        // call left, not from a ring event read: the code the last failed
+        // construct, plane or window answered, 0 after a drawn one.
+        reset();
+        stage_ac1(64, "1", "0");
+        bind_cpu_cells(1, 8.0, 8.0);
+        assert_eq!(volume_residency(64), 0, "no residency before the construct");
+        let handle = volume_construct(64, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(
+            volume_residency(64),
+            handle,
+            "the series resolves to its handle"
+        );
+        assert_eq!(
+            volume_residency(65),
+            0,
+            "an unknown series names no residency"
+        );
+        // A failed plane leaves its code; a drawn one clears it.
+        assert_eq!(volume_plane(9999, 0, 1, 0.0, 0.0, 0.0), 0);
+        assert_eq!(volume_refusal_code(), 30, "unknown-residency's code");
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        assert_eq!(volume_refusal_code(), 0, "a drawn call clears the record");
+    }
+
+    #[test]
+    fn a_refused_plane_request_keeps_the_last_drawn_plane() {
+        // AC16's plane-path rows: an out-of-range index, a non-finite
+        // oblique angle, an unknown mode, an unknown residency handle, an
+        // unbound viewport and a window the VOI domain refuses all answer
+        // by name, land a refused event on the ring and keep the last
+        // drawn plane.
+        reset();
+        stage_ac1(17, "1", "0");
+        bind_cpu_cells(1, 8.0, 8.0);
+        let handle = volume_construct(17, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
+        drained_events();
+        let facts_before = cell_facts(0);
+        let samples_before = cell_sample_bits(0);
+        // Out of range: the volume has 4 columns, so sagittal index 9
+        // refuses PlaneOutOfRange, code 26.
+        assert_eq!(volume_plane(handle, 0, 2, 9.0, 0.0, 0.0), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(event(&events, 0).0, 3, "the refused kind");
+        assert_eq!(event(&events, 0).1, 0, "the asking viewport");
+        assert_eq!(refusal_code(&events, 0), 26, "PlaneOutOfRange");
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            u64::from(handle).to_le_bytes(),
+            "the residency id the refusal describes"
+        );
+        assert_eq!(cell_facts(0), facts_before, "the last plane stays");
+        assert_eq!(cell_sample_bits(0), samples_before);
+        // A fractional index is not representable and refuses the same
+        // way, PS3.3 C.7.6.2.1-1: an index is an integral slice count.
+        assert_eq!(volume_plane(handle, 0, 2, 1.5, 0.0, 0.0), 0);
+        assert_eq!(refusal_code(&drained_events(), 0), 26);
+        // A non-finite angle refuses ObliquePlane, code 27.
+        assert_eq!(volume_plane(handle, 0, 4, 0.0, f64::NAN, 0.0), 0);
+        assert_eq!(refusal_code(&drained_events(), 0), 27);
+        assert_eq!(cell_facts(0), facts_before);
+        // An unknown mode refuses by name, code 33.
+        assert_eq!(volume_plane(handle, 0, 7, 0.0, 0.0, 0.0), 0);
+        assert_eq!(refusal_code(&drained_events(), 0), 33);
+        // An unknown residency handle refuses by name, code 30, with no
+        // residency id to name.
+        assert_eq!(volume_plane(999, 0, 1, 0.0, 0.0, 0.0), 0);
+        let events = drained_events();
+        assert_eq!(refusal_code(&events, 0), 30);
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            [0; 8],
+            "no volume exists to name"
+        );
+        // An unbound viewport refuses NoCell, code 29.
+        assert_eq!(volume_plane(handle, 5, 1, 0.0, 0.0, 0.0), 0);
+        assert_eq!(refusal_code(&drained_events(), 0), 29);
+        // A window the VOI domain refuses keeps the last plane too: width
+        // zero is outside the function rule, PS3.3 C.11.2.1.2.
+        assert_eq!(volume_window(handle, 0, 0.0, 0.0, 0, 0), 0);
+        assert_eq!(refusal_code(&drained_events(), 0), 35);
+        assert_eq!(cell_facts(0), facts_before);
+        // The last plane still answers its probe.
+        let record = volume_probe(handle, 0, 1, 0);
+        let (_, value, _) = decoded_probe(&record);
+        assert!((value - 212.0).abs() < 1e-4);
+        // A retry after the transient refusals draws: the sagittal plane
+        // at its valid index comes back and the facts follow it.
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
+        let facts = require(cell_facts(0), "the retried plane's facts");
+        assert_eq!((facts.width, facts.height), (3, 3));
+        assert_eq!(facts.letters, ['A', 'P', 'H', 'F']);
+        drained_events();
+    }
+
+    #[test]
+    fn three_cpu_cells_draw_their_own_planes_from_one_residency() {
+        // AC13. Three CPU cells of the preset share one resident volume
+        // and each holds its own presented bytes: the axial, sagittal and
+        // coronal frames differ, and no cell's bytes are another's. The
+        // presented event lands per cell with the residency id at 0..8.
+        reset();
+        stage_ac1(18, "1", "0");
+        bind_cpu_cells(3, 8.0, 8.0);
+        let handle = volume_construct(18, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_construct(18, 1), handle, "the adopt");
+        assert_eq!(volume_construct(18, 2), handle);
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        assert_eq!(volume_plane(handle, 1, 2, 2.0, 0.0, 0.0), 1);
+        assert_eq!(volume_plane(handle, 2, 3, 1.0, 0.0, 0.0), 1);
+        let axial = cell_bytes(0);
+        let sagittal = cell_bytes(1);
+        let coronal = cell_bytes(2);
+        assert!(!axial.is_empty() && !sagittal.is_empty() && !coronal.is_empty());
+        assert_ne!(axial, sagittal, "each cell drew its own plane");
+        assert_ne!(sagittal, coronal);
+        assert_ne!(axial, coronal);
+        let events = drained_events();
+        assert_eq!(events.len(), 3, "one presented event per cell");
+        for (index, expected_viewport) in [0_u32, 1, 2].iter().enumerate() {
+            assert_eq!(event(&events, index).0, 6, "the presented kind");
+            assert_eq!(event(&events, index).1, *expected_viewport);
+            assert_eq!(
+                payload_bytes::<8>(&event(&events, index).2, 0),
+                u64::from(handle).to_le_bytes(),
+                "the residency id"
+            );
+        }
+    }
+
+    #[test]
+    fn a_linear_raster_refuses_the_plane_before_the_image_is_read() {
+        // AC13's refusal row. A linear raster refuses
+        // OrthoError::SecondInterpolant before the image is read and the
+        // cell keeps its last plane.
+        reset();
+        stage_ac1(19, "1", "0");
+        bind_cpu_cells(1, 8.0, 8.0);
+        let handle = volume_construct(19, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        drained_events();
+        let facts_before = cell_facts(0);
+        with_worker(|worker| {
+            let index = usize::try_from(0).unwrap_or(0);
+            if let Some(Some(cell)) = worker.cells.get_mut(index)
+                && let Some(slot) = cell.cpu.as_mut()
+            {
+                let _ = slot.raster.set_interpolation(1);
+            }
+        });
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 0);
+        let events = drained_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(refusal_code(&events, 0), 40, "SecondInterpolant");
+        assert_eq!(cell_facts(0), facts_before, "the last plane stays");
+    }
+
+    #[test]
+    fn the_ninth_cell_refuses_before_any_bind() {
+        // AC23. The worker's own per-cell table holds CAPACITY 8 and
+        // refuses the ninth cell before any bind, on every tier. The
+        // canvas table's row_index refusal stands behind it as the second
+        // line of defence.
+        reset();
+        bind_cpu_cells(8, 4.0, 4.0);
+        let ninth =
+            with_worker(|worker| worker.bind_cpu_cell(8, 4.0, 4.0, 1.0).is_ok()).unwrap_or(false);
+        assert!(!ninth, "the ninth cell was refused");
+        // The ninth cell has no answer: a plane request for it refuses
+        // NoCell, and no residency hold was created for it.
+        stage_ac1(20, "1", "0");
+        let handle = volume_construct(20, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(residency_holds(20).1, vec![0], "only the bound cell holds");
+        assert_eq!(volume_plane(handle, 8, 1, 0.0, 0.0, 0.0), 0);
+        assert_eq!(refusal_code(&drained_events(), 0), 29, "NoCell");
+    }
+
+    #[test]
+    fn a_resize_presents_the_held_plane_at_the_new_device_extent() {
+        // AC24. The resize message resizes the tier C table's cell: the
+        // raster's device extent follows the new CSS box and the held
+        // plane re-presents at it, without a re-reslice, the facts aspect
+        // preserved through the view's spacing. D2's ruling: the worker's
+        // own resize step publishes nothing, because the publication still
+        // holds the attach extent and a blit into it would refuse
+        // `Raster(Length)` and strand the resize. The bytes move only when
+        // the seam's Blit step presents them after the rebuild, so the
+        // worker step leaves the old extent's bytes and the publish step
+        // writes the new extent's.
+        reset();
+        // The fixture carries one file window pair per slice, centre 11
+        // and width 4, PS3.3 C.11.2.1.2, so the initial window and the
+        // reference chain are hand-computed.
+        for k in 0..3_u32 {
+            stage_slice(
+                21,
+                k,
+                &SliceSpec {
+                    instance: k,
+                    ipp: [0.0, 0.0, f64::from(k) * 10.0],
+                    rows: 3,
+                    columns: 4,
+                    pixel: ac1_pixels(k),
+                    window: Some(("11", "4")),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        bind_cpu_cells(1, 4.0, 3.0);
+        let handle = volume_construct(21, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        let before = cell_sample_bits(0);
+        let facts_before = cell_facts(0);
+        let resized =
+            with_worker(|worker| worker.resize_cell(0, 8.0, 6.0, 1.0).is_ok()).unwrap_or(false);
+        assert!(resized, "the resize was refused");
+        let after = cell_sample_bits(0);
+        assert_eq!(after, before, "the resize did not re-reslice");
+        assert_eq!(cell_facts(0), facts_before, "the plane facts are unchanged");
+        // D2: the worker's step published nothing, so the bytes are still
+        // the bind extent's, and the seam's Blit step writes the new
+        // extent's after the rebuild.
+        assert_eq!(
+            cell_bytes(0).len(),
+            4 * 3 * 4,
+            "the worker step published no bytes"
+        );
+        let drew = with_worker(|worker| worker.present_held_plane(0))
+            .unwrap_or(Err(VolumeRefusal::NoCell))
+            .unwrap_or(false);
+        assert!(drew, "the publish step presented the held plane");
+        let bytes = cell_bytes(0);
+        assert_eq!(bytes.len(), 8 * 6 * 4, "the new device extent's bytes");
+        let reference = direct_frame(
+            8.0,
+            6.0,
+            1.6,
+            0.8,
+            &identity_presentation(11.0, 4.0),
+            &cell_held_image(0),
+            Background::Refuse,
+        );
+        assert_eq!(bytes, reference, "the plane re-presented at the new extent");
+    }
+
+    #[test]
+    fn the_named_ortho_refusals_keep_their_own_codes() {
+        // D4, AC12's worker half: the oversize refusal is code 38 for
+        // `ExtentUnavailable` alone, an `Upload` error that is not the
+        // oversize case keeps its own name in the graph refusal's text,
+        // and the other named ortho refusals keep their own codes, so the
+        // ring never carries a flattened graph-refused for a refusal the
+        // table names. The seam is the mapping the tiers A and B plane
+        // draw applies to the ortho error. The status reply naming it, the
+        // refused event and the unchanged held plane on a real tier A or B
+        // cell are what only the browser row of AC12 can show, because a
+        // GPU cell binds through the wasm32-only canvas table and no host
+        // fixture can drive one.
+        assert_eq!(
+            map_ortho(OrthoError::Upload(
+                ocelli_render::UploadError::ExtentUnavailable
+            )),
+            VolumeRefusal::OversizePlane,
+            "the oversize case is ExtentUnavailable alone"
+        );
+        assert_eq!(VolumeRefusal::OversizePlane.code(), 38);
+        assert_eq!(VolumeRefusal::OversizePlane.name(), "oversize-plane");
+        let wrong = map_ortho(OrthoError::Upload(ocelli_render::UploadError::WrongLength));
+        assert!(
+            matches!(wrong, VolumeRefusal::Graph(_)),
+            "a non-oversize upload error keeps its own name"
+        );
+        assert_eq!(wrong.code(), 42);
+        assert_eq!(
+            map_ortho(OrthoError::SecondInterpolant),
+            VolumeRefusal::SecondInterpolant
+        );
+        assert_eq!(VolumeRefusal::SecondInterpolant.code(), 40);
+        assert_eq!(
+            VolumeRefusal::SecondInterpolant.name(),
+            "second-interpolant"
+        );
+        assert_eq!(
+            map_ortho(OrthoError::PlaneIncomplete),
+            VolumeRefusal::PlaneIncomplete
+        );
+        assert_eq!(VolumeRefusal::PlaneIncomplete.code(), 37);
+        assert_eq!(VolumeRefusal::PlaneIncomplete.name(), "plane-incomplete");
+    }
+
+    #[test]
+    fn recovery_action_and_the_reshow_list_come_from_the_residency_table() {
+        // AC22. The pure decision over a fabricated DeviceLoss: reason
+        // Unknown recovers, caps::recovers_from, so the answer is Rebuild,
+        // and a deliberate destroy is Unavailable. The re-show list is
+        // computed from the residency table alone and names each holding
+        // cell's plane with a bumped generation; a cell whose residency
+        // the table no longer holds is not named.
+        let unknown = DeviceState::Lost(DeviceLoss {
+            reason: wgpu::DeviceLostReason::Unknown,
+            message: "fabricated".to_owned(),
+        });
+        let destroyed = DeviceState::Lost(DeviceLoss {
+            reason: wgpu::DeviceLostReason::Destroyed,
+            message: "fabricated".to_owned(),
+        });
+        assert_eq!(recovery_action(&DeviceState::Live), RecoveryAction::Live);
+        assert_eq!(recovery_action(&unknown), RecoveryAction::Rebuild);
+        assert_eq!(recovery_action(&destroyed), RecoveryAction::Unavailable);
+        reset();
+        stage_ac1(22, "1", "0");
+        bind_cpu_cells(3, 8.0, 8.0);
+        let handle = volume_construct(22, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_construct(22, 1), handle);
+        assert_eq!(volume_construct(22, 2), handle);
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        assert_eq!(volume_plane(handle, 1, 2, 2.0, 0.0, 0.0), 1);
+        assert_eq!(volume_plane(handle, 2, 3, 1.0, 0.0, 0.0), 1);
+        let generations = [cell_generation(0), cell_generation(1), cell_generation(2)];
+        // A cell whose residency the table no longer holds is not named:
+        // cell 3 holds a residency of its own series, and releasing its
+        // only hold drops that residency.
+        let bound =
+            with_worker(|worker| worker.bind_cpu_cell(3, 8.0, 8.0, 1.0).is_ok()).unwrap_or(false);
+        assert!(bound, "the fourth cell bind was refused");
+        stage_ac1(23, "1", "0");
+        let other = volume_construct(23, 3);
+        assert_ne!(other, 0);
+        assert_eq!(volume_plane(other, 3, 1, 0.0, 0.0, 0.0), 1);
+        assert_eq!(volume_release(23, 3), 1);
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        assert_eq!(entries.len(), 3, "only the cells the table still holds");
+        let named: Vec<u32> = entries.iter().map(|entry| entry.viewport).collect();
+        assert_eq!(named, vec![0, 1, 2]);
+        let first = require(entries.first().copied(), "the first entry");
+        let second = require(entries.get(1).copied(), "the second entry");
+        let third = require(entries.get(2).copied(), "the third entry");
+        assert_eq!(first.residency, u64::from(handle));
+        assert_eq!(second.residency, u64::from(handle));
+        assert_eq!(third.residency, u64::from(handle));
+        assert_eq!(
+            first.generation,
+            generations.first().copied().unwrap_or(0) + 1,
+            "each entry's generation is bumped"
+        );
+        assert_eq!(
+            second.generation,
+            generations.get(1).copied().unwrap_or(0) + 1
+        );
+        assert_eq!(
+            cell_generation(0),
+            generations.first().copied().unwrap_or(0) + 1
+        );
+        // The entries name the held planes and each one's base: the axial
+        // and the sagittal requests the cells drew, over the axial base
+        // the named requests leave.
+        assert!(matches!(
+            first.request,
+            PlaneRequest::Named(PlaneName::Axial, 1)
+        ));
+        assert!(matches!(
+            second.request,
+            PlaneRequest::Named(PlaneName::Sagittal, 2)
+        ));
+        assert_eq!(first.base, PlaneName::Axial);
+        assert_eq!(second.base, PlaneName::Sagittal);
+    }
+
+    #[test]
+    fn a_gpu_cell_resize_records_the_box_the_surface_path_consumes() {
+        // AC24's tiers A and B row, the host-reachable half, review D2:
+        // the worker half of `resizeVolumeCanvas` records the new CSS box
+        // for a GPU cell, and the extent the canvas table's reconfigure
+        // and the recovery's reconfigure consume follows it, `device_extent`
+        // of the recorded box, and the bind's own guards refuse a double
+        // bind before any canvas-table change, review N3. The bitmap
+        // resize, the surface reconfigure and the tick's redraw at the new
+        // extent run in the wasm32 glue against a real device, which is
+        // what only the browser row of AC24 can show.
+        reset();
+        let bindable = with_worker(|worker| worker.ensure_gpu_bindable(0).is_ok()).unwrap_or(false);
+        assert!(bindable, "the first GPU bind is inside the capacity");
+        let bound =
+            with_worker(|worker| worker.bind_gpu_cell(0, 4.0, 3.0, 1.0).is_ok()).unwrap_or(false);
+        assert!(bound, "the GPU cell bind was refused");
+        let bindable = with_worker(|worker| worker.ensure_gpu_bindable(0).is_ok()).unwrap_or(false);
+        assert!(
+            !bindable,
+            "a double bind refuses before any canvas-table change"
+        );
+        assert_eq!(
+            with_worker(|worker| worker.cell_residency(0)).unwrap_or(None),
+            Some(0),
+            "the cell holds no residency before a construct links one"
+        );
+        let resized =
+            with_worker(|worker| worker.resize_cell(0, 8.0, 6.0, 2.0).is_ok()).unwrap_or(false);
+        assert!(resized, "the resize was refused");
+        let box_after = require(cell_css_box(0), "the GPU cell's recorded box");
+        assert_eq!(box_after, (8.0, 6.0, 2.0), "the resize records the new box");
+        assert_eq!(
+            with_worker(|worker| worker.gpu_extent(0)).unwrap_or(None),
+            ocelli_render::device_extent(8.0, 6.0, 2.0).ok(),
+            "the reconfigure's extent follows the recorded box"
+        );
+    }
+
+    #[test]
+    fn the_recovery_order_installs_and_reattaches_before_any_reshow() {
+        // D3, AC22's driver order, the host-reachable half: the steps the
+        // wasm32 driver runs put `install_recovered` first, then each GPU
+        // cell's surface re-attach, then the re-show list's planes in the
+        // list's order, so no re-show draw meets the dead device's
+        // pipelines, gpu.rs recover's contract line "The caller reinstalls
+        // the pipelines". The decision that a recoverable loss rebuilds is
+        // pinned in the recovery-action test beside this one. The rebuilt
+        // device, the installed pipelines and a re-shown pixel are what
+        // only the browser row of AC22 can show.
+        reset();
+        stage_ac1(26, "1", "0");
+        bind_cpu_cells(2, 8.0, 8.0);
+        let handle = volume_construct(26, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_construct(26, 1), handle, "the second cell adopts");
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        assert_eq!(volume_plane(handle, 1, 2, 2.0, 0.0, 0.0), 1);
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        assert_eq!(entries.len(), 2, "both holding cells are named");
+        let viewports: Vec<u32> = entries.iter().map(|entry| entry.viewport).collect();
+        let steps = recovery_steps(entries, vec![0_u32, 1]);
+        assert!(
+            matches!(steps.first(), Some(RecoveryStep::Install)),
+            "the install is the first step"
+        );
+        let first_reshow = steps
+            .iter()
+            .position(|step| matches!(step, RecoveryStep::Reshow(_)));
+        let last_reattach = steps
+            .iter()
+            .rposition(|step| matches!(step, RecoveryStep::Reattach(_)));
+        let (Some(first_reshow), Some(last_reattach)) = (first_reshow, last_reattach) else {
+            unreachable!("the plan carries both a re-attach and a re-show");
+        };
+        assert!(
+            last_reattach < first_reshow,
+            "every surface re-attaches before any re-show draw"
+        );
+        // The re-attaches name exactly the GPU viewports the driver holds,
+        // and the re-shows keep the list's order.
+        let reattached: Vec<u32> = steps
+            .iter()
+            .filter_map(|step| match step {
+                RecoveryStep::Reattach(viewport) => Some(*viewport),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reattached, vec![0_u32, 1]);
+        let reshown: Vec<u32> = steps
+            .iter()
+            .filter_map(|step| match step {
+                RecoveryStep::Reshow(entry) => Some(entry.viewport),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reshown, viewports, "the re-shows keep the list's order");
+    }
+
+    #[test]
+    fn a_recovery_re_attach_covers_a_gpu_cell_that_holds_no_plane() {
+        // D2, the lead ruling after slice C2b review pass 2, the
+        // host-reachable half: the driver's re-attach list is every GPU
+        // cell, the cell that holds no plane included, because after the
+        // ruling the re-attach itself configures the surface, `bind_surface`'s
+        // documented contract, and a plane-less cell is in no re-show list,
+        // so its re-attach is the one path that ever configures it. A
+        // re-attach step missing for a plane-less cell would leave it
+        // unconfigured, and the next tick by any cell would reach it. The
+        // configure-before-bind order inside the re-attach is the wasm32
+        // glue's, which no host row can run: a native `wgpu::Surface` needs
+        // a live window handle, and the render graph's own surface grouping
+        // fixture records why that is not fabricable.
+        let steps = recovery_steps(Vec::new(), vec![7_u32]);
+        assert_eq!(steps.len(), 2, "an install and the plane-less re-attach");
+        assert!(matches!(steps.first(), Some(RecoveryStep::Install)));
+        assert!(
+            matches!(steps.get(1), Some(RecoveryStep::Reattach(7))),
+            "the plane-less GPU cell is re-attached, so its surface is configured"
+        );
+        // A cell with a plane and a cell without one re-attach in the same
+        // pass, before either re-show.
+        let steps = recovery_steps(
+            vec![ReshowEntry {
+                viewport: 3,
+                residency: 9,
+                request: PlaneRequest::Named(PlaneName::Axial, 0),
+                base: PlaneName::Axial,
+                generation: 1,
+                stamp: PlaneStamp::new(1, 0.0, 0.0, 0.0),
+            }],
+            vec![7_u32, 3],
+        );
+        let last_reattach = steps
+            .iter()
+            .rposition(|step| matches!(step, RecoveryStep::Reattach(_)));
+        let first_reshow = steps
+            .iter()
+            .position(|step| matches!(step, RecoveryStep::Reshow(_)));
+        assert!(
+            matches!(last_reattach, Some(at) if matches!(first_reshow, Some(first) if at < first)),
+            "both cells' surfaces are configured before any re-show"
+        );
+    }
+
+    /// D1's lead ruling after slice D review pass 10, the host-reachable
+    /// half: the re-show entry names the plane the cell holds, the stamp
+    /// beside the image its request resolves to, never the last plane that
+    /// presented. The drift the row simulates is the review's own: a draw
+    /// whose tick presented no texture leaves the cell's drawn copy at the
+    /// previous plane while the held image is the new request's, and a
+    /// reshow after it draws and reports the same plane.
+    #[test]
+    fn the_reshow_entry_names_the_plane_the_cell_holds_not_the_last_presented() {
+        reset();
+        stage_ac1(21, "1", "0");
+        bind_cpu_cells(1, 8.0, 8.0);
+        let handle = volume_construct(21, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        drained_events();
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
+        // The unpresented draw: the second draw's report never landed, so
+        // the cell's drawn copy stays at the first plane.
+        with_worker(|worker| {
+            if let Some(Some(cell)) = worker.cells.get_mut(0) {
+                cell.drawn = Some(PlaneStamp::new(1, 1.0, 0.0, 0.0));
+            }
+        });
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        assert_eq!(entries.len(), 1, "the one cell the table still holds");
+        let entry = require(entries.first().copied(), "the re-show entry");
+        assert!(
+            matches!(entry.request, PlaneRequest::Named(PlaneName::Sagittal, 2)),
+            "the entry's request is the cell's newest one"
+        );
+        assert_eq!(
+            entry.stamp,
+            PlaneStamp::new(2, 2.0, 0.0, 0.0),
+            "the entry names the held plane's own stamp, the plane the \
+             re-show draws, never the last plane that presented, D1"
+        );
+    }
+
+    /// D1's lead ruling after slice D review pass 10, the routing row: a
+    /// GPU redraw's report goes through the one push decision every drawn
+    /// frame shares, S1's pass 10 ruling, so the event lands with the
+    /// report's plane and the cell's drawn copy moves with it, and a redraw
+    /// whose cell the table no longer holds still lands its event.
+    #[test]
+    fn a_redraw_reports_through_the_one_push_decision() {
+        reset();
+        let bound =
+            with_worker(|worker| worker.bind_cpu_cell(0, 8.0, 8.0, 1.0).is_ok()).unwrap_or(false);
+        assert!(bound, "the cell bind was refused");
+        let redrawn = PlaneStamp::new(4, 16.0, -30.0, 15.0);
+        with_worker(|worker| {
+            worker.report_redraw(0, 9, DrawnFrame::Gpu(Some(redrawn)));
+        });
+        let events = drained_events();
+        assert_eq!(events.len(), 1, "the redraw lands its one event");
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            4,
+            "the redraw's event names the report's plane"
+        );
+        assert_eq!(
+            with_worker(|worker| worker.cell_drawn(0)).unwrap_or(None),
+            Some(redrawn),
+            "the redraw's report became the cell's drawn plane"
+        );
+        with_worker(|worker| {
+            worker.report_redraw(5, 9, DrawnFrame::Gpu(None));
+        });
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "a redraw whose cell left the table still lands its event"
+        );
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            NO_PLANE_MODE,
+            "the unnamed redraw's event reads the no-plane sentinel"
+        );
+    }
+
+    /// D2's lead ruling after slice D review pass 7, the payload
+    /// hand-computed: a presented event carries the residency id at 0..8
+    /// and the drawn plane's page fields at 8..28, the mode as a `u32`, the
+    /// index as an `f64` and the two oblique angles as `f32`s, all little
+    /// endian. The stamp here is the angle row's own commit, the oblique
+    /// plane at index 16 turned 30 degrees against horizontal and 15
+    /// against vertical.
+    #[test]
+    fn the_presented_event_names_the_plane_it_drew() {
+        with_worker(|worker| {
+            worker.push_presented(2, 9, Some(PlaneStamp::new(4, 16.0, -30.0, 15.0)));
+        });
+        let events = drained_events();
+        assert_eq!(
+            event(&events, 0).0,
+            ocelli_viewport::boundary::KIND_PRESENTED,
+            "the one event is a presented one"
+        );
+        assert_eq!(event(&events, 0).1, 2, "the event names its viewport");
+        let payload = event(&events, 0).2;
+        assert_eq!(le_u32(&payload, 0), 9, "the residency id rides bytes 0..8");
+        assert_eq!(
+            le_u32(&payload, 4),
+            0,
+            "the residency id is a u64, bytes 4..8 stay zero"
+        );
+        assert_eq!(
+            le_u32(&payload, 8),
+            4,
+            "the mode rides bytes 8..12, 4 oblique"
+        );
+        assert_eq!(
+            f64::from_le_bytes(payload_bytes::<8>(&payload, 12)).to_bits(),
+            16.0f64.to_bits(),
+            "the still index rides bytes 12..20 as an f64"
+        );
+        assert_eq!(
+            f32::from_le_bytes(payload_bytes::<4>(&payload, 20)).to_bits(),
+            (-30.0f32).to_bits(),
+            "the horizontal angle rides bytes 20..24 as an f32"
+        );
+        assert_eq!(
+            f32::from_le_bytes(payload_bytes::<4>(&payload, 24)).to_bits(),
+            15.0f32.to_bits(),
+            "the vertical angle rides bytes 24..28 as an f32"
+        );
+    }
+
+    /// A present whose plane the worker cannot name, the window tick's
+    /// present before any plane drew, names no plane: the mode reads
+    /// [`NO_PLANE_MODE`], which no plane request carries, D2's payload rule.
+    #[test]
+    fn a_presented_event_without_a_plane_names_no_plane() {
+        with_worker(|worker| {
+            worker.push_presented(2, 9, None);
+        });
+        let events = drained_events();
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            NO_PLANE_MODE,
+            "the mode reads the no-plane sentinel, never a real plane's mode"
+        );
+    }
+
+    /// S1's lead ruling after slice D review pass 9 and pass 10's own: the
+    /// push decision is `report_drawn`'s alone and it pushes on every drawn
+    /// frame, matched or not, so an unmatched draw lands its own no-plane
+    /// event and the page's readout re-ask runs on it. A push keyed on the
+    /// event's presence is red here: the unmatched draw pushes nothing and
+    /// the ring stays empty.
+    #[test]
+    fn an_unmatched_drawn_frame_still_pushes_its_no_plane_event() {
+        with_worker(|worker| worker.report_drawn(2, 9, Some(0), DrawnFrame::Gpu(None)));
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the unmatched drawn frame pushed its one event, never silence"
+        );
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            NO_PLANE_MODE,
+            "the unmatched draw's event names no plane, the no-plane sentinel"
+        );
+    }
+
+    /// S1's lead ruling after slice D review pass 9, the matched arm: a
+    /// drawn frame whose record answers names that record's plane, the
+    /// angle row's own commit, mode 4 oblique at index 16 turned -30
+    /// against horizontal, and the event carries the page fields.
+    #[test]
+    fn a_matched_drawn_frame_pushes_the_plane_its_report_names() {
+        with_worker(|worker| {
+            worker.report_drawn(
+                2,
+                9,
+                Some(0),
+                DrawnFrame::Gpu(Some(PlaneStamp::new(4, 16.0, -30.0, 15.0))),
+            );
+        });
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the matched drawn frame pushed its one event"
+        );
+        let payload = event(&events, 0).2;
+        assert_eq!(
+            le_u32(&payload, 8),
+            4,
+            "the mode rides bytes 8..12, 4 oblique"
+        );
+        assert_eq!(
+            f64::from_le_bytes(payload_bytes::<8>(&payload, 12)).to_bits(),
+            16.0f64.to_bits(),
+            "the still index rides bytes 12..20 as an f64"
+        );
+        assert_eq!(
+            f32::from_le_bytes(payload_bytes::<4>(&payload, 20)).to_bits(),
+            (-30.0f32).to_bits(),
+            "the horizontal angle rides bytes 20..24 as an f32"
+        );
+        assert_eq!(
+            f32::from_le_bytes(payload_bytes::<4>(&payload, 24)).to_bits(),
+            15.0f32.to_bits(),
+            "the vertical angle rides bytes 24..28 as an f32"
+        );
+    }
+
+    /// The graph-drawn record is the GPU arm's handoff back to the plane
+    /// request, D2: it answers only its own draw's nonce, and a taken
+    /// record stays taken, so a draw whose tick never ran takes nothing.
+    #[test]
+    fn the_graph_drawn_record_answers_only_its_own_nonce() {
+        record_graph_drawn(7, PlaneStamp::new(4, 16.0, -30.0, 0.0));
+        assert_eq!(take_graph_drawn(8), None, "a foreign nonce takes nothing");
+        assert_eq!(
+            take_graph_drawn(8),
+            None,
+            "a foreign nonce takes nothing twice"
+        );
+        record_graph_drawn(9, PlaneStamp::new(4, 16.0, -30.0, 15.0));
+        assert_eq!(
+            take_graph_drawn(9),
+            Some(PlaneStamp::new(4, 16.0, -30.0, 15.0)),
+            "the record answers its own nonce with the plane it names"
+        );
+        assert_eq!(take_graph_drawn(9), None, "a taken record stays taken");
+    }
+
+    /// S1's lead ruling after slice D review pass 8 and pass 10's own,
+    /// hand-read: every drawn frame lands a presented event, so a draw path
+    /// that forgets its record is reported, not silent. The caller passes
+    /// the decision's inputs and `report_drawn` builds the event and pushes
+    /// it in one function: a tier C slot's present names the plane the
+    /// request drew, a GPU tick's answering record names the plane the
+    /// graph presented, and a GPU draw whose record does not answer reports
+    /// itself as unmatched, the [`NO_PLANE_MODE`] event on which the page's
+    /// readout re-ask still runs.
+    #[test]
+    fn every_drawn_frame_reports_and_an_unmatched_one_reports_no_plane() {
+        let request = PlaneStamp::new(4, 16.0, -30.0, 15.0);
+        with_worker(|worker| worker.report_drawn(2, 9, Some(0), DrawnFrame::Slot(request)));
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "a tier C slot's present lands its one event"
+        );
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            4,
+            "a tier C slot's present names the plane the request drew"
+        );
+        let drawn = PlaneStamp::new(4, 16.0, -29.0, 0.0);
+        with_worker(|worker| worker.report_drawn(2, 9, Some(0), DrawnFrame::Gpu(Some(drawn))));
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "a GPU draw whose record answers lands its one event"
+        );
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            4,
+            "a GPU draw whose record answers names the plane its tick presented"
+        );
+        with_worker(|worker| worker.report_drawn(2, 9, Some(0), DrawnFrame::Gpu(None)));
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "a GPU draw whose record does not answer lands its one event, \
+             never silence"
+        );
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            NO_PLANE_MODE,
+            "a GPU draw whose record does not answer reports itself as \
+             unmatched, the no-plane stamp"
+        );
+    }
+
+    /// D2's lead ruling after slice D review pass 9, on the real upload
+    /// path: `show_ortho` stores the plane's identity beside the texture it
+    /// uploads, and the graph's `held_plane` accessor answers the last
+    /// upload's own identity, so two uploads leave the second one's
+    /// identity standing and a draw report reads the graph, never the
+    /// request. The stamps are the angle row's own commits, the 0-degree
+    /// baseline and the oblique at -30 degrees against horizontal.
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn the_held_plane_identity_is_the_last_upload_s_own() {
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let id = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the volume row registration was refused",
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            None,
+            "no upload, no held plane identity"
+        );
+        let first = PlaneStamp::new(4, 16.0, 0.0, 0.0);
+        let first_shown = graph.show_ortho(
+            &context,
+            &adapter,
+            id,
+            &plane_image(),
+            Background::Refuse,
+            Some(first),
+        );
+        assert!(
+            first_shown.is_ok(),
+            "the first plane upload refused: {first_shown:?}"
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            Some(first),
+            "the held identity is the first upload's own"
+        );
+        let second = PlaneStamp::new(4, 16.0, -30.0, 15.0);
+        let second_shown = graph.show_ortho(
+            &context,
+            &adapter,
+            id,
+            &plane_image(),
+            Background::Refuse,
+            Some(second),
+        );
+        assert!(
+            second_shown.is_ok(),
+            "the second plane upload refused: {second_shown:?}"
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            Some(second),
+            "the held identity after two uploads is the second one's, what a \
+             draw report reads back"
+        );
+    }
+}

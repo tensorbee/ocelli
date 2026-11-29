@@ -1,7 +1,7 @@
 # Volumes
 
 **F-IDs that contributed:** F-033, F-036, F-043, F-051, F-052, F-053, F-057, F-058, F-059, F-054, F-055, F-056, F-X004, F-197, F-119, F-222, F-203
-**Last updated:** 2026-11-24
+**Last updated:** 2026-11-28
 
 HLD section 19's volume, made into `crates/ocelli-volume`. Spacing comes from
 `ImagePositionPatient` projected on the slice normal, DICOM PS3.3
@@ -327,6 +327,12 @@ flipped voxel and cannot pass the coronal-acquisition fixture. An `index`
 outside the resolved still axis, or a zero dimension there, is
 `VolumeError::PlaneOutOfRange`. The index is a `u32`, so a negative, fractional
 or non-finite index cannot reach this function.
+
+The plane equation is public as `ObliquePlane::pixel_world(column, row)` in
+`crates/ocelli-volume/src/ortho.rs`, the patient point of output pixel
+`(c, r)`, PS3.3 C.7.6.2.1.1. It is the one home of the equation: the volume
+worker's probe reads it for the pointer readout's patient position, and
+nothing re-derives the equation across the wasm boundary.
 
 ## The user oblique
 

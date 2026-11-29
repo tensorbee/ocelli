@@ -89,6 +89,60 @@ pub enum OrthoError {
     SecondInterpolant,
 }
 
+/// The identity of the plane one draw requested and one `show_ortho`
+/// upload stored, D2's lead ruling after slice D review pass 9. The graph
+/// holds the identity beside the texture it uploads, and the draw report
+/// reads it back through the graph's `held_plane` accessor after the tick,
+/// so the report names what the graph holds and never the request a
+/// skipped upload left unanswered. The fields are private, so no caller
+/// can build an answer the graph never stored. They are the plane
+/// message's own, in the page's terms: the mode byte, the still index as
+/// an `f64` and the two oblique angles narrowed to the `f32` precision the
+/// degrees carry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaneStamp {
+    mode: u32,
+    index: f64,
+    horizontal: f32,
+    vertical: f32,
+}
+
+impl PlaneStamp {
+    /// The page fields of one plane request, the draw that carries it.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the two oblique angles are display parameters whose domain, the plane request and the report the row reads, is the f32 precision the degrees carry"
+    )]
+    pub fn new(mode: u32, index: f64, horizontal: f64, vertical: f64) -> Self {
+        Self {
+            mode,
+            index,
+            horizontal: horizontal as f32,
+            vertical: vertical as f32,
+        }
+    }
+
+    /// The plane message's mode byte, 0 acquired to 4 oblique.
+    pub fn mode(self) -> u32 {
+        self.mode
+    }
+
+    /// The plane's still index, the page's `f64`.
+    pub fn index(self) -> f64 {
+        self.index
+    }
+
+    /// The horizontal oblique angle in degrees.
+    pub fn horizontal(self) -> f32 {
+        self.horizontal
+    }
+
+    /// The vertical oblique angle in degrees.
+    pub fn vertical(self) -> f32 {
+        self.vertical
+    }
+}
+
 /// Upload one plane, refusing or masking absent samples as `background` names.
 ///
 /// Tier C returns [`OrthoError::TierCUnavailable`] before the image is read.
@@ -99,18 +153,20 @@ pub enum OrthoError {
 /// presence mask of one `u8` per texel, `255` present and `0` absent, so the
 /// exact length check `upload.accepts(samples)` still runs. The placeholder
 /// is `absent_placeholder` of `route`, the viewport's declared
-/// [`StoredRoute`].
+/// [`StoredRoute`]. The upload's own answer rides through, so
+/// `show_ortho`'s closure returns nothing and the plane's identity is the
+/// graph's to store, D2's lead ruling after slice D review pass 9.
 ///
 /// # Errors
 ///
 /// [`OrthoError`].
-pub fn present_plane(
+pub fn present_plane<T>(
     tier: Tier,
     image: &OrthoImage,
     background: Background,
     route: StoredRoute,
-    upload: impl FnOnce(&[f32], &[u8]) -> Result<(), UploadError>,
-) -> Result<(), OrthoError> {
+    upload: impl FnOnce(&[f32], &[u8]) -> Result<T, UploadError>,
+) -> Result<T, OrthoError> {
     if tier == Tier::Cpu {
         return Err(OrthoError::TierCUnavailable);
     }

@@ -19,7 +19,7 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     // F-280's paintedKey, recorded by adoptGrey beside paintedImage.
     cacheKey: () => "synthetic-key",
     ...globals });
-  for (const name of new Set(["remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", ...names])) {
+  for (const name of new Set(["remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", "mprCell", ...names])) {
     const text = functions.get(name);
     if (!text) throw new Error("missing actual page function " + name);
     runInContext(text, context);
@@ -263,12 +263,17 @@ describe("page timing uses shared stream PTS arithmetic", () => {
 });
 
 describe("actual preview consumer guards", () => {
-  function preview(response: Response, info: { colour: boolean; monochrome?: boolean } = { colour: true }) {
+  function preview(response: Response, info: { colour: boolean; monochrome?: boolean } = { colour: true },
+    capture?: (headers: Record<string, string>) => void) {
     const f = fixture(); const posts = new Map([[f.file, "a.b"]]);
     const image = { ...f.image, info };
-    const p = page([...common, "requestGrey", "readVideoBytes", "headerNumber"], { PLAIN_VIEW: {}, windowView: (_image: unknown, view: unknown) => view,
+    const p = page([...common, "requestGrey", "requestWindowChoice", "readVideoBytes", "headerNumber"], { PLAIN_VIEW: {}, windowView: (_image: unknown, view: unknown) => view,
       effectiveIndex: () => 0, seriesHeader: () => "", superseded: (_view: unknown, _wanted: unknown, _token: unknown, signal?: AbortSignal) => Boolean(signal?.aborted),
-      postPreview: async (_image: unknown, _headers: unknown, _signal: unknown, options: { transport: { file: string } }) => { options.transport.file = "a.b"; return response; },
+      postPreview: async (_image: unknown, headers: Record<string, string>, _signal: unknown, options: { transport: { file: string } }) => {
+        options.transport.file = "a.b";
+        if (capture) capture(headers);
+        return response;
+      },
       processBack: vi.fn(), fileSerial: () => 1, filePosts: posts });
     return { ...f, image, ...p, posts };
   }
@@ -307,6 +312,21 @@ describe("actual preview consumer guards", () => {
     expect(shown.bytes).toEqual(new Uint8Array([78, 16]));
     const bad = preview(new Response(new Uint8Array(6), { headers: { "X-Ocelli-Width": "2", "X-Ocelli-Height": "1", "X-Ocelli-Channels": "3" } }), mono);
     await expect(bad.call<Promise<unknown>>("requestGrey", bad.image, { view: bad.owner })).rejects.toMatchObject({ name: "VideoUnavailable" });
+  });
+  it("sends the active preset's header through the shared request window choice", async () => {
+    // The lead ruling after the browser slice's review pass 1: the local
+    // request's window rule keeps sending an active preset as its header
+    // token, now through the one chooser the remote route calls too.
+    const mono = { colour: false, monochrome: true };
+    let headers: Record<string, string> | null = null;
+    const p = preview(new Response(new Uint8Array([78, 16]), { headers: { "X-Ocelli-Width": "2", "X-Ocelli-Height": "1", "X-Ocelli-Channels": "1" } }), mono,
+      (sent: Record<string, string>) => { headers = sent; });
+    Object.assign(p.owner, { activePreset: "lung" });
+    await p.call<Promise<unknown>>("requestGrey", p.image, { view: p.owner });
+    expect(headers!["X-Ocelli-Window-Preset"]).toBe("lung");
+    expect(headers!["X-Ocelli-Window-Center"]).toBeUndefined();
+    expect(headers!["X-Ocelli-Window-Index"]).toBeUndefined();
+    expect(headers!["X-Ocelli-Series-Window"]).toBeUndefined();
   });
   it("refuses a one-channel reply to a colour row with the grid sentence and cancels its body, review N2", async () => {
     // The grid guard requires a colour video row's reply to carry exactly

@@ -170,9 +170,9 @@ The page opens a local folder or the synthetic study, and with
 `OCELLI_VIEWER_STUDIES_SERVICE_URL` and `OCELLI_VIEWER_WADO_URI_URL` set it
 also offers a DICOMweb source, described under Start the local series viewer
 below. The viewer draws the file's DICOM overlay planes and display shutter
-with one toolbar toggle on the local route, described on the More page. The
-remote display does not yet apply display shutters or overlay planes, and a
-remote frame says so on screen. The Use book the viewer
+with one toolbar toggle, described on the More page, on the local route and
+on the remote display alike, and a remote frame names a refused mask or an
+absent shutter value on screen. The Use book the viewer
 serves at `/use` and the More page at `/more`
 carry the user-facing detail.
 
@@ -363,6 +363,8 @@ machine only.
 cargo run --release -p ocelli-folder-viewer
 ```
 
+Displaying a fetched DICOMweb instance draws it through the browser decode and render workers, and that remote path needs the two wasm builds and the library build on disk beside the native backend: `npm run build -w @ocelli/core` builds the leaf modules the workers import, `bin/ocelli.sh wasm` builds the render module into `crates/ocelli-wasm/pkg`, and `bin/ocelli.sh wasm-decode` builds the decode module into `crates/ocelli-wasm/pkg-decode`. The viewer serves them under `/lib/ocelli-core/`, `/lib/ocelli-wasm/` and `/lib/ocelli-wasm-decode/`. A module build that is not on disk answers the worker's request with `X-Ocelli-Error: wasm` and the build command that provides it, and a missing library build answers `X-Ocelli-Error: library` with `npm run build -w @ocelli/core` in the message.
+
 With `OCELLI_VIEWER_STUDIES_SERVICE_URL` and `OCELLI_VIEWER_WADO_URI_URL` set to absolute http or https URLs, the viewer shows a DICOMweb source that searches studies, series and instances and fetches one selected instance the native backend parses and validates. Display draws the fetched remote instance in the active cell through the browser decode and render workers, and the local study, its marks, documents and checks stay as they are. Choosing a local source cancels a pending remote request and releases a staged body, so a late remote reply cannot claim the local image is unchanged. The remote panel itself returns to its idle line. With neither value set the viewer runs local only, the remote panel stays hidden, and the native DICOMweb POST routes are refused. Setting only one value, or an invalid value, stops startup with a fixed message that does not echo the value.
 
 The debug build is about ten times slower on a window step. Each file is posted once while the process holds it, and posted again after eviction or a restart. `OCELLI_CACHE_MIB` sets that cache in mebibytes and the default is 256. A multiframe in which any frame's window comes from a per-frame functional group also keeps every frame's inspect reply, so the page can ask for a frame's window list by file id after the posted bytes are dropped. The parts no frame changes are kept once. No other file keeps one. This pool is outside `OCELLI_CACHE_MIB`, is charged at the bytes it holds, stays under a fixed 16 MiB across every file, and `GET /held` reports it as `kept`. Replies that would pass that cap after the files holding nothing are dropped are not kept, and that file's `/inspect` by id answers 410 once its bytes are gone. A forget drops a file's replies, and so does a file the cache has evicted, when it is next asked for. The folder viewer keeps at most four request bodies at once, which is the coefficient of `S_max` in the resident set bound, and ordinary image decoding runs on two threads, which is `P` in that bound. Ordinary image previews decode on those threads, one that carries the file's bytes included, and a decode permit ends with its decode, so a client that stops reading holds no permit. A request body is freed on the thread that allocated it. A decoded frame's sample buffer that leaves the cache is parked on a free list keyed by its exact byte length when cached bytes plus free bytes still fit the budget, and is freed otherwise. That list is inside the same 256 MiB budget, and the cache evicts to make room for a frame or for a free buffer. A decode takes a parked buffer of its length when there is one. When no free buffer has the length and a held file's frame does not fit beside the cached and free bytes, its decode takes the samples of the least recently used cached frame of that length only when no reply is still reading that frame, and allocates otherwise. A preview that carries the file's bytes never evicts and never takes a cached frame's samples, because its frame is not stored. At most two automatic series windows are computed at once, each holding up to 4 MiB outside `OCELLI_CACHE_MIB` while it runs, and a monochrome image that stores no window computes its own automatic window in one pool of up to 4 MiB on a decode thread, so series rounds and per-image decodes hold at most four pools at once, which is the bound's term `2 * P * 4 MiB`, and a third series window waits for one of them to finish. Every grey byte the folder viewer holds counts against one fixed cap of 17,400,000 bytes, which is the bound's grey term `P * N_max`, with `N_max` the 3000 by 2900 frame the bound is stated for. A reply's grey counts from the moment its render is admitted until it is written. Each decode thread keeps at most one written grey to render into next, and that grey counts for as long as it is kept. A decode thread frees the grey it kept while any preview waits for room, and before it renders a grey less than half that size. A frame of more than 17,400,000 pixels, whose grey alone is over the cap, draws alone. Its grey is admitted only when no other grey is held, and while it is held no other grey is admitted, so grey bytes stay within the larger of the cap and that one frame. Its decode thread frees that grey after the write and does not keep it. Previews that wait for room are served in the order they first waited. A waiting preview is admitted only when every preview that waited before it has been admitted or has stopped waiting, and only when its grey fits. A preview that fits is admitted at once only when no preview waits, so it cannot pass one that waited first. No frame is refused for its size below the preview library's limit of 67,108,864 pixels. The resident bound is stated for frames within the design size. A frame over the design size can raise resident memory above that bound. Measured on the release binary with a synthetic 4740 by 5928 frame, the preview answered 200 with 28,098,720 grey bytes in 49.8 ms decoded and 25.5 ms cached. A smaller preview waited while that grey was held and was served 3.8 ms after it was released. Two such previews read together peaked at 28,098,720 grey bytes, one frame. With two clients previewing two such frames in a loop and reading every reply, twenty 512 by 512 previews sent among them all answered 200, the slowest in 42.0 ms. A preview whose grey does not fit waits for room for up to the 60 second write timeout, and answers 503 busy if none comes. A whole reply must be written within that timeout. `GET /held` reports `grey`, every grey byte under the cap, and `grey_replies`, the part held by replies not yet written. A page that abandons a request closes its connection, which releases its grey at once, within a millisecond when measured. A client that keeps a connection open without reading holds its grey until the write timeout, measured at 60.0 seconds. When such clients fill the cap, other previews wait up to the write timeout and then answer 503 busy. Measured with twenty such clients, five of six later previews answered 503 busy at 60.0 seconds and one was served at 58.95 seconds, when a stalled write timed out. While body-form previews wait, a file post can wait as long, because each of up to four waiting previews keeps its request body slot. Measured with four waiting, a file post waited 58.99 seconds. The folder viewer binary uses mimalloc as its global allocator. The pin is exact in the workspace manifest. No other crate does.
@@ -392,7 +394,10 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    The arrow keys move one image in the outlined viewport. A wheel without
    Ctrl moves one image in the viewport under the pointer after about 40
    pixels of travel, and makes that viewport the outlined one, as a press in
-   it does. The scrubber reads `n / total` for the outlined viewport. Coming
+   it does. While the Rotate planar tool is chosen, the wheel turns the
+   viewport under the pointer instead, 10 degrees a step with scroll down
+   adding 10, after the same travel. The scrubber reads `n / total` for the
+   outlined viewport. Coming
    back to a series restores the image you left. With one viewport there is
    no outline.
 4. Drag a series row onto a viewport to open it there, or click or
@@ -460,15 +465,40 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    Circle ROI, Height, Spline ROI, Livewire contour, ETDRS grid, Drag
    probe, Eraser, Sculptor and Text, whose eight new controls have no key
    yet), the view (Invert,
-   Rotate 90, Flip horizontal, Flip vertical), the
-   display (Pointer cross, Magnifier, Corners, Orientation letters), the
+   Rotate 90, Rotate planar, Flip horizontal, Flip vertical), the
+   display (Pointer cross, Magnifier, Magnify lens with its factor list,
+   Corners, Orientation letters), the
    layout (Layout `G`, which opens a 3 by 3 picker, Four images `Shift G`,
-   which shows four neighbouring images in the outlined viewport, Link,
+   which shows four neighbouring images in the outlined viewport, the MPR
+   preset, which has no key, Link,
    Reference lines, Slice intersection and Overlay grid, which have no key),
-   and Key image, Headers, Fit, One to one, Reset and Full screen. Key image
+   and Key image, Headers, Fit, One to one, Reset and Full screen. Rotate
+   planar and Magnify lens take no key. Key image
    flags the image, and Save marks
    writes the flags as a Key Object Selection. The view, window, Fit, Reset,
-   Key image and Headers act on the outlined viewport. The mouse profile picks
+   Key image and Headers act on the outlined viewport. The MPR preset sets
+   the 3 by 1 layout and shows the outlined cell's series as its three
+   orthogonal planes, axial, sagittal and coronal, three cells over one
+   volume the page stages with a worker. Nothing of that volume module loads
+   until a cell enters an MPR mode. Each cell that holds a series carries a
+   Plane control at its bottom edge with the choices Stack, Acquired, Axial,
+   Sagittal, Coronal and Oblique, where Oblique shows two angle inputs, and
+   choosing a mode there enters or leaves that MPR mode. In an MPR mode
+   the cell's picture is the plane the worker draws into that cell's own
+   canvas: Scroll, the scrubber, the arrow keys and the wheel move the
+   plane's still position, the W/L tool windows the plane, Invert inverts it,
+   and the pointer readout names the value and patient position under the
+   pointer from the worker's probe. A window preset from the list applies to
+   the plane, the list's file window rows refuse because a plane has no file
+   window, and the cell's orientation letters and its corner window line are
+   the plane's own, from the worker's facts reply. The other per-frame tools refuse by
+   name and keep the plane: the drawing and measure tools, the region
+   window, the histogram, Key image and marks, the overlay planes and
+   display shutter toggle, Rotate 90 and the flips, slice intersection, the
+   overlay grid and the viewport links. Stack returns the cell to its
+   acquired-frame view, where those tools work again. A series a DICOMweb
+   frame owns refuses MPR with "MPR is not available for a DICOMweb series
+   yet.", because the remote route is not available yet. The mouse profile picks
    the tool that starts active, Scroll or W/L, and choosing a profile also
    switches the current tool to that one, from a drawing tool too. The right
    column holds the window list, the marks and the mouse and key lists. The
@@ -480,7 +510,8 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    only. A monochrome image that stores no window lists one row, `Auto window`,
    after the presets on a CT, and it chooses the series' automatic window. The
    keys `1` to `9` choose rows 1 to 9, `0` stays Fit and `\` shows one stored
-   pixel on one device pixel. Each VOI LUT Sequence item is listed as a row
+   pixel on one device pixel, which needs the rotation at a multiple of 90
+   degrees. Each VOI LUT Sequence item is listed as a row
    that cannot be chosen, because this preview does not apply one, and while a
    file has one its other rows cannot be chosen either. A multiframe whose
    windows change per frame lists the
@@ -716,7 +747,8 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    and closes on a double click, Enter, or a click within ten canvas
    pixels of the first anchor. The ETDRS grid needs isotropic Pixel
    Spacing or Imager Pixel Spacing, and its pointer readout names the
-   region. The drag probe shows the column, row and modality value while
+   region, with the nasal or temporal side when the image's Image
+   Laterality, or else its Laterality, names one. The drag probe shows the column, row and modality value while
    held and keeps nothing. The eraser removes every mark on the image
    whose drawn geometry comes within ten screen pixels of the click, in
    one undo step, and Undo brings it back. The sculptor pushes a freehand

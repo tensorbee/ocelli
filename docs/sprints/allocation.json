@@ -6383,6 +6383,103 @@
         "F-265"
       ],
       "notes": "Operator carried F-265 AC26's measured cornerstone comparison to its own follow-up on 2026-11-23. Measure cornerstone3D 5.8.2's ECG viewport on the F-265 synthetic records against the showcase and record the named differences. F-285's first draw benchmark is separate. Estimate is provisional. The operator scheduled it in S49 on 2026-11-23."
+    },
+    {
+      "fid": "F-289",
+      "eid": "E38.75",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "depends_eids": [
+        "E38.12"
+      ],
+      "story": "One grey quantizer for both viewer routes: the local preview route and the remote route quantize a linear grey window through the same rule, so a series window or preset draws the same byte on both, measured over every stored value of a fixture, replacing today's measured one-code divergence between display_index and the reference's 1024-wide ramp, with the oracle deciding which rule both follow",
+      "sprint": "",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M21",
+      "depends_fids": [
+        "F-202"
+      ],
+      "notes": "Filed by the operator's choice on 2026-11-27 from F-202's browser slice review pass 2. The remote route quantizes a linear grey preset through ocelli-render's reference_ramp_index, the reference's 1024-wide ramp, and the local preview route through display_index, nearest with ties up. Under the Soft tissue preset the two differ by at most one code on 13 of the 150 stored values of padding_unreadable_instance, which tests/remote_route.rs pins. The oracle decides which rule both routes follow. One week is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
+    },
+    {
+      "fid": "F-290",
+      "eid": "E19.13",
+      "phase": "P1",
+      "epic": "E19 Hardening & release",
+      "epic_key": "E19",
+      "depends_eids": [
+        "E19.9"
+      ],
+      "story": "Wasm size reproducibility on the build host: the same commit rebuilt on different days produces the same video module bytes, with the mechanism of the 2026-11-27 drift found, where e932dbf8 rebuilt 2,021 bytes larger with an unchanged toolchain, wasm-bindgen, wasm-opt, cargo config and dependency set, proven by two rebuilds of one commit agreeing byte for byte",
+      "sprint": "",
+      "weeks": 1,
+      "layer": "Build",
+      "milestone": "M20",
+      "depends_fids": [
+        "F-281"
+      ],
+      "notes": "Filed on 2026-11-27 with the operator-approved video re-baseline at 3,092,466. Ruled out: rustc 1.97.1, wasm-bindgen 0.2.127, Homebrew binaryen wasm-opt 125, the host-global cargo profile, target-directory path length and C dependencies. Not yet bisected: the wasm-bindgen CLI and wasm-opt stages against a pre-drift raw artifact, which none survives. One week is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
+    },
+    {
+      "fid": "F-291",
+      "eid": "E19.14",
+      "phase": "P1",
+      "epic": "E19 Hardening & release",
+      "epic_key": "E19",
+      "depends_eids": [
+        "E19.9"
+      ],
+      "story": "Adapter detection without a busy wait in the browser: ocelli-render's tier detection measures its candidates without spinning on device.poll, so a worker's detection on wasm32 answers in the time its GPU work takes rather than about 5 s per timed run, measured in a browser worker with WebGPU enabled",
+      "sprint": "",
+      "weeks": 1,
+      "layer": "Rust",
+      "milestone": "M20",
+      "depends_fids": [
+        "F-203"
+      ],
+      "notes": "Filed on 2026-11-28 from F-203 slice D review pass 3. A browser probe timed two full detections in the volume worker at about 10 s each, because the measurement's run spins on device.poll and holds the event loop the completion callback needs. The consumed-adapter defect found beside it is fixed inside F-203. One week is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
+    },
+    {
+      "fid": "F-292",
+      "eid": "E38.76",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "depends_eids": [
+        "E38.72"
+      ],
+      "story": "Arrow labels survive Save and Load marks: a saved arrow's label is written to and read back from its DICOM SR TID 1500 group, so Load marks restores it as undo already does, with a round trip row for every labelled kind",
+      "sprint": "",
+      "weeks": 1,
+      "layer": "All",
+      "milestone": "M21",
+      "depends_fids": [
+        "F-284"
+      ],
+      "notes": "Filed on 2026-11-28 from F-284 slice B review pass 2. groupToMark restores the label only for the text kind, so a reloaded arrow comes back without it, F-263 phase 1 behaviour in a function F-284 does not change. After F-284 an arrow keeps its label through undo but loses it through save and load. One week is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
+    },
+    {
+      "fid": "F-293",
+      "eid": "E38.77",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "depends_eids": [
+        "E38.47",
+        "E38.13"
+      ],
+      "story": "Crosshair rotation and oblique cells following the linked cursor: an ocelli-volume oblique provider carries a centre and a roll, so dragging a crosshair rotates the other viewports about the dragged viewport's normal around the cursor point as cornerstone3D 5.8.2's CrosshairsTool does, and an oblique cell follows the patient-space cursor",
+      "sprint": "",
+      "weeks": 3,
+      "layer": "All",
+      "milestone": "M21",
+      "depends_fids": [
+        "F-252",
+        "F-203"
+      ],
+      "notes": "Filed on 2026-11-29 from F-252's current-tree design review, Q2. F-203's oblique plane is centred on the volume and takes two angles, so it cannot carry cornerstone's rotation about a moving centre or its roll. In F-252 an oblique cell refuses to follow the cursor by name. Three weeks is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
     }
   ]
 }

@@ -10,6 +10,11 @@ const parsed = ts.createSourceFile("page.js", source, ts.ScriptTarget.Latest, tr
 const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map(node => [node.name!.text, node.getText(parsed)]));
 function page(name: string, globals: Record<string, unknown>) {
   const context = createContext(globals);
+  // mprCell is the page-wide MPR predicate, injected beside the function
+  // under test the way remoteOwns is, so a fixture that reads it reads the
+  // actual page function and reads false for a stack cell.
+  const mprCell = functions.get("mprCell");
+  if (mprCell) runInContext(mprCell, context);
   runInContext(functions.get(name) ?? `throw new Error("missing page function ${name}")`, context);
   return (...args: unknown[]) => {
     context.args = args;
@@ -43,7 +48,9 @@ describe("local waveform page ownership", () => {
   it("permits the ordinary image painter again after waveform ownership clears", () => {
     const image = { file: {} }, drawGrey = vi.fn(() => true), adoptGrey = vi.fn(() => true);
     const apply = page("applyGrey", { currentImage: () => image, remoteOwns: () => false, drawGrey, adoptGrey });
-    expect(apply({ signalDisplayed: false }, {}, image)).toBe(true);
+    // The adopted paint re-renders a placed lens after vp.grey is written,
+    // so the stub cell carries the dom that read touches and no lens node.
+    expect(apply({ signalDisplayed: false, dom: {} }, {}, image)).toBe(true);
     expect(drawGrey).toHaveBeenCalledOnce();
     expect(adoptGrey).toHaveBeenCalledOnce();
   });
@@ -118,7 +125,10 @@ function signalHarness() {
     "showLocalWaveform", "queueSignalDraw", "drawSignal", "layoutViewport", "retireSignalImageGestures", "clearSignalInput", "signalInputOwner", "syncSignalControls", "signalClearCaliper", "signalScale", "signalPoint", "signalReadout", "signalWheel", "signalPointerDown", "signalPointerMove", "signalPointerUp",
     // The image-change line clearing the waveform display runs, with its
     // own pair helpers, as the page's actual source.
-    "clearImageLines", "syncRefLayer", "hideLineNodes"];
+    "clearImageLines", "syncRefLayer", "hideLineNodes",
+    // The page-wide MPR predicate, injected as the page's actual function,
+    // false for these stack fixtures.
+    "mprCell"];
   for (const name of names) runInContext(functions.get(name)!, context);
   const vp = runInContext("blankViewport(0)", context) as Record<string, unknown>;
   vp.dom = dom; context.vp = vp;
@@ -860,7 +870,7 @@ describe("committed local waveform through remote waveform activation", () => {
       document:{getElementById:(id:string)=>id === "remote" ? {hidden:false} : null},syncControls:vi.fn(),commitLabels:vi.fn(),
       activeViewport:()=>h.vp,seriesOf:()=>({key:"waveform",images:[h.a]}),positions:new Map(),
       remoteOwns:(vp:{remoteDisplayed?:boolean})=>Boolean(vp.remoteDisplayed)});
-    installActual(h,"remotePrepareActivation","showRemoteFrame","remoteLayoutWaveform","remoteRelease","syncStage","showIndex");
+    installActual(h,"remotePrepareActivation","showRemoteFrame","remoteIccNotice","remoteIccKindName","iccWarning","remoteLayoutWaveform","remoteRelease","syncStage","showIndex");
     h.call("showRemoteFrame",h.vp);
     expect(h.vp.remoteDisplayed).toBe(true); expect(h.vp.signal).toBe(local);
     expect(local.record).toBe(record); expect(local.view).toBe(view);

@@ -1,7 +1,7 @@
 # The benchmark harness
 
-**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241
-**Last updated:** 2026-11-23
+**F-IDs that contributed:** F-006, F-023, F-024, F-026, F-038, F-039, F-050, F-101, F-X003, F-X014, F-111, F-216, F-223, F-224, F-225, F-227, F-239, F-240, F-243, F-245, F-241, F-203
+**Last updated:** 2026-11-28
 
 HLD `docs/hld/23-performance-rules.md` section 26 ends with a rule that names an
 instrument:
@@ -698,8 +698,34 @@ measures the kernel peak resident set size difference between a no-window
 decode and its windowed control at the largest admitted frame, one fresh
 release process per case, and records no figure until an authorized
 acquisition run takes one.
-The shared browser work lives in `tools/bench/src/viewer_work.mjs`, outside
-the runner directory, so the registry does not treat it as a subject. Each
+F-203 defines two subjects beside them, `viewer.mpr_first_plane` and
+`viewer.mpr_plane_step`. `viewer.mpr_first_plane` starts when the page enters
+an MPR mode on a cell, the moment it posts the volume worker's first `stage`
+message, so the lazy module load is inside the measured span, and ends when
+the page consumes the first `facts` reply for that cell's plane.
+`viewer.mpr_plane_step` starts when the page posts one `plane` message for a
+one-index step and ends when the page consumes that step's matching `facts`
+reply, one step per sample, the step issued only after the previous reply, so
+animation-frame coalescing never folds two steps into one sample. Both are
+timed with `performance.now()` in the page, the clock the page-timed rows
+state, against the release wasm module, with no threshold, and the timings
+are the sprint's end-of-sprint batch. Each runner generates its own
+synthetic CT series with full geometry, Image Position, Image Orientation,
+Pixel Spacing and one Frame of Reference UID, 128 axial slices of 256 by 256
+16-bit pixels, 16,777,216 bytes assembled, well inside
+`VOLUME_RESIDENCY_BYTES`, written to a temporary directory and removed, so no
+corpus data lands in git. A sample is valid only when its end is the matching
+`facts` reply on the tier the run resolves, the tier of the run's first
+sample: a refusal status, a reply the page discards as stale and a page whose
+tier differs from the run's first sample each invalidate the sample, and the
+runner counts them. A headless run resolves tier C and fills only that tier's
+row, and the A and B rows are filled only by a run on a host that resolves
+them. The two runners land in the story while it is in
+progress, as the gate allows, and no figure is recorded until the
+end-of-sprint batch.
+The shared browser work lives in `tools/bench/src/viewer_work.mjs` and, for
+the two MPR subjects, `tools/bench/src/viewer_mpr_work.mjs`, outside the
+runner directory, so the registry does not treat it as a subject. Each
 runner file only calls one measurement.
 
 `viewer.scroll_rate` dispatches one ArrowDown inside each

@@ -709,11 +709,15 @@ fn the_page_has_viewport_cells() -> Result<(), String> {
             ));
         }
     }
-    // In the whole page, `setLayout(`, `openLayoutPicker(` and
-    // `toggleTileMode` each appear exactly 3 times, which is their
-    // definition and their two uses today.
+    // In the whole page, `setLayout(` and `openLayoutPicker(` appear
+    // exactly 4 and 3 times and `toggleTileMode` 3, which is each one's
+    // definition and its uses today: setLayout's uses are the layout
+    // picker, the boot's restore and the MPR preset's three by one,
+    // openLayoutPicker's are the picker button and the keyboard's G with
+    // its definition, and toggleTileMode's are the tile button and the
+    // keyboard's Shift G with its definition.
     for (token, expected) in [
-        ("setLayout(", 3),
+        ("setLayout(", 4),
         ("openLayoutPicker(", 3),
         ("toggleTileMode", 3),
     ] {
@@ -5298,6 +5302,55 @@ fn the_page_counts_its_link_sources_against_the_process_bound() -> Result<(), St
             "the page counts {value}, the process {LINK_SOURCES}"
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn the_page_pins_the_navigation_row_and_the_new_control_ids() -> Result<(), String> {
+    // F-283 slice B, plan Compatibility and the Tests table's Pin row. The
+    // planar rotate tool joins NAV, so one pin holds over NAV's length and
+    // the new button ids and their help sentences in the same change that
+    // adds the buttons. The array is read whole from the served page, never
+    // copied, so a tool dropped from NAV, a new entry, or a control without
+    // its sentence turns red here.
+    let response = one_exchange(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+    let (header, body) = split_http(&response)?;
+    if !header.contains("200") {
+        return Err("the page response was not 200".to_owned());
+    }
+    let page = std::str::from_utf8(body).map_err(|_| "the page is not utf-8".to_owned())?;
+    let mark = "const NAV = ";
+    let at = page
+        .find(mark)
+        .ok_or_else(|| "the page declares no NAV".to_owned())?
+        + mark.len();
+    let end = page[at..]
+        .find(']')
+        .ok_or_else(|| "NAV does not close".to_owned())?
+        + at;
+    let nav = &page[at..=end];
+    let count = nav.matches('"').count() / 2;
+    if count != 6 {
+        return Err(format!(
+            "NAV carries {count} tools, not the six up to rotate-planar"
+        ));
+    }
+    for tool in ["scroll", "pan", "zoom", "wl", "wlregion", "rotate-planar"] {
+        if !nav.contains(&format!("\"{tool}\"")) {
+            return Err(format!("NAV does not name {tool}"));
+        }
+    }
+    require(
+        page,
+        &[
+            "<button type=\"button\" class=\"icon\" id=\"tool-rotate-planar\" aria-label=\"Rotate planar\">",
+            "<button type=\"button\" class=\"icon\" id=\"toggle-lens\" aria-label=\"Magnify lens\" aria-pressed=\"false\">",
+            "<select id=\"lens-factor\" aria-label=\"Lens factor\">",
+            "Press, then click the image to place one lens that re-renders its disc from the grey bytes at any angle.",
+            "Press and drag to turn the picture to any angle, and the wheel turns in steps of ten degrees.",
+        ],
+        "F-283 slice B, the new controls and their sentences",
+    )?;
     Ok(())
 }
 
@@ -10492,22 +10545,32 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("onPointerUp", function_body(page, "onPointerUp")?),
         ("setLayout", function_body(page, "setLayout")?),
         ("setActive", function_body(page, "setActive")?),
+        // F-203 slice D, fix round 2. The MPR window state's own writers:
+        // the entry clears the stack view's reader override, D9's ruling
+        // that the worker's applied window rules the plane at entry, the
+        // leave dies with the mode, and the trap reset clears the cell's
+        // whole window record with the residency.
+        ("volumeEnterCell", function_body(page, "volumeEnterCell")?),
+        ("volumeLeaveCell", function_body(page, "volumeLeaveCell")?),
+        ("volumeTrap", function_body(page, "volumeTrap")?),
     ];
     // S3, review pass 1. The census is the plan's "exactly", not set
     // membership: each declared writer carries its own expected count, so
     // a new write inside a declared body moves a number here as surely as
     // one outside them. The commit block carries one of each field,
-    // loadSeries's reset and showIndex's kind clear and its
-    // preset-not-offered clear and resetView's undrawable clear carry the
-    // rest, and the retired drafts (the activation clear and the
-    // hidden-cell, drag, pointer-up, layout and focus clears) are one
-    // draft write each, exactly as D9 declares them.
+    // chooseWindow's MPR branch carries three more of each, S6's preset
+    // and the auto row's restore beside the numeric window, loadSeries's
+    // reset and showIndex's kind clear and its preset-not-offered clear
+    // and resetView's undrawable clear carry the rest, and the retired
+    // drafts (the activation clear and the hidden-cell, drag, pointer-up,
+    // layout and focus clears) are one draft write each, exactly as D9
+    // declares them.
     let expected: &[(&str, &str, usize)] = &[
-        ("chooseWindow", ".overrideWindow =", 1),
+        ("chooseWindow", ".overrideWindow =", 4),
         ("loadSeries", ".overrideWindow =", 1),
         ("showIndex", ".overrideWindow =", 1),
         ("resetView", ".overrideWindow =", 1),
-        ("chooseWindow", ".draftWindow =", 1),
+        ("chooseWindow", ".draftWindow =", 4),
         ("loadSeries", ".draftWindow =", 1),
         ("showIndex", ".draftWindow =", 1),
         ("resetView", ".draftWindow =", 1),
@@ -10516,7 +10579,7 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("onPointerUp", ".draftWindow =", 1),
         ("setLayout", ".draftWindow =", 1),
         ("setActive", ".draftWindow =", 1),
-        ("chooseWindow", ".activePreset =", 1),
+        ("chooseWindow", ".activePreset =", 4),
         ("loadSeries", ".activePreset =", 1),
         ("showIndex", ".activePreset =", 2),
         ("resetView", ".activePreset =", 1),
@@ -10524,6 +10587,15 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("loadSeries", ".windowIndex =", 1),
         ("showIndex", ".windowIndex =", 1),
         ("resetView", ".windowIndex =", 1),
+        ("volumeEnterCell", ".overrideWindow =", 1),
+        ("volumeLeaveCell", ".overrideWindow =", 1),
+        ("volumeTrap", ".overrideWindow =", 1),
+        ("volumeEnterCell", ".draftWindow =", 1),
+        ("volumeLeaveCell", ".draftWindow =", 1),
+        ("volumeTrap", ".draftWindow =", 1),
+        ("volumeEnterCell", ".activePreset =", 1),
+        ("volumeLeaveCell", ".activePreset =", 1),
+        ("volumeTrap", ".activePreset =", 1),
     ];
     for (writer, token, want) in expected {
         let body = declared

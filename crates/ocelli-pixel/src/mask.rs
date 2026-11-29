@@ -144,6 +144,18 @@ impl PresentationMask {
         bit_at(&self.overlay, pixel)
     }
 
+    /// The extent's columns, the image grid the mask is indexed by.
+    #[must_use]
+    pub const fn columns(&self) -> u32 {
+        self.columns
+    }
+
+    /// The extent's rows, the image grid the mask is indexed by.
+    #[must_use]
+    pub const fn rows(&self) -> u32 {
+        self.rows
+    }
+
     /// True when the shutter neutralizes this source pixel. False when no
     /// display value resolved, the undefined case of C.7.6.11.
     #[must_use]

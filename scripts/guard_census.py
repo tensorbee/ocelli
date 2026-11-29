@@ -84,6 +84,11 @@ def render_table() -> str:
             drives = (f"{polarity}, output is SILENT"
                       if probe.expect == ""
                       else f"{polarity}, output carries `{probe.expect}`")
+            # An expect_absent is a side effect the red run must not carry,
+            # so the operator-facing table names it beside the sentence it
+            # does expect.
+            if probe.expect_absent:
+                drives += f", never `{probe.expect_absent}`"
             lines.append(
                 f"| {number} | `{guard.file}` | `{probe.id}`, level "
                 f"{probe.level}{defect} | {drives} | {probe.profile} | "

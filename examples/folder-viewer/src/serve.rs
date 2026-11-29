@@ -6,8 +6,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ocelli_pixel::{AutoWindowBasis, AutoWindowPool, VoiFunction};
@@ -53,15 +53,25 @@ const DICWEB_INSTANCE_BODY_CAP: usize = 32 * 1024 * 1024;
 const PAGE: &str = include_str!("page.html");
 const MORE: &str = include_str!("more.html");
 const USE_PAGE: &str = include_str!("use.html");
+/// The one-line test-only bootstrap injected into the served viewer page
+/// under the arming setting. The page's flag reader runs only when this has
+/// set `window.__ocelliTestArming`, so the query flags are inert in every
+/// production load whatever the query string carries.
+const ARMING_BOOTSTRAP: &str = "<script>window.__ocelliTestArming=true;</script>\n";
+/// The head marker the bootstrap rides in front of, so it has run before the
+/// page's own scripts read the arming state.
+const ARMING_HEAD: &str = "<head>\n";
 /// The page's document module, F-215. It imports `@ocelli/core`, which the
 /// page's import map sends to `/lib/`, and is loaded only by Save marks and
 /// by a folder or file that holds a document.
 const MARK_DOCUMENTS: &str = include_str!("mark-documents.mjs");
-/// The two worker scripts, served as fixed GET routes from the checked-in
+/// The three worker scripts, served as fixed GET routes from the checked-in
 /// sources. `include_str!` makes the served bytes the tracked files
-/// themselves, never a copy that can drift.
+/// themselves, never a copy that can drift. The volume worker is F-203's,
+/// loaded only when a cell enters an MPR mode.
 const RENDER_WORKER: &str = include_str!("render-worker.js");
 const DECODE_WORKER: &str = include_str!("decode-worker.js");
+const VOLUME_WORKER: &str = include_str!("volume-worker.js");
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bytes read and discarded after a 503 so a raw client can finish the response.
@@ -346,8 +356,14 @@ impl ServeContext {
         viewer: Arc<Viewer>,
         dicomweb: Option<crate::dicomweb::ViewerDicomwebConfig>,
     ) -> Self {
+        // The armed page's policy is computed over the armed page text, the
+        // bytes with the injected bootstrap, so the inline hashes cover it.
+        // The unarmed page's bytes and its policy are unchanged.
         let main_policy = dicomweb.as_ref().map(|config| {
-            crate::csp::configured_main_policy(PAGE, std::slice::from_ref(&config.connect_origin))
+            crate::csp::configured_main_policy(
+                served_page_source(HtmlPage::Image),
+                std::slice::from_ref(&config.connect_origin),
+            )
         });
         Self {
             viewer,
@@ -835,8 +851,17 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     if request.path == "/decode-worker.js" {
         return worker_script_reply(DECODE_WORKER);
     }
+    if request.path == "/volume-worker.js" {
+        return worker_script_reply(VOLUME_WORKER);
+    }
     if request.path.starts_with("/lib/") {
-        return library_reply(&library_root(), &request.path);
+        if request.path.starts_with("/lib/decode-trap-probe/")
+            || request.path.starts_with("/lib/render-trap-probe/")
+            || request.path.starts_with("/lib/volume-trap-probe/")
+        {
+            return trap_probe_reply(&library_root(), &request.path, test_arming());
+        }
+        return library_reply(&library_root(), &request.path, test_arming());
     }
     if let Some(rest) = request.path.strip_prefix("/synthetic/")
         && let Ok(index) = rest.parse::<u32>()
@@ -847,11 +872,12 @@ fn get_reply(viewer: &Viewer, request: &Request) -> Reply {
     text_reply(404, None, "not found")
 }
 
-/// `GET /render-worker.js` and `GET /decode-worker.js`.
+/// `GET /render-worker.js`, `GET /decode-worker.js` and
+/// `GET /volume-worker.js`.
 ///
-/// The two fixed worker scripts, each the checked-in source itself through
-/// its `include_str!` constant, with the worker policy attached to these two
-/// responses and to no others.
+/// The three fixed worker scripts, each the checked-in source itself through
+/// its `include_str!` constant, with the worker policy attached to these
+/// three responses and to no others.
 fn worker_script_reply(source: &'static str) -> Reply {
     let mut reply = bare(
         200,
@@ -943,38 +969,69 @@ fn library_root() -> std::path::PathBuf {
 /// The first serves `packages/core/dist/<name>.js` only when `<name>` is in
 /// [`LIBRARY_FILES`], and the file read is named by the listed constant, not
 /// by the request. The second serves dcmjs's ES build, which the SR modules
-/// of `@ocelli/core` import. Four fixed build assets are also read by their
-/// literal paths: the render module from `crates/ocelli-wasm/pkg` and the
-/// decode module from `crates/ocelli-wasm/pkg-decode`, each as its
-/// `ocelli_wasm.js` glue and `ocelli_wasm_bg.wasm` binary. Any other path
+/// of `@ocelli/core` import. Six fixed build assets are also read by their
+/// literal paths: the render module from `crates/ocelli-wasm/pkg`, the
+/// decode module from `crates/ocelli-wasm/pkg-decode`, the video module
+/// from `crates/ocelli-wasm/pkg-video` and the volume module from
+/// `crates/ocelli-wasm/pkg-volume`, each as its `ocelli_wasm.js` glue and
+/// `ocelli_wasm_bg.wasm` binary. Any other path
 /// under `/lib/` is 404. A listed file that is not on disk is 404 with
 /// `X-Ocelli-Error: library`, and a missing module build with
 /// `X-Ocelli-Error: wasm`, which is how the page knows what is missing.
-fn library_reply(root: &std::path::Path, path: &str) -> Reply {
+///
+/// Armed, the three module routes the workers import serve the panic-probe
+/// trap builds from the gitignored out-dirs instead, so a worker's own
+/// instance is the probe build, and a missing build names the trap build
+/// command. Unarmed, the served builds and every message are unchanged.
+fn library_reply(root: &std::path::Path, path: &str, armed: bool) -> Reply {
+    // Armed, the three module routes the workers already import read the
+    // panic-probe builds out of the gitignored out-dirs, and a missing
+    // build names the trap build command. Unarmed, the directories, bytes
+    // and messages are the production ones.
+    let (render_dir, decode_dir, volume_dir, render_missing, decode_missing, volume_missing) =
+        if armed {
+            (
+                "crates/ocelli-wasm/target/render-trap-probe",
+                "crates/ocelli-wasm/target/decode-trap-probe",
+                "crates/ocelli-wasm/target/volume-trap-probe",
+                "the render module build is not on disk. Build it with: wasm-pack build crates/ocelli-wasm --target web --out-dir target/render-trap-probe -- --features panic-probe",
+                "the decode module build is not on disk. Build it with: wasm-pack build crates/ocelli-wasm --target web --out-dir target/decode-trap-probe -- --no-default-features --features decode-worker,panic-probe",
+                "the volume module build is not on disk. Build it with: wasm-pack build crates/ocelli-wasm --target web --out-dir target/volume-trap-probe -- --no-default-features --features volume-worker,panic-probe",
+            )
+        } else {
+            (
+                "crates/ocelli-wasm/pkg",
+                "crates/ocelli-wasm/pkg-decode",
+                "crates/ocelli-wasm/pkg-volume",
+                "the render module build is not on disk. Run bin/ocelli.sh wasm in the repository",
+                "the decode module build is not on disk. Run bin/ocelli.sh wasm-decode in the repository",
+                "the volume module build is not on disk. Run bin/ocelli.sh wasm-volume in the repository",
+            )
+        };
     let (file, content_type, code, missing) = match path {
         "/lib/ocelli-wasm/ocelli_wasm.js" => (
-            Some(root.join("crates/ocelli-wasm/pkg/ocelli_wasm.js")),
+            Some(root.join(render_dir).join("ocelli_wasm.js")),
             "text/javascript; charset=utf-8",
             "wasm",
-            "the render module build is not on disk. Run bin/ocelli.sh wasm in the repository",
+            render_missing,
         ),
         "/lib/ocelli-wasm/ocelli_wasm_bg.wasm" => (
-            Some(root.join("crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm")),
+            Some(root.join(render_dir).join("ocelli_wasm_bg.wasm")),
             "application/wasm",
             "wasm",
-            "the render module build is not on disk. Run bin/ocelli.sh wasm in the repository",
+            render_missing,
         ),
         "/lib/ocelli-wasm-decode/ocelli_wasm.js" => (
-            Some(root.join("crates/ocelli-wasm/pkg-decode/ocelli_wasm.js")),
+            Some(root.join(decode_dir).join("ocelli_wasm.js")),
             "text/javascript; charset=utf-8",
             "wasm",
-            "the decode module build is not on disk. Run bin/ocelli.sh wasm-decode in the repository",
+            decode_missing,
         ),
         "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm" => (
-            Some(root.join("crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm")),
+            Some(root.join(decode_dir).join("ocelli_wasm_bg.wasm")),
             "application/wasm",
             "wasm",
-            "the decode module build is not on disk. Run bin/ocelli.sh wasm-decode in the repository",
+            decode_missing,
         ),
         "/lib/ocelli-video/ocelli_wasm.js" => (
             Some(root.join("crates/ocelli-wasm/pkg-video/ocelli_wasm.js")),
@@ -987,6 +1044,18 @@ fn library_reply(root: &std::path::Path, path: &str) -> Reply {
             "application/wasm",
             "library",
             "the video module build is not on disk. Run bin/ocelli.sh wasm-video in the repository",
+        ),
+        "/lib/ocelli-volume/ocelli_wasm.js" => (
+            Some(root.join(volume_dir).join("ocelli_wasm.js")),
+            "text/javascript; charset=utf-8",
+            "wasm",
+            volume_missing,
+        ),
+        "/lib/ocelli-volume/ocelli_wasm_bg.wasm" => (
+            Some(root.join(volume_dir).join("ocelli_wasm_bg.wasm")),
+            "application/wasm",
+            "wasm",
+            volume_missing,
         ),
         "/lib/dcmjs.js" => (
             Some(root.join("node_modules/dcmjs/build/dcmjs.es.js")),
@@ -1040,14 +1109,139 @@ fn page_reply() -> Reply {
     html_page(HtmlPage::Image)
 }
 
+/// The test-only arming switch, the environment variable `OCELLI_TEST_ARMING`,
+/// read once at startup into a lazy static and off by default.
+///
+/// When it is unset nothing test-only is served or armed: the page is served
+/// byte-identical to its literal, the page's query flags are inert on every
+/// code path, and the two trap routes answer 404 with
+/// `X-Ocelli-Error: test-arming`. Only the exact value `1` arms, through
+/// [`arming_from_env`]: `0`, the empty string and any other text stay
+/// unarmed, because a security toggle must fail closed. When it is set to
+/// `1`, the served viewer page carries the arming bootstrap, the two module
+/// routes the workers import serve the panic-probe trap builds, and the two
+/// trap routes serve those builds directly for the browser cases to assert.
+fn test_arming() -> bool {
+    static ARMING: OnceLock<bool> = OnceLock::new();
+    *ARMING.get_or_init(|| arming_from_env(std::env::var_os("OCELLI_TEST_ARMING").as_deref()))
+}
+
+/// The pure form of [`test_arming`]'s decision, so the exact-match rule is
+/// testable without the process environment. Only the exact value `1` arms:
+/// `0`, the empty string, any other text and unset all stay unarmed, because
+/// an operator who writes `OCELLI_TEST_ARMING=0` to be explicit must get a
+/// server that serves nothing test-only.
+fn arming_from_env(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+/// The page text one response serves.
+///
+/// Armed, the viewer page carries the bootstrap line ahead of its own
+/// scripts, and every policy for it is computed over the same text, so the
+/// inline hashes cover the bootstrap. Unarmed, the page constant itself,
+/// byte for byte. The More and Use pages carry no flags and are never armed.
+fn served_page_source(page: HtmlPage) -> &'static str {
+    served_page_source_arming(page, test_arming())
+}
+
+/// The pure form of [`served_page_source`], so the armed text is testable
+/// without the process environment.
+fn served_page_source_arming(page: HtmlPage, armed: bool) -> &'static str {
+    match page {
+        HtmlPage::Image if armed => armed_page_text(),
+        _ => page.source(),
+    }
+}
+
+/// The armed viewer page text, leaked once per process so the page policy
+/// cache can key on it. A page literal without the head marker serves
+/// unarmed, which keeps this total without a panic.
+fn armed_page_text() -> &'static str {
+    static ARMED: OnceLock<&'static str> = OnceLock::new();
+    ARMED.get_or_init(|| match PAGE.find(ARMING_HEAD) {
+        Some(at) => {
+            let mut text = String::with_capacity(PAGE.len() + ARMING_BOOTSTRAP.len());
+            text.push_str(&PAGE[..at + ARMING_HEAD.len()]);
+            text.push_str(ARMING_BOOTSTRAP);
+            text.push_str(&PAGE[at + ARMING_HEAD.len()..]);
+            Box::leak(text.into_boxed_str())
+        }
+        None => PAGE,
+    })
+}
+
 fn html_page(page: HtmlPage) -> Reply {
     let mut reply = bare(
         200,
         "text/html; charset=utf-8",
-        page.source().as_bytes().to_vec(),
+        served_page_source(page).as_bytes().to_vec(),
     );
     reply.html_page = Some(page);
     reply
+}
+
+/// `GET /lib/decode-trap-probe/...`, `GET /lib/render-trap-probe/...` and
+/// `GET /lib/volume-trap-probe/...`, the three trap-build routes.
+///
+/// Armed, they serve the panic-probe builds by their literal paths from the
+/// gitignored out-dirs, with the glue and binary content types, and a
+/// missing build answers 404 with `X-Ocelli-Error: wasm` naming its build
+/// command, the way `scripts/panic_probe.mjs` reports a missing probe
+/// module. Unarmed, they answer 404 with `X-Ocelli-Error: test-arming`, so
+/// nothing test-only is served and nothing arms. Any other path is 404.
+fn trap_probe_reply(root: &std::path::Path, path: &str, armed: bool) -> Reply {
+    if !armed {
+        return text_reply(
+            404,
+            Some("test-arming"),
+            "the trap routes serve nothing without OCELLI_TEST_ARMING",
+        );
+    }
+    let decode = "wasm-pack build crates/ocelli-wasm --target web --out-dir target/decode-trap-probe -- --no-default-features --features decode-worker,panic-probe";
+    let render = "wasm-pack build crates/ocelli-wasm --target web --out-dir target/render-trap-probe -- --features panic-probe";
+    let volume = "wasm-pack build crates/ocelli-wasm --target web --out-dir target/volume-trap-probe -- --no-default-features --features volume-worker,panic-probe";
+    let (file, content_type, command) = match path {
+        "/lib/decode-trap-probe/ocelli_wasm.js" => (
+            root.join("crates/ocelli-wasm/target/decode-trap-probe/ocelli_wasm.js"),
+            "text/javascript; charset=utf-8",
+            decode,
+        ),
+        "/lib/decode-trap-probe/ocelli_wasm_bg.wasm" => (
+            root.join("crates/ocelli-wasm/target/decode-trap-probe/ocelli_wasm_bg.wasm"),
+            "application/wasm",
+            decode,
+        ),
+        "/lib/render-trap-probe/ocelli_wasm.js" => (
+            root.join("crates/ocelli-wasm/target/render-trap-probe/ocelli_wasm.js"),
+            "text/javascript; charset=utf-8",
+            render,
+        ),
+        "/lib/render-trap-probe/ocelli_wasm_bg.wasm" => (
+            root.join("crates/ocelli-wasm/target/render-trap-probe/ocelli_wasm_bg.wasm"),
+            "application/wasm",
+            render,
+        ),
+        "/lib/volume-trap-probe/ocelli_wasm.js" => (
+            root.join("crates/ocelli-wasm/target/volume-trap-probe/ocelli_wasm.js"),
+            "text/javascript; charset=utf-8",
+            volume,
+        ),
+        "/lib/volume-trap-probe/ocelli_wasm_bg.wasm" => (
+            root.join("crates/ocelli-wasm/target/volume-trap-probe/ocelli_wasm_bg.wasm"),
+            "application/wasm",
+            volume,
+        ),
+        _ => return text_reply(404, None, "not found"),
+    };
+    match std::fs::read(file) {
+        Ok(bytes) => bare(200, content_type, bytes),
+        Err(_) => text_reply(
+            404,
+            Some("wasm"),
+            &format!("the trap probe build is not on disk. Build it with: {command}"),
+        ),
+    }
 }
 
 /// A waveform uses the same body home and native decode schedule as preview.
@@ -3375,7 +3569,7 @@ fn write_reply_by(
         if let (HtmlPage::Image, Some(p)) = (page, policy) {
             head.push_str(p);
         } else {
-            head.push_str(crate::csp::page_policy(page.source()));
+            head.push_str(crate::csp::page_policy(served_page_source(page)));
         }
         head.push_str("\r\n");
     }
@@ -6363,7 +6557,7 @@ mod tests {
                 ("/lib/ocelli-core/index.js", "export const index = 1;\n"),
                 ("/lib/dcmjs.js", "export default {};\n"),
             ] {
-                let reply = library_reply(&root, path);
+                let reply = library_reply(&root, path, false);
                 if reply.status != 200
                     || reply.content_type != "text/javascript; charset=utf-8"
                     || reply.body != body.as_bytes()
@@ -6380,7 +6574,7 @@ mod tests {
                 "/lib/other.js",
                 "/lib/dcmjs.es.js",
             ] {
-                let reply = library_reply(&root, path);
+                let reply = library_reply(&root, path, false);
                 if reply.status != 404 || reply.error.is_some() {
                     return Err(format!(
                         "{path} answered {} {:?}",
@@ -6394,7 +6588,7 @@ mod tests {
                 .iter()
                 .find(|name| **name != "index")
                 .ok_or_else(|| "the list has one name".to_owned())?;
-            let reply = library_reply(&root, &format!("/lib/ocelli-core/{absent}.js"));
+            let reply = library_reply(&root, &format!("/lib/ocelli-core/{absent}.js"), false);
             if reply.status != 404 || reply.error != Some("library") {
                 return Err(format!("a missing {absent} answered {}", reply.status));
             }
@@ -6405,7 +6599,7 @@ mod tests {
             {
                 return Err("a missing module did not name the library build".to_owned());
             }
-            let reply = library_reply(&root, "/lib/dcmjs.js");
+            let reply = library_reply(&root, "/lib/dcmjs.js", false);
             if reply.status != 404
                 || reply.error != Some("library")
                 || reply.body != b"dcmjs is not installed. Run npm ci in the repository"
@@ -6439,7 +6633,7 @@ mod tests {
                     &bytes,
                 )
                 .map_err(|e| e.to_string())?;
-                let reply = library_reply(&root, &format!("/lib/ocelli-core/{name}.js"));
+                let reply = library_reply(&root, &format!("/lib/ocelli-core/{name}.js"), false);
                 assert_eq!(reply.status, 200);
                 assert_eq!(reply.content_type, "text/javascript; charset=utf-8");
                 assert_eq!(reply.body, bytes.as_bytes());
@@ -6459,14 +6653,14 @@ mod tests {
                 ),
             ] {
                 let path = format!("/lib/ocelli-video/{name}");
-                let missing = library_reply(&root, &path);
+                let missing = library_reply(&root, &path, false);
                 assert_eq!(missing.status, 404);
                 assert_eq!(missing.error, Some("library"));
                 assert!(
                     String::from_utf8_lossy(&missing.body).contains("bin/ocelli.sh wasm-video")
                 );
                 std::fs::write(video.join(name), bytes).map_err(|e| e.to_string())?;
-                let reply = library_reply(&root, &path);
+                let reply = library_reply(&root, &path, false);
                 assert_eq!(reply.status, 200);
                 assert_eq!(reply.content_type, mime);
                 assert_eq!(reply.body, bytes);
@@ -6510,8 +6704,10 @@ mod tests {
         if built {
             let render = root.join("crates/ocelli-wasm/pkg");
             let decode = root.join("crates/ocelli-wasm/pkg-decode");
+            let volume = root.join("crates/ocelli-wasm/pkg-volume");
             std::fs::create_dir_all(&render).map_err(|error| error.to_string())?;
             std::fs::create_dir_all(&decode).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&volume).map_err(|error| error.to_string())?;
             std::fs::write(
                 render.join("ocelli_wasm.js"),
                 b"// synthetic render glue fixture\n",
@@ -6532,8 +6728,301 @@ mod tests {
                 b"synthetic decode binary fixture",
             )
             .map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm.js"),
+                b"// synthetic volume glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm_bg.wasm"),
+                b"synthetic volume binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
         }
         Ok(root)
+    }
+
+    /// A root that also holds the trap-probe out-dirs, so the armed
+    /// routes and remap read real files. Plain non-DICOM fixture bytes only.
+    fn f202_trap_arming_root(name: &str, built: bool) -> Result<std::path::PathBuf, String> {
+        let root = f202_worker_asset_root(name, true)?;
+        if built {
+            let decode = root.join("crates/ocelli-wasm/target/decode-trap-probe");
+            let render = root.join("crates/ocelli-wasm/target/render-trap-probe");
+            let volume = root.join("crates/ocelli-wasm/target/volume-trap-probe");
+            std::fs::create_dir_all(&decode).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&render).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&volume).map_err(|error| error.to_string())?;
+            std::fs::write(
+                decode.join("ocelli_wasm.js"),
+                b"// synthetic decode trap glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                decode.join("ocelli_wasm_bg.wasm"),
+                b"synthetic decode trap binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                render.join("ocelli_wasm.js"),
+                b"// synthetic render trap glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                render.join("ocelli_wasm_bg.wasm"),
+                b"synthetic render trap binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm.js"),
+                b"// synthetic volume trap glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm_bg.wasm"),
+                b"synthetic volume trap binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(root)
+    }
+
+    #[test]
+    fn f202_trap_arming_arms_only_on_the_exact_value_one() -> Result<(), String> {
+        // The arming toggle fails closed: only the exact value `1` arms.
+        // `0`, the empty string and unset all stay unarmed, because an
+        // operator who writes OCELLI_TEST_ARMING=0 to be explicit must get
+        // a server that serves nothing test-only. The values are passed
+        // in, so the case never reads the process environment.
+        if !arming_from_env(Some(std::ffi::OsStr::new("1"))) {
+            return Err("the exact value 1 did not arm".to_owned());
+        }
+        for value in ["0", ""] {
+            if arming_from_env(Some(std::ffi::OsStr::new(value))) {
+                return Err(format!("the value {value:?} armed"));
+            }
+        }
+        if arming_from_env(None) {
+            return Err("an unset arming setting armed".to_owned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f202_trap_arming_unarmed_trap_routes_answer_test_arming() -> Result<(), String> {
+        // Without the arming setting nothing test-only is served: the trap
+        // routes, the decode and render pair and the volume pair, answer
+        // 404 with `X-Ocelli-Error: test-arming`, and the page is the
+        // literal. The unarmed state is passed in rather than read through
+        // `test_arming`, so the case cannot go red because the shell that
+        // ran cargo test exports the setting. The unarmed answer is decided
+        // before any filesystem read, so the root here is never touched.
+        // The volume pair's row is review pass 3 S1: the arming shape is
+        // F-202's exactly, and nothing in an unarmed build can arm it, so
+        // the fail-closed answer is what watches the volume routes for the
+        // wasm binary too.
+        let root = std::path::Path::new("unused-unarmed-root");
+        for path in [
+            "/lib/decode-trap-probe/ocelli_wasm.js",
+            "/lib/decode-trap-probe/ocelli_wasm_bg.wasm",
+            "/lib/render-trap-probe/ocelli_wasm.js",
+            "/lib/render-trap-probe/ocelli_wasm_bg.wasm",
+            "/lib/volume-trap-probe/ocelli_wasm.js",
+            "/lib/volume-trap-probe/ocelli_wasm_bg.wasm",
+        ] {
+            let reply = trap_probe_reply(root, path, false);
+            if reply.status != 404 || reply.error != Some("test-arming") {
+                return Err(format!(
+                    "{path} answered {} {:?}",
+                    reply.status, reply.error
+                ));
+            }
+        }
+        if served_page_source_arming(HtmlPage::Image, false) != PAGE {
+            return Err("the unarmed page is not the page literal".to_owned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f202_trap_arming_armed_trap_routes_serve_the_probe_builds() -> Result<(), String> {
+        // Armed, the two trap routes serve the panic-probe builds by their
+        // literal paths with the glue and binary content types, and a
+        // missing build answers the wasm error naming its build command.
+        let root = f202_trap_arming_root("trap-routes", true)?;
+        let checked = (|| {
+            for (path, bytes, mime) in [
+                (
+                    "/lib/decode-trap-probe/ocelli_wasm.js",
+                    b"// synthetic decode trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/decode-trap-probe/ocelli_wasm_bg.wasm",
+                    b"synthetic decode trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/render-trap-probe/ocelli_wasm.js",
+                    b"// synthetic render trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/render-trap-probe/ocelli_wasm_bg.wasm",
+                    b"synthetic render trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/volume-trap-probe/ocelli_wasm.js",
+                    b"// synthetic volume trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/volume-trap-probe/ocelli_wasm_bg.wasm",
+                    b"synthetic volume trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+            ] {
+                let reply = trap_probe_reply(&root, path, true);
+                if reply.status != 200
+                    || reply.content_type != mime
+                    || reply.body != bytes
+                    || reply.error.is_some()
+                {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+            }
+            let other = trap_probe_reply(&root, "/lib/decode-trap-probe/other.js", true);
+            if other.status != 404 || other.error.is_some() {
+                return Err(format!("an unlisted trap path answered {}", other.status));
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked?;
+        let root = f202_trap_arming_root("trap-routes-missing", false)?;
+        let checked = (|| {
+            for (path, command) in [
+                (
+                    "/lib/decode-trap-probe/ocelli_wasm_bg.wasm",
+                    "--out-dir target/decode-trap-probe",
+                ),
+                (
+                    "/lib/render-trap-probe/ocelli_wasm_bg.wasm",
+                    "--out-dir target/render-trap-probe",
+                ),
+                (
+                    "/lib/volume-trap-probe/ocelli_wasm_bg.wasm",
+                    "--out-dir target/volume-trap-probe",
+                ),
+            ] {
+                let reply = trap_probe_reply(&root, path, true);
+                if reply.status != 404 || reply.error != Some("wasm") {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+                if !String::from_utf8_lossy(&reply.body).contains(command) {
+                    return Err(format!("{path} did not name {command}"));
+                }
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn f202_trap_arming_armed_module_routes_serve_the_trap_builds() -> Result<(), String> {
+        // Armed, the three module routes the workers already import serve
+        // the trap-probe builds, so a worker's own instance is the probe
+        // build. Unarmed, the same routes serve the pkg builds, byte for
+        // byte.
+        let root = f202_trap_arming_root("trap-remap", true)?;
+        let checked = (|| {
+            for (path, bytes, mime) in [
+                (
+                    "/lib/ocelli-wasm-decode/ocelli_wasm.js",
+                    b"// synthetic decode trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm",
+                    b"synthetic decode trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/ocelli-wasm/ocelli_wasm.js",
+                    b"// synthetic render trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-wasm/ocelli_wasm_bg.wasm",
+                    b"synthetic render trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+                (
+                    "/lib/ocelli-volume/ocelli_wasm.js",
+                    b"// synthetic volume trap glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-volume/ocelli_wasm_bg.wasm",
+                    b"synthetic volume trap binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+            ] {
+                let reply = library_reply(&root, path, true);
+                if reply.status != 200
+                    || reply.content_type != mime
+                    || reply.body != bytes
+                    || reply.error.is_some()
+                {
+                    if reply.status == 200 && reply.content_type == mime && reply.body != bytes {
+                        return Err(format!("armed {path} served the unarmed build"));
+                    }
+                    return Err(format!("armed {path} answered {}", reply.status));
+                }
+                let plain = library_reply(&root, path, false);
+                if plain.status != 200 || plain.error.is_some() {
+                    return Err(format!("unarmed {path} answered {}", plain.status));
+                }
+                if plain.body == bytes {
+                    return Err(format!("unarmed {path} served the trap build"));
+                }
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn f202_trap_arming_the_armed_page_carries_the_bootstrap_and_its_policy() -> Result<(), String>
+    {
+        // Armed, the served viewer page carries the one-line bootstrap ahead
+        // of the page's own scripts, and the policy computed over the armed
+        // text differs from the page literal's, because its inline hashes
+        // cover the bootstrap. The unarmed policy is unchanged.
+        let armed = served_page_source_arming(HtmlPage::Image, true);
+        if armed == PAGE {
+            return Err("the armed page is the unarmed page literal".to_owned());
+        }
+        let bootstrap = "<script>window.__ocelliTestArming=true;</script>\n";
+        let head = match armed.find("<head>\n") {
+            Some(at) => at,
+            None => return Err("the armed page has no head element".to_owned()),
+        };
+        if !armed[head + "<head>\n".len()..].starts_with(bootstrap) {
+            return Err("the bootstrap is not the first line after head".to_owned());
+        }
+        if armed.len() != PAGE.len() + bootstrap.len() {
+            return Err("the armed page is not the page literal plus one line".to_owned());
+        }
+        let armed_policy = crate::csp::configured_main_policy(armed, &[]);
+        let plain_policy = crate::csp::page_policy(PAGE);
+        if armed_policy == plain_policy {
+            return Err("the armed policy does not cover the bootstrap".to_owned());
+        }
+        Ok(())
     }
 
     #[test]
@@ -6587,7 +7076,7 @@ mod tests {
                     "application/wasm",
                 ),
             ] {
-                let reply = library_reply(&root, path);
+                let reply = library_reply(&root, path, false);
                 if reply.status != 200
                     || reply.content_type != mime
                     || reply.body != bytes
@@ -6622,7 +7111,7 @@ mod tests {
                     "bin/ocelli.sh wasm-decode",
                 ),
             ] {
-                let reply = library_reply(&root, path);
+                let reply = library_reply(&root, path, false);
                 if reply.status != 404 || reply.error != Some("wasm") {
                     return Err(format!("{path} answered {}", reply.status));
                 }
@@ -6635,17 +7124,123 @@ mod tests {
                 .iter()
                 .find(|name| **name != "index")
                 .ok_or_else(|| "the list has one name".to_owned())?;
-            let library = library_reply(&root, &format!("/lib/ocelli-core/{listed}.js"));
+            let library = library_reply(&root, &format!("/lib/ocelli-core/{listed}.js"), false);
             if library.status != 404 || library.error != Some("library") {
                 return Err(format!("a missing module answered {}", library.status));
             }
-            let video = library_reply(&root, "/lib/ocelli-video/ocelli_wasm.js");
+            let video = library_reply(&root, "/lib/ocelli-video/ocelli_wasm.js", false);
             if video.status != 404 || video.error != Some("library") {
                 return Err(format!("a missing video build answered {}", video.status));
             }
-            let unlisted = library_reply(&root, "/lib/other.js");
+            let unlisted = library_reply(&root, "/lib/other.js", false);
             if unlisted.status != 404 || unlisted.error.is_some() {
                 return Err(format!("an unlisted path answered {}", unlisted.status));
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    /// The volume build asset root, F-203 slice D: one `pkg-volume` directory
+    /// beside the two the F-202 helper plants, built or missing as asked.
+    fn f203_volume_worker_asset_root(
+        name: &str,
+        built: bool,
+    ) -> Result<std::path::PathBuf, String> {
+        let root = std::env::temp_dir().join(format!(
+            "ocelli-f203-volume-assets-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        if built {
+            let volume = root.join("crates/ocelli-wasm/pkg-volume");
+            std::fs::create_dir_all(&volume).map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm.js"),
+                b"// synthetic volume glue fixture\n",
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::write(
+                volume.join("ocelli_wasm_bg.wasm"),
+                b"synthetic volume binary fixture",
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(root)
+    }
+
+    #[test]
+    fn f203_volume_worker_route_serves_the_checked_in_source_bytes() -> Result<(), String> {
+        // The volume worker's fixed route serves the checked-in script
+        // through its include_str! constant, with the worker policy
+        // attached, exactly as the two F-202 worker routes answer.
+        let viewer = Viewer::new(ViewerConfig {
+            cache_bytes: 8 * 1024 * 1024,
+        });
+        let reply = get_reply(&viewer, &f202_worker_get_request("/volume-worker.js"));
+        if reply.status != 200
+            || reply.content_type != "text/javascript; charset=utf-8"
+            || reply.body != VOLUME_WORKER.as_bytes()
+            || !reply.worker_policy
+        {
+            return Err(format!("/volume-worker.js answered {}", reply.status));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f203_volume_worker_built_assets_serve_their_fixed_pair() -> Result<(), String> {
+        // The two fixed volume build assets are read from the pkg-volume
+        // directory by their literal paths, with the glue and binary
+        // content types, the decode pair's own shape.
+        let root = f203_volume_worker_asset_root("built", true)?;
+        let checked = (|| {
+            for (path, bytes, mime) in [
+                (
+                    "/lib/ocelli-volume/ocelli_wasm.js",
+                    b"// synthetic volume glue fixture\n".as_slice(),
+                    "text/javascript; charset=utf-8",
+                ),
+                (
+                    "/lib/ocelli-volume/ocelli_wasm_bg.wasm",
+                    b"synthetic volume binary fixture".as_slice(),
+                    "application/wasm",
+                ),
+            ] {
+                let reply = library_reply(&root, path, false);
+                if reply.status != 200
+                    || reply.content_type != mime
+                    || reply.body != bytes
+                    || reply.error.is_some()
+                {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+        checked
+    }
+
+    #[test]
+    fn f203_volume_worker_missing_build_names_its_wasm_volume_command() -> Result<(), String> {
+        // A missing volume module build is 404 with `X-Ocelli-Error: wasm`
+        // and a message naming its actual build prerequisite, the way the
+        // render and decode missing builds answer.
+        let root = f203_volume_worker_asset_root("missing", false)?;
+        let checked = (|| {
+            for path in [
+                "/lib/ocelli-volume/ocelli_wasm.js",
+                "/lib/ocelli-volume/ocelli_wasm_bg.wasm",
+            ] {
+                let reply = library_reply(&root, path, false);
+                if reply.status != 404 || reply.error != Some("wasm") {
+                    return Err(format!("{path} answered {}", reply.status));
+                }
+                if !String::from_utf8_lossy(&reply.body).contains("bin/ocelli.sh wasm-volume") {
+                    return Err(format!("{path} did not name bin/ocelli.sh wasm-volume"));
+                }
             }
             Ok(())
         })();

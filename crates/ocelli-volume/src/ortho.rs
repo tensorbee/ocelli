@@ -615,6 +615,20 @@ fn rotate_about(axis: DVec3, vector: DVec3, radians: f64) -> DVec3 {
     DQuat::from_axis_angle(axis, radians) * vector
 }
 
+impl ObliquePlane {
+    /// Patient point of output pixel `(c, r)`, the plane equation itself,
+    /// PS3.3 C.7.6.2.1.1.
+    ///
+    /// `origin + c * column_mm * row + r * row_mm * column`. This is the one
+    /// home of the equation: the volume worker's probe reads it and nothing
+    /// re-derives it across the boundary.
+    #[must_use]
+    pub fn pixel_world(&self, column: u32, row: u32) -> Pt<World> {
+        let point = patient_point(self, column, row);
+        Pt::<World>::new(point.x, point.y, point.z)
+    }
+}
+
 fn radians(degrees: f64) -> f64 {
     degrees * core::f64::consts::PI / 180.0
 }
@@ -859,10 +873,36 @@ fn decode_one(chunk: &[u8], kind: VoxelKind) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::PlaneSample;
+    use super::{ObliquePlane, PlaneSample};
     use crate::{Level, SlicePresence, Volume, VoxelKind, VoxelStore};
-    use glam::DMat3;
+    use glam::{DMat3, DVec3};
     use ocelli_core::{Pt, World};
+
+    #[test]
+    fn pixel_world_is_the_plane_equation_the_readout_probes() {
+        // The AC2 first plane's equation, ortho.rs 15-20: pixel (c, r) sits
+        // at `origin + c * column_mm * row + r * row_mm * column`. PS3.3
+        // C.7.6.2.1.1. Pixel (2, 1) of the plan's hand-computed plane is the
+        // patient point (3.2, 0, 10.0).
+        let plane = ObliquePlane {
+            origin: Pt::<World>::new(0.0, 0.0, 0.0),
+            row: DVec3::new(1.0, 0.0, 0.0),
+            column: DVec3::new(0.0, 0.0, 1.0),
+            columns: 4,
+            rows: 3,
+            column_mm: 1.6,
+            row_mm: 10.0,
+        };
+        let point = plane.pixel_world(2, 1);
+        assert!((point.x - 3.2).abs() < 1e-12);
+        assert!(point.y.abs() < 1e-12);
+        assert!((point.z - 10.0).abs() < 1e-12);
+        // Pixel (0, 0) is the origin itself.
+        let first = plane.pixel_world(0, 0);
+        assert!(first.x.abs() < 1e-12);
+        assert!(first.y.abs() < 1e-12);
+        assert!(first.z.abs() < 1e-12);
+    }
 
     #[test]
     fn a_fractional_sagittal_sample_does_not_blend_an_absent_slice() {

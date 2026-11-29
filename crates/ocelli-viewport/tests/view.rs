@@ -82,6 +82,58 @@ fn fit_after_a_quarter_turn_letterboxes_the_swapped_bounds() {
     assert_point(view.offset(2, 4), 0.0, 2.0);
 }
 
+// F-283 slice B's cross-check. The page's `rotatedExtents` helper, the
+// general-angle bounding box its `fitScale` calls, must answer the same
+// letterbox as `View::fit` and `View::scale` on the synthetic's frame,
+// 128 columns by 96 rows at Pixel Spacing 0.7\0.5, where PS3.3 10.7.1.3
+// names element 0 the row spacing that scales the vertical extent. The
+// page works in aspect units, `aspectY = 0.7 / 0.5`, so the least spacing
+// 0.5 mm is one unit on both axes and the page value is the Rust scale
+// times 0.5. `physical_bounds` is private, so the check goes through the
+// public `fit` and `scale`, at 0, 30, 90 and 210 degrees, the quadrant
+// swap and two general angles, one past 180.
+#[test]
+fn the_page_rotated_extents_helper_matches_fit_and_scale() {
+    const COLUMNS: u32 = 128;
+    const ROWS: u32 = 96;
+    const CANVAS: f64 = 400.0;
+    // The page's aspect-corrected picture, 128 by 96 * 1.4, and the helper's
+    // bounding box, w * abs(cos a) + h * abs(sin a) by
+    // w * abs(sin a) + h * abs(cos a). At 30 degrees the hand-computed
+    // extents are 178.05125168440813 by 180.39381426862855, the same within
+    // 1e-12 at 210 degrees because abs(cos 210) = cos 30 and
+    // abs(sin 210) = sin 30.
+    let extents = |degrees: f64| -> (f64, f64) {
+        let rad = degrees * std::f64::consts::PI / 180.0;
+        let (cos, sin) = (rad.cos().abs(), rad.sin().abs());
+        (128.0 * cos + 134.4 * sin, 128.0 * sin + 134.4 * cos)
+    };
+    for (degrees, page_w, page_h) in [
+        (0.0, 128.0, 134.4),
+        (30.0, 178.05125168440813, 180.39381426862855),
+        (90.0, 134.4, 128.0),
+        (210.0, 178.05125168440813, 180.39381426862855),
+    ] {
+        let (w, h) = extents(degrees);
+        assert!(
+            (w - page_w).abs() <= 1e-12 && (h - page_h).abs() <= 1e-12,
+            "the helper formula left the hand-computed extents at {degrees} degrees: {w} by {h}"
+        );
+        let mut view = View::new();
+        view.set_spacing(0.5, 0.7);
+        view.set_rotation(Radians::new(degrees * std::f64::consts::PI / 180.0));
+        view.fit(CANVAS, CANVAS, COLUMNS, ROWS);
+        // The page's fitScale is min(CANVAS / w, CANVAS / h) in aspect
+        // units, which is the Rust scale in millimetres times 0.5.
+        let page = (CANVAS / w).min(CANVAS / h);
+        let rust = view.scale() * 0.5;
+        assert!(
+            (page - rust).abs() <= 1e-9,
+            "the page fit {page} and the Rust fit {rust} disagree at {degrees} degrees"
+        );
+    }
+}
+
 #[test]
 fn pan_moves_one_canvas_pixel_and_refuses_a_nonzero_z() {
     let mut view = View::new();

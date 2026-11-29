@@ -191,8 +191,9 @@ gate, at which point it was wrong without anything noticing.
 **There are now two gates that need a GPU**, and `oracle` is no longer the only
 one. `gpu` was added by F-037 and runs every `#[ignore]`d test in
 `ocelli-render`. F-X003 adds the ignored native oracle candidate proof in
-`ocelli-oracle::gpu_candidate`. Both selections run serially and require
-actual adapter evidence for their stated proof. The render selection is
+`ocelli-oracle::gpu_candidate`. F-203 adds the ignored volume worker GPU
+rows in `ocelli-wasm` under the `volume-worker` feature. All three selections
+run serially and require actual adapter evidence for their stated proof. The render selection is
 deliberately not glossed as "the ones needing an adapter": most of them do, and
 at least one is ignored because its MUTATION only dies where adapters exist
 rather than because it needs one to run. It exists because

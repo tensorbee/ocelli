@@ -3,8 +3,9 @@
 //! The volume worker parses each instance with `ocelli-dicom` and passes the
 //! already-extracted values here, because `ocelli-volume` links no
 //! `ocelli-dicom` edge and parses no DICOM itself. The geometry is DICOM
-//! PS3.3 C.7.6.2.1-1: PixelSpacing is row millimetres then column
-//! millimetres, Table C.7-10, and `PixelSpacing::new` keeps that order.
+//! PS3.3 C.7.6.2.1-1: PixelSpacing is Table C.7-10's spacing between
+//! adjacent rows, then the spacing between adjacent columns, and
+//! `PixelSpacing::new` keeps that order.
 
 use ocelli_pixel::{
     ImageDimensions, ImageOrientationPatient, ImagePlane, ImagePositionPatient, PixelSpacing,

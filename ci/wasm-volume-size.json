@@ -1,0 +1,7 @@
+{
+  "bytes": 4364767,
+  "tolerance": 0.05,
+  "ceiling_bytes": 4583005,
+  "note": "Recorded measurement, not a guess. Re-baselined with --accept-volume, which writes this file and nothing else.",
+  "artifact_sha256": "dd4b82293db9143d437e67354a9b89e600c5c6e91c2c40b6fd03466eeccef2d1"
+}

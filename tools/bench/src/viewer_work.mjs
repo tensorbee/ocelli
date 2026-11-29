@@ -544,7 +544,7 @@ export async function ensureWorkloads(outDir) {
   return { ctDir, dxDir, petDir };
 }
 
-async function launchBrowser() {
+export async function launchBrowser() {
   const { chromium } = await import("playwright");
   const browser = await chromium.launch({
     headless: true,
@@ -553,7 +553,7 @@ async function launchBrowser() {
   return { browser, chromium: browser.version() };
 }
 
-async function openPage(browser, url) {
+export async function openPage(browser, url) {
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
   page.setDefaultTimeout(180000);
   await page.addInitScript(() => {
@@ -636,7 +636,7 @@ function watchPreviewBodies(page) {
   return lengths;
 }
 
-async function openFolder(page, dir) {
+export async function openFolder(page, dir) {
   await page.evaluate(() => {
     window.__listAt = null;
     window.__firstDrawAt = null;
