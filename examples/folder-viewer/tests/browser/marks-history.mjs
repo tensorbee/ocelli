@@ -6,7 +6,7 @@
 // The pass 8 rows read the page's selection, its grip drag and the notes'
 // key and image through the page's own functions, the same page globals
 // histogram.mjs names.
-/* global selected, findNote, grip, move, noteKey, displayedImage, tool */
+/* global selected, findNote, grip, move, noteKey, displayedImage, tool, prefs */
 //
 //   eraser    AC1. A length and a rectangle: a press 8 client px from the
 //             rectangle's edge, off its six screen pixel hit stroke and
@@ -1246,6 +1246,16 @@ export async function observeSculptor(page, seen) {
   if (JSON.stringify(holdSculptAtButtons) !== JSON.stringify(holdSculptBefore)) {
     throw new Error("a second pointer's Control or button 2 press on the drag's own cell changed the held sculpt drag: " + JSON.stringify(holdSculptAtButtons) + " after " + JSON.stringify(holdSculptBefore));
   }
+  // F-284 fix round 11: each refused press then lifts, as a real pointer
+  // always does, so the gate's memory of a refused press ends with the
+  // pointer and the hold class lifts with the sculpt.
+  await page.evaluate(() => {
+    const cell = document.querySelector('.cell[data-cell="' + activeCell + '"]');
+    const base = { bubbles: true, cancelable: true, isPrimary: false, button: 0, buttons: 0, clientX: 0, clientY: 0 };
+    cell.dispatchEvent(new window.PointerEvent("pointerup", { ...base, pointerId: 8, pointerType: "pen" }));
+    cell.dispatchEvent(new window.PointerEvent("pointerup", { ...base, pointerId: 9, pointerType: "touch" }));
+    cell.dispatchEvent(new window.PointerEvent("pointerup", { ...base, pointerId: 10, pointerType: "mouse" }));
+  });
   // The held sculpt drives toward the picture's edge before the view and
   // the ring are read, the lead ruling after review pass 8, S1, so the
   // view check and the bounds check each go red on their own when the
@@ -1680,7 +1690,52 @@ export async function observeSculptor(page, seen) {
   for (const step of [4, 5, 6]) {
     await page.mouse.move(d1Geom.best.press.x + d1ToolOut.x * 3 * step, d1Geom.best.press.y + d1ToolOut.y * 3 * step);
   }
+  // The lead ruling after review pass 10, D1: a tap that starts under the
+  // sculpt runs its click if the sculpt lifts first, because a touch's
+  // click is dispatched at its touchend. The gate remembers each pointer
+  // whose press it refused and refuses that pointer's pointerup and click
+  // until its press resolves, whether or not the sculpt is still held by
+  // then. Two touches press a tool button and the rotate button under the
+  // still held sculpt, the sculpting mouse then lifts, and each touch then
+  // lifts and clicks on its own button, which changes neither the tool,
+  // the view, the marks nor the selection. Chrome's click is a PointerEvent
+  // that carries the tapping pointer's id, so the refusal needs no
+  // guessing. The ring's geometry reads against Columns (0028,0011) and
+  // Rows (0028,0010) of PS3.3 C.7.6.3, the picture the pushes clamp to.
+  const d1LiftView = await readView();
+  await page.evaluate(() => {
+    const base = { bubbles: true, cancelable: true, pointerType: "touch", isPrimary: false, button: 0, buttons: 1 };
+    document.getElementById("tool-length").dispatchEvent(new window.PointerEvent("pointerdown", { ...base, pointerId: 20 }));
+    document.getElementById("rotate").dispatchEvent(new window.PointerEvent("pointerdown", { ...base, pointerId: 21 }));
+  });
   await page.mouse.up();
+  await settled(page);
+  // The commit the sculpt's own lift owes has landed, so the baseline the
+  // lifts are judged against is read here, after the sculpt ended and
+  // before either refused touch lifts.
+  const d1LiftNotes = await notesCount(page);
+  const d1LiftSelected = await page.evaluate(() => selected);
+  await page.evaluate(() => {
+    const base = { bubbles: true, cancelable: true, pointerType: "touch", isPrimary: false, button: 0, buttons: 0 };
+    const length = document.getElementById("tool-length");
+    length.dispatchEvent(new window.PointerEvent("pointerup", { ...base, pointerId: 20 }));
+    length.dispatchEvent(new window.PointerEvent("click", { ...base, pointerId: 20 }));
+  });
+  if ((await page.evaluate(() => tool)) !== "sculpt") {
+    throw new Error("a refused touch's click ran after the sculpt lifted first");
+  }
+  await page.evaluate(() => {
+    const base = { bubbles: true, cancelable: true, pointerType: "touch", isPrimary: false, button: 0, buttons: 0 };
+    const rotate = document.getElementById("rotate");
+    rotate.dispatchEvent(new window.PointerEvent("pointerup", { ...base, pointerId: 21 }));
+    rotate.dispatchEvent(new window.PointerEvent("click", { ...base, pointerId: 21 }));
+  });
+  if (JSON.stringify(await readView()) !== JSON.stringify(d1LiftView)) {
+    throw new Error("a refused touch's click on rotate turned the view after the sculpt lifted first");
+  }
+  if ((await notesCount(page)) !== d1LiftNotes || (await page.evaluate(() => selected)) !== d1LiftSelected) {
+    throw new Error("a refused touch's lift after the sculpt changed the marks or the selection");
+  }
   await settled(page);
   const d1ToolDepthAfter = await depth(page);
   if (d1ToolDepthAfter !== d1ToolDepthBefore + 1) {
@@ -1694,6 +1749,130 @@ export async function observeSculptor(page, seen) {
     if (point.x < 0 || point.x > 128 || point.y < 0 || point.y > 96) {
       throw new Error("the toolbar row's sculpt drag left a point outside the picture: " + JSON.stringify(point));
     }
+  }
+  // The lead ruling after review pass 10, D2: while a sculpt is held the
+  // page's controls outside the sculpting viewport take no pointer input
+  // at all. A class on the document root sets pointer-events none on the
+  // toolbar, the panels and every form control, so the frame scrubber's
+  // range drag, which is the element's default action and which neither a
+  // refused pointerdown nor a refused click cancels, cannot start, and the
+  // class lifts only when the sculpt has ended and every refused pointer
+  // has lifted. The scrubber's and the frame rate's input handlers also
+  // refuse a change while a sculpt is held, snapping the value back to the
+  // displayed index and the saved play rate, as defence in depth. The row
+  // holds a sculpt, touch-drags the scrubber through a real touch
+  // sequence, then feeds both inputs a changed value, and reads the frame,
+  // the selection, the committed ring and the history unchanged, and the
+  // class on while the sculpt and a refused touch hold and off once every
+  // refused pointer has lifted. Columns (0028,0011) and Rows (0028,0010)
+  // of PS3.3 C.7.6.3 fix the picture the ring's points are read against.
+  const d2HoldNotes = await notesCount(page);
+  const d2HoldSelected = await page.evaluate(() => selected);
+  const d2HoldRing = (await notesOf(page, "contour")).at(-1);
+  const d2HoldDepth = await depth(page);
+  const d2HoldFrame = await page.evaluate(() => activeViewport().viewIndex);
+  const d2HoldPress = await page.evaluate(() => {
+    const vp = activeViewport();
+    const ring = (notes.get(noteKey(displayedImage(vp))) || []).find((item) => item.type === "contour");
+    if (!ring) return null;
+    const centroid = {
+      x: ring.points.reduce((sum, point) => sum + point.x, 0) / ring.points.length,
+      y: ring.points.reduce((sum, point) => sum + point.y, 0) / ring.points.length
+    };
+    let far = null;
+    for (const point of ring.points) {
+      const away = Math.hypot(point.x - centroid.x, point.y - centroid.y);
+      if (away && (!far || away > far.away)) far = { point, away };
+    }
+    if (!far) return null;
+    const press = imageToClient(vp, {
+      x: far.point.x + (centroid.x - far.point.x) / far.away,
+      y: far.point.y + (centroid.y - far.point.y) / far.away
+    });
+    return press ? [press.x, press.y] : null;
+  });
+  if (!d2HoldPress) throw new Error("the hold class row found no press point on the ring");
+  await page.mouse.move(d2HoldPress[0], d2HoldPress[1]);
+  await page.mouse.down();
+  if (!(await page.evaluate(() => Boolean(sculpt)))) {
+    throw new Error("the hold class row's press never held a sculpt drag");
+  }
+  const d2HoldScrub = await page.evaluate(() => {
+    const node = document.getElementById("scrub");
+    const rect = node.getBoundingClientRect();
+    return { left: rect.left, right: rect.right, y: rect.top + rect.height / 2, max: Number(node.max) || 0 };
+  });
+  const d2HoldSession = await page.context().newCDPSession(page);
+  const d2HoldRight = d2HoldFrame < d2HoldScrub.max;
+  const d2HoldFrom = d2HoldRight ? d2HoldScrub.left + 4 : d2HoldScrub.right - 4;
+  const d2HoldTo = d2HoldRight ? d2HoldScrub.right - 4 : d2HoldScrub.left + 4;
+  await d2HoldSession.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: d2HoldFrom, y: d2HoldScrub.y }] });
+  for (let step = 1; step <= 6; step += 1) {
+    await d2HoldSession.send("Input.dispatchTouchEvent", {
+      type: "touchMove",
+      touchPoints: [{ x: d2HoldFrom + ((d2HoldTo - d2HoldFrom) * step) / 6, y: d2HoldScrub.y }]
+    });
+  }
+  await d2HoldSession.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await settled(page);
+  if ((await page.evaluate(() => activeViewport().viewIndex)) !== d2HoldFrame) {
+    throw new Error("a touch drag across the scrubber changed the frame under the held sculpt");
+  }
+  if ((await page.evaluate(() => document.getElementById("scrub").value)) !== String(d2HoldFrame)) {
+    throw new Error("the scrubber's value did not sit at the displayed frame after the refused drag");
+  }
+  await page.evaluate(() => {
+    const node = document.getElementById("scrub");
+    node.value = String(activeViewport().viewIndex) === node.max ? "0" : node.max;
+    node.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  if ((await page.evaluate(() => activeViewport().viewIndex)) !== d2HoldFrame) {
+    throw new Error("the scrubber's input handler changed the frame while a sculpt was held");
+  }
+  if ((await page.evaluate(() => document.getElementById("scrub").value)) !== String(d2HoldFrame)) {
+    throw new Error("the scrubber's input handler did not snap its value back to the displayed frame");
+  }
+  await page.evaluate(() => {
+    const node = document.getElementById("fps");
+    node.value = "30";
+    node.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const d2HoldFps = await page.evaluate(() => ({ value: document.getElementById("fps").value, saved: String(prefs.values.cineFps) }));
+  if (d2HoldFps.value !== d2HoldFps.saved) {
+    throw new Error("the frame rate's input handler did not snap its value back while a sculpt was held: " + JSON.stringify(d2HoldFps));
+  }
+  if (!(await page.evaluate(() => document.documentElement.classList.contains("sculpt-hold")))) {
+    throw new Error("a held sculpt put no hold class on the document root");
+  }
+  await page.evaluate(() => {
+    document.querySelector(".toolbar").dispatchEvent(new window.PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true, pointerId: 22, pointerType: "touch", isPrimary: false,
+      button: 0, buttons: 1
+    }));
+  });
+  await page.mouse.up();
+  await settled(page);
+  if (!(await page.evaluate(() => document.documentElement.classList.contains("sculpt-hold")))) {
+    throw new Error("the hold class lifted while a refused pointer was still down");
+  }
+  await page.evaluate(() => {
+    document.querySelector(".toolbar").dispatchEvent(new window.PointerEvent("pointerup", {
+      bubbles: true, cancelable: true, pointerId: 22, pointerType: "touch", isPrimary: false,
+      button: 0, buttons: 0
+    }));
+  });
+  if (await page.evaluate(() => document.documentElement.classList.contains("sculpt-hold"))) {
+    throw new Error("the hold class stayed on after the sculpt ended and every refused pointer lifted");
+  }
+  if ((await depth(page)) !== d2HoldDepth) {
+    throw new Error("the hold class row committed a history entry");
+  }
+  if ((await notesCount(page)) !== d2HoldNotes || (await page.evaluate(() => selected)) !== d2HoldSelected) {
+    throw new Error("the hold class row changed the marks or the selection");
+  }
+  const d2HoldRingAfter = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(d2HoldRingAfter.points) !== JSON.stringify(d2HoldRing.points)) {
+    throw new Error("the hold class row changed the ring's points");
   }
   // The lead ruling after review pass 9, S1: the drag term of
   // sculptBegin's guard has its own row. Under the sculptor a mouse
