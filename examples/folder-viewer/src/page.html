@@ -5495,9 +5495,11 @@ function setTool(next) {
   if (!remoteLocalAction(activeViewport())) return;
   const vp = activeViewport();
   // An MPR cell's plane is the volume worker's: the scroll tool moves the
-  // plane's still index and the W/L tool windows it, and every other tool
-  // refuses by name and keeps the plane.
-  if (mprCell(vp) && next !== "scroll" && next !== "wl") {
+  // plane's still index and the W/L tool windows it, the planar rotate tool
+  // turns the drawn plane through the stage transform (AC14, a display
+  // turn of the canvas the worker already drew, no re-reslice), and every
+  // other tool refuses by name and keeps the plane.
+  if (mprCell(vp) && next !== "scroll" && next !== "wl" && next !== "rotate-planar") {
     status.textContent = "The " + next + " tool is not available in an MPR mode, because the volume worker draws the cell's plane.";
     return false;
   }
@@ -15927,6 +15929,16 @@ function volumeLayout(vp) {
     canvas.style.left = left + "px";
     canvas.style.top = top + "px";
     leavePointerFor(vp);
+  }
+  // AC14. The planar rotate acts on the cell's drawn plane through the
+  // wrap's stage transform: the worker's canvas is turned in display, the
+  // same rotate the stack route writes on its stage, and no re-reslice and
+  // no pixel arithmetic in the page.
+  const wrap = vp.dom.mprWrap;
+  if (wrap) {
+    const turn = vp.rotation % 360 !== 0 ? "rotate(" + vp.rotation + "deg)" : "none";
+    if (wrap.style.transform !== turn) wrap.style.transform = turn;
+    if (wrap.style.transformOrigin !== "center center") wrap.style.transformOrigin = "center center";
   }
   const dpr = window.devicePixelRatio || 1;
   // D3: the sent extent is the CSS box and the ratio separately, and the

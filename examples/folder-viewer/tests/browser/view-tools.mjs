@@ -2,7 +2,8 @@
 // toggles over the multi-source /link body, the hide paths they share with
 // the reference lines, and the refusals. Slice B adds the planar rotate
 // tool (AC1), the advanced magnify lens (AC2) and its tile-mode hide and
-// refusal (AC16), with the remote refusals of the new controls.
+// refusal (AC16), with the remote refusals of the new controls. The AC14
+// row drives the same controls on a real F-203 MPR cell.
 //
 // The page globals the scenarios drive are the viewer's own top-level names.
 /* global assignText, countLinkSources, drawLine, getComputedStyle, setReference, scheduleLink, remoteOwner, remotePairs, mag, mprCell, SENTENCE, linkState */
@@ -191,6 +192,73 @@ function writeGeometryFolder(folder) {
 }
 
 /**
+ * The AC14 volume fixture, one synthetic CT series of 20 axial slices, 48
+ * columns by 32 rows, the mpr.mjs builder's shape: IOP 1\0\0\0\1\0,
+ * Pixel Spacing 1.0\1.0, IPP of slice k (0, 0, 5k) and Instance Number
+ * k+1, so the stack order and the spatial order agree (PS3.3
+ * C.7.6.2.1-1). The stored value is the modality value 10*column + 20*k
+ * behind the Rescale intercept -1024 and slope 1, with Window Center 40
+ * and Width 400 (PS3.3 C.11.2). The slices share one Frame of Reference
+ * UID, which the volume route refuses without (PS3.3 C.7.4.1.1.1). The
+ * files carry no patient attributes.
+ */
+function volumeSlice(k) {
+  const sopClass = "1.2.840.10008.5.1.4.1.1.2";
+  const sop = `2.25.283200.${k + 1}`;
+  const series = "2.25.283201";
+  const columns = 48;
+  const rows = 32;
+  const meta = Buffer.concat([
+    longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
+    shortEl(0x0002, 0x0002, "UI", uid(sopClass)),
+    shortEl(0x0002, 0x0003, "UI", uid(sop)),
+    shortEl(0x0002, 0x0010, "UI", uid("1.2.840.10008.1.2.1")),
+    shortEl(0x0002, 0x0012, "UI", uid("2.25.283")),
+  ]);
+  const pixels = Buffer.alloc(columns * rows * 2);
+  for (let at = 0; at < columns * rows; at += 1) {
+    pixels.writeUInt16LE(1024 + 10 * (at % columns) + 20 * k, at * 2);
+  }
+  return Buffer.concat([
+    Buffer.alloc(128),
+    Buffer.from("DICM"),
+    shortEl(0x0002, 0x0000, "UL", u32(meta.length)),
+    meta,
+    shortEl(0x0008, 0x0016, "UI", uid(sopClass)),
+    shortEl(0x0008, 0x0018, "UI", uid(sop)),
+    shortEl(0x0008, 0x0060, "CS", text("CT")),
+    shortEl(0x0020, 0x000e, "UI", uid(series)),
+    shortEl(0x0020, 0x0011, "IS", text("1")),
+    shortEl(0x0020, 0x0013, "IS", text(String(k + 1))),
+    shortEl(0x0020, 0x0052, "UI", uid("2.25.2831103")),
+    shortEl(0x0018, 0x0050, "DS", text("5")),
+    shortEl(0x0020, 0x0032, "DS", text(`0\\0\\${5 * k}`)),
+    shortEl(0x0020, 0x0037, "DS", text("1\\0\\0\\0\\1\\0")),
+    shortEl(0x0028, 0x0002, "US", u16(1)),
+    shortEl(0x0028, 0x0004, "CS", text("MONOCHROME2")),
+    shortEl(0x0028, 0x0010, "US", u16(rows)),
+    shortEl(0x0028, 0x0011, "US", u16(columns)),
+    shortEl(0x0028, 0x0030, "DS", text("1.0\\1.0")),
+    shortEl(0x0028, 0x0100, "US", u16(16)),
+    shortEl(0x0028, 0x0101, "US", u16(16)),
+    shortEl(0x0028, 0x0102, "US", u16(15)),
+    shortEl(0x0028, 0x0103, "US", u16(0)),
+    shortEl(0x0028, 0x1050, "DS", text("40")),
+    shortEl(0x0028, 0x1051, "DS", text("400")),
+    shortEl(0x0028, 0x1052, "DS", text("-1024")),
+    shortEl(0x0028, 0x1053, "DS", text("1")),
+    longEl(0x7fe0, 0x0010, "OW", pixels),
+  ]);
+}
+
+/** The volume fixture's one series, one file per slice. */
+function writeVolumeFolder(folder) {
+  for (let k = 0; k < 20; k += 1) {
+    writeFileSync(join(folder, `v-${String(k).padStart(2, "0")}.dcm`), volumeSlice(k));
+  }
+}
+
+/**
  * One `/link` interceptor. Every request body is recorded. `holdAfter(n)`
  * holds every request past the nth until `release()` fulfils them, so a
  * test can read the page between a reply-driven move and the follow-up
@@ -289,6 +357,27 @@ const cutVisible = (cell) => viewports[cell].dom.cutLines
   && [...viewports[cell].dom.cutLines.values()].some((nodes) => nodes[0].style.display !== "none");
 const gridVisible = (cell) => viewports[cell].dom.gridLines
   && [...viewports[cell].dom.gridLines.values()].some((nodes) => nodes[0].style.display !== "none");
+
+/**
+ * The volume worker's out-message counter, an init script for the AC14
+ * page. Every postMessage to a worker whose URL names the volume worker
+ * is counted, so a refused control is proven silent by a count that does
+ * not move, the way mpr.mjs records its worker log.
+ */
+const VOLUME_OUT_COUNTER = () => {
+  window.__volumeOut = 0;
+  const Native = window.Worker;
+  window.Worker = class extends Native {
+    constructor(url, opts) {
+      super(url, opts);
+      this.__url = String(url);
+    }
+    postMessage(m, t) {
+      if (this.__url.includes("volume")) window.__volumeOut += 1;
+      return super.postMessage(m, t);
+    }
+  };
+};
 
 /** AC3 rows 1 and 4: one toggled axial cell, the cut, ref and parallel rows. */
 async function oneHolder(page, url, folder) {
@@ -1311,6 +1400,98 @@ async function lensTileHide(page, url) {
   return { before, hidden, refused, replaced, hiddenAgain };
 }
 
+// F-283 AC14 on F-203's MPR cell. The preset enters the outlined cell's
+// series as its three orthogonal planes and the row drives cell 0, the
+// axial one, through the view controls. Planar rotate acts on the cell's
+// drawn plane through the stage transform: the drag is AC1's own gesture
+// around the cell centre, (+173, 0) to (+173, -100), whose hand-computed
+// sweep is +30.0294 degrees, so 0 - 30.0294 normalises to 330, and the
+// wheel turns in steps of ten with the tool chosen. The lens button and
+// the two link toggles refuse by name with no request sent: the lens
+// because the plane is drawn in the volume worker and the page holds no
+// grey bytes for it (F-203-design.md, its Scope), the toggles because
+// F-203 refuses F-209 links in an MPR cell (F-203-design.md, its Scope,
+// the per-frame refusal bullet).
+async function mprControls(page, url, folder) {
+  const link = intercept(page);
+  await page.addInitScript(VOLUME_OUT_COUNTER);
+  await openLocal(page, url, folder, 1, 1, [[0, 1]], 1);
+  await page.locator("#mpr-preset").click();
+  await page.waitForFunction(() => viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
+  await page.waitForTimeout(800);
+  await clickCell(page, 0);
+  const workersOut = () => page.evaluate(() => window.__volumeOut);
+  // The planar rotate tool is chosen on the MPR cell and the AC1 drag
+  // turns the drawn plane.
+  await page.locator("#tool-rotate-planar").click();
+  const centre = await page.evaluate(() => {
+    const rect = viewports[0].dom.cell.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  await page.mouse.move(centre.x + 173, centre.y);
+  await page.mouse.down();
+  await page.mouse.move(centre.x + 173, centre.y - 100, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  const rotated = await page.evaluate(() => ({
+    rotation: viewports[0].rotation,
+    stage: getComputedStyle(viewports[0].dom.mprWrap).transform,
+    active: document.getElementById("tool-rotate-planar").classList.contains("active"),
+  }));
+  // The wheel, two bursts of 120 with the pointer over the plane: 10
+  // degrees each, scroll down adding 10, 330 to 350. The plane's still
+  // index does not move: the wheel turns instead of scrolling it.
+  const indexBefore = await page.evaluate(() => viewports[0].viewIndex);
+  await page.mouse.move(centre.x + 173, centre.y - 100);
+  await page.mouse.wheel(0, 120);
+  await page.waitForTimeout(150);
+  await page.mouse.wheel(0, 120);
+  await page.waitForTimeout(150);
+  const wheeled = await page.evaluate(() => ({
+    rotation: viewports[0].rotation, index: viewports[0].viewIndex,
+  }));
+  // The refusals. The request and worker counts are taken after the
+  // rotate row settles, and each refused control must move neither.
+  const requestsBefore = link.bodies.length;
+  const workersBefore = await workersOut();
+  await page.waitForTimeout(400);
+  await page.locator("#toggle-lens").click();
+  const lensWords = await page.evaluate(() => document.getElementById("status").textContent);
+  const lensState = await page.evaluate(() => ({
+    armed: viewports[0].lensArmed,
+    pressed: document.getElementById("toggle-lens").getAttribute("aria-pressed"),
+  }));
+  await page.waitForTimeout(400);
+  const afterLens = { requests: link.bodies.length, workers: await workersOut() };
+  await page.locator("#toggle-sliceinter").click();
+  const sliceWords = await page.evaluate(() => document.getElementById("status").textContent);
+  const sliceState = await page.evaluate(() => ({
+    held: viewports[0].sliceInter,
+    pressed: document.getElementById("toggle-sliceinter").getAttribute("aria-pressed"),
+  }));
+  await page.waitForTimeout(400);
+  const afterSlice = { requests: link.bodies.length, workers: await workersOut() };
+  await page.locator("#toggle-overlaygrid").click();
+  const gridWords = await page.evaluate(() => document.getElementById("status").textContent);
+  const gridState = await page.evaluate(() => ({
+    held: viewports[0].overlayGrid,
+    pressed: document.getElementById("toggle-overlaygrid").getAttribute("aria-pressed"),
+  }));
+  await page.waitForTimeout(400);
+  const afterGrid = { requests: link.bodies.length, workers: await workersOut() };
+  // The matrix's second entry is the sine of the angle, so the drawn
+  // plane's 330 degree turn reads b = sin(330 degrees) = -0.5.
+  const matrix = rotated.stage.startsWith("matrix(")
+    ? rotated.stage.slice(7, -1).split(",").map(Number)
+    : null;
+  return {
+    rotated: { ...rotated, b: matrix ? matrix[1] : null },
+    indexBefore,
+    wheeled,
+    refusals: { requestsBefore, workersBefore, lensWords, lensState, afterLens, sliceWords, sliceState, afterSlice, gridWords, gridState, afterGrid },
+  };
+}
+
 function problems(rows) {
   const found = [];
   const r1 = rows.oneHolder;
@@ -1670,7 +1851,53 @@ function problems(rows) {
     found.push(`AC2: one press on the placed lens left lens ${JSON.stringify(lens.removed.lens)} hidden ${lens.removed.hidden} pressed ${lens.removed.pressed}, not removed with the button unpressed`);
   }
   if (!lens.mprWords.includes("lens") || !lens.mprWords.includes("MPR")) {
-    found.push(`AC14 open evidence: the lens refusal does not name itself in an MPR mode: ${lens.mprWords}`);
+    found.push(`AC14: the lens arming refusal does not name itself in an MPR mode: ${lens.mprWords}`);
+  }
+  // F-283 AC14 on F-203's MPR cell, the row above. The rotate half reads
+  // the AC1 hand computation, the refusal halves read the page's own
+  // sentences and the silence of the request and worker counters.
+  const mpr = rows.mprControls;
+  if (!mpr.rotated.active) {
+    found.push("AC14: the planar rotate tool did not stay chosen on the MPR cell");
+  }
+  if (mpr.rotated.rotation !== 330) {
+    found.push(`AC14: the rotate drag on the MPR cell left rotation ${mpr.rotated.rotation}, not 330, the AC1 sweep hand computation`);
+  }
+  if (mpr.rotated.b === null || Math.abs(mpr.rotated.b + 0.5) > 1e-6) {
+    found.push(`AC14: the plane's stage transform at 330 degrees reads ${mpr.rotated.stage}, not a 30 degree counter-clockwise turn of the drawn plane`);
+  }
+  if (mpr.wheeled.rotation !== 350) {
+    found.push(`AC14: two wheel bursts on the MPR cell left rotation ${mpr.wheeled.rotation}, not 350 with 10 degrees a burst`);
+  }
+  if (mpr.wheeled.index !== mpr.indexBefore) {
+    found.push(`AC14: the wheel moved the plane's still index from ${mpr.indexBefore} to ${mpr.wheeled.index}, not none while the rotate tool turns it`);
+  }
+  const refusals = mpr.refusals;
+  if (refusals.lensWords !== "The lens is not available in an MPR mode, because the volume worker draws its plane.") {
+    found.push(`AC14: the lens refusal reads "${refusals.lensWords}", not the named sentence`);
+  }
+  if (refusals.lensState.armed || refusals.lensState.pressed === "true") {
+    found.push(`AC14: the lens refusal left the arming held (armed ${refusals.lensState.armed}, pressed ${refusals.lensState.pressed})`);
+  }
+  if (refusals.sliceWords !== "Slice intersection is not available in an MPR mode, because the volume worker draws its plane.") {
+    found.push(`AC14: the slice intersection refusal reads "${refusals.sliceWords}", not the named sentence`);
+  }
+  if (refusals.sliceState.held || refusals.sliceState.pressed === "true") {
+    found.push(`AC14: the slice intersection refusal left the toggle held (${JSON.stringify(refusals.sliceState)})`);
+  }
+  if (refusals.gridWords !== "The overlay grid is not available in an MPR mode, because the volume worker draws its plane.") {
+    found.push(`AC14: the overlay grid refusal reads "${refusals.gridWords}", not the named sentence`);
+  }
+  if (refusals.gridState.held || refusals.gridState.pressed === "true") {
+    found.push(`AC14: the overlay grid refusal left the toggle held (${JSON.stringify(refusals.gridState)})`);
+  }
+  for (const [name, after] of [["the lens", refusals.afterLens], ["slice intersection", refusals.afterSlice], ["the overlay grid", refusals.afterGrid]]) {
+    if (after.requests !== refusals.requestsBefore) {
+      found.push(`AC14: ${name}'s refusal moved the link request count from ${refusals.requestsBefore} to ${after.requests}, not none sent`);
+    }
+    if (after.workers !== refusals.workersBefore) {
+      found.push(`AC14: ${name}'s refusal moved the volume worker's out count from ${refusals.workersBefore} to ${after.workers}, not silent`);
+    }
   }
   // F-283 slice B, AC16.
   const tile = rows.lensTileHide;
@@ -1784,6 +2011,11 @@ async function main() {
     rows.cutGeometry = await run((page) => cutGeometry(page, localServer.url, geometryFolder));
     rmSync(geometryFolder, { recursive: true, force: true });
     console.log(`D1: cut ${rows.cutGeometry.cut.cutLines.at(-1)?.[1]?.join(" | ")}, grid ${rows.cutGeometry.grid.gridLines.at(-1)?.join(" | ")}`);
+    const volumeFolder = mkdtempSync(join(tmpdir(), "ocelli-f283-volume-"));
+    writeVolumeFolder(volumeFolder);
+    rows.mprControls = await run((page) => mprControls(page, localServer.url, volumeFolder));
+    rmSync(volumeFolder, { recursive: true, force: true });
+    console.log(`AC14: rotate ${rows.mprControls.rotated.rotation} stage ${rows.mprControls.rotated.stage}, wheel ${rows.mprControls.wheeled.rotation}, lens "${rows.mprControls.refusals.lensWords}", slice "${rows.mprControls.refusals.sliceWords}", grid "${rows.mprControls.refusals.gridWords}"`);
     rows.mprSource = await run((page) => mprSource(page, localServer.url, folder));
     console.log(`D3 open evidence: the toggled cell's notice names the MPR source: ${rows.mprSource.note ? rows.mprSource.note.words : "(none)"}`);
     rows.excludedMpr = await run((page) => excludedOnlySource(page, localServer.url, folder, "mpr"));
@@ -1852,13 +2084,11 @@ async function main() {
       console.error("AC15: the MPR exclusion predicate or its named sentence is missing");
       process.exitCode = 1;
     }
-    // AC14. F-203's MPR mode is not on this branch either, so the controls
-    // on a real MPR cell stay open evidence, never a pass. Each open part is
-    // named here the way the other open rows are: planar rotate on the
-    // cell's drawn plane, the lens, and the slice-intersection and
-    // overlay-grid toggles. The lens refusal's predicate is driven in the
-    // fixture above through the arming path a real MPR cell will take.
-    console.log(`AC14 open evidence: F-203's MPR mode is not on this branch, so planar rotate on an MPR cell's drawn plane, the lens on an MPR cell and the slice-intersection and overlay-grid toggle refusals there are not proven in the browser and stay open. The lens refusal the plan names is driven: ${rows.lensFixture.mprWords}`);
+    // AC14 is a live row now: F-203's MPR mode is on this branch, and the
+    // mprControls row above drives the planar rotate, the lens and the two
+    // link toggles on a real MPR cell, with the AC1 hand computation and
+    // the page's own refusal sentences.
+    console.log(`AC14: the view controls hold on an F-203 MPR cell, rotate ${rows.mprControls.rotated.rotation} through the stage transform, the lens and the two toggles refusing by name with no request and no worker message sent`);
   } finally {
     await browser.close();
     await stopByPid(localServer.pid);
