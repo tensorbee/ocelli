@@ -612,3 +612,14 @@ the operator, not a deviation row, unless the review finds one.
    operator with the design review. Consequence of deferral: the control
    relies on the named provider refusals, which AC8 pins.
 
+
+## Lead rulings after the current-tree design review, 2026-11-29
+
+The review (.claude/reviews/F-253-design-pass-S49-current.md) found the plan written against F-203's removed native `/mpr` route. The operator started F-253 in S49 on 2026-11-29. The plan is redesigned against the GPU route F-203 delivered, and these rulings settle the five blocking questions.
+
+- **Q1.** A new `slab` message kind, so F-203's `plane` contract stays fixed. The redesign names its exact key list. Thickness 0 never reaches the slab path: it stays on F-203's plane path on every tier.
+- **Q2.** Tier C refuses every blend at a thickness above 0 by name, consistent with `present_slab`, and a thickness 0 cell still draws F-203's tier C plane. cornerstone3D 5.8.2 throws for a slab under CPU rendering, so this is at the floor.
+- **Q3.** A second render row per cell, registered at that cell's first slab request, with a named capacity refusal at the same cell limit F-203 already holds.
+- **Q4.** The thickness is refused before any allocation, against the sample count's ceiling from the adapter's `max_texture_dimension_3d` and a host byte budget the implementer measures and pins in a test. The control shows the maximum derived from the same rule.
+- **Q5.** Oblique slabs are in scope, because F-203 draws oblique planes and cornerstone slabs them, and leaving them out falls below the floor. On a slab cell at a thickness above 0, the probe refuses by name, as F-203 refuses per-frame tools on an MPR cell, and the More page names that gap against cornerstone.
+- Every defect and smell in the review is applied in the redesign, its amendment text taken as the starting point and re-verified on the tree. AC4's windows are replaced with the review's hand-computed values per PS3.3 C.11.2.1.2.1, recomputed by the redesigner. The estimate is redone for the delivered route.
