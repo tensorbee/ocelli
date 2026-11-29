@@ -1,12 +1,15 @@
-//! Linked viewports: one frame-of-reference rule, the nearest coplanar
-//! image and the reference line where one image plane cuts another.
+//! Linked viewports: one frame-of-reference rule, the stack cursor a
+//! patient point drives, the nearest coplanar image and the reference line
+//! where one image plane cuts another.
 //!
 //! PS3.3 C.7.6.2.1.1 is implemented once, in [`ImagePlane::index_to_world`],
 //! and its normal is [`ImagePlane::slice_normal`]. That section spans the
 //! image plane with the row cosine `X` and the column cosine `Y`, which it
 //! requires orthogonal and of unit length, so `X cross Y` is a unit normal
-//! of the plane. It does not name the normal, and no rule here reads its
-//! sign. PS3.3 10.7.1.3: Pixel Spacing is the row spacing, then the column
+//! of the plane. It does not name the normal. [`locate_on_plane`] reports
+//! a distance signed along that normal, and no decision here reads the
+//! sign: the threshold and the nearest-slice scan both take its absolute
+//! value. PS3.3 10.7.1.3: Pixel Spacing is the row spacing, then the column
 //! spacing. `ImagePlane` keeps that order.
 //!
 //! The behaviour is cornerstone3D 5.8.2's, transcribed in
@@ -24,15 +27,15 @@ use ocelli_pixel::ImagePlane;
 /// not need its own dependency on `ocelli-volume`.
 pub use ocelli_volume::FrameOfReferenceUid;
 
-/// Where a patient point sits against one plane, slice A's type, re-exported
-/// so a caller of this module does not need its own dependency on
-/// `ocelli-volume`.
-pub use ocelli_volume::PlaneLocation;
-
-/// The display threshold rule, slice A's, re-exported so a caller of this
-/// module does not need its own dependency on `ocelli-volume`. The cursor is
-/// drawn only while it holds.
-pub use ocelli_volume::within_display_threshold;
+/// Slice A's cursor rules, re-exported so a caller of this module does not
+/// need its own dependency on `ocelli-volume`: the display threshold
+/// constant and its rule, the dead-zone constant, the page-pixel convention
+/// and the plane-location type. The cursor is drawn only while the
+/// threshold rule holds, and no second copy of any rule exists here.
+pub use ocelli_volume::{
+    DEAD_ZONE_MM, DISPLAY_THRESHOLD_MM, PAGE_PIXEL_CENTRE, PlaneLocation, index_from_page,
+    page_from_index, page_inside, within_display_threshold,
+};
 
 /// cornerstone3D 5.8.2 `areViewportsCoplanar`: `abs(dot) > 0.9`.
 pub const COPLANAR_DOT: f64 = 0.9;

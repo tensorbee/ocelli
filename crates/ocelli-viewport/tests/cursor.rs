@@ -5,19 +5,21 @@
 //! every value below is exact in binary `f64`.
 //!
 //! Source S: IPP (0, 0, 4), row cosine X (1, 0, 0), column cosine Y
-//! (0, 1, 0), Pixel Spacing row 0.5 and column 2.0, 20 rows and 8 columns.
+//! (0, 1, 0), Pixel Spacing row 0.5 and column 2.0, 3 rows and 4 columns.
 //! PS3.3 10.7.1.3: the first Pixel Spacing value is the row spacing and
 //! the second the column spacing, so the row spacing 0.5 is Δj and the
 //! column spacing 2.0 is Δi of Equation C.7.6.2.1-1,
 //! `Pxyz = Sxyz + Xxyz * Δi * i + Yxyz * Δj * j`. S0 is S with Rows 1 and
 //! Pixel Spacing `0\2`, the zero row spacing 10.7.1.3 allows on a single
-//! row.
+//! row. S1 is S with Columns 1 and Pixel Spacing `0.5\0`, the zero column
+//! spacing 10.7.1.3 allows on a single column.
 //!
 //! Target T1: IPP (6, 0, 8), row cosine (0, 1, 0), column cosine
 //! (0, 0, -1), Pixel Spacing row 0.5 and column 2.0, 20 rows and 8
 //! columns. The unit normal is `(0,1,0) x (0,0,-1) = (-1, 0, 0)`. T2 is T1
 //! with IPP (6, 0, 7.75) and Rows 8. T3 is T1 with Rows 8. T4 is T1 with
-//! Rows 1 and Pixel Spacing `0\2`.
+//! Rows 1 and Pixel Spacing `0\2`. T5 is T1 with Columns 1 and Pixel
+//! Spacing `0.5\0`.
 //!
 //! The threshold rule is slice A's `within_display_threshold`, the
 //! cornerstone3D 5.8.2 `ReferenceCursors.js:275` rule `distance <
@@ -29,10 +31,13 @@ use ocelli_pixel::{
     ImageDimensions, ImageOrientationPatient, ImagePlane, ImagePositionPatient, PixelError,
     PixelSpacing,
 };
+// Every rule below is imported through the `ocelli_viewport::link`
+// re-export, the same route a slice C caller takes, so the test proves the
+// re-export carries them.
 use ocelli_viewport::link::{
-    LinkError, PlaneLocation, locate_on_plane, nearest_slice_to_point, point_on_plane,
+    LinkError, PlaneLocation, index_from_page, locate_on_plane, nearest_slice_to_point,
+    page_from_index, page_inside, point_on_plane, within_display_threshold,
 };
-use ocelli_volume::{index_from_page, page_from_index, page_inside, within_display_threshold};
 
 /// `row_mm` and `column_mm` in Pixel Spacing's own order, PS3.3 10.7.1.3.
 fn plane(
@@ -55,7 +60,9 @@ fn plane(
     built().map_err(|error| format!("the fixture plane was refused: {error:?}"))
 }
 
-/// Source S, hand-computed in the file header.
+/// Source S, hand-computed in the file header. Columns 4 and Rows 3 are
+/// the plan's fixture, so slice C's route fixture and this one describe
+/// one source.
 fn source() -> Result<ImagePlane, String> {
     plane(
         [0.0, 0.0, 4.0],
@@ -63,8 +70,8 @@ fn source() -> Result<ImagePlane, String> {
         [0.0, 1.0, 0.0],
         0.5,
         2.0,
-        20,
-        8,
+        3,
+        4,
     )
 }
 
@@ -77,7 +84,20 @@ fn source_zero_row() -> Result<ImagePlane, String> {
         0.0,
         2.0,
         1,
-        8,
+        4,
+    )
+}
+
+/// Source S1, S with Columns 1 and Pixel Spacing `0.5\0`.
+fn source_zero_column() -> Result<ImagePlane, String> {
+    plane(
+        [0.0, 0.0, 4.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        0.5,
+        0.0,
+        3,
+        1,
     )
 }
 
@@ -91,6 +111,21 @@ fn target(z: f64, rows: u32, row_mm: f64) -> Result<ImagePlane, String> {
         2.0,
         rows,
         8,
+    )
+}
+
+/// Target T5, T1 with Columns 1 and Pixel Spacing `0.5\0`, the zero column
+/// spacing PS3.3 10.7.1.3 allows on a single column as well as on a single
+/// row.
+fn target_zero_column() -> Result<ImagePlane, String> {
+    plane(
+        [6.0, 0.0, 8.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, -1.0],
+        0.5,
+        0.0,
+        20,
+        1,
     )
 }
 
@@ -114,12 +149,12 @@ fn point_z(z: f64) -> Pt<World> {
     Pt::<World>::new(0.0, 0.0, z)
 }
 
-/// The slice B route, the chain the caller runs: a page point to an index,
-/// the index to a patient point on the source plane, that point located on
-/// the target plane, and the located index back to a page point. The drawn
-/// decision is slice A's membership rule and slice A's threshold rule
-/// together, never either alone.
-#[allow(clippy::many_single_char_names)]
+/// The chain slice C's route will compose, written here from the shared
+/// functions so the crate rows exercise it end to end: a page point to an
+/// index, the index to a patient point on the source plane, that point
+/// located on the target plane, and the located index back to a page
+/// point. The drawn decision is slice A's membership rule and slice A's
+/// threshold rule together, never either alone.
 fn route(
     source: &ImagePlane,
     target: &ImagePlane,
@@ -137,6 +172,47 @@ fn route(
     let drawn = page_inside(page.0, page.1, target_width, target_height)
         && within_display_threshold(located.distance_mm);
     Ok((page, drawn))
+}
+
+/// A test-local transcription of cornerstone3D 5.8.2's
+/// `calculateMinimalDistanceForStackViewport`
+/// (`@cornerstonejs/core/dist/esm/utilities/getClosestStackImageIndexForPoint.js:9-59`),
+/// so the walk answers the rows state are executable. The walk starts at
+/// the shown index with that distance, or infinity when it has none
+/// (`:24-27`), walks up replacing on an equal or smaller distance and
+/// breaking otherwise (`:29-42`), then walks down skipping a null or equal
+/// distance and replacing only on a strictly smaller one, breaking
+/// otherwise (`:43-57`). The distance is `Math.abs(numerator) / |normal|`
+/// (`planar.js:38-44`), the absolute value of `locate_on_plane`'s signed
+/// distance over a unit normal, which every fixture plane here has. A
+/// slice the oracle reads no geometry from (`:17`, `:32`, `:47`) and a
+/// projection `locate_on_plane` refuses both answer nothing and are
+/// skipped.
+fn oracle_walk(point: Pt<World>, shown: usize, stack: &[Option<ImagePlane>]) -> Option<usize> {
+    let distance = |index: usize| -> Option<f64> {
+        let plane = stack.get(index)?.as_ref()?;
+        let located = locate_on_plane(point, plane).ok()?;
+        Some(located.distance_mm.abs())
+    };
+    let mut closest = (distance(shown).unwrap_or(f64::INFINITY), shown);
+    for index in shown + 1..stack.len() {
+        match distance(index) {
+            None => continue,
+            Some(d) if d <= closest.0 => closest = (d, index),
+            Some(_) => break,
+        }
+    }
+    for index in (0..shown).rev() {
+        match distance(index) {
+            None => continue,
+            // The oracle's `===` (`:47`), as bit equality, which is the
+            // same comparison for these exact binary distances.
+            Some(d) if d.to_bits() == closest.0.to_bits() => continue,
+            Some(d) if d < closest.0 => closest = (d, index),
+            Some(_) => break,
+        }
+    }
+    (closest.0 != f64::INFINITY).then_some(closest.1)
 }
 
 #[test]
@@ -163,7 +239,30 @@ fn ac1_projection_and_location() -> Result<(), String> {
             distance_mm: 2.0,
         }
     );
-    // The route row composes the same point from page (2.5, 1.5): index
+    // The signed contract. Page (4.0, 1.5) is index (3.5, 1, 0) on S, the
+    // right edge of the plan's 4 columns. The patient point is
+    // (0,0,4) + (1,0,0)*2.0*3.5 + (0,1,0)*0.5*1 = (7, 0.5, 4). On T1
+    // p - IPP = (1, 0.5, -4), so against X (0,1,0) i = 0.5 / 2.0 = 0.25,
+    // against Y (0,0,-1) j = 4 / 0.5 = 8, and the signed distance along
+    // the normal (-1,0,0) is (-1,0,0) . (1, 0.5, -4) = -1. The point lies
+    // opposite the normal from the IPP, so the sign is negative, and the
+    // sign is the published contract of `locate_on_plane`.
+    let world = point_on_plane(&s, Pt::<Index>::new(3.5, 1.0, 0.0))
+        .map_err(|error| format!("refused: {error:?}"))?;
+    assert_eq!((world.x, world.y, world.z), (7.0, 0.5, 4.0));
+    let located = locate_on_plane(world, &t1).map_err(|error| format!("refused: {error:?}"))?;
+    assert_eq!(
+        located,
+        PlaneLocation {
+            column: 0.25,
+            row: 8.0,
+            distance_mm: -1.0,
+        }
+    );
+    // The threshold rule reads the absolute value, so a negative distance
+    // inside 5 is drawn.
+    assert!(within_display_threshold(located.distance_mm));
+    // The composed row exercises the same point from page (2.5, 1.5): index
     // (2,1,0) through S, located on T1 at column 0.25 and row 8, so the
     // page point is (0.25 + 0.5, 8 + 0.5) = (0.75, 8.5). That is inside 8
     // by 20 and the distance 2 is below the threshold 5, so it is drawn.
@@ -193,6 +292,15 @@ fn ac2_nearest_slice_and_tie() -> Result<(), String> {
     // Point z 15: distances 15, 5, 5. Indexes 1 and 2 tie and the tie names
     // 2.
     assert_eq!(nearest_slice_to_point(point_z(15.0), &stack), Ok(2));
+    // The plan's "checked against the walk for every shown index",
+    // executable: the transcribed walk names the same index as the scan
+    // for every point above from every shown index.
+    for z in [10.0, 5.0, 15.0] {
+        let expected = nearest_slice_to_point(point_z(z), &stack).ok();
+        for shown in 0..stack.len() {
+            assert_eq!(oracle_walk(point_z(z), shown, &stack), expected);
+        }
+    }
     Ok(())
 }
 
@@ -221,6 +329,11 @@ fn ac3_discriminating_stacks() -> Result<(), String> {
         Some(axial(20.0)?),
     ];
     assert_eq!(nearest_slice_to_point(point_z(10.0), &stack), Ok(2));
+    // The walk's own answer, executable through the transcription: from
+    // shown 0 the walk measures 10 at index 0, then 20 at index 1, an
+    // increase, and breaks there, naming 0, while the scan names 2 at
+    // distance 0.
+    assert_eq!(oracle_walk(point_z(10.0), 0, &stack), Some(0));
     // Row 3: z 0, None, 20. A None entry has no geometry and is skipped,
     // never read as distance 0, which would name 1. Point z 10: distances
     // 10 and 10 tie at indexes 0 and 2 and the tie names the highest, 2,
@@ -272,7 +385,7 @@ fn ac4_stack_display_threshold() -> Result<(), String> {
     let located = locate_on_plane(world, &t1).map_err(|error| format!("refused: {error:?}"))?;
     assert_eq!(located.distance_mm.to_bits(), 6.0_f64.to_bits());
     assert!(!within_display_threshold(located.distance_mm));
-    // One route row at the boundary: from page (1.0, 1.5) the located index
+    // One composed row at the boundary: from page (1.0, 1.5) the located index
     // on T1 is column 0.25 and row 8, so the page point is (0.75, 8.5),
     // inside, and the distance is exactly 5.0, so the route does not draw.
     // The refusal is the threshold's, never a page-side inside test's.
@@ -337,6 +450,26 @@ fn ac5_membership_and_refusals() -> Result<(), String> {
     // that has no such row.
     let t4 = target(8.0, 1, 0.0)?;
     assert_eq!(locate_on_plane(world, &t4), Err(LinkError::Degenerate));
+    // T5 is T1 with Columns 1 and Pixel Spacing `0.5\0`, the zero column
+    // spacing PS3.3 10.7.1.3 allows on a single column as well as on a
+    // single row. AC1's point, world (4, 0.5, 4), is refused before it is
+    // projected. Without the check `index_to_world` substitutes 1.0 for
+    // the zero column spacing and the inverse reads a millimetre value as
+    // an index: against X (0,1,0), the cosine that carries Δi, the
+    // component of p - IPP = (-2, 0.5, -4) is 0.5, so i would be
+    // 0.5 / 1.0 = 0.5 and the page x 1.0, which `page_inside` admits on a
+    // width of 1.
+    let t5 = target_zero_column()?;
+    assert_eq!(locate_on_plane(world, &t5), Err(LinkError::Degenerate));
+    // S1 is S with Columns 1 and Pixel Spacing `0.5\0`, index (0.25, 1).
+    // `point_on_plane` refuses the zero column spacing before it builds
+    // the point. Without the check the substituted 1.0 gives
+    // (0,0,4) + (1,0,0)*1.0*0.25 + (0,1,0)*0.5*1 = (0.25, 0.5, 4), a
+    // millimetre value read as a column index.
+    assert_eq!(
+        point_on_plane(&source_zero_column()?, Pt::<Index>::new(0.25, 1.0, 0.0)),
+        Err(LinkError::Degenerate)
+    );
     // S0 is S with Rows 1 and Pixel Spacing `0\2`, page (2.5, 0.75), index
     // (2, 0.25). The zero source spacing is refused in `point_on_plane`.
     let s0 = source_zero_row()?;
@@ -344,8 +477,8 @@ fn ac5_membership_and_refusals() -> Result<(), String> {
         point_on_plane(&s0, Pt::<Index>::new(2.0, 0.25, 0.0)),
         Err(LinkError::Degenerate)
     );
-    // Through the route the same refusal answers every target and no point
-    // is written.
+    // Through the composed chain the same refusal answers every target and
+    // no point is written.
     let t1 = target(8.0, 20, 0.5)?;
     assert_eq!(
         route(&s0, &t1, (2.5, 0.75), 8, 20),
