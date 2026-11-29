@@ -15597,6 +15597,22 @@ function volumeEnterCell(vp, mode) {
     return;
   }
   if (vp.tileMode) setTileMode(vp, false, true);
+  // F-283 AC15: the two link toggles do not follow the cell into an MPR
+  // mode, because the volume worker draws the cell's plane. The held
+  // toggles clear here with their lines and the notice, and the status
+  // names the clearing the way the tile-mode lens removal names its own.
+  if (vp.sliceInter || vp.overlayGrid) {
+    const both = vp.sliceInter && vp.overlayGrid;
+    const held = both ? "slice intersection and the overlay grid"
+      : vp.sliceInter ? "slice intersection" : "overlay grid";
+    vp.sliceInter = false;
+    vp.overlayGrid = false;
+    clearCutLines(vp);
+    clearGridLines(vp);
+    showLinkNote(vp, "");
+    syncToolButtons();
+    status.textContent = `The ${held} ${both ? "are" : "is"} not available in an MPR mode, because the volume worker draws the cell's plane.`;
+  }
   vp.mprMode = mode;
   vp.mprStackIndex = vp.viewIndex;
   vp.mprPendingStart = true;

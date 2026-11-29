@@ -497,7 +497,11 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    name and keep the plane: the drawing and measure tools, the region
    window, the histogram, Key image and marks, the overlay planes and
    display shutter toggle, Rotate 90 and the flips, slice intersection, the
-   overlay grid and the viewport links. Stack returns the cell to its
+   overlay grid and the viewport links. Slice intersection or the overlay
+   grid held before the entry does not follow the cell in: the held toggles
+   clear with their named sentence, "The slice intersection and the overlay
+   grid are not available in an MPR mode, because the volume worker draws
+   the cell's plane." Stack returns the cell to its
    acquired-frame view, where those tools work again. A series a DICOMweb
    frame owns refuses MPR with "MPR is not available for a DICOMweb series
    yet.", because the remote route is not available yet. The mouse profile picks

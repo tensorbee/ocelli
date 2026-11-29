@@ -3,10 +3,11 @@
 // the reference lines, and the refusals. Slice B adds the planar rotate
 // tool (AC1), the advanced magnify lens (AC2) and its tile-mode hide and
 // refusal (AC16), with the remote refusals of the new controls. The AC14
-// row drives the same controls on a real F-203 MPR cell.
+// row drives the same controls on a real F-203 MPR cell, and the AC15 row
+// reads the MPR source exclusion and the mode-change clearing beside it.
 //
 // The page globals the scenarios drive are the viewer's own top-level names.
-/* global assignText, countLinkSources, drawLine, getComputedStyle, setReference, scheduleLink, remoteOwner, remotePairs, mag, mprCell, SENTENCE, linkState */
+/* global assignText, countLinkSources, drawLine, getComputedStyle, setReference, scheduleLink, remoteOwner, remotePairs, mag, linkState */
 //
 // The synthetic folder holds four series in one Frame of Reference, PS3.3
 // C.7.4.1.1.1: series 1 axial at z = 0 to 3, series 2 coronal, series 3
@@ -688,27 +689,60 @@ async function imagelessActive(page, url, folder) {
 }
 
 /**
- * D3's MPR row, open evidence until F-203's MPR mode lands: the exclusion
- * predicate the plan names is driven on a real cell by setting the state
- * that mode will set, so the toggled cell's notice is read through the
- * same linkRequest and applyLink path a real MPR cell will take.
+ * F-283 AC15, a live row on F-203's MPR mode. Cell 0 holds slice
+ * intersection, whose cut from the coronal cell 1 draws, and cell 1 then
+ * enters the acquired plane through its own per-cell Plane control, the
+ * entry path the reader drives, so the volume worker draws that cell's
+ * plane. The real MPR cell is no local source: its drawn cut goes, the
+ * overlay grid toggled beside it sends no line of its own, and cell 0's
+ * notice names the exclusion. Then the toggled cell itself enters an MPR
+ * mode through its own Plane control: the held toggles clear with a named
+ * sentence, no cut or grid line stands anywhere, and neither toggle
+ * carries into the mode.
  */
-async function mprSource(page, url, folder) {
-  await openLocal(page, url, folder, 3, 3, [[0, 1], [1, 2], [2, 3]]);
+async function mprSourceAndClear(page, url, folder) {
+  await openLocal(page, url, folder, 2, 1, [[0, 1], [1, 2]]);
   await clickCell(page, 0);
   await page.locator("#toggle-sliceinter").click();
   await page.waitForFunction(cutVisible, 0, { timeout: 10000 });
-  await page.evaluate(() => {
-    viewports[3].mprMode = true;
-    scheduleLink();
-  });
-  // The wait is soft: a missing sentence is problems()' report, not a
-  // timeout, so the row reads what the page actually shows.
-  await page.waitForFunction((cell) => {
-    const note = viewports[cell].dom.linkNote;
-    return Boolean(note && !note.hidden && note.textContent.includes("Cell 3") && note.textContent.includes("MPR"));
-  }, 0, { timeout: 10000 }).catch(() => {});
-  return observe(page, 0);
+  const stack = await observe(page, 0);
+  // Cell 1 enters the acquired plane through the cell's own Plane select.
+  await clickCell(page, 1);
+  await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("acquired");
+  await page.waitForFunction(() => viewports[1].mprFacts && viewports[1].mprResidency > 0, null, { timeout: 30000 });
+  await page.waitForTimeout(800);
+  const mprState = await page.evaluate(() => ({
+    mode: viewports[1].mprMode,
+    residency: viewports[1].mprResidency,
+  }));
+  const excluded = await observe(page, 0);
+  // The overlay grid beside the MPR cell: cell 0 is the sole holder, so no
+  // grid line can draw, and the notice keeps naming the MPR exclusion.
+  await clickCell(page, 0);
+  await page.locator("#toggle-overlaygrid").click();
+  await page.waitForTimeout(600);
+  const gridBeside = await observe(page, 0);
+  // The toggled cell itself enters an MPR mode through its own Plane
+  // select. The sentence is read as the change handler writes it, before
+  // the worker's first reply can arrive.
+  await page.locator('.cell[data-cell="0"] .mpr-select').selectOption("acquired");
+  const sentence = await page.evaluate(() => document.getElementById("status").textContent);
+  await page.waitForFunction(() => viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
+  await page.waitForTimeout(800);
+  const cleared = {
+    sentence,
+    state: await page.evaluate(() => ({
+      mode: viewports[0].mprMode,
+      residency: viewports[0].mprResidency,
+      sliceInter: viewports[0].sliceInter,
+      overlayGrid: viewports[0].overlayGrid,
+      slicePressed: document.getElementById("toggle-sliceinter").getAttribute("aria-pressed"),
+      gridPressed: document.getElementById("toggle-overlaygrid").getAttribute("aria-pressed"),
+    })),
+    cell0: await observe(page, 0),
+    cell1: await observe(page, 1),
+  };
+  return { stack, mprState, excluded, gridBeside, cleared };
 }
 
 /**
@@ -1632,9 +1666,48 @@ function problems(rows) {
     found.push(`AC18: the body's cut sources are ${r7.body.cutCells}, not [1, 2, 3]`);
   }
   if (r7.cell0.cut < 1) found.push("AC18: the cuts did not stay with an imageless outlined cell");
-  const mprNote = noteWords(rows.mprSource);
-  if (!mprNote.includes("Cell 3") || !mprNote.includes("MPR")) {
-    found.push(`AC15 open evidence: the toggled cell's notice does not name the MPR source: ${mprNote}`);
+  // F-283 AC15, the live row: a real MPR cell is no local source for a
+  // toggled stack cell, and a toggle does not carry into the MPR mode its
+  // own cell enters.
+  const ac15 = rows.mprSourceAndClear;
+  if (ac15.stack.cut !== 1) {
+    found.push(`AC15: cell 0 held ${ac15.stack.cut} cuts before cell 1 entered the MPR mode, not the one drawn cut`);
+  }
+  if (ac15.mprState.mode === null || ac15.mprState.residency < 1) {
+    found.push(`AC15: cell 1 did not become a real MPR cell (mode ${ac15.mprState.mode}, residency ${ac15.mprState.residency})`);
+  }
+  if (ac15.excluded.cut !== 0) {
+    found.push(`AC15: cell 0 keeps ${ac15.excluded.cut} cut nodes drawn from the MPR cell 1, not none`);
+  }
+  const excludedNote = noteWords(ac15.excluded);
+  if (!excludedNote.includes("Cell 1") || !excludedNote.includes("MPR")) {
+    found.push(`AC15: the toggled cell's notice does not name the MPR source: ${excludedNote}`);
+  }
+  if (ac15.gridBeside.cut !== 0 || ac15.gridBeside.grid !== 0) {
+    found.push(`AC15: beside the MPR cell cell 0 holds cut ${ac15.gridBeside.cut} and grid ${ac15.gridBeside.grid}, not none drawn from cell 1`);
+  }
+  const ac15GridNote = noteWords(ac15.gridBeside);
+  if (!ac15GridNote.includes("Cell 1") || !ac15GridNote.includes("MPR")) {
+    found.push(`AC15: the notice beside the grid toggle does not name the MPR source: ${ac15GridNote}`);
+  }
+  const cleared = ac15.cleared;
+  if (!cleared.sentence.includes("slice intersection") || !cleared.sentence.includes("overlay grid") || !cleared.sentence.includes("MPR")) {
+    found.push(`AC15: entering the MPR mode in the toggled cell does not name the clearing: "${cleared.sentence}"`);
+  }
+  if (cleared.state.mode === null || cleared.state.residency < 1) {
+    found.push(`AC15: the toggled cell did not enter a real MPR mode (mode ${cleared.state.mode}, residency ${cleared.state.residency})`);
+  }
+  if (cleared.state.sliceInter || cleared.state.overlayGrid) {
+    found.push(`AC15: a toggle carried into the MPR mode (sliceInter ${cleared.state.sliceInter}, overlayGrid ${cleared.state.overlayGrid})`);
+  }
+  if (cleared.state.slicePressed !== "false" || cleared.state.gridPressed !== "false") {
+    found.push(`AC15: the toggle buttons stayed pressed in the MPR mode (slice ${cleared.state.slicePressed}, grid ${cleared.state.gridPressed})`);
+  }
+  if (cleared.cell0.cut !== 0 || cleared.cell0.grid !== 0) {
+    found.push(`AC15: after the clearing cell 0 holds cut ${cleared.cell0.cut} and grid ${cleared.cell0.grid}, not none`);
+  }
+  if (cleared.cell1.cut !== 0 || cleared.cell1.grid !== 0) {
+    found.push(`AC15: after the clearing cell 1 holds cut ${cleared.cell1.cut} and grid ${cleared.cell1.grid}, not none`);
   }
   // D1: a request whose every candidate source is excluded sends nothing
   // and still names each exclusion in the toggled cell's notice, once
@@ -2016,8 +2089,8 @@ async function main() {
     rows.mprControls = await run((page) => mprControls(page, localServer.url, volumeFolder));
     rmSync(volumeFolder, { recursive: true, force: true });
     console.log(`AC14: rotate ${rows.mprControls.rotated.rotation} stage ${rows.mprControls.rotated.stage}, wheel ${rows.mprControls.wheeled.rotation}, lens "${rows.mprControls.refusals.lensWords}", slice "${rows.mprControls.refusals.sliceWords}", grid "${rows.mprControls.refusals.gridWords}"`);
-    rows.mprSource = await run((page) => mprSource(page, localServer.url, folder));
-    console.log(`D3 open evidence: the toggled cell's notice names the MPR source: ${rows.mprSource.note ? rows.mprSource.note.words : "(none)"}`);
+    rows.mprSourceAndClear = await run((page) => mprSourceAndClear(page, localServer.url, folder));
+    console.log(`AC15: MPR cell 1 residency ${rows.mprSourceAndClear.mprState.residency}, cell 0 after the exclusion cut ${rows.mprSourceAndClear.excluded.cut} grid ${rows.mprSourceAndClear.excluded.grid}, note ${rows.mprSourceAndClear.excluded.note && !rows.mprSourceAndClear.excluded.note.hidden ? rows.mprSourceAndClear.excluded.note.words : "(hidden)"}, clearing "${rows.mprSourceAndClear.cleared.sentence}", state ${JSON.stringify(rows.mprSourceAndClear.cleared.state)}`);
     rows.excludedMpr = await run((page) => excludedOnlySource(page, localServer.url, folder, "mpr"));
     console.log(`D1: every source excluded, MPR cell 1, cell 0 cut ${rows.excludedMpr.after.cut}, note ${rows.excludedMpr.after.note && !rows.excludedMpr.after.note.hidden ? rows.excludedMpr.after.note.words : "(hidden)"}`);
     rows.excludedRemote = await run((page) => excludedOnlySource(page, localServer.url, folder, "remote"));
@@ -2042,10 +2115,9 @@ async function main() {
     console.log(`AC16: placed ${rows.lensTileHide.before.lens}, hidden ${rows.lensTileHide.hidden.nodeHidden} with ${rows.lensTileHide.hidden.words}, refused ${rows.lensTileHide.refused}, again ${rows.lensTileHide.hiddenAgain.nodeHidden}`);
     // AC2's linear clause. F-246's display interpolation control is not on
     // this branch, so the lens's linear-unavailable sentence has no trigger
-    // and the clause stays open evidence, never a pass, the way AC15's MPR
-    // rows are recorded. The check turns red when a control of any of the
-    // three shapes appears, which is when the clause must become a live
-    // case.
+    // and the clause stays open evidence, never a pass. The check turns red
+    // when a control of any of the three shapes appears, which is when the
+    // clause must become a live case.
     const linear = await run(async (page) => {
       await page.goto(localServer.url);
       return page.evaluate(() => {
@@ -2066,24 +2138,12 @@ async function main() {
       console.error("AC2: an interpolation control exists, so the lens's linear-unavailable sentence is reachable and this open row must become a live case");
       process.exitCode = 1;
     }
-    // AC15. F-203's MPR mode is not on this branch, so the real MPR cell and
-    // the mode-change clearing stay open evidence, never a pass. The
-    // exclusion predicate this slice implements is driven directly, and the
-    // row above reads the exclusion sentence through the same linkRequest
-    // and applyLink path a real MPR cell will take.
-    const mpr = await run(async (page) => {
-      await page.goto(localServer.url);
-      return page.evaluate(() => ({
-        predicate: mprCell({ mprMode: true }),
-        plain: mprCell({ mprMode: false }),
-        sentences: SENTENCE["toggle-sliceinter"].includes("MPR") && SENTENCE["toggle-overlaygrid"].includes("MPR"),
-      }));
-    });
-    console.log(`AC15 open evidence: F-203's MPR mode is not on this branch, so the toggled cell beside an MPR cell and the mode-change clearing are not proven in the browser. The exclusion predicate the plan names is implemented and driven: mprCell({mprMode: true}) is ${mpr.predicate}, ${mpr.plain} for a plain cell, and both sentences name the mode: ${mpr.sentences}.`);
-    if (!mpr.predicate || mpr.plain || !mpr.sentences) {
-      console.error("AC15: the MPR exclusion predicate or its named sentence is missing");
-      process.exitCode = 1;
-    }
+    // AC15 is a live row now: F-203's MPR mode is on this branch, and the
+    // mprSourceAndClear row above drives a toggled stack cell beside a real
+    // MPR cell and then through its own mode entry, with the exclusion
+    // named in the toggled viewport and the clearing sentence on the
+    // status line.
+    console.log(`AC15: the exclusion and the clearing hold on real F-203 MPR cells, the cut from the MPR cell gone with the reason named in the toggled viewport, both toggles cleared by the named sentence and no line drawn in either MPR cell`);
     // AC14 is a live row now: F-203's MPR mode is on this branch, and the
     // mprControls row above drives the planar rotate, the lens and the two
     // link toggles on a real MPR cell, with the AC1 hand computation and
