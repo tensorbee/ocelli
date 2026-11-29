@@ -1,6 +1,6 @@
 # F-252, Patient-space linked cursor in the showcase
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.47
 **Sprint**: S49
 **Estimate**: 4w
@@ -406,7 +406,7 @@ In scope:
      `pixel_world` (`ortho.rs:626-629`, through `patient_point` at
      `:691-696`) stays the one forward equation and is not rewritten, and a
      property row proves `locate(pixel_world(c, r))` returns `(c, r, 0)`.
-   - **`nearest_index`**, the rounding rule's one home, beside
+   - **`nearest_index`**, the cursor's rounding rule, beside
      `index_through_point` in `sync.rs`. The edges are symmetric. A
      fractional index `f` from `-0.5` to `extent - 0.5` inclusive maps to
      the nearest whole index inside `0` to `extent - 1`. An interior tie
@@ -416,17 +416,35 @@ In scope:
      `Err(Edge)`, a non-finite `f` or a zero extent `Err(Unavailable)`.
      Written for `no_std`, where `f64::floor` and `f64::round` are not
      available (`ortho.rs:745`): for `f < 0` inside the range the answer is
-     0. Otherwise `k = floor_nonneg(f)` (`ortho.rs:746-757`, made
-     `pub(crate)`), plus one when `f - k >= 0.5`, then the inward clamp to
-     `extent - 1`, which only `f = extent - 0.5` reaches. `f - k` is exact
+     0. Otherwise the interior step, then the inward clamp to
+     `extent - 1`, which only `f = extent - 0.5` reaches. The `u32` comes
+     from `u32_from_nonneg_floor`, already `pub(crate)` at `ortho.rs:766`,
+     so the rule has no `as` cast. It is not `(f + 0.5).floor()`, which
+     maps `0.49999999999999994` to 1, and not `f.round()`, which maps
+     `-0.5` to `-1`.
+   - **The interior rounding step has one home.** The crate already rounds
+     a voxel index in `ortho.rs:725-743`, a private `nearest_index`, "Nearest
+     integer for a voxel index. Positive halves move away from zero", used
+     by the reslice sampler's `sample_nearest` at `ortho.rs:212-222`. Its
+     non-negative branch is the same step the cursor needs: `floor_nonneg`
+     (`ortho.rs:745-758`), plus one when the fraction is at least 0.5.
+     That step moves into `sync.rs` as one crate-internal helper,
+     `pub(crate) fn round_half_up_nonneg(f: f64) -> f64` for finite
+     `f >= 0`, crate-visible because `ortho.rs` calls it, and both
+     callers use it: the cursor's `nearest_index(f, extent)`, which adds
+     the inward faces and the extent, and the sampler's function, renamed
+     `voxel_nearest`, which keeps its own behaviour unchanged, `Some(0.0)`
+     for `-0.5 < f < 0`, `None` at `-0.5` and below or for a non-finite
+     value. `floor_nonneg` is the only existing function whose visibility changes,
+     to `pub(crate)`, so `sync.rs` can call it. The crate then has one
+     `nearest_index` and one copy of the rounding step. `f - k` is exact
      for every finite non-negative `f64`, so the comparison with 0.5 is
-     exact. The `u32` comes from `u32_from_nonneg_floor`
-     (`ortho.rs:766-786`, made `pub(crate)`), so the rule has no `as` cast.
-     It is not `(f + 0.5).floor()`, which maps `0.49999999999999994` to 1,
-     and not `f.round()`, which maps `-0.5` to `-1`. The native route has
-     no whole-index rounding, because a stack target's slice is the
-     nearest-plane scan of Scope item 2, so the worker is the only caller
-     and no second copy exists.
+     exact in both callers. The native route has no whole-index rounding,
+     because a stack target's slice is the nearest-plane scan of Scope
+     item 2. AC8's direct rows and the existing reslice rows, including
+     `tests/oblique.rs`'s half-tie row (`reslice_nearest` rounds
+     `(0.5, 0.5, 0.5)` away from zero, `tests/oblique.rs:13`), are the
+     regression for the shared step.
    - **The page-pixel conversion** has one home too. `PAGE_PIXEL_CENTRE`,
      `page_from_index`, `index_from_page` and `page_inside` move here from
      the folder viewer's `value.rs:43-54`, whose comment says the shift
@@ -943,8 +961,11 @@ the page-pixel constant and functions, `nearest_index`, `Follow`,
 `FollowRefusal` and `HeldPlane::follow`, with the offset helper extracted
 from `index_through_point`. Then `ObliquePlane::locate` and `named_hold` in
 `ortho.rs`, with the still-axis resolver extracted from `named_plane` so
-both call it, and `floor_nonneg` and `u32_from_nonneg_floor` made
-`pub(crate)`. Re-export from `lib.rs:42`. Checks:
+both call it. The shared rounding step `round_half_up_nonneg` in `sync.rs`,
+the sampler's `nearest_index` at `ortho.rs:725-743` renamed `voxel_nearest`
+and rewritten to call it, its three call sites in `sample_nearest` at
+`ortho.rs:212-222` renamed, and `floor_nonneg` made `pub(crate)`.
+Re-export from `lib.rs:42`. Checks:
 
 - Gate arms: `fmt`, `clippy`, `test`, `docs`, `nostd` (the crate is
   `no_std` outside tests, `lib.rs:11`), `unsafe`, `native` and `wasm`,
@@ -953,12 +974,18 @@ both call it, and `floor_nonneg` and `u32_from_nonneg_floor` made
 - Focused: `bin/ocelli.sh test ocelli-volume`, `cargo test -p ocelli-viewport`,
   whose `SyncScene` uses `HeldPlane` (`docs/lld/viewport.md:332-353`), and
   `cargo test -p ocelli-wasm --no-default-features --features volume-worker`,
-  the regression for the extracted resolver.
+  the regression for the extracted resolver. The reslice rows that
+  `bin/ocelli.sh test ocelli-volume` already runs,
+  `crates/ocelli-volume/tests/oblique.rs` and `tests/ortho.rs` among them,
+  are named as the regression for the shared rounding step.
 - Mutation, each made, run red and reverted, recorded in the handoff: the
   dead zone deleted, `DEAD_ZONE_MM` set to 0.25, `<` to `<=` in the dead
   zone and in the threshold, the interior tie to the lower index, ties up
   at the upper edge, the edge test widened past either face, `nearest_index`
-  as `(f + 0.5).floor()`, and `column_mm` and `row_mm` swapped in `locate`.
+  as `(f + 0.5).floor()`, `column_mm` and `row_mm` swapped in `locate`, and
+  `>= 0.5` changed to `> 0.5` in `round_half_up_nonneg`, which must turn
+  both AC8's tie rows (x 0.25 names 0) and `tests/oblique.rs`'s half-tie
+  row red, the proof that both callers share the one step.
 
 **Slice B, `ocelli-viewport` stack cursor.** Depends on A. Write AC1 to AC5's
 crate rows first in `crates/ocelli-viewport/tests/cursor.rs`. Then
@@ -1380,3 +1407,7 @@ The review (.claude/reviews/F-252-design-pass-S49-current.md) found the plan wri
 - **OQ2.** The cursor keeps F-088's full-span lines rather than cornerstone's four-arm cross. It is a style difference and not a capability loss, and the More page states it against cornerstone3D 5.8.2.
 - **OQ3.** `/cursor` keeps its stateless body, and `viewer.cursor_sync` measures it in the end-of-sprint batch with no threshold.
 - **Start.** F-203 is integrated on sprint/s49 and only its measurement rows remain, so it is code-complete, and under the operator's code-complete gating F-252's slices may start, in the plan's dependency order.
+
+## Lead approval, 2026-11-29
+
+Redesign review passes 1 and 2 against the delivered volume worker route. Pass 2 found one defect, a second `nearest_index` in `ocelli-volume`, closed by the shared `round_half_up_nonneg` step that both the sampler's renamed `voxel_nearest` and the cursor's `nearest_index` call. The coordinator re-read `ortho.rs:725-743`, its three call sites at `ortho.rs:213-219` and the half-tie row at `tests/oblique.rs:13`, and corrected the helper to `pub(crate)` because `ortho.rs` calls it from another module. Every other finding is closed. The plan is approved at 4w, critical path about 19 days, and implementation starts with slices A and D in the plan's order.
