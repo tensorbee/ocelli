@@ -1411,3 +1411,10 @@ The review (.claude/reviews/F-252-design-pass-S49-current.md) found the plan wri
 ## Lead approval, 2026-11-29
 
 Redesign review passes 1 and 2 against the delivered volume worker route. Pass 2 found one defect, a second `nearest_index` in `ocelli-volume`, closed by the shared `round_half_up_nonneg` step that both the sampler's renamed `voxel_nearest` and the cursor's `nearest_index` call. The coordinator re-read `ortho.rs:725-743`, its three call sites at `ortho.rs:213-219` and the half-tie row at `tests/oblique.rs:13`, and corrected the helper to `pub(crate)` because `ortho.rs` calls it from another module. Every other finding is closed. The plan is approved at 4w, critical path about 19 days, and implementation starts with slices A and D in the plan's order.
+
+## Lead rulings after slice A review pass 1, 2026-11-29
+
+- **S1.** A row asks `named_hold` for an index past the plane's extent and asserts the range refusal, so deleting the check goes red.
+- **S2.** Rows drive each of `follow`'s two `Unavailable` refusals and assert `Unavailable`, so mapping either to `Edge` goes red. The review names the rows.
+- **Plan correction for slice C.** `page_inside` is new in `sync.rs`, not moved from `value.rs`, which has no such function. Slice C moves `value.rs`'s half-pixel rule onto the shared functions and removes the copy at `value.rs:49`.
+- **Nitpicks.** The test header names V's fixture and attributes truthfully, the redundant `assert_ne` rows go, the comment's sign matches its assertion, the unreachable `u8::try_from` reports its own error or is removed, and the unit rows that the plan's Tests table places in `sync.rs` move there.
