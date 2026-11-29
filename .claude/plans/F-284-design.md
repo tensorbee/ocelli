@@ -1387,3 +1387,7 @@ geometry disagree the drawn geometry wins.
 ## Lead ruling after slice B review pass 11
 
 - **D1.** The page must never stay inert once the sculpt has ended. The `pointer-events: none` class is tied to the held sculpt alone and lifts when the sculpt ends, whatever refused pointers remain. A refused pointer's late `pointerup` and `click` are still refused by the gate's memory, and that memory forgets a pointer on any of: its `pointerup` or `pointercancel`, a new `pointerdown` from the same pointer with no sculpt held, a `pointermove` or `pointerover` from it with `buttons` 0, and `blur` or `visibilitychange` to hidden with no sculpt held. Rows: a refused mouse press that never lifts, then the sculpt ends, then a click on a tool button acts. A refused touch that never lifts, then the sculpt ends, then the class is off and a mouse click acts. Both red without the new rule.
+
+## Lead ruling after slice B review pass 12
+
+- **S1.** The forgetting list in the ruling after pass 11 is amended. The hold class no longer reads the refused set, so `sculptRefused` and its `blur` and `visibilitychange` listeners are removed. The refusing layer, `sculptRefusedUp`, keeps its own clears (its pointer's lift or cancel, a fresh press with no sculpt held, a move or over with `buttons` 0) and deliberately survives a blur, so a touch pressed under the sculpt still cannot click after the sculpt ends. The gate's comment says so. A row clicks with a mouse down and up and no move after a refused press that never lifted, so removing the fresh-press clear goes red.
