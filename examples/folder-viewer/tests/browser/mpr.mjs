@@ -1144,7 +1144,11 @@ want, { timeout: 30000 });
  * angle, so a skipped `show_ortho` with the tick kept leaves the graph's
  * previous upload's identity standing, and the committed angle's report
  * never comes. The fingerprint check
- * stays beside it.
+ * stays beside it. S2's lead ruling after slice D review pass 11: after
+ * the committed angle has reported, the row resizes the page and commits a
+ * window preset, and after each reads the plane report against the
+ * committed plane, never the last presented event, so a planeless resize
+ * or window redraw on the GPU tier goes red.
  */
 async function observeObliqueAngles(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
@@ -1280,6 +1284,24 @@ async function observeObliqueAngles(url, chromium, folder) {
     // with the tick kept leaves the graph's previous upload's identity
     // standing, and the committed angle's report never comes.
     await waitPlaneReport(page, commitX);
+    // S2, the lead ruling after slice D review pass 11: the GPU tier's
+    // resize redraw and the window preset's redraw each report the plane
+    // the graph holds, so each report is read against the committed plane
+    // itself, never the last presented event, which a layout resize's own
+    // planeless redraw can agree with. The committed -30 angle tells a
+    // stale plane apart from the held one, and each wait times out on a
+    // no-plane or stale report.
+    await clearLog(page);
+    await page.setViewportSize({ width: 1000, height: 800 });
+    await waitPlaneReport(page, commitX);
+    await clearLog(page);
+    const presetToken = await page.evaluate(() =>
+      windowInfo(currentImage(viewports[0])).presets[0]?.token ?? null);
+    assert.ok(presetToken, "a window preset is offered in the oblique mode, S2");
+    const presetCommitted = await page.evaluate(
+      (token) => chooseWindow(viewports[0], { preset: token }), presetToken);
+    assert.equal(presetCommitted, true, "the window preset committed, S2");
+    await waitPlaneReport(page, commitX);
     // One ArrowUp in the field steps the angle by the field's own step of
     // one degree, page.html's step="1", and the step commits its own
     // angle. The field's value and its commit are the key's own
@@ -1368,7 +1390,8 @@ async function observeObliqueAngles(url, chromium, folder) {
     console.log("D1: the typed angles commit by Tab and by Enter, reach mprHorizontal and "
       + "mprVertical, and each key's field edit and shortcut observable held, and D2: "
       + "the draw tick's report names the committed angle, and S2: the redrawn bitmap "
-      + "left the 0-degree draw");
+      + "left the 0-degree draw, and the resize and window redraws reported the "
+      + "committed plane");
     await page.close();
   } finally {
     await browser.close();

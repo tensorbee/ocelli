@@ -9135,6 +9135,57 @@ mod tests {
         );
     }
 
+    /// S1's ruling after slice D review pass 11, on the real upload path:
+    /// the rebind clears the graph's held plane on a live graph too, with
+    /// no recovery in between. `rebind_stored` has no precondition that the
+    /// slot was dropped; it recreates the stored texture zero-initialised
+    /// on a live graph as well, so the accessor must not keep naming the
+    /// previous upload's plane against the zeroed texture, D2's pass 10
+    /// ruling.
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn the_live_rebind_after_an_upload_clears_the_held_plane() {
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let id = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the volume row registration was refused",
+        );
+        let first = PlaneStamp::new(4, 16.0, 0.0, 0.0);
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    Some(first)
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            Some(first),
+            "the upload's own identity stands before the rebind"
+        );
+        require_row(
+            rebind_volume_row(&mut graph, &context, &adapter, id),
+            "the live rebind refused",
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            None,
+            "the rebind on a live graph recreated the stored texture \
+             zero-initialised, so the accessor names no plane, S1"
+        );
+    }
+
     #[test]
     fn a_tier_c_resize_rebuilds_the_publication_at_the_new_extent() {
         // D3, the lead ruling after slice C2b review pass 2: the tier C
