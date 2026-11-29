@@ -1755,17 +1755,20 @@ export async function observeSculptor(page, seen) {
   // at all. A class on the document root sets pointer-events none on the
   // toolbar, the panels and every form control, so the frame scrubber's
   // range drag, which is the element's default action and which neither a
-  // refused pointerdown nor a refused click cancels, cannot start, and the
-  // class lifts only when the sculpt has ended and every refused pointer
-  // has lifted. The scrubber's and the frame rate's input handlers also
+  // refused pointerdown nor a refused click cancels, cannot start. The
+  // lead ruling after review pass 11, D1: the class is tied to the held
+  // sculpt alone, so it lifts when the sculpt ends, whatever refused
+  // pointers remain down. The scrubber's and the frame rate's input
+  // handlers also
   // refuse a change while a sculpt is held, snapping the value back to the
   // displayed index and the saved play rate, as defence in depth. The row
   // holds a sculpt, touch-drags the scrubber through a real touch
   // sequence, then feeds both inputs a changed value, and reads the frame,
   // the selection, the committed ring and the history unchanged, and the
-  // class on while the sculpt and a refused touch hold and off once every
-  // refused pointer has lifted. Columns (0028,0011) and Rows (0028,0010)
-  // of PS3.3 C.7.6.3 fix the picture the ring's points are read against.
+  // class on while the sculpt holds and off once the sculpt ends, even
+  // with the refused touch still down. Columns (0028,0011) and Rows
+  // (0028,0010) of PS3.3 C.7.6.3 fix the picture the ring's points are
+  // read against.
   const d2HoldNotes = await notesCount(page);
   const d2HoldSelected = await page.evaluate(() => selected);
   const d2HoldRing = (await notesOf(page, "contour")).at(-1);
@@ -1852,8 +1855,12 @@ export async function observeSculptor(page, seen) {
   });
   await page.mouse.up();
   await settled(page);
-  if (!(await page.evaluate(() => document.documentElement.classList.contains("sculpt-hold")))) {
-    throw new Error("the hold class lifted while a refused pointer was still down");
+  // The lead ruling after review pass 11, D1: the class is tied to the
+  // held sculpt alone, so it lifted when the sculpt ended, even though the
+  // refused touch is still down. The touch's late pointerup is still
+  // refused by the gate's memory and the class stays off.
+  if (await page.evaluate(() => document.documentElement.classList.contains("sculpt-hold"))) {
+    throw new Error("the hold class stayed on after the sculpt ended, with a refused pointer still down");
   }
   await page.evaluate(() => {
     document.querySelector(".toolbar").dispatchEvent(new window.PointerEvent("pointerup", {
@@ -1862,7 +1869,7 @@ export async function observeSculptor(page, seen) {
     }));
   });
   if (await page.evaluate(() => document.documentElement.classList.contains("sculpt-hold"))) {
-    throw new Error("the hold class stayed on after the sculpt ended and every refused pointer lifted");
+    throw new Error("the hold class came back after the refused pointer lifted");
   }
   if ((await depth(page)) !== d2HoldDepth) {
     throw new Error("the hold class row committed a history entry");
@@ -1873,6 +1880,99 @@ export async function observeSculptor(page, seen) {
   const d2HoldRingAfter = (await notesOf(page, "contour")).at(-1);
   if (JSON.stringify(d2HoldRingAfter.points) !== JSON.stringify(d2HoldRing.points)) {
     throw new Error("the hold class row changed the ring's points");
+  }
+  // The lead ruling after review pass 11, D1, row one: a refused mouse
+  // press that never lifts, then the sculpt ends, then a click on a tool
+  // button acts. The sculpt is held by a CDP touch pressed one image px
+  // inside the pushed ring's farthest vertex from its centroid, the press
+  // point the held drag starts from. A synthetic mouse pointerdown on the
+  // toolbar is refused and its pointerup never arrives, then the touch
+  // lifts and the sculpt ends. The hold class lifts with the sculpt even
+  // though the refused mouse press never lifted, and a real mouse click on
+  // the length tool then acts, because the gate's memory forgets the
+  // refused pointer at the fresh press from the same pointer with no
+  // sculpt held. Columns (0028,0011) and Rows (0028,0010) of PS3.3 C.7.6.3
+  // fix the picture the press point is read against.
+  const r12Session = await page.context().newCDPSession(page);
+  const r12Press = await page.evaluate(() => {
+    const vp = activeViewport();
+    const ring = (notes.get(noteKey(displayedImage(vp))) || []).find((item) => item.type === "contour");
+    if (!ring) return null;
+    const centroid = {
+      x: ring.points.reduce((sum, point) => sum + point.x, 0) / ring.points.length,
+      y: ring.points.reduce((sum, point) => sum + point.y, 0) / ring.points.length
+    };
+    let far = null;
+    for (const point of ring.points) {
+      const away = Math.hypot(point.x - centroid.x, point.y - centroid.y);
+      if (away && (!far || away > far.away)) far = { point, away };
+    }
+    if (!far) return null;
+    const press = imageToClient(vp, {
+      x: far.point.x + (centroid.x - far.point.x) / far.away,
+      y: far.point.y + (centroid.y - far.point.y) / far.away
+    });
+    return press ? [press.x, press.y] : null;
+  });
+  if (!r12Press) throw new Error("the pass 11 ruling rows found no press point on the ring");
+  const r12LengthBox = await page.locator("#tool-length").boundingBox();
+  const r12LengthCentre = [r12LengthBox.x + r12LengthBox.width / 2, r12LengthBox.y + r12LengthBox.height / 2];
+  await r12Session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: r12Press[0], y: r12Press[1], id: 7 }] });
+  if (!(await page.evaluate(() => Boolean(sculpt) && document.documentElement.classList.contains("sculpt-hold")))) {
+    throw new Error("the pass 11 first row's touch press never held a sculpt drag");
+  }
+  await page.evaluate(() => {
+    document.querySelector(".toolbar").dispatchEvent(new window.PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", isPrimary: true,
+      button: 0, buttons: 1
+    }));
+  });
+  await r12Session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await settled(page);
+  if (await page.evaluate(() => document.documentElement.classList.contains("sculpt-hold"))) {
+    throw new Error("the hold class stayed on after the sculpt ended, with a refused mouse press that never lifted");
+  }
+  await page.mouse.click(r12LengthCentre[0], r12LengthCentre[1]);
+  if ((await page.evaluate(() => tool)) !== "length") {
+    throw new Error("a click on the length tool did not act after the sculpt ended with a refused mouse press that never lifted");
+  }
+  await page.locator("#tool-sculpt").click();
+  if ((await page.evaluate(() => tool)) !== "sculpt") {
+    throw new Error("the pass 11 first row could not restore the sculptor tool");
+  }
+  // The lead ruling after review pass 11, D1, row two: a refused touch
+  // that never lifts, then the sculpt ends, then the class is off and a
+  // mouse click acts. The refused touch's pointer id never returns, so no
+  // fresh press from that pointer ever proves the press over, and the
+  // class being tied to the held sculpt alone is what leaves the controls
+  // working. The touch sculpt is held as in the first row, the synthetic
+  // touch pointerdown on the toolbar is refused and never lifted, the
+  // touch lifts and the sculpt ends, the class is off, and a real mouse
+  // click on the length tool acts. Columns (0028,0011) and Rows
+  // (0028,0010) of PS3.3 C.7.6.3 fix the picture the press point is read
+  // against.
+  await r12Session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: r12Press[0], y: r12Press[1], id: 7 }] });
+  if (!(await page.evaluate(() => Boolean(sculpt) && document.documentElement.classList.contains("sculpt-hold")))) {
+    throw new Error("the pass 11 second row's touch press never held a sculpt drag");
+  }
+  await page.evaluate(() => {
+    document.querySelector(".toolbar").dispatchEvent(new window.PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true, pointerId: 23, pointerType: "touch", isPrimary: false,
+      button: 0, buttons: 1
+    }));
+  });
+  await r12Session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await settled(page);
+  if (await page.evaluate(() => document.documentElement.classList.contains("sculpt-hold"))) {
+    throw new Error("the hold class stayed on after the sculpt ended, with a refused touch that never lifted");
+  }
+  await page.mouse.click(r12LengthCentre[0], r12LengthCentre[1]);
+  if ((await page.evaluate(() => tool)) !== "length") {
+    throw new Error("a mouse click on the length tool did not act after the sculpt ended with a refused touch that never lifted");
+  }
+  await page.locator("#tool-sculpt").click();
+  if ((await page.evaluate(() => tool)) !== "sculpt") {
+    throw new Error("the pass 11 second row could not restore the sculptor tool");
   }
   // The lead ruling after review pass 9, S1: the drag term of
   // sculptBegin's guard has its own row. Under the sculptor a mouse
