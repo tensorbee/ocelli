@@ -7,9 +7,10 @@
 
 use alloc::vec::Vec;
 
-use glam::{DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 use ocelli_core::{Pt, World};
 
+use crate::sync::{HeldPlane, PlaneLocation, round_half_up_nonneg};
 use crate::{Volume, VolumeError, VoxelKind};
 
 /// One arbitrary patient plane. PS3.3 C.7.6.2.1.1.
@@ -210,13 +211,13 @@ impl Volume {
     }
 
     fn sample_nearest(&self, i: f64, j: f64, k: f64) -> PlaneSample {
-        let Some(i) = nearest_index(i) else {
+        let Some(i) = voxel_nearest(i) else {
             return PlaneSample::Absent;
         };
-        let Some(j) = nearest_index(j) else {
+        let Some(j) = voxel_nearest(j) else {
             return PlaneSample::Absent;
         };
-        let Some(k) = nearest_index(k) else {
+        let Some(k) = voxel_nearest(k) else {
             return PlaneSample::Absent;
         };
         self.sample_at(i, j, k)
@@ -352,6 +353,22 @@ const SAGITTAL_VIEW_RIGHT: DVec3 = DVec3::new(0.0, 1.0, 0.0);
 const CORONAL_VIEW_UP: DVec3 = DVec3::new(0.0, 0.0, 1.0);
 const CORONAL_VIEW_RIGHT: DVec3 = DVec3::new(1.0, 0.0, 0.0);
 
+/// The volume axis a named plane holds still. The patient axis a name fixes
+/// is the camera normal, view right crossed with view up. `Acquired` keeps
+/// the volume's own slice axis. [`named_plane`] and [`named_hold`] both
+/// resolve through this one helper, so the axis a named cell holds and the
+/// axis it follows cannot disagree.
+fn still_axis(volume: &Volume, name: PlaneName) -> usize {
+    match name {
+        PlaneName::Acquired => 2_usize,
+        PlaneName::Axial => nearest_axis(volume, AXIAL_VIEW_RIGHT.cross(AXIAL_VIEW_UP), None),
+        PlaneName::Sagittal => {
+            nearest_axis(volume, SAGITTAL_VIEW_RIGHT.cross(SAGITTAL_VIEW_UP), None)
+        }
+        PlaneName::Coronal => nearest_axis(volume, CORONAL_VIEW_RIGHT.cross(CORONAL_VIEW_UP), None),
+    }
+}
+
 /// Resolve one named plane of `volume`, DICOM PS3.3 C.7.6.2.1-1 with the
 /// display axes of `MPR_CAMERA_VALUES`.
 ///
@@ -387,16 +404,7 @@ pub fn named_plane(
         PlaneName::Sagittal => (SAGITTAL_VIEW_UP, SAGITTAL_VIEW_RIGHT),
         PlaneName::Coronal => (CORONAL_VIEW_UP, CORONAL_VIEW_RIGHT),
     };
-    // The patient axis a name fixes is the camera normal, view right crossed
-    // with view up. Acquired keeps the volume's own slice axis.
-    let still = match name {
-        PlaneName::Acquired => 2_usize,
-        PlaneName::Axial => nearest_axis(volume, AXIAL_VIEW_RIGHT.cross(AXIAL_VIEW_UP), None),
-        PlaneName::Sagittal => {
-            nearest_axis(volume, SAGITTAL_VIEW_RIGHT.cross(SAGITTAL_VIEW_UP), None)
-        }
-        PlaneName::Coronal => nearest_axis(volume, CORONAL_VIEW_RIGHT.cross(CORONAL_VIEW_UP), None),
-    };
+    let still = still_axis(volume, name);
     let row_axis = nearest_axis(volume, view_right, Some(still));
     let column_axis = (0_usize..3)
         .find(|axis| *axis != still && *axis != row_axis)
@@ -627,6 +635,95 @@ impl ObliquePlane {
         let point = patient_point(self, column, row);
         Pt::<World>::new(point.x, point.y, point.z)
     }
+
+    /// The inverse of [`Self::pixel_world`], PS3.3 C.7.6.2.1.1.
+    ///
+    /// Builds the three columns `row * column_mm`, `column * row_mm` and the
+    /// unit `row x column`, the construction `ImagePlane::index_to_world`
+    /// uses for a stack plane, and applies the inverse of that three-by-three
+    /// matrix to `point - origin`. The first two components are `column` and
+    /// `row`. `distance_mm` is `unit_normal . (point - origin)`, the signed
+    /// distance a threshold filter compares. `pixel_world` stays the one
+    /// forward equation and is not rewritten.
+    ///
+    /// [`None`] when the determinant is zero or not finite or any result is
+    /// not finite.
+    #[must_use]
+    pub fn locate(&self, point: Pt<World>) -> Option<PlaneLocation> {
+        let delta = DVec3::new(
+            point.x - self.origin.x,
+            point.y - self.origin.y,
+            point.z - self.origin.z,
+        );
+        if !delta.x.is_finite() || !delta.y.is_finite() || !delta.z.is_finite() {
+            return None;
+        }
+        let cross = self.row.cross(self.column);
+        let length = cross.length();
+        if !length.is_finite() || length <= 0.0 {
+            return None;
+        }
+        let normal = cross / length;
+        let columns =
+            DMat3::from_cols(self.row * self.column_mm, self.column * self.row_mm, normal);
+        let determinant = columns.determinant();
+        if !determinant.is_finite() || is_zero(determinant) {
+            return None;
+        }
+        let solved = columns.inverse() * delta;
+        if !solved.x.is_finite() || !solved.y.is_finite() || !solved.z.is_finite() {
+            return None;
+        }
+        let distance = normal.dot(delta);
+        if !distance.is_finite() {
+            return None;
+        }
+        Some(PlaneLocation {
+            column: solved.x,
+            row: solved.y,
+            distance_mm: distance,
+        })
+    }
+}
+
+/// The held still plane of one named plane, and that axis's extent.
+///
+/// The still axis resolves through the same resolver [`named_plane`] uses,
+/// so the axis a named cell holds and the axis it follows cannot disagree.
+/// The hold's anchor is `volume.voxel_world` of still index 0, its normal
+/// `volume.direction.col(still)`, its spacing `volume.spacing[still]` and
+/// its index the held index. The extent is `volume.dims[still]`. The
+/// direction columns are the orientation's row and column and the unit
+/// slice normal, so the normal is unit length.
+///
+/// # Errors
+///
+/// [`VolumeError::PlaneOutOfRange`] when `index` is outside `[0, dim - 1]`
+/// on the resolved still axis, the same range authority [`named_plane`]
+/// applies, so a hold and a reslice of the same named cell accept the same
+/// indexes.
+pub fn named_hold(
+    volume: &Volume,
+    name: PlaneName,
+    index: u32,
+) -> Result<(HeldPlane, u32), VolumeError> {
+    let still = still_axis(volume, name);
+    let extent = volume.dims.get(still).copied().unwrap_or(0);
+    let axis = match still {
+        0 => 0_u8,
+        1 => 1,
+        _ => 2,
+    };
+    volume.in_range(f64_from_u32(index), extent, axis)?;
+    let spacing = volume.spacing.get(still).copied().unwrap_or(0.0);
+    let normal = volume.direction.col(still);
+    let held = HeldPlane {
+        anchor: volume.voxel_world([0.0, 0.0, 0.0]),
+        normal,
+        spacing_mm: spacing,
+        index: f64_from_u32(index),
+    };
+    Ok((held, extent))
 }
 
 fn radians(degrees: f64) -> f64 {
@@ -723,7 +820,9 @@ fn is_zero(weight: f64) -> bool {
 }
 
 /// Nearest integer for a voxel index. Positive halves move away from zero.
-fn nearest_index(index: f64) -> Option<f64> {
+/// The interior step is the crate's one rounding helper, the cursor's
+/// `nearest_index` in `sync.rs` shares it.
+fn voxel_nearest(index: f64) -> Option<f64> {
     if !index.is_finite() {
         return None;
     }
@@ -733,17 +832,11 @@ fn nearest_index(index: f64) -> Option<f64> {
         }
         return None;
     }
-    let base = floor_nonneg(index);
-    let fraction = index - base;
-    if fraction >= 0.5 {
-        Some(base + 1.0)
-    } else {
-        Some(base)
-    }
+    Some(round_half_up_nonneg(index))
 }
 
 /// Floor of a non-negative finite value. `f64::floor` is not in `no_std`.
-fn floor_nonneg(index: f64) -> f64 {
+pub(crate) fn floor_nonneg(index: f64) -> f64 {
     let bits = index.to_bits();
     let exponent = u32::try_from((bits >> 52) & 0x7ff).unwrap_or(0);
     if exponent < 1023 {

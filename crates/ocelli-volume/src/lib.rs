@@ -35,11 +35,15 @@ mod sync;
 pub use frames::frame_plane;
 pub use fusion::{FusionPlane, plane_from_ortho, world_on_plane};
 pub use ortho::{
-    NamedPlane, ObliquePlane, OrthoImage, OrthoPlane, PlaneName, PlaneSample, named_plane,
-    oblique_plane,
+    NamedPlane, ObliquePlane, OrthoImage, OrthoPlane, PlaneName, PlaneSample, named_hold,
+    named_plane, oblique_plane,
 };
 pub use slab::{SlabImage, SlabPlane};
-pub use sync::{HeldPlane, PlaneSyncError};
+pub use sync::{
+    DEAD_ZONE_MM, DISPLAY_THRESHOLD_MM, Follow, FollowRefusal, HeldPlane, PAGE_PIXEL_CENTRE,
+    PlaneLocation, PlaneSyncError, index_from_page, nearest_index, page_from_index, page_inside,
+    within_display_threshold,
+};
 
 /// The crate's own name. The scaffold test asserts it matches Cargo's, which
 /// is the one mistake a copy-pasted crate skeleton actually makes.
