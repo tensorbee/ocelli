@@ -305,6 +305,110 @@ describe("the wasm module still decodes nothing", () => {
 });
 
 /**
+ * F-202's AC10, the Approach subsection "The React probe's decode case".
+ * The probe runs explicitly per its own header, so the pure run pins the
+ * case's specified shape: the case's own minimal page, the probe-owned
+ * worker script, the core leaf module and the decode module served under
+ * /lib/, the policy split with 'wasm-unsafe-eval' on the worker response and
+ * not on the page response, and a demo worker that still decodes nothing.
+ */
+describe("the probe's decode-in-worker case", () => {
+  const probe = read("examples/viewer-react/csp-probe.mjs");
+  const decodeWorker = read("examples/viewer-react/probe-decode-worker.mjs");
+
+  /** The probe text from the case's start to its NOT RUN fallback. */
+  function decodeCase(): string {
+    const start = probe.indexOf('runCase(browser, "decode-in-worker"');
+    const end = probe.indexOf('report(\n        "decode-in-worker"');
+    if (start < 0 || end < 0 || end < start) {
+      throw new Error(
+        "F-202's AC10. csp-probe.mjs carries no decode-in-worker case beside its existing cases: the case body or its NOT RUN fallback is missing.",
+      );
+    }
+    return probe.slice(start, end);
+  }
+
+  it("fulfils the five routes the Approach subsection names", () => {
+    // The case's page, the probe-owned worker script, the core leaf module
+    // and the decode glue and module. The route table in respond() carries
+    // the /lib/ prefixes; the case itself names the page and the worker.
+    for (const needle of [
+      "/probe-decode.html",
+      "/probe-decode-worker.mjs",
+      "/lib/ocelli-core/",
+      "/lib/ocelli-wasm-decode/",
+    ]) {
+      expect(
+        probe.includes(needle),
+        `F-202's AC10. The probe's decode case must serve ${needle}.`,
+      ).toBe(true);
+    }
+    expect(
+      probe.includes('"packages", "core", "dist")') || probe.includes('join(CORE_DIST, "bulk.js")'),
+      "F-202's AC10. The core leaf module is served from packages/core/dist.",
+    ).toBe(true);
+    expect(
+      probe.includes('join(PKG_DECODE, "ocelli_wasm_bg.wasm")'),
+      "F-202's AC10. The decode module is served from crates/ocelli-wasm/pkg-decode, and the case is gated on its build.",
+    ).toBe(true);
+    decodeCase();
+  });
+
+  it("splits the policy, 'wasm-unsafe-eval' on the worker response and not on the page", () => {
+    const body = decodeCase();
+    const pageOnly = body.includes('path === "/probe-decode.html" ? WITHOUT_WASM_EVAL : STRICT');
+    expect(
+      pageOnly,
+      "F-202's AC10. The case's page response alone carries the policy without 'wasm-unsafe-eval', and the worker response carries the full policy.",
+    ).toBe(true);
+    expect(
+      body.includes("result.parseCount"),
+      "F-202's AC10. The case reports the record's parse count, so the run evidence names one bounded parse.",
+    ).toBe(true);
+    expect(
+      body.includes('startsWith("/lib/ocelli-wasm/")'),
+      "F-202's AC10. The case asserts the render module was never fetched, the decode runs on the decode module alone.",
+    ).toBe(true);
+  });
+
+  it("runs a probe-owned worker that stages and decodes one frame", () => {
+    for (const needle of [
+      '/lib/ocelli-core/bulk.js',
+      '/lib/ocelli-wasm-decode/ocelli_wasm.js',
+      "holdSessionBytes",
+      "decode_staged",
+      "facts_ptr",
+    ]) {
+      expect(
+        decodeWorker.includes(needle),
+        `F-202's AC10. The probe-owned worker script must use ${needle}.`,
+      ).toBe(true);
+    }
+    expect(
+      decodeWorker.includes("getUint32(68, true)"),
+      "F-202's AC10. The worker reads the record's parse count at the approved offset 68, little endian.",
+    ).toBe(true);
+    expect(
+      decodeWorker.includes("securitypolicyviolation"),
+      "F-202's AC10. The worker carries the violation collector, so a securitypolicyviolation the policy does fire is reported and not dropped. A refused wasm compile fires no securitypolicyviolation in the worker, so the case's ok assertion is what catches the refusal.",
+    ).toBe(true);
+  });
+
+  it("leaves the demo's own worker decoding nothing", () => {
+    // The plan's write set keeps src/core-worker.ts untouched: the demo's
+    // worker holds the render module and decodes no instance. The decode
+    // route exists only in the probe-owned script and the folder viewer.
+    const demoWorker = read("examples/viewer-react/src/core-worker.ts");
+    for (const needle of ["ocelli-wasm-decode", "decode_staged", "stage_body"]) {
+      expect(
+        demoWorker.includes(needle),
+        `F-202's AC10. The demo worker must not name ${needle}.`,
+      ).toBe(false);
+    }
+  });
+});
+
+/**
  * The needles that would need a weaker policy to run, with their names.
  * `data:` is matched as a quoted prefix, so a `data:` key in an ambient type
  * is not a finding.

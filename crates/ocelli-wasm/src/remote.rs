@@ -2691,4 +2691,27 @@ mod metadata_tests {
             assert!(!body.contains(forbidden), "{forbidden}");
         }
     }
+
+    /// AC24's positive control. The route's one counted parse helper is
+    /// `parse_bounded`, whose counter is incremented at entry and assigned
+    /// nowhere else. Driving it twice over one body reads 2, so a counter
+    /// that never accumulated, one assigned a fresh 1 at entry, would read
+    /// 1 here and be red. This test calls `parse_bounded` directly, so it
+    /// pins that helper's own counter and nothing about which helpers
+    /// elsewhere call it: the read-1 assertions elsewhere in this file and
+    /// in the fixture file are the ones a second counted helper beside it
+    /// would have to satisfy, and the walk test above is what refuses a
+    /// re-parse on a later request.
+    #[test]
+    fn the_parse_helper_driven_twice_reads_two() {
+        let body = multipart(&native_file(false));
+        let kind = SourceResponseKind::WadoRsInstances {
+            boundary: BOUNDARY.to_owned(),
+        };
+        let mut count = 0_u32;
+        assert!(parse_bounded(&body, &kind, &mut count).is_ok());
+        assert_eq!(count, 1, "one stage, one bounded parse");
+        assert!(parse_bounded(&body, &kind, &mut count).is_ok());
+        assert_eq!(count, 2, "two driven parses, the count of 2");
+    }
 }

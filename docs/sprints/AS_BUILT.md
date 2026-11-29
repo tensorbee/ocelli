@@ -6529,3 +6529,47 @@ The shader's fused rescale on Apple GPUs is F-235's, and the comparative benchma
 **Deviations from the design plan.** The console capture claims were narrowed in implementation passes 3 to 6: a message emitted before a record's settle wait is that record's, and one deferred past it is outside what AC8 observes.
 
 **Notes for future sessions.** `tools/oracle/node_modules` must be a real copy, never a symlink, in any worktree that runs `cargo test -p ocelli-oracle`, because the oracle guard test refuses a symlink under `tools/oracle`. The driver is not in any gate arm: re-run `node tools/oracle/src/ecg.mjs` after any cornerstone pin change.
+
+## F-202, Worker decode and owned frame render in the single showcase viewer, completed 2026-11-28
+
+**What was built.** The folder viewer's DICOMweb source gains a Display action that draws a fetched remote instance in the active cell through two browser workers under HLD section 24's shape. The decode worker loads the decode-worker build of `ocelli-wasm`, stages the encoded body once per displayed instance, runs the bounded parse once at stage time, keeps the parsed attributes and decodes by frame index afterwards, releasing the body at replacement, at leaving the remote source and at a trap respawn. The decoded frame goes through the one `ocelli-pixel` LUT chain inside the worker, with the instance's own window, a refused window resolved to the displaying cell's request window, override or preset, rescale, palette, inversion and the F-240 ICC subset, and leaves as a 76-byte record plus samples copied out through `exportDecodedFrame`. The render worker draws the record into the cell's canvas on the CPU route. The remote frame carries its refusals, the ICC notice and the trap recovery as named sentences, and the local study, its marks, documents and checks stay as they are. `ocelli-dicom` gains shared `frame_presentation` resolvers so both routes choose the same window and padding. The decode module's size is recorded with its cause through an accept path, raw and gzip, and its dependency graph and the video graph are held to recorded allowlists.
+
+**HLD sections implemented.** Section 24's decode and render worker protocol for the remote route, under D-34. Section 8's transient encoded bytes. Sections 18.1 to 18.3, applied once in the decode worker through `ocelli-pixel` rather than reimplemented. Section 7's tier rule, the remote route declaring and reporting its CPU answer.
+
+**Deviations.** D-34, the body staged once per displayed instance rather than sent on every decode request. D-35, the decode-worker feature's dependency edges and the per-module allowlists in `scripts/decode_graph_check.py`.
+
+**Crates / packages modified.** crates/ocelli-wasm (Cargo.toml, src/remote.rs, tests/remote_independent.rs), crates/ocelli-dicom/tests/frame_presentation.rs, examples/folder-viewer (Cargo.toml, src/page.html, src/decode-worker.js, src/render-worker.js, src/serve.rs, src/use.html, src/more.html, the decode-worker, render-worker, page-remote, page-video and page-waveform vitest files, tests/remote_route.rs, csp-probe.mjs, and tests/browser/dicomweb.mjs, metadata.mjs, worker.mjs, remote-display.mjs and trap-probe.mjs), examples/viewer-react (csp-probe.mjs, probe-decode-worker.mjs, src/csp-policy.test.ts), bin/ocelli.sh, .github/workflows/ci.yml, ci/wasm-decode-size.json, ci/guard-probe-budget.json, ci/notices, THIRD_PARTY_LICENSES, scripts (guard_probe.py, guards/catalogue.py, licence_check.py, pin_and_size_check.py and their tests), eslint.config.js, Cargo.lock, README.md, docs/SOURCE-POLICY.md, docs/runbooks/guard-verification.md (regenerated) and the LLD files below.
+
+**Tests added.** Hand-computed fixtures in `crates/ocelli-wasm/tests/remote_independent.rs` for the window, rescale, colour, palette, inversion, ICC and per-frame rows through the whole decode route. `examples/folder-viewer/tests/remote_route.rs` for the two routes agreeing on display bytes and window choice. Unit tests in `remote.rs` for the decode refusals, the record layout, slot staging and release, the ICC kind codes and the single parse. Worker and page vitest contracts. The `worker.mjs` and `remote-display.mjs` browser suites in the `viewer-browser` gate, sharing `trap-probe.mjs`. CSP probe cases for the worker policy and decode in a worker, guard catalogue entries with probes, and the size and licence script tests.
+
+**Fixture provenance.** Every expected value was hand-computed in the fixture's comment before the implementation and independently of its output, citing HLD 18.1 to 18.3 and DICOM PS3.3 C.11, C.11.2.1.2, C.11.2.1.3.2, C.7.5.1.1.2, C.7.6.16.2.9, C.7.6.16.2.10 and C.9.2, ICC.1:2022 Tables 18 and 19 with 7.2.7 for the refused profile kinds, and PS3.5 6.2, 9.1 and G.5 for the identity and RLE rows. The two routes' quantizers differ by a measured divergence of at most one code on 13 of the preset twin's 150 stored values, under decision D14 and the lead ruling after the browser slice's review pass 2. F-289 is filed to give both routes one grey quantizer.
+
+**Verification.** Feature profile on the final staged completion tree, recorded in the commit's verification trailer. Completion pass 4 has zero defects and zero smells (.claude/reviews/F-202-completion-pass-4.md), with every gate green. Its two comment nitpicks were left so that the AC10 record names the reviewed tree. The AC10 record, verbatim from that report:
+
+```text
+AC10 probe evidence, F-202 final tree.
+Source: commit 04991fffc852ef7ae17ec7d2cef2fd67ca392d51 (branch work/f-202-glm-s49, completion audit 3 fixes over the sprint/s49 merge 913b5f1a), tree 74a439b3587677a19b94aae2341bb840457e5eec, clean apart from untracked dependency directories.
+Builds served: bin/ocelli.sh wasm and bin/ocelli.sh wasm-decode, exit 0.
+  crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm 2223929 bytes, sha256 49de157648de7763...
+  crates/ocelli-wasm/pkg-decode/ocelli_wasm_bg.wasm 2429812 bytes, sha256 f67ad69894f14788..., equal to ci/wasm-decode-size.json artifact_sha256
+  (also built, not served by the probes: pkg-video 3090445 bytes, sha256 12984c0c7d1ff388...; pkg-mpeg2 3182385 bytes, sha256 ae5ce266d8e656d3...)
+  npm run build -w @ocelli/core and npm run build -w @ocelli/example-viewer, exit 0.
+  The folder probe's release viewer came from ensureViewerBinary("release", true), cargo build --release -p ocelli-folder-viewer.
+Host: macOS 27.0.1 (26A434), Apple Silicon (arm64), probe-pinned Chromium 151.0.7922.34, 2026-11-28.
+node examples/folder-viewer/csp-probe.mjs: exit 0, 7 PASS (pages, worker-policy, tampered, compressed 7 rows, region, save, no-wasm-unsafe-eval).
+node examples/viewer-react/csp-probe.mjs: exit 0, 15 passed, 0 failed, 0 not run. decode-in-worker PASS: samples 4 (one f32 modality sample), parse_count 1, page without 'wasm-unsafe-eval', worker and module with it, 9 requests, no render module, no violation.
+```
+
+The digests above are prefixes as the report records them. The full decode digest is `ci/wasm-decode-size.json`'s `artifact_sha256`.
+
+**Corpus.** The feature profile's corpus run. The remote fixtures and the browser upstream are synthetic and carry no patient attributes.
+
+**Tier coverage.** Tier A (WebGPU): the remote route does not use the device. It rasterizes on the CPU in the render worker and reports that route. Tier B (WebGL2): the same CPU route, reported. Tier C (CPU): the CPU route, the declared answer. No tier draws a different result, and a GPU remote path is not built.
+
+**LLD updated.** docs/lld/feature-availability.md, docs/lld/dicomweb.md, docs/lld/build-targets.md, docs/lld/frame-open.md, docs/lld/typescript-packaging.md, docs/lld/public-api.md, docs/lld/codecs.md and docs/lld/README.md, the plan's LLD impact list, updated by slice V3 and reviewed in its passes. docs/lld/release-policy.md for the decode module in the shipped licence closure.
+
+**User-facing documentation.** README.md, the example viewer's worker decode sentence and the two wasm builds for the remote path. examples/folder-viewer/src/use.html, section 4's remote prerequisites, section 5.1's two-worker example and section 5.6's Display action with its refusals, the ICC notice and the trap sentence. examples/folder-viewer/src/more.html, the browser worker decode and render row as Partial with its gaps against cornerstone3D 5.8.2 named, and the worker decode section.
+
+**Deviations from the design plan.** The coordinator amendments recorded in the plan after design round 5: the selected video-module base, the provider base, test placement, command and response ownership, the decode release bridge, presentation publication and the source catalogue controls. The plan's D14 claim was narrowed to the measured one-code divergence.
+
+**Notes for future sessions.** The story ran from S47 to S49. Rebuild all four wasm modules before any integration floor, because a stale `pkg-video` measured the wrong size in S49. Video was re-baselined at 3,092,466 bytes with no source change, and F-290 is filed for the drift mechanism. Use `npx tsc --build --force` in worktrees, because the shared `node_modules/.cache/ocelli-tsc` gives false greens. The remote route has no series window pooling, readout, measurement or annotations, as the More row says.

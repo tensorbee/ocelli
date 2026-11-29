@@ -1219,7 +1219,8 @@ const SVGNS = "http://www.w3.org/2000/svg";
 // query string carries. Each flag is consumed the first time it is used.
 // The volume flag is D8's, the F-202 pair's armed-only shape carried to the
 // volume worker's spawn.
-const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render", "ocelli-test-trap-volume"];
+const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render",
+  "ocelli-test-wrong-uid", "ocelli-test-probe-adapter", "ocelli-test-trap-volume"];
 if (window.__ocelliTestArming === true) {
   const asked = new URLSearchParams(window.location.search);
   window.__ocelliTestFlags = REMOTE_TEST_FLAG_NAMES.filter((name) => asked.has(name));
@@ -2902,6 +2903,15 @@ async function remoteDisplay(target) {
     // The test-only trap arm of AC25, stated only on the armed page.
     const trapArm = remoteTestTrapArm("ocelli-test-trap-decode");
     if (trapArm !== undefined) message.testTrap = trapArm;
+    // The test-only wrong-uid arm of AC3, stated only on the armed page.
+    // One shot: the expected instance UID in the stage arguments alone is
+    // replaced with a different, well-formed UID, so the served payload
+    // stays valid and the provider's receipt and the native validation
+    // pass, and the decode route's own triple check refuses `wrong-uid`
+    // before decode. The body itself is never touched.
+    if (remoteTestTrapArm("ocelli-test-wrong-uid") === true) {
+      message.instance = identity.instanceUid + ".1";
+    }
     const transfer = [body];
     if (first) {
       message.port = pair.channel.port1;
@@ -2985,7 +2995,7 @@ function remoteStageReply(pair, owner, reply) {
     || !Number.isSafeInteger(reply.generation) || reply.generation <= 0 || reply.generation > 0xffffffff) {
     owner.decodeGeneration = pair.decodeGeneration;
     remoteReleaseDecode(pair, owner);
-    const code = remoteWaveformRefusalCode(reply?.code);
+    const code = remoteWaveformRefusalCode(reply?.code) || remoteImageRefusalCode(reply?.code);
     remoteFailOwner(owner, pair, "The remote instance could not be staged." + (code ? " " + code + "." : ""));
     return;
   }
@@ -3046,6 +3056,11 @@ function remoteStageRender(pair, owner) {
   // is this spawn's first activating stage, where the flag is consumed.
   const trapArm = remoteTestTrapArm("ocelli-test-trap-render");
   if (trapArm !== undefined) message.testTrap = trapArm;
+  // The test-only adapter probe arm of AC14, stated only on the armed
+  // page. One shot: the render worker's counted wrapper makes one real
+  // adapter attempt, and the worker's counters read 1. An unarmed page
+  // never sends the field, so the normal route counts zero.
+  if (remoteTestTrapArm("ocelli-test-probe-adapter") === true) message.probeAdapter = true;
   let transfer = [];
   if (!pair.renderBound) {
     pair.renderBound = true;
@@ -3325,6 +3340,18 @@ function remoteWaveformRefusalCode(value) {
   const codes = ["record", "class", "groups", "interpretation", "channels", "count", "too-large", "truncated",
     "extra", "frequency", "skew", "bits-stored", "sign-bits", "calibration", "vr", "none"];
   return codes.some(code => value === "waveform-" + code) ? value : null;
+}
+
+// The image route's stage refusal vocabulary, the decode worker's closed
+// native set of `remote.rs` codes. The stage sentence names the code the
+// decode route refused, exactly as it names the waveform route's codes
+// (review pass 1, D1), so the browser case reads a `wrong-uid` refusal by
+// its own name and a malformed UID refused under another name cannot pass
+// for it. A foreign string is never forwarded.
+function remoteImageRefusalCode(value) {
+  const codes = ["wrong-uid", "not-part10", "unsupported-syntax", "too-large", "decode", "frame",
+    "voi-lut", "modality-lut", "attribute", "staged", "not-staged", "not-image"];
+  return codes.some((code) => value === code) ? value : null;
 }
 
 function remoteWaveformRefused(pair, reply) {
