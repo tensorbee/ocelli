@@ -340,7 +340,9 @@ fn s3_exact_branch_step_carries_the_direction_length() {
     let Ok(step) = volume.slab_step_mm(frame) else {
         unreachable!("the axial normal has a step");
     };
-    assert_eq!(step.to_bits(), (10.0_f64 * 1.0000005_f64).to_bits());
+    // 10 * 1.0000005 rounds to 10.000005000000002 in f64, pinned as a
+    // literal so the row does not rebuild the expected value the code's way.
+    assert_eq!(step.to_bits(), 10.000_005_000_000_002_f64.to_bits());
     // A parallel normal that is not bit-equal to the column takes the
     // general branch, whose real value is the same millimetres: d is
     // M^-1 n for the unit normal, so the step is 1 / length(M^-1 n̂) =
@@ -413,6 +415,25 @@ fn ac21_named_reach_refuses_past_an_end() {
     };
     assert_eq!(axis, 0);
     assert_eq!(index.to_bits(), 4.0_f64.to_bits());
+}
+
+#[test]
+fn a_flipped_display_column_with_no_extent_refuses_before_the_subtraction() {
+    // The column-axis twin of the row below, review pass 2 S1. With an
+    // identity direction the sagittal display column runs along k against
+    // the display direction, so its flip is on, and dims [4, 3, 0] leave
+    // the sagittal still axis i inside at index 2 with a display column
+    // axis of extent 0. `named_origin_index` refuses on axis 2, the k
+    // axis, before `height - 1` is evaluated.
+    let volume = grid_volume([4, 3, 0], [1.6, 0.8, 10.0], (10.0, 20.0, 30.0));
+    let error = VolumeError::PlaneOutOfRange {
+        axis: 2,
+        index: 0.0,
+    };
+    assert_eq!(
+        named_slab_frame(&volume, PlaneName::Sagittal, 2).err(),
+        Some(error)
+    );
 }
 
 #[test]
