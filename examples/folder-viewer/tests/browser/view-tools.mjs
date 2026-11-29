@@ -1484,6 +1484,49 @@ async function mprControls(page, url, folder) {
   const wheeled = await page.evaluate(() => ({
     rotation: viewports[0].rotation, index: viewports[0].viewIndex,
   }));
+  // F-283 review pass 1, D3. The preset's sagittal cell is cell 1, whose
+  // still index at entry is the centre of its own axis, the 48 column
+  // axis, so 24, past the 20 slice stack the cell left. The wheel's gate
+  // reads the plane there, never the stack image, so the rotate tool's
+  // wheel turns it and the scroll tool's wheel moves its still index.
+  const sagittal = { before: await page.evaluate(() => viewports[1].viewIndex) };
+  await clickCell(page, 1);
+  await page.locator("#tool-rotate-planar").click();
+  const sagittalCentre = await page.evaluate(() => {
+    const rect = viewports[1].dom.cell.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  await page.mouse.move(sagittalCentre.x, sagittalCentre.y);
+  await page.mouse.wheel(0, 120);
+  await page.waitForTimeout(150);
+  await page.mouse.wheel(0, 120);
+  await page.waitForTimeout(150);
+  sagittal.wheeled = await page.evaluate(() => ({
+    rotation: viewports[1].rotation, index: viewports[1].viewIndex,
+  }));
+  // The scroll tool's wheel moves the plane's still index along the
+  // plane's own axis and leaves the turn alone. The tool click moved the
+  // pointer to the toolbar, so the wheel's viewport is brought back under
+  // the pointer first, the way the AC1 row does.
+  await page.locator("#tool-scroll").click();
+  await page.mouse.move(sagittalCentre.x, sagittalCentre.y);
+  await page.mouse.wheel(0, 120);
+  await page.waitForTimeout(300);
+  sagittal.scrolled = await page.evaluate(() => ({
+    rotation: viewports[1].rotation, index: viewports[1].viewIndex,
+  }));
+  // F-283 review pass 1, S2. Cell 1 returns to its stack view beside the
+  // MPR cell, so the refusal half's fixture holds a real link source: an
+  // accepted toggle would send a request body, and the counters can go
+  // red under a deleted refusal. The outlined cell comes back to the MPR
+  // cell 0 before the refusals are driven.
+  await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("stack");
+  await page.waitForFunction(() => viewports[1].mprMode === null, null, { timeout: 15000 });
+  await page.waitForTimeout(600);
+  const stackSource = await page.evaluate(() => ({
+    mpr: viewports[1].mprMode, series: Boolean(viewports[1].seriesKey),
+  }));
+  await clickCell(page, 0);
   // The refusals. The request and worker counts are taken after the
   // rotate row settles, and each refused control must move neither.
   const requestsBefore = link.bodies.length;
@@ -1522,8 +1565,136 @@ async function mprControls(page, url, folder) {
     rotated: { ...rotated, b: matrix ? matrix[1] : null },
     indexBefore,
     wheeled,
+    sagittal,
+    stackSource,
     refusals: { requestsBefore, workersBefore, lensWords, lensState, afterLens, sliceWords, sliceState, afterSlice, gridWords, gridState, afterGrid },
   };
+}
+
+// F-283 review pass 1, D1 and D2, on the AC14 volume fixture. The wrap's
+// rotate is a display turn, so the pointer readout is taken back through
+// the same rotate step clientToImage uses before the grid mapping, and a
+// turn moves the drawn plane under a standing readout, which goes. The
+// orientation letters hide while the plane is turned, as the stack route's
+// corner letters do, and return at 0. Hand computation from the fixture's
+// spec: the axial plane is 48 columns by 32 rows over slice k = 10, the
+// centre of the 20 slice axis, whose modality value at grid column c is
+// 10 * c + 20 * 10, the stored value 10 * column + 20 * k behind the
+// rescale (PS3.3 C.7.6.2.1-1 and C.11.2). A CSS
+// rotate(90deg) is a clockwise turn, so the drawn picture's on-screen
+// top-left corner 3 px inside shows grid column 0, row 31, and at 180
+// degrees grid column 47, row 31: the readout names "C 1  R 32" and
+// "C 48  R 32", with the worker's probe values 200 and 670.
+async function mprTurnRows(page, url, folder) {
+  await openLocal(page, url, folder, 1, 1, [[0, 1]], 1);
+  await page.locator("#mpr-preset").click();
+  await page.waitForFunction(() => viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
+  await page.waitForTimeout(800);
+  await clickCell(page, 0);
+  await page.locator("#tool-rotate-planar").click();
+  // The cross and its readout show only while the cross toggle holds.
+  await page.locator("#toggle-cross").click();
+  const centre = await page.evaluate(() => {
+    const rect = viewports[0].dom.cell.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  // The readout stands over the unturned plane first, and one wheel burst
+  // clears it: the turn moved the drawn plane under the standing readout.
+  await page.mouse.move(centre.x, centre.y);
+  await page.waitForTimeout(200);
+  const standing = await page.evaluate(() => ({
+    hidden: document.getElementById("cross-h").hidden,
+    words: document.getElementById("cross-read").textContent,
+  }));
+  await page.mouse.wheel(0, 120);
+  await page.waitForTimeout(250);
+  const clearedOnTurn = await page.evaluate(() => document.getElementById("cross-h").hidden);
+  // Wheel to the target angle in single bursts of 10 degrees, scroll down
+  // adding 10, the AC14 step.
+  const wheelTo = async (target) => {
+    for (;;) {
+      const rotation = await page.evaluate(() => viewports[0].rotation);
+      if (rotation === target) return;
+      await page.mouse.wheel(0, 120);
+      await page.waitForTimeout(150);
+    }
+  };
+  await wheelTo(90);
+  // 3 px inside the drawn picture's top-left corner: the turned canvas's
+  // own bounding box is the drawn picture's box at 90 and at 180 degrees.
+  await page.mouse.move(await page.evaluate(() => {
+    const box = viewports[0].mprCanvas.getBoundingClientRect();
+    return box.left + 3;
+  }), await page.evaluate(() => {
+    const box = viewports[0].mprCanvas.getBoundingClientRect();
+    return box.top + 3;
+  }));
+  await page.waitForTimeout(250);
+  const read90 = await page.evaluate(() => document.getElementById("cross-read").textContent);
+  await page.waitForFunction(() => document.getElementById("cross-read").textContent.includes("200  ("), null, { timeout: 10000 })
+    .catch(async () => {
+      console.error("D1: the worker's probe value at the 90 degree corner did not arrive:", await page.evaluate(() => document.getElementById("cross-read").textContent));
+    });
+  const value90 = await page.evaluate(() => document.getElementById("cross-read").textContent);
+  const edges = () => page.evaluate(() => ["left", "right", "top", "bottom"].map((side) => ({
+    side, hidden: viewports[0].dom.edges[side].hidden, words: viewports[0].dom.edges[side].textContent,
+  })));
+  const edges90 = await edges();
+  await wheelTo(180);
+  await page.mouse.move(await page.evaluate(() => {
+    const box = viewports[0].mprCanvas.getBoundingClientRect();
+    return box.left + 3;
+  }), await page.evaluate(() => {
+    const box = viewports[0].mprCanvas.getBoundingClientRect();
+    return box.top + 3;
+  }));
+  await page.waitForTimeout(250);
+  const read180 = await page.evaluate(() => document.getElementById("cross-read").textContent);
+  await page.waitForFunction(() => document.getElementById("cross-read").textContent.includes("670  ("), null, { timeout: 10000 })
+    .catch(async () => {
+      console.error("D1: the worker's probe value at the 180 degree corner did not arrive:", await page.evaluate(() => document.getElementById("cross-read").textContent));
+    });
+  const value180 = await page.evaluate(() => document.getElementById("cross-read").textContent);
+  const edges180 = await edges();
+  const letters = await page.evaluate(() => (viewports[0].mprFacts && Array.isArray(viewports[0].mprFacts.letters)) ? viewports[0].mprFacts.letters : null);
+  // Eighteen bursts back round to 0 degrees: the letters return and the
+  // wrap carries no transform.
+  await wheelTo(0);
+  await page.waitForTimeout(250);
+  const edges0 = await edges();
+  const wrap0 = await page.evaluate(() => viewports[0].dom.mprWrap.style.transform);
+  return { standing, clearedOnTurn, read90, value90, edges90, read180, value180, edges180, letters, edges0, wrap0 };
+}
+
+// F-283 review pass 1, S1. A stack rotation does not carry into the MPR
+// plane: entering an MPR mode starts the plane unturned, the way the
+// flips already stay with the stack view, and leaving it restores the
+// stack view's own rotation.
+async function mprTurnCarry(page, url, folder) {
+  await openLocal(page, url, folder, 1, 1, [[0, 1]], 1);
+  await clickCell(page, 0);
+  await page.locator("#rotate").click();
+  await page.waitForTimeout(300);
+  const stack = await page.evaluate(() => ({
+    rotation: viewports[0].rotation,
+    stage: viewports[0].dom.stage.style.transform,
+  }));
+  await page.locator("#mpr-preset").click();
+  await page.waitForFunction(() => viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
+  await page.waitForTimeout(800);
+  const entered = await page.evaluate(() => ({
+    rotation: viewports[0].rotation,
+    wrap: viewports[0].dom.mprWrap.style.transform,
+    mode: viewports[0].mprMode,
+  }));
+  await page.locator('.cell[data-cell="0"] .mpr-select').selectOption("stack");
+  await page.waitForFunction(() => viewports[0].mprMode === null, null, { timeout: 15000 });
+  await page.waitForTimeout(600);
+  const left = await page.evaluate(() => ({
+    rotation: viewports[0].rotation,
+    stage: viewports[0].dom.stage.style.transform,
+  }));
+  return { stack, entered, left };
 }
 
 function problems(rows) {
@@ -1952,7 +2123,7 @@ function problems(rows) {
   if (refusals.lensState.armed || refusals.lensState.pressed === "true") {
     found.push(`AC14: the lens refusal left the arming held (armed ${refusals.lensState.armed}, pressed ${refusals.lensState.pressed})`);
   }
-  if (refusals.sliceWords !== "Slice intersection is not available in an MPR mode, because the volume worker draws its plane.") {
+  if (refusals.sliceWords !== "Slice intersection is not available in an MPR mode, because the volume worker draws the cell's plane.") {
     found.push(`AC14: the slice intersection refusal reads "${refusals.sliceWords}", not the named sentence`);
   }
   if (refusals.sliceState.held || refusals.sliceState.pressed === "true") {
@@ -1971,6 +2142,78 @@ function problems(rows) {
     if (after.workers !== refusals.workersBefore) {
       found.push(`AC14: ${name}'s refusal moved the volume worker's out count from ${refusals.workersBefore} to ${after.workers}, not silent`);
     }
+  }
+  // F-283 review pass 1, S2. The refusal fixture holds a stack cell beside
+  // the MPR cell, so an accepted toggle would send a request body and the
+  // count assertions above can go red under a deleted refusal.
+  if (mpr.stackSource.mpr !== null || !mpr.stackSource.series) {
+    found.push(`AC14: the refusal fixture's second cell did not return to a stack series beside the MPR cell (mpr ${JSON.stringify(mpr.stackSource.mpr)}, series ${mpr.stackSource.series})`);
+  }
+  // F-283 review pass 1, D3. The wheel's gate reads the volume plane on an
+  // MPR cell, never the stack image the cell left, whose index the named
+  // plane's still index can sit past.
+  if (mpr.sagittal.before !== 24) {
+    found.push(`D3: the preset's sagittal cell started at still index ${mpr.sagittal.before}, not 24, the centre of its own 48 column axis over the 20 slice fixture`);
+  }
+  if (mpr.sagittal.wheeled.rotation !== 20) {
+    found.push(`D3: two wheel bursts with the rotate tool on the sagittal cell left rotation ${mpr.sagittal.wheeled.rotation}, not 20 with 10 degrees a burst`);
+  }
+  if (mpr.sagittal.wheeled.index !== 24) {
+    found.push(`D3: the rotate tool's wheel moved the sagittal cell's still index from ${mpr.sagittal.before} to ${mpr.sagittal.wheeled.index}, not none while it turns the plane`);
+  }
+  if (mpr.sagittal.scrolled.index !== 25) {
+    found.push(`D3: one scroll-tool wheel burst on the sagittal cell left the still index ${mpr.sagittal.scrolled.index}, not 25, the plane's own axis moved`);
+  }
+  if (mpr.sagittal.scrolled.rotation !== 20) {
+    found.push(`D3: the scroll tool's wheel turned the sagittal plane from 20 to ${mpr.sagittal.scrolled.rotation}, not the turn kept`);
+  }
+  // F-283 review pass 1, D1. The turned plane's pointer readout names the
+  // drawn pixel, through the same rotate step clientToImage inverts, and a
+  // turn clears a standing readout.
+  const turn = rows.mprTurnRows;
+  if (turn.standing.hidden) {
+    found.push("D1: the readout did not stand over the unturned plane before the turn");
+  }
+  if (!turn.clearedOnTurn) {
+    found.push("D1: a wheel turn did not clear the standing readout over the MPR cell");
+  }
+  if (!turn.read90.startsWith("C 1  R 32")) {
+    found.push(`D1: the readout 3 px inside the drawn picture's top-left corner at 90 degrees reads "${turn.read90}", not "C 1  R 32", the hand computation from the clockwise turn and the 48 by 32 grid`);
+  }
+  if (!turn.value90.includes("200  (")) {
+    found.push(`D1: the probe at the 90 degree corner reads "${turn.value90}", not the fixture's 10 * 0 + 20 * 10 = 200 with its patient point, PS3.3 C.7.6.2.1-1 and C.11.2`);
+  }
+  if (!turn.read180.startsWith("C 48  R 32")) {
+    found.push(`D1: the readout 3 px inside the drawn picture's top-left corner at 180 degrees reads "${turn.read180}", not "C 48  R 32", the hand computation from the half turn and the 48 by 32 grid`);
+  }
+  if (!turn.value180.includes("670  (")) {
+    found.push(`D1: the probe at the 180 degree corner reads "${turn.value180}", not the fixture's 10 * 47 + 20 * 10 = 670 with its patient point, PS3.3 C.7.6.2.1-1 and C.11.2`);
+  }
+  if (turn.wrap0 !== "none") {
+    found.push(`D1: the wrap transform after the return to 0 degrees reads "${turn.wrap0}", not "none"`);
+  }
+  // F-283 review pass 1, D2. The letters hide while the plane is turned
+  // and return at 0, the stack route's own rule for a turned picture.
+  if (turn.edges90.some((edge) => !edge.hidden) || turn.edges180.some((edge) => !edge.hidden)) {
+    found.push(`D2: the orientation letters stay drawn on the turned MPR plane (at 90 ${JSON.stringify(turn.edges90)}, at 180 ${JSON.stringify(turn.edges180)}), not hidden as the stack route hides its corner letters`);
+  }
+  if (turn.edges0.some((edge) => edge.hidden || edge.words === "")) {
+    found.push(`D2: the orientation letters did not return at 0 degrees: ${JSON.stringify(turn.edges0)}`);
+  }
+  if (JSON.stringify(turn.edges0.map((edge) => edge.words)) !== JSON.stringify(turn.letters)) {
+    found.push(`D2: the letters at 0 degrees read ${JSON.stringify(turn.edges0.map((edge) => edge.words))}, not the facts reply's own ${JSON.stringify(turn.letters)}`);
+  }
+  // F-283 review pass 1, S1. Entering an MPR mode starts the plane
+  // unturned and leaving it restores the stack view's own rotation.
+  const carry = rows.mprTurnCarry;
+  if (carry.stack.rotation !== 90 || carry.stack.stage !== "rotate(90deg) scale(1, 1)") {
+    found.push(`S1: the stack cell's Rotate 90 left rotation ${carry.stack.rotation} with stage "${carry.stack.stage}", not the turned stack view`);
+  }
+  if (carry.entered.rotation !== 0 || carry.entered.wrap !== "none") {
+    found.push(`S1: entering the MPR mode kept the stack's turn (rotation ${carry.entered.rotation}, wrap "${carry.entered.wrap}"), not an unturned plane`);
+  }
+  if (carry.left.rotation !== 90 || carry.left.stage !== "rotate(90deg) scale(1, 1)") {
+    found.push(`S1: leaving the MPR mode did not restore the stack's own rotation (rotation ${carry.left.rotation}, stage "${carry.left.stage}")`);
   }
   // F-283 slice B, AC16.
   const tile = rows.lensTileHide;
@@ -2087,8 +2330,12 @@ async function main() {
     const volumeFolder = mkdtempSync(join(tmpdir(), "ocelli-f283-volume-"));
     writeVolumeFolder(volumeFolder);
     rows.mprControls = await run((page) => mprControls(page, localServer.url, volumeFolder));
+    console.log(`AC14: rotate ${rows.mprControls.rotated.rotation} stage ${rows.mprControls.rotated.stage}, wheel ${rows.mprControls.wheeled.rotation}, sagittal wheel ${rows.mprControls.sagittal.wheeled.rotation} scroll ${rows.mprControls.sagittal.scrolled.index}, lens "${rows.mprControls.refusals.lensWords}", slice "${rows.mprControls.refusals.sliceWords}", grid "${rows.mprControls.refusals.gridWords}"`);
+    rows.mprTurnRows = await run((page) => mprTurnRows(page, localServer.url, volumeFolder));
+    console.log(`D1 and D2: standing hidden ${rows.mprTurnRows.standing.hidden}, cleared on turn ${rows.mprTurnRows.clearedOnTurn}, at 90 "${rows.mprTurnRows.read90}" probe ${rows.mprTurnRows.value90}, at 180 "${rows.mprTurnRows.read180}" probe ${rows.mprTurnRows.value180}, letters at 0 ${JSON.stringify(rows.mprTurnRows.edges0.map((edge) => edge.words))} against facts ${JSON.stringify(rows.mprTurnRows.letters)}`);
+    rows.mprTurnCarry = await run((page) => mprTurnCarry(page, localServer.url, volumeFolder));
     rmSync(volumeFolder, { recursive: true, force: true });
-    console.log(`AC14: rotate ${rows.mprControls.rotated.rotation} stage ${rows.mprControls.rotated.stage}, wheel ${rows.mprControls.wheeled.rotation}, lens "${rows.mprControls.refusals.lensWords}", slice "${rows.mprControls.refusals.sliceWords}", grid "${rows.mprControls.refusals.gridWords}"`);
+    console.log(`S1: stack ${rows.mprTurnCarry.stack.rotation} "${rows.mprTurnCarry.stack.stage}", entered rotation ${rows.mprTurnCarry.entered.rotation} wrap "${rows.mprTurnCarry.entered.wrap}", left rotation ${rows.mprTurnCarry.left.rotation} "${rows.mprTurnCarry.left.stage}"`);
     rows.mprSourceAndClear = await run((page) => mprSourceAndClear(page, localServer.url, folder));
     console.log(`AC15: MPR cell 1 residency ${rows.mprSourceAndClear.mprState.residency}, cell 0 after the exclusion cut ${rows.mprSourceAndClear.excluded.cut} grid ${rows.mprSourceAndClear.excluded.grid}, note ${rows.mprSourceAndClear.excluded.note && !rows.mprSourceAndClear.excluded.note.hidden ? rows.mprSourceAndClear.excluded.note.words : "(hidden)"}, clearing "${rows.mprSourceAndClear.cleared.sentence}", state ${JSON.stringify(rows.mprSourceAndClear.cleared.state)}`);
     rows.excludedMpr = await run((page) => excludedOnlySource(page, localServer.url, folder, "mpr"));
@@ -2142,13 +2389,19 @@ async function main() {
     // mprSourceAndClear row above drives a toggled stack cell beside a real
     // MPR cell and then through its own mode entry, with the exclusion
     // named in the toggled viewport and the clearing sentence on the
-    // status line.
-    console.log(`AC15: the exclusion and the clearing hold on real F-203 MPR cells, the cut from the MPR cell gone with the reason named in the toggled viewport, both toggles cleared by the named sentence and no line drawn in either MPR cell`);
+    // status line. S3, review pass 1: each sentence claims a pass, so it
+    // prints only when its own rows held, never beside a red row.
+    const acFindings = problems(rows);
+    if (!acFindings.some((line) => line.startsWith("AC15:"))) {
+      console.log(`AC15: the exclusion and the clearing hold on real F-203 MPR cells, the cut from the MPR cell gone with the reason named in the toggled viewport, both toggles cleared by the named sentence and no line drawn in either MPR cell`);
+    }
     // AC14 is a live row now: F-203's MPR mode is on this branch, and the
     // mprControls row above drives the planar rotate, the lens and the two
     // link toggles on a real MPR cell, with the AC1 hand computation and
     // the page's own refusal sentences.
-    console.log(`AC14: the view controls hold on an F-203 MPR cell, rotate ${rows.mprControls.rotated.rotation} through the stage transform, the lens and the two toggles refusing by name with no request and no worker message sent`);
+    if (!acFindings.some((line) => line.startsWith("AC14:"))) {
+      console.log(`AC14: the view controls hold on an F-203 MPR cell, rotate ${rows.mprControls.rotated.rotation} through the stage transform, the lens and the two toggles refusing by name with no request and no worker message sent`);
+    }
   } finally {
     await browser.close();
     await stopByPid(localServer.pid);

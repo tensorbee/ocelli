@@ -260,6 +260,7 @@ describe("F203 slice D page halves", () => {
       mprFacts: { letters: ["A", "P", "H", "F"] } as { letters: string[] } | null,
       shownFacts: { left: "R", right: "L", top: "A", bottom: "P" },
       tileMode: false,
+      rotation: 0,
       dom: { edges: { left: edge(), right: edge(), top: edge(), bottom: edge() } },
     };
     p.call("paintEdges", vp);
@@ -271,6 +272,16 @@ describe("F203 slice D page halves", () => {
     vp.mprFacts = null;
     p.call("paintEdges", vp);
     expect(vp.dom.edges.left.hidden).toBe(true);
+    // D2, review pass 1: a turned plane's edge nodes do not turn with the
+    // picture, so the letters hide for any non-zero turn, the stack
+    // branch's own rule, and return at 0.
+    vp.mprFacts = { letters: ["A", "P", "H", "F"] };
+    vp.rotation = 180;
+    p.call("paintEdges", vp);
+    expect(vp.dom.edges.left.hidden).toBe(true);
+    vp.rotation = 0;
+    p.call("paintEdges", vp);
+    expect(vp.dom.edges.left).toMatchObject({ hidden: false, textContent: "A" });
   });
 
   it("hides an MPR cell's scale bar, the acquired frame's calibration", () => {

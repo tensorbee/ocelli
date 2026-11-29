@@ -2154,6 +2154,10 @@ function blankViewport(cell) {
     mprGeneration: 0, mprResidency: 0, mprFacts: null,
     mprWindow: null, mprEntryWindow: null, mprExtents: null,
     mprStackIndex: 0, mprPendingStart: false,
+    // S1, review pass 1: the stack view's own rotation, saved at the entry
+    // so the plane starts unturned and the stack view comes back as the
+    // reader left it.
+    mprStackRotation: null,
     mprCanvas: null, mprSpawn: -1, mprTransferred: false, mprSeriesKey: "",
     mprSentWidth: 0, mprSentHeight: 0, mprSentDpr: 0,
     mprPlaneDirty: false, mprWindowDirty: false, mprResizeDirty: false,
@@ -8659,7 +8663,10 @@ function paintEdges(vp) {
   if (mprCell(vp)) {
     const edges = vp.dom.edges;
     const letters = vp.mprFacts && Array.isArray(vp.mprFacts.letters) ? vp.mprFacts.letters : null;
-    const hide = !showLetters || !letters || vp.tileMode;
+    // D2, review pass 1: a turned plane's edge nodes do not turn with the
+    // picture, so the letters hide for any non-zero turn, the stack
+    // branch's own rule for a turned picture.
+    const hide = !showLetters || !letters || vp.tileMode || vp.rotation % 360 !== 0;
     assignEdge(edges.left, hide, letters ? letters[0] : "");
     assignEdge(edges.right, hide, letters ? letters[1] : "");
     assignEdge(edges.top, hide, letters ? letters[2] : "");
@@ -9600,7 +9607,11 @@ function onWheel(event) {
     return;
   }
   if (!noteInput.hidden || !modal.hidden) return;
-  if (!currentImage(vp)) return;
+  // D3, review pass 1: an MPR cell's wheel gates on the plane the worker
+  // drew, never on the stack image the cell left, because a named plane's
+  // still index runs over its own axis and can sit past the stack's image
+  // count, which left the rotate and the scroll wheel dead on those cells.
+  if (mprCell(vp) ? !vp.mprFacts : !currentImage(vp)) return;
   if (draft || move) return;
   event.preventDefault();
   const dy = pixelDelta(event);
@@ -10652,8 +10663,20 @@ function paintValue() {
 function requestValue(vp, point, column, row) {
   // An MPR cell's value and patient position come from the volume worker's
   // probe, batched one request per animation frame, never from the
-  // acquired slice at the plane's pixel position.
-  if (mprCell(vp)) { volumeRequestProbe(vp, column, row); return; }
+  // acquired slice at the plane's pixel position. D1, review pass 1: the
+  // readout's own record names its cell and pixel the way the stack
+  // branch's does, so the probe reply prints under the pointer and a
+  // geometry change clears the readout through leavePointerFor.
+  if (mprCell(vp)) {
+    if (valueState.cell !== vp.cell) {
+      resetValue();
+      valueState.cell = vp.cell;
+    }
+    valueState.column = column;
+    valueState.row = row;
+    volumeRequestProbe(vp, column, row);
+    return;
+  }
   if (vp.signalDisplayed) return;
   const image = displayedImage(vp);
   if (!image || !drawable(image.info)) return;
@@ -14494,7 +14517,7 @@ function setSliceInter(on) {
   if (!vp) return;
   if (remoteOwns(vp)) { remoteState("Slice intersection is not available on the remote frame."); return; }
   if (vp.signalDisplayed) { status.textContent = "Not available on a waveform."; return; }
-  if (mprCell(vp)) { status.textContent = "Slice intersection is not available in an MPR mode, because the volume worker draws its plane."; return; }
+  if (mprCell(vp)) { status.textContent = "Slice intersection is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   vp.sliceInter = Boolean(on);
   if (vp.sliceInter) {
     scheduleLink();
@@ -15615,6 +15638,11 @@ function volumeEnterCell(vp, mode) {
   }
   vp.mprMode = mode;
   vp.mprStackIndex = vp.viewIndex;
+  // S1, review pass 1: the plane starts unturned, the way the flips stay
+  // with the stack view, and the stack's own rotation comes back on the
+  // return, so no stack turn reaches the plane unchosen.
+  vp.mprStackRotation = vp.rotation;
+  vp.rotation = 0;
   vp.mprPendingStart = true;
   // D9's ruling: the worker's applied window rules the plane at entry, so
   // the stack view's reader override does not follow the cell into an MPR
@@ -15675,6 +15703,9 @@ function volumeLeaveCell(vp) {
     const series = seriesOf(vp);
     if (series) positions.set(series.key, vp.viewIndex);
   }
+  // S1, review pass 1: the stack view's own rotation comes back with it.
+  if (Number.isInteger(vp.mprStackRotation)) vp.rotation = vp.mprStackRotation;
+  vp.mprStackRotation = null;
   if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
   syncStage(vp);
   // D3: the stack view's letters, corners and scale come back with it.
@@ -15953,7 +15984,13 @@ function volumeLayout(vp) {
   const wrap = vp.dom.mprWrap;
   if (wrap) {
     const turn = vp.rotation % 360 !== 0 ? "rotate(" + vp.rotation + "deg)" : "none";
-    if (wrap.style.transform !== turn) wrap.style.transform = turn;
+    if (wrap.style.transform !== turn) {
+      wrap.style.transform = turn;
+      // D1, review pass 1: a turn moves the drawn plane under a standing
+      // readout, so the readout goes, the way the stack layout's stamp
+      // clears it when the rotation changes.
+      leavePointerFor(vp);
+    }
     if (wrap.style.transformOrigin !== "center center") wrap.style.transformOrigin = "center center";
   }
   const dpr = window.devicePixelRatio || 1;
@@ -16104,12 +16141,30 @@ function volumeProbeWords(reply) {
 
 // The pointer's position on the plane's grid, through the mapping the
 // test owns, shaped like the stack route's own point so the cross and the
-// readout block read it unchanged.
+// readout block read it unchanged. D1, review pass 1: the wrap's rotate is
+// a display turn, so the pointer is taken back through the same rotate
+// step clientToImage uses, then mapped through the canvas's unturned box,
+// whose offset pair inside the wrap no transform moves.
 function volumePoint(vp, event) {
   const canvas = vp.mprCanvas;
-  if (!canvas) return null;
-  const pixel = volumeProbePixel(vp.mprFacts, canvas.getBoundingClientRect(), event.clientX, event.clientY);
-  if (!pixel || !vp.mprFacts) return null;
+  if (!canvas || !vp.mprFacts) return null;
+  const cellBox = vp.dom.cell.getBoundingClientRect();
+  if (!cellBox.width || !cellBox.height || !canvas.offsetWidth || !canvas.offsetHeight) return null;
+  const rad = -vp.rotation * Math.PI / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const x = event.clientX - (cellBox.left + cellBox.width / 2);
+  const y = event.clientY - (cellBox.top + cellBox.height / 2);
+  const unturned = {
+    left: cellBox.left + canvas.offsetLeft,
+    top: cellBox.top + canvas.offsetTop,
+    width: canvas.offsetWidth,
+    height: canvas.offsetHeight,
+  };
+  const pixel = volumeProbePixel(vp.mprFacts, unturned,
+    cellBox.left + cellBox.width / 2 + x * cos - y * sin,
+    cellBox.top + cellBox.height / 2 + x * sin + y * cos);
+  if (!pixel) return null;
   return { x: pixel.column + 0.5, y: pixel.row + 0.5, width: vp.mprFacts.width, height: vp.mprFacts.height };
 }
 

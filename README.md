@@ -487,10 +487,12 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    canvas: Scroll, the scrubber, the arrow keys and the wheel move the
    plane's still position, the W/L tool windows the plane, Invert inverts it,
    and the pointer readout names the value and patient position under the
-    pointer from the worker's probe. The Rotate planar tool turns the drawn
-    plane in display, through the cell's transform and without a re-reslice,
-    and while it is chosen the wheel turns the plane 10 degrees a step
-    instead of moving it. A window preset from the list applies to
+   pointer from the worker's probe. The Rotate planar tool turns the drawn
+   plane in display, through the cell's transform and without a re-reslice,
+   and while it is chosen the wheel turns the plane 10 degrees a step
+   instead of moving it. Entering an MPR mode starts the plane unturned,
+   whatever rotation the stack view held, and Stack returns the cell to its
+   acquired-frame view with the stack view's own rotation. A window preset from the list applies to
    the plane, the list's file window rows refuse because a plane has no file
    window, and the cell's orientation letters and its corner window line are
    the plane's own, from the worker's facts reply. The other per-frame tools refuse by
