@@ -1123,7 +1123,10 @@ struct SlotState {
     orthographic: bool,
     /// The identity of the plane the stored texture holds, what
     /// `show_ortho` uploaded beside the texture, D2's lead ruling after
-    /// slice D review pass 9. A stack upload clears it, a stack texture is
+    /// slice D review pass 9. It clears wherever the upload does,
+    /// registration, `rebind_stored` and `install_recovered` among them,
+    /// D2's pass 10 ruling, so the accessor never names a plane the
+    /// texture does not hold. A stack upload clears it, a stack texture is
     /// no plane, and a refused upload leaves the previous identity
     /// standing, because this is written after the texture write.
     held_plane: Option<PlaneStamp>,
@@ -2262,8 +2265,10 @@ impl RenderGraph {
             state.stored = Some(upload);
             state.stored_format = Some(format);
             // The texture was created here and nothing is copied yet, so
-            // the row holds no upload, S4's ruling.
+            // the row holds no upload, S4's ruling, and no plane: the
+            // identity clears with the upload, D2's pass 10 ruling.
             state.stored_uploaded = false;
+            state.held_plane = None;
             if matches!(route, StoredRoute::Tabled { .. }) {
                 state.table_format = Some(format);
             }
@@ -2722,8 +2727,11 @@ impl RenderGraph {
             state.dirty = Dirty::full();
             // The texture was recreated zero-initialised, so the row holds
             // no upload again, S4's ruling: the caller uploads before the
-            // tick schedules the row.
+            // tick schedules the row. The plane identity clears with the
+            // upload, D2's pass 10 ruling: the accessor never names a
+            // plane the zeroed texture does not hold.
             state.stored_uploaded = false;
+            state.held_plane = None;
         }
         let slot = self
             .create_gpu_slot(
@@ -4360,8 +4368,11 @@ impl RenderGraph {
     /// `show_ortho` stored beside it, D2's lead ruling after slice D review
     /// pass 9. The draw report reads this back after the tick, so the report
     /// names what the graph holds and never the request. `None` before the
-    /// first ortho upload, after a stack upload replaced the plane, and when
-    /// the upload's caller could not name the plane.
+    /// first ortho upload, after a stack upload replaced the plane, and
+    /// wherever the stored texture was created or recreated zero-initialised
+    /// or dropped, registration, `rebind_stored` and `install_recovered`
+    /// among them, D2's pass 10 ruling, and when the upload's caller could
+    /// not name the plane.
     pub fn held_plane(&self, id: ViewportId) -> Option<PlaneStamp> {
         self.registry
             .states
@@ -4832,8 +4843,11 @@ impl RenderGraph {
             state.surface_bound = false;
             // The stored textures were dropped with the dead device too, so
             // a stored row holds no upload until its rebind and the caller's
-            // next upload, S4's ruling.
+            // next upload, S4's ruling. The plane identity clears with them,
+            // D2's pass 10 ruling: the accessor never names a plane a
+            // dropped texture did not keep.
             state.stored_uploaded = false;
+            state.held_plane = None;
         }
     }
 

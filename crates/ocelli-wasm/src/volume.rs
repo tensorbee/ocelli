@@ -675,22 +675,22 @@ fn take_graph_drawn(draw: u64) -> Option<PlaneStamp> {
     })
 }
 
-/// The stamp one drawn frame reports, S1's lead ruling after slice D
-/// review pass 8: every drawn frame lands a presented event, so the page's
+/// The inputs of one drawn frame's push decision, S1's lead ruling after
+/// slice D review pass 10: the caller passes what the draw produced, never
+/// a report it could filter, so the push decision is `report_drawn`'s alone
+/// and gating the caller's single call on the event's presence has nothing
+/// to read. Every drawn frame lands a presented event, so the page's
 /// readout re-ask runs on each draw and a draw path that forgets its
-/// record is reported, not silent. A tier C slot's present names the plane
-/// the request drew, a GPU tick's answering record names the plane the
-/// graph presented, and a GPU draw whose record does not answer reports
-/// itself as unmatched, the `None` whose event reads [`NO_PLANE_MODE`].
-fn drawn_report(
-    cpu_slot: bool,
-    taken: Option<PlaneStamp>,
-    request: PlaneStamp,
-) -> Option<PlaneStamp> {
-    match (cpu_slot, taken) {
-        (true, _) => Some(request),
-        (false, answered) => answered,
-    }
+/// record is reported, not silent.
+enum DrawnFrame {
+    /// A tier C slot's own present. The event names the request the slot
+    /// drew, the frame's own stamp.
+    Slot(PlaneStamp),
+    /// A GPU tick, the plane draw's or a redraw's. The event names the
+    /// record the tick answered, the graph's own held identity read inside
+    /// the tick's closure, D1's pass 10 ruling, and a record that does not
+    /// answer reports the frame as unmatched, the [`NO_PLANE_MODE`] event.
+    Gpu(Option<PlaneStamp>),
 }
 
 /// One cell's window: the numeric centre, width, invert flag and VOI LUT
@@ -705,14 +705,21 @@ struct CellWindow {
 
 /// One cell's held plane: the geometry the probe's patient point and the
 /// facts' edge letters read, the image the tier C re-present draws without
-/// a re-reslice, and the background choice the worker made,
+/// a re-reslice, the background choice the worker made,
 /// [`Background::Refuse`] for a named plane and [`Background::Mask`] for
-/// an oblique. The presence mask itself is the image's own absent samples,
-/// which `present_cpu_plane` and the plane shader apply after the LUT.
+/// an oblique, and the plane stamp naming that image, D1's lead ruling
+/// after slice D review pass 10: the stamp lives in `CellPlane` beside the
+/// image it names, so a re-show draws and reports the same plane and the
+/// graph's held identity never labels an image it does not hold. The
+/// presence mask itself is the image's own absent samples, which
+/// `present_cpu_plane` and the plane shader apply after the LUT.
 struct CellPlane {
     geometry: ObliquePlane,
     image: OrthoImage,
     background: Background,
+    /// The page fields of the request the image answers, the identity
+    /// `show_ortho` stores beside the texture it uploads.
+    stamp: PlaneStamp,
 }
 
 /// The tier C draw slot of one cell: the pre-sized raster, the output
@@ -767,10 +774,12 @@ pub(crate) struct ReshowEntry {
     /// The named plane an oblique entry rotates over.
     pub(crate) base: PlaneName,
     pub(crate) generation: u32,
-    /// The page fields of the plane the cell's canvas last presented, what
-    /// the re-show's presented event names, D2's lead ruling after slice D
-    /// review pass 7. `None` when the worker cannot name it.
-    pub(crate) stamp: Option<PlaneStamp>,
+    /// The page fields of the plane the entry's request draws, the stamp
+    /// beside the cell's held image, D1's lead ruling after slice D review
+    /// pass 10: the re-show draws and reports the same plane, so the graph's
+    /// held identity never labels the image the re-show uploads with the
+    /// last plane that presented.
+    pub(crate) stamp: PlaneStamp,
 }
 
 /// What the recovery driver draws for one entry, the re-resliced plane
@@ -790,9 +799,10 @@ pub(crate) struct ReshowDraw {
     pub(crate) css_width: f64,
     pub(crate) css_height: f64,
     pub(crate) dpr: f64,
-    /// The page fields of the plane the re-show presents, what its
-    /// presented event names, D2's lead ruling after slice D review pass 7.
-    pub(crate) stamp: Option<PlaneStamp>,
+    /// The page fields of the plane the re-show presents, the stamp beside
+    /// the held image it uploads, what its presented event names, D1's lead
+    /// ruling after slice D review pass 10.
+    pub(crate) stamp: PlaneStamp,
 }
 
 /// The recovery decision over the device state, AC22.
@@ -971,10 +981,11 @@ struct Cell {
     /// change re-presents without a re-reslice.
     held: Option<CellPlane>,
     /// The page fields of the plane the cell's canvas last presented, what
-    /// the presented event names and a resize's redraw reports, D2's lead
-    /// ruling after slice D review pass 7. `None` until a draw landed: the
-    /// draw's own tick records what the graph holds, D2's pass 9 ruling, so
-    /// a skipped `show_ortho` leaves the previous plane's stamp standing.
+    /// the presented event names. `None` until a draw landed: every drawn
+    /// frame's own report records it through the one push decision, the
+    /// tier C slot's request stamp or the graph's own held identity, D1's
+    /// lead ruling after slice D review pass 10, so a skipped `show_ortho`
+    /// leaves the previous plane's stamp standing.
     drawn: Option<PlaneStamp>,
     /// The last plane's facts, the reply the page's aspect path consumes.
     facts: Option<PlaneFacts>,
@@ -1846,8 +1857,9 @@ impl VolumeWorker {
     }
 
     /// The page fields of the plane the cell's canvas last presented, what
-    /// a resize's redraw or a window change's re-present reports, D2's lead
-    /// ruling after slice D review pass 7. `None` before any plane drew.
+    /// a tier C re-present or a tier C resize blit reports. The GPU ticks
+    /// read the graph's `held_plane` instead, D1's lead ruling after slice
+    /// D review pass 10. `None` before any plane drew.
     pub(crate) fn cell_drawn(&self, viewport: u32) -> Option<PlaneStamp> {
         let index = usize::try_from(viewport).ok()?;
         self.cells
@@ -2114,10 +2126,16 @@ impl VolumeWorker {
             .and_then(Option::as_ref)
             .and_then(|cell| cell.window);
         let facts = plane_facts(id, viewport, &geometry, &image, applied_window.as_ref());
+        // The stamp is the request's own page fields and rides as the
+        // identity `show_ortho` stores beside the texture, D1's pass 10
+        // ruling: it lives in `CellPlane` beside the image it names, so a
+        // re-show draws and reports the same plane.
+        let stamp = PlaneStamp::new(mode, index, horizontal, vertical);
         let cell_plane = CellPlane {
             geometry,
             image,
             background,
+            stamp,
         };
         let residency = self
             .residencies
@@ -2144,13 +2162,10 @@ impl VolumeWorker {
             }
         };
         // D2's lead ruling after slice D review pass 7, pass 9's own: the
-        // draw tick reports the plane the graph holds. The stamp is the
-        // request's own page fields and rides as the identity `show_ortho`
-        // stores beside the texture, and the nonce marks this draw attempt,
-        // so the record answers only the draw whose tick ran.
+        // draw tick reports the plane the graph holds. The nonce marks this
+        // draw attempt, so the record answers only the draw whose tick ran.
         self.draw_nonce = self.draw_nonce.wrapping_add(1);
         let draw = self.draw_nonce;
-        let stamp = PlaneStamp::new(mode, index, horizontal, vertical);
         let outcome = {
             let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
                 return Err((VolumeRefusal::NoCell, id));
@@ -2236,15 +2251,16 @@ impl VolumeWorker {
                 // back through `held_plane`, so a skipped `show_ortho`
                 // reports the plane the graph still holds, never the
                 // request, and the row waiting for the committed angle's
-                // report never sees it. The push decision is one method's,
-                // S1's pass 9 ruling, and it pushes on every drawn frame.
+                // report never sees it. The caller passes the decision's
+                // inputs, never a report it could filter, S1's pass 10
+                // ruling, and the push is `report_drawn`'s alone.
                 if drew {
-                    let report = if cell.cpu.is_some() {
-                        drawn_report(true, None, stamp)
+                    let frame = if cell.cpu.is_some() {
+                        DrawnFrame::Slot(stamp)
                     } else {
-                        drawn_report(false, take_graph_drawn(draw), stamp)
+                        DrawnFrame::Gpu(take_graph_drawn(draw))
                     };
-                    self.report_drawn(viewport, id, cell_index, report);
+                    self.report_drawn(viewport, id, Some(cell_index), frame);
                 }
                 Ok(())
             }
@@ -2360,16 +2376,16 @@ impl VolumeWorker {
         } else {
             #[cfg(target_arch = "wasm32")]
             match glue::set_window(viewport, &modality, photometric, &window) {
-                Ok(drew) => {
+                Ok((drew, report)) => {
                     // The uniform updated and the tick ran. The presented
                     // event follows a tick that drew this viewport's frame,
-                    // S1's ruling, and the cell's window already names what
-                    // it drew with. The event names the plane the cell's
-                    // canvas last presented, the tick's own redraw of it,
-                    // D2's lead ruling after slice D review pass 7.
+                    // S1's ruling, and the event names the plane the graph
+                    // holds, the identity its own tick read inside the
+                    // closure, D1's lead ruling after slice D review pass
+                    // 10, routed through the one push decision every drawn
+                    // frame shares, S1's pass 10 ruling.
                     if drew {
-                        let drawn = self.cell_drawn(viewport);
-                        self.push_presented(viewport, id, drawn);
+                        self.report_drawn(viewport, id, Some(cell_index), DrawnFrame::Gpu(report));
                     }
                 }
                 Err(refusal) => {
@@ -2557,7 +2573,9 @@ impl VolumeWorker {
     /// The re-show list, AC22: one entry per cell the residency table
     /// still holds that has a drawn plane, each with a bumped generation.
     /// Computed from the residency table alone, so a cell whose residency
-    /// left the table is not named.
+    /// left the table is not named. The entry's stamp is the held plane's
+    /// own, D1's pass 10 ruling, so the re-show draws and reports the same
+    /// plane.
     pub(crate) fn reshow_entries(&mut self) -> Vec<ReshowEntry> {
         let live: Vec<u64> = self.residencies.iter().map(|r| r.id).collect();
         let mut entries = Vec::new();
@@ -2571,6 +2589,14 @@ impl VolumeWorker {
             if !live.contains(&cell.residency) {
                 continue;
             }
+            // The request and the held plane move together: every draw sets
+            // both and every clear clears both, so the held plane's own
+            // stamp is the request's identity, D1's pass 10 ruling. The
+            // entry names it, never the last plane that presented.
+            let Some(plane) = cell.held.as_ref() else {
+                continue;
+            };
+            let stamp = plane.stamp;
             cell.generation = cell.generation.wrapping_add(1);
             entries.push(ReshowEntry {
                 viewport: cell.viewport,
@@ -2578,7 +2604,7 @@ impl VolumeWorker {
                 request,
                 base: cell.base,
                 generation: cell.generation,
-                stamp: cell.drawn,
+                stamp,
             });
         }
         entries
@@ -2640,6 +2666,10 @@ impl VolumeWorker {
                 geometry,
                 image: image.clone(),
                 background,
+                // The re-show draws the entry's request, whose identity is
+                // the entry's own stamp, D1's pass 10 ruling: the held
+                // stamp names the image it rides beside.
+                stamp: entry.stamp,
             });
             cell.facts = Some(facts);
         }
@@ -2667,25 +2697,43 @@ impl VolumeWorker {
     }
 
     /// One drawn frame's report and its presented event, S1's lead ruling
-    /// after slice D review pass 9: the push decision is this method's
-    /// alone, and it pushes on every drawn frame, matched or not, so a draw
-    /// whose record does not answer lands the no-plane event and the page's
-    /// readout re-ask runs on it, never silence. A matched report also
-    /// becomes the cell's drawn plane, what a refused request keeps and a
-    /// resize's redraw reports.
+    /// after slice D review pass 9 and pass 10's own: the push decision is
+    /// this method's alone, built from the frame's inputs in the same
+    /// function that pushes, and it pushes on every drawn frame, matched or
+    /// not, so a draw whose record does not answer lands the no-plane event
+    /// and the page's readout re-ask runs on it, never silence. A matched
+    /// report also becomes the cell's drawn plane, what a refused request
+    /// keeps and a redraw reports. The cell index is the viewport's own,
+    /// and a cell the table no longer holds still lands its event.
     fn report_drawn(
         &mut self,
         viewport: u32,
         id: u64,
-        cell_index: usize,
-        report: Option<PlaneStamp>,
+        cell_index: Option<usize>,
+        frame: DrawnFrame,
     ) {
-        if let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut)
+        let report = match frame {
+            DrawnFrame::Slot(request) => Some(request),
+            DrawnFrame::Gpu(answered) => answered,
+        };
+        if let Some(index) = cell_index
+            && let Some(cell) = self.cells.get_mut(index).and_then(Option::as_mut)
             && let Some(reported) = report
         {
             cell.drawn = Some(reported);
         }
         self.push_presented(viewport, id, report);
+    }
+
+    /// A GPU redraw's report and its presented event, D1's lead ruling
+    /// after slice D review pass 10: the resize's tick reports the graph's
+    /// held identity through the same push decision every drawn frame
+    /// shares, S1's. The cell index is the viewport's own, and a cell the
+    /// table no longer holds still lands its event, what the redraw pushed
+    /// before it.
+    pub(crate) fn report_redraw(&mut self, viewport: u32, id: u64, frame: DrawnFrame) {
+        let cell_index = self.cell_index(viewport).ok();
+        self.report_drawn(viewport, id, cell_index, frame);
     }
 
     /// A presented event on the ring, with the residency id at payload
@@ -3947,7 +3995,7 @@ pub(crate) fn publication_rebuild_extent(
 #[cfg(target_arch = "wasm32")]
 mod glue {
     use super::{
-        CAPACITY, CellWindow, ModalityTransform, PhotometricInterpretation, PlaneStamp,
+        CAPACITY, CellWindow, DrawnFrame, ModalityTransform, PhotometricInterpretation, PlaneStamp,
         RecoveryAction, RecoveryStep, TierCResizeStep, VolumeRefusal, chain_of, recovery_action,
         recovery_steps, resize_scale_refusal, resize_surface_refusal, tier_c_extent_refusal,
         tier_c_resize_steps, with_worker,
@@ -4162,28 +4210,39 @@ mod glue {
             let camera =
                 with_worker(|worker| worker.held_plane_camera(viewport, css_width, css_height))
                     .unwrap_or(None);
-            let drew = crate::canvas::with_volume_graph(viewport, |graph, ctx, _adapter, id| {
-                if let Some(camera) = camera {
-                    graph
-                        .set_view(ctx, id, camera, dpr)
-                        .map_err(graph_refusal)?;
-                }
-                let outcome = graph.tick(ctx);
-                if outcome == FrameOutcome::DeviceLost {
-                    return Err(VolumeRefusal::DeviceLost);
-                }
-                Ok(super::tick_presented(graph, id, outcome))
-            })
-            .map_err(refusal_string)?;
+            let (drew, report) =
+                crate::canvas::with_volume_graph(viewport, |graph, ctx, _adapter, id| {
+                    if let Some(camera) = camera {
+                        graph
+                            .set_view(ctx, id, camera, dpr)
+                            .map_err(graph_refusal)?;
+                    }
+                    let outcome = graph.tick(ctx);
+                    if outcome == FrameOutcome::DeviceLost {
+                        return Err(VolumeRefusal::DeviceLost);
+                    }
+                    let drew = super::tick_presented(graph, id, outcome);
+                    let report = if drew {
+                        // The tick redrew the plane the graph holds, so the
+                        // report reads the graph's held identity, never the
+                        // cell's last presented copy, D1's lead ruling
+                        // after slice D review pass 10.
+                        graph.held_plane(id)
+                    } else {
+                        None
+                    };
+                    Ok((drew, report))
+                })
+                .map_err(refusal_string)?;
             let id = with_worker(|worker| worker.cell_residency(viewport))
                 .unwrap_or(None)
                 .unwrap_or(0);
             if id != 0 && drew {
                 // The resize's tick redrew the plane the graph holds, and
-                // the event names that plane, the cell's last presented
-                // one, D2's lead ruling after slice D review pass 7.
-                let drawn = with_worker(|worker| worker.cell_drawn(viewport)).unwrap_or(None);
-                with_worker(|worker| worker.push_presented(viewport, id, drawn));
+                // the event names that plane, the graph's own held identity,
+                // routed through the one push decision every drawn frame
+                // shares, S1's pass 10 ruling.
+                with_worker(|worker| worker.report_redraw(viewport, id, DrawnFrame::Gpu(report)));
             }
             Ok(1)
         }
@@ -4246,31 +4305,42 @@ mod glue {
                                     // S1's ruling: the presented event
                                     // follows a tick that drew this
                                     // viewport's frame. A tier C re-show's
-                                    // blit drew; a GPU re-show's tick
-                                    // answers.
-                                    let drew = if draw.cpu {
+                                    // blit drew, and its event names the
+                                    // held plane's own stamp, the plane
+                                    // the slot presented, D1's pass 10
+                                    // ruling. A GPU re-show's tick answers,
+                                    // and its report is the graph's own
+                                    // held identity read inside the tick's
+                                    // closure.
+                                    let (drew, report) = if draw.cpu {
                                         let bytes = with_worker(|worker| {
                                             Some(worker.cpu_bytes(draw.viewport))
                                         })
                                         .unwrap_or(None)
                                         .unwrap_or_default();
                                         blit(draw.viewport, &bytes).map_err(refusal_string)?;
-                                        true
+                                        (true, Some(draw.stamp))
                                     } else {
                                         reshow_gpu(&draw).await.map_err(refusal_string)?
                                     };
                                     if drew {
                                         // The re-show redrew the cell's own
                                         // held plane, and the event names
-                                        // the plane the cell's canvas last
-                                        // presented, D2's lead ruling after
-                                        // slice D review pass 7.
+                                        // that plane, routed through the
+                                        // one push decision every drawn
+                                        // frame shares, S1's pass 10
+                                        // ruling.
                                         with_worker(|worker| {
-                                            worker.push_presented(
+                                            let frame = if draw.cpu {
+                                                DrawnFrame::Slot(draw.stamp)
+                                            } else {
+                                                DrawnFrame::Gpu(report)
+                                            };
+                                            worker.report_redraw(
                                                 draw.viewport,
                                                 draw.residency,
-                                                draw.stamp,
-                                            )
+                                                frame,
+                                            );
                                         });
                                     }
                                 }
@@ -4481,14 +4551,16 @@ mod glue {
     /// device loss refuses `DeviceLost` by name before any draw, review
     /// D4, so the cell keeps its last window and its last plane and never
     /// meets the dead device. The answer says whether the tick drew this
-    /// viewport's frame, S1's ruling, the caller's presented event follows
-    /// it.
+    /// viewport's frame, S1's ruling, and the report the event names is the
+    /// graph's own held identity read inside the tick's closure, D1's lead
+    /// ruling after slice D review pass 10, `None` when the tick drew
+    /// nothing or the graph names no plane.
     pub(crate) fn set_window(
         viewport: u32,
         modality: &ModalityTransform,
         photometric: PhotometricInterpretation,
         window: &CellWindow,
-    ) -> Result<bool, VolumeRefusal> {
+    ) -> Result<(bool, Option<PlaneStamp>), VolumeRefusal> {
         let chain = chain_of(modality, photometric, window)?;
         if device_lost() {
             return Err(VolumeRefusal::DeviceLost);
@@ -4499,20 +4571,34 @@ mod glue {
             if outcome == FrameOutcome::DeviceLost {
                 return Err(VolumeRefusal::DeviceLost);
             }
-            Ok(super::tick_presented(graph, id, outcome))
+            let drew = super::tick_presented(graph, id, outcome);
+            let report = if drew {
+                // The tick redrew the plane the graph holds, so the report
+                // reads the graph's held identity, never the cell's last
+                // presented copy, D1's pass 10 ruling.
+                graph.held_plane(id)
+            } else {
+                None
+            };
+            Ok((drew, report))
         })
     }
 
     /// The recovery driver's GPU half: reconfigure the cell's surface on
     /// the rebuilt device at the cell's extent, re-show the plane through
-    /// `show_ortho`, and tick. The held plane's own identity rides as
-    /// `show_ortho`'s stamp, D2's lead ruling after slice D review pass 9.
-    /// The graph's recovered resources are
+    /// `show_ortho`, and tick. The upload rides under the held plane's own
+    /// stamp, the identity the entry carries beside the image it names,
+    /// D1's lead ruling after slice D review pass 10, and the report the
+    /// driver's event names is the graph's own held identity read inside
+    /// the tick's closure, never the caller's stamp. The graph's recovered
+    /// resources are
     /// installed and the surface re-attached before this runs, the driver
     /// plan's order, review D3. The answer says whether the tick drew this
     /// viewport's frame, S1's ruling, the driver's presented event follows
     /// it. Open evidence on a real device, AC22.
-    async fn reshow_gpu(draw: &super::ReshowDraw) -> Result<bool, VolumeRefusal> {
+    async fn reshow_gpu(
+        draw: &super::ReshowDraw,
+    ) -> Result<(bool, Option<PlaneStamp>), VolumeRefusal> {
         let extent = with_worker(|worker| worker.gpu_extent(draw.viewport))
             .unwrap_or(None)
             .unwrap_or((0, 0));
@@ -4532,13 +4618,30 @@ mod glue {
                 )
                 .map_err(graph_refusal)?;
             graph
-                .show_ortho(ctx, adapter, id, &draw.image, draw.background, draw.stamp)
+                .show_ortho(
+                    ctx,
+                    adapter,
+                    id,
+                    &draw.image,
+                    draw.background,
+                    Some(draw.stamp),
+                )
                 .map_err(super::map_ortho)?;
             let outcome = graph.tick(ctx);
             if outcome == FrameOutcome::DeviceLost {
                 return Err(VolumeRefusal::DeviceLost);
             }
-            Ok(super::tick_presented(graph, id, outcome))
+            let drew = super::tick_presented(graph, id, outcome);
+            let report = if drew {
+                // The tick redrew the plane the graph holds, so the report
+                // reads the graph's held identity, never the entry's stamp,
+                // D1's pass 10 ruling: a reshow draws and reports the same
+                // plane.
+                graph.held_plane(id)
+            } else {
+                None
+            };
+            Ok((drew, report))
         })
     }
 
@@ -8949,6 +9052,89 @@ mod tests {
         );
     }
 
+    /// D2's lead ruling after slice D review pass 10, on the real upload
+    /// path: `held_plane` is cleared wherever `stored_uploaded` is, so the
+    /// accessor never names a plane the stored texture does not hold. The
+    /// recovery recreates the stored texture zero-initialised twice, the
+    /// install's drop and the rebind's recreation, and both leave the
+    /// accessor silent until the next upload names a plane again.
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn the_recovered_graph_names_no_plane_until_the_next_upload() {
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let built = RenderGraph::new(&mut context, 4, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+        let id = require_row(
+            register_volume_row(&mut graph, &context, &adapter, (2, 2)),
+            "the volume row registration was refused",
+        );
+        let first = PlaneStamp::new(4, 16.0, 0.0, 0.0);
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    Some(first)
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            Some(first),
+            "the upload's own identity stands before the recovery"
+        );
+        let recovered = ocelli_render::Recovered {
+            caps: *context.caps(),
+            graph: Some(ocelli_render::GraphResources {
+                pipelines_restored: 1,
+                cache_generation: 2,
+            }),
+        };
+        graph.install_recovered(&context, &recovered);
+        assert_eq!(
+            graph.held_plane(id),
+            None,
+            "the recovery dropped the stored texture, so the accessor names \
+             no plane, D2"
+        );
+        require_row(
+            rebind_volume_row(&mut graph, &context, &adapter, id),
+            "the recovery rebind refused",
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            None,
+            "the rebind recreated the stored texture zero-initialised, so \
+             the accessor still names no plane, D2"
+        );
+        let second = PlaneStamp::new(4, 16.0, -30.0, 15.0);
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    id,
+                    &plane_image(),
+                    Background::Refuse,
+                    Some(second)
+                )
+                .is_ok(),
+            "the next upload after the recovery"
+        );
+        assert_eq!(
+            graph.held_plane(id),
+            Some(second),
+            "the next upload's own identity stands, what a draw report reads"
+        );
+    }
+
     #[test]
     fn a_tier_c_resize_rebuilds_the_publication_at_the_new_extent() {
         // D3, the lead ruling after slice C2b review pass 2: the tier C
@@ -9923,7 +10109,7 @@ mod tests {
                 request: PlaneRequest::Named(PlaneName::Axial, 0),
                 base: PlaneName::Axial,
                 generation: 1,
-                stamp: None,
+                stamp: PlaneStamp::new(1, 0.0, 0.0, 0.0),
             }],
             vec![7_u32, 3],
         );
@@ -9936,6 +10122,90 @@ mod tests {
         assert!(
             matches!(last_reattach, Some(at) if matches!(first_reshow, Some(first) if at < first)),
             "both cells' surfaces are configured before any re-show"
+        );
+    }
+
+    /// D1's lead ruling after slice D review pass 10, the host-reachable
+    /// half: the re-show entry names the plane the cell holds, the stamp
+    /// beside the image its request resolves to, never the last plane that
+    /// presented. The drift the row simulates is the review's own: a draw
+    /// whose tick presented no texture leaves the cell's drawn copy at the
+    /// previous plane while the held image is the new request's, and a
+    /// reshow after it draws and reports the same plane.
+    #[test]
+    fn the_reshow_entry_names_the_plane_the_cell_holds_not_the_last_presented() {
+        reset();
+        stage_ac1(21, "1", "0");
+        bind_cpu_cells(1, 8.0, 8.0);
+        let handle = volume_construct(21, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 1, 1.0, 0.0, 0.0), 1);
+        drained_events();
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
+        // The unpresented draw: the second draw's report never landed, so
+        // the cell's drawn copy stays at the first plane.
+        with_worker(|worker| {
+            if let Some(Some(cell)) = worker.cells.get_mut(0) {
+                cell.drawn = Some(PlaneStamp::new(1, 1.0, 0.0, 0.0));
+            }
+        });
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        assert_eq!(entries.len(), 1, "the one cell the table still holds");
+        let entry = require(entries.first().copied(), "the re-show entry");
+        assert!(
+            matches!(entry.request, PlaneRequest::Named(PlaneName::Sagittal, 2)),
+            "the entry's request is the cell's newest one"
+        );
+        assert_eq!(
+            entry.stamp,
+            PlaneStamp::new(2, 2.0, 0.0, 0.0),
+            "the entry names the held plane's own stamp, the plane the \
+             re-show draws, never the last plane that presented, D1"
+        );
+    }
+
+    /// D1's lead ruling after slice D review pass 10, the routing row: a
+    /// GPU redraw's report goes through the one push decision every drawn
+    /// frame shares, S1's pass 10 ruling, so the event lands with the
+    /// report's plane and the cell's drawn copy moves with it, and a redraw
+    /// whose cell the table no longer holds still lands its event.
+    #[test]
+    fn a_redraw_reports_through_the_one_push_decision() {
+        reset();
+        let bound =
+            with_worker(|worker| worker.bind_cpu_cell(0, 8.0, 8.0, 1.0).is_ok()).unwrap_or(false);
+        assert!(bound, "the cell bind was refused");
+        let redrawn = PlaneStamp::new(4, 16.0, -30.0, 15.0);
+        with_worker(|worker| {
+            worker.report_redraw(0, 9, DrawnFrame::Gpu(Some(redrawn)));
+        });
+        let events = drained_events();
+        assert_eq!(events.len(), 1, "the redraw lands its one event");
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            4,
+            "the redraw's event names the report's plane"
+        );
+        assert_eq!(
+            with_worker(|worker| worker.cell_drawn(0)).unwrap_or(None),
+            Some(redrawn),
+            "the redraw's report became the cell's drawn plane"
+        );
+        with_worker(|worker| {
+            worker.report_redraw(5, 9, DrawnFrame::Gpu(None));
+        });
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "a redraw whose cell left the table still lands its event"
+        );
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            NO_PLANE_MODE,
+            "the unnamed redraw's event reads the no-plane sentinel"
         );
     }
 
@@ -10003,15 +10273,15 @@ mod tests {
         );
     }
 
-    /// S1's lead ruling after slice D review pass 9: the push decision is
-    /// `report_drawn`'s alone and it pushes on every drawn frame, matched or
-    /// not, so an unmatched draw lands its own no-plane event and the page's
-    /// readout re-ask runs on it. A push keyed on the report being `Some`
-    /// is red here: the unmatched draw pushes nothing and the ring stays
-    /// empty.
+    /// S1's lead ruling after slice D review pass 9 and pass 10's own: the
+    /// push decision is `report_drawn`'s alone and it pushes on every drawn
+    /// frame, matched or not, so an unmatched draw lands its own no-plane
+    /// event and the page's readout re-ask runs on it. A push keyed on the
+    /// event's presence is red here: the unmatched draw pushes nothing and
+    /// the ring stays empty.
     #[test]
     fn an_unmatched_drawn_frame_still_pushes_its_no_plane_event() {
-        with_worker(|worker| worker.report_drawn(2, 9, 0, None));
+        with_worker(|worker| worker.report_drawn(2, 9, Some(0), DrawnFrame::Gpu(None)));
         let events = drained_events();
         assert_eq!(
             events.len(),
@@ -10026,13 +10296,18 @@ mod tests {
     }
 
     /// S1's lead ruling after slice D review pass 9, the matched arm: a
-    /// drawn frame whose report answers names that report's plane, the
+    /// drawn frame whose record answers names that record's plane, the
     /// angle row's own commit, mode 4 oblique at index 16 turned -30
     /// against horizontal, and the event carries the page fields.
     #[test]
     fn a_matched_drawn_frame_pushes_the_plane_its_report_names() {
         with_worker(|worker| {
-            worker.report_drawn(2, 9, 0, Some(PlaneStamp::new(4, 16.0, -30.0, 15.0)));
+            worker.report_drawn(
+                2,
+                9,
+                Some(0),
+                DrawnFrame::Gpu(Some(PlaneStamp::new(4, 16.0, -30.0, 15.0))),
+            );
         });
         let events = drained_events();
         assert_eq!(
@@ -10084,32 +10359,56 @@ mod tests {
         assert_eq!(take_graph_drawn(9), None, "a taken record stays taken");
     }
 
-    /// S1's lead ruling after slice D review pass 8, hand-read: every drawn
-    /// frame lands a presented event, so a draw path that forgets its
-    /// record is reported, not silent. A tier C slot's present names the
-    /// plane the request drew, a GPU tick's answering record names the
-    /// plane the graph presented, and a GPU draw whose record does not
-    /// answer reports itself as unmatched, the `None` whose event reads
-    /// [`NO_PLANE_MODE`] and on which the page's readout re-ask still runs.
+    /// S1's lead ruling after slice D review pass 8 and pass 10's own,
+    /// hand-read: every drawn frame lands a presented event, so a draw path
+    /// that forgets its record is reported, not silent. The caller passes
+    /// the decision's inputs and `report_drawn` builds the event and pushes
+    /// it in one function: a tier C slot's present names the plane the
+    /// request drew, a GPU tick's answering record names the plane the
+    /// graph presented, and a GPU draw whose record does not answer reports
+    /// itself as unmatched, the [`NO_PLANE_MODE`] event on which the page's
+    /// readout re-ask still runs.
     #[test]
     fn every_drawn_frame_reports_and_an_unmatched_one_reports_no_plane() {
         let request = PlaneStamp::new(4, 16.0, -30.0, 15.0);
+        with_worker(|worker| worker.report_drawn(2, 9, Some(0), DrawnFrame::Slot(request)));
+        let events = drained_events();
         assert_eq!(
-            drawn_report(true, None, request),
-            Some(request),
+            events.len(),
+            1,
+            "a tier C slot's present lands its one event"
+        );
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            4,
             "a tier C slot's present names the plane the request drew"
         );
         let drawn = PlaneStamp::new(4, 16.0, -29.0, 0.0);
+        with_worker(|worker| worker.report_drawn(2, 9, Some(0), DrawnFrame::Gpu(Some(drawn))));
+        let events = drained_events();
         assert_eq!(
-            drawn_report(false, Some(drawn), request),
-            Some(drawn),
-            "a GPU draw whose record answers names the plane its tick presented"
+            events.len(),
+            1,
+            "a GPU draw whose record answers lands its one event"
         );
         assert_eq!(
-            drawn_report(false, None, request),
-            None,
+            le_u32(&event(&events, 0).2, 8),
+            4,
+            "a GPU draw whose record answers names the plane its tick presented"
+        );
+        with_worker(|worker| worker.report_drawn(2, 9, Some(0), DrawnFrame::Gpu(None)));
+        let events = drained_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "a GPU draw whose record does not answer lands its one event, \
+             never silence"
+        );
+        assert_eq!(
+            le_u32(&event(&events, 0).2, 8),
+            NO_PLANE_MODE,
             "a GPU draw whose record does not answer reports itself as \
-             unmatched, the no-plane stamp, and not silence"
+             unmatched, the no-plane stamp"
         );
     }
 
