@@ -1373,3 +1373,8 @@ geometry disagree the drawn geometry wins.
 
 - **D1.** `beginGrip` refuses while a sculpt is held, before it stops propagation, and `sculptBegin` refuses while a grip, a move or a drag is held, so no two edits of a mark run at once. A hold row touches a handle of the selected ring during a held sculpt and asserts that no grip starts, the ring's points are only the sculpt's, and the drag commits one history entry.
 - **S1.** Each second pointer in the hold rows moves after its press, and the held sculpt then drives toward the picture's edge before the view and the ring are read, so the view and bounds assertions go red on their own when the guard is removed.
+
+## Lead ruling after slice B review pass 9
+
+- **D1.** A held sculpt owns the page's pointer input through one choke point rather than a guard per handler. A document-level capture-phase listener refuses every `pointerdown`, and the `click` it would produce, from any pointer other than the sculpt's own while a sculpt is held, stopping it before any toolbar button, `bindShape`, grip or viewport handler sees it. The per-handler guards already written stay as defence in depth. A hold row taps a tool button, one-to-one and Remove with a second pointer mid-sculpt and asserts that no tool, view or mark changes, no drag or move starts, the drag commits one history entry and no point leaves the image, red with the choke point removed.
+- **S1.** A row reaches `sculptBegin` under a held drag, a button 2 pan drag under the sculptor followed by a touch press, and asserts no sculpt starts, red with the `drag` term trimmed from the guard. The `move` term gets a row the same way or is removed if no input can reach it.
