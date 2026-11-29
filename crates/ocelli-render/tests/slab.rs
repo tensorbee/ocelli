@@ -725,12 +725,30 @@ fn fitted_camera() -> [f32; 16] {
     camera
 }
 
+/// The fitted camera panned one css pixel to the right.
+///
+/// The fit rule is the plane's own, as for `fitted_camera`: the row is
+/// 2 texels at 1 mm in a 4 by 1 css cell, so the scale stays 1 css px per mm
+/// and the draw spans css x 2 to 4 when the translate moves to (3.0, 0.5).
+/// Inverting canvas = translate + scale * spacing * (image - centre) gives
+/// image_x = css_x - 2, so the column-major matrix is the identity with x
+/// translation -2. At dpr 1 the device fragment x centres 0.5, 1.5, 2.5 and
+/// 3.5 map to image x -1.5, -0.5, 0.5 and 1.5: pixels 0 and 1 are rejected
+/// negative, pixel 2 selects texel 0 and pixel 3 selects texel 1. The drawn
+/// footprint moves from pixels 1 and 2 to pixels 2 and 3, so pixel 1 is a
+/// pixel the previous frame drew and this frame does not.
+fn panned_camera() -> [f32; 16] {
+    let mut camera = fitted_camera();
+    camera[12] = -2.0;
+    camera
+}
+
 /// **AC3, the positive slope reduction through the fitted camera.**
 ///
-/// The stored column is 0, 30 and 300 with slope 1 and intercept 0, so the
-/// staged modality values are the stored values. The window is LINEAR centre
-/// 150 width 400, output 0 to 255, which PS3.3 C.11.2.1.2.1 computes with
-/// c' = c - 0.5 = 149.5 and w' = w - 1 = 399 as
+/// Texel 0 holds the stored column 0, 30 and 300 with slope 1 and intercept
+/// 0, so the staged modality values are the stored values. The window is
+/// LINEAR centre 150 width 400, output 0 to 255, which PS3.3 C.11.2.1.2.1
+/// computes with c' = c - 0.5 = 149.5 and w' = w - 1 = 399 as
 /// ((x - 149.5) / 399 + 0.5) * 255. Composite takes the centre sample 30 and
 /// draws 51.1278. MIP takes the column maximum 300 and draws 223.6842. MinIP
 /// takes the column minimum 0 and draws 31.9549. The average of 0, 30 and
@@ -738,6 +756,20 @@ fn fitted_camera() -> [f32; 16] {
 /// 0.2005013, 0.8771930, 0.1253133 and 0.4010025, asserted within 0.0001,
 /// the file's existing tolerance for this shape, because the f32 window then
 /// the divide by 255 moves a colour by far less than that.
+///
+/// Texel 1 holds a different column, 30, 30 and 30, so a mirrored texel
+/// index cannot pass while the discard pattern holds. Every reduction of 30,
+/// 30 and 30 is 30, and PS3.3 C.11.2.1.2.1 computes
+/// ((30 - 149.5) / 399 + 0.5) * 255 = 51.1278 for it under all four blends,
+/// normalized 0.2005013. Pixel 1 selects texel 0 and asserts the AC values,
+/// pixel 2 selects texel 1 and asserts that constant.
+///
+/// This fixture rejects a slab drawn without the camera. The window-then-
+/// average and integer-mean rejections live in the neighbouring rows:
+/// `slab_blend_readback_follows_one_voi_after_the_stored_reduction` rejects
+/// a window of each sample, and AC10,
+/// `the_slab_average_reduces_pre_applied_modality_values`, rejects a
+/// non-integral mean.
 #[test]
 #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
 fn the_fitted_camera_carries_the_positive_slope_reduction() {
@@ -764,8 +796,9 @@ fn the_fitted_camera_carries_the_positive_slope_reduction() {
         Ok(id) => id,
         Err(_) => unreachable!("the slab viewport fits"),
     };
-    // Both texel columns hold AC3's stored column, so the drawn pixels read
-    // the same reduction whichever texel the fit selects.
+    // Texel 0 holds AC3's stored column and texel 1 holds a different
+    // column, 30, 30 and 30, so the readback can tell which texel a drawn
+    // pixel selected.
     let image = SlabImage {
         width: 2,
         height: 1,
@@ -776,9 +809,9 @@ fn the_fitted_camera_carries_the_positive_slope_reduction() {
             PlaneSample::Present(0.0),
             PlaneSample::Present(30.0),
             PlaneSample::Present(300.0),
-            PlaneSample::Present(0.0),
             PlaneSample::Present(30.0),
-            PlaneSample::Present(300.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(30.0),
         ],
     };
     assert!(graph.set_view(&context, slab, fitted_camera(), 1.0).is_ok());
@@ -788,6 +821,9 @@ fn the_fitted_camera_carries_the_positive_slope_reduction() {
         (BlendMode::MinIp, 0.125_313_28_f32),
         (BlendMode::Average, 0.401_002_5_f32),
     ];
+    // Every reduction of the constant column 30, 30 and 30 is 30, which
+    // draws 51.1278, normalized 0.2005013, under all four blends.
+    let constant = 0.200_501_25_f32;
     for (blend, wanted) in expected {
         assert!(
             graph
@@ -814,25 +850,33 @@ fn the_fitted_camera_carries_the_positive_slope_reduction() {
             assert_eq!(pixel[1].to_bits(), 0);
             assert_eq!(pixel[2].to_bits(), 0);
         }
-        for drawn in [1, 2] {
-            let pixel = row_pixel(&row, drawn);
-            let gap = (pixel[0] - wanted).abs();
-            assert!(
-                gap < 1.0e-4,
-                "{blend:?} red {got} is not within 0.0001 of {wanted}",
-                got = pixel[0]
-            );
-            assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
-        }
+        // Pixel 1 selects texel 0, the AC column.
+        let pixel = row_pixel(&row, 1);
+        let gap = (pixel[0] - wanted).abs();
+        assert!(
+            gap < 1.0e-4,
+            "{blend:?} red {got} is not within 0.0001 of {wanted}",
+            got = pixel[0]
+        );
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+        // Pixel 2 selects texel 1, the constant column.
+        let pixel = row_pixel(&row, 2);
+        let gap = (pixel[0] - constant).abs();
+        assert!(
+            gap < 1.0e-4,
+            "{blend:?} red {got} is not within 0.0001 of {constant}",
+            got = pixel[0]
+        );
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
     }
 }
 
 /// **AC4, the negative slope swap through the fitted camera.**
 ///
-/// The stored column is 0, 30 and 300 of raw samples. The pass's rescale is
-/// slope -1 and intercept 1000, so the graph's CPU stage 1 stages the
-/// modality column 1000, 970 and 700 (PS3.3 C.11.1, m * SV + b applied as
-/// multiply then add). The window is LINEAR centre 860 width 400, which
+/// Texel 0 holds the stored column 0, 30 and 300 of raw samples. The pass's
+/// rescale is slope -1 and intercept 1000, so the graph's CPU stage 1 stages
+/// the modality column 1000, 970 and 700 (PS3.3 C.11.1, m * SV + b applied
+/// as multiply then add). The window is LINEAR centre 860 width 400, which
 /// PS3.3 C.11.2.1.2.1 computes with c' = 859.5 and w' = 399 as
 /// ((x - 859.5) / 399 + 0.5) * 255. Composite takes the centre modality
 /// sample 970 and draws 198.1203. MIP takes the staged maximum 1000 and
@@ -842,6 +886,14 @@ fn the_fitted_camera_carries_the_positive_slope_reduction() {
 /// and draw 25.5639, which the MIP row rejects explicitly below. Normalized
 /// over 255 the expected reds are 0.7769424, 0.8521303, 0.1002506 and
 /// 0.5764411, asserted within the file's 0.0001 tolerance.
+///
+/// Texel 1 holds a different raw column, 30, 30 and 30, so a mirrored texel
+/// index cannot pass while the discard pattern holds. Stage 1 maps each raw
+/// sample to -1 * 30 + 1000 = 970 (PS3.3 C.11.1), so every reduction of the
+/// staged column 970, 970 and 970 is 970, and PS3.3 C.11.2.1.2.1 computes
+/// ((970 - 859.5) / 399 + 0.5) * 255 = 198.1203 for it under all four
+/// blends, normalized 0.7769424. Pixel 1 selects texel 0 and asserts the AC
+/// values, pixel 2 selects texel 1 and asserts that constant.
 #[test]
 #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
 fn the_fitted_camera_carries_the_negative_slope_swap() {
@@ -854,6 +906,136 @@ fn the_fitted_camera_carries_the_negative_slope_swap() {
         Err(_) => return,
     };
     let chain = linear_chain(-1.0, 1000.0, 860.0, 400.0);
+    let (view, texture) = row_target(context.device(), 4);
+    let slab = match graph.register(
+        &context,
+        view,
+        dummy_source(context.device(), context.queue()),
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Composite,
+            voi: params(&chain),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    // Texel 0 holds AC4's stored raw column and texel 1 holds a different
+    // raw column, 30, 30 and 30, so the readback can tell which texel a
+    // drawn pixel selected.
+    let image = SlabImage {
+        width: 2,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 3,
+        samples: vec![
+            PlaneSample::Present(0.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(300.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(30.0),
+        ],
+    };
+    assert!(graph.set_view(&context, slab, fitted_camera(), 1.0).is_ok());
+    let expected = [
+        (BlendMode::Composite, 0.776_942_4_f32),
+        (BlendMode::Mip, 0.852_130_33_f32),
+        (BlendMode::MinIp, 0.100_250_63_f32),
+        (BlendMode::Average, 0.576_441_1_f32),
+    ];
+    // Every reduction of the staged constant column 970, 970 and 970 is
+    // 970, which draws 198.1203, normalized 0.7769424, under all four
+    // blends.
+    let constant = 0.776_942_4_f32;
+    for (blend, wanted) in expected {
+        assert!(
+            graph
+                .show_slab(&context, &adapter, slab, &image, blend)
+                .is_ok()
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
+        let row = read_row(&context, &texture, 4);
+        for discarded in [0, 3] {
+            let pixel = row_pixel(&row, discarded);
+            assert_eq!(
+                pixel[0].to_bits(),
+                0,
+                "pixel {discarded} drew under {blend:?}"
+            );
+            assert_eq!(pixel[1].to_bits(), 0);
+            assert_eq!(pixel[2].to_bits(), 0);
+        }
+        // Pixel 1 selects texel 0, the AC column.
+        let pixel = row_pixel(&row, 1);
+        let gap = (pixel[0] - wanted).abs();
+        assert!(
+            gap < 1.0e-4,
+            "{blend:?} red {got} is not within 0.0001 of {wanted}",
+            got = pixel[0]
+        );
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+        // The reduce-then-rescale MIP draws 25.5639, more than 0.75 away
+        // from the staged MIP's 217.2932 over 255.
+        if matches!(blend, BlendMode::Mip) {
+            let wrong = 0.100_250_63_f32;
+            assert!(
+                (pixel[0] - wrong).abs() > 1.0e-2,
+                "MIP red {got} matches a reduce-then-rescale draw",
+                got = pixel[0]
+            );
+        }
+        // Pixel 2 selects texel 1, the constant column.
+        let pixel = row_pixel(&row, 2);
+        let gap = (pixel[0] - constant).abs();
+        assert!(
+            gap < 1.0e-4,
+            "{blend:?} red {got} is not within 0.0001 of {constant}",
+            got = pixel[0]
+        );
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+    }
+}
+
+/// **A slab row on an unbound target clears before it draws.**
+///
+/// The lead ruling after the slice 2a review pass 1: a slab whose camera
+/// pans on a target nothing else renders into must not load, or the pixels
+/// its footprint left hold the previous frame's grey. The row draws with
+/// `fitted_camera`, whose footprint is pixels 1 and 2, then pans one css
+/// pixel with `panned_camera`, whose footprint is pixels 2 and 3, and reads
+/// pixel 1 back. The load op for an unbound, ungrouped, unstale target is
+/// `frame_load_op`'s own fallthrough, so the row dies if that fallthrough
+/// loads again.
+///
+/// The stored column is 0, 30 and 300 in both texels with slope 1 and
+/// intercept 0, and the window is LINEAR centre 150 width 400, so composite
+/// takes the centre sample 30 and PS3.3 C.11.2.1.2.1 computes with
+/// c' = 149.5 and w' = 399 as ((30 - 149.5) / 399 + 0.5) * 255 = 51.1278,
+/// which normalized over 255 is 0.2005013, asserted within the file's
+/// 0.0001 tolerance. The clear colour is `wgpu::Color::BLACK`, which
+/// wgpu-types 30.0.1 defines as rgb 0 with alpha 1, so the uncovered pixel
+/// is asserted bit-equal to zero on red, green and blue and bit-equal to
+/// 1.0 on alpha. A stale grey would read 0.2005013 on red instead.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_panned_slab_on_an_unbound_target_reads_the_clear_colour() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let chain = linear_chain(1.0, 0.0, 150.0, 400.0);
     let (view, texture) = row_target(context.device(), 4);
     let slab = match graph.register(
         &context,
@@ -884,57 +1066,76 @@ fn the_fitted_camera_carries_the_negative_slope_swap() {
         ],
     };
     assert!(graph.set_view(&context, slab, fitted_camera(), 1.0).is_ok());
-    let expected = [
-        (BlendMode::Composite, 0.776_942_4_f32),
-        (BlendMode::Mip, 0.852_130_33_f32),
-        (BlendMode::MinIp, 0.100_250_63_f32),
-        (BlendMode::Average, 0.576_441_1_f32),
-    ];
-    for (blend, wanted) in expected {
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Composite)
+            .is_ok()
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let wanted = 0.200_501_25_f32;
+    let row = read_row(&context, &texture, 4);
+    for drawn in [1, 2] {
+        let pixel = row_pixel(&row, drawn);
+        let gap = (pixel[0] - wanted).abs();
         assert!(
-            graph
-                .show_slab(&context, &adapter, slab, &image, blend)
-                .is_ok()
+            gap < 1.0e-4,
+            "first draw red {got} is not within 0.0001 of {wanted}",
+            got = pixel[0]
         );
-        assert_eq!(
-            graph.tick(&context),
-            FrameOutcome::Submitted {
-                viewports: 1,
-                passes: 1
-            }
-        );
-        let row = read_row(&context, &texture, 4);
-        for discarded in [0, 3] {
-            let pixel = row_pixel(&row, discarded);
-            assert_eq!(
-                pixel[0].to_bits(),
-                0,
-                "pixel {discarded} drew under {blend:?}"
-            );
-            assert_eq!(pixel[1].to_bits(), 0);
-            assert_eq!(pixel[2].to_bits(), 0);
-        }
-        for drawn in [1, 2] {
-            let pixel = row_pixel(&row, drawn);
-            let gap = (pixel[0] - wanted).abs();
-            assert!(
-                gap < 1.0e-4,
-                "{blend:?} red {got} is not within 0.0001 of {wanted}",
-                got = pixel[0]
-            );
-            assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
-            // The reduce-then-rescale MIP draws 25.5639, more than 0.75 away
-            // from the staged MIP's 217.2932 over 255.
-            if matches!(blend, BlendMode::Mip) {
-                let wrong = 0.100_250_63_f32;
-                assert!(
-                    (pixel[0] - wrong).abs() > 1.0e-2,
-                    "MIP red {got} matches a reduce-then-rescale draw",
-                    got = pixel[0]
-                );
-            }
-        }
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
     }
+    for untouched in [0, 3] {
+        let pixel = row_pixel(&row, untouched);
+        assert_eq!(
+            pixel[0].to_bits(),
+            0,
+            "pixel {untouched} drew in the first frame"
+        );
+    }
+    assert!(graph.set_view(&context, slab, panned_camera(), 1.0).is_ok());
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Composite)
+            .is_ok()
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+    let row = read_row(&context, &texture, 4);
+    // Pixel 1 left the footprint when the camera panned. The pass cleared
+    // its target before it drew, so the pixel reads the clear colour and
+    // not the grey the first frame left there.
+    let uncovered = row_pixel(&row, 1);
+    assert_eq!(
+        uncovered[0].to_bits(),
+        0,
+        "the uncovered pixel kept a stale draw"
+    );
+    assert_eq!(uncovered[1].to_bits(), 0);
+    assert_eq!(uncovered[2].to_bits(), 0);
+    assert_eq!(uncovered[3].to_bits(), 1.0_f32.to_bits());
+    for drawn in [2, 3] {
+        let pixel = row_pixel(&row, drawn);
+        let gap = (pixel[0] - wanted).abs();
+        assert!(
+            gap < 1.0e-4,
+            "panned red {got} is not within 0.0001 of {wanted}",
+            got = pixel[0]
+        );
+        assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+    }
+    let untouched = row_pixel(&row, 0);
+    assert_eq!(untouched[0].to_bits(), 0, "pixel 0 drew after the pan");
 }
 
 fn single_target(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Texture) {

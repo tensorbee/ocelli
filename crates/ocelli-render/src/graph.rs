@@ -665,11 +665,11 @@ pub enum UploadError {
 /// `DeviceCamera` is HLD section 17.4's column-major canvas-to-image matrix
 /// plus the scale lane, `x` the device pixel ratio and `y` the interpolation
 /// mode. `device_to_image` divides the device fragment by the ratio once and
-/// multiplies the css position by the matrix. `GRAPH_WGSL` and
-/// `slab_module()` both include this text, so the fit arithmetic exists once
-/// rather than once per pass. Group 0 binding 4 is the camera uniform. The
-/// graph's uniform layout binds 0 to 4, and the slab's binds 0, 1, 2 and 4.
-pub const CAMERA_WGSL: &str = r"
+/// multiplies the css position by the matrix. `tier_b_fragment_module()`
+/// and `slab_module()` both include this text, so the fit arithmetic exists
+/// once rather than once per pass. Group 0 binding 4 is the camera uniform.
+/// The graph's uniform layout binds 0 to 4, and the slab's binds 0, 1, 2 and 4.
+pub(crate) const CAMERA_WGSL: &str = r"
 struct DeviceCamera {
     css: mat4x4<f32>,
     scale: vec4<f32>,
@@ -689,7 +689,9 @@ fn device_to_image(at : vec4<f32>) -> vec4<f32> {
 /// Group 0 binding 0 is section 18.4's and stays reserved by `voi.wgsl`.
 /// Group 0 bindings 1 and 2 are the route uniform and the folded modality
 /// table, also reserved by `voi.wgsl`. Group 0 binding 3 is the colour-table
-/// address. Group 0 binding 4 is the column-major camera matrix. Group 1
+/// address. Group 0 binding 4 is the column-major camera matrix, declared by
+/// the `CAMERA_WGSL` snippet `tier_b_fragment_module()` concatenates ahead of
+/// this text. Group 1
 /// binding 0 is the caller's stored-value texture. Group 1 binding 1 is the
 /// `Rgba8Unorm` colour table. Group 1 binding 2 is the `R8Unorm` presence
 /// mask, one byte per texel, `255` present and `0` absent, which F-203's
@@ -3027,7 +3029,7 @@ impl RenderGraph {
         camera: [f32; 16],
         dpr: f64,
     ) -> Result<(), GraphError> {
-        let (takes_camera, is_slab, interpolation) = {
+        let (takes_camera, interpolation) = {
             let state = self
                 .registry
                 .states
@@ -3035,8 +3037,7 @@ impl RenderGraph {
                 .and_then(Option::as_ref)
                 .ok_or(GraphError::UnknownViewport)?;
             let takes_camera = matches!(state.pass, Pass::Stack(_) | Pass::Slab(_));
-            let is_slab = matches!(state.pass, Pass::Slab(_));
-            (takes_camera, is_slab, state.interpolation)
+            (takes_camera, state.interpolation)
         };
         if !takes_camera {
             return Err(GraphError::PassHasNoUniform);
@@ -3057,17 +3058,11 @@ impl RenderGraph {
             .get(usize::try_from(id.0).unwrap_or(usize::MAX))
             .and_then(Option::as_ref)
             .ok_or(GraphError::ViewportNotRebound)?;
-        // A slab viewport keeps the nearest lane whatever a stack would hold,
-        // because the slab fragment indexes texels nearest only.
-        let uploaded = device_camera(
-            camera,
-            dpr,
-            if is_slab {
-                Interpolation::Nearest
-            } else {
-                interpolation
-            },
-        );
+        // A slab needs no nearest override here, because its state
+        // interpolation is already nearest and can only stay that way: the
+        // slab pipelines are `textureLoad` fragments with no linear lane, and
+        // `set_stack_interpolation` refuses every pass but a stack.
+        let uploaded = device_camera(camera, dpr, interpolation);
         ctx.queue()
             .write_buffer(&slot.camera, 0, bytemuck::bytes_of(&uploaded));
         if let Some(state) = self.registry.state_mut(id) {
@@ -5160,7 +5155,7 @@ impl RenderGraph {
             // not any viewport on it is stale, so a fresh layer is never
             // wiped by a base layer that clears beneath it.
             let load = if bound {
-                frame_load_op(true, false, false, key.pass)
+                frame_load_op(true, false, false)
             } else {
                 let texture = slot.target.texture();
                 let stale_target = target_is_stale(registry, gpu, index);
@@ -5170,7 +5165,7 @@ impl RenderGraph {
                         .take_while(|other| *other < index)
                         .any(|other| frame_passes.get(other).copied().unwrap_or(false))
                 };
-                frame_load_op(false, stale_target || grouped, first_into_target, key.pass)
+                frame_load_op(false, stale_target || grouped, first_into_target)
             };
             let has_surface = surfaces.get(index).and_then(Option::as_ref).is_some();
             let surface_view = frame_textures
@@ -5471,25 +5466,23 @@ fn target_has_encodable_dirt(
 /// because the grouping excludes a bound viewport in both directions.
 ///
 /// For an unbound viewport the two grouping answers decide. When the target
-/// holds a stale viewport this frame, the first pass encoded into it clears
-/// and every later pass loads, so the fresh viewports recomposite beneath
-/// the stale one. A target with no stale viewport keeps the state table's
-/// rule: a slab loads, every other pass kind clears.
+/// holds a stale viewport this frame, or the target is grouped, the first
+/// pass encoded into it clears and every later pass loads, so the fresh
+/// viewports recomposite beneath the stale one and a slab still composites
+/// over a stack beneath it. A target with no stale viewport and no grouping
+/// clears, whatever the pass kind: the lead ruling after the slice 2a
+/// review pass 1 removes the slab's load, because a slab whose camera pans
+/// would otherwise leave the previous frame's grey in the pixels its
+/// footprint left, and a sole slab is always the first pass into its own
+/// target.
 fn frame_load_op(
     bound: bool,
     stale_target: bool,
     first_into_target: bool,
-    pass: PassKind,
 ) -> wgpu::LoadOp<wgpu::Color> {
     if bound {
         wgpu::LoadOp::Clear(wgpu::Color::BLACK)
-    } else if stale_target {
-        if first_into_target {
-            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
-        } else {
-            wgpu::LoadOp::Load
-        }
-    } else if pass == PassKind::Slab {
+    } else if stale_target && !first_into_target {
         wgpu::LoadOp::Load
     } else {
         wgpu::LoadOp::Clear(wgpu::Color::BLACK)
@@ -6557,39 +6550,22 @@ mod tests {
     /// `a_surface_bound_slab_groups_with_nothing_and_clears_when_stale`,
     /// whose all-absent frame dies if the encode site passes grouping
     /// answers instead of the bound flag. The unbound rows are the
-    /// shared-target rule of the pass 2 amendment and the state table.
+    /// shared-target rule of the pass 2 amendment and the lead ruling
+    /// after the slice 2a review pass 1: a grouped target clears for its
+    /// first pass and loads for every later one, and an ungrouped unstale
+    /// target clears for every pass kind, the slab's former load included,
+    /// so a pan never leaves stale grey outside the drawn footprint. The
+    /// pass kind is no longer an argument, because no branch reads it.
     #[test]
     fn the_load_op_clears_the_first_pass_into_an_acquired_texture() {
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         let load = wgpu::LoadOp::Load;
-        assert_eq!(
-            super::frame_load_op(true, false, false, PassKind::Slab),
-            clear
-        );
-        assert_eq!(
-            super::frame_load_op(true, false, false, PassKind::Stack),
-            clear
-        );
-        assert_eq!(
-            super::frame_load_op(true, true, false, PassKind::Slab),
-            clear
-        );
-        assert_eq!(
-            super::frame_load_op(false, true, true, PassKind::Slab),
-            clear
-        );
-        assert_eq!(
-            super::frame_load_op(false, true, false, PassKind::Stack),
-            load
-        );
-        assert_eq!(
-            super::frame_load_op(false, false, true, PassKind::Slab),
-            load
-        );
-        assert_eq!(
-            super::frame_load_op(false, false, false, PassKind::Stack),
-            clear
-        );
+        assert_eq!(super::frame_load_op(true, false, false), clear);
+        assert_eq!(super::frame_load_op(true, true, false), clear);
+        assert_eq!(super::frame_load_op(false, true, true), clear);
+        assert_eq!(super::frame_load_op(false, true, false), load);
+        assert_eq!(super::frame_load_op(false, false, true), clear);
+        assert_eq!(super::frame_load_op(false, false, false), clear);
     }
 
     /// PS3.3 values stay `f32` after `textureLoad`. `Rgba8Unorm` is not a
