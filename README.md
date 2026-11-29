@@ -463,7 +463,8 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    W/L, Region window `Y`), the drawing tools (Length, Angle `Q`, Cobb `J`,
    Bidirectional `B`, Rectangle, Ellipse, Freeform, Arrow `U`, Probe `X`,
    Circle ROI, Height, Spline ROI, Livewire contour, ETDRS grid, Drag
-   probe and Text, whose six new controls have no key yet), the view (Invert,
+   probe, Eraser, Sculptor and Text, whose eight new controls have no key
+   yet), the view (Invert,
    Rotate 90, Rotate planar, Flip horizontal, Flip vertical), the
    display (Pointer cross, Magnifier, Magnify lens with its factor list,
    Corners, Orientation letters), the
@@ -760,9 +761,28 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    pixels of the first anchor. The ETDRS grid needs isotropic Pixel
    Spacing or Imager Pixel Spacing, and its pointer readout names the
    region, with the nasal or temporal side when the image's Image
-   Laterality, or else its Laterality, names one. The drag probe shows
-   the column, row and modality value while held and keeps nothing. Save marks downloads one DICOM SR
-   TID 1500 file
+   Laterality, or else its Laterality, names one. The drag probe shows the column, row and modality value while
+   held and keeps nothing. The eraser removes every mark on the image
+   whose drawn geometry comes within ten screen pixels of the click, in
+   one undo step, and Undo brings it back. The sculptor pushes a freehand
+   or spline mark to the edge of the cursor circle, the circle sized from
+   the view and the distance to the contour, and the mark is measured
+   again. A sculpt drag that starts with no freehand or spline mark within
+   the cursor circle does nothing, a deliberate difference from
+   cornerstone3D 5.8.2, whose sculptor takes the nearest freehand mark at
+   any distance, so a stray drag across empty image would reshape a
+   distant contour, the quietly wrong edit this project avoids. Every
+   pushed point is clamped to the image extent, so a push cannot move a
+   freehand contour outside the picture and the label measures the image
+   for a freehand contour, while for a spline the pushed control points
+   stay inside the picture and the curve between them may leave it. The
+   eraser, the sculptor, Undo and Redo need the built
+   <code>packages/core/dist</code> like the region window, and say so when
+   it is missing. Undo and Redo sit on buttons beside Save marks and ride
+   Ctrl+Z and Ctrl+Shift+Z, Cmd+Z and Cmd+Shift+Z on a Mac, walking the
+   mark history of the open folder fifty entries deep, and each button is
+   disabled while its stack is empty. Opening another folder clears the
+   history with the marks. Save marks downloads one DICOM SR TID 1500 file
    per study for the Freeform, Rectangle, Ellipse, Length, Text, Circle,
    Height, Cobb, Bidirectional, Arrow, Probe, Spline and Livewire marks,
    and one Key Object Selection file per study for the key images. Nothing

@@ -393,6 +393,8 @@ describe("F203 slice D page halves", () => {
         // F-283 slice B's lens press handling, merged in from the sprint:
         // no lens is placed or armed in this harness.
         lensPressMode: () => "",
+        // F-284's held-sculpt guard in onPointerDown: no sculpt is held here.
+        sculpt: null,
         knownFunction: (fn: unknown) => (fn === "SIGMOID" ? "SIGMOID" : "LINEAR"),
         status: { textContent: "" },
         draft: null,
@@ -432,6 +434,8 @@ describe("F203 slice D page halves", () => {
         // F-283 slice B's lens press handling, merged in from the sprint:
         // no lens is placed or armed in this harness.
         lensPressMode: () => "",
+        // F-284's held-sculpt guard in onPointerDown: no sculpt is held here.
+        sculpt: null,
         knownFunction: (fn: unknown) => (fn === "SIGMOID" ? "SIGMOID" : "LINEAR"),
         status: { textContent: "" },
         draft: null,

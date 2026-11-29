@@ -682,6 +682,12 @@ const config = tseslint.config(
         // fetches the synthetic study's slices under node.
         notes: "readonly",
         keyImages: "readonly",
+        // F-284's hold row reads the page's active cell across its two
+        // cell wheel case, and its pass 6 rows read the page's held
+        // sculpt drag and release its capture through the wrap.
+        activeCell: "readonly",
+        sculpt: "readonly",
+        wrap: "readonly",
         // F-245 dicomweb.mjs hashes the canvas with crypto.subtle and reads the
         // page documents and cache generation to prove remote steps keep them.
         // The staged-release steps read the page's provider through
@@ -738,6 +744,14 @@ const config = tseslint.config(
         // F-226's forget.mjs bounds its node-side census fetches with
         // AbortSignal.timeout, so a process that stops answering fails.
         AbortSignal: "readonly",
+        // F-284's marks-history.mjs reads the page's annotation store and
+        // the remote ownership the new controls refuse under, and review
+        // pass 2's rows read the page's label writer. The page's
+        // displayedImage is reached through globalThis there, because
+        // other browser suites declare their own of the same name.
+        annState: "readonly",
+        remoteOwns: "readonly",
+        noteText: "readonly",
       },
     },
   },
