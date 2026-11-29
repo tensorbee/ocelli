@@ -674,3 +674,9 @@ prerequisite before CPU sampling changes.
 - **D1.** The visible draw is sent before any prefetch. `showIndex` schedules the neighbour prefetch only after the visible request has been sent, so a server that answers in order serves the image the reader is looking at first. A browser row at a Linear zoom records the order the server receives requests after a change and asserts that the visible draw is first and is answered before any neighbour.
 - **S1.** With D1 in place, the new waits are re-measured on this host and bounded with the margin the suite already uses for its other display waits, and their comments drop the flood as expected behaviour.
 - **N1.** The video commit key's comment says it is re-derived at the reply and reads the page-wide overlay flag. **N2.** The wait comment at interpolation.mjs around 1517 names what that draw does wait behind.
+
+## Lead rulings after slice C review pass 8
+
+- **D1.** Pass 7's ruling asked only for the visible draw to go first. The other two changes are undone. `schedulePrefetch` aborts the previous schedule again. Prefetch jobs stay out of `inflight`, so a draw never waits on a neighbour and the viewport's `superseded` guard never throws away a reply the reader asked for. A neighbour whose grey cannot fit in the cache budget is not prefetched, and a reply under a stale key is not remembered. A row makes two changes with no drain between them, invert twice and invert then scroll, and asserts each paints within the time of one render after it is asked, measured against the tree before this round.
+- **S1.** The comment that justified removing the abort goes with it. No comment claims a hold or an ordering the code does not show.
+- **N1.** The cleared drag wait uses the suite's display-wait margin, as its siblings do.
