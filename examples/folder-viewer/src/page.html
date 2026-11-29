@@ -4442,22 +4442,20 @@ document.addEventListener("pointerdown", (event) => {
 // the sculpt lifts first. The gate remembers each pointer whose press it
 // refused and refuses that pointer's pointerup and click, whether or not
 // the sculpt is still held by then.
-// The lead ruling after review pass 11, D1: the page must never stay inert
-// once the sculpt has ended. The memory forgets a pointer on its pointerup
-// or pointercancel, on a new pointerdown from the same pointer with no
-// sculpt held, on a pointermove or pointerover from it with buttons 0, and
-// on blur or visibilitychange to hidden with no sculpt held. The up and
-// click layer of the memory survives the pointerup and the blur, so a
-// refused pointer's late pointerup and click stay refused until that
-// pointer's click consumes them, and the pass 10 D1 late-click refusal
-// stands. The lead ruling after review pass 10, D2: for as long as the
+// The lead ruling after review pass 11, D1, as amended by the lead ruling
+// after review pass 12, S1: the page must never stay inert once the sculpt
+// has ended. The memory forgets a pointer at its pointer's lift or cancel,
+// on a fresh press from the same pointer with no sculpt held, and on a
+// pointermove or pointerover from it with buttons 0. The up and click
+// layer of the memory survives the pointerup and the blur, so a refused
+// pointer's late pointerup and click stay refused until that pointer's
+// click consumes them, and the pass 10 D1 late-click refusal stands. The lead ruling after review pass 10, D2: for as long as the
 // hold lasts, a class on the document root takes pointer input away from
 // the toolbar, the panels and every form control, so a default action such
 // as a range drag cannot start. The lead ruling after review pass 11, D1:
 // the class is tied to the held sculpt alone and lifts when the sculpt
 // ends, whatever refused pointers remain, so a lost press can never leave
 // the page's controls inert.
-const sculptRefused = new Set();
 const sculptRefusedUp = new Set();
 function updateSculptHold() {
   document.documentElement.classList.toggle("sculpt-hold", Boolean(sculpt));
@@ -4469,27 +4467,22 @@ function sculptHoldGate(event) {
       // The lead ruling after review pass 11, D1: a fresh press from the
       // same pointer proves any refused press of that pointer is over, so
       // the memory forgets it and this press is never refused for it.
-      sculptRefused.delete(id);
       sculptRefusedUp.delete(id);
       return;
     }
     if (id === sculpt.pointer) return;
-    sculptRefused.add(id);
     sculptRefusedUp.add(id);
     event.preventDefault();
     event.stopPropagation();
     return;
   }
   if (event.type === "pointercancel") {
-    sculptRefused.delete(id);
     sculptRefusedUp.delete(id);
     return;
   }
   if (event.type === "pointerup") {
     if (!sculptRefusedUp.has(id)) return;
-    // The press is over, so the press layer of the memory forgets the
-    // pointer, while the up and click layer stays for the click.
-    sculptRefused.delete(id);
+    // The up and click layer stays for the click that follows the lift.
     event.preventDefault();
     event.stopPropagation();
     return;
@@ -4499,8 +4492,7 @@ function sculptHoldGate(event) {
     // button held proves the refused press is over, even where the browser
     // never delivered its pointerup, so the memory forgets the pointer
     // before the user has to press again.
-    if (event.buttons === 0 && (sculptRefused.has(id) || sculptRefusedUp.has(id))) {
-      sculptRefused.delete(id);
+    if (event.buttons === 0 && sculptRefusedUp.has(id)) {
       sculptRefusedUp.delete(id);
     }
     return;
@@ -4523,16 +4515,14 @@ document.addEventListener("pointercancel", sculptHoldGate, true);
 document.addEventListener("click", sculptHoldGate, true);
 document.addEventListener("pointermove", sculptHoldGate, true);
 document.addEventListener("pointerover", sculptHoldGate, true);
-// The lead ruling after review pass 11, D1: the backstop for a touch whose
-// end never arrives. While no sculpt is held, the page losing the pointer
-// or being hidden clears the refused-press memory, though not the up and
-// click layer, so the late-click refusal of the pass 10 D1 ruling stands.
-window.addEventListener("blur", () => {
-  if (!sculpt) sculptRefused.clear();
-});
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden" && !sculpt) sculptRefused.clear();
-});
+// The lead ruling after review pass 12, S1: the refusing layer keeps no
+// blur or visibilitychange clear and deliberately survives a blur, so a
+// touch pressed under the sculpt still cannot click after the sculpt ends.
+// The pass 11 ruling's blur and visibilitychange forgetting clause needs no
+// code once the hold class is tied to the held sculpt alone, because the
+// class already lifts with the sculpt whatever refused pointers remain, and
+// clearing the refusing layer on blur would reopen the pass 10 D1 late
+// click for a touch held across a blur.
 referenceButton.addEventListener("click", () => setReference(!showReference));
 sliceInterButton.addEventListener("click", () => setSliceInter(!activeViewport()?.sliceInter));
 overlayGridButton.addEventListener("click", () => setOverlayGrid(!activeViewport()?.overlayGrid));

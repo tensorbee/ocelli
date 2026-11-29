@@ -1881,16 +1881,19 @@ export async function observeSculptor(page, seen) {
   if (JSON.stringify(d2HoldRingAfter.points) !== JSON.stringify(d2HoldRing.points)) {
     throw new Error("the hold class row changed the ring's points");
   }
-  // The lead ruling after review pass 11, D1, row one: a refused mouse
-  // press that never lifts, then the sculpt ends, then a click on a tool
-  // button acts. The sculpt is held by a CDP touch pressed one image px
-  // inside the pushed ring's farthest vertex from its centroid, the press
-  // point the held drag starts from. A synthetic mouse pointerdown on the
-  // toolbar is refused and its pointerup never arrives, then the touch
-  // lifts and the sculpt ends. The hold class lifts with the sculpt even
-  // though the refused mouse press never lifted, and a real mouse click on
-  // the length tool then acts, because the gate's memory forgets the
-  // refused pointer at the fresh press from the same pointer with no
+  // The lead ruling after review pass 11, D1, row one, as amended by the
+  // lead ruling after review pass 12, S1: a refused mouse press that never
+  // lifts, then the sculpt ends, then a mouse press and lift on a tool
+  // button with no move first acts. The sculpt is held by a CDP touch
+  // pressed one image px inside the pushed ring's farthest vertex from its
+  // centroid, the press point the held drag starts from. A synthetic mouse
+  // pointerdown on the toolbar is refused and its pointerup never arrives,
+  // then the touch lifts and the sculpt ends. The hold class lifts with the
+  // sculpt even though the refused mouse press never lifted. The real
+  // mouse was moved over the length tool before the refused press, so the
+  // later press and lift dispatch no move, and no buttons 0 pointermove
+  // can clear the gate's memory: the only path that lets the click act is
+  // the fresh press clear, a new pointerdown from the same pointer with no
   // sculpt held. Columns (0028,0011) and Rows (0028,0010) of PS3.3 C.7.6.3
   // fix the picture the press point is read against.
   const r12Session = await page.context().newCDPSession(page);
@@ -1917,6 +1920,10 @@ export async function observeSculptor(page, seen) {
   if (!r12Press) throw new Error("the pass 11 ruling rows found no press point on the ring");
   const r12LengthBox = await page.locator("#tool-length").boundingBox();
   const r12LengthCentre = [r12LengthBox.x + r12LengthBox.width / 2, r12LengthBox.y + r12LengthBox.height / 2];
+  // The mouse sits over the length tool before the refused press, so the
+  // later press and lift need no move and cannot reach the buttons 0
+  // clearing clause.
+  await page.mouse.move(r12LengthCentre[0], r12LengthCentre[1]);
   await r12Session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: r12Press[0], y: r12Press[1], id: 7 }] });
   if (!(await page.evaluate(() => Boolean(sculpt) && document.documentElement.classList.contains("sculpt-hold")))) {
     throw new Error("the pass 11 first row's touch press never held a sculpt drag");
@@ -1932,9 +1939,13 @@ export async function observeSculptor(page, seen) {
   if (await page.evaluate(() => document.documentElement.classList.contains("sculpt-hold"))) {
     throw new Error("the hold class stayed on after the sculpt ended, with a refused mouse press that never lifted");
   }
-  await page.mouse.click(r12LengthCentre[0], r12LengthCentre[1]);
+  // A mouse press and lift with no move first: no buttons 0 pointermove
+  // runs before the press, so only the fresh press clear can let the
+  // click act.
+  await page.mouse.down();
+  await page.mouse.up();
   if ((await page.evaluate(() => tool)) !== "length") {
-    throw new Error("a click on the length tool did not act after the sculpt ended with a refused mouse press that never lifted");
+    throw new Error("a mouse press and lift on the length tool did not act after the sculpt ended with a refused mouse press that never lifted");
   }
   await page.locator("#tool-sculpt").click();
   if ((await page.evaluate(() => tool)) !== "sculpt") {
