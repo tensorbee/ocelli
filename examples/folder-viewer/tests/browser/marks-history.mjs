@@ -3092,7 +3092,7 @@ export async function observeRemote(chromium, binary, seen) {
     seen.push("remote refusals named, local marks kept");
   } finally {
     await browser.close();
-    if (server) await stopViewer(server);
+    if (server) await stopViewer(server.child);
     if (upstream) await upstream.close();
   }
 }

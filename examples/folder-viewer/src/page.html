@@ -4444,12 +4444,13 @@ document.addEventListener("pointerdown", (event) => {
 // the sculpt is still held by then.
 // The lead ruling after review pass 11, D1, as amended by the lead ruling
 // after review pass 12, S1: the page must never stay inert once the sculpt
-// has ended. The memory forgets a pointer at its pointer's lift or cancel,
-// on a fresh press from the same pointer with no sculpt held, and on a
-// pointermove or pointerover from it with buttons 0. The up and click
-// layer of the memory survives the pointerup and the blur, so a refused
-// pointer's late pointerup and click stay refused until that pointer's
-// click consumes them, and the pass 10 D1 late-click refusal stands. The lead ruling after review pass 10, D2: for as long as the
+// has ended. The memory forgets a pointer at the click that follows its
+// lift, at its cancel, on a fresh press from the same pointer with no
+// sculpt held, and on a pointermove or pointerover from it with buttons 0.
+// It survives the pointerup and the blur, so a refused pointer's late
+// pointerup and click stay refused until that click consumes them, and the
+// pass 10 D1 late-click refusal stands.
+// The lead ruling after review pass 10, D2: for as long as the
 // hold lasts, a class on the document root takes pointer input away from
 // the toolbar, the panels and every form control, so a default action such
 // as a range drag cannot start. The lead ruling after review pass 11, D1:
