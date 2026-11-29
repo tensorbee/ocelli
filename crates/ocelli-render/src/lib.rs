@@ -122,8 +122,8 @@ pub use gpu::{
 };
 pub use graph::{
     BlendMode, Dirty, FrameOutcome, GraphError, LabelmapDrawError, Pass, PassKind, PipelineFamily,
-    PipelineKey, RayAxis, RenderGraph, STORED_FORMAT, SegPass, SlabPass, StackPass, Upload,
-    UploadError, ViewportId, VolumeBrick, VolumePass, VolumeRaySource, device_camera_words,
+    PipelineKey, RayAxis, RenderGraph, STORED_FORMAT, SegPass, SlabPass, SlabTag, StackPass,
+    Upload, UploadError, ViewportId, VolumeBrick, VolumePass, VolumeRaySource, device_camera_words,
     sampled_texture_limit, tier_b_fragment_module, volume_ray_admission, volume_ray_module,
 };
 pub use interpolation::{

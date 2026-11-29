@@ -403,7 +403,7 @@ use ocelli_volume::OrthoPlane;
 let frame = volume.slab_plane(OrthoPlane::Axial { slice: 40.0 })?;
 let image = volume.slab_samples(frame, 10.0)?;            // thickness in mm
 
-graph.show_slab(&amp;ctx, &amp;adapter, viewport, &amp;image, BlendMode::Mip)?;
+graph.show_slab(&amp;ctx, &amp;adapter, viewport, &amp;image, BlendMode::Mip, None)?;
 // BlendMode::MinIp and BlendMode::Average are the other two reductions.</code></pre>
 </details>
     <p class="tiers">MIP, MinIP and average reduce stored samples and then apply the one existing VOI stage. Tiers A and B draw it. Tier C returns unavailable, because there is no CPU reducer.</p>

@@ -9,9 +9,9 @@ use ocelli_pixel::{
     VoiTransform,
 };
 use ocelli_render::{
-    BlendMode, FrameOutcome, Pass, PassKind, PipelineFamily, PipelineKey, RenderGraph, SegPass,
-    SlabError, SlabPass, StackPass, StoredRoute, Tier, VOI_WGSL, ViewportId, VoiParams,
-    fragment_keys_for, present_slab, slab_blend_code, slab_compile_list, slab_module,
+    BlendMode, FrameOutcome, Pass, PassKind, PipelineFamily, PipelineKey, PlaneStamp, RenderGraph,
+    SegPass, SlabError, SlabPass, SlabTag, StackPass, StoredRoute, Tier, VOI_WGSL, ViewportId,
+    VoiParams, fragment_keys_for, present_slab, slab_blend_code, slab_compile_list, slab_module,
 };
 use ocelli_seg::{LabelColourLut, LabelGrid, LabelStyle, Representation, Rgba8};
 use ocelli_volume::{PlaneSample, SlabImage};
@@ -456,6 +456,7 @@ fn one_submit_for_a_slab_and_a_stack() {
                 slab,
                 &one_sample(PlaneSample::Present(200.0)),
                 BlendMode::Mip,
+                None,
             )
             .is_ok()
     );
@@ -539,6 +540,7 @@ fn an_absent_slab_pixel_is_not_painted_zero() {
                 slab,
                 &one_sample(PlaneSample::Absent),
                 BlendMode::Composite,
+                None,
             )
             .is_ok()
     );
@@ -605,7 +607,7 @@ fn slab_blend_readback_follows_one_voi_after_the_stored_reduction() {
     let mut draw = |blend, expected: f32| {
         assert!(
             graph
-                .show_slab(&context, &adapter, slab, &image, blend)
+                .show_slab(&context, &adapter, slab, &image, blend, None)
                 .is_ok()
         );
         assert_eq!(
@@ -827,7 +829,7 @@ fn the_fitted_camera_carries_the_positive_slope_reduction() {
     for (blend, wanted) in expected {
         assert!(
             graph
-                .show_slab(&context, &adapter, slab, &image, blend)
+                .show_slab(&context, &adapter, slab, &image, blend, None)
                 .is_ok()
         );
         assert_eq!(
@@ -952,7 +954,7 @@ fn the_fitted_camera_carries_the_negative_slope_swap() {
     for (blend, wanted) in expected {
         assert!(
             graph
-                .show_slab(&context, &adapter, slab, &image, blend)
+                .show_slab(&context, &adapter, slab, &image, blend, None)
                 .is_ok()
         );
         assert_eq!(
@@ -1068,7 +1070,7 @@ fn a_panned_slab_on_an_unbound_target_reads_the_clear_colour() {
     assert!(graph.set_view(&context, slab, fitted_camera(), 1.0).is_ok());
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Composite)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Composite, None)
             .is_ok()
     );
     assert_eq!(
@@ -1101,7 +1103,7 @@ fn a_panned_slab_on_an_unbound_target_reads_the_clear_colour() {
     assert!(graph.set_view(&context, slab, panned_camera(), 1.0).is_ok());
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Composite)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Composite, None)
             .is_ok()
     );
     assert_eq!(
@@ -1251,7 +1253,7 @@ fn the_slab_average_reduces_pre_applied_modality_values() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1319,7 +1321,7 @@ fn the_stale_slab_clears_and_recovers_on_a_restage() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1361,7 +1363,7 @@ fn the_stale_slab_clears_and_recovers_on_a_restage() {
     // 130.61279296875 under pair B's window, the red channel 0x3F032000.
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1423,7 +1425,7 @@ fn a_return_to_the_staged_pair_is_not_stale() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1450,7 +1452,7 @@ fn a_return_to_the_staged_pair_is_not_stale() {
     assert!(graph.set_voi(&context, slab, &back).is_ok());
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1532,7 +1534,7 @@ fn a_stale_slab_leaves_the_base_layer_in_the_shared_target_intact() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1580,7 +1582,7 @@ fn a_stale_slab_leaves_the_base_layer_in_the_shared_target_intact() {
     // redraws over the stack's fresh grey.
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1673,7 +1675,7 @@ fn a_stale_stack_clears_for_a_fresh_slab_on_the_shared_target() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, slab, &image, BlendMode::Average)
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
             .is_ok()
     );
     assert_eq!(
@@ -1795,12 +1797,26 @@ fn two_slabs_on_one_target_keep_only_the_fresh_pixels_when_one_is_stale() {
     };
     assert!(
         graph
-            .show_slab(&context, &adapter, stale, &stale_image, BlendMode::Average)
+            .show_slab(
+                &context,
+                &adapter,
+                stale,
+                &stale_image,
+                BlendMode::Average,
+                None
+            )
             .is_ok()
     );
     assert!(
         graph
-            .show_slab(&context, &adapter, fresh, &fresh_image, BlendMode::Average)
+            .show_slab(
+                &context,
+                &adapter,
+                fresh,
+                &fresh_image,
+                BlendMode::Average,
+                None
+            )
             .is_ok()
     );
     assert_eq!(
@@ -1977,4 +1993,264 @@ fn a_stale_stack_clears_after_an_overlay_stops_encoding_on_the_shared_target() {
     assert_eq!(cleared[1].to_bits(), 0.0_f32.to_bits());
     assert_eq!(cleared[2].to_bits(), 0.0_f32.to_bits());
     assert_eq!(cleared[3].to_bits(), 1.0_f32.to_bits());
+}
+
+/// **AC16, a blend change and a window change on a slab row stage nothing.**
+///
+/// `slab_stagings` counts successful stagings. The row stages once, then
+/// changes the blend through `set_slab_blend` and the window through
+/// `set_voi`, and the counter names neither: a control that recomputes or
+/// restages on a blend or window change would move it. The window change
+/// moves the staged rescale pair, so the next `show_slab` of the same
+/// image re-stages and the counter moves to two, which proves the counter
+/// was live across both changes. Each change still draws one frame.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_blend_or_window_change_on_a_slab_row_stages_nothing() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = SlabImage {
+        width: 1,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 2,
+        samples: vec![PlaneSample::Present(2371.5), PlaneSample::Present(2372.5)],
+    };
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 1);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+
+    assert!(graph.set_slab_blend(slab, BlendMode::Mip).is_ok());
+    assert_eq!(graph.slab_stagings(), 1, "a blend change restaged the slab");
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+
+    // Pair B's chain: rescale `0x3D47EF8C` / `0xC52D91AC`, window centre
+    // `0xC5265588` width 2.0. The staged pair differs, so the next equal
+    // image re-stages.
+    let pair_b = pair_chain(SLOPE_B, INTERCEPT_B, 0xC526_5588, 0x4000_0000);
+    assert_eq!(graph.set_voi(&context, slab, &pair_b), Ok(()));
+    assert_eq!(
+        graph.slab_stagings(),
+        1,
+        "a window change restaged the slab"
+    );
+
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Mip, None)
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 2);
+}
+
+/// **AC17, an equal slab request stages nothing.**
+///
+/// The lifecycle row's graph half: a second `show_slab` of the same image
+/// and blend takes the equal branch, which re-stages nothing, so
+/// `slab_stagings` stays at one. A lifecycle that adopted a duplicate
+/// texture on the late equal reply would move it.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn an_equal_slab_request_leaves_the_staging_counter_alone() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = SlabImage {
+        width: 1,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 2,
+        samples: vec![PlaneSample::Present(2371.5), PlaneSample::Present(2372.5)],
+    };
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 1);
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Average, None)
+            .is_ok()
+    );
+    assert_eq!(
+        graph.slab_stagings(),
+        1,
+        "an equal slab request re-staged the slab"
+    );
+    assert_eq!(
+        graph.tick(&context),
+        FrameOutcome::Submitted {
+            viewports: 1,
+            passes: 1
+        }
+    );
+}
+
+/// The slab identity the graph holds, the pattern F-203's ruling D2 gave
+/// `show_ortho` and `held_plane`: `held_slab` answers what the graph
+/// staged and never the request a skipped stage left unanswered, and
+/// `None` names no slab. The thickness is hand-computed: the row's image
+/// stages two samples at a 2.5 mm step, whose centres span
+/// (2 - 1) * 2.5 mm = 2.5 mm, the span the inclusive half window's inverse
+/// `Volume::slab_thickness_for` returns for one step (PS3.3 C.7.6.2).
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn the_held_slab_names_what_the_graph_staged() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = SlabImage {
+        width: 1,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 2,
+        samples: vec![PlaneSample::Present(2371.5), PlaneSample::Present(2372.5)],
+    };
+    assert_eq!(graph.held_slab(slab), None, "an unstaged row holds no slab");
+
+    let stamp = PlaneStamp::new(0, 2.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Average,
+                Some(stamp)
+            )
+            .is_ok()
+    );
+    let Some(tag) = graph.held_slab(slab) else {
+        unreachable!("a staged slab holds the identity its caller named")
+    };
+    assert_eq!(tag.plane(), stamp);
+    // The samples span (2 - 1) * 2.5 mm = 2.5 mm exactly, so the bits are
+    // the literal's.
+    assert_eq!(tag.thickness_mm().to_bits(), 2.5_f32.to_bits());
+    assert_eq!(tag.blend(), BlendMode::Average);
+    assert_eq!(tag.width(), 1);
+    assert_eq!(tag.height(), 1);
+    assert_eq!(tag.sample_count(), 2);
+
+    // A blend change keeps the held blend in step and the plane standing.
+    assert!(graph.set_slab_blend(slab, BlendMode::Mip).is_ok());
+    let Some(held) = graph.held_slab(slab) else {
+        unreachable!("a held slab survives a blend change")
+    };
+    assert_eq!(held.blend(), BlendMode::Mip);
+    assert_eq!(held.plane(), stamp);
+
+    // An equal request stages nothing and leaves the identity standing.
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &image, BlendMode::Mip, None)
+            .is_ok()
+    );
+    assert_eq!(graph.held_slab(slab).map(SlabTag::plane), Some(stamp));
+
+    // A re-stage with no identity answers None: None names no slab.
+    let changed = SlabImage {
+        samples: vec![PlaneSample::Present(2373.5), PlaneSample::Present(2374.5)],
+        ..image
+    };
+    assert!(
+        graph
+            .show_slab(&context, &adapter, slab, &changed, BlendMode::Mip, None)
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 2);
+    assert_eq!(graph.held_slab(slab), None, "None names no slab");
 }

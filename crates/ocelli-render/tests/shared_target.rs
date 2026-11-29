@@ -720,7 +720,7 @@ fn stage_slab(
     };
     assert!(
         graph
-            .show_slab(context, adapter, id, &image, BlendMode::Average)
+            .show_slab(context, adapter, id, &image, BlendMode::Average, None)
             .is_ok()
     );
     SlabStaging { id, image }
@@ -878,7 +878,8 @@ fn restage_slab(
                 adapter,
                 staged.id,
                 &staged.image,
-                BlendMode::Average
+                BlendMode::Average,
+                None,
             )
             .is_ok()
     );
@@ -1973,7 +1974,8 @@ fn a_viewport_that_cannot_encode_triggers_no_mark() {
                         &adapter,
                         unrelated.id,
                         &unrelated.image,
-                        BlendMode::Average
+                        BlendMode::Average,
+                        None,
                     )
                     .is_ok()
             );
@@ -2269,6 +2271,7 @@ fn the_grouped_load_op_clears_the_withdrawn_pixel() {
                     samples: vec![PlaneSample::Absent, PlaneSample::Present(2372.5)],
                 },
                 BlendMode::Average,
+                None,
             )
             .is_ok()
     );

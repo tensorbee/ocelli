@@ -164,6 +164,68 @@ pub struct SlabPass {
     pub voi: VoiParams,
 }
 
+/// The identity of the slab one draw requested and one `show_slab` staged,
+/// what [`RenderGraph::held_slab`] reads back after the tick, in the
+/// pattern F-203's ruling D2 gave `show_ortho` and `held_plane`. The
+/// fields are private, so no caller can build an answer the graph never
+/// stored.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlabTag {
+    /// The plane request the slab slices, the caller identity `show_slab`
+    /// stored with the staged textures.
+    plane: PlaneStamp,
+    /// The span the staged samples cover in millimetres, the first and
+    /// last sampled index steps' distance, the inclusive half window's
+    /// inverse.
+    thickness_mm: f32,
+    /// The blend the staged slab draws with.
+    blend: BlendMode,
+    /// The staged value texture's width.
+    width: u32,
+    /// The staged value texture's height.
+    height: u32,
+    /// The staged value texture's sample count.
+    sample_count: u32,
+}
+
+impl SlabTag {
+    /// The plane request the slab slices.
+    #[must_use]
+    pub fn plane(self) -> PlaneStamp {
+        self.plane
+    }
+
+    /// The span the staged samples cover, in millimetres.
+    #[must_use]
+    pub fn thickness_mm(self) -> f32 {
+        self.thickness_mm
+    }
+
+    /// The blend the staged slab draws with.
+    #[must_use]
+    pub fn blend(self) -> BlendMode {
+        self.blend
+    }
+
+    /// The staged value texture's width.
+    #[must_use]
+    pub fn width(self) -> u32 {
+        self.width
+    }
+
+    /// The staged value texture's height.
+    #[must_use]
+    pub fn height(self) -> u32 {
+        self.height
+    }
+
+    /// The staged value texture's sample count.
+    #[must_use]
+    pub fn sample_count(self) -> u32 {
+        self.sample_count
+    }
+}
+
 /// The segmentation overlay payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegPass {
@@ -387,6 +449,19 @@ pub enum GraphError {
     /// VOI text, all land here. `PreApplied` is legal on every pass.
     #[error("the declared container route is refused for this pass")]
     RouteInvalid,
+    /// `move_surface` was offered a `from` that holds no attached surface.
+    ///
+    /// A unit variant rather than a wrapper of [`SurfaceError`], because
+    /// this error derives `Copy` and `SurfaceError` does not, its
+    /// `Create` variant holding a `String`. It is the graph's own name for
+    /// the condition `reconfigure_surface` refuses with
+    /// [`SurfaceError::NotAttached`].
+    #[error("this viewport has no attached surface to move")]
+    SurfaceNotAttached,
+    /// `move_surface` was offered a `to` that already holds a surface, so
+    /// a second surface would bind to one canvas.
+    #[error("this viewport already holds an attached surface")]
+    SurfaceAlreadyBound,
 }
 
 /// Preferred stored-sample format. The constant stays `R32Float`.
@@ -1148,6 +1223,14 @@ struct SlotState {
     /// no plane, and a refused upload leaves the previous identity
     /// standing, because this is written after the texture write.
     held_plane: Option<PlaneStamp>,
+    /// The identity of the slab the slot's binding staged, what
+    /// `show_slab` stored beside it, in the pattern `held_plane` set. It
+    /// clears wherever the slab binding does, registration, `rebind`,
+    /// `rebind_stored` and `install_recovered` among them, so the
+    /// accessor never names a slab the slot does not hold. An equal
+    /// request and a same-pixels blend change store nothing and leave it
+    /// standing, with the blend kept in step.
+    held_slab: Option<SlabTag>,
     /// Whether the owned stored texture holds an upload. Registration and
     /// `rebind_stored` create the texture zero-initialised, so a stored row
     /// with no upload holds no plane yet, and the tick does not schedule it
@@ -1476,6 +1559,7 @@ impl Registry {
                     interpolation: Interpolation::Nearest,
                     orthographic: false,
                     held_plane: None,
+                    held_slab: None,
                     stored_uploaded: false,
                     surface_bound: false,
                     opacity: OpacityTable::preset(OpacityPreset::Flat),
@@ -1634,6 +1718,12 @@ pub struct RenderGraph {
     /// Folded-table content writes driven by `set_voi`. A registration, an
     /// upload and a device-loss rebuild do not increment it.
     modality_uploads: u64,
+    /// Successful slab stagings, one per `show_slab` that staged textures.
+    /// An equal request and a same-pixels blend change stage nothing and
+    /// do not increment it, and neither do `set_slab_blend` and `set_voi`.
+    /// `uploads` does not count slabs, so this is the only observable a
+    /// no-restage claim on a slab row can assert on.
+    slab_stagings: u64,
     /// One 3D texture per uploaded brick. `set_voi` does not touch this.
     bricks: BrickResidency,
     /// Bytes last accepted for each brick. Cleared with the textures.
@@ -1746,6 +1836,20 @@ impl RenderGraph {
     /// it.
     pub fn modality_uploads(&self) -> u64 {
         self.modality_uploads
+    }
+
+    /// How many slab stagings have been written.
+    ///
+    /// One per successful [`RenderGraph::show_slab`] that staged textures.
+    /// An equal request and a same-pixels blend change stage nothing and do
+    /// not increment it, and neither do [`RenderGraph::set_slab_blend`] and
+    /// [`RenderGraph::set_voi`], which is the observable half of the
+    /// acceptance rule that a blend or window change on a slab row is a
+    /// mark, never a recompute or a restage. [`RenderGraph::uploads`] does
+    /// not count slabs, so this is the only observable a no-restage claim
+    /// on a slab row can assert on.
+    pub fn slab_stagings(&self) -> u64 {
+        self.slab_stagings
     }
 
     /// How many brick uploads have been written.
@@ -1881,6 +1985,7 @@ impl RenderGraph {
             uploads: 0,
             lut_uploads: 0,
             modality_uploads: 0,
+            slab_stagings: 0,
             bricks: BrickResidency::new(),
             brick_stamps: BTreeMap::new(),
             fusion: None,
@@ -2296,6 +2401,7 @@ impl RenderGraph {
             // identity clears with the upload, D2's pass 10 ruling.
             state.stored_uploaded = false;
             state.held_plane = None;
+            state.held_slab = None;
             if matches!(route, StoredRoute::Tabled { .. }) {
                 state.table_format = Some(format);
             }
@@ -2598,6 +2704,80 @@ impl RenderGraph {
         Ok(())
     }
 
+    /// Move a viewport's one bound surface to another viewport.
+    ///
+    /// Each cell of an MPR layout holds one canvas, and F-253 gives each
+    /// cell a second render row, so the cell's one surface moves between
+    /// its plane row and its slab row. This drops `from`'s held frame
+    /// texture, moves the attached surface, sets both rows'
+    /// `surface_bound` and marks `to` camera dirty, with no upload and no
+    /// reconfigure. The flag, frame texture and dirt transition is one
+    /// private helper over the registry, `surface_handover_state`, so an
+    /// in-crate row can drive the same transition through the fixture seam
+    /// `place_surface_bound_for_fixture`, which a native test needs because
+    /// it cannot hold a surface.
+    ///
+    /// The bound state the handover reads is the registry flag
+    /// `bind_surface` writes beside the object it stores, and the graph's
+    /// own transitions keep the two together, so the refusals read the
+    /// flag.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::UnknownViewport`] for a `from` or a `to` this graph
+    /// never issued. [`GraphError::SurfaceNotAttached`] for a `from` with
+    /// no attached surface. [`GraphError::SurfaceAlreadyBound`] for a `to`
+    /// that already holds a surface, so a second surface is never bound to
+    /// one canvas. Each refusal changes nothing.
+    pub fn move_surface(&mut self, from: ViewportId, to: ViewportId) -> Result<(), GraphError> {
+        let from_index = usize::try_from(from.0).unwrap_or(usize::MAX);
+        let to_index = usize::try_from(to.0).unwrap_or(usize::MAX);
+        let bound = |index: usize| {
+            self.registry
+                .states
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(|state| state.surface_bound)
+        };
+        let (Some(from_bound), Some(to_bound)) = (bound(from_index), bound(to_index)) else {
+            return Err(GraphError::UnknownViewport);
+        };
+        if !from_bound {
+            return Err(GraphError::SurfaceNotAttached);
+        }
+        if to_bound {
+            return Err(GraphError::SurfaceAlreadyBound);
+        }
+        let moved = self.surfaces.get_mut(from_index).and_then(Option::take);
+        if let Some(slot) = self.surfaces.get_mut(to_index) {
+            *slot = moved;
+        }
+        self.surface_handover_state(from_index, to_index);
+        Ok(())
+    }
+
+    /// The registry half of [`RenderGraph::move_surface`]: the flag, frame
+    /// texture and dirt transition, over the registry alone.
+    ///
+    /// [`RenderGraph::move_surface`] calls this beside the attached
+    /// surface's move. An in-crate row drives the same transition through
+    /// the fixture seam, which is why the registry state alone is one
+    /// helper and the object move is not part of it.
+    fn surface_handover_state(&mut self, from_index: usize, to_index: usize) {
+        // The frame texture borrows the surface, so it goes first, and a
+        // texture acquired from `from` is not valid for `to`'s next frame.
+        if let Some(held) = self.frame_textures.get_mut(from_index) {
+            *held = None;
+        }
+        if let Some(Some(state)) = self.registry.states.get_mut(from_index) {
+            state.surface_bound = false;
+        }
+        if let Some(Some(state)) = self.registry.states.get_mut(to_index) {
+            state.surface_bound = true;
+            state.dirty.camera = true;
+        }
+    }
+
     /// Rebind a viewport's GPU objects after a device rebuild.
     ///
     /// `install_recovered` drops every per-viewport object the dead device
@@ -2651,6 +2831,10 @@ impl RenderGraph {
             };
             state.content_stale = false;
             state.dirty = Dirty::full();
+            // The slot below is recreated, so any slab binding it staged
+            // was dropped with the old one: the accessor never names a
+            // slab the slot does not hold.
+            state.held_slab = None;
         }
         let slot = self
             .create_gpu_slot(
@@ -2756,9 +2940,11 @@ impl RenderGraph {
             // no upload again, S4's ruling: the caller uploads before the
             // tick schedules the row. The plane identity clears with the
             // upload, D2's pass 10 ruling: the accessor never names a
-            // plane the zeroed texture does not hold.
+            // plane the zeroed texture does not hold. The slot was
+            // recreated too, so no slab identity survives it.
             state.stored_uploaded = false;
             state.held_plane = None;
+            state.held_slab = None;
         }
         let slot = self
             .create_gpu_slot(
@@ -4417,12 +4603,23 @@ impl RenderGraph {
     /// [`SlabError::BlendUnavailable`] and does not bind composite. A
     /// dimension above [`crate::caps::Caps::max_tex_3d`] returns
     /// [`SlabError::ExtentUnavailable`]. The tick encodes this viewport only
-    /// after a successful upload. `uploads` does not change.
+    /// after a successful upload. `uploads` does not change, and neither
+    /// does [`RenderGraph::slab_stagings`] on the branches that stage
+    /// nothing.
     ///
-    /// Equal samples, step, index step, count, size and blend do not allocate
-    /// a new texture and do not mark dirt. A blend change keeps the textures
-    /// and marks data dirty. A failed upload drops the staged textures and
-    /// keeps the last binding.
+    /// Equal samples, step, index step, count, size and blend re-stage
+    /// nothing: no new texture, and the data mark only, so a frame a stale
+    /// clear wiped draws again. A blend change keeps the textures and marks
+    /// data dirty. A failed upload drops the staged textures and keeps the
+    /// last binding.
+    ///
+    /// `stamp` is the slab's identity, the plane request the slab slices,
+    /// stored beside the binding on a full stage, D2's lead ruling in the
+    /// pattern `show_ortho` and `held_plane` set. An equal request and a
+    /// same-pixels blend change store nothing and leave the previous
+    /// identity standing, with the held blend kept in step, and `None`
+    /// names no slab, which a full stage carrying it answers as `None`
+    /// through [`RenderGraph::held_slab`].
     ///
     /// # Errors
     ///
@@ -4434,6 +4631,7 @@ impl RenderGraph {
         id: ViewportId,
         image: &SlabImage,
         blend: BlendMode,
+        stamp: Option<PlaneStamp>,
     ) -> Result<(), SlabError> {
         let max_tex_3d = ctx.caps().max_tex_3d;
         let viewport_is_slab = match self.slot_state(id) {
@@ -4450,7 +4648,7 @@ impl RenderGraph {
             blend,
             image,
             max_tex_3d,
-            |image| self.commit_slab(ctx, adapter, id, image, blend),
+            |image| self.commit_slab(ctx, adapter, id, image, blend, stamp),
         )
     }
 
@@ -4461,6 +4659,7 @@ impl RenderGraph {
         id: ViewportId,
         image: &SlabImage,
         blend: BlendMode,
+        stamp: Option<PlaneStamp>,
     ) -> Result<(), UploadError> {
         let index = usize::try_from(id.0).unwrap_or(usize::MAX);
         if self.gpu.get(index).and_then(Option::as_ref).is_none() {
@@ -4502,6 +4701,15 @@ impl RenderGraph {
                 {
                     binding.stamp.blend = blend;
                 }
+                // The same pixels re-staged nothing, but the blend moved, so
+                // the held identity's blend stays in step with the stamp. The
+                // plane request is not rewritten: a skipped stage stores
+                // nothing and leaves the identity standing.
+                if let Some(state) = self.registry.state_mut(id)
+                    && let Some(tag) = state.held_slab.as_mut()
+                {
+                    tag.blend = blend;
+                }
                 self.mark_slab_blend(id, blend);
                 return Ok(());
             }
@@ -4530,6 +4738,21 @@ impl RenderGraph {
         if let Some(slot) = self.gpu.get_mut(index).and_then(Option::as_mut) {
             slot.slab = Some(staged_binding);
         }
+        // The stage succeeded, and the equal and same-pixels branches above
+        // returned without reaching this, so the counter names exactly the
+        // stagings that wrote textures.
+        self.slab_stagings += 1;
+        let thickness_mm = Self::slab_thickness_mm(image);
+        if let Some(state) = self.registry.state_mut(id) {
+            state.held_slab = stamp.map(|plane| SlabTag {
+                plane,
+                thickness_mm,
+                blend,
+                width: image.width,
+                height: image.height,
+                sample_count: image.sample_count,
+            });
+        }
         self.mark_slab_blend(id, blend);
         Ok(())
     }
@@ -4541,6 +4764,87 @@ impl RenderGraph {
             }
             state.dirty.data = true;
         }
+    }
+
+    /// Change the blend a slab row draws with, without staging anything.
+    ///
+    /// This replaces a host recompute on a blend change: the staged
+    /// textures stay, the pass draws its compiled blend body over them, and
+    /// the frame is a mark, so [`RenderGraph::slab_stagings`] does not
+    /// move. The held identity's blend stays in step with the stamp.
+    ///
+    /// Tier C is refused by [`SlabError::TierCUnavailable`]. An uncompiled
+    /// blend, and a row that holds no slab binding to re-blend, which
+    /// includes an id this graph never issued, return
+    /// [`SlabError::BlendUnavailable`]. Each refusal changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`SlabError`].
+    pub fn set_slab_blend(&mut self, id: ViewportId, blend: BlendMode) -> Result<(), SlabError> {
+        if self.tier == Tier::Cpu {
+            return Err(SlabError::TierCUnavailable);
+        }
+        if slab::slab_blend_code(blend).is_none() {
+            return Err(SlabError::BlendUnavailable);
+        }
+        let index = usize::try_from(id.0).unwrap_or(usize::MAX);
+        let holds_slab = self
+            .gpu
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|slot| slot.slab.as_ref())
+            .is_some();
+        if !holds_slab {
+            // A row with no slab binding has no slab blend to change. An id
+            // this graph never issued lands here too: it holds no binding
+            // by definition.
+            return Err(SlabError::BlendUnavailable);
+        }
+        if let Some(binding) = self
+            .gpu
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .and_then(|slot| slot.slab.as_mut())
+        {
+            binding.stamp.blend = blend;
+        }
+        if let Some(state) = self.registry.state_mut(id)
+            && let Some(tag) = state.held_slab.as_mut()
+        {
+            tag.blend = blend;
+        }
+        self.mark_slab_blend(id, blend);
+        Ok(())
+    }
+
+    /// The identity of the slab the slot's binding last staged, what
+    /// `show_slab` stored beside it, in the pattern `held_plane` set. The
+    /// draw report reads this back after the tick, so the report names what
+    /// the graph holds and never the request a skipped stage left
+    /// unanswered. `None` before the first staged slab, after a rebind or a
+    /// device-loss rebuild dropped the binding, and for a stage whose
+    /// caller named no slab.
+    pub fn held_slab(&self, id: ViewportId) -> Option<SlabTag> {
+        self.registry
+            .states
+            .get(usize::try_from(id.0).unwrap_or(usize::MAX))
+            .and_then(Option::as_ref)
+            .and_then(|state| state.held_slab)
+    }
+
+    /// The span one staged slab's samples cover, in millimetres.
+    ///
+    /// The inclusive half window admits every integer `t` with
+    /// `abs(t * step_mm) <= thickness_mm / 2`, so the first and the last of
+    /// `sample_count` consecutive index steps sit
+    /// `(sample_count - 1) * step_mm` apart, which for the odd counts that
+    /// window returns is `2 * steps * step_mm`, the span
+    /// `ocelli-volume`'s `Volume::slab_thickness_for` names (PS3.3
+    /// C.7.6.2). Narrowed to the `f32` the tag carries.
+    fn slab_thickness_mm(image: &SlabImage) -> f32 {
+        let steps = image.sample_count.saturating_sub(1);
+        ocelli_viewport::view::f32_from_f64(f64::from(steps) * image.step_mm)
     }
 
     /// The representation a composite overlay is showing.
@@ -4878,6 +5182,10 @@ impl RenderGraph {
             // dropped texture did not keep.
             state.stored_uploaded = false;
             state.held_plane = None;
+            // The slab bindings belonged to the dead device with the rest
+            // of the per-viewport objects, so no row holds an identity
+            // for a binding that no longer exists.
+            state.held_slab = None;
         }
     }
 
@@ -7427,7 +7735,7 @@ mod surface_grouping_tests {
         };
         assert!(
             graph
-                .show_slab(&context, &adapter, bound, &image, BlendMode::Average)
+                .show_slab(&context, &adapter, bound, &image, BlendMode::Average, None)
                 .is_ok()
         );
 
@@ -7505,7 +7813,7 @@ mod surface_grouping_tests {
         };
         assert!(
             graph
-                .show_slab(&context, &adapter, bound, &absent, BlendMode::Average)
+                .show_slab(&context, &adapter, bound, &absent, BlendMode::Average, None)
                 .is_ok()
         );
         assert_eq!(
@@ -7630,5 +7938,342 @@ mod surface_grouping_tests {
             drove.is_err(),
             "the tick accepted a bound flag with no attached surface outside the fixture exemption"
         );
+    }
+}
+
+/// The surface handover rows, beside the grouping rows they share the seam
+/// with.
+///
+/// [`RenderGraph::move_surface`] moves the cell's one bound surface
+/// between its plane row and its slab row. A native test cannot hold a
+/// `wgpu::Surface`, for the reason `surface_grouping_tests`' module note
+/// records, so these rows drive the registry seam that fixture
+/// established: `place_surface_bound_for_fixture` places the one decision
+/// state the handover reads, and the graph holds no bound object. The
+/// transition clears `from`'s flag, sets `to`'s, marks `to` camera dirty
+/// and moves no counter. Each refusal changes nothing.
+#[cfg(test)]
+mod surface_handover_tests {
+    use crate::caps::TierRequest;
+    use crate::gpu::GpuContext;
+    use crate::graph::{
+        BlendMode, FrameOutcome, GraphError, Pass, RenderGraph, StackPass, ViewportId,
+    };
+    use crate::voi::VoiParams;
+    use ocelli_pixel::{
+        LutChain, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence,
+        VoiFunction, VoiTransform,
+    };
+
+    /// The identity chain the handover rows register with. The handover
+    /// reads no pixel, so the chain is the exact identity pair the slab
+    /// fixtures in `tests/slab.rs` use as their neutral chain.
+    fn chain() -> LutChain {
+        let modality = ModalityTransform::new(None, Some(1.0), Some(0.0));
+        let voi = VoiTransform::new(
+            None,
+            &[127.5],
+            &[255.0],
+            0,
+            VoiFunction::LinearExact,
+            0.0,
+            255.0,
+        );
+        assert!(modality.is_ok() && voi.is_ok());
+        let (Ok(modality), Ok(voi)) = (modality, voi) else {
+            unreachable!("asserted immediately above")
+        };
+        let built = LutChain::new(
+            modality,
+            voi,
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        );
+        assert!(built.is_ok());
+        match built {
+            Ok(chain) => chain,
+            Err(_) => unreachable!("asserted immediately above"),
+        }
+    }
+
+    fn params() -> VoiParams {
+        match VoiParams::from_chain(&chain()) {
+            Ok(voi) => voi,
+            Err(_) => unreachable!("the fixture chain expresses a uniform"),
+        }
+    }
+
+    /// A 1 by 1 renderable target on its own texture, so two handover rows
+    /// share no target and no staleness crosses between them.
+    fn handover_target(device: &wgpu::Device, label: &'static str) -> wgpu::TextureView {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    /// A zero-filled 1 by 1 R32Float source. The handover reads no texel,
+    /// so the source holds no written value.
+    fn handover_source(device: &wgpu::Device) -> wgpu::TextureView {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("surface handover source"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    fn register_stack(
+        graph: &mut RenderGraph,
+        context: &GpuContext,
+        label: &'static str,
+    ) -> ViewportId {
+        match graph.register(
+            context,
+            handover_target(context.device(), label),
+            handover_source(context.device()),
+            Pass::Stack(StackPass {
+                voi: params(),
+                blend: BlendMode::Composite,
+            }),
+            crate::voi::StoredRoute::PreApplied,
+        ) {
+            Ok(id) => id,
+            Err(_) => unreachable!("the handover viewport fits"),
+        }
+    }
+
+    fn bound_flag(graph: &RenderGraph, id: ViewportId) -> bool {
+        graph
+            .registry
+            .states
+            .get(usize::try_from(id.0).unwrap_or(usize::MAX))
+            .and_then(Option::as_ref)
+            .is_some_and(|state| state.surface_bound)
+    }
+
+    fn camera_dirty(graph: &RenderGraph, id: ViewportId) -> bool {
+        graph
+            .registry
+            .states
+            .get(usize::try_from(id.0).unwrap_or(usize::MAX))
+            .and_then(Option::as_ref)
+            .is_some_and(|state| state.dirty.camera)
+    }
+
+    /// **AC15, the transition.** The handover clears `from`'s bound flag,
+    /// sets `to`'s, marks `to` camera dirty and leaves `from`'s camera
+    /// alone, and neither counter moves: the move uploads nothing and
+    /// stages nothing. One clean frame first, so the dirt the row reads is
+    /// the dirt the handover wrote.
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn the_surface_handover_moves_the_bound_state_and_marks_the_target_camera() {
+        let start = std::time::Instant::now();
+        let mut clock = move || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let Some(adapter) =
+            pollster::block_on(crate::probe::resolve_adapter(TierRequest::Auto, &mut clock))
+        else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let opened = pollster::block_on(adapter.open());
+        assert!(opened.is_ok(), "an adapter resolved and no device opened");
+        let Ok(mut context) = opened else { return };
+
+        let built = RenderGraph::new(&mut context, 2, wgpu::TextureFormat::Rgba32Float);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+
+        let plane_row = register_stack(&mut graph, &context, "surface handover plane target");
+        let slab_row = register_stack(&mut graph, &context, "surface handover slab target");
+        assert_eq!(plane_row, ViewportId(0));
+        assert_eq!(slab_row, ViewportId(1));
+
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 2,
+                passes: 2
+            }
+        );
+        assert!(!camera_dirty(&graph, plane_row));
+        assert!(!camera_dirty(&graph, slab_row));
+
+        // The seam: the plane row is bound, and the harness holds no
+        // object for it. The helper records the index in the exemption set
+        // the tick's grouping assert reads.
+        graph.place_surface_bound_for_fixture(usize::try_from(plane_row.0).unwrap_or(usize::MAX));
+
+        let uploads_before = graph.uploads();
+        let stagings_before = graph.slab_stagings();
+        assert_eq!(graph.move_surface(plane_row, slab_row), Ok(()));
+
+        assert!(!bound_flag(&graph, plane_row), "from's flag did not clear");
+        assert!(bound_flag(&graph, slab_row), "to's flag did not stand");
+        assert!(
+            !camera_dirty(&graph, plane_row),
+            "the handover marked from's camera"
+        );
+        assert!(
+            camera_dirty(&graph, slab_row),
+            "the handover did not mark to's camera"
+        );
+        assert_eq!(graph.uploads(), uploads_before);
+        assert_eq!(graph.slab_stagings(), stagings_before);
+    }
+
+    /// **AC15, the not-attached refusal.** A registered `from` with no
+    /// attached surface refuses [`GraphError::SurfaceNotAttached`] and
+    /// changes nothing.
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn a_move_from_a_row_with_no_surface_refuses_and_changes_nothing() {
+        let start = std::time::Instant::now();
+        let mut clock = move || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let Some(adapter) =
+            pollster::block_on(crate::probe::resolve_adapter(TierRequest::Auto, &mut clock))
+        else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let opened = pollster::block_on(adapter.open());
+        assert!(opened.is_ok(), "an adapter resolved and no device opened");
+        let Ok(mut context) = opened else { return };
+
+        let built = RenderGraph::new(&mut context, 2, wgpu::TextureFormat::Rgba32Float);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+
+        let from = register_stack(&mut graph, &context, "surface handover unbound target");
+        let to = register_stack(&mut graph, &context, "surface handover refusal target");
+        assert!(!bound_flag(&graph, from));
+        let uploads_before = graph.uploads();
+        let stagings_before = graph.slab_stagings();
+        let from_camera_before = camera_dirty(&graph, from);
+        let to_camera_before = camera_dirty(&graph, to);
+
+        assert_eq!(
+            graph.move_surface(from, to),
+            Err(GraphError::SurfaceNotAttached)
+        );
+
+        assert!(!bound_flag(&graph, from));
+        assert!(!bound_flag(&graph, to));
+        assert_eq!(camera_dirty(&graph, from), from_camera_before);
+        assert_eq!(camera_dirty(&graph, to), to_camera_before);
+        assert_eq!(graph.uploads(), uploads_before);
+        assert_eq!(graph.slab_stagings(), stagings_before);
+    }
+
+    /// **AC15, the unknown refusal.** A `from` or a `to` the graph never
+    /// issued refuses the existing [`GraphError::UnknownViewport`] and
+    /// changes nothing.
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn a_move_with_an_unknown_row_refuses_and_changes_nothing() {
+        let start = std::time::Instant::now();
+        let mut clock = move || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let Some(adapter) =
+            pollster::block_on(crate::probe::resolve_adapter(TierRequest::Auto, &mut clock))
+        else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let opened = pollster::block_on(adapter.open());
+        assert!(opened.is_ok(), "an adapter resolved and no device opened");
+        let Ok(mut context) = opened else { return };
+
+        let built = RenderGraph::new(&mut context, 2, wgpu::TextureFormat::Rgba32Float);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+
+        let bound = register_stack(&mut graph, &context, "surface handover bound target");
+        graph.place_surface_bound_for_fixture(usize::try_from(bound.0).unwrap_or(usize::MAX));
+        let ghost = ViewportId(7);
+        let uploads_before = graph.uploads();
+        let stagings_before = graph.slab_stagings();
+        let camera_before = camera_dirty(&graph, bound);
+
+        assert_eq!(
+            graph.move_surface(bound, ghost),
+            Err(GraphError::UnknownViewport)
+        );
+        assert_eq!(
+            graph.move_surface(ghost, bound),
+            Err(GraphError::UnknownViewport)
+        );
+
+        assert!(bound_flag(&graph, bound), "the refusal moved the flag");
+        assert_eq!(camera_dirty(&graph, bound), camera_before);
+        assert_eq!(graph.uploads(), uploads_before);
+        assert_eq!(graph.slab_stagings(), stagings_before);
+    }
+
+    /// **AC15, the already-bound refusal.** A `to` that already holds a
+    /// surface refuses [`GraphError::SurfaceAlreadyBound`], so a second
+    /// surface is never bound to one canvas, and the refusal changes
+    /// nothing.
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn a_move_to_a_row_that_already_holds_a_surface_refuses_and_changes_nothing() {
+        let start = std::time::Instant::now();
+        let mut clock = move || u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let Some(adapter) =
+            pollster::block_on(crate::probe::resolve_adapter(TierRequest::Auto, &mut clock))
+        else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let opened = pollster::block_on(adapter.open());
+        assert!(opened.is_ok(), "an adapter resolved and no device opened");
+        let Ok(mut context) = opened else { return };
+
+        let built = RenderGraph::new(&mut context, 2, wgpu::TextureFormat::Rgba32Float);
+        assert!(built.is_ok());
+        let Ok(mut graph) = built else { return };
+
+        let from = register_stack(&mut graph, &context, "surface handover bound from");
+        let to = register_stack(&mut graph, &context, "surface handover bound to");
+        graph.place_surface_bound_for_fixture(usize::try_from(from.0).unwrap_or(usize::MAX));
+        graph.place_surface_bound_for_fixture(usize::try_from(to.0).unwrap_or(usize::MAX));
+        let uploads_before = graph.uploads();
+        let stagings_before = graph.slab_stagings();
+        let from_camera_before = camera_dirty(&graph, from);
+        let to_camera_before = camera_dirty(&graph, to);
+
+        assert_eq!(
+            graph.move_surface(from, to),
+            Err(GraphError::SurfaceAlreadyBound)
+        );
+
+        assert!(bound_flag(&graph, from), "the refusal cleared from's flag");
+        assert!(bound_flag(&graph, to), "the refusal moved to's flag");
+        assert_eq!(camera_dirty(&graph, from), from_camera_before);
+        assert_eq!(camera_dirty(&graph, to), to_camera_before);
+        assert_eq!(graph.uploads(), uploads_before);
+        assert_eq!(graph.slab_stagings(), stagings_before);
     }
 }
