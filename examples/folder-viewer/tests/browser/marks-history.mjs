@@ -6,7 +6,7 @@
 // The pass 8 rows read the page's selection, its grip drag and the notes'
 // key and image through the page's own functions, the same page globals
 // histogram.mjs names.
-/* global selected, findNote, grip, move, noteKey, displayedImage, tool, prefs */
+/* global findNote, grip, move, noteKey, displayedImage, tool, prefs */
 //
 //   eraser    AC1. A length and a rectangle: a press 8 client px from the
 //             rectangle's edge, off its six screen pixel hit stroke and

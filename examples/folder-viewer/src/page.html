@@ -10568,7 +10568,12 @@ async function placeEtdrs(vp, point) {
 // names neither, or names something else, leaves the readout's refusal in
 // place, F-283.
 function etdrsLaterality(vp) {
-  const image = displayedImage(vp);
+  return etdrsImageLaterality(displayedImage(vp));
+}
+
+// The same rule for an image named by its note key, so a grid rebuilt from
+// the mark history keeps the side its image names.
+function etdrsImageLaterality(image) {
   const laterality = image && image.info ? image.info.laterality : "";
   return laterality === "L" || laterality === "R" ? laterality : "";
 }
@@ -11805,7 +11810,7 @@ function trackingOfNoteId(id) {
  * refuses, leaving the record in the store and reporting the named
  * sentence.
  */
-function noteFromGroup(group) {
+function noteFromGroup(group, key) {
   const read = marksModule.recordGroupToMark(group);
   if (!("mark" in read)) {
     status.textContent = "A mark in the history could not be rebuilt, so it is not drawn.";
@@ -11844,7 +11849,7 @@ function noteFromGroup(group) {
     // history continues past the rebuild.
     note.rowSpacing = mark.rowSpacing;
     note.marks = built.marks.map((one) => one.points.map((item) => ({ x: item.x, y: item.y })));
-    note.laterality = etdrsLaterality();
+    note.laterality = etdrsImageLaterality(imageForKey(key));
   }
   return note;
 }
@@ -11878,7 +11883,7 @@ function rebuildNotes() {
       const tracking = marksModule.groupTrackingUid(group);
       let note = tracking && !changed.has(tracking) && kept.has(tracking) ? beforeByTracking.get(tracking) || null : null;
       if (!note) {
-        note = noteFromGroup(group);
+        note = noteFromGroup(group, record.id);
         if (!note) continue;
         rebuilt.push({ note, key: record.id });
       }
