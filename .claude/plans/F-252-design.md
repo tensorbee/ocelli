@@ -748,3 +748,13 @@ MPR cell rotates the linked oblique planes about the cursor point, the
 angle is computed in Rust beside the plane provider with a hand-computed
 fixture, and the other MPR cells follow. cornerstone3D 5.8.2's
 CrosshairsTool rotation is the parity reference, cited by line.
+
+## Lead rulings after the current-tree design review, 2026-11-29
+
+The review (.claude/reviews/F-252-design-pass-S49-current.md) found the plan written against F-203's removed native `/mpr` route. The operator started F-252 in S49 on 2026-11-29. The plan is redesigned against the volume worker route F-203 delivered, and these rulings settle the four blocking questions.
+
+- **Q1.** Confirmed. A patient point is the one value that crosses between the two sides. The native `/cursor` route answers stack targets, and a new volume worker message, backed by a new export in `ocelli-wasm`'s volume module, answers MPR targets. The volume module's growth is measured with `bin/ocelli.sh wasm-volume` against ci/wasm-volume-size.json and stays inside its ceiling, and is recorded with its cause at integration.
+- **Q2.** Rotation of the other viewports and oblique cells following the cursor are split into a new story filed by the coordinator, with a new `ocelli-volume` oblique provider that can carry a centre and a roll, because F-203's two-angle oblique plane centred on the volume cannot represent cornerstone 5.8.2's CrosshairsTool rotation. In F-252 an oblique cell refuses to follow the cursor by name, and the More page names that gap against cornerstone with the new story's ID.
+- **Q3.** The linked cursor is a toggled tool, off by default, as cornerstone's tools are activated, so hovering never scrolls other viewports unless the reader turns it on.
+- **Q4.** The redesign states one rounding rule from the fractional still index that `HeldPlane::index_through_point` gives to a whole index, its order against the 0.5 mm dead zone, and the named refusal at the volume's edge, each with a hand-computed fixture row citing PS3.3 C.7.6.2, including a row exactly at each boundary.
+- Every defect and smell in the review is applied in the redesign, its amendment text taken as the starting point and re-verified on the tree. The estimate is redone for the reduced scope.
