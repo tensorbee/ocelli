@@ -2100,3 +2100,8 @@ this story, and its rotation stays centred at the volume centre.
 - **D1.** The plane stamp lives in `CellPlane` beside the image it names, and every GPU redraw, the recovery, resize and window redraws among them, reports the graph's `held_plane` rather than `cell.drawn`. A reshow draws and reports the same plane.
 - **D2.** `held_plane` is cleared wherever `stored_uploaded` is cleared, `install_recovered` and `rebind_stored` among them, so the accessor never names a plane the texture does not hold. A host test recovers the graph and asserts the accessor names nothing until the next upload.
 - **S1.** `report_drawn` builds and pushes the event in one function and returns nothing the caller could filter. Gating the caller's single call goes red in a host test.
+
+## Lead rulings after slice D review pass 11
+
+- **S1.** A host test calls `rebind_stored` through `rebind_volume_row` on a live graph after an upload, with no `install_recovered`, and asserts the graph's held plane is cleared, so removing the rebind clear goes red.
+- **S2.** The oblique angle row, after its committed angle, resizes the page and commits a window preset, and after each reads the plane report against the committed plane, not the last presented event, so a planeless resize or window redraw on the GPU tier goes red. The pass 10 limit sentences that said these arms cannot be reached are removed.
