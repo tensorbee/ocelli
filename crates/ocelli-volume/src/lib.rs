@@ -38,7 +38,7 @@ pub use ortho::{
     NamedPlane, ObliquePlane, OrthoImage, OrthoPlane, PlaneName, PlaneSample, named_plane,
     oblique_plane,
 };
-pub use slab::{SlabImage, SlabPlane};
+pub use slab::{SlabImage, SlabPlane, named_slab_frame, named_slab_reach, oblique_slab_frame};
 pub use sync::{HeldPlane, PlaneSyncError};
 
 /// The crate's own name. The scaffold test asserts it matches Cargo's, which

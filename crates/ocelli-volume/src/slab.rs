@@ -8,8 +8,11 @@ use alloc::vec::Vec;
 
 use glam::{DMat3, DVec3};
 
-use crate::ortho::{PlaneSample, u32_from_nonneg_floor};
-use crate::{OrthoPlane, Volume, VolumeError};
+use crate::ortho::{
+    PlaneSample, named_axes, named_index_in_range, named_origin_index, oblique_index,
+    oblique_pixel_count, u32_from_nonneg_floor,
+};
+use crate::{ObliquePlane, OrthoPlane, PlaneName, Volume, VolumeError};
 
 /// One slab frame. Indexes are voxels. The normal is patient space.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,16 +137,7 @@ impl Volume {
         let Some((index_step, step_mm)) = step_along(self, plane.normal) else {
             return Err(VolumeError::SlabNormal);
         };
-        let half = thickness_mm * 0.5;
-        let Some(steps) = included_steps(step_mm, half) else {
-            return Err(VolumeError::SlabThickness);
-        };
-        let Some(sample_count) = steps
-            .checked_mul(2)
-            .and_then(|doubled| doubled.checked_add(1))
-        else {
-            return Err(VolumeError::SlabThickness);
-        };
+        let (steps, sample_count) = included_count(step_mm, thickness_mm)?;
         let Some(width) = usize::try_from(plane.width).ok() else {
             return Err(VolumeError::SlabThickness);
         };
@@ -184,6 +178,191 @@ impl Volume {
             samples,
         })
     }
+
+    /// The millimetre step between adjacent samples along the plane normal,
+    /// the volume spacing projected on the unit normal. It is not
+    /// `SpacingBetweenSlices` and it is not `SliceThickness`.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeError::SlabNormal`] when the normal or the spacing matrix
+    /// cannot define a step.
+    pub fn slab_step_mm(&self, plane: SlabPlane) -> Result<f64, VolumeError> {
+        let Some((_, step_mm)) = step_along(self, plane.normal) else {
+            return Err(VolumeError::SlabNormal);
+        };
+        Ok(step_mm)
+    }
+
+    /// How many samples a slab of `thickness_mm` holds, centre included, by
+    /// the inclusive half window of [`Volume::slab_samples`]. The thickness
+    /// to count conversion exists once, in the private helper that
+    /// [`Volume::slab_samples`] and this method both call, so a caller
+    /// never counts samples itself.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeError::SlabThickness`] when the thickness is not finite,
+    /// is negative, or does not fit in a sample count.
+    /// [`VolumeError::SlabNormal`] when the normal or the spacing matrix
+    /// cannot define a step.
+    pub fn slab_sample_count(
+        &self,
+        plane: SlabPlane,
+        thickness_mm: f64,
+    ) -> Result<u32, VolumeError> {
+        if !thickness_mm.is_finite() || thickness_mm < 0.0 {
+            return Err(VolumeError::SlabThickness);
+        }
+        let Some((_, step_mm)) = step_along(self, plane.normal) else {
+            return Err(VolumeError::SlabNormal);
+        };
+        let (_, sample_count) = included_count(step_mm, thickness_mm)?;
+        Ok(sample_count)
+    }
+
+    /// The thickness `steps` samples span, `f64::from(2 * steps)` times the
+    /// step, the inverse of the inclusion rule beside
+    /// [`Volume::slab_sample_count`].
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeError::SlabNormal`] when the normal or the spacing matrix
+    /// cannot define a step. [`VolumeError::SlabThickness`] when the
+    /// doubled step count does not fit a `u32`.
+    pub fn slab_thickness_for(&self, plane: SlabPlane, steps: u32) -> Result<f64, VolumeError> {
+        let Some((_, step_mm)) = step_along(self, plane.normal) else {
+            return Err(VolumeError::SlabNormal);
+        };
+        let Some(doubled) = steps.checked_mul(2) else {
+            return Err(VolumeError::SlabThickness);
+        };
+        Ok(f64::from(doubled) * step_mm)
+    }
+}
+
+/// The slab frame of one named plane, the geometry F-203 resolves every
+/// plane to. The still axis, the display axes and the flips come from the
+/// same resolution `named_plane` uses, so the axis choice exists once.
+/// `origin_index` is the integral index of output pixel `(0, 0)`, `column`
+/// and `row` are the signed unit index vectors of the display axes, and
+/// `width`, `height`, `column_mm` and `row_mm` are `named_plane`'s. The
+/// normal is the still axis direction signed to agree with the patient row
+/// cosine crossed with the column cosine, `NamedPlane::row` crossed with
+/// `NamedPlane::column` (PS3.3 C.7.6.2.1.1). Signing the volume's own axis,
+/// and not taking the cross product itself, keeps the normal bit-equal to
+/// plus or minus one volume axis direction, which the exact axis branch of
+/// `step_along` needs.
+///
+/// # Errors
+///
+/// [`VolumeError::PlaneOutOfRange`] when `index` is outside `[0, dim - 1]`
+/// on the resolved still axis, exactly as [`crate::named_plane`] refuses.
+pub fn named_slab_frame(
+    volume: &Volume,
+    name: PlaneName,
+    index: u32,
+) -> Result<SlabPlane, VolumeError> {
+    let axes = named_axes(volume, name);
+    named_index_in_range(volume, axes.still, index)?;
+    let origin_index = named_origin_index(&axes, index);
+    // The display axes as signed unit index vectors: the row axis, reversed
+    // where the display row runs against it, and the column axis, reversed
+    // where the display column runs against it. On an axis-aligned volume
+    // these are also the patient cosines, and on an obliquely acquired one
+    // the index vectors are what the pixels were sampled along.
+    let mut column = [0.0_f64; 3];
+    let mut row = [0.0_f64; 3];
+    let column_sign = if axes.flip_along_row {
+        -1.0_f64
+    } else {
+        1.0_f64
+    };
+    let row_sign = if axes.flip_along_column {
+        -1.0_f64
+    } else {
+        1.0_f64
+    };
+    if let Some(slot) = column.get_mut(axes.row_axis) {
+        *slot = column_sign;
+    }
+    if let Some(slot) = row.get_mut(axes.column_axis) {
+        *slot = row_sign;
+    }
+    // The normal is the still axis direction signed to agree with the
+    // patient row cosine crossed with the column cosine,
+    // `NamedPlane::row` crossed with `NamedPlane::column`
+    // (PS3.3 C.7.6.2.1.1). Signing the volume's own axis, and not taking
+    // the cross product itself, keeps the normal bit-equal to plus or minus
+    // one volume axis direction, which the exact axis branch of
+    // `step_along` needs.
+    let cross = axes.row_direction.cross(axes.column_direction);
+    let still_direction = volume.direction.col(axes.still);
+    let normal = if cross.dot(still_direction) < 0.0 {
+        -still_direction
+    } else {
+        still_direction
+    };
+    Ok(SlabPlane {
+        origin_index,
+        normal: [normal.x, normal.y, normal.z],
+        column,
+        row,
+        width: axes.width,
+        height: axes.height,
+        column_mm: axes.column_mm,
+        row_mm: axes.row_mm,
+    })
+}
+
+/// The largest step count whose every slot stays inside the still axis, the
+/// lesser of `index` and the still axis extent minus 1 minus `index`. A
+/// named slab whose half thickness reaches past the first or last index
+/// would have every pixel absent, so the caller refuses the request by name
+/// with the maximum [`Volume::slab_thickness_for`] reports at this reach.
+///
+/// # Errors
+///
+/// [`VolumeError::PlaneOutOfRange`] when `index` is outside `[0, dim - 1]`
+/// on the resolved still axis, exactly as [`crate::named_plane`] refuses.
+pub fn named_slab_reach(volume: &Volume, name: PlaneName, index: u32) -> Result<u32, VolumeError> {
+    let axes = named_axes(volume, name);
+    named_index_in_range(volume, axes.still, index)?;
+    let extent = volume.dims.get(axes.still).copied().unwrap_or(0);
+    let above = extent.saturating_sub(1).saturating_sub(index);
+    Ok(index.min(above))
+}
+
+/// The slab frame of one arbitrary patient plane, PS3.3 C.7.6.2.1.1.
+/// `origin_index` is the plane origin under the index transform
+/// `reslice_oblique` samples with. `column` is that transform's linear part
+/// applied to `row * column_mm`, `row` the same for `column * row_mm`, so
+/// an oblique slab shares the plane's geometry. `width` and `height` are
+/// the plane's own grid and the normal is the row cosine crossed with the
+/// column cosine.
+///
+/// # Errors
+///
+/// [`VolumeError::ObliquePlane`] when the plane or this volume's spacing,
+/// direction or dimensions cannot be sampled, as `oblique_pixel_count`
+/// refuses.
+pub fn oblique_slab_frame(volume: &Volume, plane: &ObliquePlane) -> Result<SlabPlane, VolumeError> {
+    if oblique_pixel_count(volume, plane).is_none() {
+        return Err(VolumeError::ObliquePlane);
+    }
+    let volume_origin = DVec3::new(volume.origin.x, volume.origin.y, volume.origin.z);
+    let origin_delta = DVec3::new(plane.origin.x, plane.origin.y, plane.origin.z) - volume_origin;
+    let normal = plane.row.cross(plane.column);
+    Ok(SlabPlane {
+        origin_index: oblique_index(volume, origin_delta),
+        normal: [normal.x, normal.y, normal.z],
+        column: oblique_index(volume, plane.row * plane.column_mm),
+        row: oblique_index(volume, plane.column * plane.row_mm),
+        width: plane.columns,
+        height: plane.rows,
+        column_mm: plane.column_mm,
+        row_mm: plane.row_mm,
+    })
 }
 
 struct ColumnWalk<'a> {
@@ -252,6 +431,9 @@ fn step_along(volume: &Volume, normal: [f64; 3]) -> Option<([f64; 3], f64)> {
     {
         return None;
     }
+    if let Some(exact) = exact_axis_step(volume, normal) {
+        return Some(exact);
+    }
     let map = DMat3::from_cols(
         volume.direction.col(0) * volume.spacing[0],
         volume.direction.col(1) * volume.spacing[1],
@@ -280,6 +462,66 @@ fn step_along(volume: &Volume, normal: [f64; 3]) -> Option<([f64; 3], f64)> {
         return None;
     }
     Some(([step.x, step.y, step.z], step_mm))
+}
+
+/// The exact axis branch of `step_along`. A normal bit-equal to plus or
+/// minus one volume axis direction steps along that axis by the signed
+/// unit index vector, with `step_mm` that axis's spacing times the f64
+/// length of that direction. That is the general formula evaluated
+/// exactly, because `M e_a` is `spacing[a] * direction.col(a)` by the
+/// definition of `M`, so no new numeric rule enters. A matrix inverse with
+/// a rounding residual on another axis would otherwise make the last row or
+/// column of a complete volume absent.
+fn exact_axis_step(volume: &Volume, normal: [f64; 3]) -> Option<([f64; 3], f64)> {
+    for axis in 0_usize..3 {
+        let direction = volume.direction.col(axis);
+        let forward = [direction.x, direction.y, direction.z];
+        let backward = [-direction.x, -direction.y, -direction.z];
+        let sign = if bits_equal(normal, forward) {
+            1.0_f64
+        } else if bits_equal(normal, backward) {
+            -1.0_f64
+        } else {
+            continue;
+        };
+        let length = direction.length();
+        if !length.is_finite() || length <= 0.0 {
+            return None;
+        }
+        let step_mm = volume.spacing.get(axis).copied().unwrap_or(0.0) * length;
+        if !step_mm.is_finite() || step_mm <= 0.0 {
+            return None;
+        }
+        let mut index_step = [0.0_f64; 3];
+        if let Some(slot) = index_step.get_mut(axis) {
+            *slot = sign;
+        }
+        return Some((index_step, step_mm));
+    }
+    None
+}
+
+fn bits_equal(left: [f64; 3], right: [f64; 3]) -> bool {
+    left[0].to_bits() == right[0].to_bits()
+        && left[1].to_bits() == right[1].to_bits()
+        && left[2].to_bits() == right[2].to_bits()
+}
+
+/// The inclusion rule `slab_samples` and `slab_sample_count` share: the
+/// largest `t` with `abs(t * step_mm) <= thickness_mm / 2`, and the sample
+/// count `2 * t + 1`.
+fn included_count(step_mm: f64, thickness_mm: f64) -> Result<(u32, u32), VolumeError> {
+    let half = thickness_mm * 0.5;
+    let Some(steps) = included_steps(step_mm, half) else {
+        return Err(VolumeError::SlabThickness);
+    };
+    let Some(sample_count) = steps
+        .checked_mul(2)
+        .and_then(|doubled| doubled.checked_add(1))
+    else {
+        return Err(VolumeError::SlabThickness);
+    };
+    Ok((steps, sample_count))
 }
 
 fn included_steps(step_mm: f64, half_mm: f64) -> Option<u32> {

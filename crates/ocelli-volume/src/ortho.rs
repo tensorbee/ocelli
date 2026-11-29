@@ -105,9 +105,7 @@ impl Volume {
             point.y - self.origin.y,
             point.z - self.origin.z,
         );
-        let i = self.direction.col(0).dot(delta) / self.spacing[0];
-        let j = self.direction.col(1).dot(delta) / self.spacing[1];
-        let k = self.direction.col(2).dot(delta) / self.spacing[2];
+        let [i, j, k] = oblique_index(self, delta);
         self.sample_at(i, j, k)
     }
 
@@ -186,10 +184,7 @@ impl Volume {
             let mut column = 0_u32;
             while column < plane.columns {
                 let patient = patient_point(&plane, column, row);
-                let delta = patient - volume_origin;
-                let i = self.direction.col(0).dot(delta) / self.spacing[0];
-                let j = self.direction.col(1).dot(delta) / self.spacing[1];
-                let k = self.direction.col(2).dot(delta) / self.spacing[2];
+                let [i, j, k] = oblique_index(self, patient - volume_origin);
                 let sample = if nearest {
                     self.sample_nearest(i, j, k)
                 } else {
@@ -381,6 +376,117 @@ pub fn named_plane(
     name: PlaneName,
     index: u32,
 ) -> Result<NamedPlane, VolumeError> {
+    let axes = named_axes(volume, name);
+    let plane = match axes.still {
+        0 => OrthoPlane::Sagittal {
+            column: f64_from_u32(index),
+        },
+        1 => OrthoPlane::Coronal {
+            row: f64_from_u32(index),
+        },
+        _ => OrthoPlane::Axial {
+            slice: f64_from_u32(index),
+        },
+    };
+    let resliced = volume.reslice(plane)?;
+    // The volume axis the reslice image steps along its x direction, per
+    // `voxel_of`. The y axis is the other stepped axis.
+    let image_x_axis = match axes.still {
+        0 => 1_usize,
+        1 => 0_usize,
+        _ => 0_usize,
+    };
+    let width = axes.width;
+    let height = axes.height;
+    let image_width = usize::try_from(resliced.width).unwrap_or(0);
+    let width_usize = usize::try_from(width).unwrap_or(0);
+    let height_usize = usize::try_from(height).unwrap_or(0);
+    let mut samples = Vec::with_capacity(width_usize.saturating_mul(height_usize));
+    let mut row_pixel = 0_u32;
+    while row_pixel < height {
+        let mut column_pixel = 0_u32;
+        while column_pixel < width {
+            let along_row = if axes.flip_along_row {
+                width - 1 - column_pixel
+            } else {
+                column_pixel
+            };
+            let along_column = if axes.flip_along_column {
+                height - 1 - row_pixel
+            } else {
+                row_pixel
+            };
+            // The display axes are the two stepped axes, transposed when the
+            // display row runs along the image's y axis instead of its x.
+            let (image_x, image_y) = if axes.row_axis == image_x_axis {
+                (along_row, along_column)
+            } else {
+                (along_column, along_row)
+            };
+            let index = usize::try_from(image_y)
+                .unwrap_or(0)
+                .saturating_mul(image_width)
+                .saturating_add(usize::try_from(image_x).unwrap_or(0));
+            samples.push(
+                resliced
+                    .samples
+                    .get(index)
+                    .copied()
+                    .unwrap_or(PlaneSample::Absent),
+            );
+            column_pixel = column_pixel.saturating_add(1);
+        }
+        row_pixel = row_pixel.saturating_add(1);
+    }
+    let origin_index = named_origin_index(&axes, index);
+    Ok(NamedPlane {
+        image: OrthoImage {
+            width,
+            height,
+            column_mm: axes.column_mm,
+            row_mm: axes.row_mm,
+            samples,
+        },
+        origin: volume.voxel_world(origin_index),
+        row: axes.row_direction,
+        column: axes.column_direction,
+    })
+}
+
+/// The resolved axes of one named plane, the resolution `named_plane`
+/// states in its contract, shared with the slab frame constructors of
+/// `slab.rs` so the axis choice exists once.
+pub(crate) struct NamedAxes {
+    /// The volume axis the plane holds still.
+    pub(crate) still: usize,
+    /// The volume axis the display row steps along.
+    pub(crate) row_axis: usize,
+    /// The volume axis the display column steps along.
+    pub(crate) column_axis: usize,
+    /// Output columns.
+    pub(crate) width: u32,
+    /// Output rows.
+    pub(crate) height: u32,
+    /// Millimetres between output columns.
+    pub(crate) column_mm: f64,
+    /// Millimetres between output rows.
+    pub(crate) row_mm: f64,
+    /// The display row runs against the volume axis.
+    pub(crate) flip_along_row: bool,
+    /// The display column runs against the volume axis.
+    pub(crate) flip_along_column: bool,
+    /// The volume axis the display row steps along, signed so that stepping
+    /// one output column moves this way in patient space.
+    pub(crate) row_direction: DVec3,
+    /// The volume axis the display column steps along, signed so that
+    /// stepping one output row moves this way in patient space.
+    pub(crate) column_direction: DVec3,
+}
+
+/// Resolve the axes of one named plane of `volume`, the display axes of
+/// `MPR_CAMERA_VALUES` signed onto the volume's own axes. The same
+/// resolution `named_plane` has always done, in one place.
+pub(crate) fn named_axes(volume: &Volume, name: PlaneName) -> NamedAxes {
     let (view_up, view_right) = match name {
         PlaneName::Acquired => (-volume.direction.col(1), volume.direction.col(0)),
         PlaneName::Axial => (AXIAL_VIEW_UP, AXIAL_VIEW_RIGHT),
@@ -401,25 +507,6 @@ pub fn named_plane(
     let column_axis = (0_usize..3)
         .find(|axis| *axis != still && *axis != row_axis)
         .unwrap_or(0);
-    let plane = match still {
-        0 => OrthoPlane::Sagittal {
-            column: f64_from_u32(index),
-        },
-        1 => OrthoPlane::Coronal {
-            row: f64_from_u32(index),
-        },
-        _ => OrthoPlane::Axial {
-            slice: f64_from_u32(index),
-        },
-    };
-    let resliced = volume.reslice(plane)?;
-    // The volume axis the reslice image steps along its x direction, per
-    // `voxel_of`. The y axis is the other stepped axis.
-    let image_x_axis = match still {
-        0 => 1_usize,
-        1 => 0_usize,
-        _ => 0_usize,
-    };
     let width = volume.dims.get(row_axis).copied().unwrap_or(0);
     let height = volume.dims.get(column_axis).copied().unwrap_or(0);
     let column_mm = volume.spacing.get(row_axis).copied().unwrap_or(0.0);
@@ -434,71 +521,73 @@ pub fn named_plane(
     let row_direction = volume.direction.col(row_axis) * (if flip_along_row { -1.0 } else { 1.0 });
     let column_direction =
         volume.direction.col(column_axis) * (if flip_along_column { -1.0 } else { 1.0 });
-    let image_width = usize::try_from(resliced.width).unwrap_or(0);
-    let width_usize = usize::try_from(width).unwrap_or(0);
-    let height_usize = usize::try_from(height).unwrap_or(0);
-    let mut samples = Vec::with_capacity(width_usize.saturating_mul(height_usize));
-    let mut row_pixel = 0_u32;
-    while row_pixel < height {
-        let mut column_pixel = 0_u32;
-        while column_pixel < width {
-            let along_row = if flip_along_row {
-                width - 1 - column_pixel
-            } else {
-                column_pixel
-            };
-            let along_column = if flip_along_column {
-                height - 1 - row_pixel
-            } else {
-                row_pixel
-            };
-            // The display axes are the two stepped axes, transposed when the
-            // display row runs along the image's y axis instead of its x.
-            let (image_x, image_y) = if row_axis == image_x_axis {
-                (along_row, along_column)
-            } else {
-                (along_column, along_row)
-            };
-            let index = usize::try_from(image_y)
-                .unwrap_or(0)
-                .saturating_mul(image_width)
-                .saturating_add(usize::try_from(image_x).unwrap_or(0));
-            samples.push(
-                resliced
-                    .samples
-                    .get(index)
-                    .copied()
-                    .unwrap_or(PlaneSample::Absent),
-            );
-            column_pixel = column_pixel.saturating_add(1);
-        }
-        row_pixel = row_pixel.saturating_add(1);
+    NamedAxes {
+        still,
+        row_axis,
+        column_axis,
+        width,
+        height,
+        column_mm,
+        row_mm,
+        flip_along_row,
+        flip_along_column,
+        row_direction,
+        column_direction,
     }
+}
+
+/// The integral index of output pixel `(0, 0)` of a named plane: the still
+/// index, and at each display axis the far end the flip puts pixel `(0, 0)`
+/// at.
+pub(crate) fn named_origin_index(axes: &NamedAxes, index: u32) -> [f64; 3] {
     let mut origin_index = [0.0_f64; 3];
     for axis in 0_usize..3 {
-        let value = if axis == still {
+        let value = if axis == axes.still {
             f64_from_u32(index)
-        } else if axis == row_axis {
-            f64::from(if flip_along_row { width - 1 } else { 0 })
+        } else if axis == axes.row_axis {
+            f64::from(if axes.flip_along_row {
+                axes.width - 1
+            } else {
+                0
+            })
         } else {
-            f64::from(if flip_along_column { height - 1 } else { 0 })
+            f64::from(if axes.flip_along_column {
+                axes.height - 1
+            } else {
+                0
+            })
         };
         if let Some(slot) = origin_index.get_mut(axis) {
             *slot = value;
         }
     }
-    Ok(NamedPlane {
-        image: OrthoImage {
-            width,
-            height,
-            column_mm,
-            row_mm,
-            samples,
-        },
-        origin: volume.voxel_world(origin_index),
-        row: row_direction,
-        column: column_direction,
-    })
+    origin_index
+}
+
+/// The still-axis range check `named_plane` reaches through `reslice`,
+/// shared by the slab frame constructors so the refusal stays the same.
+pub(crate) fn named_index_in_range(
+    volume: &Volume,
+    still: usize,
+    index: u32,
+) -> Result<(), VolumeError> {
+    let value = f64_from_u32(index);
+    match still {
+        0 => volume.in_range(value, volume.dims[0], 0),
+        1 => volume.in_range(value, volume.dims[1], 1),
+        _ => volume.in_range(value, volume.dims[2], 2),
+    }
+}
+
+/// The continuous voxel index of a patient delta from the volume origin,
+/// the map `fill_oblique` and [`Volume::sample_world`] apply: axis `i` is
+/// the direction cosine dot the delta over the spacing.
+pub(crate) fn oblique_index(volume: &Volume, delta: DVec3) -> [f64; 3] {
+    [
+        volume.direction.col(0).dot(delta) / volume.spacing[0],
+        volume.direction.col(1).dot(delta) / volume.spacing[1],
+        volume.direction.col(2).dot(delta) / volume.spacing[2],
+    ]
 }
 
 /// The volume axis whose unit direction is nearest `direction`, skipping one
@@ -655,7 +744,7 @@ fn odd_sample_count(extent_mm: f64, spacing: f64) -> Result<u32, VolumeError> {
     }
 }
 
-fn oblique_pixel_count(volume: &Volume, plane: &ObliquePlane) -> Option<usize> {
+pub(crate) fn oblique_pixel_count(volume: &Volume, plane: &ObliquePlane) -> Option<usize> {
     if volume.dims[0] == 0 || volume.dims[1] == 0 || volume.dims[2] == 0 {
         return None;
     }
