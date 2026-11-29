@@ -4415,6 +4415,24 @@ document.addEventListener("pointerdown", (event) => {
   if (linkMenu.contains(event.target) || linkButton.contains(event.target)) return;
   closeLinkMenu();
 }, true);
+// The lead ruling after review pass 9, D1: a held sculpt owns the page's
+// pointer input through one choke point rather than a guard per handler.
+// While a sculpt is held, this capture-phase listener refuses every
+// pointerdown from any pointer other than the sculpt's own, and the click
+// that pointerdown would produce, so no toolbar button, the layout picker,
+// Remove, bindShape, a grip handle or a viewport handler sees the press.
+// The per-handler guards already written stay as defence in depth. The
+// sculpt's own pointerdown passes, and every click that arrives while a
+// sculpt is held is another pointer's, because the sculpt's own pointerup
+// clears the sculpt before its click dispatches.
+function sculptHoldGate(event) {
+  if (!sculpt) return;
+  if (event.type === "pointerdown" && event.pointerId === sculpt.pointer) return;
+  event.preventDefault();
+  event.stopPropagation();
+}
+document.addEventListener("pointerdown", sculptHoldGate, true);
+document.addEventListener("click", sculptHoldGate, true);
 referenceButton.addEventListener("click", () => setReference(!showReference));
 sliceInterButton.addEventListener("click", () => setSliceInter(!activeViewport()?.sliceInter));
 overlayGridButton.addEventListener("click", () => setOverlayGrid(!activeViewport()?.overlayGrid));
@@ -10083,7 +10101,10 @@ function sculptBegin(vp, event) {
   // pointer, so a second press neither replaces the held drag nor takes
   // the commit its pointerup owes it. The lead ruling after review pass 8,
   // D1: the reverse holds too, so a held grip, move or drag refuses the
-  // sculptor as well and no two edits of a mark run at once.
+  // sculptor as well and no two edits of a mark run at once. The lead
+  // ruling after review pass 9: the document's capture-phase hold gate
+  // refuses other pointers first, so this guard is defence in depth, and
+  // the pass 9 rows reach it under a held drag and a held move.
   if (sculpt || grip || move || drag) return;
   if (!buildsReady() || typeof coreModule.sculptPush !== "function") {
     status.textContent = SCULPT_LIBRARY_MISSING;

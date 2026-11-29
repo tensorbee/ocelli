@@ -6,7 +6,7 @@
 // The pass 8 rows read the page's selection, its grip drag and the notes'
 // key and image through the page's own functions, the same page globals
 // histogram.mjs names.
-/* global selected, findNote, grip, noteKey, displayedImage */
+/* global selected, findNote, grip, move, noteKey, displayedImage, tool */
 //
 //   eraser    AC1. A length and a rectangle: a press 8 client px from the
 //             rectangle's edge, off its six screen pixel hit stroke and
@@ -1602,6 +1602,263 @@ export async function observeSculptor(page, seen) {
   await click(page, [60, 12]);
   if (await page.evaluate(() => grip !== null || sculpt !== null || drag !== null)) {
     throw new Error("the selected ring row left a drag held");
+  }
+  // The lead ruling after review pass 9, D1: a held sculpt owns the page's
+  // pointer input through one document-level capture-phase choke point, so
+  // a second pointer's tap on a tool button, on the one-to-one view button
+  // or on Remove mid-sculpt neither changes the tool, the view or the
+  // marks, starts no drag or move, and the held drag still commits exactly
+  // one history entry with no point outside the picture. The ring is
+  // selected again by the reader's own pan click, so Remove has a mark to
+  // refuse, and each tap rides a pointerdown and the click it would
+  // produce from a pointer the page has never held. Columns (0028,0011)
+  // and Rows (0028,0010) of PS3.3 C.7.6.3 fix the picture the push is
+  // clamped to.
+  await page.mouse.click(d1Geom.best.mid.x, d1Geom.best.mid.y);
+  if ((await page.evaluate(() => selected)) !== d1RingUndone.id) {
+    throw new Error("the toolbar row's pan click did not re-select the ring");
+  }
+  await page.locator("#tool-sculpt").click();
+  const d1ToolDepthBefore = await depth(page);
+  const d1ToolNotesBefore = await notesCount(page);
+  await page.mouse.move(d1Geom.best.press.x, d1Geom.best.press.y);
+  await page.mouse.down();
+  const d1ToolSculpt = await page.evaluate(() => (sculpt ? { pointer: sculpt.pointer, tracking: sculpt.tracking } : null));
+  if (!d1ToolSculpt) throw new Error("the toolbar row's press never held a sculpt drag");
+  const d1ToolSpan = Math.hypot(d1Geom.best.mid.x - d1Geom.best.press.x, d1Geom.best.mid.y - d1Geom.best.press.y);
+  const d1ToolOut = { x: (d1Geom.best.mid.x - d1Geom.best.press.x) / d1ToolSpan, y: (d1Geom.best.mid.y - d1Geom.best.press.y) / d1ToolSpan };
+  for (const step of [1, 2, 3]) {
+    await page.mouse.move(d1Geom.best.press.x + d1ToolOut.x * 3 * step, d1Geom.best.press.y + d1ToolOut.y * 3 * step);
+  }
+  const d1ToolView = await readView();
+  const d1ToolTap = async (selector) => {
+    await page.evaluate((name) => {
+      const button = document.querySelector(name);
+      const base = { bubbles: true, cancelable: true, pointerId: 13, pointerType: "touch", isPrimary: false };
+      button.dispatchEvent(new window.PointerEvent("pointerdown", { ...base, button: 0, buttons: 1 }));
+      button.dispatchEvent(new window.PointerEvent("pointerup", { ...base, button: 0, buttons: 0 }));
+      button.dispatchEvent(new window.MouseEvent("click", { bubbles: true, cancelable: true }));
+    }, selector);
+  };
+  await d1ToolTap("#tool-length");
+  if ((await page.evaluate(() => tool)) !== "sculpt") {
+    throw new Error("a second pointer's tap on a tool button changed the tool under the held sculpt");
+  }
+  await d1ToolTap("#one-to-one");
+  if (JSON.stringify(await readView()) !== JSON.stringify(d1ToolView)) {
+    throw new Error("a second pointer's tap on the one-to-one button moved the view under the held sculpt");
+  }
+  await d1ToolTap("#remove");
+  if ((await notesCount(page)) !== d1ToolNotesBefore || (await page.evaluate(() => selected)) !== d1RingUndone.id) {
+    throw new Error("a second pointer's tap on Remove changed the marks under the held sculpt");
+  }
+  if (await page.evaluate(() => drag !== null || move !== null)) {
+    throw new Error("a second pointer's toolbar tap started a drag or a move under the held sculpt");
+  }
+  // The taps refused, the second pointer then presses the ring's band and
+  // moves, and neither the held sculpt nor the marks read it.
+  await page.evaluate(([x, y]) => {
+    const cell = document.querySelector('.cell[data-cell="' + activeCell + '"]');
+    const base = { bubbles: true, cancelable: true, pointerId: 14, pointerType: "touch", isPrimary: false };
+    try {
+      cell.dispatchEvent(new window.PointerEvent("pointerdown", { ...base, button: 0, buttons: 1, clientX: x, clientY: y }));
+    } catch {
+      // A press that replaced the held drag would take the capture of a
+      // pointer the page has never seen and throw here. The reads after
+      // this one catch the replacement either way.
+    }
+    cell.dispatchEvent(new window.PointerEvent("pointermove", { ...base, buttons: 1, clientX: x - 60, clientY: y }));
+    cell.dispatchEvent(new window.PointerEvent("pointerup", { ...base, button: 0, buttons: 0, clientX: x - 60, clientY: y }));
+  }, [d1Geom.best.press.x, d1Geom.best.press.y]);
+  const d1ToolSculptAfter = await page.evaluate(() => (sculpt ? { pointer: sculpt.pointer, tracking: sculpt.tracking } : null));
+  if (JSON.stringify(d1ToolSculptAfter) !== JSON.stringify(d1ToolSculpt)) {
+    throw new Error("a second pointer's band press changed the held sculpt drag: " + JSON.stringify(d1ToolSculptAfter) + " after " + JSON.stringify(d1ToolSculpt));
+  }
+  if (await page.evaluate(() => drag !== null || move !== null)) {
+    throw new Error("a second pointer's band press under the held sculpt started a drag or a move");
+  }
+  for (const step of [4, 5, 6]) {
+    await page.mouse.move(d1Geom.best.press.x + d1ToolOut.x * 3 * step, d1Geom.best.press.y + d1ToolOut.y * 3 * step);
+  }
+  await page.mouse.up();
+  await settled(page);
+  const d1ToolDepthAfter = await depth(page);
+  if (d1ToolDepthAfter !== d1ToolDepthBefore + 1) {
+    throw new Error("the toolbar row's sculpt drag committed " + (d1ToolDepthAfter - d1ToolDepthBefore) + " history entries, not one");
+  }
+  const d1ToolRing = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(d1ToolRing.points) === JSON.stringify(d1RingUndone.points)) {
+    throw new Error("the toolbar row's sculpt drag moved nothing, so the row proves nothing");
+  }
+  for (const point of d1ToolRing.points) {
+    if (point.x < 0 || point.x > 128 || point.y < 0 || point.y > 96) {
+      throw new Error("the toolbar row's sculpt drag left a point outside the picture: " + JSON.stringify(point));
+    }
+  }
+  // The lead ruling after review pass 9, S1: the drag term of
+  // sculptBegin's guard has its own row. Under the sculptor a mouse
+  // button 2 press on empty canvas holds the profile's right mode, the
+  // default profile's pan, and drives the view a short pan, and a second
+  // pointer's sculptor press then reaches sculptBegin through
+  // onPointerDown, whose guard refuses while a drag is held, so no sculpt
+  // starts beside the held pan and the second pointer's press and move
+  // move the view no further. The press point is read from the pushed
+  // ring after the pan, one image px inside its farthest vertex from the
+  // centroid, so a trimmed guard would find a target and start the
+  // sculpt. Columns (0028,0011) and Rows (0028,0010) of PS3.3 C.7.6.3 fix
+  // the picture the push is clamped to.
+  const [d1DragX, d1DragY] = await client(page, 64, 48);
+  await page.mouse.move(d1DragX, d1DragY);
+  await page.mouse.down({ button: "right" });
+  const d1DragHeld = await page.evaluate(() => (drag ? { id: drag.id, mode: drag.mode } : null));
+  if (!d1DragHeld || d1DragHeld.mode !== "pan") {
+    throw new Error("the drag term row's button 2 press never held a pan drag: " + JSON.stringify(d1DragHeld));
+  }
+  const d1DragViewHeld = await readView();
+  await page.mouse.move(d1DragX - 12, d1DragY, { steps: 2 });
+  const d1DragViewPanned = await readView();
+  if (JSON.stringify(d1DragViewPanned) === JSON.stringify(d1DragViewHeld)) {
+    throw new Error("the held pan drag moved the view not at all, so the row proves nothing");
+  }
+  const d1DragPress = await page.evaluate(() => {
+    const vp = activeViewport();
+    const ring = (notes.get(noteKey(displayedImage(vp))) || []).find((item) => item.type === "contour");
+    if (!ring) return null;
+    const centroid = {
+      x: ring.points.reduce((sum, point) => sum + point.x, 0) / ring.points.length,
+      y: ring.points.reduce((sum, point) => sum + point.y, 0) / ring.points.length
+    };
+    let far = null;
+    for (const point of ring.points) {
+      const away = Math.hypot(point.x - centroid.x, point.y - centroid.y);
+      if (away && (!far || away > far.away)) far = { point, away };
+    }
+    if (!far) return null;
+    const press = imageToClient(vp, {
+      x: far.point.x + (centroid.x - far.point.x) / far.away,
+      y: far.point.y + (centroid.y - far.point.y) / far.away
+    });
+    return press ? [press.x, press.y] : null;
+  });
+  if (!d1DragPress) throw new Error("the drag term row found no press point on the pushed ring");
+  const d1DragDepthBefore = await depth(page);
+  await page.evaluate(([x, y]) => {
+    const cell = document.querySelector('.cell[data-cell="' + activeCell + '"]');
+    try {
+      cell.dispatchEvent(new window.PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, pointerId: 15, pointerType: "touch", isPrimary: false,
+        button: 0, buttons: 1, clientX: x, clientY: y
+      }));
+    } catch {
+      // A press that started a sculpt would take the capture of a pointer
+      // the page has never seen and throw here. The read after this one
+      // catches the sculpt either way.
+    }
+  }, d1DragPress);
+  if (!(await page.evaluate(() => sculpt === null))) {
+    throw new Error("a second pointer's sculptor press started a sculpt under the held pan drag");
+  }
+  await page.evaluate(([x, y]) => {
+    const cell = document.querySelector('.cell[data-cell="' + activeCell + '"]');
+    const base = { bubbles: true, cancelable: true, pointerId: 15, pointerType: "touch", isPrimary: false };
+    cell.dispatchEvent(new window.PointerEvent("pointermove", {
+      ...base, buttons: 1, clientX: x - 60, clientY: y
+    }));
+    cell.dispatchEvent(new window.PointerEvent("pointerup", {
+      ...base, button: 0, buttons: 0, clientX: x - 60, clientY: y
+    }));
+  }, d1DragPress);
+  if (JSON.stringify(await readView()) !== JSON.stringify(d1DragViewPanned)) {
+    throw new Error("a second pointer's press and move under the held pan drag moved the view");
+  }
+  await page.mouse.up({ button: "right" });
+  if ((await depth(page)) !== d1DragDepthBefore) {
+    throw new Error("the held pan drag or the refused sculptor press committed a history entry");
+  }
+  await page.locator("#reset").click();
+  if (JSON.stringify(await readView()) !== JSON.stringify(d1DragViewHeld)) {
+    throw new Error("the reset after the drag term row's pan did not restore the view it held");
+  }
+  // The lead ruling after review pass 9, S1: the move term gets its row
+  // the same way. With a draw tool chosen, a second pointer's press on the
+  // ring's band holds a move through bindShape, the tool then switches to
+  // the sculptor through the toolbar, which no hold refuses because no
+  // sculpt is held, and a third pointer's sculptor press on the band
+  // reaches sculptBegin through bindShape, whose guard refuses while a
+  // move is held, so no sculpt starts beside the held move, the ring's
+  // points stay and nothing commits.
+  const d1MoveDepthBefore = await depth(page);
+  const d1MoveRing = (await notesOf(page, "contour")).at(-1);
+  await page.locator("#tool-contour").click();
+  await page.evaluate(([id, x, y]) => {
+    const node = activeViewport().dom.ink.querySelector('[data-id="' + id + '"]');
+    if (!node) throw new Error("the move term row found no ink node for the ring");
+    try {
+      node.dispatchEvent(new window.PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, pointerId: 16, pointerType: "touch", isPrimary: false,
+        button: 0, buttons: 1, clientX: x, clientY: y
+      }));
+    } catch {
+      // A move takes the mark node's capture of a pointer the page has
+      // never seen and throws here. The read after this one catches the
+      // move either way.
+    }
+  }, [d1MoveRing.id, d1DragPress[0], d1DragPress[1]]);
+  if (await page.evaluate(() => move === null)) {
+    throw new Error("the move term row's band press never held a move");
+  }
+  await page.locator("#tool-sculpt").click();
+  if ((await page.evaluate(() => tool)) !== "sculpt" || (await page.evaluate(() => move === null))) {
+    throw new Error("the tool switch to the sculptor disturbed the held move");
+  }
+  await page.evaluate(([id, x, y]) => {
+    const node = activeViewport().dom.ink.querySelector('[data-id="' + id + '"]');
+    try {
+      node.dispatchEvent(new window.PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, pointerId: 17, pointerType: "touch", isPrimary: false,
+        button: 0, buttons: 1, clientX: x, clientY: y
+      }));
+    } catch {
+      // A press that started a sculpt would take the wrap's capture of a
+      // pointer the page has never seen and throw here. The read after
+      // this one catches the sculpt either way.
+    }
+  }, [d1MoveRing.id, d1DragPress[0], d1DragPress[1]]);
+  if (!(await page.evaluate(() => sculpt === null))) {
+    throw new Error("a second pointer's sculptor press on the band started a sculpt under the held move");
+  }
+  await page.evaluate(([id, x, y]) => {
+    const node = activeViewport().dom.ink.querySelector('[data-id="' + id + '"]');
+    const base = { bubbles: true, cancelable: true, pointerId: 17, pointerType: "touch", isPrimary: false };
+    node.dispatchEvent(new window.PointerEvent("pointermove", { ...base, buttons: 1, clientX: x - 60, clientY: y }));
+    node.dispatchEvent(new window.PointerEvent("pointerup", { ...base, button: 0, buttons: 0, clientX: x - 60, clientY: y }));
+  }, [d1MoveRing.id, d1DragPress[0], d1DragPress[1]]);
+  if (await page.evaluate(() => move === null)) {
+    throw new Error("a second pointer's sculptor press on the band cleared the held move");
+  }
+  const d1MoveRingAfter = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(d1MoveRingAfter.points) !== JSON.stringify(d1MoveRing.points)) {
+    throw new Error("the held move or the refused sculptor press changed the ring's points");
+  }
+  // The move's own pointer lifts without having moved, and the unmoved
+  // move and the refused sculptor press commit no history entry.
+  await page.evaluate((id) => {
+    const node = activeViewport().dom.ink.querySelector('[data-id="' + id + '"]');
+    node.dispatchEvent(new window.PointerEvent("pointerup", {
+      bubbles: true, cancelable: true, pointerId: 16, pointerType: "touch", isPrimary: false,
+      button: 0, buttons: 0
+    }));
+  }, d1MoveRing.id);
+  if ((await depth(page)) !== d1MoveDepthBefore) {
+    throw new Error("the held move or the refused sculptor press committed a history entry");
+  }
+  // A pan click on empty canvas clears the selection these rows leave, the
+  // fitted view restored, so the undo and redo walk after them starts from
+  // no selection.
+  await page.locator("#tool-pan").click();
+  await click(page, [60, 12]);
+  if (await page.evaluate(() => grip !== null || sculpt !== null || drag !== null || move !== null)) {
+    throw new Error("the toolbar rows left a drag held");
   }
 }
 
