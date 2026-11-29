@@ -11,6 +11,18 @@ export type Mark = {
   text?: string;
   tracking: string;
   result?: unknown;
+  /** The swatch the mark was drawn with, kept through the record round trip. */
+  color?: string;
+  /** The text mark's size in pixels. */
+  size?: number;
+  /** The spline's stored type token, whose Cardinal form carries its scale. */
+  splineType?: string;
+  /** The livewire's searched path anchors, riding only while they stand. */
+  anchors?: readonly MarkPoint[];
+  /** The saved document's SOP Instance UID, written by Save marks' refresh. */
+  report?: string;
+  /** The row spacing the ETDRS placement read, PS3.16 TID 1410's row spacing item. */
+  rowSpacing?: number;
 };
 
 /** The page image a mark is on, with the `/inspect` fields a document copies. */
@@ -130,3 +142,26 @@ export function placeDocuments(
   shown: ReadonlySet<string>,
   replacedBefore?: ReadonlySet<string>,
 ): Placed;
+
+// F-284 slice B. The page's per-image annotation record, the tree one
+// AnnotationState record holds, PS3.16 2026d TID 1410 and TID 1501, both
+// Type Extensible for the page's own 99OCELLI items beside the template
+// rows. The record keeps full double precision, which PS3.6's FL rule for
+// Graphic Data does not touch, and the builder's own path keeps the drawn
+// order, so a rect stored lower right first comes back lower right first.
+
+/** One mark as a TID 1410 Measurement Group record group, or null for a kind the builder does not write. */
+export function markToRecordGroup(mark: Mark): ContentItem | null;
+/** The whole record tree for one image's marks, one group per mark in drawn order. */
+export function marksToRecord(marks: readonly Mark[], img?: MarkImage): ContentItem | null;
+/** The single-mark form of `marksToRecord`. */
+export function markToRecord(mark: Mark, img?: MarkImage): ContentItem | null;
+/** The mark one record group carries, read from the private items, or the reason it is refused. `tracking` rides only when the group names a TRACKING_UID, F-284 review pass 2 N1, so it is optional here where the `Mark` shape itself requires it. */
+export function recordGroupToMark(group: ContentItem | null): { mark: Omit<Mark, "tracking"> & { tracking?: string } } | { reason: string };
+/** The tracking UID one record group carries, or "" when it names none. */
+export function groupTrackingUid(group: ContentItem | null): string;
+/** The tracking UIDs a rebuild must rebuild and may carry over, matched between the record trees. */
+export function changedGroups(
+  previousTree: ContentItem | null,
+  nextTree: ContentItem | null,
+): { changed: string[]; kept: string[] };

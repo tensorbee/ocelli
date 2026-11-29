@@ -169,6 +169,7 @@ const PUBLISHED: readonly string[] = [
   "eraseNearest",
   "markNearGeometry",
   "mipIndex",
+  "sculptExternal",
   "sculptPush",
   "sculptVertex",
   // ./sr.js, F-094

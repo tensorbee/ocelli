@@ -37,8 +37,17 @@
 //             and then by body, with no `POST /file`, then never again
 //   held      the first reply is held while a second folder opens, and the
 //             second open's reproducer is still asked for and shows 4
-//   aborted   a stale check ends in AbortError after its held /file repost,
-//             and the new folder's due report is still asked for
+//   aborted   an abandoned open leaves no half state, and a stale check
+//             whose held /conformance request ends aborted after a further
+//             open is dropped by the generation check, the loop reads the
+//             new open's due and its report is still asked for. The base
+//             row's null-entry observation is retired: no async step
+//             remains between the loop's generation capture and the
+//             refusal that returns null, because the loop tests openFiles
+//             immediately before it captures the generation and every
+//             file of an open is posted and its id cached before the
+//             first check can run, so the /file post that could refuse
+//             across an open never happens
 //   colour    an RGB reproducer draws its literal three-channel pixel, and
 //             the badge reads 4 without the sheet being opened
 //   refused   the same for a reproducer whose Pixel Data is too short
@@ -235,6 +244,23 @@ async function openPage(browser, url, folder, setup) {
     return node && node.width === 32 && window.__checks.paints.length > 0;
   });
   return page;
+}
+
+/**
+ * F-284 review pass 1, D4. Bound a wait for a request or a page state, so a
+ * premise the flow broke is a red row named by `name` in seconds and never
+ * a hang. The losing promise's rejection is drained, because a race leaves
+ * it unobserved and Node treats an unhandled rejection as a crash.
+ */
+async function bounded(name, promise, ms = 15000) {
+  let timer;
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(name)), ms); });
+  promise.catch(() => {});
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -477,63 +503,116 @@ export async function observeChecks(url, chromium, folder) {
     if (fresh.length !== 1) problems.push(`held: ${fresh.length} reports were asked for the second open, not 1, ${JSON.stringify(state.asked)}`);
     await holding.close();
 
-    // aborted. Pass 2 D1. The first open's check is busy inside the held
-    // lazy import. Opening Headers asks the displayed file by id, which
-    // answers 410 and reposts the file, and that repost is held. A second
-    // folder then opens with the repost and the import both still out, so
-    // its due report finds the loop busy and no timer re-arms. Releasing
-    // the repost leaves the old open, so the old check must end in
-    // AbortError and still hand the loop to the second folder's due report.
+    // aborted. F-284 review pass 1, D4. The library import is held at
+    // folder open now, so the observation holds it there, where the new
+    // flow actually makes it, and an abandoned open still leaves no half
+    // state. The first open waits for the held import. A second folder is
+    // chosen while the first is still out, so the first open is abandoned
+    // on the same import, and releasing it lets only the second open
+    // proceed: one read, one paint wave, one report for it, and the check
+    // loop idle afterwards.
     let releaseImport = () => {};
     const importHeld = new Promise((resolve) => { releaseImport = resolve; });
-    let releasePost = () => {};
-    const postHeld = new Promise((resolve) => { releasePost = resolve; });
     let importing = false;
-    let holdPost = false;
-    let reposting = false;
-    const aborted = await openPage(browser, url, series, async (target) => {
-      await target.route("**/lib/ocelli-core/index.js", async (route) => {
-        importing = true;
-        await importHeld;
-        await route.continue();
-      });
-      await target.route("**/file", async (route) => {
-        if (holdPost) {
-          reposting = true;
-          await postHeld;
-        }
-        await route.continue();
-      });
+    const aborted = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    aborted.setDefaultTimeout(20000);
+    await aborted.addInitScript(instrument);
+    await aborted.route("**/lib/ocelli-core/index.js", async (route) => {
+      importing = true;
+      await importHeld;
+      await route.continue();
+    });
+    // F-284 review pass 2, D1, the lead ruling. The stale check's request
+    // is the check's own /conformance POST, the async step the checks loop
+    // still waits inside, and it is held once and released as a failure
+    // after a further open has come due, so the loop's left-generation
+    // `continue` is what hands the loop to the new open's report.
+    let holdChecks = null;
+    await aborted.route("**/conformance", async (route) => {
+      if (holdChecks) {
+        const held = holdChecks;
+        holdChecks = null;
+        await held;
+        await route.abort();
+        return;
+      }
+      await route.continue();
     });
     try {
-      for (let index = 0; index < 500 && !importing; index += 1) await aborted.waitForTimeout(20);
-      if (!importing) problems.push("aborted: the check never reached the held lazy import");
-      if (!(await aborted.evaluate(() => checks.busy))) problems.push("aborted: the check is not busy on the held import");
-      holdPost = true;
-      await aborted.locator("#headers").click();
-      for (let index = 0; index < 100 && !reposting; index += 1) await aborted.waitForTimeout(20);
-      if (!reposting) problems.push("aborted: the headers retry never reposted the file");
-      holdPost = false;
-      await aborted.locator("#close-headers").click();
-      const reopenedAt = await aborted.evaluate(() => performance.now());
+      await aborted.goto(url);
       await aborted.locator("#folder").setInputFiles(series);
-      await aborted.waitForFunction((at) => window.__checks.paints.some((paint) => paint > at), reopenedAt);
-      releasePost();
-      // The new folder must already be due while the old check is busy.
-      // Waiting for that state keeps a slow timer from masking the defect.
-      await aborted.waitForFunction(() => filePostsOpen === 0 && checks.busy && checks.due !== null && checks.due === checks.shown);
+      for (let index = 0; index < 500 && !importing; index += 1) await aborted.waitForTimeout(20);
+      if (!importing) problems.push("aborted: the open never reached the held library import");
+      // The abandoned open: the second choice supersedes the first while
+      // both wait for the same held import.
+      await aborted.locator("#folder").setInputFiles(series);
       releaseImport();
+      await bounded("aborted: the surviving open never read 1 series", aborted.waitForFunction(
+        () => (document.getElementById("status").textContent || "").startsWith("1 series."),
+      ));
+      await bounded("aborted: the surviving open never painted", aborted.waitForFunction(() => {
+        const node = document.querySelector('.cell[data-cell="0"] canvas.view');
+        return node && node.width === 32 && window.__checks.paints.length > 0;
+      }));
+      await bounded("aborted: the surviving open's report was never asked for", aborted.waitForFunction(() => window.__checks.asked.length > 0));
       await aborted.waitForFunction(() => !document.getElementById("headers-badge").hidden, null, { timeout: 6000 }).catch(() => {});
       const state = await seen(aborted);
-      const fresh = state.asked.filter((entry) => entry.at > reopenedAt && entry.form === "id");
-      if (state.badge !== "4") problems.push(`aborted: the badge reads ${state.badge} after a stale abort, not 4, ${JSON.stringify(state.asked)}`);
-      if (fresh.length !== 1) problems.push(`aborted: ${fresh.length} reports were asked for the second open, not 1, ${JSON.stringify(state.asked)}`);
+      if (state.badge !== "4") problems.push(`aborted: the badge reads ${state.badge} after an abandoned open, not 4, ${JSON.stringify(state.asked)}`);
+      // One report for the surviving open: one id-form ask, whose 410 the
+      // page answers with the body form, the drawn file's usual pattern.
+      const asked = reportCount(state.asked, problems, "aborted");
+      if (asked !== 1) problems.push(`aborted: ${asked} reports were asked for the surviving open, not 1, ${JSON.stringify(state.asked)}`);
       const left = await aborted.evaluate(() => ({ due: checks.due ? checks.due.name : null, busy: checks.busy, kept: checks.reports.size }));
-      if (left.due !== null) problems.push(`aborted: the second open's due is ${left.due}, not null`);
-      if (left.busy) problems.push("aborted: the check is still busy after the stale abort");
-      if (left.kept !== 1) problems.push(`aborted: ${left.kept} reports were kept for the second open, not 1`);
+      if (left.due !== null) problems.push(`aborted: the surviving open's due is ${left.due}, not null`);
+      if (left.busy) problems.push("aborted: the check is still busy after the abandoned open");
+      if (left.kept !== 1) problems.push(`aborted: ${left.kept} reports were kept for the surviving open, not 1`);
+
+      // The stale check's hand-off, the lead ruling after review pass 2.
+      // The next open's report request is held, so the checks loop waits
+      // inside its own /conformance POST. A further open is chosen while
+      // the request is out and its due report waits on the busy loop, and
+      // releasing the held request as a failure drops it by the
+      // generation check and the loop reads the new due, whose report is
+      // asked for and shown. The held failure is the observable: a stale
+      // reply that failed must not end the loop, or the new open's due
+      // waits with no timer to restart it.
+      const staleAt = await aborted.evaluate(() => performance.now());
+      let releaseStale = () => {};
+      const staleHeld = new Promise((resolve) => { releaseStale = resolve; });
+      holdChecks = staleHeld;
+      await aborted.locator("#folder").setInputFiles(series);
+      await bounded("stale: the third open's report request never arrived", aborted.waitForFunction(
+        (at) => window.__checks.asked.some((entry) => entry.at > at),
+        staleAt,
+      ));
+      await bounded("stale: the third open never painted", aborted.waitForFunction(
+        (at) => window.__checks.paints.some((paint) => paint > at),
+        staleAt,
+      ));
+      // The fourth open comes due while the stale request is still out.
+      await aborted.locator("#folder").setInputFiles(series);
+      await bounded("stale: the fourth open's due never waited on the busy loop", aborted.waitForFunction(() => checks.due !== null && checks.busy));
+      releaseStale();
+      await bounded("stale: the fourth open's report was never asked for", aborted.waitForFunction(
+        (at) => window.__checks.asked.filter((entry) => entry.at > at && entry.form === "id").length >= 2,
+        staleAt,
+      ));
+      await aborted.waitForFunction(() => !document.getElementById("headers-badge").hidden, null, { timeout: 6000 }).catch(() => {});
+      const staleState = await seen(aborted);
+      if (staleState.badge !== "4") problems.push(`stale: the badge reads ${staleState.badge} after the stale request failed, not 4, ${JSON.stringify(staleState.asked)}`);
+      const staleAsks = staleState.asked.filter((entry) => entry.at > staleAt);
+      const staleId = staleAsks.filter((entry) => entry.form === "id");
+      if (staleId.length !== 2) {
+        problems.push(`stale: ${staleId.length} id-form reports were asked after the third open, not the held failure and the new open's one, ${JSON.stringify(staleAsks)}`);
+      } else {
+        if (staleId[0].status !== -1) problems.push(`stale: the held request did not end aborted, status ${staleId[0].status}`);
+        if (!staleId[1].status) problems.push(`stale: the new open's request never answered, status ${staleId[1].status}`);
+      }
+      reportCount(staleAsks, problems, "stale");
+      const staleLeft = await aborted.evaluate(() => ({ due: checks.due ? checks.due.name : null, busy: checks.busy }));
+      if (staleLeft.due !== null) problems.push(`stale: the new open's due is ${staleLeft.due}, not null after its report landed`);
+      if (staleLeft.busy) problems.push("stale: the check is still busy after the stale request failed");
     } finally {
-      releasePost();
       releaseImport();
       await aborted.close();
     }

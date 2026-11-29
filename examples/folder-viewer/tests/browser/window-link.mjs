@@ -64,7 +64,7 @@ import { loadPlaywright } from "./aspect.mjs";
 // The page's own top-level bindings read inside `page.evaluate` bodies,
 // which run in the page and not in Node. The ones the shared ESLint block
 // already grants are not relisted here.
-/* global setLayout, setLink, seriesWindows, activeCell */
+/* global setLayout, setLink, seriesWindows */
 
 // ---------------------------------------------------------------------------
 // Synthetics.

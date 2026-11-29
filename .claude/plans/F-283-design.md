@@ -1076,3 +1076,19 @@ the acceptance inventory.
   click does not reach the active tool.
 - **Coding scheme version (NS2).** Choose the option that changes no saved
   document already written, and state its write set.
+
+## Lead rulings after the AC14 and AC15 review pass 1, 2026-11-29
+
+- **D1.** On a turned MPR cell, `volumePoint` and `volumeProbePixel` undo the turn with the same rotate step `clientToImage` uses, then map through the canvas's unturned box, so the readout names the drawn pixel. A row at 90 and 180 degrees points at a known corner and asserts the column and row named.
+- **D2.** The MPR branch of `paintEdges` treats a turn as the stack branch does, hiding the orientation letters while the cell is turned. A row asserts no letter is drawn at 180 degrees and the letters return at 0.
+- **D3.** On an MPR cell the wheel's gate reads the volume plane, never `currentImage(vp)` from the stack, so rotate planar on the wheel acts on every MPR cell, the preset's sagittal cell among them. The scroll-tool wheel's gate on an MPR cell is fixed by the same change. A row on the preset's sagittal cell.
+- **S1.** Entering an MPR mode starts the plane unturned, as flips already do, and leaving it restores the stack's own rotation. The README, use.html and More say so.
+- **S2.** The AC14 toggle row's fixture holds a stack cell as a link source beside the MPR cell, so deleting a refusal sends a request and the count goes red.
+- **S3.** The AC14 and AC15 summary lines print only when their rows held.
+- **N1.** The README list keeps its three-space indent. **N2.** The refusal and the clearing name the plane in the same words.
+
+## Lead rulings after the AC14 and AC15 review pass 2, 2026-11-29
+
+- **D1.** `volumeLayout` fits a turned plane through `rotatedExtents`, as the stack route does, so a quarter turn of a non-square plane stays whole in its cell. A row turns the preset's sagittal and coronal planes 90 degrees and asserts the drawn plane's turned box lies inside the cell.
+- **S1.** A plane change inside an MPR mode starts the new plane unturned, as entering one does, and the README, use.html and More sentence names both cases. A row turns axial to 30 degrees, picks Sagittal and asserts 0.
+- **N1.** The overlay grid and lens refusals name the plane in the clearing's words. **N2.** The AC14 summary line prints only when every AC14 row held, whatever its prefix. **N3.** `wheelTo` has a bound and names its row when it runs out.
