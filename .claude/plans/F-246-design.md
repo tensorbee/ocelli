@@ -691,3 +691,7 @@ prerequisite before CPU sampling changes.
 
 - **D1.** The prefetch's budget check keeps a running total that starts at the visible draw's size and adds each neighbour sent, so no set of neighbours together with the visible grey exceeds the cache budget, at any extent. A unit row with a budget that holds two greys but not four asserts that exactly one neighbour is sent, and a browser row at an extent near 4800 square asserts that the drawn grey is still cached after invert then scroll.
 - **S1.** The inflight exclusion row is built from the non-video images with a request that never settles, so restoring the old `inflight.set` turns that row red on its own.
+
+## Lead ruling after slice C review pass 11
+
+- **D1.** The neighbour prefetch is scheduled only once the visible draw's reply has arrived with a status other than 410, never in the same task as the visible `fetch` (page.html around 5103), so the server admits the visible draw before any neighbour. A browser row with no route interception, observing requests through `page.on("request")` and `requestfinished`, near 4800 square, makes at least six changes and asserts that the visible request finishes before any neighbour on every one. The existing dispatch-order assertions stay, and their comments say they read the page's dispatch order, not the server's admission order.
