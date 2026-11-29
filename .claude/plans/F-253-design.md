@@ -1026,3 +1026,9 @@ Redesign review passes 1 to 3 against the delivered volume worker route. Pass 3 
 - **S2.** AC8 gains a hand-computed row with a non-zero volume origin, so dropping `- volume_origin` in `oblique_slab_frame` goes red.
 - **S3.** A row with a non-unit direction cosine exercises the exact branch's `* length` factor, hand-computed from PS3.3 C.7.6.2.
 - **N1.** AC13 pins the literal `4.800000000000001`. **N2.** `named_origin_index` refuses a zero extent by name before `width - 1`, with a row. **N3.** Slice 6's LLD update names the one ULP move of `step_mm` on existing `slab_plane` frames.
+
+## Lead rulings after slice 2a review pass 1, 2026-11-29
+
+- **S1.** A slab row on an unbound target clears before it draws, as a bound target already does, so a pan never leaves stale grey in pixels outside the drawn area. A native GPU row pans a slab on an unbound target and reads the uncovered pixels as the clear colour, red with the load op restored.
+- **S2.** AC3 and AC4's fixtures give their two texel columns different values, so a mirrored texel index goes red.
+- **N1.** The `CAMERA_WGSL` doc names `tier_b_fragment_module()` as the includer. **N2.** The slab Nearest override in `set_view` is removed if the slab pipeline has no linear lane, or made observable by a row if it does. **N3.** AC3's comment names the rows that reject window-then-average and an integer mean (tests/slab.rs around 620 to 640, and AC10). **N4.** `CAMERA_WGSL` becomes `pub(crate)` with no crate-root re-export.
