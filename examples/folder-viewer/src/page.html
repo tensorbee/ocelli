@@ -7944,20 +7944,20 @@ function headerNumber(response, name) {
 function schedulePrefetch(vp) {
   const series = seriesOf(vp);
   if (!series || !series.images.length) return;
-  // Review pass 7, D1. The schedule never aborts the previous schedule's
-  // requests. A request the render gate has already admitted renders on,
-  // and an aborted request's reply was measured holding its grey bytes at
-  // the write for over thirty seconds, which blocks every later render
-  // behind it. A stale neighbour's reply is discarded by its own guard or
-  // cached under its own key, and the gate serves the requests first come,
-  // so a draw waits behind at most the renders already running.
   // F-227. Nothing is fetched at an image's own window while its series
   // window is on its way. `pumpMain` schedules from its own send point,
   // which the window's arrival precedes (review pass 7, D1).
   if (seriesWindowWanted(vp, currentImage(vp))) return;
   const count = series.images.length;
   if (prefetchCovered(vp, series, count)) return;
-  if (vp.prefetchAbort.signal.aborted) vp.prefetchAbort = new AbortController();
+  // Review pass 8, D1. A new schedule aborts the previous one. A request
+  // the render gate has already admitted renders on, but serve.rs polls
+  // peer_open while a request waits for the grey cap (wait_for_grey_until),
+  // so a browser abort takes a queued request out of the queue, and the
+  // draw a second change asks for is not served behind the stale
+  // neighbours of the first one.
+  vp.prefetchAbort.abort();
+  vp.prefetchAbort = new AbortController();
   const signal = vp.prefetchAbort.signal;
   const generation = cacheGeneration;
   const offsets = [vp.scrollDir, vp.scrollDir * 2, -vp.scrollDir];
@@ -7969,26 +7969,28 @@ function schedulePrefetch(vp) {
     const key = cacheKey(image, vp);
     const video = videoImage(image);
     if (cache.has(key) || (!video && inflight.has(key))) continue;
+    // Review pass 8, D1. A neighbour whose grey cannot sit in the cache
+    // beside the grey the viewport paints is not prefetched: at an extent
+    // where one display grey approaches CACHE_BYTE_BUDGET with the drawn
+    // one beside it, the speculative render is evicted on arrival together
+    // with the grey the reader is looking at, so it only delays the next
+    // change. The estimate is the extent the reply would carry, the
+    // display request the draw names, else the source grey.
+    const display = displayRequestFor(image, vp);
+    const columns = display ? display[1] : Number(image.info.columns) || 0;
+    const rows = display ? display[2] : Number(image.info.rows) || 0;
+    const greyLen = columns * rows * (image.info.colour ? 3 : 1);
+    if (greyBytes(cache.get(vp.paintedKey)) + greyLen > CACHE_BYTE_BUDGET) continue;
     const transport = { file: null };
-    // Review pass 7, D1. The job joins the inflight map, so a visible draw
-    // for the same key waits on this reply instead of asking the server for
-    // a second render of the same frame behind the first one. The map's
-    // entry rejects with the job, so a joined draw sees an aborted prefetch
-    // and asks again, and its own catch keeps an unjoined abort silent.
-    const job = requestGrey(image, { view: vp, owner: vp, purpose: "prefetch", signal, current: () => generation === cacheGeneration && !signal.aborted, transport }).then((grey) => {
-      if (signal.aborted || generation !== cacheGeneration || (video && filePosts.get(image.file) !== transport.file)) return grey;
+    // Review pass 8, D1. The job stays out of inflight, so a draw never
+    // waits on a neighbour and the viewport's superseded guard never
+    // throws away a reply the reader asked for. A reply whose schedule was
+    // replaced fails its own guards and is never remembered under the
+    // stale key.
+    requestGrey(image, { view: vp, owner: vp, purpose: "prefetch", signal, current: () => generation === cacheGeneration && !signal.aborted, transport }).then((grey) => {
+      if (signal.aborted || generation !== cacheGeneration || (video && filePosts.get(image.file) !== transport.file)) return;
       rememberGrey(key, grey);
-      return grey;
-    });
-    if (video) {
-      job.catch(() => {});
-    } else {
-      const tracked = job.finally(() => {
-        if (inflight.get(key) === tracked) inflight.delete(key);
-      });
-      inflight.set(key, tracked);
-      tracked.catch(() => {});
-    }
+    }).catch(() => {});
   }
 }
 

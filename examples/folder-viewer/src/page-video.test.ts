@@ -437,8 +437,9 @@ describe("page lifecycle and subordinate consumers", () => {
     const f = fixture(), neighbours = [{ ...f.image, frame: 0 }, f.image, { ...f.image, frame: 2 }, { ...f.image, frame: 3 }];
     const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
     const request = vi.fn(async () => ({}));
-    const p = page([...common, "schedulePrefetch"], { seriesOf: () => ({ images: neighbours }), seriesWindowWanted: () => false, currentImage: () => f.image,
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { seriesOf: () => ({ images: neighbours }), seriesWindowWanted: () => false, currentImage: () => f.image,
       prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true, cacheKey: (image: { frame: number }) => String(image.frame), cache: new Map(), inflight: new Map(),
+      CACHE_BYTE_BUDGET: 64 * 1024 * 1024,
       requestGrey: request, rememberGrey: vi.fn() });
     p.call("schedulePrefetch", vp); await Promise.resolve();
     expect(request).toHaveBeenCalledTimes(3);
@@ -725,8 +726,9 @@ describe("final native-ID publication handoff", () => {
   it("does not put a stale native prefetch reply into the raster cache", async () => {
     const f = fixture(), posts = new Map([[f.file, "a.b"]]), remember = vi.fn();
     const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
-    const p = page([...common, "schedulePrefetch"], { currentImage: () => f.image, seriesOf: () => ({ images: [{ ...f.image, frame: 0 }, f.image, { ...f.image, frame: 2 }] }),
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { currentImage: () => f.image, seriesOf: () => ({ images: [{ ...f.image, frame: 0 }, f.image, { ...f.image, frame: 2 }] }),
       seriesWindowWanted: () => false, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true, cacheKey: () => "k", cache: new Map(), inflight: new Map(),
+      CACHE_BYTE_BUDGET: 64 * 1024 * 1024,
       filePosts: posts, rememberGrey: remember,
       requestGrey: async (_image: unknown, options: { transport: { file: string } }) => { options.transport.file = "a.b"; queueMicrotask(() => posts.set(f.file, "c.d")); return {}; } });
     p.call("schedulePrefetch", vp); await new Promise(resolve => setTimeout(resolve, 0)); expect(remember).not.toHaveBeenCalled();

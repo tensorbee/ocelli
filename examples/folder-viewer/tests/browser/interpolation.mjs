@@ -70,7 +70,11 @@
 // itself refuses before any request is built, a scroll made while the
 // refusal holds draws the image it names when the refusal clears with the
 // counter reading it, and a refusal that begins during a window drag names
-// the sentence at the live tail's re-ask.
+// the sentence at the live tail's re-ask. The review pass 8 rows: two
+// changes with no drain between them at the zoomed extent, invert twice and
+// invert then scroll, each painting within one render of being asked under
+// the cache budget rule that does not prefetch a neighbour whose grey
+// cannot sit beside the drawn one.
 //
 // The script starts the release viewer with OCELLI_PORT=0, reads the one
 // URL it prints and stops it by its PID, through tools/bench's pinned
@@ -1560,8 +1564,9 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // The draw is the pump's own re-ask once the refusal clears, so the
     // wait allows for one request and its reply, or the cached paint the
     // re-ask takes. The measured paint here was the cached one, so the
-    // ceiling is the suite's display-wait margin, not one render.
-    for (let waited = 0; waited < 300; waited += 1) {
+    // ceiling is the suite's twenty second display-wait margin, the same
+    // bound the sibling loops below name, not one render.
+    for (let waited = 0; waited < 200; waited += 1) {
       clearedDragDraw = await page.evaluate(() => {
         const vp = viewports[0];
         return {
@@ -1684,14 +1689,17 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // and the reset that restores the fit moves to the end of the overlay
     // row.
     //
-    // D1, review pass 7. The press changes the key of the drawn image and
-    // of all three neighbours at once. A prefetch scheduled ahead of the
-    // visible draw put three neighbour renders on the wire first, and a
-    // server that answers in order served the frame the reader asked for
-    // fourth. The capture records the requests in the order the server
-    // receives them and each reply in the order it is served: the visible
-    // draw's own request is received first and its reply is served before
-    // any neighbour's. The request headers cannot tell the visible request
+    // D1, review pass 7. The press changes the key of the drawn image, and
+    // a prefetch scheduled ahead of the visible draw would put neighbour
+    // renders on the wire first, which a server that answers in order
+    // serves ahead of the frame the reader asked for. Review pass 8, D1,
+    // adds the budget rule beside the draw-first order: at this extent one
+    // display grey is larger than half the page's cache budget, so a
+    // neighbour's grey cannot sit beside the drawn one and no neighbour is
+    // prefetched at all. The capture records the requests in the order the
+    // server receives them and each reply in the order it is served: the
+    // visible draw's own request is received first and its reply is served
+    // before any other. The request headers cannot tell the visible request
     // from a neighbour's, because every image of this series stores one
     // frame and the press sends every request with the headers of the
     // state it names, so each request is told by the file post id the page
@@ -1739,8 +1747,8 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     }
     assert.ok(unInvertedDraw.key && !unInvertedDraw.busy,
       "the invert toggle redraws the uninverted state at the zoomed extent");
-    assert.ok(unInvertedDraw.zoomMode1.length >= 4,
-      "the zoomed state change asks for the drawn image and its three neighbours");
+    assert.equal(unInvertedDraw.zoomMode1.length, 1,
+      "the zoomed state change asks for the drawn image alone: a neighbour's grey cannot fit the cache budget beside the drawn one (review pass 8, D1)");
     assert.equal(unInvertedDraw.neighboursServed, 0,
       "the visible draw lands before any neighbour reply is served");
     const zoomServed = unInvertedDraw.zoomMode1
@@ -1763,6 +1771,183 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // The press's neighbour renders may still be queued at the render
     // gate, and the overlay row's waits must not queue behind them.
     await waitGateIdle(page);
+
+    // D1, review pass 8. Two changes with no drain between them, invert
+    // twice and then invert and scroll. Every other zoomed row drains the
+    // render gate before it acts, which hides the queue a second change
+    // made in a reader's stride lands in. At this extent one display grey
+    // is larger than half the page's cache budget, so the budget rule
+    // prefetches no neighbour: each change asks for the drawn image alone,
+    // the gate the second change joins holds only the render the reader
+    // asked for, and each change's draw paints within one render of being
+    // asked. The first change's own ask-to-paint is the one render this
+    // extent costs, measured here, and the second change is bounded by
+    // twice it, never by the stale neighbour renders a schedule without
+    // the abort leaves queued. The row restores the state the overlay row
+    // below names, the second image uninverted at this extent, through
+    // draws that ask for the drawn image alone the same way.
+    const pass8FirstMark = previews.headers.length;
+    const pass8FirstAsked = Date.now();
+    await page.locator("#invert").click();
+    let pass8FirstPaint = null;
+    for (let waited = 0; waited < 200; waited += 1) {
+      pass8FirstPaint = await page.evaluate(() => ({
+        key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+        busy: viewports[0].mainBusy || viewports[0].liveBusy,
+      }));
+      if (pass8FirstPaint.key && !pass8FirstPaint.busy) break;
+      await page.waitForTimeout(100);
+    }
+    const pass8FirstPainted = Date.now();
+    const pass8FirstDraws = previews.headers.slice(pass8FirstMark)
+      .filter((request) => request.mode === "1");
+    console.error("case measured:", "pass8-invert-first",
+      JSON.stringify({ want: pass4Want, draws: pass8FirstDraws.length, ms: pass8FirstPainted - pass8FirstAsked }));
+    // The second change lands 800 ms after the first paint, the point
+    // where the first change's neighbour renders would still be queued on
+    // a tree whose schedule never aborts and whose prefetches join the
+    // inflight map. No drain runs between the two changes.
+    await page.waitForTimeout(800);
+    const pass8SecondMark = previews.headers.length;
+    const pass8ServedBefore = previews.served;
+    const pass8SecondAsked = Date.now();
+    await page.locator("#invert").click();
+    let pass8SecondPaint = null;
+    for (let waited = 0; waited < 200; waited += 1) {
+      pass8SecondPaint = await page.evaluate(() => ({
+        key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+        busy: viewports[0].mainBusy || viewports[0].liveBusy,
+      }));
+      if (pass8SecondPaint.key && !pass8SecondPaint.busy) break;
+      await page.waitForTimeout(100);
+    }
+    const pass8SecondPainted = Date.now();
+    const pass8SecondDraws = previews.headers.slice(pass8SecondMark)
+      .filter((request) => request.mode === "1");
+    console.error("case measured:", "pass8-invert-second",
+      JSON.stringify({ draws: pass8SecondDraws.length, before: pass8ServedBefore,
+        served: pass8SecondDraws[0] ? pass8SecondDraws[0].served : null,
+        ms: pass8SecondPainted - pass8SecondAsked }));
+    // The scroll half. The first change draws, and the second change lands
+    // 800 ms later as one ArrowDown, with no drain between them. On a tree
+    // whose prefetch joins the inflight map this scroll lands on a
+    // neighbour whose prefetch is on the wire, whose reply the viewport's
+    // superseded guard then throws away, so the frame the reader asked for
+    // is rendered twice.
+    const pass8ScrollMark = previews.headers.length;
+    const pass8ScrollAsked = Date.now();
+    await page.locator("#invert").click();
+    let pass8ScrollPaint = null;
+    for (let waited = 0; waited < 200; waited += 1) {
+      pass8ScrollPaint = await page.evaluate(() => ({
+        key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+        busy: viewports[0].mainBusy || viewports[0].liveBusy,
+      }));
+      if (pass8ScrollPaint.key && !pass8ScrollPaint.busy) break;
+      await page.waitForTimeout(100);
+    }
+    const pass8ScrollPainted = Date.now();
+    const pass8ScrollDraws = previews.headers.slice(pass8ScrollMark)
+      .filter((request) => request.mode === "1");
+    console.error("case measured:", "pass8-scroll-first",
+      JSON.stringify({ draws: pass8ScrollDraws.length, ms: pass8ScrollPainted - pass8ScrollAsked }));
+    await page.waitForTimeout(800);
+    const pass8BeforeScrollIndex = await page.evaluate(() => viewports[0].viewIndex);
+    const pass8MovedMark = previews.headers.length;
+    const pass8MovedServedBefore = previews.served;
+    const pass8MovedAsked = Date.now();
+    await page.keyboard.press("ArrowDown");
+    let pass8MovedPaint = null;
+    for (let waited = 0; waited < 200; waited += 1) {
+      pass8MovedPaint = await page.evaluate(() => ({
+        key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+        busy: viewports[0].mainBusy || viewports[0].liveBusy,
+        index: viewports[0].viewIndex,
+      }));
+      if (pass8MovedPaint.key && !pass8MovedPaint.busy) break;
+      await page.waitForTimeout(100);
+    }
+    const pass8MovedPainted = Date.now();
+    const pass8MovedDraws = previews.headers.slice(pass8MovedMark)
+      .filter((request) => request.mode === "1");
+    console.error("case measured:", "pass8-scroll-second",
+      JSON.stringify({ draws: pass8MovedDraws.length, before: pass8MovedServedBefore,
+        served: pass8MovedDraws[0] ? pass8MovedDraws[0].served : null,
+        ms: pass8MovedPainted - pass8MovedAsked }));
+    // The rows below name the second image uninverted at this extent, so
+    // the row restores that state through draws that ask for the drawn
+    // image alone the same way.
+    const pass8BackMark = previews.headers.length;
+    await page.keyboard.press("ArrowUp");
+    let pass8BackPaint = null;
+    for (let waited = 0; waited < 200; waited += 1) {
+      pass8BackPaint = await page.evaluate(() => ({
+        key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+        busy: viewports[0].mainBusy || viewports[0].liveBusy,
+      }));
+      if (pass8BackPaint.key && !pass8BackPaint.busy) break;
+      await page.waitForTimeout(100);
+    }
+    const pass8BackDraws = previews.headers.slice(pass8BackMark)
+      .filter((request) => request.mode === "1");
+    console.error("case measured:", "pass8-restore-up",
+      JSON.stringify({ draws: pass8BackDraws.length }));
+    const pass8ClearMark = previews.headers.length;
+    await page.locator("#invert").click();
+    let pass8ClearPaint = null;
+    for (let waited = 0; waited < 200; waited += 1) {
+      pass8ClearPaint = await page.evaluate(() => ({
+        key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+        busy: viewports[0].mainBusy || viewports[0].liveBusy,
+      }));
+      if (pass8ClearPaint.key && !pass8ClearPaint.busy) break;
+      await page.waitForTimeout(100);
+    }
+    const pass8ClearDraws = previews.headers.slice(pass8ClearMark)
+      .filter((request) => request.mode === "1");
+    console.error("case measured:", "pass8-restore-invert",
+      JSON.stringify({ draws: pass8ClearDraws.length }));
+    // Every change's numbers are collected above, so a tree that fails
+    // this row reports its own measurements in the log beside the named
+    // assertion.
+    assert.ok(pass8FirstPaint.key && !pass8FirstPaint.busy,
+      "the first change paints inside the suite's display-wait margin");
+    assert.equal(pass8FirstDraws.length, 1,
+      "the first change asks for the drawn image alone: a neighbour's grey cannot fit the cache budget beside the drawn one at this extent");
+    assert.ok(pass8SecondPaint.key && !pass8SecondPaint.busy,
+      "the second change paints inside the suite's display-wait margin");
+    assert.equal(pass8SecondDraws.length, 1,
+      "the second change asks for the drawn image alone the same way");
+    assert.equal(pass8SecondDraws[0].served, pass8ServedBefore + 1,
+      "the second draw's reply is the first the server serves after the second change");
+    assert.ok(pass8SecondPainted - pass8SecondAsked <= 2 * (pass8FirstPainted - pass8FirstAsked),
+      "the second change paints within one render of being asked, twice the first change's own measured render at most");
+    assert.ok(pass8ScrollPaint.key && !pass8ScrollPaint.busy,
+      "the scroll half's first change paints inside the suite's display-wait margin");
+    assert.equal(pass8ScrollDraws.length, 1,
+      "the scroll half's first change asks for the drawn image alone");
+    assert.ok(pass8MovedPaint.key && !pass8MovedPaint.busy,
+      "the scroll's draw paints inside the suite's display-wait margin");
+    assert.equal(pass8MovedPaint.index, pass8BeforeScrollIndex + 1,
+      "the scroll lands on the image after the drawn one");
+    assert.equal(pass8MovedDraws.length, 1,
+      "the scroll asks for the frame it names alone");
+    assert.equal(pass8MovedDraws[0].served, pass8MovedServedBefore + 1,
+      "the scroll's reply is the first the server serves after the scroll");
+    assert.ok(pass8MovedPainted - pass8MovedAsked <= 2 * (pass8ScrollPainted - pass8ScrollAsked),
+      "the scroll paints within one render of being asked, twice the first change's own measured render at most");
+    assert.ok(pass8BackPaint.key && !pass8BackPaint.busy,
+      "the ArrowUp restore paints inside the suite's display-wait margin");
+    assert.equal(pass8BackDraws.length, 1,
+      "the ArrowUp restore asks for the drawn image alone");
+    assert.ok(pass8ClearPaint.key && !pass8ClearPaint.busy,
+      "the invert restore paints inside the suite's display-wait margin");
+    assert.equal(pass8ClearDraws.length, 1,
+      "the invert restore asks for the drawn image alone");
+    assert.equal(await page.evaluate(() => viewports[0].invert), false,
+      "the row leaves the invert off for the rows below");
+    observations.push({ case: "pass8-two-changes" });
+    console.error("case done:", "pass8-two-changes");
 
     // S1, review pass 6. The overlay toggle's own refusal, the invert
     // untouched: the toggle lands in a fresh holding refusal over the
