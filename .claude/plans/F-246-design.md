@@ -686,3 +686,8 @@ prerequisite before CPU sampling changes.
 - **D1.** The prefetch's budget check sizes the drawn side from the visible draw's own display request, the extent and ratio it was built under, never from whether the drawn grey is in the cache. A neighbour whose grey would not fit beside the visible one is not prefetched, so a neighbour reply never evicts the image the reader is looking at. A row zooms in from fit to the large Linear extent and asserts that no neighbour at that extent is sent, the visible draw is served first, and after an invert then a scroll the drawn grey is still cached.
 - **S1.** The abort, the exclusion from `inflight` and the stale-reply guard are each pinned by a vitest unit row over the scheduling functions, red when that one behaviour is removed. The browser row's comments say only what that row proves.
 - **N1.** `waitBacking` logs the canvas size, the wanted size, `mainBusy` and `owedDraw` when it times out.
+
+## Lead rulings after slice C review pass 10
+
+- **D1.** The prefetch's budget check keeps a running total that starts at the visible draw's size and adds each neighbour sent, so no set of neighbours together with the visible grey exceeds the cache budget, at any extent. A unit row with a budget that holds two greys but not four asserts that exactly one neighbour is sent, and a browser row at an extent near 4800 square asserts that the drawn grey is still cached after invert then scroll.
+- **S1.** The inflight exclusion row is built from the non-video images with a request that never settles, so restoring the old `inflight.set` turns that row red on its own.
