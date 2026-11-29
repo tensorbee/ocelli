@@ -11,8 +11,9 @@
 use glam::{DMat3, DVec3};
 use ocelli_core::{Pt, World};
 use ocelli_volume::{
-    Level, ObliquePlane, PlaneName, PlaneSample, SlabImage, SlicePresence, Volume, VolumeError,
-    VoxelKind, VoxelStore, named_plane, named_slab_frame, named_slab_reach, oblique_slab_frame,
+    Level, ObliquePlane, PlaneName, PlaneSample, SlabImage, SlabPlane, SlicePresence, Volume,
+    VolumeError, VoxelKind, VoxelStore, named_plane, named_slab_frame, named_slab_reach,
+    oblique_slab_frame,
 };
 
 /// Measured, per AC8. Real arithmetic gives a step of 2.0 mm. The f64 value
@@ -26,6 +27,14 @@ const AC8_MAX_DIFFERENCE_BITS: u64 = 0.0_f64.to_bits();
 /// Measured, per AC8. The number of pixels where the slab centre slot and
 /// the same `reslice_oblique` pixel disagree about presence, pinned.
 const AC8_PRESENCE_DISAGREEMENTS: usize = 0;
+
+/// Measured, per the review's S3 with the AC8 pinning pattern. The largest
+/// f64 difference between the exact branch's step, the axis spacing times
+/// the f64 length of the direction, and the general branch's step on a
+/// parallel normal that is not bit-equal to the column. Real arithmetic
+/// gives the same millimetres on both routes, so the constant pins the f64
+/// route residual only.
+const S3_MAX_DIFFERENCE_BITS: u64 = 0.0_f64.to_bits();
 
 #[test]
 fn ac2_thickness_to_count_is_hand_computed() {
@@ -124,21 +133,32 @@ fn ac6_rotated_named_slabs_have_no_absent_and_match_named_plane() {
     // steps on integral indexes and no pixel is absent. A matrix inverse
     // with a rounding residual on another axis would make the last row or
     // column absent. The centre slot equals `named_plane`'s sample bit for
-    // bit, because both read the same integral index. The thickness is
-    // 2.0 mm so every column stays inside the still axis reach of index 1:
-    // axial steps 10.0 and sagittal about 1.6 take one centre sample, and
-    // coronal steps about 0.8 and takes j - 1, j, j + 1 at j 1, all inside
-    // the extent of 3.
+    // bit, because both read the same integral index. Each plane is driven
+    // at the thickness `slab_thickness_for(frame, reach)` gives for that
+    // plane's own reach, with `reach` from `named_slab_reach` at index 1.
+    // The still axes are k, i and j with extents 5, 4 and 3, so the reach
+    // is 1 on every plane and the count is 2 * 1 + 1 = 3 on every plane.
+    // Every plane therefore steps off the centre: the sagittal slab takes
+    // one step each way along i at i 1, so an exact-branch defect on the i
+    // axis leaves its end rows absent and this row goes red, which a
+    // shared centre-only thickness would have hidden.
     let mut volume = slab_volume();
     volume.direction = DMat3::from_rotation_z(30.0_f64.to_radians());
     for name in [PlaneName::Axial, PlaneName::Sagittal, PlaneName::Coronal] {
+        let Ok(reach) = named_slab_reach(&volume, name, 1) else {
+            unreachable!("index 1 is interior");
+        };
+        assert_eq!(reach, 1);
         let Ok(frame) = named_slab_frame(&volume, name, 1) else {
             unreachable!("index 1 is interior");
         };
-        let Ok(image) = volume.slab_samples(frame, 2.0) else {
+        let Ok(thickness) = volume.slab_thickness_for(frame, reach) else {
+            unreachable!("one step each way stays inside the still axis");
+        };
+        let Ok(image) = volume.slab_samples(frame, thickness) else {
             unreachable!("the slab has samples");
         };
-        assert!(image.sample_count >= 1);
+        assert_eq!(image.sample_count, 2 * reach + 1);
         for sample in &image.samples {
             assert!(!matches!(sample, PlaneSample::Absent), "{name:?} absent");
         }
@@ -233,6 +253,117 @@ fn ac8_oblique_frame_is_hand_computed() {
 }
 
 #[test]
+fn ac8_oblique_frame_subtracts_the_volume_origin() {
+    // PS3.3 C.7.6.2.1.1, the same plane relative to the volume as the first
+    // AC8 row, but the volume sits at (10, 20, 30) and the plane origin is
+    // (12, 24, 36). `oblique_index` maps a patient delta from the volume
+    // origin, so the delta is (2, 4, 6) and, against spacing [2, 2, 2] and
+    // the identity direction, the origin_index is [1, 2, 3] again. The
+    // linear part sees no origin: column is (0.6, 0.8, 0) * 5 under the
+    // transform, [1.5, 2, 0], and row is (0, 0, 1) * 4, [0, 0, 2]. The
+    // normal is the row cosine crossed with the column cosine,
+    // (0.6, 0.8, 0) x (0, 0, 1) = (0.8, -0.6, 0).
+    let volume = grid_volume([5, 7, 8], [2.0, 2.0, 2.0], (10.0, 20.0, 30.0));
+    let plane = ObliquePlane {
+        origin: Pt::<World>::new(12.0, 24.0, 36.0),
+        row: DVec3::new(0.6, 0.8, 0.0),
+        column: DVec3::new(0.0, 0.0, 1.0),
+        columns: 3,
+        rows: 3,
+        column_mm: 5.0,
+        row_mm: 4.0,
+    };
+    let Ok(frame) = oblique_slab_frame(&volume, &plane) else {
+        unreachable!("the oblique plane is sampleable");
+    };
+    assert_eq!(bits3(frame.origin_index), bits3([1.0, 2.0, 3.0]));
+    assert_eq!(bits3(frame.column), bits3([1.5, 2.0, 0.0]));
+    assert_eq!(bits3(frame.row), bits3([0.0, 0.0, 2.0]));
+    assert_vec3(frame.normal, [0.8, -0.6, 0.0], "oblique normal");
+    // The step is the first row's: d = M^-1 n is n / 2 against spacing
+    // [2, 2, 2], length(d) 0.5, step 2.0 mm in real arithmetic, pinned as
+    // the same measured bits.
+    let Ok(step) = volume.slab_step_mm(frame) else {
+        unreachable!("the oblique normal has a step");
+    };
+    assert_eq!(step.to_bits(), AC8_STEP_BITS);
+    // Thickness 0.0 is the one centre sample. Every index either path walks
+    // is dyadic-exact, so the two agree bit for bit and the pins are hand
+    // values and not only measurements: the slab path computes
+    // (1 + 1.5 c, 2 + 2 c, 3 + 2 r) from origin_index [1, 2, 3] plus the
+    // column and row index steps, and the reslice path computes
+    // (2 + 3 c) / 2, (4 + 4 c) / 2 and (6 + 4 r) / 2 from the plane origin
+    // minus the volume origin, the same values, because halving is exact
+    // and every sum stays a small exact integer or half integer.
+    let Ok(image) = volume.slab_samples(frame, 0.0) else {
+        unreachable!("the centre sample exists");
+    };
+    assert_eq!(image.sample_count, 1);
+    let Ok(resliced) = volume.reslice_oblique(plane) else {
+        unreachable!("the oblique plane is sampleable");
+    };
+    assert_eq!(resliced.width, 3);
+    assert_eq!(resliced.height, 3);
+    let mut worst = 0.0_f64;
+    let mut disagreements = 0_usize;
+    for pixel in 0..resliced.samples.len() {
+        match (image.samples.get(pixel), resliced.samples.get(pixel)) {
+            (Some(PlaneSample::Present(a)), Some(PlaneSample::Present(b))) => {
+                let difference = (f64::from(*a) - f64::from(*b)).abs();
+                if difference > worst {
+                    worst = difference;
+                }
+            }
+            (Some(PlaneSample::Absent), Some(PlaneSample::Absent)) => {}
+            _ => disagreements += 1,
+        }
+    }
+    assert_eq!(worst.to_bits(), AC8_MAX_DIFFERENCE_BITS);
+    assert_eq!(disagreements, AC8_PRESENCE_DISAGREEMENTS);
+}
+
+#[test]
+fn s3_exact_branch_step_carries_the_direction_length() {
+    // PS3.3 C.7.6.2.1.1 states the plane equation with the direction
+    // cosines as stored, and the crate does not renormalise them, so one
+    // index step along axis a moves spacing[a] * length(direction.col(a))
+    // patient millimetres. The k column is (0, 0, 1.0000005), whose f64
+    // length is 1.0000005 (its square rounds to 1.0000010000002502 and the
+    // square root round-trips), so the named axial slab, whose normal is
+    // bit-equal to that column, steps 10.0 * 1.0000005 =
+    // 10.000005000000002 mm, and not the bare spacing 10.0.
+    let mut volume = slab_volume();
+    volume.direction.z_axis = DVec3::new(0.0, 0.0, 1.0000005);
+    let Ok(frame) = named_slab_frame(&volume, PlaneName::Axial, 2) else {
+        unreachable!("slice 2 is inside");
+    };
+    let Ok(step) = volume.slab_step_mm(frame) else {
+        unreachable!("the axial normal has a step");
+    };
+    assert_eq!(step.to_bits(), (10.0_f64 * 1.0000005_f64).to_bits());
+    // A parallel normal that is not bit-equal to the column takes the
+    // general branch, whose real value is the same millimetres: d is
+    // M^-1 n for the unit normal, so the step is 1 / length(M^-1 n̂) =
+    // 10.000005 mm. The f64 routes differ, and their difference is pinned
+    // as measured, the AC8 pattern, with real arithmetic giving 0.
+    let parallel = SlabPlane {
+        origin_index: [2.0, 0.0, 2.0],
+        normal: [0.0, 0.0, 2.000001],
+        column: [0.0, 0.0, 0.0],
+        row: [0.0, 0.0, 0.0],
+        width: 1,
+        height: 1,
+        column_mm: 1.6,
+        row_mm: 10.0,
+    };
+    let Ok(general) = volume.slab_step_mm(parallel) else {
+        unreachable!("the parallel normal has a step");
+    };
+    let difference = (general - 10.000005000000002_f64).abs();
+    assert_eq!(difference.to_bits(), S3_MAX_DIFFERENCE_BITS);
+}
+
+#[test]
 fn ac13_thickness_inverse_round_trips() {
     // `slab_thickness_for` is `f64::from(2 * steps) * step_mm`, the inverse
     // of the inclusion rule beside it. Step 0.8, 3 steps: 6 * 0.8 is
@@ -246,7 +377,9 @@ fn ac13_thickness_inverse_round_trips() {
     let Ok(thickness) = volume.slab_thickness_for(coronal, 3) else {
         unreachable!("3 steps fit");
     };
-    assert_eq!(thickness.to_bits(), (6.0_f64 * 0.8_f64).to_bits());
+    // The hand value is pinned as the literal, not re-derived from the
+    // implementation's own product expression.
+    assert_eq!(thickness.to_bits(), 4.800000000000001_f64.to_bits());
     assert_eq!(volume.slab_sample_count(coronal, thickness), Ok(7));
     assert_eq!(volume.slab_sample_count(coronal, 4.8), Ok(5));
     // Zero steps is thickness 0, that one centre sample.
@@ -280,6 +413,32 @@ fn ac21_named_reach_refuses_past_an_end() {
     };
     assert_eq!(axis, 0);
     assert_eq!(index.to_bits(), 4.0_f64.to_bits());
+}
+
+#[test]
+fn a_flipped_display_axis_with_no_extent_refuses_before_the_subtraction() {
+    // A flipped display axis of extent 0 has no far end for the flip to put
+    // pixel (0, 0) at, so `named_origin_index` refuses with the same
+    // `PlaneOutOfRange` the still-axis range check gives, before
+    // `width - 1` is evaluated. The direction negates the j column, so the
+    // sagittal display row runs along j against the display direction and
+    // the flip is on, and dims [4, 0, 5] leave the sagittal still axis i
+    // inside at index 2 with a display row axis of extent 0. `Volume`'s
+    // fields are public, so the row builds the volume directly.
+    let mut volume = grid_volume([4, 0, 5], [1.6, 0.8, 10.0], (10.0, 20.0, 30.0));
+    volume.direction.y_axis = DVec3::new(0.0, -1.0, 0.0);
+    let error = VolumeError::PlaneOutOfRange {
+        axis: 1,
+        index: 0.0,
+    };
+    assert_eq!(
+        named_slab_frame(&volume, PlaneName::Sagittal, 2).err(),
+        Some(error)
+    );
+    assert_eq!(
+        named_plane(&volume, PlaneName::Sagittal, 2).err(),
+        Some(error)
+    );
 }
 
 /// The f64 bit patterns of one index vector, so the assertions compare bits

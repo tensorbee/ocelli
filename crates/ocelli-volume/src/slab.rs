@@ -265,7 +265,7 @@ pub fn named_slab_frame(
 ) -> Result<SlabPlane, VolumeError> {
     let axes = named_axes(volume, name);
     named_index_in_range(volume, axes.still, index)?;
-    let origin_index = named_origin_index(&axes, index);
+    let origin_index = named_origin_index(&axes, index)?;
     // The display axes as signed unit index vectors: the row axis, reversed
     // where the display row runs against it, and the column axis, reversed
     // where the display column runs against it. On an axis-aligned volume

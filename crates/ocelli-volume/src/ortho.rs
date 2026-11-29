@@ -367,7 +367,9 @@ const CORONAL_VIEW_RIGHT: DVec3 = DVec3::new(1.0, 0.0, 0.0);
 /// # Errors
 ///
 /// [`VolumeError::PlaneOutOfRange`] when `index` is outside `[0, dim - 1]`
-/// on the resolved still axis, or the volume has no slice there. `index` is
+/// on the resolved still axis, or the volume has no slice there, or a
+/// flipped display axis has no extent, which `named_origin_index` refuses
+/// the same way before it subtracts 1 from the extent. `index` is
 /// an integral slice count, so a fractional or non-finite index is not
 /// representable and the image and the origin cannot disagree about the
 /// value they step to.
@@ -438,7 +440,7 @@ pub fn named_plane(
         }
         row_pixel = row_pixel.saturating_add(1);
     }
-    let origin_index = named_origin_index(&axes, index);
+    let origin_index = named_origin_index(&axes, index)?;
     Ok(NamedPlane {
         image: OrthoImage {
             width,
@@ -539,7 +541,27 @@ pub(crate) fn named_axes(volume: &Volume, name: PlaneName) -> NamedAxes {
 /// The integral index of output pixel `(0, 0)` of a named plane: the still
 /// index, and at each display axis the far end the flip puts pixel `(0, 0)`
 /// at.
-pub(crate) fn named_origin_index(axes: &NamedAxes, index: u32) -> [f64; 3] {
+///
+/// # Errors
+///
+/// [`VolumeError::PlaneOutOfRange`] when a flipped display axis has no
+/// extent. The far end the flip names does not exist, and every index on an
+/// axis of extent 0 is outside the empty range `[0, dim - 1]`, the refusal
+/// [`Volume::in_range`] gives. Refused before `width - 1` or `height - 1`
+/// is evaluated, so neither subtraction can underflow.
+pub(crate) fn named_origin_index(axes: &NamedAxes, index: u32) -> Result<[f64; 3], VolumeError> {
+    if axes.flip_along_row && axes.width == 0 {
+        return Err(VolumeError::PlaneOutOfRange {
+            axis: plane_axis_byte(axes.row_axis),
+            index: 0.0,
+        });
+    }
+    if axes.flip_along_column && axes.height == 0 {
+        return Err(VolumeError::PlaneOutOfRange {
+            axis: plane_axis_byte(axes.column_axis),
+            index: 0.0,
+        });
+    }
     let mut origin_index = [0.0_f64; 3];
     for axis in 0_usize..3 {
         let value = if axis == axes.still {
@@ -561,7 +583,18 @@ pub(crate) fn named_origin_index(axes: &NamedAxes, index: u32) -> [f64; 3] {
             *slot = value;
         }
     }
-    origin_index
+    Ok(origin_index)
+}
+
+/// The `u8` axis a [`VolumeError::PlaneOutOfRange`] names. `nearest_axis`
+/// resolves every plane axis inside `0..3`, so the fallthrough is the slice
+/// axis.
+fn plane_axis_byte(axis: usize) -> u8 {
+    match axis {
+        0 => 0_u8,
+        1 => 1,
+        _ => 2,
+    }
 }
 
 /// The still-axis range check `named_plane` reaches through `reslice`,
