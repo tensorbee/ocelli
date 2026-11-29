@@ -5094,7 +5094,14 @@ async function postPreview(image, headers, signal, options = {}) {
       (id, ownedSignal) => sendPreview(image, headers, id, ownedSignal));
   }
   let id = await ensureFile(image.file);
-  let response = await sendPreview(image, headers, id, signal);
+  // F-246, review pass 7, D1. The caller's `sent` runs once this request is
+  // dispatched, so a schedule that must follow the visible request on the
+  // wire is hosted by the builder instead of guessing at the dispatch from
+  // outside the awaited file id.
+  const sent = options.sent;
+  let pending = sendPreview(image, headers, id, signal);
+  if (sent) sent();
+  let response = await pending;
   if (response.status === 410 && id) {
     filePosts.delete(image.file);
     id = await ensureFile(image.file);
@@ -6707,7 +6714,14 @@ async function showIndex(vp, next) {
     vp.tileAbort.abort();
     vp.tileToken += 1;
   } else if (vp.tileMode && !paintHeld(vp) && !seriesWindowWanted(vp, image)) paintTiles(vp);
-  schedulePrefetch(vp);
+  // Review pass 7, D1. The neighbour prefetch is never scheduled here,
+  // ahead of the visible draw: a state change at a Linear zoom misses every
+  // neighbour's key at once, and a prefetch scheduled before the draw put
+  // three speculative renders on the wire ahead of the frame the reader
+  // asked for, which a server that answers in order served fourth. The
+  // pump schedules from its own send point, and a cache hit paints
+  // synchronously and schedules after the paint. A held viewport schedules
+  // when its trial's ending repaints it.
   // A series that is still to get its window is drawn only once it has it,
   // so no grey of this image's own window is taken from the cache first.
   const hit = videoImage(image) || seriesWindowWanted(vp, image) ? null : takeGrey(cacheKey(image, vp));
@@ -6715,7 +6729,11 @@ async function showIndex(vp, next) {
     // A held viewport waits for its trial, and the release repaints from
     // this cached grey. The key is read again at the synchronous adopt, so
     // it is the key the hit was taken under (review pass 6, D1).
-    if (!paintHeld(vp)) return applyGrey(vp, hit, image, cacheKey(image, vp));
+    if (!paintHeld(vp)) {
+      const adopted = applyGrey(vp, hit, image, cacheKey(image, vp));
+      schedulePrefetch(vp);
+      return adopted;
+    }
     return false;
   }
   return pumpMain(vp);
@@ -6787,7 +6805,6 @@ async function pumpMain(vp) {
           if (vp.tileMode && cellShown(vp) && !paintHeld(vp) && !seriesWindowWanted(vp, currentImage(vp))) paintTiles(vp);
           if (token !== vp.loadToken || vp.viewIndex !== wanted || currentImage(vp) !== image) continue;
           if (vp.cell === activeCell) syncWindowList();
-          schedulePrefetch(vp);
         }
         key = cacheKey(image, vp);
         // F-246, review pass 2 D1. The cap refusal at the send point: a
@@ -6823,7 +6840,12 @@ async function pumpMain(vp) {
           break;
         }
         const transport = { file: null };
-        const grey = await fetchGrey(image, vp, { owner: vp, purpose: "render", signal: vp.mainAbort.signal, current: () => !moved() && !vp.videoTrial, transport });
+        // Review pass 7, D1. The neighbours are scheduled from the visible
+        // request's own send point: the builder calls back once the request
+        // is dispatched, so a server that answers in order serves the frame
+        // the reader is looking at first, ahead of any speculative
+        // neighbour render.
+        const grey = await fetchGrey(image, vp, { owner: vp, purpose: "render", signal: vp.mainAbort.signal, current: () => !moved() && !vp.videoTrial, transport, sent: () => schedulePrefetch(vp) });
         if (moved()) {
           if (supersededByChoice()) break;
           continue;
@@ -7922,13 +7944,20 @@ function headerNumber(response, name) {
 function schedulePrefetch(vp) {
   const series = seriesOf(vp);
   if (!series || !series.images.length) return;
+  // Review pass 7, D1. The schedule never aborts the previous schedule's
+  // requests. A request the render gate has already admitted renders on,
+  // and an aborted request's reply was measured holding its grey bytes at
+  // the write for over thirty seconds, which blocks every later render
+  // behind it. A stale neighbour's reply is discarded by its own guard or
+  // cached under its own key, and the gate serves the requests first come,
+  // so a draw waits behind at most the renders already running.
   // F-227. Nothing is fetched at an image's own window while its series
-  // window is on its way. `pumpMain` schedules again once it has arrived.
+  // window is on its way. `pumpMain` schedules from its own send point,
+  // which the window's arrival precedes (review pass 7, D1).
   if (seriesWindowWanted(vp, currentImage(vp))) return;
   const count = series.images.length;
   if (prefetchCovered(vp, series, count)) return;
-  vp.prefetchAbort.abort();
-  vp.prefetchAbort = new AbortController();
+  if (vp.prefetchAbort.signal.aborted) vp.prefetchAbort = new AbortController();
   const signal = vp.prefetchAbort.signal;
   const generation = cacheGeneration;
   const offsets = [vp.scrollDir, vp.scrollDir * 2, -vp.scrollDir];
@@ -7938,12 +7967,28 @@ function schedulePrefetch(vp) {
     const image = series.images[index];
     if (!image || !drawable(image.info)) continue;
     const key = cacheKey(image, vp);
-    if (cache.has(key) || (!videoImage(image) && inflight.has(key))) continue;
+    const video = videoImage(image);
+    if (cache.has(key) || (!video && inflight.has(key))) continue;
     const transport = { file: null };
-    requestGrey(image, { view: vp, owner: vp, purpose: "prefetch", signal, current: () => generation === cacheGeneration && !signal.aborted, transport }).then((grey) => {
-      if (signal.aborted || generation !== cacheGeneration || (videoImage(image) && filePosts.get(image.file) !== transport.file)) return;
+    // Review pass 7, D1. The job joins the inflight map, so a visible draw
+    // for the same key waits on this reply instead of asking the server for
+    // a second render of the same frame behind the first one. The map's
+    // entry rejects with the job, so a joined draw sees an aborted prefetch
+    // and asks again, and its own catch keeps an unjoined abort silent.
+    const job = requestGrey(image, { view: vp, owner: vp, purpose: "prefetch", signal, current: () => generation === cacheGeneration && !signal.aborted, transport }).then((grey) => {
+      if (signal.aborted || generation !== cacheGeneration || (video && filePosts.get(image.file) !== transport.file)) return grey;
       rememberGrey(key, grey);
-    }).catch(() => {});
+      return grey;
+    });
+    if (video) {
+      job.catch(() => {});
+    } else {
+      const tracked = job.finally(() => {
+        if (inflight.get(key) === tracked) inflight.delete(key);
+      });
+      inflight.set(key, tracked);
+      tracked.catch(() => {});
+    }
   }
 }
 
@@ -9544,8 +9589,13 @@ async function chooseWindow(vp, next, options = {}) {
     const accepted = vp.tileMode
       ? await publishVideoGrid(vp, image, trial, commit)
       // Review pass 6, D1. The commit records the key the request was built
-      // under, derived from the trial's own frozen view, the same derivation
-      // fetchGrey made at the send.
+      // under, derived from the trial's own frozen view. Review pass 7, N1:
+      // the key is re-derived here at the reply, not captured at the send,
+      // and cacheKey reads the page-wide overlay flag the trial does not
+      // freeze, so an overlay toggle during the trial records a key with
+      // the new flag over bytes drawn with the old one. The pump the toggle
+      // started re-asks after the commit changes the window, and the screen
+      // converges there.
       : (commit(), currentImage(vp) === image ? applyGrey(vp, trialGrey, image, cacheKey(image, trial)) : showIndex(vp, vp.viewIndex));
     if (!accepted) {
       honourOwedDraw(vp);

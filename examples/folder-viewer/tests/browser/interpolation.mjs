@@ -519,20 +519,30 @@ function tileState(page, cell, tile, points) {
   }, { cell, tile, points });
 }
 
-/** Preview request header capture that always forwards the real response. */
+/** Preview request header capture that always forwards the real response.
+ *
+ * Each entry records the order the server receives the request in (the
+ * array order) and, once the forwarded reply has come back, the order the
+ * reply was served in. A request whose forwarding failed, as at teardown or
+ * on an abort, keeps a null `served`. */
 function capturePreviews(page) {
-  const state = { headers: [] };
+  const state = { headers: [], served: 0 };
   page.route("**/preview", async (route) => {
     const headers = route.request().headers();
-    state.headers.push({
+    const entry = {
       mode: headers["x-ocelli-interpolation"] || null,
       width: headers["x-ocelli-display-width"] || null,
       height: headers["x-ocelli-display-height"] || null,
       center: headers["x-ocelli-window-center"] || null,
       windowWidth: headers["x-ocelli-window-width"] || null,
-    });
+      id: headers["x-ocelli-file"] || null,
+      served: null,
+    };
+    state.headers.push(entry);
     try {
       const response = await route.fetch();
+      state.served += 1;
+      entry.served = state.served;
       await route.fulfill({ response });
     } catch {
       // The page went away with a request on the wire, as at teardown.
@@ -540,6 +550,30 @@ function capturePreviews(page) {
     }
   });
   return state;
+}
+
+/**
+ * Waits for the viewer's render gate to be idle, so a row's own requests are
+ * not queued behind the previous row's neighbour renders.
+ *
+ * `/held` reports `grey_replies`, the grey bytes held by replies from
+ * admission to write (examples/folder-viewer/src/serve.rs `held_reply`).
+ * Zero means no render is admitted. A queued render is admitted within
+ * milliseconds of the previous reply's write, because the gate wakes its
+ * waiters on release, so two zero readings 300 ms apart cannot straddle the
+ * gap between two serial renders. The 6456-square renders the zoomed rows
+ * use take about six seconds each on this host, so the bound, one hundred
+ * readings three hundred milliseconds apart, is far past two of them.
+ */
+async function waitGateIdle(page) {
+  let zeros = 0;
+  for (let waited = 0; waited < 100; waited += 1) {
+    const held = await page.evaluate(() => fetch("/held").then((r) => r.json()));
+    zeros = held.grey_replies === 0 ? zeros + 1 : 0;
+    if (zeros >= 2) return;
+    await page.waitForTimeout(300);
+  }
+  assert.ok(zeros >= 2, "the render gate drains between rows");
 }
 
 /**
@@ -1361,10 +1395,9 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       && Number(request.width) * Number(request.height) > 8192 * 8192), [],
       "the refused relayout sends no display request over the cap");
 
-    // D1. One ArrowDown in the refused state: showIndex schedules the
-    // neighbour prefetch before the pump reaches its own send point, and the
-    // two neighbours' requests derive the over-cap target through the one
-    // builder, so the builder's refusal keeps the wire empty of them.
+    // D1. One ArrowDown in the refused state: the pump refuses at the cap
+    // before its own send point, so no neighbour prefetch is scheduled from
+    // it and the wire stays empty of display requests over the cap.
     const pass4ScrollMark = previews.headers.length;
     await page.keyboard.press("ArrowDown");
     await page.waitForTimeout(400);
@@ -1394,8 +1427,15 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     await changeRatio(page, pass4Session, 1);
     await page.waitForFunction((stamp) => viewports[0].layoutStamp !== stamp,
       stampInRefusal, { timeout: 20000 });
+    // The zoom row's neighbour renders may still be queued at the render
+    // gate, and the honoured draw must not wait behind them.
+    await waitGateIdle(page);
     let drawHonoured = null;
-    for (let waited = 0; waited < 100; waited += 1) {
+    // The honoured draw is the scroll's own request, first on the wire
+    // (review pass 7, D1), and the gate was drained before the ratio
+    // change, so the wait covers one render, about six seconds measured on
+    // this host, inside the suite's twenty second display-wait margin.
+    for (let waited = 0; waited < 200; waited += 1) {
       drawHonoured = await page.evaluate(() => {
         const vp = viewports[0];
         return {
@@ -1439,6 +1479,9 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     }
     observations.push({ case: "cap-refusal-scroll-draw", counter: recovered.counter });
     console.error("case done:", "cap-refusal-scroll-draw");
+    // The honoured draw's neighbour renders may still be queued at the
+    // render gate, and the drag row's live trial must not wait behind them.
+    await waitGateIdle(page);
 
     // S1. A refusal that begins during a window drag. The drag starts at
     // ratio 1 and its live trial's request is held on the wire, the ratio
@@ -1514,8 +1557,10 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // paintOverlays reads. PS3.3 C.11.2.1.2.1's identity window draws the
     // stored values again.
     let clearedDragDraw = null;
-    // The draw queues behind the zoomed state change's own neighbour
-    // prefetch renders, so the wait allows for them.
+    // The draw is the pump's own re-ask once the refusal clears, so the
+    // wait allows for one request and its reply, or the cached paint the
+    // re-ask takes. The measured paint here was the cached one, so the
+    // ceiling is the suite's display-wait margin, not one render.
     for (let waited = 0; waited < 300; waited += 1) {
       clearedDragDraw = await page.evaluate(() => {
         const vp = viewports[0];
@@ -1550,6 +1595,10 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       "the cleared refusal's corner names the window the draw used");
     observations.push({ case: "cap-refusal-mid-drag" });
     console.error("case done:", "cap-refusal-mid-drag");
+    // The cleared draw's neighbour renders may still be queued at the
+    // render gate, and the invert row's cleared draw must not wait behind
+    // them.
+    await waitGateIdle(page);
 
     // D1, review pass 5. A control that changes the painted key while a
     // refusal holds is drawn when the refusal clears. The invert press
@@ -1589,7 +1638,11 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       "the refused invert keeps the drawn bytes");
     await changeRatio(page, pass4Session, 1);
     let invertedDraw = null;
-    for (let waited = 0; waited < 100; waited += 1) {
+    // The cleared draw is the row's own request, first on the wire (review
+    // pass 7, D1), and the gate was drained after the drag row, so the
+    // wait covers one render, about six seconds measured on this host,
+    // inside the suite's twenty second display-wait margin.
+    for (let waited = 0; waited < 200; waited += 1) {
       invertedDraw = await page.evaluate(() => {
         const vp = viewports[0];
         return {
@@ -1630,11 +1683,46 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // starts from this drawn state, so the zoom the cap rows use is kept
     // and the reset that restores the fit moves to the end of the overlay
     // row.
+    //
+    // D1, review pass 7. The press changes the key of the drawn image and
+    // of all three neighbours at once. A prefetch scheduled ahead of the
+    // visible draw put three neighbour renders on the wire first, and a
+    // server that answers in order served the frame the reader asked for
+    // fourth. The capture records the requests in the order the server
+    // receives them and each reply in the order it is served: the visible
+    // draw's own request is received first and its reply is served before
+    // any neighbour's. The request headers cannot tell the visible request
+    // from a neighbour's, because every image of this series stores one
+    // frame and the press sends every request with the headers of the
+    // state it names, so each request is told by the file post id the page
+    // holds for its image.
+    const pressMark = previews.headers.length;
+    // The previous row's neighbour renders may still be queued at the
+    // render gate, and the press's own draw must not wait behind them, so
+    // the gate is drained before the press.
+    await waitGateIdle(page);
     await page.locator("#invert").click();
+    let firstZoomRequest = null;
+    for (let waited = 0; waited < 100; waited += 1) {
+      firstZoomRequest = previews.headers.slice(pressMark)
+        .find((request) => request.mode === "1") || null;
+      if (firstZoomRequest) break;
+      await page.waitForTimeout(100);
+    }
+    const zoomAsked = await page.evaluate(() => ({
+      viewIndex: viewports[0].viewIndex,
+      ids: seriesOf(viewports[0]).images.map((image) => filePosts.get(image.file)),
+    }));
+    assert.ok(firstZoomRequest, "the zoomed state change asks for the drawn image");
+    assert.equal(firstZoomRequest.id, zoomAsked.ids[zoomAsked.viewIndex],
+      "the visible draw's request is the first the server receives");
     let unInvertedDraw = null;
-    // The redraw queues behind the zoomed state change's own neighbour
-    // prefetch renders, so the wait allows for them.
-    for (let waited = 0; waited < 300; waited += 1) {
+    // The redraw is the press's own request, first on the wire and first
+    // served among this press's requests (review pass 7, D1), and the gate
+    // was drained before the press, so the wait covers one render, about
+    // six seconds measured on this host, inside the suite's twenty second
+    // display-wait margin.
+    for (let waited = 0; waited < 200; waited += 1) {
       unInvertedDraw = await page.evaluate(() => {
         const vp = viewports[0];
         return {
@@ -1642,11 +1730,24 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
           busy: vp.mainBusy || vp.liveBusy,
         };
       });
+      unInvertedDraw.zoomMode1 = previews.headers.slice(pressMark)
+        .filter((request) => request.mode === "1");
+      unInvertedDraw.neighboursServed = unInvertedDraw.zoomMode1.slice(1)
+        .filter((request) => request.served !== null).length;
       if (unInvertedDraw.key && !unInvertedDraw.busy) break;
       await page.waitForTimeout(100);
     }
     assert.ok(unInvertedDraw.key && !unInvertedDraw.busy,
       "the invert toggle redraws the uninverted state at the zoomed extent");
+    assert.ok(unInvertedDraw.zoomMode1.length >= 4,
+      "the zoomed state change asks for the drawn image and its three neighbours");
+    assert.equal(unInvertedDraw.neighboursServed, 0,
+      "the visible draw lands before any neighbour reply is served");
+    const zoomServed = unInvertedDraw.zoomMode1
+      .map((request) => request.served).filter((served) => served !== null);
+    assert.ok(zoomServed.length >= 1, "the zoomed state change's own requests are answered");
+    assert.equal(Math.min(...zoomServed), unInvertedDraw.zoomMode1[0].served,
+      "the visible draw's reply is the first the server answers");
     assert.equal(await page.evaluate(() => viewports[0].invert), false,
       "the toggle cleared the refused invert");
     const unInvertedState = await cellState(page, 0, pass4Points);
@@ -1659,6 +1760,9 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     }
     observations.push({ case: "cap-refusal-invert" });
     console.error("case done:", "cap-refusal-invert");
+    // The press's neighbour renders may still be queued at the render
+    // gate, and the overlay row's waits must not queue behind them.
+    await waitGateIdle(page);
 
     // S1, review pass 6. The overlay toggle's own refusal, the invert
     // untouched: the toggle lands in a fresh holding refusal over the
@@ -1693,9 +1797,12 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       "the refused overlay toggle keeps the drawn bytes");
     await changeRatio(page, pass4Session, 1);
     let maskDraw = null;
-    // The draw queues behind the zoomed state change's own neighbour
-    // prefetch renders, so the wait allows for them.
-    for (let waited = 0; waited < 300; waited += 1) {
+    // The draw is the state change's own request, first on the wire and
+    // first served among its requests (review pass 7, D1), and the gate
+    // was drained after the previous row, so the wait covers one render,
+    // about six seconds measured on this host, inside the suite's twenty
+    // second display-wait margin.
+    for (let waited = 0; waited < 200; waited += 1) {
       maskDraw = await page.evaluate(() => {
         const vp = viewports[0];
         return {
@@ -1710,12 +1817,18 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     assert.ok(maskDraw.key && !maskDraw.busy,
       "the cleared refusal draws the mask flag the controls name");
     assert.equal(maskDraw.status, "", "the sentence left with the refusal");
+    // The clear's neighbour renders may still be queued at the render
+    // gate, and the restore press's own draw must not wait behind them.
+    await waitGateIdle(page);
     await page.locator("#toggle-overlays").click();
     await page.waitForFunction((on) => showPresentationMask === on, maskBefore, { timeout: 20000 });
     let maskRestored = null;
-    // The redraw queues behind the zoomed state change's own neighbour
-    // prefetch renders, so the wait allows for them.
-    for (let waited = 0; waited < 300; waited += 1) {
+    // The redraw is the toggle's own request, first on the wire and first
+    // served among its requests (review pass 7, D1), and the gate was
+    // drained before the press, so the wait covers one render, about six
+    // seconds measured on this host, inside the suite's twenty second
+    // display-wait margin.
+    for (let waited = 0; waited < 200; waited += 1) {
       maskRestored = await page.evaluate(() => {
         const vp = viewports[0];
         return {
