@@ -1,6 +1,6 @@
 # F-253, MIP, MinIP and average slab controls in the showcase
 
-**Status**: draft
+**Status**: approved
 **Epic ref**: E38.48
 **Sprint**: S49
 **Estimate**: 6w
@@ -332,11 +332,13 @@ In scope, the local route, over F-203's volume worker:
     (`graph.rs:6875-6880`). The refusals, the ruling on redesign review 2
     D2, each changing nothing:
     - A `from` with no attached surface refuses a new
-      `GraphError::Surface(#[from] SurfaceError)` carrying
-      `SurfaceError::NotAttached`, the refusal `reconfigure_surface` uses
-      (`graph.rs:2531`, `2551`). `GraphError` has no variant that wraps
-      `SurfaceError` today, its only `#[from]` being `VoiParamsError`
-      (`graph.rs:326`), so slice 2b adds this one, named `Surface`.
+      unit variant `GraphError::SurfaceNotAttached`, the graph's own
+      name for the condition `reconfigure_surface` refuses with
+      `SurfaceError::NotAttached` (`graph.rs:2531`, `2551`). It is a unit
+      variant rather than a wrapper of `SurfaceError` because `GraphError`
+      derives `Copy` (`graph.rs:313`) and `SurfaceError` does not, its
+      `Create(String)` variant holding a `String` (`gpu.rs:76`, `80`).
+      Slice 2b adds it.
     - A `from` or `to` the graph never issued refuses the existing
       `GraphError::UnknownViewport` (`graph.rs:320`).
     - A `to` that already holds a surface refuses a new
@@ -582,7 +584,7 @@ valid retry, before and after settlement.
 | AC12 | Ceilings before allocation, hand-computed with step 1.0 and a 4 by 3 plane. With `max_tex_3d` 7: `S` 3, maximum 6.0, thickness 6.0 and 7.9 admit count 7, thickness 8.0 refuses `slab-extent`. With nothing held and a budget of 4 * 3 * 5 * `Br` bytes: `C` 5, maximum 4.0, thickness 6.0 refuses `slab-budget`. With a budget below 4 * 3 * `Br`: `C` 0, every thickness refuses `slab-budget` and the maximum is 0. Two cells, both 4 by 3: cell 1 holds a slab of count 5, the budget is 12 * (5 * `Bs` + 7 * `Br`), and cell 2's first request admits count 7, exactly at the budget, refuses count 9 with `slab-budget`, and reports `S` 3, maximum 6.0. Width 4 above a `max_tex_3d` of 3 refuses `slab-extent` at every thickness and the maximum is 0. No refusal changes `slab_sample_calls` | Pure admission host test with `Bs` and `Br` the pinned per-sample bytes, the two-cell row setting the admission function's `held` input to 12 * 5 * `Bs` | `ExtentUnavailable` reached only after the host buffer exists, which traps the worker | implementation |
 | AC13 | The maximum round-trips. Step 0.8, `S` 3: `slab_thickness_for` is `f64` 6 * 0.8, which is 4.800000000000001, and counts 7. A typed 4.8 counts 5, because 3 * 0.8 is above 2.4, and the reply names 5 | `slab_frame.rs`, worker host test | A page or worker that derives the count from the thickness itself | implementation |
 | AC14 | Refusal and recovery: non-finite, negative or 0 thickness on `slab` refuses `slab-thickness`, blend 4 refuses `slab-blend`, an injected failed upload keeps the last binding and a valid retry draws, before and after settlement | Worker host tests, `slab.mjs` `f-253-refusal-retry` | A partial commit, a clipped image, a blanked cell | implementation and integrated browser |
-| AC15 | Slab row and surface: the first slab request registers one row, later requests reuse it, a full graph refuses `slab-capacity`, and thickness 0 then above 0 then 0 keeps one canvas, with `uploads` unchanged by the moves | An in-crate `#[cfg(test)]` row in `graph.rs` beside `surface_grouping_tests` (`graph.rs:6890`), on the registry seam: the transition clears `from`'s `surface_bound` and frame texture, sets `to`'s, marks `to` camera dirty and leaves `uploads` and `slab_stagings` unchanged, and changes nothing on each refusal: a `from` with no attached surface refuses `GraphError::Surface(SurfaceError::NotAttached)`, an unknown `to` refuses `GraphError::UnknownViewport`, and a `to` that already holds a surface refuses `GraphError::SurfaceAlreadyBound`, one row each, run under `gate gpu` because the registry seam needs a graph over a device. Registration and the capacity refusal on a volume worker GPU row under `gate gpu`. One canvas across thickness 0, above 0 and 0 is the `slab.mjs` GPU row `f-253-surface`, reading the canvas bytes after each switch and the worker's registration count | A second surface on one canvas, or a re-registration per mode change | implementation, integrated GPU and integrated browser |
+| AC15 | Slab row and surface: the first slab request registers one row, later requests reuse it, a full graph refuses `slab-capacity`, and thickness 0 then above 0 then 0 keeps one canvas, with `uploads` unchanged by the moves | An in-crate `#[cfg(test)]` row in `graph.rs` beside `surface_grouping_tests` (`graph.rs:6890`), on the registry seam: the transition clears `from`'s `surface_bound` and frame texture, sets `to`'s, marks `to` camera dirty and leaves `uploads` and `slab_stagings` unchanged, and changes nothing on each refusal: a `from` with no attached surface refuses `GraphError::SurfaceNotAttached`, an unknown `to` refuses `GraphError::UnknownViewport`, and a `to` that already holds a surface refuses `GraphError::SurfaceAlreadyBound`, one row each, run under `gate gpu` because the registry seam needs a graph over a device. Registration and the capacity refusal on a volume worker GPU row under `gate gpu`. One canvas across thickness 0, above 0 and 0 is the `slab.mjs` GPU row `f-253-surface`, reading the canvas bytes after each switch and the worker's registration count | A second surface on one canvas, or a re-registration per mode change | implementation, integrated GPU and integrated browser |
 | AC16 | Blend change: `slab_stagings` unchanged by `set_slab_blend` and by `set_voi` on a slab row, `slab_sample_calls` unchanged, one redraw. Window change on a slab cell: a uniform update only | Graph test on `slab_stagings`, worker host test on `slab_sample_calls` | A control that recomputes or restages on blend or window | implementation |
 | AC17 | Lifecycle: source change, generation bump and release while a slab request is pending discard the late reply, and an equal `show_slab` leaves `slab_stagings` unchanged | `slab.mjs` `f-253-ownership` for the reply discard only, since the page cannot read the counter, and a graph test for the equal request | A late reply adopted, a duplicate texture, a double release | integrated browser |
 | AC18 | Device loss with a slab cell re-shows the slab, and the presented thickness names it. A re-show the rebuilt device refuses draws the plane with the refusal named | Host tests over `reshow_entries` and the step lists, F-203's `recovery_action` pattern (`F-203-design.md:1045`, `1115`) | A slab cell returning as its centre plane while the controls say MIP | implementation |
@@ -1013,3 +1015,7 @@ The review (.claude/reviews/F-253-design-pass-S49-current.md) found the plan wri
 - **OQ2.** A named slab that reaches past the first or last slice refuses as `slab-incomplete`, and the reported maximum folds in the in-volume limit, matching F-203's rule that a named plane outside the volume refuses. An oblique slab keeps F-203's black background outside the volume.
 - **OQ3.** `viewer.slab_step` is registered with no threshold and measured in the end-of-sprint batch, as F-203's two subjects are.
 - **OQ4.** F-203 is integrated on sprint/s49 and only its measurement rows remain, so it is code-complete and every slice may start, in order. Slices 1 and 2 first, then 3 to 6.
+
+## Lead approval, 2026-11-29
+
+Redesign review passes 1 to 3 against the delivered volume worker route. Pass 3 found one defect, `GraphError` deriving `Copy` while `SurfaceError` does not, and the coordinator applied its amendment, the unit variant `GraphError::SurfaceNotAttached`, with both citations re-read. Every other finding is closed. The plan is approved at 6w and implementation starts with slice 1, then slices in the plan's order.
