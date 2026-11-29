@@ -201,8 +201,13 @@ by a lead ruling at the end of this plan:
 1. Where the geometry runs (Q1 of 2026-11-29). A patient point, `Pt<World>`
    in millimetres, is the one value that crosses between the two sides. The
    native `POST /cursor` route answers stack targets. A new volume worker
-   message, backed by new exports in `ocelli-wasm`'s volume module, answers
-   MPR targets. This is F-203's own contract: "F-252's later cursor is to
+   message answers MPR targets, backed by two new exports in `ocelli-wasm`'s
+   volume module, `volume_cursor_cell` and `volume_cursor_point`. Q1 says "a
+   new export". Two are used because a `wasm_bindgen` export has one fixed
+   argument list, and a cell source (residency, viewport, pixel) and a point
+   source (three `f64` and a UID text) carry different arguments, so one
+   export would need a sentinel viewport meaning "no cell". Both call one
+   worker method, and AC22 pins exactly these two names. This is F-203's own contract: "F-252's later cursor is to
    read positions from the worker's volume geometry, never from a page-side
    copy" (`.claude/plans/F-203-design.md:1058-1059`).
 2. Projection (ruling 2 of 2026-11-23, design pass 1 ruling D2). The point is
@@ -222,7 +227,17 @@ by a lead ruling at the end of this plan:
 8. Oblique cells and rotation (Q2 of 2026-11-29). An oblique target draws the
    cursor when the threshold admits it and refuses to follow by the name
    `oblique-fixed-centre`. Rotation is F-293.
-9. The remote route. Settled by default, see "Open questions" item 1.
+9. The remote route (OQ1 of 2026-11-29). A remote-owned cell is neither a
+   cursor source nor a target, as `/link` skips it (`page.html:14638`,
+   `:14689`), and a DICOMweb series cannot enter MPR until F-203's phase 2
+   (`volumeEntryRefusal`, `page.html:15384-15388`). The cell says so by
+   name. When F-203's phase 2 lands, remote MPR cells join through the same
+   worker message without a wire change, as a follow-up row.
+10. The request body (OQ3 of 2026-11-29). `/cursor` keeps its stateless
+   body, re-sending each stack target's plane list per exchange as `/link`
+   does per change, throttled by the one-in-flight rule, and
+   `viewer.cursor_sync` measures it in the end-of-sprint batch with no
+   threshold.
 
 Differences from cornerstone3D 5.8.2's `ReferenceCursors`, each with its
 evidence, as ruling 3 of 2026-11-23 requires:
@@ -245,8 +260,11 @@ evidence, as ruling 3 of 2026-11-23 requires:
   plane. The bound is the volume's own spacing, not a chosen number.
 - Volume edge. A stated difference. cornerstone moves the camera with
   `isInBounds = true` (`:304`), so its plane can leave the volume. Here a
-  rounded index outside `[0, extent - 1]` refuses the move by the name
-  `edge` and the plane stays, per Q4.
+  fractional index below `-0.5` or above `extent - 0.5` refuses the move by
+  the name `edge` and the plane stays, per Q4. The edges are symmetric: a
+  tie at either face resolves inward, so a point inside the outermost
+  slice's half spacing still moves onto that slice, as cornerstone's plane
+  would.
 - Outside-image behaviour. A stated difference. cornerstone ships
   `preventHandleOutsideImage: false` (`:19`). This plan hides the cursor
   when the projection falls outside the target, per ruling 3.
@@ -268,7 +286,8 @@ evidence, as ruling 3 of 2026-11-23 requires:
   continuous pointer by at most half a plane pixel on each display axis,
   half the facts reply's `columnMm` and `rowMm`, which the geometry states
   and nothing measures.
-- Glyph. A stated difference, Open question 2. cornerstone draws a small
+- Glyph. A stated difference, settled by OQ2 of 2026-11-29 as a style
+  difference and not a capability loss. cornerstone draws a small
   four-arm glyph (`:186-191`) on every element, the source included. This
   plan draws F-088's `crosshairLines` and `referenceCursor`
   (`packages/core/src/crosshair.ts:38-67`) in each target, and nothing new in
@@ -344,8 +363,16 @@ In scope:
    /// `distance_mm.abs() < DISPLAY_THRESHOLD_MM`.
    pub fn within_display_threshold(distance_mm: f64) -> bool
 
-   /// The integer nearest `fractional`, the higher one on an exact half.
-   pub fn nearest_index(fractional: f64) -> f64
+   /// The page-pixel convention: pixel `c` covers `[c, c + 1)`, centre
+   /// `c + 0.5`. Moved here from `examples/folder-viewer/src/value.rs:49`.
+   pub const PAGE_PIXEL_CENTRE: f64 = 0.5;
+   pub fn page_from_index(index: f64) -> f64
+   pub fn index_from_page(page: f64) -> f64
+   /// `0 <= x <= width` and `0 <= y <= height`, edges included.
+   pub fn page_inside(x: f64, y: f64, width: u32, height: u32) -> bool
+
+   /// The whole index in `[0, extent - 1]` nearest `fractional`.
+   pub fn nearest_index(fractional: f64, extent: u32) -> Result<u32, FollowRefusal>
 
    pub enum Follow { Kept, Moved(u32) }
    pub enum FollowRefusal { Edge, Unavailable }
@@ -379,22 +406,45 @@ In scope:
      `pixel_world` (`ortho.rs:626-629`, through `patient_point` at
      `:691-696`) stays the one forward equation and is not rewritten, and a
      property row proves `locate(pixel_world(c, r))` returns `(c, r, 0)`.
-   - **`nearest_index`** is the integer `k` nearest `f`, and on an exact
-     half the higher one, written as `k = f.floor()` and `k + 1` when
-     `f - k >= 0.5`. It is not `(f + 0.5).floor()`, which maps
-     `0.49999999999999994` to 1, and not `f.round()`, which maps `-0.5` to
-     `-1`. The tie direction is the stack rule's, highest index, so both
-     sides name the higher slice on a tie.
+   - **`nearest_index`**, the rounding rule's one home, beside
+     `index_through_point` in `sync.rs`. The edges are symmetric. A
+     fractional index `f` from `-0.5` to `extent - 0.5` inclusive maps to
+     the nearest whole index inside `0` to `extent - 1`. An interior tie
+     goes to the higher index, the stack rule's direction. A tie at either
+     edge resolves inward: `f = -0.5` names 0 and `f = extent - 0.5` names
+     `extent - 1`. `f` below `-0.5` or above `extent - 0.5` is
+     `Err(Edge)`, a non-finite `f` or a zero extent `Err(Unavailable)`.
+     Written for `no_std`, where `f64::floor` and `f64::round` are not
+     available (`ortho.rs:745`): for `f < 0` inside the range the answer is
+     0. Otherwise `k = floor_nonneg(f)` (`ortho.rs:746-757`, made
+     `pub(crate)`), plus one when `f - k >= 0.5`, then the inward clamp to
+     `extent - 1`, which only `f = extent - 0.5` reaches. `f - k` is exact
+     for every finite non-negative `f64`, so the comparison with 0.5 is
+     exact. The `u32` comes from `u32_from_nonneg_floor`
+     (`ortho.rs:766-786`, made `pub(crate)`), so the rule has no `as` cast.
+     It is not `(f + 0.5).floor()`, which maps `0.49999999999999994` to 1,
+     and not `f.round()`, which maps `-0.5` to `-1`. The native route has
+     no whole-index rounding, because a stack target's slice is the
+     nearest-plane scan of Scope item 2, so the worker is the only caller
+     and no second copy exists.
+   - **The page-pixel conversion** has one home too. `PAGE_PIXEL_CENTRE`,
+     `page_from_index`, `index_from_page` and `page_inside` move here from
+     the folder viewer's `value.rs:43-54`, whose comment says the shift
+     lives "here and nowhere else" (`value.rs:46-48`). `ImagePoint::to_index`
+     and `from_index` (`value.rs:67-79`) call them through the
+     `ocelli_viewport::link` re-export, the comment is amended to name the
+     new home, and the worker calls the same functions. No second copy of
+     the `+ 0.5` rule exists.
    - **`follow`**, in this order: read the signed millimetre offset of
-     `point` from the held plane through the private helper
-     `index_through_point` already computes it with (`sync.rs:57-63`), so
-     the dead zone compares the offset itself and not a product rebuilt
-     from an index. If `offset.abs() < DEAD_ZONE_MM`, `Kept`. Otherwise
-     `f = index + offset / spacing_mm` exactly as `index_through_point`
-     returns it (`sync.rs:64`), `k = nearest_index(f)`. If `k < 0` or
-     `k > extent - 1`, `Err(Edge)` and the plane stays. If `k` equals the
-     held index, `Kept`. Otherwise `Moved(k)`. Every non-finite input or a
-     zero normal or spacing is `Err(Unavailable)`, the cases
+     `point` from the held plane through a private helper extracted from
+     `index_through_point`'s inline offset (`sync.rs:57-63`), which both
+     then call, so the dead zone compares the offset itself and not a
+     product rebuilt from an index. If `offset.abs() < DEAD_ZONE_MM`,
+     `Kept`. Otherwise `f = index + offset / spacing_mm`, exactly as
+     `index_through_point` returns it (`sync.rs:64`), and
+     `k = nearest_index(f, extent)`. `Err(Edge)` keeps the plane. If `k`
+     equals the held index, `Kept`. Otherwise `Moved(k)`. Every non-finite
+     input or a zero normal or spacing is `Err(Unavailable)`, the cases
      `index_through_point` refuses (`sync.rs:42-56`).
    - **`named_hold`** resolves the still axis through the same private
      resolver `named_plane` uses (the `still` match at `ortho.rs:392-400`,
@@ -407,7 +457,8 @@ In scope:
      so the normal is unit length.
    - **`within_display_threshold`** is the one threshold comparison both
      sides call. `ocelli_viewport::link` re-exports it with the two
-     constants and `PlaneLocation`, as it already re-exports
+     constants, `PlaneLocation` and the page-pixel functions, as it already
+     re-exports
      `FrameOfReferenceUid` from this crate (`link.rs:23-25`), so the rule
      exists once.
 
@@ -416,6 +467,11 @@ In scope:
    (`docs/lld/viewport.md:355-360`):
 
    ```rust
+   /// The patient point of an index point on `plane`, PS3.3 C.7.6.2.1.1,
+   /// refused when either spacing is zero.
+   pub fn point_on_plane(plane: &ImagePlane, index: Pt<Index>)
+       -> Result<Pt<World>, LinkError>
+
    /// The orthogonal projection of `point` onto `plane` in its index
    /// space, first pixel centre 0, and its signed distance along
    /// `slice_normal`.
@@ -429,7 +485,12 @@ In scope:
        -> Result<usize, LinkError>
    ```
 
-   Both measure the plane distance as `slice_normal . (point - IPP)`
+   `point_on_plane` is `plane.index_to_world().apply(index)` behind the
+   same zero-spacing check `reference_segment` makes (`link.rs:121-124`),
+   because `index_to_world` substitutes 1.0 for a zero spacing
+   (`image_plane.rs:205-217`). This is where a zero source spacing is
+   refused. Both functions below measure the plane distance as
+   `slice_normal . (point - IPP)`
    through one private helper, the absolute value for the scan, so a stack
    plane's distance has one home. `locate_on_plane` reads the index back
    through `plane.index_to_world().inverse()`, the pattern
@@ -475,17 +536,18 @@ In scope:
    `target` lines, each `<cell>` at most once and never the source's.
    `source` is a stack source: `<x> <y>` are page coordinates in the source
    image, which the route converts with `ImagePoint::to_index` and
-   `source.index_to_world().apply`, the HLD section 16 contract, into the
-   patient point. `point` is an MPR source: the patient point the volume
+   `point_on_plane`, the HLD section 16 contract, into the patient point. A
+   source plane with a zero spacing on either axis answers every target
+   `degenerate` and writes no `point`, refused in `point_on_plane`. `point` is an MPR source: the patient point the volume
    worker answered and the source residency's Frame of Reference UID, both
    forwarded unread by the page. A target line pairs a UID with every
-   plane, mirroring `/link`'s target line (`link.rs:15`), and `<shown>` is
+   plane, mirroring `/link`'s target line (`link.rs:16`), and `<shown>` is
    the index the target shows into its own list. Every number field is
    parsed as `f64` and must be finite, because Rust's `f64` parse accepts
    `NaN` and `inf`. The longest number field is the longest text
    JavaScript's `String(number)` writes for a finite `f64`, which the
    implementer measures over the extreme values by test, as
-   `FLOAT_FIELD_CHARS` is measured (`link.rs:44-47`), never guessed.
+   `FLOAT_FIELD_CHARS` is measured (`link.rs:47-50`), never guessed.
 
    Reply, JSON, targets in request order:
 
@@ -498,8 +560,10 @@ In scope:
    `point` is present only after a `source` line, written with Rust's `{}`
    for `f64`, which prints the shortest text that parses back to the same
    value, and JavaScript's `JSON.parse` and `String` both round-trip it, so
-   the point the worker receives is bit-identical to the one Rust computed
-   (AC6's round-trip row). Per target, in this order: `frame-of-reference`
+   the point the worker receives is the same value Rust computed (AC6's
+   round-trip row). The one exception is signed zero, which `String(-0)`
+   writes as `"0"`: `-0.0` comes back as `0.0`, the same value, and every
+   rule here compares values, never bits. Per target, in this order: `frame-of-reference`
    when `same_frame_of_reference` (`link.rs:51-59`) is false between the
    source UID and `common_frame` of the target list, then
    `k = nearest_slice_to_point`, `shown` set to `k`, which the page treats
@@ -507,7 +571,7 @@ In scope:
    (`ReferenceCursors.js:287`), then `locate_on_plane` against plane `k`,
    then `threshold` when `within_display_threshold` is false, then
    `outside` when the page point `ImagePoint::from_index` writes falls
-   outside `[0, Columns] x [0, Rows]` of plane `k`, edges included
+   outside plane `k`'s Columns and Rows by `page_inside`, edges included
    (`value.rs:53-54`). A `degenerate` refusal covers every `LinkError`. A
    `threshold` or `outside` refusal still carries the new `shown`, so a
    target scrolls even where the cursor is not drawn, as cornerstone syncs
@@ -524,8 +588,8 @@ In scope:
    (`serve.rs:4957-4962`) and is derived the same way from the grammar's
    longest lines, one source or point line and `CELLS` target lines, with
    its `const` assertions. It is enforced twice, as `/link`'s is: from the
-   declared length in `parse_header`'s per-path arm beside the `/link` arm
-   (`serve.rs:3953-3959`), before any body byte is read, and by the parse.
+   declared length in `read_request_charged`'s per-path arm
+   (`serve.rs:3839`) beside the `/link` arm (`serve.rs:3953-3959`), before any body byte is read, and by the parse.
 
 4. **The volume worker's `cursor` message, for MPR sources and targets.**
    New exports in `ocelli-wasm` only (decision D2), in
@@ -580,14 +644,15 @@ In scope:
      index otherwise, so the dead zone and the threshold read one quantity.
      An oblique cell's draw distance is `locate`'s `distance_mm`. `threshold` when
      `within_display_threshold` is false, then `outside` when
-     `column + 0.5` or `row + 0.5` falls outside `[0, width] x [0, height]`
-     of the held plane, edges included. The `+ 0.5` is the page-pixel
-     convention of `value.rs:43-49`, applied in Rust.
+     `page_inside(page_from_index(column), page_from_index(row), width,
+     height)` is false for the held plane, edges included, the functions of
+     Scope item 1, so the worker holds no copy of the page-pixel rule.
 
    Each answer echoes the target's residency id and the held plane's
    stamp, mode and index in the page's terms (`CellPlane.stamp`,
-   `volume.rs:719-722`), so the page applies it only against the plane it
-   was computed on. The reply is one fixed header, the point as three
+   `volume.rs:719-722`), and a moved answer carries the index the move
+   names in the page's terms, so the page applies it only against the
+   plane it was computed on (the commit rule in Scope item 5). The reply is one fixed header, the point as three
    `f64` and the UID as at most 64 bytes (PS3.5 Table 6.2-1,
    `UID_MAX_CHARS` at `examples/folder-viewer/src/preview.rs:138-140`),
    then one fixed record per target. The layout is the implementer's,
@@ -657,7 +722,11 @@ In scope:
      targets. The worker message rides `volumeFlush`
      (`page.html:15510-15534`), the frame's one flush that already carries
      the plane, window and probe messages before the ring drain, so the
-     volume worker still sees one batch per animation frame.
+     volume worker still sees one batch per animation frame. It is posted
+     after the loop over the cells, so after every plane, window and probe
+     message of that frame and before the `status` drain. The worker
+     handles its messages in order, so the cursor answers on the planes
+     those plane messages leave held.
    - The moves. A stack target whose reply `shown` differs from what it
      shows is scrolled through `showIndex` (`page.html:6607`). A named MPR
      target's moved index goes through the same `showIndex`, whose MPR
@@ -683,14 +752,25 @@ In scope:
      is cleared when the cell enters or leaves an MPR mode.
    - The commit rule. A reply is applied only while its ticket is the
      latest, and per target only while that target still shows what the
-     request carried: for a stack target the `loadToken` and `viewIndex` the
-     `/link` targets already snapshot (`page.html:14711`), for an MPR target
-     the generation and residency id (`volumePlaneReply`,
-     `page.html:15963-15966`) and the echoed stamp. A target whose answer
-     names a move draws its cursor only once that move has landed, the
-     stack target's new image painted or the MPR target's matching facts
-     reply accepted, and a refused move clears that target's cursor, so the
-     cursor never sits on a plane the cell does not show.
+     request carried. For a stack target that is the `loadToken` and
+     `viewIndex` the `/link` targets already snapshot (`page.html:14711`).
+     For an MPR target it is the generation and residency id
+     (`volumePlaneReply`, `page.html:15963-15966`) and the plane stamp. The
+     facts reply carries no stamp (`volume-worker.js:102-104`) and
+     `volumeSendPlane` captures only the generation (`page.html:15944-15953`),
+     while `showIndex` sets `vp.mprIndex` when it sends, not when the plane
+     lands (`page.html:6642-6646`). So `volumeSendPlane`'s closure also
+     records the mode and index its plane message carried, and
+     `volumePlaneReply` stores them as `vp.mprShownStamp` when it accepts the
+     facts reply. An MPR answer applies only when its echoed stamp, mode and
+     index, equals `vp.mprShownStamp`. A target whose answer names a move
+     draws its cursor only once that move has landed: the stack target's
+     new image painted, or a facts reply accepted whose recorded index is
+     the move's index. A refused move clears that target's cursor, so the
+     cursor never sits on a plane the cell does not show. The wire contract
+     gains no field for this: the cursor reply's echoed stamp and moved
+     index, and the page's own record of what each plane message carried,
+     are what the rule compares.
    - The follow refusals are named in the target cell in words,
      `oblique-fixed-centre` as "This oblique plane does not follow the
      cursor yet." and `edge` as "The cursor is beyond this volume.", never
@@ -707,7 +787,8 @@ Explicit non-goals:
   `ocelli-volume` oblique provider with a centre and a roll they need.
 - Slab-thickness handles and the dedicated rotation-handle widgets of
   `CrosshairsTool`. Slabs are F-253 (`BACKLOG.md:443`).
-- The remote DICOMweb route, Open questions item 1.
+- The remote DICOMweb route, item 9 of "What the specification does not
+  cover" (OQ1).
 - Cursor persistence, a key binding, readout changes and any new annotation.
 - A separate demo page, refused by the operator's one-viewer ruling.
 - Any JavaScript geometry. Ruled out by name: a page-side UID comparison, a
@@ -744,8 +825,9 @@ while it is a cursor source and target.
 
 Units and conversion ownership. The page owns page coordinates, the integer
 plane pixel it already computes, and display layout. Rust owns everything
-else: the half-pixel conversions (`ImagePoint` on the native side, the
-`+ 0.5` in the worker), the patient point, every distance, the threshold,
+else: the half-pixel conversion (`PAGE_PIXEL_CENTRE` and its functions in
+`ocelli-volume`, called by `ImagePoint` on the native side and by the
+worker), the patient point, every distance, the threshold,
 the nearest slice, the dead zone, the rounding rule, the edge, the
 Frame of Reference comparison and the image-membership decision. The
 patient point and the UID text are carried by the page between the two
@@ -764,7 +846,7 @@ nothing about the target image.
 | Stack source, MPR targets | `/cursor` reply then worker reply | Each named target draws and steps on `Moved(k)` | Per-target draw refusal, follow refusal `edge`, `oblique-fixed-centre` or `degenerate`, plane kept |
 | MPR source | Pointer frame | Worker reply first, then `/cursor` for stack targets with the forwarded point | As above per side |
 | MPR target, offset below 0.5 mm | Same | `Kept`, plane unchanged, draw decided against it | None |
-| MPR target, rounded index outside the extent | Same | `edge` named in the cell, plane kept | Draw decided against the kept plane |
+| MPR target, fractional index below -0.5 or above the extent minus 0.5 | Same | `edge` named in the cell, plane kept | Draw decided against the kept plane |
 | Target changed mid-flight through `/link`, linked scroll, the reader, a mode change or a series replace | Late reply | That target's answer dropped by `loadToken` and `viewIndex`, or generation, residency and stamp | No stale cursor and no stale move |
 | Newer pointer state while busy | Pointer frame | `want` replaced, sent after the in-flight exchange ends | The in-flight reply applies only if still the latest ticket |
 | Move named, then the move refuses | Plane refusal or paint failure | That target's layer cleared, F-203's refusal sentence as today | The cell keeps its last plane or image |
@@ -818,13 +900,13 @@ spacing 0.5, extent 4. These follow `named_plane`'s rules at
 |----|-------------------------------|--------------------|-------------------------------|------------------------|
 | AC1 | Stack projection, PS3.3 C.7.6.2.1.1 and 10.7.1.3. Source page point `(2.5, 1.5)`, `to_index` `(2, 1, 0)` (`value.rs:67-69`), world `(0,0,4) + (1,0,0)*2.0*2 + (0,1,0)*0.5*1 = (4, 0.5, 4)`. On T1, `p - IPP = (-2, 0.5, -4)`, `i = 0.5 / 2.0 = 0.25`, `j = 4 / 0.5 = 8`, distance `2`, page `(0.75, 8.5)`, inside 8 by 20, drawn | `crates/ocelli-viewport/tests/cursor.rs`, new, cites PS3.3 C.7.6.2.1.1 and 10.7.1.3, plus the route row composing the same point from page `(2.5, 1.5)` | The full swap, row cosine by PixelSpacing[0] and column cosine by PixelSpacing[1] on both planes, gives world `(1, 2, 4)`, distance exactly 5 and so `threshold`, or page `(4.5, 2.5)` if its threshold is also wrong. Both cosines by the column spacing give world `(4, 2, 4)` and page `(1.5, 2.5)`. The row asserts `(0.75, 8.5)` drawn | implementation, `ocelli-viewport` and route |
 | AC2 | Nearest slice and tie, PS3.3 C.7.6.2 Table C.7-10. Axial stack at z 0, 10, 20 with Spacing Between Slices 5. Point z 10 names 1, where the tag gives `10/5 = 2`. Point z 5 ties 0 and 1 and names 1. Point z 15 ties 1 and 2 and names 2. Worked against the walk for shown index 0, 1 and 2: each names the same index (`getClosestStackImageIndexForPoint.js:35`, `:47`) | Same file | The tag-derived index, a tie to the lower index, or reuse of `closest_coplanar`'s IPP-to-IPP distance (`link.rs:85-93`) | implementation |
-| AC3 | Discriminating stacks. Row 1: z 0, 10, 30, 40, point z 30 names 2, where the tag gives 6 (out of range), the first gap gives `30/10 = 3` and the median of 10, 20, 10 gives 3. Row 2, the stated method difference: the list z 0, 30, 10, 20 not in spatial order, point z 10, shown 0. The scan names 2 (distance 0). The walk from 0 stops at index 1's increase (20 against 10) and names 0. Row 3: a list with a `None` entry is skipped, and an all-`None` list is `Degenerate` | Same file | Uniform-spacing choices, an early break that assumes spatial order, or a `None` entry read as distance 0 | implementation |
+| AC3 | Discriminating stacks. Row 1: z 0, 10, 30, 40, point z 30 names 2, where the tag gives 6 (out of range), the first gap gives `30/10 = 3` and the median of 10, 20, 10 gives 3. Row 2, the stated method difference: the list z 0, 30, 10, 20 not in spatial order, point z 10, shown 0. The scan names 2 (distance 0). The walk from 0 stops at index 1's increase (20 against 10) and names 0. Row 3: the list z 0, `None`, 20, point z 10. Indexes 0 and 2 tie at 10 mm and the tie names 2. Row 4: an all-`None` list of three, and an empty list, are `Degenerate` | Same file | Uniform-spacing choices, an early break that assumes spatial order, a `None` entry read as distance 0 (row 3 would name 1), or a tie to the lower index (row 3 would name 0) | implementation |
 | AC4 | Stack threshold, `ReferenceCursors.js:275`. Source S and target T1, page y 1.5 throughout. Page x 1.125: `i 0.625`, world x 1.25, distance 4.75, drawn. Page x 1.0: `i 0.5`, world x 1.0, distance exactly 5.0, `threshold`. Page x 0.5: world x 0, distance 6, `threshold` | Same file through `within_display_threshold`, and one route row | No threshold, `<=` in place of `<` (the 5.0 row goes red), or a threshold in the page | implementation |
-| AC5 | Stack membership and refusals. T2 as T1 with IPP `(6, 0, 7.75)` and Rows 8: AC1's point gives `j = 3.75/0.5 = 7.5`, page y exactly 8.0, inside, drawn at `(0.75, 8.0)`. T3 as T1 with Rows 8: `j = 8`, page y 8.5, `outside`. A zero spacing on either axis of either plane is `degenerate` before projecting, with a one-row target that would otherwise return a millimetre value read as an index (`image_plane.rs:205-217`). A non-finite point is `degenerate` | Route rows for `outside`, crate rows for `degenerate` | A page-side inside test, an exclusive edge, or a zero-spacing projection read as an index | implementation, route |
-| AC6 | The route. A target with a different or missing UID is `frame-of-reference` (`link.rs:51-59`). A body with two source lines, a target naming the source cell, a repeated cell, a non-finite or `NaN` number, an over-long field, or a non-ASCII byte is refused whole. A body over `CURSOR_BODY_CAP` is refused from its declared length before any body byte is read, and one byte under is parsed. The `point` field round-trips bit-identically: a source page point whose world coordinate has no short decimal form, such as page x 0.65 on S, is echoed, parsed with `JSON.parse`, re-sent on a `point` line written with `String(x)`, and the route reads back the same three `f64` bit patterns and answers the same projection. `/link` replies are unchanged | Route rows beside the F-209 `/link` rows in `examples/folder-viewer/tests/preview.rs` (`:4350`, the `exchange` harness at `:4664`) | A page-side UID test, a body read before its cap is checked, `NaN` accepted because Rust parses it, a point printed with fixed decimals that no longer round-trips | implementation, route |
+| AC5 | Stack membership and refusals. T2 as T1 with IPP `(6, 0, 7.75)` and Rows 8: AC1's point gives `j = 3.75/0.5 = 7.5`, page y exactly 8.0, inside, drawn at `(0.75, 8.0)`. T3 as T1 with Rows 8: `j = 8`, page y 8.5, `outside`. Zero target spacing: T4 as T1 with Rows 1 and PixelSpacing `0\2`, a zero row spacing that PS3.3 10.7.1.3 allows on a single row. AC1's point is `degenerate` before projecting. Without the check `index_to_world` substitutes 1.0 (`image_plane.rs:205-217`) and gives `j = 4/1.0 = 4`, millimetres read as an index, which would answer `outside` at page y 4.5. Zero source spacing: S0 as S with Rows 1 and PixelSpacing `0\2`, page point `(2.5, 0.75)`, index `(2, 0.25)`. `point_on_plane` is `degenerate`, and the route answers every target `degenerate` and writes no `point`. Without the check the substituted 1.0 gives world y 0.25. A non-finite point is `degenerate` | Crate rows in `crates/ocelli-viewport/tests/cursor.rs` for T4, S0 and the non-finite point, route rows for T2, T3 and S0 | A page-side inside test, an exclusive edge, or a zero-spacing projection read as an index on either plane | implementation, route |
+| AC6 | The route. A target with a different or missing UID is `frame-of-reference` (`link.rs:51-59`). A body with two source lines, a target naming the source cell, a repeated cell, a non-finite or `NaN` number, an over-long field, or a non-ASCII byte is refused whole. A body of exactly `CURSOR_BODY_CAP` bytes is parsed, and one of `CURSOR_BODY_CAP + 1` is refused from its declared length before any body byte is read. The `point` field round-trips to the same value: a source page point whose world coordinate has no short decimal form, such as page x 0.65 on S, is echoed, parsed with `JSON.parse`, re-sent on a `point` line written with `String(x)`, and the route reads back the same three values and answers the same projection. Signed zero comes back as `0.0`, the same value. `/link` replies are unchanged | Route rows beside the F-209 `/link` rows in `examples/folder-viewer/tests/preview.rs` (`:4350`, the `exchange` harness defined at `:1617`) | A page-side UID test, a body read before its cap is checked, `>=` at the cap (the exact-cap body is refused), `NaN` accepted because Rust parses it, a point printed with fixed decimals that no longer round-trips | implementation, route |
 | AC7 | MPR inverse, PS3.3 C.7.6.2.1.1. On V, axial `k = 2` pixel `(1, 3)`: `pixel_world` gives `(0,0,4) + 1*0.5*(1,0,0) + 3*0.5*(0,1,0) = (0.5, 1.5, 4)`. `locate` on sagittal `i = 2`, origin `(1, 0, 8)`: `p - origin = (-0.5, 1.5, -4)`, `column = 1.5/0.5 = 3`, `row = 4/2 = 2`, `distance = (-0.5)(-1) = 0.5`. Property rows: `locate(pixel_world(c, r))` is `(c, r, 0)` on axial and sagittal planes of V for the four corners. A plane with a zero `column_mm` is `None` | `crates/ocelli-volume/tests/cursor.rs`, new | A `locate` that swaps `column_mm` and `row_mm` gives `column 0.75`, `row 8` here. One that takes the column cosine with the wrong sign reads `row -2` | implementation, `ocelli-volume` |
-| AC8 | Follow on a named plane, the Q4 rule, PS3.3 C.7.6.2.1.1 for the plane, `ReferenceCursors.js:298` for the dead zone. Sagittal held at `i = 2` (x 1.0), spacing 0.5, extent 4, points `(x, 1.5, 4)` so the in-plane answer is `column 3`, `row 2` throughout, offset `x - 1`, `f = 2 + 2(x - 1)`. x 0.75: offset 0.25, `Kept` (dead zone). x 0.5: offset exactly 0.5, not in the dead zone, `f = 1`, `Moved(1)`. x 0.25: `f = 0.5`, tie, `Moved(1)`. x -0.25: `f = -0.5`, tie, `Moved(0)`. x -0.375: `f = -0.75`, nearest -1, `edge`, kept at 2. x 1.625: `f = 3.25`, `Moved(3)`. x 1.75: `f = 3.5`, tie to 4, which is the extent, `edge`, kept. Axial held at `k = 2` (z 4), spacing 2, point `(0.5, 1.5, 4.75)`: offset 0.75, `f = 2.375`, nearest 2, `Kept`. `nearest_index` directly: `0.49999999999999994` is 0, `0.5` is 1, `-0.5` is 0, `2.5` is 3 | Same file, plus `nearest_index` unit rows | `<=` in the dead zone (x 0.5 stays `Kept`), round half to even or half down (x 0.25 names 0), `f64::round` (x -0.25 names -1 and refuses), `(f + 0.5).floor()` (`0.49999999999999994` names 1), an inclusive upper edge (x 1.75 moves to 4), rounding before the dead zone | implementation, `ocelli-volume` |
-| AC9 | MPR draw rules. Axial held at `k = 2`, point `(0.5, 1.5, 20)`: offset 16, `f = 10`, `edge`, distance 16, `threshold`. Point `(0.5, 1.5, 9)`: offset 5, `f = 4.5`, tie to 5, `edge`, kept, distance exactly 5, `threshold`. Axial held at `k = 4` (z 8), point `(0.5, 1.5, 12.75)`: offset 4.75, `f = 4 + 2.375 = 6.375`, nearest 6, `edge`, kept, distance 4.75, drawn at page `(1.5, 3.5)`. Sagittal at `i = 2`, point `(1, 1.75, 4)`: `column 3.5`, page x exactly 4.0, the width, inside, drawn. Point `(1, 2.0, 4)`: page x 4.5, `outside`. After a move the distance is read against the moved plane: AC8's x 0.25 draws at distance 0.25 | Worker host rows in `crates/ocelli-wasm/src/volume.rs` tests over V, beside the crate rows | A threshold against the old plane after a move, `<=` at 5, an exclusive right edge, or the half pixel added in the page | implementation, `ocelli-wasm` |
+| AC8 | Follow on a named plane, the Q4 rule with the symmetric edges, PS3.3 C.7.6.2.1.1 for the plane, `ReferenceCursors.js:298` for the dead zone. Sagittal held at `i = 2` (x 1.0), spacing 0.5, extent 4, so `f` is admitted from -0.5 to 3.5. Points `(x, 1.5, 4)`, so the in-plane answer is `column 3`, `row 2` throughout, signed offset `x - 1` against the hold normal `(1,0,0)` (`sync.rs:61-63`), `f = 2 + 2(x - 1)`. Dead zone: x 0.75, offset -0.25, `Kept` (without the dead zone `f = 1.5` names 2, the held index, so this row alone cannot see a missing dead zone). x 0.625, offset -0.375, `Kept`, where without the dead zone `f = 1.25` names `Moved(1)`. x 1.375, offset 0.375, `Kept`, where without it `f = 2.75` names `Moved(3)`. x 0.5, offset exactly -0.5, not in the dead zone, `f = 1`, `Moved(1)`. x 1.5, offset exactly 0.5, `f = 3`, `Moved(3)`. Interior tie: x 0.25, offset -0.75, `f = 0.5`, `Moved(1)`. Lower edge tie: x -0.25, offset -1.25, `f = -0.5`, inward to 0, `Moved(0)`. Beyond the lower edge: x -0.375, offset -1.375, `f = -0.75`, `edge`, kept at 2. Inside: x 1.625, offset 0.625, `f = 3.25`, `Moved(3)`. Upper edge tie: x 1.75, offset 0.75, `f = 3.5`, inward to 3, `Moved(3)`. Beyond the upper edge: x 1.875, offset 0.875, `f = 3.75`, `edge`, kept at 2. Axial held at `k = 2` (z 4), spacing 2, point `(0.5, 1.5, 4.75)`: offset 0.75, `f = 2.375`, nearest 2, `Kept`. `nearest_index` directly with extent 4: `0.49999999999999994` is 0, `0.5` is 1, `-0.5` is 0, `2.5` is 3, `3.5` is 3, `-0.75` and `3.75` are `Edge`, `NaN` and extent 0 are `Unavailable` | Same file, plus `nearest_index` unit rows | The dead zone deleted, or `DEAD_ZONE_MM` set to 0.25 (x 0.625 and x 1.375 move), `<=` in the dead zone (x 0.5 and x 1.5 stay `Kept`), round half to even or half down (x 0.25 names 0), `f64::round` (x -0.25 names -1 and refuses), `(f + 0.5).floor()` (`0.49999999999999994` names 1), ties up at the upper edge (x 1.75 names 4 and refuses), an edge test that admits beyond the faces (x -0.375 or x 1.875 moves), rounding before the dead zone | implementation, `ocelli-volume` |
+| AC9 | MPR draw rules, distances signed against the plane drawn. Axial held at `k = 2`, point `(0.5, 1.5, 20)`: offset 16, `f = 10`, `edge`, kept, distance 16, `threshold`. Point `(0.5, 1.5, 9)`: offset 5, `f = 4.5`, the upper edge tie, inward to 4, `Moved(4)` (z 8), signed distance 1, drawn at page `(1.5, 3.5)`. Axial held at `k = 0` (z 0), point `(0.5, 1.5, -5)`: offset -5, `f = -2.5`, `edge`, kept, distance exactly 5, `threshold`. Axial held at `k = 4` (z 8), point `(0.5, 1.5, 12.75)`: offset 4.75, `f = 4 + 2.375 = 6.375`, `edge`, kept, distance 4.75, drawn at page `(1.5, 3.5)`. Threshold against the moved plane: axial held at `k = 0`, point `(0.5, 1.5, 6)`: offset 6, `f = 3`, `Moved(3)` (z 6), distance 0, drawn at page `(1.5, 3.5)`. Against the held plane it would be 6, `threshold`, so the record alone tells the two apart. AC8's x 0.25 after its move draws at signed distance -0.25, absolute 0.25. Sagittal at `i = 2`, point `(1, 1.75, 4)`: `column 3.5`, page x exactly 4.0, the width, inside, drawn. Point `(1, 2.0, 4)`: page x 4.5, `outside` | Worker host rows in `crates/ocelli-wasm/src/volume.rs` tests over V, beside the crate rows | A threshold against the held plane after a move (the `k = 0`, z 6 row answers `threshold`), `<=` at 5, an exclusive right edge, or the half pixel added in the page | implementation, `ocelli-wasm` |
 | AC10 | Oblique. On V, oblique `0, 0` over axial: centre index `(1.5, 1.5, 2)`, world `(0.75, 0.75, 4)`, spacing 0.5, `odd_sample_count(1.5, 0.5)` is 4 then 5, origin `(-0.25, -0.25, 4)` (`ortho.rs:544-611`). As a target, point `(0.75, 0.75, 6)`: `column 2`, `row 2`, distance 2, drawn at `(2.5, 2.5)`, follow `oblique-fixed-centre`, plane unchanged. As a source, pixel `(2, 2)` gives `(0.75, 0.75, 4)`, and an axial target held at `k = 1` (z 2) answers `f = 2`, `Moved(2)`, page `(2.0, 2.0)` | Worker host rows | An oblique target silently not drawn, an oblique that follows by changing its angles, or an oblique source refused | implementation, `ocelli-wasm` |
 | AC11 | The worker export. An acquired cell over a series staged in reverse, stack position `p` holding spatial slice `4 - p` of 5, held at stack position 2: a point that moves it to spatial 1 answers stack position 3. A target residency of UID `2.25.203` and a source of `2.25.777` or `-` answer `frame-of-reference`. Each answer echoes the residency id and the stamp. The record length is fixed and pinned. `volume-worker.js` refuses an unknown key on the message, on `source` and on each target, refuses a stale generation, and parses by exact length | Host tests in `volume.rs`, worker rows in `examples/folder-viewer/src/volume-worker.test.ts` | The spatial index sent as the acquired stack position (the cell would draw spatial 3), a page-side UID test, a record that grows silently | implementation, `ocelli-wasm` and worker |
 | AC12 | Activation, Q3. At page open the toggle is off and pressed false. Moving the pointer over a stack cell beside a same-frame stack and over the MPR preset scrolls and steps nothing and posts no `/cursor` and no worker `cursor` message. On, the cursor appears. Off again, every layer clears and a reply in flight is dropped | `examples/folder-viewer/tests/browser/cursor.mjs`, new, counting requests through the page's network and worker hooks | An always-on cursor, a toggle that leaves a layer drawn, or a late reply applied after off | integrated browser |
@@ -835,7 +917,7 @@ spacing 0.5, extent 4. These follow `named_plane`'s rules at
 | AC17 | Independence. With the toggle on, an MPR cell still refuses `/link` by name (`mpr`) while it is a cursor source and target, and the cursor works with no F-209 link set | Existing `link.mjs` and `mpr.mjs` rows for the refusal, `cursor.mjs` for the cursor | Coupling the cursor to `linkState` or to any link result | integrated browser |
 | AC18 | Target-set rule: empty cell, remote-owned cell, signal cell, tile-mode cell, an MPR cell without a residency, and a series over `FRAME_LIST_CAP` are neither source nor target. The request builder, `volumePlaneClient` and the acquired lookup are pure page functions | `examples/folder-viewer/src/page-cursor.test.ts`, new, the extraction harness of `page-volume.test.ts:26-40` | A remote cell posted to `/cursor`, a page that floors the reply pixel, an acquired index treated as an image index | implementation, `packages` gate |
 | AC19 | Regression. `link.mjs`, `window-link.mjs` with its `--browser` variant, `mpr.mjs` and every other `viewer-browser` suite pass on the final tree, and the F-203 host suites under `--features volume-worker` pass | Existing suites | The cursor layer breaking reference lines, linked scroll, window link or MPR | integration |
-| AC20 | Documents: the More F-252 row, the `use.html` paragraph and the README toolbar list state the viewer behaviour, the toggle, its default, the refusals, the oblique gap against cornerstone with F-293, and the remote cut | Single-viewer inventory rows | Library status passed off as viewer availability, the oblique gap or the remote cut left unstated | integration |
+| AC20 | Documents: the More F-252 row, the `use.html` paragraph and the README toolbar list state the viewer behaviour, the toggle, its default, the refusals, the oblique gap against cornerstone with F-293, the full-span lines in place of cornerstone3D 5.8.2's four-arm cursor as a style difference (OQ2), and the remote cut named as such (OQ1) | Single-viewer inventory rows | Library status passed off as viewer availability, the oblique gap, the glyph difference or the remote cut left unstated | integration |
 | AC21 | Tier answer, "Boundary and tier". The browser rows record the tier the run resolves and claim no other | `cursor.mjs` records the tier, declarations in `docs/lld/feature-availability.md` | A tier branch that draws differently, or a headless run recorded as tier A or B evidence | integrated browser observation, declaration |
 | AC22 | Size. The volume module stays inside `ci/wasm-volume-size.json`'s ceiling, measured, and the growth is attributed to the two exports and the cursor method | `bin/ocelli.sh wasm-volume`, `scripts/pin_and_size_check.py`, the `VOLUME_EXPORTS` tuple grown by exactly the two names | An unmeasured size claim, a third unnamed export | integration |
 | AC23 | Performance. `viewer.cursor_sync` measured in the end-of-sprint batch on an idle host, with `viewer.scroll_rate` and `viewer.mpr_plane_step` re-measured beside it | `tools/bench/subjects.json`, new subject and runner | A figure from a busy host, a figure on one tier claimed for another | external, end-of-sprint batch |
@@ -846,118 +928,184 @@ The smallest implementation in terms of the transcribed source, in seven
 slices, each one implementer can finish and test in one bounded run. A slice
 does not start until the slices it depends on are integrated. Every slice
 runs its own checks and the review loop, and the whole gate set runs once
-at sprint end.
+at sprint end. Each slice's check list runs `bin/ocelli.sh gate <arm>` for
+every arm of `bin/ocelli.sh gate --list` whose inputs the slice changes, so
+the story checks mirror the gate arms, plus the focused commands and the
+mutation checks that no arm runs. An arm that needs a host the implementer
+does not have, `gpu` here, is recorded in the handoff as unavailable with
+its invocation, never as passed.
 
 **Slice A, `ocelli-volume` cursor rules and inverse.** Depends on nothing in
 this story. Write AC7 and AC8's fixtures first, in
-`crates/ocelli-volume/tests/cursor.rs`, from the values above. Then the two
-constants, `PlaneLocation`, `within_display_threshold`, `nearest_index`,
-`Follow`, `FollowRefusal` and `HeldPlane::follow` in `sync.rs`, with the
-offset helper shared with `index_through_point`. Then `ObliquePlane::locate`
-and `named_hold` in `ortho.rs`, with the still-axis resolver extracted from
-`named_plane` so both call it. Re-export from `lib.rs:42`. Checks:
+`crates/ocelli-volume/tests/cursor.rs`, from the values above. Then, in
+`sync.rs`, the two constants, `PlaneLocation`, `within_display_threshold`,
+the page-pixel constant and functions, `nearest_index`, `Follow`,
+`FollowRefusal` and `HeldPlane::follow`, with the offset helper extracted
+from `index_through_point`. Then `ObliquePlane::locate` and `named_hold` in
+`ortho.rs`, with the still-axis resolver extracted from `named_plane` so
+both call it, and `floor_nonneg` and `u32_from_nonneg_floor` made
+`pub(crate)`. Re-export from `lib.rs:42`. Checks:
 
-- `bin/ocelli.sh check ocelli-volume` and `bin/ocelli.sh test ocelli-volume`.
-- `cargo clippy -p ocelli-volume --all-targets -- -D warnings`.
-- `cargo test -p ocelli-wasm --no-default-features --features volume-worker`,
+- Gate arms: `fmt`, `clippy`, `test`, `docs`, `nostd` (the crate is
+  `no_std` outside tests, `lib.rs:11`), `unsafe`, `native` and `wasm`,
+  because the render and volume modules link `ocelli-volume` and the `wasm`
+  arm carries their size records (`bin/ocelli.sh:482-505`).
+- Focused: `bin/ocelli.sh test ocelli-volume`, `cargo test -p ocelli-viewport`,
+  whose `SyncScene` uses `HeldPlane` (`docs/lld/viewport.md:332-353`), and
+  `cargo test -p ocelli-wasm --no-default-features --features volume-worker`,
   the regression for the extracted resolver.
-- `cargo test -p ocelli-viewport`, whose `SyncScene` uses `HeldPlane`
-  (`docs/lld/viewport.md:332-353`).
-- Mutation, each made, run red and reverted, recorded in the handoff: `<` to
-  `<=` in the dead zone and in the threshold, the tie to the lower index,
-  `nearest_index` as `f.round()` and as `(f + 0.5).floor()`, the upper edge
-  inclusive, `column_mm` and `row_mm` swapped in `locate`.
+- Mutation, each made, run red and reverted, recorded in the handoff: the
+  dead zone deleted, `DEAD_ZONE_MM` set to 0.25, `<` to `<=` in the dead
+  zone and in the threshold, the interior tie to the lower index, ties up
+  at the upper edge, the edge test widened past either face, `nearest_index`
+  as `(f + 0.5).floor()`, and `column_mm` and `row_mm` swapped in `locate`.
 
 **Slice B, `ocelli-viewport` stack cursor.** Depends on A. Write AC1 to AC5's
 crate rows first in `crates/ocelli-viewport/tests/cursor.rs`. Then
-`locate_on_plane` and `nearest_slice_to_point` in `link.rs`, the shared
-distance helper, and the re-exports. Checks:
+`point_on_plane`, `locate_on_plane` and `nearest_slice_to_point` in
+`link.rs`, the shared distance helper, and the re-exports. Checks:
 
-- `bin/ocelli.sh check ocelli-viewport`, `bin/ocelli.sh test ocelli-viewport`,
-  `cargo clippy -p ocelli-viewport --all-targets -- -D warnings`.
-- `cargo test -p ocelli-folder-viewer`, the `/link` rows unchanged.
+- Gate arms: `fmt`, `clippy`, `test`, `docs`, `nostd`, `unsafe`, `native`
+  and `wasm`, because the render module links `ocelli-viewport`.
+- Focused: `bin/ocelli.sh test ocelli-viewport` and
+  `cargo test -p ocelli-folder-viewer`, the `/link` rows unchanged.
 - Mutation: the PixelSpacing swap in a test-local plane, the tie to the
-  lower index, the early break, `<=` at 5.0, the zero-spacing check removed.
+  lower index, the early break, `<=` at 5.0, and the zero-spacing check
+  removed from each of `point_on_plane` and `locate_on_plane`.
 
 **Slice C, `POST /cursor`.** Depends on B. `cursor.rs`, `mod cursor;` in
 `examples/folder-viewer/src/lib.rs:18`, the route arm, `CURSOR_BODY_CAP` and
-the header arm in `serve.rs`, the `pub(crate)` helpers in `link.rs`, and
-AC1, AC4, AC5 and AC6's route rows. Checks:
+its header-time arm in `serve.rs`, the `pub(crate)` helpers in `link.rs`,
+`ImagePoint` in `value.rs` calling the moved page-pixel functions with its
+comment amended, and AC1, AC4, AC5 and AC6's route rows. Checks:
 
-- `bin/ocelli.sh check ocelli-folder-viewer`, `bin/ocelli.sh test ocelli-folder-viewer`,
-  `cargo clippy -p ocelli-folder-viewer --all-targets -- -D warnings`.
-- The measured number-field length test and the cap rows at the cap and one
+- Gate arms: `fmt`, `clippy`, `test`, `docs`, `unsafe`, and
+  `viewer-browser`, whose `link.rs`-driven suites read `value.rs`'s
+  conversion through `/link`.
+- Focused: `bin/ocelli.sh test ocelli-folder-viewer`, the measured
+  number-field length test, and the cap rows at exactly the cap and at one
   byte over.
-- `python3 scripts/prose_check.py` for any doc comment carried into tracked
-  prose files.
+- Mutation: `>=` at the header-time cap, the finite check removed, the
+  source zero-spacing refusal removed.
 
 **Slice D, the volume worker.** Depends on A, independent of B and C. The
 residency's UID field, the worker method, the two exports, AC9 to AC11's
 host rows in `volume.rs`, the `cursor` kind in `volume-worker.js` with its
-worker test rows, and the two names in `VOLUME_EXPORTS`
-(`scripts/pin_and_size_check.py:733-805`). Checks:
+rows in `volume-worker.test.ts`, the two names in `VOLUME_EXPORTS`
+(`scripts/pin_and_size_check.py:733-805`), exercised by its unittest
+(`scripts/tests/test_pin_and_size_check.py:1444-1475`, which plants the
+tuple's bindings and expects no finding). Checks:
 
-- `cargo test -p ocelli-wasm --no-default-features --features volume-worker`
-  and its clippy line, as `bin/ocelli.sh test` runs them (`bin/ocelli.sh:189-190`).
-- `cargo test -p ocelli-wasm` default features, so the render module is
-  proven untouched.
-- `bin/ocelli.sh wasm-volume`, then `python3 scripts/pin_and_size_check.py`
-  for the export tuple and the size against the record. The implementer
-  reports the measured byte count and its difference from 4,364,767. The
-  record is not re-baselined in this slice.
-- `npm run test` for `volume-worker.test.ts`.
-- `bin/ocelli.sh wasm` and `bin/ocelli.sh wasm-decode`, the other modules'
-  budgets unchanged.
+- Gate arms: `fmt`, `clippy`, `test` (whose volume-worker suite and host
+  clippy line are `bin/ocelli.sh:190-191`), `docs`, `unsafe`, `bindgen`,
+  `device`, `wasm`, `lint`, `types`, `packages` and `viewer-browser`.
+- The `wasm` arm's parts named, because they are the ones that see this
+  slice: the wasm32 volume lint, `cargo clippy -p ocelli-wasm --target
+  wasm32-unknown-unknown --no-default-features --features volume-worker
+  --no-deps -- -D warnings`, the only lint that reads the new
+  `wasm_bindgen` attributes taking `&str` and `&[u32]`, then
+  `python3 scripts/pin_and_size_check.py --with-size` and
+  `python3 -B -m unittest discover -s scripts/tests -p test_pin_and_size_check.py`.
+  The implementer reports the measured byte count and its difference from
+  4,364,767. The record is not re-baselined in this slice.
+- `lint`, `types` and `packages` cover `volume-worker.js` and
+  `volume-worker.test.ts`, run in the worktree as `npm run lint`,
+  `npx tsc --build --force` and `npm run test`.
+- `gpu`, on a GPU host:
+  `cargo test -p ocelli-wasm --no-default-features --features volume-worker --lib -- --ignored --test-threads=1`
+  (`bin/ocelli.sh:693-703`), because it runs the volume module's ignored
+  GPU rows over the file this slice edits. With no GPU host the handoff
+  records the row unavailable.
 
-**Slice E1, the page, stack side.** Depends on C. The toggle, its tooltip,
-`cursorState`, the request builder and target set, `.cursor-layer`, the
-stack drawing through `imageToClient`, the stack scroll, the commit rule
-for stack targets, `page-cursor.test.ts` for the pure helpers, and
-`cursor.mjs` with AC12, AC13, AC14's stack rows, wired into the
-`viewer-browser` arm after `mpr.mjs` (`bin/ocelli.sh:395`) and named in the
-arm's description (`bin/ocelli.sh:70`). `cursor.mjs` has no `--browser`
-variant, as `link.mjs` and `mpr.mjs` have none (`bin/ocelli.sh:367`,
-`:395`). Checks, mirroring the gate arm:
+**Slice E1, the page, stack side.** Depends on C. New symbols:
+`toggle-cursor` and its listener, its `SENTENCE` entry (the tooltip table,
+`page.html:1337`, entry beside `:1385`), `cursorState`, `scheduleCursor`,
+`sendCursor`, `cursorTargets`, the `/cursor` body builder, `cursorReply`,
+`drawCursor`, `clearCursor`, the `.cursor-layer` element and its CSS,
+`page-cursor.test.ts`, and `cursor.mjs` with AC12, AC13 and AC14's stack
+rows, wired into the `viewer-browser` arm after `mpr.mjs`
+(`bin/ocelli.sh:395`) and named in the arm's description
+(`bin/ocelli.sh:70`). Existing page code it edits:
 
-- The arm's build chain in order: `bin/ocelli.sh wasm`, `wasm-decode`,
-  `wasm-volume`, `npm run build --workspace @ocelli/core`, and the three
-  trap builds (`bin/ocelli.sh:337-362`), then `node .../cursor.mjs`,
-  `node .../link.mjs` and `node .../mpr.mjs`.
-- `npm run test` and `npx tsc --build --force` in the worktree.
-- The duplicate top-level declaration scan over `page.html` after the edit.
+- `onPointerMove` (`page.html:9854`), the cursor's entry beside the
+  `pointReadout` call (`:9873`), before the gesture branches return. This
+  function is shared with F-283, whose drag and lens dispatch enter it
+  (`F-283-design.md:688-694`) and whose `lens-move` branch is already in it
+  on this tree (`page.html:9968-9971`). E1 edits on top of F-283's change
+  as it stands on `sprint/s49` at E1's start, with the merge point
+  re-measured then.
+- The toolbar markup (`page.html:962-964`), the cell template
+  (`page.html:994-1020`, the new layer after `.mpr-wrap` at `:1020`), the
+  CSS block beside `.mpr-wrap` (`page.html:465-469`), and
+  `paintOverlays` (`page.html:8444`), where a stack target's deferred
+  cursor is drawn once its new image has painted.
 
-**Slice E2, the page, MPR side.** Depends on D and E1. The worker phase in
-`volumeFlush`, the MPR source, MPR targets, `volumePlaneClient`, the
-acquired lookup, the deferred draw on the facts reply, the follow refusal
-sentences, and `cursor.mjs` AC14's MPR rows, AC15, AC16, AC17 and AC21.
-Checks: as E1, plus `node .../mpr.mjs` and `link.mjs` for AC17 and AC19, and
-the full arm once before review.
+`cursor.mjs` has no `--browser` variant, as `link.mjs` and `mpr.mjs` have
+none (`bin/ocelli.sh:367`, `:395`). Checks:
+
+- Gate arms: `viewer-browser` (its build chain is `bin/ocelli.sh:337-364`,
+  the three trap builds included), `lint`, `types`, `packages`, `prose` for
+  any tracked prose the slice touches. `ci` is not touched, because
+  `viewer-browser` is outside the floor (`bin/ocelli.sh:800-802`).
+- Focused: `node .../cursor.mjs`, `link.mjs` and `mpr.mjs` after the build
+  chain, `npm run test` and `npx tsc --build --force` in the worktree, and
+  the duplicate top-level declaration scan over `page.html` after the edit.
+
+**Slice E2, the page, MPR side.** Depends on D and E1. New symbols:
+`volumePlaneClient`, the acquired lookup `volumeInstanceOfStaged`,
+`volumeQueueCursor`, `volumeCursorReply`, the follow refusal sentences, and
+`cursor.mjs` AC14's MPR rows, AC15, AC16, AC17 and AC21. Existing page code
+it edits, every one an F-203 function that F-253 and F-254 depend on and
+are likely to edit:
+
+- `volumeFlush` (`page.html:15510`), the cursor message after the cells'
+  loop and before the `status` drain.
+- `volumeSendPlane` (`page.html:15944`), whose closure records the mode
+  and index its message carried.
+- `volumePlaneReply` (`page.html:15963`), which stores `vp.mprShownStamp`
+  and releases a deferred MPR cursor whose move landed.
+- `volumeSetMode` (`page.html:15540`), which clears the cell's layer on
+  entering or leaving an MPR mode.
+- `volumeTrap` (`page.html:16145`), which ends an exchange in flight and
+  clears `busy`.
+- `blankViewport` (`page.html:2061`), whose MPR fields (`:2150-2156`) gain
+  `mprShownStamp`.
+
+Checks: as E1's gate arms, plus `node .../mpr.mjs` and `link.mjs` for AC17
+and AC19, and the full `viewer-browser` arm once before review.
 
 **Slice F, documents and the bench subject.** Depends on E2. `more.html:160`,
 the `use.html:854` paragraph, the README toolbar list (`README.md:429-476`),
 and `viewer.cursor_sync` in `tools/bench/subjects.json` with a runner in the
-pattern of `tools/bench/src/viewer_mpr_work.mjs`. Checks:
-`python3 scripts/prose_check.py`, `python3 scripts/bench_check.py`, the
-runner's own self-test, and `npm run test`.
+pattern of `tools/bench/src/viewer_mpr_work.mjs`. Checks: gate arms
+`prose` (README), `bench`, `lint` (the runner), `types` and `packages`, and
+the runner's own self-test.
 
 Order: A, then B and D in parallel, then C after B, E1 after C, E2 after D
 and E1, F last.
 
-Estimate, 4w, with the reasoning. The earlier 3w covered a larger scope on a
-provider that did not exist. The scope is now smaller by rotation and oblique
-follow, and larger by what the delivered route requires: geometry on two
-sides of a boundary instead of one, two exports with a size record, a worker
-message, and a two-phase page exchange. By slice, as lead judgement and not
-a measurement: A and B are small pure-geometry slices with fixtures written
-first, about two to three days each. C is a route in an established pattern,
-about three days. D is the riskiest Rust slice because it touches the
-module F-203 needed many review passes on, about four days. E1 and E2 are
-page work in a 16,227-line file shared with F-283, F-253 and F-254, which is
-where F-203's review loop spent most of its passes (slice D's lead rulings after
-eleven review passes, `F-203-design.md:1954-2107`, before pass 12 came
-back clean), about four to five days each. F is about two
-days. That sums to about 22 working days, so 4w, with E2 the most likely to
-run over.
+Estimate, 4w calendar, with the reasoning. The earlier 3w covered a larger
+scope on a provider that did not exist. The scope is now smaller by
+rotation and oblique follow, and larger by what the delivered route
+requires: geometry on two sides of a boundary instead of one, two exports
+with a size record, a worker message, and a two-phase page exchange. By
+slice, as lead judgement and not a measurement: A and B are small
+pure-geometry slices with fixtures written first, two to three days each.
+C is a route in an established pattern, about three days. D is the riskiest
+Rust slice because it touches the module F-203 needed many review passes
+on, about four days. E1 and E2 are page work in a 16,227-line file shared
+with F-283, F-253 and F-254, which is where F-203's review loop spent most
+of its passes (slice D's lead rulings after eleven review passes,
+`F-203-design.md:1954-2107`, before pass 12 came back clean), four to five
+days each. F is about two days.
+
+- Effort: the ranges sum to 21 to 25 working days, about 23 at the
+  midpoints, which is about 4.6 weeks of one implementer's effort.
+- Critical path: with D in parallel to B and C, the path is A, B, C, E1, E2,
+  F, about 2.5, 2.5, 3, 4.5, 4.5 and 2 days at the midpoints, about 19
+  days. D's four days sit beside B and C's five and a half, so D is not on
+  the path. 19 days is under four weeks, so 4w calendar holds on the
+  critical path, with E2 the slice most likely to run over and push it.
 
 Rejected alternatives:
 
@@ -984,10 +1132,10 @@ Rejected alternatives:
 Declared dependencies (`docs/sprints/BACKLOG.md:442`): F-203, F-209, F-088.
 F-209 is done (`BACKLOG.md:358`), F-088 is done (`BACKLOG.md:279`). F-203 is
 `in-progress` at `BACKLOG.md:432` on this tree although its integration has
-landed (`40cc0b87`). `/start-feature` requires a same-sprint dependency to be
-done, so whether F-252's implementation may begin before F-203's
-`/complete-feature` is the coordinator's call, and nothing in this plan
-assumes it. F-293 depends on this story (`BACKLOG.md:462`).
+landed (`40cc0b87`). By the Start ruling of 2026-11-29, F-203 is
+code-complete under the operator's code-complete gating, because only its
+measurement rows remain, and F-252's slices start in the order of "Approach
+as slices". F-293 depends on this story (`BACKLOG.md:462`).
 
 Source-level dependencies: F-088's `crosshair.ts`, the page's `@ocelli/core`
 import (`page.html:7`, `loadLibrary`), the plane tokens `/file` reports
@@ -1008,7 +1156,11 @@ and wrote the folder viewer's `link.rs` (`d87c99b4`). F-253, F-254 and F-246
 name `page.html` and `serve.rs`. None of those plans names `volume.rs` or
 `volume-worker.js` yet, but F-253 and F-254 depend on F-203 and will put
 their passes on the same module, so the volume module files and its size
-record are shared and their order is the coordinator's. No ledger, shader or
+record are shared and their order is the coordinator's. The existing page
+functions each page slice edits are listed in that slice, with
+`onPointerMove` marked as shared with F-283 and the `volume*` functions as
+shared with F-253 and F-254, so the coordinator can order E1 and E2 against
+them. No ledger, shader or
 GPU resource is written. No exclusive browser or GPU slot is needed beyond
 the `viewer-browser` arm's own.
 
@@ -1044,12 +1196,12 @@ configurations, a 1 by 2 stack pair and the 3 by 1 MPR preset. A sample is
 invalid when any target's answer is dropped as stale or refused, or the tier
 differs from the run's first sample, as `viewer.mpr_plane_step` states
 (`subjects.json:275`). A headless run resolves tier C and fills only that
-row. The figure is a median over fresh pages. No threshold is set, because no
+row (`subjects.json:281`). The figure is a median over fresh pages. No threshold is set, because no
 incumbent figure exists. `viewer.scroll_rate` (`subjects.json:188`) and
 `viewer.mpr_plane_step` are re-measured in the same idle-host batch at sprint
 end, and a regression is reported with its figure, never passed on a busy
 machine. The per-request body size, which re-sends each stack target's plane
-list, is part of what this subject measures (Open question 3).
+list, is part of what this subject measures (OQ3).
 
 ## Boundary and tier
 
@@ -1079,7 +1231,7 @@ list, is part of what this subject measures (Open question 3).
   cell by the commit rule.
 - Tier C (CPU): full, with the same reasoning. A step inherits F-203's tier C
   row through `present_cpu_plane` (`F-203-design.md:1415-1418`). A headless
-  run resolves tier C (`subjects.json:275`), so the browser rows observe tier
+  run resolves tier C (`subjects.json:281`), so the browser rows observe tier
   C and claim no other tier.
 
 ## Tests
@@ -1088,7 +1240,7 @@ list, is part of what this subject measures (Open question 3).
 |----------|----------------|-------|
 | fixture | AC7, `locate` and its property rows, PS3.3 C.7.6.2.1.1 | `crates/ocelli-volume/tests/cursor.rs` |
 | fixture | AC8, the dead zone, the rounding rule, the edge, each at its boundary, PS3.3 C.7.6.2.1.1 | same |
-| unit | `nearest_index` on the four direct values of AC8 | `crates/ocelli-volume/src/sync.rs` tests |
+| unit | `nearest_index` on the direct values of AC8, and `page_from_index`, `index_from_page` and `page_inside` at the edges | `crates/ocelli-volume/src/sync.rs` tests |
 | fixture | AC1, the stack projection against both swaps, PS3.3 C.7.6.2.1.1 and 10.7.1.3 | `crates/ocelli-viewport/tests/cursor.rs` |
 | fixture | AC2, AC3, the nearest slice, the tie and the method difference, PS3.3 C.7.6.2 Table C.7-10 | same |
 | fixture | AC4, the threshold at 4.75, 5.0 and 6 mm | same |
@@ -1140,35 +1292,25 @@ contract comment (`volume-worker.js:16-120`) gains the `cursor` kind.
 `examples/folder-viewer/src/more.html:160`: the F-252 row moves from Partial
 to the actual state, naming the toggle, its default, local stack and named
 MPR availability, the refusals, the oblique gap against cornerstone with
-F-293, and the remote cut. `examples/folder-viewer/src/use.html:854`: the
+F-293, the full-span lines in place of cornerstone3D 5.8.2's four-arm
+cursor, a style difference (OQ2), and the remote cut, a remote cell being
+neither a cursor source nor a target by name (OQ1).
+`examples/folder-viewer/src/use.html:854`: the
 linked-viewport paragraph gains the cursor's rules, the refusal names and
 the two follow sentences. `README.md:429-476`: the toolbar list gains Linked
 cursor beside Reference lines, with no key.
 
 ## Open questions
 
-1. **Remote route.** Settled by default, no decision needed unless the lead
-   overrides it: a remote-owned cell is neither a cursor source nor a
-   target, as `/link` skips it (`page.html:14638`, `:14689`), and a DICOMweb
-   series cannot enter MPR until F-203's phase 2 (`volumeEntryRefusal`,
-   `page.html:15384-15388`). The More row and `use.html` name the cut. When
-   F-203's phase 2 lands, remote MPR cells join through the same worker
-   message without a wire change, as a follow-up row. Affects AC18 and AC20.
-2. **The target glyph.** cornerstone draws a small four-arm glyph on every
-   element (`ReferenceCursors.js:186-191`). This plan draws F-088's
-   full-span `crosshairLines` and `referenceCursor` on targets, the declared
-   F-088 dependency, and nothing new on the source. Recommendation: keep
-   F-088's lines, stated as a style difference, because the geometry is the
-   same and F-088 is the library's crosshair. Decision owner: lead. Affects
-   AC13, AC15 and AC20. Deferral keeps the recommendation.
-3. **Body size per pointer frame.** `/cursor` re-sends each stack target's
-   whole plane list per exchange, as `/link` does per change, so a long
-   series makes a large body per frame, throttled by the one-in-flight
-   rule. Recommendation: keep the stateless body, which reuses `/link`'s
-   proven parsing, and let `viewer.cursor_sync` measure it. If the measured
-   span is dominated by the body, a follow-up adds a cached list, which
-   changes the wire and is its own row. Decision owner: lead. Affects AC23.
-   Deferral keeps the recommendation.
+None open. The redraft's three questions are resolved by OQ1 to OQ3 of
+2026-11-29 and carried into the body: the remote cut into item 9 of "What
+the specification does not cover", AC18 and AC20, the glyph into the
+differences list, AC20 and the documents section, and the stateless body
+into item 10 and "Verification and evidence reuse". The Start ruling is
+carried into "Dependencies, write ownership and resources". The S2 edge
+rule, the S3 single home of the page-pixel rule and the S4 export count of
+the redesign review pass 1 rulings are carried into Scope items 1 and 4 and
+"What the specification does not cover" item 1.
 
 ## Lead rulings on the open questions, 2026-11-23
 
