@@ -755,7 +755,7 @@ _S46 to S53, 8 stories, 52 engineer-weeks._
 
 One viewer exposes every developed user-facing library feature through real workflows, with explicit tier limits and measured or source-qualified cornerstone3D parity. S47 to S50 are the next four implementation waves, not a measured calendar forecast.
 
-_S47 to S50, 28 stories, 113 engineer-weeks._
+_S47 to S50, 28 stories, 116 engineer-weeks._
 
 #### Sprint S47
 
@@ -800,8 +800,8 @@ _S47 to S50, 28 stories, 113 engineer-weeks._
 |------|----------|-------|-------|-----|
 | F-203 | E38.13 | Orthographic and oblique MPR in the single showcase viewer | All | 6w |
 | F-251 | E38.46 | Labelmap, contour and surface segmentation displays in the showcase | All | 5w |
-| F-252 | E38.47 | Patient-space linked cursor in the showcase | All | 3w |
-| F-253 | E38.48 | MIP, MinIP and average slab controls in the showcase | All | 4w |
+| F-252 | E38.47 | Patient-space linked cursor in the showcase | All | 4w |
+| F-253 | E38.48 | MIP, MinIP and average slab controls in the showcase | All | 6w |
 | F-254 | E38.49 | Patient-space multi-volume fusion in the showcase | All | 5w |
 | F-261 | E38.56 | Fractional between-slice stack sampling in the showcase | All | 3w |
 | F-264 | E38.59 | Segmentation editing and DICOM interchange in the showcase | All | 5w |

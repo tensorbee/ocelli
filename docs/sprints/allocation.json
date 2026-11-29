@@ -5538,7 +5538,7 @@
       ],
       "story": "Patient-space linked cursor in the showcase",
       "sprint": "S49",
-      "weeks": 3,
+      "weeks": 4,
       "layer": "All",
       "milestone": "M21",
       "depends_fids": [
@@ -5560,7 +5560,7 @@
       ],
       "story": "MIP, MinIP and average slab controls in the showcase",
       "sprint": "S49",
-      "weeks": 4,
+      "weeks": 6,
       "layer": "All",
       "milestone": "M21",
       "depends_fids": [
