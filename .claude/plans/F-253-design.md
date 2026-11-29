@@ -1019,3 +1019,10 @@ The review (.claude/reviews/F-253-design-pass-S49-current.md) found the plan wri
 ## Lead approval, 2026-11-29
 
 Redesign review passes 1 to 3 against the delivered volume worker route. Pass 3 found one defect, `GraphError` deriving `Copy` while `SurfaceError` does not, and the coordinator applied its amendment, the unit variant `GraphError::SurfaceNotAttached`, with both citations re-read. Every other finding is closed. The plan is approved at 6w and implementation starts with slice 1, then slices in the plan's order.
+
+## Lead rulings after slice 1 review pass 1, 2026-11-29
+
+- **S1.** AC6 drives each named plane at the thickness `slab_thickness_for(frame, reach)` gives for that plane's own reach, and asserts the count, so the sagittal exact branch is exercised and its removal goes red.
+- **S2.** AC8 gains a hand-computed row with a non-zero volume origin, so dropping `- volume_origin` in `oblique_slab_frame` goes red.
+- **S3.** A row with a non-unit direction cosine exercises the exact branch's `* length` factor, hand-computed from PS3.3 C.7.6.2.
+- **N1.** AC13 pins the literal `4.800000000000001`. **N2.** `named_origin_index` refuses a zero extent by name before `width - 1`, with a row. **N3.** Slice 6's LLD update names the one ULP move of `step_mm` on existing `slab_plane` frames.
