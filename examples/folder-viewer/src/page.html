@@ -7974,6 +7974,9 @@ function schedulePrefetch(vp) {
   const drawnRows = drawnDisplay ? drawnDisplay[2] : Number(drawnImage && drawnImage.info.rows) || 0;
   const drawnLen = drawnColumns * drawnRows * ((drawnImage && drawnImage.info.colour) ? 3 : 1);
   const offsets = [vp.scrollDir, vp.scrollDir * 2, -vp.scrollDir];
+  // Review pass 10, D1. The running budget total for this schedule, seeded
+  // with the visible draw and grown by every neighbour admitted below.
+  let planned = drawnLen;
   for (const offset of offsets) {
     const index = vp.viewIndex + offset;
     if (index < 0 || index >= count) continue;
@@ -7993,7 +7996,17 @@ function schedulePrefetch(vp) {
     const columns = display ? display[1] : Number(image.info.columns) || 0;
     const rows = display ? display[2] : Number(image.info.rows) || 0;
     const greyLen = columns * rows * (image.info.colour ? 3 : 1);
-    if (drawnLen + greyLen > CACHE_BYTE_BUDGET) continue;
+    // Review pass 10, D1. The budget check is per schedule, not per
+    // neighbour. The total starts at the drawn grey and every neighbour
+    // already admitted in this schedule adds its own size, so no set of
+    // neighbours together with the drawn grey exceeds CACHE_BYTE_BUDGET.
+    // At an extent where the budget holds the drawn grey and one neighbour
+    // but not four, the old per-neighbour check passed all three, and the
+    // replies evicted the grey the reader is looking at. The offsets are
+    // ordered forward first, so the frame the reader scrolls to next is
+    // the one kept.
+    if (planned + greyLen > CACHE_BYTE_BUDGET) continue;
+    planned += greyLen;
     const transport = { file: null };
     // Review pass 8, D1. The job stays out of inflight, so a draw never
     // waits on a neighbour and the viewport's superseded guard never

@@ -463,17 +463,45 @@ describe("page lifecycle and subordinate consumers", () => {
     expect(first.aborted).toBe(true);
     expect((vp.prefetchAbort as AbortController).signal).not.toBe(first);
   });
-  it("a prefetch job stays out of inflight", async () => {
-    const f = fixture(), images = [{ ...f.image, frame: 0 }, f.image, { ...f.image, frame: 2 }, { ...f.image, frame: 3 }];
+  it("a budget that holds two greys but not four sends one neighbour", () => {
+    // Review pass 10, D1. Each display grey is 40 bytes, so the budget of
+    // 80 holds the drawn grey and one neighbour, and not the drawn grey
+    // and three. The schedule total starts at the drawn grey and every
+    // neighbour admitted adds its own size, so the second and third
+    // neighbours pass the old per-neighbour check and fail this one. The
+    // offsets are ordered forward first, so the single neighbour is the
+    // frame the reader scrolls to next.
+    const f = fixture(), grey = { columns: 8, rows: 5 };
+    const plain = { file: f.file, frame: 1, info: { colour: false, ...grey }, seriesKey: "s" };
+    const images = [{ ...plain, frame: 0 }, plain, { ...plain, frame: 2 }, { ...plain, frame: 3 }];
+    const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
+    const sent: number[] = [];
+    const request = vi.fn(async (image: { frame: number }) => {
+      sent.push(image.frame);
+      return new Promise(() => {});
+    });
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { seriesOf: () => ({ images }), seriesWindowWanted: () => false,
+      currentImage: () => plain, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true,
+      cacheKey: (image: { frame: number }) => String(image.frame), cache: new Map(), inflight: new Map(),
+      CACHE_BYTE_BUDGET: 80, requestGrey: request, rememberGrey: vi.fn() });
+    p.call("schedulePrefetch", vp);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(sent).toEqual([2]);
+  });
+  it("a prefetch job stays out of inflight", () => {
+    // Review pass 10, S1. The images are the non-video plain shape, so the
+    // exclusion is the one the old inflight.set guarded, and the request
+    // never settles, so no finally could delete a key the row would see.
+    const f = fixture(), plain = { file: f.file, frame: 1, info: { colour: false }, seriesKey: "s" };
+    const images = [{ ...plain, frame: 0 }, plain, { ...plain, frame: 2 }, { ...plain, frame: 3 }];
     const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
     const inflight = new Map();
-    const request = vi.fn(async () => ({}));
+    const request = vi.fn(async () => new Promise(() => {}));
     const p = page([...common, "schedulePrefetch", "greyBytes"], { seriesOf: () => ({ images }), seriesWindowWanted: () => false,
-      currentImage: () => f.image, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true,
+      currentImage: () => plain, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true,
       cacheKey: (image: { frame: number }) => String(image.frame), cache: new Map(), inflight,
       CACHE_BYTE_BUDGET: 64 * 1024 * 1024, requestGrey: request, rememberGrey: vi.fn() });
     p.call("schedulePrefetch", vp);
-    await Promise.resolve();
     expect(request).toHaveBeenCalledTimes(3);
     expect(inflight.size).toBe(0);
   });

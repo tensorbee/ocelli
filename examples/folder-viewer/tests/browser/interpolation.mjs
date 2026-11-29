@@ -1484,6 +1484,96 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     await waitSettled(page, 0);
     await page.locator("#invert").click();
     await waitSettled(page, 0);
+    // D1, review pass 10. The pass 9 extent keeps every neighbour out of
+    // the budget, so it cannot see the band where the old per-neighbour
+    // check passed all three. The zoom-out lands near 4800 square, where
+    // one display grey is about 23 MB: the budget of 64 MiB holds the
+    // drawn grey and one neighbour, and not the drawn grey and three, so
+    // the schedule admits one neighbour, and after an invert then a scroll
+    // the grey the reader is looking at is still cached.
+    const pass10Before = await page.evaluate(() => viewports[0].scale);
+    const pass10ZoomMark = previews.headers.length;
+    const pass10Zoom = await page.evaluate(() => {
+      const vp = viewports[0];
+      const rect = vp.dom.canvas.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      zoomAt(vp, x, y, 4800 / (32 * vp.scale));
+      return { scale: vp.scale };
+    });
+    const pass10Want = Math.round(32 * pass10Zoom.scale);
+    await waitBacking(page, 0, [pass10Want, pass10Want]);
+    await waitGateIdle(page);
+    const pass10Budget = await page.evaluate(() => CACHE_BYTE_BUDGET);
+    assert.ok(Math.abs(pass10Want - 4800) <= 40,
+      "the pass 10 row zooms to an extent near 4800 square");
+    assert.ok(pass10Want * pass10Want * 2 <= pass10Budget && pass10Want * pass10Want * 4 > pass10Budget,
+      "the pass 10 extent's budget holds two display greys and not four");
+    const pass10ZoomDraws = previews.headers.slice(pass10ZoomMark)
+      .filter((request) => request.mode === "1");
+    assert.equal(pass10ZoomDraws.length, 2,
+      "the zoom to the mid extent asks for the drawn grey and the one neighbour the budget holds, not three (review pass 10, D1)");
+    const pass10InvertMark = previews.headers.length;
+    await page.locator("#invert").click();
+    let pass10InvertPaint = null;
+    for (let waited = 0; waited < 200; waited += 1) {
+      pass10InvertPaint = await page.evaluate(() => ({
+        key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+        busy: viewports[0].mainBusy || viewports[0].liveBusy,
+      }));
+      if (pass10InvertPaint.key && !pass10InvertPaint.busy) break;
+      await page.waitForTimeout(100);
+    }
+    await waitGateIdle(page);
+    assert.ok(pass10InvertPaint.key && !pass10InvertPaint.busy,
+      "the invert at the mid extent paints inside the suite's display-wait margin");
+    const pass10InvertDraws = previews.headers.slice(pass10InvertMark)
+      .filter((request) => request.mode === "1");
+    assert.equal(pass10InvertDraws.length, 2,
+      "the invert at the mid extent asks for its own inverted grey and the one neighbour the budget holds, not three");
+    const pass10ScrollIndex = await page.evaluate(() => viewports[0].viewIndex);
+    const pass10ScrollMark = previews.headers.length;
+    await page.keyboard.press("ArrowDown");
+    let pass10ScrollPaint = null;
+    for (let waited = 0; waited < 200; waited += 1) {
+      pass10ScrollPaint = await page.evaluate(() => ({
+        key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+        busy: viewports[0].mainBusy || viewports[0].liveBusy,
+        index: viewports[0].viewIndex,
+      }));
+      if (pass10ScrollPaint.key && !pass10ScrollPaint.busy
+        && pass10ScrollPaint.index === pass10ScrollIndex + 1) break;
+      await page.waitForTimeout(100);
+    }
+    await waitGateIdle(page);
+    assert.ok(pass10ScrollPaint.key && !pass10ScrollPaint.busy,
+      "the scroll at the mid extent paints inside the suite's display-wait margin");
+    const pass10ScrollDraws = previews.headers.slice(pass10ScrollMark)
+      .filter((request) => request.mode === "1");
+    assert.equal(pass10ScrollDraws.length, 1,
+      "the scroll at the mid extent sends the one neighbour the budget holds: its own grey is already cached from the invert's neighbour, and the two further neighbours would push the drawn grey out of the cache");
+    assert.equal(pass10ScrollPaint.index, pass10ScrollIndex + 1,
+      "the mid extent's scroll lands on the image after the drawn one");
+    assert.ok(await page.evaluate(() => cache.has(viewports[0].paintedKey)),
+      "the drawn grey is still cached after the invert and the scroll at the mid extent: no neighbour reply evicted the image the reader is looking at (review pass 10, D1)");
+    // The refusal rows below need the pass 9 extent and the first image
+    // uninverted, so the row scrolls back, un-inverts and zooms back.
+    await page.keyboard.press("ArrowUp");
+    await waitSettled(page, 0);
+    await waitGateIdle(page);
+    await page.locator("#invert").click();
+    await waitSettled(page, 0);
+    await waitGateIdle(page);
+    await page.evaluate((scale) => {
+      const vp = viewports[0];
+      const rect = vp.dom.canvas.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      zoomAt(vp, x, y, scale / vp.scale);
+    }, pass10Before);
+    await waitBacking(page, 0, [Math.round(32 * pass10Before), Math.round(32 * pass10Before)]);
+    await waitGateIdle(page);
+    await waitSettled(page, 0);
     await page.evaluate(() => setActive(0));
     const pass4Session = await page.context().newCDPSession(page);
     const pass4Mark = previews.headers.length;
