@@ -1418,3 +1418,11 @@ Redesign review passes 1 and 2 against the delivered volume worker route. Pass 2
 - **S2.** Rows drive each of `follow`'s two `Unavailable` refusals and assert `Unavailable`, so mapping either to `Edge` goes red. The review names the rows.
 - **Plan correction for slice C.** `page_inside` is new in `sync.rs`, not moved from `value.rs`, which has no such function. Slice C moves `value.rs`'s half-pixel rule onto the shared functions and removes the copy at `value.rs:49`.
 - **Nitpicks.** The test header names V's fixture and attributes truthfully, the redundant `assert_ne` rows go, the comment's sign matches its assertion, the unreachable `u8::try_from` reports its own error or is removed, and the unit rows that the plan's Tests table places in `sync.rs` move there.
+
+## Lead rulings after slice B review pass 1, 2026-11-29
+
+- **D1.** `ocelli_viewport::link` re-exports every item Scope item 1 names for it, `DISPLAY_THRESHOLD_MM`, `DEAD_ZONE_MM`, `PAGE_PIXEL_CENTRE`, `page_from_index`, `index_from_page` and `page_inside` beside `PlaneLocation` and `within_display_threshold`, so slice C reaches every rule through the crate the folder viewer already depends on. tests/cursor.rs imports them through `ocelli_viewport::link`. The slice B extract omitted Scope item 1, the coordinator's error.
+- **D2.** The crate fixture's source S is Columns 4, Rows 3, as the plan states, and S0 matches it, so slice C's route fixture and the crate fixture are one source.
+- **S1.** Rows T5 and S1 from the review zero the column spacing, red with `|| column_mm <= 0.0` removed.
+- **S2.** A row from page (4.0, 1.5) asserts the signed distance -1, red with `.abs()` added.
+- **Nitpicks** as the review states, the cornerstone walk agreement pinned by a row rather than only a comment.
