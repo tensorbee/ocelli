@@ -651,6 +651,292 @@ fn within_two_ulp(got: f32, expected: f32) -> bool {
     got.to_bits().abs_diff(expected.to_bits()) <= 2
 }
 
+/// A wide private target, one row tall, for the fitted-camera readbacks.
+fn row_target(device: &wgpu::Device, width: u32) -> (wgpu::TextureView, wgpu::Texture) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("slab row target"),
+        size: wgpu::Extent3d {
+            width,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (view, texture)
+}
+
+/// A chain with the LINEAR window of PS3.3 C.11.2.1.2, not LINEAR_EXACT.
+fn linear_chain(slope: f32, intercept: f32, center: f32, width: f32) -> LutChain {
+    let modality = ModalityTransform::new(None, Some(slope), Some(intercept));
+    let voi = VoiTransform::new(
+        None,
+        &[center],
+        &[width],
+        0,
+        VoiFunction::Linear,
+        0.0,
+        255.0,
+    );
+    assert!(modality.is_ok() && voi.is_ok());
+    let (Ok(modality), Ok(voi)) = (modality, voi) else {
+        unreachable!("asserted immediately above")
+    };
+    let built = LutChain::new(
+        modality,
+        voi,
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+    );
+    assert!(built.is_ok());
+    match built {
+        Ok(chain) => chain,
+        Err(_) => unreachable!("asserted immediately above"),
+    }
+}
+
+/// The fitted camera for a 2 by 1 texel slab row in a 4 by 1 css cell.
+///
+/// The fit rule is the plane's own: the row draws at its own spacing,
+/// letterboxed into the cell. The row is 2 texels at 1 mm, so its bounds are
+/// 2 by 1 mm. The cell is 4 by 1 css px, so the fit scale is min(4 / 2, 1 / 1)
+/// = 1 css px per mm and the drawn row spans css x 1 to 3, centred on the
+/// cell centre 2.0. Inverting canvas = translate + scale * spacing * (image -
+/// centre) with translate (2.0, 0.5) gives image_x = css_x - 1 and image_y =
+/// css_y, so the column-major matrix is the identity with x translation -1.
+/// At dpr 1 the device fragment x centres 0.5, 1.5, 2.5 and 3.5 map to image
+/// x -0.5, 0.5, 1.5 and 2.5: pixel 0 is rejected negative, pixels 1 and 2
+/// select texels 0 and 1, and pixel 3 is outside the 2 texel row. Without the
+/// camera multiply the fragment coordinate is used unchanged, and pixels 0
+/// and 2 swap between drawn and discarded, which is the red this fixture
+/// holds.
+fn fitted_camera() -> [f32; 16] {
+    let mut camera = [0.0_f32; 16];
+    camera[0] = 1.0;
+    camera[5] = 1.0;
+    camera[10] = 1.0;
+    camera[12] = -1.0;
+    camera[15] = 1.0;
+    camera
+}
+
+/// **AC3, the positive slope reduction through the fitted camera.**
+///
+/// The stored column is 0, 30 and 300 with slope 1 and intercept 0, so the
+/// staged modality values are the stored values. The window is LINEAR centre
+/// 150 width 400, output 0 to 255, which PS3.3 C.11.2.1.2.1 computes with
+/// c' = c - 0.5 = 149.5 and w' = w - 1 = 399 as
+/// ((x - 149.5) / 399 + 0.5) * 255. Composite takes the centre sample 30 and
+/// draws 51.1278. MIP takes the column maximum 300 and draws 223.6842. MinIP
+/// takes the column minimum 0 and draws 31.9549. The average of 0, 30 and
+/// 300 is 110 and draws 102.2556. Normalized over 255 the expected reds are
+/// 0.2005013, 0.8771930, 0.1253133 and 0.4010025, asserted within 0.0001,
+/// the file's existing tolerance for this shape, because the f32 window then
+/// the divide by 255 moves a colour by far less than that.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn the_fitted_camera_carries_the_positive_slope_reduction() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let chain = linear_chain(1.0, 0.0, 150.0, 400.0);
+    let (view, texture) = row_target(context.device(), 4);
+    let slab = match graph.register(
+        &context,
+        view,
+        dummy_source(context.device(), context.queue()),
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Composite,
+            voi: params(&chain),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    // Both texel columns hold AC3's stored column, so the drawn pixels read
+    // the same reduction whichever texel the fit selects.
+    let image = SlabImage {
+        width: 2,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 3,
+        samples: vec![
+            PlaneSample::Present(0.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(300.0),
+            PlaneSample::Present(0.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(300.0),
+        ],
+    };
+    assert!(graph.set_view(&context, slab, fitted_camera(), 1.0).is_ok());
+    let expected = [
+        (BlendMode::Composite, 0.200_501_25_f32),
+        (BlendMode::Mip, 0.877_193_f32),
+        (BlendMode::MinIp, 0.125_313_28_f32),
+        (BlendMode::Average, 0.401_002_5_f32),
+    ];
+    for (blend, wanted) in expected {
+        assert!(
+            graph
+                .show_slab(&context, &adapter, slab, &image, blend)
+                .is_ok()
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
+        let row = read_row(&context, &texture, 4);
+        // Pixel 0 maps to image x -0.5 and pixel 3 to image x 2.5, both
+        // outside the row, so both keep the untouched target's zero.
+        for discarded in [0, 3] {
+            let pixel = row_pixel(&row, discarded);
+            assert_eq!(
+                pixel[0].to_bits(),
+                0,
+                "pixel {discarded} drew under {blend:?}"
+            );
+            assert_eq!(pixel[1].to_bits(), 0);
+            assert_eq!(pixel[2].to_bits(), 0);
+        }
+        for drawn in [1, 2] {
+            let pixel = row_pixel(&row, drawn);
+            let gap = (pixel[0] - wanted).abs();
+            assert!(
+                gap < 1.0e-4,
+                "{blend:?} red {got} is not within 0.0001 of {wanted}",
+                got = pixel[0]
+            );
+            assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+        }
+    }
+}
+
+/// **AC4, the negative slope swap through the fitted camera.**
+///
+/// The stored column is 0, 30 and 300 of raw samples. The pass's rescale is
+/// slope -1 and intercept 1000, so the graph's CPU stage 1 stages the
+/// modality column 1000, 970 and 700 (PS3.3 C.11.1, m * SV + b applied as
+/// multiply then add). The window is LINEAR centre 860 width 400, which
+/// PS3.3 C.11.2.1.2.1 computes with c' = 859.5 and w' = 399 as
+/// ((x - 859.5) / 399 + 0.5) * 255. Composite takes the centre modality
+/// sample 970 and draws 198.1203. MIP takes the staged maximum 1000 and
+/// draws 217.2932. MinIP takes the staged minimum 700 and draws 25.5639. The
+/// staged average 890 draws 146.9925. A reduce-then-rescale implementation
+/// would reduce the raw column first, select 300 for MIP, rescale it to 700
+/// and draw 25.5639, which the MIP row rejects explicitly below. Normalized
+/// over 255 the expected reds are 0.7769424, 0.8521303, 0.1002506 and
+/// 0.5764411, asserted within the file's 0.0001 tolerance.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn the_fitted_camera_carries_the_negative_slope_swap() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let chain = linear_chain(-1.0, 1000.0, 860.0, 400.0);
+    let (view, texture) = row_target(context.device(), 4);
+    let slab = match graph.register(
+        &context,
+        view,
+        dummy_source(context.device(), context.queue()),
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Composite,
+            voi: params(&chain),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = SlabImage {
+        width: 2,
+        height: 1,
+        step_mm: 2.5,
+        index_step: [0.0, 0.0, 1.0],
+        sample_count: 3,
+        samples: vec![
+            PlaneSample::Present(0.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(300.0),
+            PlaneSample::Present(0.0),
+            PlaneSample::Present(30.0),
+            PlaneSample::Present(300.0),
+        ],
+    };
+    assert!(graph.set_view(&context, slab, fitted_camera(), 1.0).is_ok());
+    let expected = [
+        (BlendMode::Composite, 0.776_942_4_f32),
+        (BlendMode::Mip, 0.852_130_33_f32),
+        (BlendMode::MinIp, 0.100_250_63_f32),
+        (BlendMode::Average, 0.576_441_1_f32),
+    ];
+    for (blend, wanted) in expected {
+        assert!(
+            graph
+                .show_slab(&context, &adapter, slab, &image, blend)
+                .is_ok()
+        );
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
+        let row = read_row(&context, &texture, 4);
+        for discarded in [0, 3] {
+            let pixel = row_pixel(&row, discarded);
+            assert_eq!(
+                pixel[0].to_bits(),
+                0,
+                "pixel {discarded} drew under {blend:?}"
+            );
+            assert_eq!(pixel[1].to_bits(), 0);
+            assert_eq!(pixel[2].to_bits(), 0);
+        }
+        for drawn in [1, 2] {
+            let pixel = row_pixel(&row, drawn);
+            let gap = (pixel[0] - wanted).abs();
+            assert!(
+                gap < 1.0e-4,
+                "{blend:?} red {got} is not within 0.0001 of {wanted}",
+                got = pixel[0]
+            );
+            assert_eq!(pixel[3].to_bits(), 1.0_f32.to_bits());
+            // The reduce-then-rescale MIP draws 25.5639, more than 0.75 away
+            // from the staged MIP's 217.2932 over 255.
+            if matches!(blend, BlendMode::Mip) {
+                let wrong = 0.100_250_63_f32;
+                assert!(
+                    (pixel[0] - wrong).abs() > 1.0e-2,
+                    "MIP red {got} matches a reduce-then-rescale draw",
+                    got = pixel[0]
+                );
+            }
+        }
+    }
+}
+
 fn single_target(device: &wgpu::Device) -> (wgpu::TextureView, wgpu::Texture) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("slab private target"),

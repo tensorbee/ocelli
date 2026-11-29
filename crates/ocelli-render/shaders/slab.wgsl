@@ -7,7 +7,12 @@
 // and MinIP select the same texel they would on raw samples while for a
 // negative slope they swap. `lut_chain` runs once after that reduction, and
 // its stage 1 returns its input because the slab's route flag is 0.
-// An absent pixel is mask 0. Discard runs before any value load.
+// An absent pixel is mask 0. Discard runs before any value load. The
+// fragment position is mapped through the group 0 binding 4 camera, the
+// same `DeviceCamera` and device-to-image mapping the stack fragment uses,
+// before the texel bounds check, and the nearest texel is indexed with no
+// sampler. A mapped position outside the value texture discards, as an
+// out-of-range texel always has.
 
 override slab_blend : u32;
 
@@ -52,11 +57,12 @@ fn vs_main(@builtin(vertex_index) index : u32) -> @builtin(position) vec4<f32> {
 fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
     let value_dims = textureDimensions(values);
     let mask_dims = textureDimensions(mask);
-    if (at.x < 0.0 || at.y < 0.0) {
+    let mapped = device_to_image(at);
+    if (mapped.x < 0.0 || mapped.y < 0.0) {
         discard;
     }
-    let x = i32(at.x);
-    let y = i32(at.y);
+    let x = i32(mapped.x);
+    let y = i32(mapped.y);
     if (u32(x) >= value_dims.x || u32(y) >= value_dims.y || u32(x) >= mask_dims.x || u32(y) >= mask_dims.y) {
         discard;
     }

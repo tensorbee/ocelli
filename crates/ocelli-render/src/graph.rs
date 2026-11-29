@@ -660,6 +660,30 @@ pub enum UploadError {
     SampleOutsideTable,
 }
 
+/// The camera snippet both fragment modules include.
+///
+/// `DeviceCamera` is HLD section 17.4's column-major canvas-to-image matrix
+/// plus the scale lane, `x` the device pixel ratio and `y` the interpolation
+/// mode. `device_to_image` divides the device fragment by the ratio once and
+/// multiplies the css position by the matrix. `GRAPH_WGSL` and
+/// `slab_module()` both include this text, so the fit arithmetic exists once
+/// rather than once per pass. Group 0 binding 4 is the camera uniform. The
+/// graph's uniform layout binds 0 to 4, and the slab's binds 0, 1, 2 and 4.
+pub const CAMERA_WGSL: &str = r"
+struct DeviceCamera {
+    css: mat4x4<f32>,
+    scale: vec4<f32>,
+}
+@group(0) @binding(4) var<uniform> camera : DeviceCamera;
+
+fn device_to_image(at : vec4<f32>) -> vec4<f32> {
+    let scale = camera.scale.x;
+    let css_x = select(at.x, at.x / scale, scale > 0.0);
+    let css_y = select(at.y, at.y / scale, scale > 0.0);
+    return camera.css * vec4<f32>(css_x, css_y, 0.0, 1.0);
+}
+";
+
 /// The fragment entry appended to `VOI_WGSL` at module build.
 ///
 /// Group 0 binding 0 is section 18.4's and stays reserved by `voi.wgsl`.
@@ -692,11 +716,6 @@ struct ColourParams {
 };
 
 @group(0) @binding(3) var<uniform> colour : ColourParams;
-struct DeviceCamera {
-    css: mat4x4<f32>,
-    scale: vec4<f32>,
-}
-@group(0) @binding(4) var<uniform> camera : DeviceCamera;
 @group(1) @binding(0) var stored_tex : texture_2d<f32>;
 @group(1) @binding(1) var colour_lut : texture_2d<f32>;
 @group(1) @binding(2) var presence_tex : texture_2d<f32>;
@@ -792,10 +811,7 @@ fn vs_main(@builtin(vertex_index) index : u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) at : vec4<f32>) -> @location(0) vec4<f32> {
-    let scale = camera.scale.x;
-    let css_x = select(at.x, at.x / scale, scale > 0.0);
-    let css_y = select(at.y, at.y / scale, scale > 0.0);
-    let mapped = camera.css * vec4<f32>(css_x, css_y, 0.0, 1.0);
+    let mapped = device_to_image(at);
     let dims = textureDimensions(stored_tex);
     // A negative coordinate has to be rejected before `i32` truncation.
     // Truncation toward zero would otherwise select texel 0.
@@ -911,7 +927,7 @@ fn table_index(value : f32, last : u32) -> i32 {
 /// re-typed here. The entry point samples a float texture with `textureLoad`
 /// and has no compute entry and no storage buffer.
 pub fn tier_b_fragment_module() -> String {
-    format!("{VOI_WGSL}{TABLE_INDEX_WGSL}{GRAPH_WGSL}")
+    format!("{VOI_WGSL}{TABLE_INDEX_WGSL}{CAMERA_WGSL}{GRAPH_WGSL}")
 }
 
 /// The volume ray module. `VOI_WGSL` and `table_index` are included once, then the ray entry.
@@ -2027,7 +2043,16 @@ impl RenderGraph {
         let slab_uniform_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("ocelli slab uniform"),
-                entries: &[uniform_binding(0), uniform_binding(1), texture_binding(2)],
+                // Binding 4 is the slot's camera buffer, the same uniform the
+                // stack pass reads, so the slab fragment maps its position
+                // through the fitted view. There is no binding 3, because the
+                // slab module carries no colour table.
+                entries: &[
+                    uniform_binding(0),
+                    uniform_binding(1),
+                    texture_binding(2),
+                    uniform_binding(4),
+                ],
             });
         let slab_value = wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -2975,22 +3000,26 @@ impl RenderGraph {
     ///
     /// The CSS bytes stay HLD section 17.4's `camera` field, column-major.
     /// The fragment shader divides the device fragment by `dpr` once before
-    /// multiplying by that matrix. This does not write the VOI uniform, the
-    /// colour uniform, the stored texture or a brick, and it does not
-    /// increment [`RenderGraph::uploads`], [`RenderGraph::lut_uploads`] or
-    /// [`RenderGraph::brick_uploads`].
+    /// multiplying by that matrix. A slab viewport is admitted beside a
+    /// stack, because the slab fragment maps its position through the same
+    /// camera, and a slab always uploads the nearest lane, because the slab
+    /// fragment indexes texels nearest only. This does not write the VOI
+    /// uniform, the colour uniform, the stored texture or a brick, and it
+    /// does not increment [`RenderGraph::uploads`], [`RenderGraph::lut_uploads`]
+    /// or [`RenderGraph::brick_uploads`].
     ///
     /// Validation follows [`RenderGraph::set_voi`]: an unknown id, then a
-    /// pass with no stack uniform, then a viewport whose GPU objects have
-    /// not been recreated.
+    /// pass with no stack or slab uniform, then a viewport whose GPU objects
+    /// have not been recreated.
     ///
     /// # Errors
     ///
     /// [`GraphError::UnknownViewport`] for an id this graph never issued.
-    /// [`GraphError::PassHasNoUniform`] for a registered pass that is not a
-    /// stack. [`GraphError::ViewportNotRebound`] when a rebuild has not yet
-    /// recreated the slot. [`GraphError::DevicePixelRatio`] when `dpr` is not
-    /// finite, not strictly positive, or does not narrow to a positive `f32`.
+    /// [`GraphError::PassHasNoUniform`] for a registered pass that is neither
+    /// a stack nor a slab. [`GraphError::ViewportNotRebound`] when a rebuild
+    /// has not yet recreated the slot. [`GraphError::DevicePixelRatio`] when
+    /// `dpr` is not finite, not strictly positive, or does not narrow to a
+    /// positive `f32`.
     pub fn set_view(
         &mut self,
         ctx: &GpuContext,
@@ -2998,16 +3027,18 @@ impl RenderGraph {
         camera: [f32; 16],
         dpr: f64,
     ) -> Result<(), GraphError> {
-        let is_stack = {
+        let (takes_camera, is_slab, interpolation) = {
             let state = self
                 .registry
                 .states
                 .get(usize::try_from(id.0).unwrap_or(usize::MAX))
                 .and_then(Option::as_ref)
                 .ok_or(GraphError::UnknownViewport)?;
-            matches!(state.pass, Pass::Stack(_))
+            let takes_camera = matches!(state.pass, Pass::Stack(_) | Pass::Slab(_));
+            let is_slab = matches!(state.pass, Pass::Slab(_));
+            (takes_camera, is_slab, state.interpolation)
         };
-        if !is_stack {
+        if !takes_camera {
             return Err(GraphError::PassHasNoUniform);
         }
         if self
@@ -3021,19 +3052,22 @@ impl RenderGraph {
         if !crate::extent::usable_ratio(dpr) {
             return Err(GraphError::DevicePixelRatio);
         }
-        let interpolation = self
-            .registry
-            .states
-            .get(usize::try_from(id.0).unwrap_or(usize::MAX))
-            .and_then(Option::as_ref)
-            .map(|state| state.interpolation)
-            .ok_or(GraphError::UnknownViewport)?;
         let slot = self
             .gpu
             .get(usize::try_from(id.0).unwrap_or(usize::MAX))
             .and_then(Option::as_ref)
             .ok_or(GraphError::ViewportNotRebound)?;
-        let uploaded = device_camera(camera, dpr, interpolation);
+        // A slab viewport keeps the nearest lane whatever a stack would hold,
+        // because the slab fragment indexes texels nearest only.
+        let uploaded = device_camera(
+            camera,
+            dpr,
+            if is_slab {
+                Interpolation::Nearest
+            } else {
+                interpolation
+            },
+        );
         ctx.queue()
             .write_buffer(&slot.camera, 0, bytemuck::bytes_of(&uploaded));
         if let Some(state) = self.registry.state_mut(id) {
@@ -4491,6 +4525,7 @@ impl RenderGraph {
                 &slot.uniform,
                 &slot.route_uniform,
                 &slot.modality_table_view,
+                &slot.camera,
                 image,
                 staged,
                 format,
@@ -5542,6 +5577,7 @@ fn stage_slab(
     uniform: &wgpu::Buffer,
     route_uniform: &wgpu::Buffer,
     modality_table_view: &wgpu::TextureView,
+    camera: &wgpu::Buffer,
     image: &SlabImage,
     staged: (f32, f32),
     format: wgpu::TextureFormat,
@@ -5650,6 +5686,10 @@ fn stage_slab(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::TextureView(modality_table_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: camera.as_entire_binding(),
             },
         ],
     });
