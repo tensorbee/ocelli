@@ -1086,3 +1086,9 @@ the acceptance inventory.
 - **S2.** The AC14 toggle row's fixture holds a stack cell as a link source beside the MPR cell, so deleting a refusal sends a request and the count goes red.
 - **S3.** The AC14 and AC15 summary lines print only when their rows held.
 - **N1.** The README list keeps its three-space indent. **N2.** The refusal and the clearing name the plane in the same words.
+
+## Lead rulings after the AC14 and AC15 review pass 2, 2026-11-29
+
+- **D1.** `volumeLayout` fits a turned plane through `rotatedExtents`, as the stack route does, so a quarter turn of a non-square plane stays whole in its cell. A row turns the preset's sagittal and coronal planes 90 degrees and asserts the drawn plane's turned box lies inside the cell.
+- **S1.** A plane change inside an MPR mode starts the new plane unturned, as entering one does, and the README, use.html and More sentence names both cases. A row turns axial to 30 degrees, picks Sagittal and asserts 0.
+- **N1.** The overlay grid and lens refusals name the plane in the clearing's words. **N2.** The AC14 summary line prints only when every AC14 row held, whatever its prefix. **N3.** `wheelTo` has a bound and names its row when it runs out.
