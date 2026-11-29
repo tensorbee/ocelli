@@ -252,3 +252,62 @@ fn same_index(a: f64, b: f64) -> bool {
     let bits = (a - b).to_bits();
     bits == 0 || bits == 1_u64 << 63
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FollowRefusal, PAGE_PIXEL_CENTRE, index_from_page, nearest_index, page_from_index,
+        page_inside,
+    };
+
+    #[test]
+    fn nearest_index_unit_rows() {
+        // The cursor's rounding rule with symmetric edges and the interior
+        // tie to the higher index, the stack rule's direction, the AC8
+        // direct values. Extent 4 admits f from -0.5 to 3.5 inclusive.
+        // 0.499_999_999_999_999_94 is the literal 0.5 - 2^-54: its floor is
+        // 0 and its fraction is below 0.5, so it names 0, where
+        // `(f + 0.5).floor()` would name 1. The interior ties 0.5 and 2.5
+        // go half up to 1 and 3. The edge tie -0.5 resolves inward to 0 and
+        // the edge tie 3.5, which is extent - 0.5, resolves inward to
+        // extent - 1 = 3.
+        let rows: [(f64, Result<u32, FollowRefusal>); 7] = [
+            (0.499_999_999_999_999_94, Ok(0)),
+            (0.5, Ok(1)),
+            (-0.5, Ok(0)),
+            (2.5, Ok(3)),
+            (3.5, Ok(3)),
+            (-0.75, Err(FollowRefusal::Edge)),
+            (3.75, Err(FollowRefusal::Edge)),
+        ];
+        for (fractional, want) in rows {
+            assert_eq!(nearest_index(fractional, 4), want, "f = {fractional}");
+        }
+        // A non-finite f and a zero extent are refused as unavailable.
+        assert_eq!(nearest_index(f64::NAN, 4), Err(FollowRefusal::Unavailable));
+        assert_eq!(nearest_index(0.0, 0), Err(FollowRefusal::Unavailable));
+    }
+
+    #[test]
+    fn the_page_pixel_conversion_keeps_one_centre_rule() {
+        // Page cell `c` covers `[c, c + 1)` and its centre is `c + 0.5`.
+        // Index space puts that centre at `c`, so page_from_index(2.0) is
+        // 2.5 and index_from_page(2.5) is 2.0, hand-computed offsets between
+        // the two conventions.
+        assert_eq!(PAGE_PIXEL_CENTRE.to_bits(), 0.5_f64.to_bits());
+        assert_eq!(page_from_index(2.0).to_bits(), 2.5_f64.to_bits());
+        assert_eq!(page_from_index(0.0).to_bits(), 0.5_f64.to_bits());
+        assert_eq!(index_from_page(2.5).to_bits(), 2.0_f64.to_bits());
+        assert_eq!(index_from_page(0.5).to_bits(), 0.0_f64.to_bits());
+        // `0 <= x <= width` and `0 <= y <= height`, edges included. The
+        // right and bottom edges belong to the last cell, so a 4 by 4 image
+        // admits (4.0, 4.0) and refuses 4.5 on either axis.
+        assert!(page_inside(0.0, 0.0, 4, 4));
+        assert!(page_inside(4.0, 4.0, 4, 4));
+        assert!(!page_inside(4.5, 0.0, 4, 4));
+        assert!(!page_inside(0.0, 4.5, 4, 4));
+        assert!(!page_inside(-0.5, 0.0, 4, 4));
+        assert!(!page_inside(f64::NAN, 0.0, 4, 4));
+        assert!(!page_inside(f64::INFINITY, 0.0, 4, 4));
+    }
+}

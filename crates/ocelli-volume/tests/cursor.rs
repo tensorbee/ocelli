@@ -1,11 +1,10 @@
 //! F-252 slice A. The cursor rules and the MPR plane inverse.
 //!
-//! The stack fixture V is hand-computed from PS3.3 C.7.6.2.1.1 and
+//! The volume fixture V is hand-computed from PS3.3 C.7.6.2.1.1 and
 //! PS3.3 10.7.1.3, not from code output. Dims (4, 4, 5), spacing
-//! (0.5, 0.5, 2) millimetres, origin (0, 0, 0), identity direction, so every
-//! value below is exact in binary `f64`. Power-of-two spacings, and the row
-//! spacing 0.5 is the first PixelSpacing value per PS3.3 10.7.1.3, the
-//! column spacing 0.5 the second.
+//! (0.5, 0.5, 2) millimetres along i, j, k, origin (0, 0, 0), identity
+//! direction, so every value below is exact in binary `f64`. Power-of-two
+//! spacings.
 //!
 //! The axial named plane at `k = 2` has origin (0, 0, 4), row (1, 0, 0),
 //! column (0, 1, 0), `column_mm` 0.5 and `row_mm` 0.5. Its pixel `(1, 3)` is
@@ -28,13 +27,12 @@
 
 use ocelli_core::{Pt, World};
 use ocelli_volume::{
-    DEAD_ZONE_MM, DISPLAY_THRESHOLD_MM, Follow, FollowRefusal, Level, ObliquePlane,
-    PAGE_PIXEL_CENTRE, PlaneLocation, PlaneName, SlicePresence, Volume, VoxelKind, VoxelStore,
-    index_from_page, named_hold, named_plane, nearest_index, page_from_index, page_inside,
-    within_display_threshold,
+    DEAD_ZONE_MM, DISPLAY_THRESHOLD_MM, Follow, FollowRefusal, HeldPlane, Level, ObliquePlane,
+    PlaneLocation, PlaneName, SlicePresence, Volume, VolumeError, VoxelKind, VoxelStore,
+    named_hold, named_plane, within_display_threshold,
 };
 
-/// The stack fixture V, hand-computed above.
+/// The volume fixture V, hand-computed above.
 fn fixture_v() -> Volume {
     Volume {
         dims: [4, 4, 5],
@@ -131,9 +129,8 @@ fn axial_pixel_world_is_the_hand_computed_plane_equation() {
     assert_eq!(point.y.to_bits(), 1.5_f64.to_bits());
     assert_eq!(point.z.to_bits(), 4.0_f64.to_bits());
     // A swapped-spacing read would name (1.0, 0.5, 4) here, so the row pins
-    // which spacing multiplies which cosine.
-    assert_ne!(point.x.to_bits(), 1.0_f64.to_bits());
-    assert_ne!(point.y.to_bits(), 0.5_f64.to_bits());
+    // which spacing multiplies which cosine. That swap is the mutation
+    // observable of the design row.
 }
 
 #[test]
@@ -157,14 +154,8 @@ fn sagittal_locate_is_the_hand_computed_inverse() {
     // `(0,1,0) x (0,0,-1) = (-1, 0, 0)`.
     assert_location(sagittal.locate(point), 3.0, 2.0, 0.5);
     // A `locate` that swaps `column_mm` and `row_mm` gives column 0.75 and
-    // row 8 here. One that takes the column cosine with the wrong sign reads
-    // row -2. Both are the mutation observables of the design row.
-    let Some(location) = sagittal.locate(point) else {
-        unreachable!("the plane resolves the point")
-    };
-    assert_ne!(location.column.to_bits(), 0.75_f64.to_bits());
-    assert_ne!(location.row.to_bits(), 8.0_f64.to_bits());
-    assert_ne!(location.row.to_bits(), (-2.0_f64).to_bits());
+    // row 8 here, and one that takes the column cosine with the wrong sign
+    // reads row -2. Both are the mutation observables of the design row.
 }
 
 #[test]
@@ -218,6 +209,46 @@ fn sagittal_named_hold_resolves_the_still_axis() {
 }
 
 #[test]
+fn named_hold_refuses_an_index_past_the_plane_extent() {
+    let volume = fixture_v();
+    // V's dims are (4, 4, 5). The sagittal hold resolves still axis x, so its
+    // extent is dims[0] = 4 and its last admissible index is 3. Asking for
+    // index 4 is one past the plane's extent, and the range authority
+    // `in_range`, the same check `named_plane` reaches through `reslice`,
+    // refuses it on axis 0. PS3.3 C.7.6.2.1.1 places the plane at the held
+    // index, and an index past dims[still] names no voxel plane at all.
+    let Err(sagittal_err) = named_hold(&volume, PlaneName::Sagittal, 4) else {
+        unreachable!("sagittal index 4 is one past the extent 4")
+    };
+    assert_eq!(
+        sagittal_err,
+        VolumeError::PlaneOutOfRange {
+            axis: 0,
+            index: 4.0
+        }
+    );
+    // The axial hold resolves still axis z, extent dims[2] = 5, last
+    // admissible index 4. Index 5 is refused on axis 2.
+    let Err(axial_err) = named_hold(&volume, PlaneName::Axial, 5) else {
+        unreachable!("axial index 5 is one past the extent 5")
+    };
+    assert_eq!(
+        axial_err,
+        VolumeError::PlaneOutOfRange {
+            axis: 2,
+            index: 5.0
+        }
+    );
+    // The edge index itself is admitted: axial index 4 is the last slice of
+    // the extent 5, so the hold carries index 4 and extent 5.
+    let Ok((held, extent)) = named_hold(&volume, PlaneName::Axial, 4) else {
+        unreachable!("axial index 4 is the last slice of extent 5")
+    };
+    assert_eq!(extent, 5);
+    assert_eq!(held.index.to_bits(), 4.0_f64.to_bits());
+}
+
+#[test]
 fn sagittal_follow_follows_the_q4_rows() {
     let volume = fixture_v();
     let Ok((held, extent)) = named_hold(&volume, PlaneName::Sagittal, 2) else {
@@ -232,7 +263,8 @@ fn sagittal_follow_follows_the_q4_rows() {
     };
     assert_eq!(deep.column.to_bits(), 3.0_f64.to_bits());
     assert_eq!(deep.row.to_bits(), 2.0_f64.to_bits());
-    // Offset 0.375 along the unit normal (-1, 0, 0).
+    // Signed distance -0.375 along the unit normal (-1, 0, 0), the hold
+    // offset +0.375 along (1, 0, 0).
     assert_eq!(deep.distance_mm.to_bits(), (-0.375_f64).to_bits());
 
     // x 0.75, offset -0.25, inside the dead zone. Without the dead zone
@@ -271,6 +303,53 @@ fn sagittal_follow_follows_the_q4_rows() {
 }
 
 #[test]
+fn follow_refuses_unusable_geometry_as_unavailable() {
+    let volume = fixture_v();
+    let Ok((held, extent)) = named_hold(&volume, PlaneName::Sagittal, 2) else {
+        unreachable!("the fixture volume names the plane")
+    };
+    // Scope item 1: every non-finite input or a zero normal or spacing is
+    // `Err(Unavailable)`, distinct from `Edge`, which means stay quietly at
+    // the held index. Zero spacing cannot place the plane origin along the
+    // normal, so the offset is refused before the dead zone is reached.
+    let flat = HeldPlane {
+        spacing_mm: 0.0,
+        ..held
+    };
+    assert_eq!(
+        flat.follow(point_at(1.5), extent),
+        Err(FollowRefusal::Unavailable)
+    );
+    // A zero normal gives the offset no direction to project onto.
+    let unnormal = HeldPlane {
+        normal: glam::DVec3::ZERO,
+        ..held
+    };
+    assert_eq!(
+        unnormal.follow(point_at(1.5), extent),
+        Err(FollowRefusal::Unavailable)
+    );
+    // A non-finite point coordinate.
+    assert_eq!(
+        held.follow(Pt::<World>::new(f64::NAN, 1.5, 4.0), extent),
+        Err(FollowRefusal::Unavailable)
+    );
+    // Finite overflow past the dead zone: spacing f64::MIN_POSITIVE, hold
+    // index 2, point x 1.0e300. The offset is 1.0e300 - 2 * MIN_POSITIVE,
+    // finite and far outside the dead zone, but offset / spacing overflows
+    // to +infinity, so f = 2 + infinity is not finite and the refusal is
+    // `Unavailable`, not `Edge`.
+    let hair = HeldPlane {
+        spacing_mm: f64::MIN_POSITIVE,
+        ..held
+    };
+    assert_eq!(
+        hair.follow(point_at(1.0e300), extent),
+        Err(FollowRefusal::Unavailable)
+    );
+}
+
+#[test]
 fn axial_follow_stays_inside_the_dead_zone() {
     let volume = fixture_v();
     let Ok((held, extent)) = named_hold(&volume, PlaneName::Axial, 2) else {
@@ -293,28 +372,6 @@ fn point_at(x: f64) -> Pt<World> {
 }
 
 #[test]
-fn nearest_index_unit_rows() {
-    // The cursor's rounding rule with symmetric edges and the interior tie
-    // to the higher index, the stack rule's direction. Extent 4 admits
-    // f from -0.5 to 3.5 inclusive.
-    let rows: [(f64, Result<u32, FollowRefusal>); 7] = [
-        (0.499_999_999_999_999_94, Ok(0)),
-        (0.5, Ok(1)),
-        (-0.5, Ok(0)),
-        (2.5, Ok(3)),
-        (3.5, Ok(3)),
-        (-0.75, Err(FollowRefusal::Edge)),
-        (3.75, Err(FollowRefusal::Edge)),
-    ];
-    for (fractional, want) in rows {
-        assert_eq!(nearest_index(fractional, 4), want, "f = {fractional}");
-    }
-    // A non-finite f and a zero extent are refused as unavailable.
-    assert_eq!(nearest_index(f64::NAN, 4), Err(FollowRefusal::Unavailable));
-    assert_eq!(nearest_index(0.0, 0), Err(FollowRefusal::Unavailable));
-}
-
-#[test]
 fn the_two_constants_are_the_pinned_defaults() {
     // cornerstone3D 5.8.2 ReferenceCursors displayThreshold 5 and volume
     // dead zone 0.5.
@@ -333,24 +390,4 @@ fn the_threshold_is_a_strict_inequality() {
     assert!(!within_display_threshold(-5.0));
     assert!(!within_display_threshold(f64::NAN));
     assert!(!within_display_threshold(f64::INFINITY));
-}
-
-#[test]
-fn the_page_pixel_conversion_keeps_one_centre_rule() {
-    // Page cell `c` covers `[c, c + 1)` and its centre is `c + 0.5`. Index
-    // space puts that centre at `c`.
-    assert_eq!(PAGE_PIXEL_CENTRE.to_bits(), 0.5_f64.to_bits());
-    assert_eq!(page_from_index(2.0).to_bits(), 2.5_f64.to_bits());
-    assert_eq!(page_from_index(0.0).to_bits(), 0.5_f64.to_bits());
-    assert_eq!(index_from_page(2.5).to_bits(), 2.0_f64.to_bits());
-    assert_eq!(index_from_page(0.5).to_bits(), 0.0_f64.to_bits());
-    // `0 <= x <= width` and `0 <= y <= height`, edges included. The right
-    // and bottom edges belong to the last cell.
-    assert!(page_inside(0.0, 0.0, 4, 4));
-    assert!(page_inside(4.0, 4.0, 4, 4));
-    assert!(!page_inside(4.5, 0.0, 4, 4));
-    assert!(!page_inside(0.0, 4.5, 4, 4));
-    assert!(!page_inside(-0.5, 0.0, 4, 4));
-    assert!(!page_inside(f64::NAN, 0.0, 4, 4));
-    assert!(!page_inside(f64::INFINITY, 0.0, 4, 4));
 }

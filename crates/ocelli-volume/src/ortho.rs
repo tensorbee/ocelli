@@ -709,7 +709,11 @@ pub fn named_hold(
 ) -> Result<(HeldPlane, u32), VolumeError> {
     let still = still_axis(volume, name);
     let extent = volume.dims.get(still).copied().unwrap_or(0);
-    let axis = u8::try_from(still).map_err(|_| VolumeError::ObliquePlane)?;
+    let axis = match still {
+        0 => 0_u8,
+        1 => 1,
+        _ => 2,
+    };
     volume.in_range(f64_from_u32(index), extent, axis)?;
     let spacing = volume.spacing.get(still).copied().unwrap_or(0.0);
     let normal = volume.direction.col(still);
