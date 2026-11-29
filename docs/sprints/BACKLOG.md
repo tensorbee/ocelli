@@ -453,7 +453,7 @@ their actual viewer workflow and matrix evidence before completion.
 | F-263 | E38.58 | S48 | Additional ROI tools and measurement document save/load in the showcase | All | 6w | F-245, F-202, F-211, F-215 | done |
 | F-264 | E38.59 | S49 | Segmentation editing and DICOM interchange in the showcase | All | 5w | F-251, F-263, F-284, F-080, F-095, F-096 | pending |
 | F-283 | E38.71 | S49 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | All | 5w | F-263, F-246, F-202, F-245 | in-progress |
-| F-284 | E38.72 | S49 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w | F-263, F-095 | in-progress |
+| F-284 | E38.72 | S49 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w | F-263, F-095 | done |
 | F-265 | E38.60 | S48 | Bounded ECG waveform reading and display in the single showcase viewer | All | 6w | F-245, F-202, F-017 | done |
 | F-285 | E38.73 | - | ECG first draw benchmark subject and runner for the showcase | All | 2w | F-265 | pending |
 | F-288 | E38.74 | S49 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w | F-265 | done |

@@ -1,7 +1,7 @@
 # Public API
 
 **F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202
-**Last updated:** 2026-11-28
+**Last updated:** 2026-11-29
 
 The viewport, scene and tool surface. It is a new API, HLD section 2.1.
 F-101 built the wire. F-104 moved every boundary number into one Rust table
@@ -346,6 +346,43 @@ contract do not change. `packages/core` gains
 spokes move from axis offsets to the reference's 45, 135, 225 and 315
 degree diagonals from the 0.5 mm circle to the 3 mm circle.
 
+F-284's record builder in `examples/folder-viewer/src/mark-documents.mjs`
+turns page marks into the F-094 content trees the history store persists and
+back, so an undo or redo rebuilds a mark from the tree rather than from
+JavaScript objects that a put has already replaced. `markToRecordGroup(mark)`
+builds one measurement group CONTAINER for one mark, or null: a kind the page
+does not draw, `dragprobe` included, a non-finite point, a spline with fewer
+than three control points, a livewire with fewer than two points, a non-finite
+anchor, or an ETDRS grid without exactly one centre point and a positive
+finite row spacing refuse. Every kind's own path is written in drawn order:
+the probe and the text mark a POINT, the length, arrow, height, rect, ellipse
+and circle one POLYLINE of their two endpoints, the angle one POLYLINE of
+three, the Cobb one POLYLINE of four, the bidirectional two POLYLINEs, long
+axis then short, the contour a POLYLINE of three or more, the spline a
+POLYLINE of its control points, the livewire a POLYLINE plus the anchors while
+they stand, and the ETDRS grid a POINT plus the stored `ETDRS ROW SPACING`
+`99OCELLI` NUM in mm, from which the rebuild recomputes the rings through
+`etdrsMarks` and never from the displayed image's facts. The full doubles ride
+the SCOORD points with no rounding. The measurement result is never written,
+because the rebuild re-measures, and the saved report's SOP Instance UID rides
+a private UIDREF so a rebuild restores the page's own report. `marksToRecord(marks, img)` is the root CONTAINER of one group per mark in drawn order,
+PS3.16 TID 1410 row 1's root, each group's IMAGE child omitted when either
+SOP Class UID or SOP Instance UID is empty, and one refused mark refuses the
+whole record so a commit writes nothing partial. `markToRecord(mark, img)` is
+its single-mark form, the whole record tree for one mark, the same refusal.
+`recordGroupToMark(group)`
+is the rebuild: the kind comes from the tracking text, the geometry from the
+group's own SCOORD items at full doubles, the colour, size, spline type token,
+livewire anchors, ETDRS row spacing and saved report from the private items,
+and it needs no image reference and no SOP Instance UID, so a mark on an image
+without either still round-trips, returning `{ mark }` or `{ reason }`.
+`groupTrackingUid(group)` reads the tracking UID one group carries, or an
+empty string when it names none. `changedGroups(previousTree, nextTree)`
+matches groups by that tracking UID and compares them structurally, not by
+identity, returning the changed and kept UID lists, a group without a tracking
+UID always changed and a null previous tree changing every group, so after any
+put, undo or redo only the groups that really changed rebuild their notes.
+
 F-078 adds `arrowMark`, `labelMark`, `keyImageMark`, `etdrsRegion` and `etdrsMarks` in `packages/core`. They return display-list marks for the F-071 layer. The arrow head is at most 12 pixels and at most a quarter of the shaft. A key image stores the text `KEY`. ETDRS radii are 0.5, 1.5 and 3 mm, and a boundary belongs to the outer side. The spokes were exact axis offsets, which the F-263 paragraph above moves to the reference's diagonals. The SR content tree remains F-094.
 
 F-079 adds `ultrasound_direction` and `redact_rect` in `ocelli-geom`. The angle is the image plane and the length includes `z`. A missed rectangle sets `applied` false and leaves the buffer unchanged. A non-finite sample in the intersection writes nothing. `distance` stays the F-070 function. There is no TypeScript copy.
@@ -387,6 +424,47 @@ F-284 slice A1 reworks the F-095 store and adds `ANNOTATION_HISTORY_CAP`, `remov
 F-284 slice A2a adds `markNearGeometry` and the `MarkNearKind` kind strings in `packages/core`, the eraser's per-kind near test. The points are the mark's client CSS px geometry the page already mapped through `imageToClient`, so the function converts nothing. A probe mark tests the nearest point, PS3.3 C.18.6.1.2 POINT. A text mark is three points, the anchor then two opposite corners of the drawn label box the page measures, and is near at the anchor within the radius or anywhere inside the box, edges included. Length and arrow test the segments of consecutive pairs, the arrow's shaft only, PS3.3 C.18.6.1.2 POLYLINE. A height mark is the bracket's four drawn points, start, mid column at the start's row, mid column at the end's row, end, tested as an open chain of the three segments the page draws. The page builds that bracket in image space and maps its four points through `imageToClient` to client px before passing them, so under a rotated view the chain keeps the drawn leg order instead of running along the other axis first. An angle tests the two arms of its three points. A bidirectional mark and a Cobb test the two segments of two pairs each, and no segment joins the pairs. A rect tests its four edges from its corners in cyclic order, and contour, spline and livewire test the drawn polygon path closed back to the first point. A circle takes the ellipse rule with its drawn semi-axes in client px, because the page draws a circle as an SVG ellipse and an index-space circle under a display aspect is a client ellipse. A circle or an ellipse is four points, the first pair the endpoints of one drawn axis and the second the endpoints of the other, in either order, the ellipse's major first per PS3.3 C.18.6.1.2 ELLIPSE, and the near distance is the shortest distance to the outline, the closest point on the curve, computed in the ellipse's own rotated frame by bisection on the closest-point parameter. An ETDRS grid is the centre point plus the drawn polylines in an extra `chains` argument, each chain the open polyline given, and is near within the radius of any drawn ring or spoke, or within 10 px of the centre. An equal distance is near. Non-finite input, a non-positive radius, a wrong point count for the kind, an unknown kind, a zero ellipse axis, an ETDRS grid without chains, an ETDRS chain with fewer than two points, and chains on a kind that takes none refuse with null. The function does not remove a mark, does not project, and does not read a pixel.
 
 F-284 slice A2b adds `sculptPush` in `packages/core`, the sculptor push the page calls on a drag of the sculptor tool over a freeform, contour, spline or livewire mark, and with it `sculptExternal` and the `SculptExtent` type. The points are the mark's closed ring in client CSS px the page already mapped through `imageToClient`, and `x`, `y` and `radius` are the cursor circle's client centre and radius, so the function converts nothing, and no pixel crosses the boundary. `external` is the press's own external or internal side and `extent` is the image extent in client px, and both are required, the lead ruling after review pass 4, S1: the page reads the side once at the press through `sculptExternal` and keeps the answer for the whole drag, the lead ruling after review pass 3, D1, so a caller driving a drag cannot fall back to a per-move containment decision, and it passes the image extent captured with the press, so no push runs unclamped. `sculptExternal` answers whether the press's cursor centre sits outside the closed ring by the even-odd ray cast, which tests the closing edge the reference's `containsPoint` call never tests, true external, false internal, and refuses a non-finite press, a non-finite or missing ring point or a ring of fewer than three points with null. `SculptExtent` is the image extent in the rule's own client px, the bounds the pushed points are clamped to, Columns (0028,0011) and Rows (0028,0010) of PS3.3 C.7.6.3, the page mapping the image rectangle's four corners through `imageToClient` and passing their bounds. The push ports the reference walk of the pinned `@cornerstonejs/tools` 5.8.2 `SculptorTool.js` with the edge angles of `CircleSculptCursor.js`: the vertices inside the circle are removed and replaced by arc samples on the cursor circle between the crossing segments' midpoint angles, at most 0.25 rad apart with both arc ends as samples. Departures the plan states: the ring is normalised clockwise by signed area before the walk and the result is reversed back to the note's drawn order, an entry and exit angle whose gap, measured modulo 2 pi, is at most 1e-5 rad is a no-op that commits nothing, a departure, the reference comparing the angles exactly, an every-selection-skipped push commits nothing, and any point in the pushed ring closer than the caller's `minSpacing` client px to the last kept point is dropped on the clockwise working copy, the later point of the pair going, the ring's first point compared with nothing. The clamp runs before the spacing drop, the lead ruling after review pass 3, D1: every pushed point is clamped to the extent first, so a boundary pushed past the image edge clamps onto it before the drop and no two returned points sit under the spacing floor. Returns the pushed ring, or null when nothing changed and no history entry is committed, which covers a push whose ring never crosses the cursor circle, with no vertex within the radius or with every vertex within it, the equal-angle no-op, the every-selection-skipped no-op, a push whose result would keep fewer than three points, a stated departure the reference does not make, non-finite input, a non-positive radius, a non-finite `minSpacing`, a ring of fewer than three points, and an extent whose bounds are not finite or crossed. The caller list is not written. `sculptApplySelections` and `SculptIntersection` stay internal to `packages/core/src/sculpt.ts`.
+
+The F-284 exports, with their signatures as `packages/core/src` has them:
+
+```
+export const ANNOTATION_HISTORY_CAP = 50;
+
+export function putAnnotations(
+  state: AnnotationState,
+  puts: readonly AnnotationRecord[],
+  removedIds: readonly string[],
+): AnnotationState | null;
+
+export function removeAnnotation(
+  state: AnnotationState,
+  id: string,
+): AnnotationState | null;
+
+export function refreshAnnotations(
+  state: AnnotationState,
+  puts: readonly AnnotationRecord[],
+): AnnotationState | null;
+
+export function markNearGeometry(
+  points: readonly Point[],
+  kind: MarkNearKind,
+  x: number,
+  y: number,
+  radius: number,
+  chains?: readonly (readonly Point[])[],
+): boolean | null;
+
+export function sculptPush(
+  points: readonly { x: number; y: number }[],
+  x: number,
+  y: number,
+  radius: number,
+  minSpacing: number,
+  external: boolean,
+  extent: SculptExtent,
+): readonly { x: number; y: number }[] | null;
+```
 
 F-098 adds `encode_seg` and `decode_seg` in `ocelli-seg`. Frames stay in caller order. Each frame keeps its referenced SOP instance UID. Two frames may name the same UID. A sample is a whole number of at least 0, and 0 is background. One bad frame refuses the whole call. Decode does not sort. The shell does not export the round trip. `present_labelmap` is unchanged. There is no TypeScript copy.
 

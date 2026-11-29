@@ -6,7 +6,7 @@
 // The pass 8 rows read the page's selection, its grip drag and the notes'
 // key and image through the page's own functions, the same page globals
 // histogram.mjs names.
-/* global findNote, grip, move, noteKey, displayedImage, tool, prefs */
+/* global findNote, grip, move, noteKey, displayedImage, tool, prefs, modal, noteInput, etdrsReadout */
 //
 //   eraser    AC1. A length and a rectangle: a press 8 client px from the
 //             rectangle's edge, off its six screen pixel hit stroke and
@@ -92,6 +92,34 @@
 //   history   N3. Two studies save one file each, and a probe drawn and
 //             undone on the first study leaves the second study's
 //             document alone: the next save writes one file.
+//   laterality S1, the completion audit. A grid on an image whose Image
+//             Laterality is L, undone and redone, keeps the stored L side
+//             through the rebuild and the readout still names the temporal
+//             side, red with the rebuild's side dropped.
+//   rebuildside N1, completion audit 2. The folder holds one series of an
+//             L image and an R image, the grid is placed on the L image and
+//             the R image is shown, and the undo and redo rebuild the L
+//             image's grid while the R image is displayed, so the rebuilt
+//             side must still be L, red when the rebuild reads the
+//             displayed image instead of the record's own.
+//   entries   AC3 (c), the completion audit. The Delete key, the Remove
+//             button, a text size change and a spline control point add
+//             and delete each push exactly one history entry, read at the
+//             depth around each gesture.
+//   guards    AC3 (e), the completion audit. The chord and the button do
+//             nothing while the headers modal, the note input or an
+//             in-flight handle move is open, and the move's release
+//             commits exactly one entry.
+//   load      AC3 (b) and (d), the completion audit. A save carrying marks
+//             on two images and a key image loads as one entry through the
+//             batch put, and its undo restores the pre-load records while
+//             the key-image list stays.
+//   inflight  AC3 (a), the completion audit. The second /measure post of
+//             each case is held three seconds through a Playwright route:
+//             the undo while a reply is in flight, the draw, move, erase,
+//             undo, move case, and the move twice, erase, undo case with
+//             the rebuilt note's fresh id, each drop the late reply and
+//             keep the mark's own measurement.
 //
 // Every expected geometry value in the assertions is read from the store
 // and the notes before the change under test, never derived from the
@@ -380,6 +408,21 @@ export async function observeEraser(page, seen) {
   // inside the 10 px radius, so it routes through onPointerDown, not
   // through bindShape, AC1's fourth case.
   const edge = 60 - 8 / f.x;
+  // AC1's open clause, the completion audit: the rectangle's measured label.
+  // The label is read before the erase, once the rectangle's own reply has
+  // settled, and the undo's rebuilt note re-measures the same geometry, so
+  // the restored label must equal it. The rectangle spans 10 columns by 10
+  // rows, and the synthetic's Pixel Spacing "0.7\0.5" is row 0.7 mm then
+  // column 0.5 mm, PS3.3 C.7.6.2, so the millimetre box is 5 by 7 mm and
+  // its area is 35.00 mm2, the label's first line from the viewer's
+  // rectangle arm, examples/folder-viewer/src/measure.rs.
+  const labelBefore = await page.evaluate(() => {
+    for (const [, list] of notes) for (const note of list) if (note.type === "rect") return noteText(note);
+    return "";
+  });
+  if (!labelBefore.startsWith("35.00 mm")) {
+    throw new Error("the rectangle's label before the erase read " + JSON.stringify(labelBefore));
+  }
   await page.locator("#tool-eraser").click();
   await click(page, [edge, 65]);
   await bounded("the off-band erase never took the rectangle", page.waitForFunction((want) => {
@@ -402,6 +445,14 @@ export async function observeEraser(page, seen) {
   const drawnRect = afterDraws.rects[afterDraws.rects.length - 1];
   if (JSON.stringify(restored[0].points) !== JSON.stringify(drawnRect.points)) {
     throw new Error("the undo did not restore the drawn rectangle exactly");
+  }
+  await settled(page);
+  const labelAfter = await page.evaluate(() => {
+    for (const [, list] of notes) for (const note of list) if (note.type === "rect") return noteText(note);
+    return "";
+  });
+  if (labelAfter !== labelBefore) {
+    throw new Error("the restored rectangle's label " + JSON.stringify(labelAfter) + " is not the label before the erase " + JSON.stringify(labelBefore));
   }
   // AC1's second case: one click within 10 px of both the length and a
   // second rectangle removes both, and one Ctrl+Z restores both. The click
@@ -2549,10 +2600,12 @@ export async function observeKinds(page, seen) {
 
 /** One grey 64 by 64 OT instance with isotropic Pixel Spacing, whole and
  * synthetic, for the ETDRS and history rows. `spacing` is the row and
- * column spacing pair, and `omit` drops the SOP Class UID ("sopClass") or
+ * column spacing pair, `omit` drops the SOP Class UID ("sopClass") or
  * both SOP Instance UIDs ("sopInstance") for the no-UID images AC5's round
- * trip rides. PS3.3 2026d C.7.6.2 for Pixel Spacing. */
-function isotropicImage(uid, study, series, spacing = "0.5", omit = []) {
+ * trip rides, and `laterality` writes Image Laterality (0020,0062) CS, the
+ * Image Plane module's side attribute, PS3.3 C.7.6.1, for the S1 row.
+ * PS3.3 2026d C.7.6.2 for Pixel Spacing. */
+function isotropicImage(uid, study, series, spacing = "0.5", omit = [], laterality = "") {
   const sop = "1.2.840.10008.5.1.4.1.1.7";
   const meta = Buffer.concat([
     longEl(2, 1, "OB", Buffer.from([0, 1])),
@@ -2572,6 +2625,7 @@ function isotropicImage(uid, study, series, spacing = "0.5", omit = []) {
     ...(omit.includes("sopInstance") ? [] : [shortEl(8, 0x18, "UI", text(uid, true))]),
     shortEl(8, 0x60, "CS", text("OT")),
     shortEl(0x20, 0xd, "UI", text(study, true)), shortEl(0x20, 0xe, "UI", text(series, true)),
+    ...(laterality ? [shortEl(0x20, 0x62, "CS", text(laterality, true))] : []),
     shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
     shortEl(0x28, 0x10, "US", u16(64)), shortEl(0x28, 0x11, "US", u16(64)),
     shortEl(0x28, 0x30, "DS", text(spacing + "\\" + spacing)),
@@ -2965,6 +3019,540 @@ export async function observeNoUid(page, seen) {
   }
 }
 
+// F-284 completion audit S1. The history rebuild of a grid on an image that
+// names a side keeps the side. The fixture writes Image Laterality (0020,0062)
+// "L", PS3.3 C.7.6.1, on an isotropic 0.5 mm image, and the row undoes the
+// grid away and redoes it, so the rebuilt note runs through the page's
+// rebuild path, noteFromGroup. The rebuilt note's stored side must still be
+// L and the readout must still name the temporal side: the readout point is
+// 4 image px right of the centre, 4 * 0.5 mm = 2.0 mm out, which lies
+// between the 1.5 mm inner and 3 mm outer rings, packages/core/src/marks.ts'
+// ring constants through F-078, and Image Laterality L makes positive x the
+// temporal side, marks.ts quadrantOf, so the region reads "outer temporal".
+// Red if the rebuild drops the side: the readout then names the region
+// without the nasal or temporal word, page.html's etdrsReadout refusal.
+export async function observeEtdrsLaterality(page, seen) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f284-"));
+  try {
+    writeFileSync(join(folder, "left.dcm"), isotropicImage("2.25.2891", "2.25.2890", "2.25.2892", "0.5", [], "L"));
+    await page.locator("#folder").setInputFiles(folder);
+    await bounded("the laterality folder never opened", page.waitForFunction(
+      (want) => (document.getElementById("status").textContent || "").startsWith(want),
+      "1 series.",
+    ));
+    await bounded("the first image never displayed", page.waitForFunction(() => {
+      const vp = activeViewport();
+      return Boolean(vp && vp.imageWidth && vp.scale);
+    }));
+    await page.locator("#tool-etdrs").click();
+    await click(page, [32, 32]);
+    await settled(page);
+    const placed = await page.evaluate(() => {
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") {
+        return { laterality: note.laterality || "", rings: note.marks ? note.marks.length : 0 };
+      }
+      return null;
+    });
+    if (!placed) throw new Error("the grid did not place on the L image");
+    if (placed.laterality !== "L") throw new Error("the placed grid's side read " + JSON.stringify(placed.laterality) + ", not L");
+    const before = await page.evaluate(() => etdrsReadout(activeViewport(), { x: 36, y: 32 }));
+    if (before !== "outer temporal") throw new Error("the placed grid's readout read " + JSON.stringify(before) + ", not outer temporal");
+    await undoKey(page);
+    await settled(page);
+    const undone = await page.evaluate(() => {
+      let grids = 0;
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") grids += 1;
+      return grids;
+    });
+    if (undone !== 0) throw new Error("the undo left " + undone + " grids");
+    await redoKey(page);
+    await settled(page);
+    const rebuilt = await page.evaluate(() => {
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") {
+        return { laterality: note.laterality || "", rings: note.marks ? note.marks.length : 0 };
+      }
+      return null;
+    });
+    if (!rebuilt) throw new Error("the redo did not rebuild the grid");
+    if (rebuilt.laterality !== "L") throw new Error("the rebuilt grid's side read " + JSON.stringify(rebuilt.laterality) + ", not L");
+    if (rebuilt.rings !== placed.rings) throw new Error("the rebuilt grid held " + rebuilt.rings + " rings, not " + placed.rings);
+    const after = await page.evaluate(() => etdrsReadout(activeViewport(), { x: 36, y: 32 }));
+    if (after !== "outer temporal") throw new Error("the rebuilt grid's readout read " + JSON.stringify(after) + ", not outer temporal");
+    seen.push("etdrs rebuild kept the L side and named the temporal side");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+// F-284 completion audit 2, N1. The rebuild reads the record's own image
+// through imageForKey(key), never the displayed one, the property the
+// dd1f9a1a fix established and the laterality row above cannot reach, that
+// row displaying only the L image. The folder holds one series of two
+// images, the first naming Image Laterality L, PS3.3 C.7.6.1, and the
+// second R. The row places the grid on the L image, shows the R image in
+// the cell, then undoes and redoes, so the history rebuilds the L image's
+// grid while the R image is displayed. A rebuild that read the displayed
+// image would rebuild the grid with the R side, and the stored side
+// assertion below goes red.
+export async function observeEtdrsRebuildSide(page, seen) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f284-"));
+  try {
+    writeFileSync(join(folder, "left.dcm"), isotropicImage("2.25.2901", "2.25.2900", "2.25.2902", "0.5", [], "L"));
+    writeFileSync(join(folder, "right.dcm"), isotropicImage("2.25.2903", "2.25.2900", "2.25.2902", "0.5", [], "R"));
+    await page.locator("#folder").setInputFiles(folder);
+    await bounded("the two-side folder never opened", page.waitForFunction(
+      (want) => (document.getElementById("status").textContent || "").startsWith(want),
+      "1 series.",
+    ));
+    await bounded("the first image never displayed", page.waitForFunction(() => {
+      const vp = activeViewport();
+      return Boolean(vp && vp.imageWidth && vp.scale);
+    }));
+    await page.locator("#tool-etdrs").click();
+    await click(page, [32, 32]);
+    await settled(page);
+    const placed = await page.evaluate(() => {
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") {
+        return { laterality: note.laterality || "" };
+      }
+      return null;
+    });
+    if (!placed) throw new Error("the grid did not place on the L image");
+    if (placed.laterality !== "L") throw new Error("the placed grid's side read " + JSON.stringify(placed.laterality) + ", not L");
+    // Show the R image, then rebuild the L image's grid under it.
+    await page.keyboard.press("ArrowDown");
+    await bounded("the R image never showed", page.waitForFunction(() => Boolean(activeViewport() && activeViewport().viewIndex === 1)));
+    const shownSide = await page.evaluate(() => {
+      const image = displayedImage(activeViewport());
+      return image && image.info ? image.info.laterality : "";
+    });
+    if (shownSide !== "R") throw new Error("the displayed image's side read " + JSON.stringify(shownSide) + ", not R");
+    await undoKey(page);
+    await settled(page);
+    const undone = await page.evaluate(() => {
+      let grids = 0;
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") grids += 1;
+      return grids;
+    });
+    if (undone !== 0) throw new Error("the undo left " + undone + " grids");
+    await redoKey(page);
+    await settled(page);
+    const rebuilt = await page.evaluate(() => {
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") {
+        return { laterality: note.laterality || "" };
+      }
+      return null;
+    });
+    if (!rebuilt) throw new Error("the redo did not rebuild the grid");
+    if (rebuilt.laterality !== "L") throw new Error("the rebuilt grid's side read " + JSON.stringify(rebuilt.laterality) + ", not L, with the R image displayed");
+    seen.push("etdrs rebuild read the record's own image, the L side kept with the R image displayed");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+// F-284 completion audit AC3 (c). The Delete key, the Remove button, a text
+// size change and a spline control point add and delete each push exactly
+// one history entry. Every gesture's depth is read before and after, so a
+// gesture that commits nothing or commits twice is red at its own delta.
+export async function observeEntryKinds(page, seen) {
+  await openSynthetic(page);
+  // The Delete key. The drawn length selects itself, addNote's selection,
+  // and Delete removes it through one entry, deleteSelected's commit.
+  await page.locator("#tool-length").click();
+  await drag(page, [50, 20], [50, 35]);
+  await settled(page);
+  const drawnPoints = (await notesOf(page, "length")).at(-1).points;
+  const beforeDelete = await depth(page);
+  await page.keyboard.press("Delete");
+  await settled(page);
+  if ((await depth(page)) !== beforeDelete + 1) throw new Error("the Delete key committed " + ((await depth(page)) - beforeDelete) + " entries, not one");
+  if ((await notesOf(page, "length")).length) throw new Error("the Delete key left the length");
+  await undoKey(page);
+  await settled(page);
+  const undeleted = (await notesOf(page, "length")).at(-1);
+  if (!undeleted || JSON.stringify(undeleted.points) !== JSON.stringify(drawnPoints)) throw new Error("the Delete's undo did not restore the length");
+  // The Remove button. The restored length is selected again through its
+  // band, and the inspector's Remove button commits one entry.
+  await click(page, [50, 27]);
+  const beforeRemove = await depth(page);
+  await page.locator("#remove").click();
+  await settled(page);
+  if ((await depth(page)) !== beforeRemove + 1) throw new Error("the Remove button committed " + ((await depth(page)) - beforeRemove) + " entries, not one");
+  if ((await notesOf(page, "length")).length) throw new Error("the Remove button left the length");
+  await undoKey(page);
+  await settled(page);
+  // The text size change. The drawn text mark keeps the selection, and
+  // chooseSize's commit on a selected text mark is one entry. The size is
+  // set to 15 first, because earlier rows leave the page's current size at
+  // their own choice and the draw must store a known size. The size row
+  // shows with the text tool active.
+  await page.locator("#tool-text").click();
+  await page.locator('#size-row button[data-size="15"]').click();
+  await click(page, [15, 88]);
+  await page.keyboard.type("spleen");
+  await page.keyboard.press("Enter");
+  await settled(page);
+  const textDrawn = (await snapshot(page)).find((note) => note.type === "text");
+  if (!textDrawn || textDrawn.size !== 15) throw new Error("the text mark did not draw at size 15: " + JSON.stringify(textDrawn && textDrawn.size));
+  const beforeSize = await depth(page);
+  await page.locator('#size-row button[data-size="28"]').click();
+  await settled(page);
+  const sized = (await snapshot(page)).find((note) => note.type === "text");
+  if (!sized || sized.size !== 28) throw new Error("the text size change did not take: " + JSON.stringify(sized && sized.size));
+  if ((await depth(page)) !== beforeSize + 1) throw new Error("the text size change committed " + ((await depth(page)) - beforeSize) + " entries, not one");
+  await undoKey(page);
+  await settled(page);
+  const unsized = (await snapshot(page)).find((note) => note.type === "text");
+  if (!unsized || unsized.size !== textDrawn.size) throw new Error("the size change's undo did not restore " + textDrawn.size + ": " + JSON.stringify(unsized && unsized.size));
+  // The spline control point add and delete. The Catmull-Rom square's
+  // evaluated ring bows above the control polygon and its top segment's
+  // midpoint is (35, 28.75), the marks-tools suite's hand-computed click,
+  // 1.57 screen px from the nearest ring vertex at this viewport's scale,
+  // inside the gesture's six screen pixel acceptance,
+  // packages/core/src/marks.ts' SPLINE_ADD_DISTANCE_PX.
+  await page.locator("#tool-spline").click();
+  await page.evaluate(() => { document.getElementById("spline-type").value = "catmullrom"; });
+  for (const at of [[30, 30], [40, 30], [40, 40], [30, 40]]) await click(page, at);
+  await page.keyboard.press("Enter");
+  await settled(page);
+  const splineBefore = (await notesOf(page, "spline")).at(-1);
+  if (!splineBefore || splineBefore.points.length !== 4) throw new Error("the spline did not draw four control points: " + JSON.stringify(splineBefore && splineBefore.points.length));
+  const beforeAdd = await depth(page);
+  await page.keyboard.down("Shift");
+  await click(page, [35, 28.75]);
+  await page.keyboard.up("Shift");
+  await settled(page);
+  const added = (await notesOf(page, "spline")).at(-1);
+  if (!added || added.points.length !== 5) throw new Error("the Shift click did not add a control point: " + JSON.stringify(added && added.points.length));
+  if ((await depth(page)) !== beforeAdd + 1) throw new Error("the control point add committed " + ((await depth(page)) - beforeAdd) + " entries, not one");
+  const beforeRemovePoint = await depth(page);
+  const deleteChord = process.platform === "darwin" ? "Meta" : "Control";
+  await page.keyboard.down(deleteChord);
+  await click(page, [35, 28.75]);
+  await page.keyboard.up(deleteChord);
+  await settled(page);
+  const removed = (await notesOf(page, "spline")).at(-1);
+  if (!removed || removed.points.length !== 4) throw new Error("the chord click did not delete the control point: " + JSON.stringify(removed && removed.points.length));
+  if ((await depth(page)) !== beforeRemovePoint + 1) throw new Error("the control point delete committed " + ((await depth(page)) - beforeRemovePoint) + " entries, not one");
+  seen.push("entry kinds pushed one entry each for Delete, Remove, the text size change and the spline control point add and delete");
+}
+
+// F-284 completion audit AC3 (e). The history key and button sit behind the
+// modal, the note input and the in-flight handle move guards. The walk is
+// read at the depth, so an undo that ran behind a guard moves the depth and
+// is red, and the handle move's own commit afterwards is exactly one entry.
+export async function observeHistoryGuards(page, seen) {
+  await openSynthetic(page);
+  await page.locator("#tool-length").click();
+  await drag(page, [50, 20], [50, 35]);
+  await settled(page);
+  const before = await depth(page);
+  // The modal guard: the headers modal is open, so the chord does nothing.
+  await page.locator("#headers").click();
+  await bounded("the headers modal never opened", page.waitForFunction(() => !modal.hidden));
+  await undoKey(page);
+  await page.waitForTimeout(150);
+  if ((await depth(page)) !== before) throw new Error("undo ran while the modal was open");
+  await page.keyboard.press("Escape");
+  await bounded("the headers modal never closed", page.waitForFunction(() => modal.hidden));
+  // The note input guard: the text tool's input is open, so the chord does
+  // nothing. The button is not driven here, because clicking it blurs the
+  // input and the blur commits the typed note first, which is the commit
+  // path and not the guard.
+  await page.locator("#tool-text").click();
+  await click(page, [15, 88]);
+  await bounded("the note input never opened", page.waitForFunction(() => !noteInput.hidden));
+  await undoKey(page);
+  await page.waitForTimeout(150);
+  if ((await depth(page)) !== before) throw new Error("undo ran while the note input was open");
+  await page.keyboard.press("Escape");
+  await bounded("the note input never closed", page.waitForFunction(() => noteInput.hidden));
+  // The in-flight handle move guard: the length's end handle is held, so
+  // the chord and the button do nothing until the release, and the release
+  // commits exactly the move's one entry.
+  await page.locator("#tool-length").click();
+  await click(page, [50, 27]);
+  const [hx, hy] = await client(page, 50, 35);
+  await page.mouse.move(hx, hy);
+  await page.mouse.down();
+  const [tx, ty] = await client(page, 56, 35);
+  await page.mouse.move(tx, ty, { steps: 4 });
+  await undoKey(page);
+  await page.locator("#undo-button").focus();
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(150);
+  if ((await depth(page)) !== before) throw new Error("undo ran while a handle move was in flight");
+  await page.mouse.up();
+  await settled(page);
+  if ((await depth(page)) !== before + 1) throw new Error("the handle move committed " + ((await depth(page)) - before) + " entries, not one");
+  seen.push("history guards held the modal, the note input and the handle move");
+}
+
+// F-284 completion audit AC3 (b) and (d). A save that carries marks on two
+// images and a key image loads as exactly one history entry through the
+// batch put, and undoing that load restores the pre-load records while the
+// key-image list stays, because the undo reverts records and never the
+// page's own key-image set.
+export async function observeLoadEntry(page, seen) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f284-"));
+  const downloads = [];
+  const onDownload = (download) => {
+    const path = join(folder, "save-" + downloads.length + "-" + download.suggestedFilename());
+    downloads.push(download.saveAs(path).then(() => path));
+  };
+  try {
+    await openSynthetic(page);
+    await page.locator("#tool-rect").click();
+    await drag(page, [10, 10], [20, 20]);
+    await settled(page);
+    await page.keyboard.press("ArrowDown");
+    await bounded("the next image never showed", page.waitForFunction(() => Boolean(activeViewport() && activeViewport().viewIndex === 1)));
+    await page.locator("#tool-length").click();
+    await drag(page, [10, 40], [10, 55]);
+    await settled(page);
+    // The key image flags the second image, so the save writes a Key
+    // Object Selection beside the study's measurement document.
+    await page.locator("#key-image").click();
+    page.on("download", onDownload);
+    await page.locator("#save-marks").click();
+    await bounded("the two-image save never settled", page.waitForFunction(() => /^(Saved|Nothing|There)/u.test(document.getElementById("status").textContent || "")));
+    const saved = await page.evaluate(() => document.getElementById("status").textContent);
+    if (!saved.startsWith("Saved")) throw new Error("the two-image save said " + JSON.stringify(saved));
+    // Undo the draws away and unflag the key image, so the load places
+    // both marks and the key image into an empty page. Which assertion
+    // carries the weight: the unflag premise below only runs its click
+    // when the two undos left the flag standing, the real store's
+    // behaviour, so a history apply that clears the key set skips the
+    // click and reaches the load with an empty key set. The load's undo
+    // assertion at the end is then the line that catches it, the key set
+    // read right after that undo with the flag set by the load alone.
+    await undoKey(page);
+    await settled(page);
+    await undoKey(page);
+    await settled(page);
+    const emptied = await notesCount(page);
+    if (emptied !== 0) throw new Error("the two undos left " + emptied + " marks");
+    if ((await page.evaluate(() => keyImages.size)) === 1) {
+      await page.locator("#key-image").click();
+    }
+    const flagged = await page.evaluate(() => keyImages.size);
+    if (flagged !== 0) throw new Error("the unflag left " + flagged + " key images");
+    page.off("download", onDownload);
+    const documents = await Promise.all(downloads);
+    if (documents.length !== 2) throw new Error("the save wrote " + documents.length + " files, not the document and the key object selection");
+    // The load: both images' records go into one batch put, one entry.
+    const loadDepth = await depth(page);
+    await page.locator("#marks-file").setInputFiles(documents);
+    await bounded("the load's status line never settled", page.waitForFunction(() => /^(Read|Nothing|There|Open)/u.test(document.getElementById("status").textContent || "")));
+    const loaded = await page.evaluate(() => {
+      let marks = 0;
+      for (const [, list] of notes) marks += list.length;
+      return { marks, keys: keyImages.size };
+    });
+    if (loaded.marks !== 2) throw new Error("the load left " + loaded.marks + " marks, not the rectangle and the length");
+    if (loaded.keys !== 1) throw new Error("the load left " + loaded.keys + " key images, not the flagged image");
+    if ((await depth(page)) !== loadDepth + 1) throw new Error("the two-image load committed " + ((await depth(page)) - loadDepth) + " entries, not one");
+    // The undo: the records go back to the pre-load emptiness, and the
+    // key-image list stays.
+    await undoKey(page);
+    await settled(page);
+    const undone = await page.evaluate(() => {
+      let marks = 0;
+      for (const [, list] of notes) marks += list.length;
+      return { marks, keys: keyImages.size };
+    });
+    if (undone.marks !== 0) throw new Error("the load's undo left " + undone.marks + " marks");
+    if (undone.keys !== 1) throw new Error("the load's undo reverted the key-image list: " + undone.keys);
+    seen.push("load committed one entry over two images and the undo kept the key image");
+  } finally {
+    page.off("download", onDownload);
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+// F-284 completion audit AC3 (a). The three in-flight /measure reply cases.
+// The suite holds the second /measure post of each case for three seconds
+// through a Playwright route, so the first move's reply is still in flight
+// across the erase and the undo: an erase aborts only the video requests,
+// page.html's deleteSelected cancelling the video measurement alone. The
+// late reply is addressed to the note id and revision the move's rebuild
+// gave it, and the rebuilt notes of the undo take fresh ids from nextNote
+// and revisions from the page-wide counter, so the late reply cannot match
+// and the mark keeps its own measurement. The length golds are hand
+// computed from the synthetic's Pixel Spacing "0.7\0.5", row 0.7 mm then
+// column 0.5 mm, PS3.3 C.7.6.2: 15 rows is 10.5 mm, the move to five
+// columns out is hypot(2.5, 10.5) = 10.79 mm and reads 10.8 mm, and five
+// columns alone is 2.5 mm.
+const MEASURE_LATE_MS = 3000;
+const MEASURE_QUICK_MS = 150;
+
+/** Hold the `late`th /measure post for MEASURE_LATE_MS, the rest for 150 ms. */
+async function holdMeasure(page, late) {
+  let count = 0;
+  await page.route("**/measure", async (route) => {
+    count += 1;
+    await new Promise((resolve) => setTimeout(resolve, count === late ? MEASURE_LATE_MS : MEASURE_QUICK_MS));
+    await route.continue();
+  });
+}
+
+async function dropMeasure(page) {
+  await page.unroute("**/measure");
+}
+
+export async function observeInflightReplies(page, seen) {
+  await openSynthetic(page);
+  /** The length notes whose first point sits within one image px of `x`. */
+  const nearLengths = (x) => page.evaluate((want) => {
+    const found = [];
+    for (const [, list] of notes) for (const note of list) if (note.type === "length") {
+      if (Math.abs(note.points[0].x - want) < 1) {
+        found.push({
+          id: note.id,
+          points: note.points.map((point) => ({ x: point.x, y: point.y })),
+          label: noteText(note)
+        });
+      }
+    }
+    return found;
+  }, x);
+  // Case 1: the undo while a reply is in flight. The route is installed
+  // before the draw, so the held second post is the move's reply. The undo
+  // restores the drawn geometry, and the restored mark shows its own
+  // 10.5 mm, not the held move's 10.8 mm.
+  await holdMeasure(page, 2);
+  await page.locator("#tool-length").click();
+  await drag(page, [15, 30], [15, 45]);
+  try {
+    await settled(page);
+    const drawn = (await nearLengths(15)).at(-1);
+    if (drawn.label !== "10.5 mm") throw new Error("the drawn length read " + JSON.stringify(drawn.label) + ", not 10.5 mm");
+    const [hx, hy] = await client(page, 15, 45);
+    const [tx, ty] = await client(page, 20, 45);
+    await page.mouse.move(hx, hy);
+    await page.mouse.down();
+    await page.mouse.move(tx, ty, { steps: 4 });
+    await page.mouse.up();
+    await undoKey(page);
+    await settled(page);
+    const restored = (await nearLengths(15)).at(-1);
+    if (!restored || JSON.stringify(restored.points) !== JSON.stringify(drawn.points)) {
+      throw new Error("the undo during the in-flight reply did not restore the drawn length");
+    }
+    if (restored.label !== "10.5 mm") throw new Error("the restored mark showed " + JSON.stringify(restored.label) + ", not its own 10.5 mm");
+    // Wait past the held reply's landing and read again: the dropped reply
+    // must have left the label alone.
+    await page.waitForTimeout(MEASURE_LATE_MS);
+    const afterLate = (await nearLengths(15)).at(-1);
+    if (!afterLate || afterLate.label !== "10.5 mm") throw new Error("the late reply moved the label to " + JSON.stringify(afterLate && afterLate.label));
+    seen.push("in-flight reply dropped for the undo's restored mark");
+  } finally {
+    await dropMeasure(page);
+  }
+  // Case 2: draw, move, erase, undo, move again. The first move's reply is
+  // held across the erase and the undo, and the second move's own reply is
+  // correct, so the mark shows 2.5 mm and keeps it when the held reply
+  // lands. The erase click sits 0.8 image px off the moved length's line,
+  // about 4 client px, inside the ten screen pixel radius, AC1's route.
+  await holdMeasure(page, 2);
+  await page.locator("#tool-length").click();
+  await drag(page, [40, 30], [40, 45]);
+  try {
+    await settled(page);
+    const [hx, hy] = await client(page, 40, 45);
+    const [m1x, m1y] = await client(page, 45, 45);
+    await page.mouse.move(hx, hy);
+    await page.mouse.down();
+    await page.mouse.move(m1x, m1y, { steps: 4 });
+    await page.mouse.up();
+    // The erase while the move's reply is in flight.
+    await page.locator("#tool-eraser").click();
+    await click(page, [41.5, 37]);
+    await bounded("the erase during the in-flight reply never took the length", page.waitForFunction(() => {
+      let count = 0;
+      for (const [, list] of notes) for (const note of list) if (note.type === "length" && Math.abs(note.points[0].x - 40) < 1) count += 1;
+      return count === 0;
+    }));
+    await undoKey(page);
+    await settled(page);
+    // The undo restores the moved geometry, the case's premise.
+    const restored = (await nearLengths(40)).at(-1);
+    if (!restored || restored.label !== "10.8 mm") {
+      throw new Error("the undo did not restore the moved length at 10.8 mm: " + JSON.stringify(restored && restored.label));
+    }
+    // Move it again.
+    await page.locator("#tool-length").click();
+    await click(page, [42, 37]);
+    const [h2x, h2y] = await client(page, 45, 45);
+    const [m2x, m2y] = await client(page, 45, 30);
+    await page.mouse.move(h2x, h2y);
+    await page.mouse.down();
+    await page.mouse.move(m2x, m2y, { steps: 4 });
+    await page.mouse.up();
+    await settled(page);
+    const moved = (await nearLengths(40)).at(-1);
+    if (!moved || moved.label !== "2.5 mm") throw new Error("the second move read " + JSON.stringify(moved && moved.label) + ", not 2.5 mm");
+    await page.waitForTimeout(MEASURE_LATE_MS);
+    const afterLate = (await nearLengths(40)).at(-1);
+    if (!afterLate || afterLate.label !== "2.5 mm") throw new Error("the first move's late reply moved the label to " + JSON.stringify(afterLate && afterLate.label));
+    seen.push("in-flight reply dropped across the erase, the undo and the second move");
+  } finally {
+    await dropMeasure(page);
+  }
+  // Case 3: move the same length twice, erase it and undo. The rebuilt
+  // note takes a fresh id from nextNote, its own reply lands first and is
+  // correct, and the first move's stale reply, addressed to the erased
+  // note's id, cannot match and is dropped.
+  await holdMeasure(page, 2);
+  await page.locator("#tool-length").click();
+  await drag(page, [70, 30], [70, 45]);
+  try {
+    await settled(page);
+    const [hx, hy] = await client(page, 70, 45);
+    const [m1x, m1y] = await client(page, 75, 45);
+    await page.mouse.move(hx, hy);
+    await page.mouse.down();
+    await page.mouse.move(m1x, m1y, { steps: 4 });
+    await page.mouse.up();
+    // The second press at the moved handle, which the first move's rebuild
+    // still owns at the same geometry, then the move to (75, 30). No
+    // settle between the moves: the first move's reply stays in flight.
+    const [h2x, h2y] = await client(page, 75, 45);
+    await page.mouse.move(h2x, h2y);
+    await page.mouse.down();
+    const [m2x, m2y] = await client(page, 75, 30);
+    await page.mouse.move(m2x, m2y, { steps: 4 });
+    await page.mouse.up();
+    await settled(page);
+    const erased = (await nearLengths(70)).at(-1);
+    if (!erased || erased.label !== "2.5 mm") throw new Error("the twice moved length read " + JSON.stringify(erased && erased.label) + ", not 2.5 mm");
+    await page.locator("#tool-eraser").click();
+    await click(page, [72, 31]);
+    await bounded("the erase never took the twice moved length", page.waitForFunction(() => {
+      let count = 0;
+      for (const [, list] of notes) for (const note of list) if (note.type === "length" && Math.abs(note.points[0].x - 70) < 1) count += 1;
+      return count === 0;
+    }));
+    await undoKey(page);
+    await settled(page);
+    const rebuilt = (await nearLengths(70)).at(-1);
+    if (!rebuilt || JSON.stringify(rebuilt.points) !== JSON.stringify(erased.points)) {
+      throw new Error("the undo did not rebuild the twice moved length");
+    }
+    if (rebuilt.id === erased.id) throw new Error("the rebuilt note reused the erased note's id " + erased.id);
+    if (rebuilt.label !== "2.5 mm") throw new Error("the rebuilt note showed " + JSON.stringify(rebuilt.label) + ", not its own 2.5 mm");
+    await page.waitForTimeout(MEASURE_LATE_MS);
+    const afterLate = (await nearLengths(70)).at(-1);
+    if (!afterLate || afterLate.label !== "2.5 mm") throw new Error("the first move's stale reply moved the label to " + JSON.stringify(afterLate && afterLate.label));
+    if (JSON.stringify(afterLate.points) !== JSON.stringify(erased.points)) throw new Error("the stale reply moved the points");
+    seen.push("in-flight stale reply dropped for the rebuilt note's fresh id");
+  } finally {
+    await dropMeasure(page);
+  }
+  seen.push("in-flight replies dropped for the undo, the second move and the fresh id");
+}
+
 // F-284 review pass 1, D5. Before any folder opens neither module has
 // loaded, so the build is not known to be absent: both buttons sit
 // disabled on the empty stack, and Ctrl+Z says nothing false. AC8's named
@@ -3114,6 +3702,13 @@ async function problemsOf(seen) {
   if (!seen.some((line) => line.startsWith("history saved one study"))) problems.push("the history study row did not run");
   if (!seen.some((line) => line.startsWith("partly replaced image kept"))) problems.push("the partly replaced row did not run");
   if (!seen.some((line) => line.startsWith("no-UID images round tripped"))) problems.push("the no-UID row did not run");
+  if (!seen.some((line) => line.startsWith("etdrs rebuild kept"))) problems.push("the etdrs laterality row did not run");
+  if (!seen.some((line) => line.startsWith("entry kinds pushed"))) problems.push("the entry kinds row did not run");
+  if (!seen.some((line) => line.startsWith("history guards held"))) problems.push("the history guards row did not run");
+  if (!seen.some((line) => line.startsWith("load committed one entry"))) problems.push("the load entry row did not run");
+  if (!seen.some((line) => line.startsWith("in-flight reply dropped"))) problems.push("the in-flight undo and second move rows did not run");
+  if (!seen.some((line) => line.startsWith("in-flight stale reply dropped"))) problems.push("the in-flight fresh id row did not run");
+  if (!seen.some((line) => line.startsWith("in-flight replies dropped"))) problems.push("the in-flight row did not run");
   if (!seen.some((line) => line.startsWith("empty page history"))) problems.push("the before-open row did not run");
   if (!seen.some((line) => line.startsWith("absent build"))) problems.push("the absent build row did not run");
   if (!seen.some((line) => line.startsWith("remote refusals"))) problems.push("the remote row did not run");
@@ -3153,6 +3748,12 @@ async function main() {
     await observeHistoryStudy(page, seen);
     await observeReplacedPart(page, seen);
     await observeNoUid(page, seen);
+    await observeEtdrsLaterality(page, seen);
+    await observeEtdrsRebuildSide(page, seen);
+    await observeEntryKinds(page, seen);
+    await observeHistoryGuards(page, seen);
+    await observeLoadEntry(page, seen);
+    await observeInflightReplies(page, seen);
     await browser.close();
     await observeAbsentBuild(server.url, chromium, seen);
     await observeRemote(chromium, binary, seen);
@@ -3162,7 +3763,7 @@ async function main() {
       failed = true;
     } else {
       for (const line of seen) console.log(line);
-      console.log("the eraser, the sculptor, the undo and redo controls, the cap, the kind round trip with the save, load and recolour, the etdrs history and spacing, the unsaved kind, the history's study scope, the partly replaced load, the no-UID images, the absent build and the remote refusals all behave as the plan states, and the drawn grey bytes are unchanged");
+      console.log("the eraser with its restored label, the sculptor, the undo and redo controls, the cap, the kind round trip with the save, load and recolour, the etdrs history and spacing, the unsaved kind, the history's study scope, the partly replaced load, the no-UID images, the etdrs laterality rebuild, the etdrs rebuild's own image, the entry kinds, the history guards, the one-entry load with its key images, the in-flight reply drops, the absent build and the remote refusals all behave as the plan states, and the drawn grey bytes are unchanged");
     }
   } catch (error) {
     console.error(error);
