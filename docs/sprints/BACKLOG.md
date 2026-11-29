@@ -459,6 +459,7 @@ their actual viewer workflow and matrix evidence before completion.
 | F-288 | E38.74 | S49 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w | F-265 | done |
 | F-289 | E38.75 | - | One grey quantizer for both viewer routes: the local preview route and the remote route quantize a linear grey window through the same rule, so a series window or preset draws the same byte on both, measured over every stored value of a fixture, replacing today's measured one-code divergence between display_index and the reference's 1024-wide ramp, with the oracle deciding which rule both follow | Rust | 1w | F-202 | pending |
 | F-292 | E38.76 | - | Arrow labels survive Save and Load marks: a saved arrow's label is written to and read back from its DICOM SR TID 1500 group, so Load marks restores it as undo already does, with a round trip row for every labelled kind | All | 1w | F-284 | pending |
+| F-293 | E38.77 | - | Crosshair rotation and oblique cells following the linked cursor: an ocelli-volume oblique provider carries a centre and a roll, so dragging a crosshair rotates the other viewports about the dragged viewport's normal around the cursor point, and an oblique cell follows the patient-space cursor | All | 3w | F-252, F-203 | pending |
 
 ### M14, Out-of-core volume streaming
 
