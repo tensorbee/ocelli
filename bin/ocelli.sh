@@ -420,6 +420,7 @@ run_gate() {
                    tools/bench/tests/folder_viewer_dev_test.mjs \
                    tools/bench/tests/tier_startup_test.mjs \
                    tools/bench/tests/viewer_work_test.mjs \
+                   tools/bench/tests/viewer_mpr_work_test.mjs \
                    tools/bench/tests/viewer_colour_frame_test.mjs \
                    tools/bench/tests/viewer_auto_window_peak_test.mjs \
                    tools/bench/tests/viewer_icc_frame_guard_test.mjs \

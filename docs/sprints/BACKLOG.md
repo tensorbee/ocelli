@@ -429,11 +429,11 @@ their actual viewer workflow and matrix evidence before completion.
 | F-ID | Epic ref | Sprint | Story | Layer | Est | Depends on | Status |
 |------|----------|--------|-------|-------|-----|------------|--------|
 | F-202 | E38.12 | S49 | Worker decode and owned frame render in the single showcase viewer | All | 6w | F-245, F-198, F-231, F-236 | in-progress |
-| F-203 | E38.13 | S49 | Orthographic and oblique MPR in the single showcase viewer | All | 6w | F-202, F-245, F-197, F-052, F-053, F-X004 | pending |
+| F-203 | E38.13 | S49 | Orthographic and oblique MPR in the single showcase viewer | All | 6w | F-202, F-245, F-197, F-052, F-053, F-X004 | in-progress |
 | F-204 | E38.14 | S47 | One stored pixel per device pixel in the single showcase viewer | All | 2w | F-245, F-207 | done |
 | F-205 | E38.15 | S47 | Validated shared preferences in the single showcase viewer | All | 3w | F-245, F-214 | done |
 | F-245 | E38.40 | S49 | One showcase viewer for local, DICOMweb and future user-facing workflows | All | 4w | F-207, F-228, F-231, F-021 | in-progress |
-| F-246 | E38.41 | S49 | Nearest and linear display interpolation controls in the showcase | All | 3w | F-202, F-245, F-194 | pending |
+| F-246 | E38.41 | S49 | Nearest and linear display interpolation controls in the showcase | All | 3w | F-202, F-245, F-194 | in-progress |
 | F-247 | E38.42 | S49 | DICOM overlay planes and display shutters drawn in the showcase | All | 4w | F-202, F-245, F-193 | in-progress |
 | F-248 | E38.43 | S48 | Image and region histograms in the showcase | All | 3w | F-202, F-245, F-075, F-211 | done |
 | F-249 | E38.44 | S48 | Searchable recursive metadata browser in the showcase | All | 4w | F-202, F-245, F-225 | done |
@@ -452,12 +452,13 @@ their actual viewer workflow and matrix evidence before completion.
 | F-262 | E38.57 | S50 | One-viewer feature inventory, parity matrix and standing workflow gate | All | 3w | F-202, F-203, F-204, F-205, F-245, F-246, F-247, F-248, F-249, F-250, F-251, F-252, F-253, F-254, F-255, F-256, F-257, F-258, F-259, F-260, F-261, F-263, F-283, F-284, F-264, F-241, F-242, F-265 | pending |
 | F-263 | E38.58 | S48 | Additional ROI tools and measurement document save/load in the showcase | All | 6w | F-245, F-202, F-211, F-215 | done |
 | F-264 | E38.59 | S49 | Segmentation editing and DICOM interchange in the showcase | All | 5w | F-251, F-263, F-284, F-080, F-095, F-096 | pending |
-| F-283 | E38.71 | S49 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | All | 5w | F-263, F-246, F-202, F-245 | pending |
-| F-284 | E38.72 | S49 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w | F-263, F-095 | pending |
+| F-283 | E38.71 | S49 | Rotation, advanced magnify, slice intersection and overlay grid controls in the showcase | All | 5w | F-263, F-246, F-202, F-245 | in-progress |
+| F-284 | E38.72 | S49 | Annotation eraser, sculptor and visible undo and redo in the showcase | All | 3w | F-263, F-095 | in-progress |
 | F-265 | E38.60 | S48 | Bounded ECG waveform reading and display in the single showcase viewer | All | 6w | F-245, F-202, F-017 | done |
 | F-285 | E38.73 | - | ECG first draw benchmark subject and runner for the showcase | All | 2w | F-265 | pending |
 | F-288 | E38.74 | S49 | Measured cornerstone comparison of ECG waveform viewing in the showcase | All | 1w | F-265 | done |
 | F-289 | E38.75 | - | One grey quantizer for both viewer routes: the local preview route and the remote route quantize a linear grey window through the same rule, so a series window or preset draws the same byte on both, measured over every stored value of a fixture, replacing today's measured one-code divergence between display_index and the reference's 1024-wide ramp, with the oracle deciding which rule both follow | Rust | 1w | F-202 | pending |
+| F-292 | E38.76 | - | Arrow labels survive Save and Load marks: a saved arrow's label is written to and read back from its DICOM SR TID 1500 group, so Load marks restores it as undo already does, with a round trip row for every labelled kind | All | 1w | F-284 | pending |
 
 ### M14, Out-of-core volume streaming
 

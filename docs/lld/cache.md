@@ -1,7 +1,7 @@
 # Cache
 
-**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279
-**Last updated:** 2026-11-25
+**F-IDs that contributed:** F-031, F-032, F-033, F-034, F-035, F-036, F-043, F-047, F-101, F-113, F-119, F-216, F-226, F-224, F-231, F-213, F-227, F-246, F-248, F-275, F-279, F-203
+**Last updated:** 2026-11-28
 
 One budget, three tiers, explicit eviction. HLD section 8's sentence, and HLD
 section 20's `Budgeted` trait and `Lru<K, V>`, made into `crates/ocelli-cache`.
@@ -190,6 +190,19 @@ plane. The viewer uses `CacheTier::Decoded`, because the frames are what the
 budget limits. The posted bytes share that budget until the viewer removes
 them with `Lru::remove`. They are not a second cache and they are not
 `CacheTier::Encoded`. No production cache in this crate uses that tier.
+
+F-203's volume worker is the second external consumer, and it lives in the
+browser rather than in this process. Its residency budget is 256 MiB of
+assembled volume, `VOLUME_RESIDENCY_BYTES` in
+`crates/ocelli-wasm/src/volume.rs`, held in the worker's own wasm linear
+memory outside the `Lru` budget above and not reported by `GET /held`. An MPR
+series on the local route is therefore held twice, the volume's slices in
+this `Lru` and the assembled volume in the worker's linear memory. The worker
+refuses a series whose grouped planes exceed that budget before any decode
+runs, `VolumeError::ResidencyExceeded`, and when a new construct would pass
+the budget's sum it evicts only the residencies no other viewport holds,
+least recently used first, and refuses with the table untouched when even
+all of them together free too little.
 
 An upload is held only while it is read and decoded. The folder viewer keeps
 at most four request bodies at once. That four is the coefficient of `S_max`

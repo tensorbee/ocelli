@@ -1,7 +1,7 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288
-**Last updated:** 2026-11-24
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-203
+**Last updated:** 2026-11-28
 
 The contract every tier-gated feature declares, and the distinction between a
 working primary path, a declared fallback and an unavailable feature. This is
@@ -232,6 +232,22 @@ not a tier answer. F-288 measured cornerstone3D 5.8.2's ECG viewport on the
 same synthetic records. Its named differences are recorded in
 `docs/lld/oracle.md`, section "ECG waveform comparison, F-288", and in the
 More page's F-265 row, and the comparison adds no tier answer of its own.
+
+F-203's orthographic and oblique MPR in the showcase declares its three tier
+states on the local route in phase 1. Tier A and tier B are `Available`
+through `RenderGraph::show_ortho` and the shared stack pass, the presence
+mask beside the texture in the same upload. On wasm32 the device opens on a
+fresh adapter the browser answers with, refused unless the fresh adapter's
+facts, full limits and full feature set match the resolved candidate's, and
+the tier resolves once per worker, so an MPR cell's bind never runs a second
+detection. Tier C is `Available` through `present_cpu_plane` into the cell's
+own slot, with the same named-plane and oblique answers the F-X004 contract
+declares. A sheared or tilted stack is refused as a volume source before any
+plane is read, on every tier. The DICOMweb remote route is phase 2: a series
+a remote frame owns refuses MPR by name, and moving that wording to
+available is owned by F-203 phase 2. The two bench subjects
+`viewer.mpr_first_plane` and `viewer.mpr_plane_step` are registered in
+`tools/bench/subjects.json`, and no timing is claimed.
 
 ## What this contract does not build
 

@@ -626,6 +626,22 @@ const config = tseslint.config(
     },
   },
   {
+    // F-203's MPR workload driver. The file runs under node and takes the
+    // node globals from the bench block above, and its Buffer is imported
+    // from node:buffer like every other bench file's. The callbacks it hands
+    // to Playwright run in Chromium against the folder viewer, so the browser
+    // globals they use, other than the bench block's timers, are named here.
+    files: ["tools/bench/src/viewer_mpr_work.mjs"],
+    languageOptions: {
+      globals: {
+        window: "readonly",
+        document: "readonly",
+        performance: "readonly",
+        Event: "readonly",
+      },
+    },
+  },
+  {
     // F-208's browser checks of the folder viewer, the displayed aspect and
     // the pointer readout. They run under node and hand Playwright callbacks
     // that read the page's DOM and call the page's own top-level functions
