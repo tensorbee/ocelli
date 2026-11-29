@@ -1,7 +1,7 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203
-**Last updated:** 2026-11-28
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-284
+**Last updated:** 2026-11-29
 
 The contract every tier-gated feature declares, and the distinction between a
 working primary path, a declared fallback and an unavailable feature. This is
@@ -223,6 +223,15 @@ unsaved. The livewire cost follows the reference's rules. The P1-AC4 node
 comparison against the pinned LivewireScissors was run and recorded in
 `geometry.md`, and the queue and snapped-anchor divergence stays named, D14,
 not measured.
+
+F-284's eraser, sculptor and undo and redo controls declare the same answer in
+every tier. The four are page JavaScript over the already-held frame and SVG
+ink: the near test and sculpt push run client-side geometry on drawn points,
+and the history store mutates annotation records in the page, so they resolve
+no adapter and are available identically on tier A, tier B and tier C. They
+are unavailable by name without the built `packages/core/dist`, the same
+refusal the other F-263 controls declare, and the remote frame refuses them by
+name, since a held remote frame carries no local mark document to edit.
 
 The F-265 waveform route declares the same answer in every tier. The local
 route reads and calibrates in the native process and draws on the page's 2D

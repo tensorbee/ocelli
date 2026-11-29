@@ -11837,8 +11837,13 @@ function noteFromGroup(group, key) {
     // facts, because an undo can run while an image of another spacing is
     // displayed. A refusal leaves the record in the store and reports the
     // named sentence.
+    // The rebuild passes the same side flag placement does, computed from
+    // the record's own image, so two call sites of one rule agree. The
+    // flag does not move the grid, packages/core/src/marks.ts, it only
+    // names the side the readout cites.
+    const laterality = etdrsImageLaterality(imageForKey(key));
     const built = typeof coreModule.etdrsMarks === "function"
-      ? coreModule.etdrsMarks("etdrs-" + String(++etdrsCounter), { x: mark.points[0].x, y: mark.points[0].y }, mark.rowSpacing, false)
+      ? coreModule.etdrsMarks("etdrs-" + String(++etdrsCounter), { x: mark.points[0].x, y: mark.points[0].y }, mark.rowSpacing, laterality === "L")
       : null;
     if (!built || !built.ok) {
       status.textContent = "The ETDRS grid needs a centre on the image.";
@@ -11849,7 +11854,7 @@ function noteFromGroup(group, key) {
     // history continues past the rebuild.
     note.rowSpacing = mark.rowSpacing;
     note.marks = built.marks.map((one) => one.points.map((item) => ({ x: item.x, y: item.y })));
-    note.laterality = etdrsImageLaterality(imageForKey(key));
+    note.laterality = laterality;
   }
   return note;
 }

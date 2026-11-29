@@ -748,8 +748,9 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    pixels of the first anchor. The ETDRS grid needs isotropic Pixel
    Spacing or Imager Pixel Spacing, and its pointer readout names the
    region, with the nasal or temporal side when the image's Image
-   Laterality, or else its Laterality, names one. The drag probe shows the column, row and modality value while
-   held and keeps nothing. The eraser removes every mark on the image
+   Laterality, or else its Laterality, names one. The drag probe shows
+   the column, row and modality value while held and keeps nothing. The
+   eraser removes every mark on the image
    whose drawn geometry comes within ten screen pixels of the click, in
    one undo step, and Undo brings it back. The sculptor pushes a freehand
    or spline mark to the edge of the cursor circle, the circle sized from
