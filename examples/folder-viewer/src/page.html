@@ -5094,19 +5094,23 @@ async function postPreview(image, headers, signal, options = {}) {
       (id, ownedSignal) => sendPreview(image, headers, id, ownedSignal));
   }
   let id = await ensureFile(image.file);
-  // F-246, review pass 7, D1. The caller's `sent` runs once this request is
-  // dispatched, so a schedule that must follow the visible request on the
-  // wire is hosted by the builder instead of guessing at the dispatch from
-  // outside the awaited file id.
+  // F-246, the lead ruling after review pass 11, D1. The caller's `sent`
+  // runs only once this function holds a reply whose status is not 410, so
+  // the neighbour prefetch is scheduled from the visible draw's reply and
+  // never in the same task as the visible fetch: no neighbour request
+  // exists until the server has answered the visible one, which is what
+  // makes the server admit the visible draw first across the browser's
+  // own connections. A visible fetch that refuses or is aborted
+  // throws past this line and schedules nothing, and a 410 reply schedules
+  // nothing either, including one a retried request answers with again.
   const sent = options.sent;
-  let pending = sendPreview(image, headers, id, signal);
-  if (sent) sent();
-  let response = await pending;
+  let response = await sendPreview(image, headers, id, signal);
   if (response.status === 410 && id) {
     filePosts.delete(image.file);
     id = await ensureFile(image.file);
     response = await sendPreview(image, headers, id, signal);
   }
+  if (sent && response.status !== 410) sent();
   return response;
 }
 

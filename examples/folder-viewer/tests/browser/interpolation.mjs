@@ -525,10 +525,12 @@ function tileState(page, cell, tile, points) {
 
 /** Preview request header capture that always forwards the real response.
  *
- * Each entry records the order the server receives the request in (the
- * array order) and, once the forwarded reply has come back, the order the
- * reply was served in. A request whose forwarding failed, as at teardown or
- * on an abort, keeps a null `served`. */
+ * Each entry records the order the page dispatches the request in (the
+ * array order, which is the order the route handler saw, not the order the
+ * server admitted them: the page's fetches race across connections, review
+ * pass 11, D1) and, once the forwarded reply has come back, the order the
+ * route handler's forwards came back in. A request whose forwarding failed,
+ * as at teardown or on an abort, keeps a null `served`. */
 function capturePreviews(page) {
   const state = { headers: [], served: 0 };
   page.route("**/preview", async (route) => {
@@ -1433,7 +1435,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       .filter((served) => served !== null);
     assert.ok(pass9ZoomServed.length >= 1, "the zoom-in change's request is answered");
     assert.equal(Math.min(...pass9ZoomServed), pass9ZoomDraws[0].served,
-      "the visible draw's reply is the first the server answers after the zoom-in");
+      "the visible draw's forward is the first of the zoom-in change's forwards to come back");
     // The change after the zoom-in, then the scroll: each asks for the
     // drawn image alone, and the grey the reader is looking at stays in the
     // cache, because no neighbour reply evicted it.
@@ -1621,10 +1623,12 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // gate, and the honoured draw must not wait behind them.
     await waitGateIdle(page);
     let drawHonoured = null;
-    // The honoured draw is the scroll's own request, first on the wire
-    // (review pass 7, D1), and the gate was drained before the ratio
-    // change, so the wait covers one render, about six seconds measured on
-    // this host, inside the suite's twenty second display-wait margin.
+    // The honoured draw is the scroll's own request, first in the page's
+    // dispatch order, which is not the server's admission order (review
+    // pass 7, D1, review pass 11, D1), and the gate was drained before the
+    // ratio change, so the wait covers one render, about six seconds
+    // measured on this host, inside the suite's twenty second display-wait
+    // margin.
     for (let waited = 0; waited < 200; waited += 1) {
       drawHonoured = await page.evaluate(() => {
         const vp = viewports[0];
@@ -1829,8 +1833,10 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       "the refused invert keeps the drawn bytes");
     await changeRatio(page, pass4Session, 1);
     let invertedDraw = null;
-    // The cleared draw is the row's own request, first on the wire (review
-    // pass 7, D1), and the gate was drained after the drag row, so the
+    // The cleared draw is the row's own request, first in the page's
+    // dispatch order, which is not the server's admission order (review
+    // pass 7, D1, review pass 11, D1), and the gate was drained after the
+    // drag row, so the
     // wait covers one render, about six seconds measured on this host,
     // inside the suite's twenty second display-wait margin.
     for (let waited = 0; waited < 200; waited += 1) {
@@ -1883,13 +1889,16 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // display grey is larger than half the page's cache budget, so a
     // neighbour's grey cannot sit beside the drawn one and no neighbour is
     // prefetched at all. The capture records the requests in the order the
-    // server receives them and each reply in the order it is served: the
-    // visible draw's own request is received first and its reply is served
-    // before any other. The request headers cannot tell the visible request
-    // from a neighbour's, because every image of this series stores one
-    // frame and the press sends every request with the headers of the
-    // state it names, so each request is told by the file post id the page
-    // holds for its image.
+    // page dispatches them and each reply in the order the route handler's
+    // forwards came back, which is the page's dispatch order and not the
+    // server's admission order: the visible draw's own request is
+    // dispatched first and its forward comes back before the others. The
+    // server's admission order itself is the review pass 11 row's, which
+    // observes the requests with no interception. The request headers
+    // cannot tell the visible request from a neighbour's, because every
+    // image of this series stores one frame and the press sends every
+    // request with the headers of the state it names, so each request is
+    // told by the file post id the page holds for its image.
     const pressMark = previews.headers.length;
     // The previous row's neighbour renders may still be queued at the
     // render gate, and the press's own draw must not wait behind them, so
@@ -1909,10 +1918,12 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     }));
     assert.ok(firstZoomRequest, "the zoomed state change asks for the drawn image");
     assert.equal(firstZoomRequest.id, zoomAsked.ids[zoomAsked.viewIndex],
-      "the visible draw's request is the first the server receives");
+      "the visible draw's request is the first the page dispatches");
     let unInvertedDraw = null;
-    // The redraw is the press's own request, first on the wire and first
-    // served among this press's requests (review pass 7, D1), and the gate
+    // The redraw is the press's own request, first in the page's dispatch
+    // order, which is not the server's admission order (review pass 7, D1,
+    // review pass 11, D1), and its forward the first of the press's
+    // forwards to come back, and the gate
     // was drained before the press, so the wait covers one render, about
     // six seconds measured on this host, inside the suite's twenty second
     // display-wait margin.
@@ -1936,12 +1947,12 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     assert.equal(unInvertedDraw.zoomMode1.length, 1,
       "the zoomed state change asks for the drawn image alone: a neighbour's grey cannot fit the cache budget beside the drawn one (review pass 8, D1)");
     assert.equal(unInvertedDraw.neighboursServed, 0,
-      "the visible draw lands before any neighbour reply is served");
+      "the visible draw's forward comes back before any neighbour's");
     const zoomServed = unInvertedDraw.zoomMode1
       .map((request) => request.served).filter((served) => served !== null);
     assert.ok(zoomServed.length >= 1, "the zoomed state change's own requests are answered");
     assert.equal(Math.min(...zoomServed), unInvertedDraw.zoomMode1[0].served,
-      "the visible draw's reply is the first the server answers");
+      "the visible draw's forward is the first of the press's forwards to come back");
     assert.equal(await page.evaluate(() => viewports[0].invert), false,
       "the toggle cleared the refused invert");
     const unInvertedState = await cellState(page, 0, pass4Points);
@@ -2098,7 +2109,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     assert.equal(pass8SecondDraws.length, 1,
       "the second change asks for the drawn image alone the same way");
     assert.equal(pass8SecondDraws[0].served, pass8ServedBefore + 1,
-      "the second draw's reply is the first the server serves after the second change");
+      "the second draw's forward is the first of the second change's forwards to come back");
     assert.ok(pass8SecondPainted - pass8SecondAsked <= 2 * (pass8FirstPainted - pass8FirstAsked),
       "the second change paints within one render of being asked, twice the first change's own measured render at most");
     assert.ok(pass8ScrollPaint.key && !pass8ScrollPaint.busy,
@@ -2112,7 +2123,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     assert.equal(pass8MovedDraws.length, 1,
       "the scroll asks for the frame it names alone");
     assert.equal(pass8MovedDraws[0].served, pass8MovedServedBefore + 1,
-      "the scroll's reply is the first the server serves after the scroll");
+      "the scroll's forward is the first of the scroll's forwards to come back");
     assert.ok(pass8MovedPainted - pass8MovedAsked <= 2 * (pass8ScrollPainted - pass8ScrollAsked),
       "the scroll paints within one render of being asked, twice the first change's own measured render at most");
     assert.ok(pass8BackPaint.key && !pass8BackPaint.busy,
@@ -2161,8 +2172,10 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       "the refused overlay toggle keeps the drawn bytes");
     await changeRatio(page, pass4Session, 1);
     let maskDraw = null;
-    // The draw is the state change's own request, first on the wire and
-    // first served among its requests (review pass 7, D1), and the gate
+    // The draw is the state change's own request, first in the page's
+    // dispatch order, which is not the server's admission order (review
+    // pass 7, D1, review pass 11, D1), and its forward the first of the
+    // change's forwards to come back, and the gate
     // was drained after the previous row, so the wait covers one render,
     // about six seconds measured on this host, inside the suite's twenty
     // second display-wait margin.
@@ -2187,8 +2200,10 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     await page.locator("#toggle-overlays").click();
     await page.waitForFunction((on) => showPresentationMask === on, maskBefore, { timeout: 20000 });
     let maskRestored = null;
-    // The redraw is the toggle's own request, first on the wire and first
-    // served among its requests (review pass 7, D1), and the gate was
+    // The redraw is the toggle's own request, first in the page's dispatch
+    // order, which is not the server's admission order (review pass 7, D1,
+    // review pass 11, D1), and its forward the first of the toggle's
+    // forwards to come back, and the gate was
     // drained before the press, so the wait covers one render, about six
     // seconds measured on this host, inside the suite's twenty second
     // display-wait margin.
@@ -2508,6 +2523,125 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     } finally {
       await ac1Page.close();
       rmSync(ac1Folder, { recursive: true, force: true });
+    }
+
+    // D1, the lead ruling after review pass 11. The dispatch-order rows
+    // above read the page's dispatch order through the route handler,
+    // which is not the order the server admits requests: the visible draw
+    // and its neighbours race across the browser's connections, so a
+    // prefetch scheduled in the same task as the visible fetch put
+    // neighbour renders on the wire that the server admitted first, and
+    // about one change in five at a zoomed extent painted one render late.
+    // This row observes the requests with no route interception, through
+    // page.on("request") and "requestfinished" on its own page, so the
+    // finish order it reads is the order the server's render gate answers
+    // in. The extent is near 4800 square, where one display grey is about
+    // 23 MB and the budget of 64 MiB holds the drawn grey and one
+    // neighbour, so each invert toggle here sends the visible draw and one
+    // neighbour. The row makes ten changes, invert toggles and a scroll
+    // down and back, and on every one that sends the visible request
+    // beside a neighbour asserts that the visible request finished before
+    // any neighbour did.
+    const orderPage = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
+    orderPage.setDefaultTimeout(30000);
+    try {
+      const orderLog = [];
+      const orderT0 = Date.now();
+      orderPage.on("request", (request) => {
+        if (!request.url().endsWith("/preview")) return;
+        const entry = {
+          id: request.headers()["x-ocelli-file"] || null,
+          finished: null,
+          failed: false,
+        };
+        orderLog.push(entry);
+        request._orderEntry = entry;
+      });
+      orderPage.on("requestfinished", (request) => {
+        if (request._orderEntry) request._orderEntry.finished = Date.now() - orderT0;
+      });
+      orderPage.on("requestfailed", (request) => {
+        if (request._orderEntry) {
+          request._orderEntry.failed = true;
+          request._orderEntry.finished = Date.now() - orderT0;
+        }
+      });
+      await orderPage.goto(server.url);
+      await orderPage.locator("#folder").setInputFiles(folder);
+      await orderPage.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
+      await orderPage.locator("#layout").click();
+      await orderPage.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
+      await orderPage.waitForFunction(() => Boolean(viewports[1] && viewports[1].imageWidth), null, { timeout: 20000 });
+      await choose(orderPage, 0, 1);
+      await waitDisplayReply(orderPage, 0);
+      await waitSettled(orderPage, 0);
+      await orderPage.evaluate(() => setActive(0));
+      await waitGateIdle(orderPage);
+      const orderZoom = await orderPage.evaluate(() => {
+        const vp = viewports[0];
+        const rect = vp.dom.canvas.getBoundingClientRect();
+        const x = rect.left + rect.width / 2;
+        const y = rect.top + rect.height / 2;
+        zoomAt(vp, x, y, 4800 / (32 * vp.scale));
+        return { scale: vp.scale };
+      });
+      const orderWant = Math.round(32 * orderZoom.scale);
+      await waitBacking(orderPage, 0, [orderWant, orderWant]);
+      await waitGateIdle(orderPage);
+      const orderBudget = await orderPage.evaluate(() => CACHE_BYTE_BUDGET);
+      assert.ok(Math.abs(orderWant - 4800) <= 40,
+        "the pass 11 row zooms to an extent near 4800 square");
+      assert.ok(orderWant * orderWant * 2 <= orderBudget && orderWant * orderWant * 4 > orderBudget,
+        "the pass 11 extent's budget holds two display greys and not four");
+      // The changes whose requests carry the finish-order assertion, so
+      // the row can prove at the end that at least six of them ran.
+      const orderChanges = [];
+      const orderChange = async (name, act) => {
+        const mark = orderLog.length;
+        await act();
+        for (let waited = 0; waited < 200; waited += 1) {
+          const painted = await orderPage.evaluate(() => ({
+            key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+            busy: viewports[0].mainBusy || viewports[0].liveBusy,
+          }));
+          if (painted.key && !painted.busy) break;
+          await orderPage.waitForTimeout(100);
+        }
+        await waitGateIdle(orderPage);
+        for (let waited = 0; waited < 100
+          && orderLog.slice(mark).some((entry) => entry.finished === null); waited += 1) {
+          await orderPage.waitForTimeout(100);
+        }
+        const requests = orderLog.slice(mark);
+        assert.ok(requests.every((entry) => entry.finished !== null),
+          `${name}: every request the change sent finished`);
+        const vis = await orderPage.evaluate(() => filePosts.get(currentImage(viewports[0]).file));
+        const alive = requests.filter((entry) => !entry.failed);
+        const visible = alive.find((entry) => entry.id === vis);
+        const neighbours = alive.filter((entry) => entry.id !== vis);
+        console.error("case measured:", name,
+          JSON.stringify({ requests: alive.length, visible: Boolean(visible), neighbours: neighbours.length }));
+        // A scroll onto the prefetched neighbour paints from the cache and
+        // sends the next neighbour alone, and a scroll back sends the
+        // visible request alone, so neither carries an order to assert.
+        if (visible && neighbours.length > 0) {
+          for (const neighbour of neighbours) {
+            assert.ok(neighbour.finished > visible.finished,
+              `${name}: the visible request finished before a neighbour did`);
+          }
+          orderChanges.push(name);
+        }
+      };
+      for (let toggle = 0; toggle < 8; toggle += 1) {
+        await orderChange(`invert ${toggle + 1}`, () => orderPage.locator("#invert").click());
+      }
+      await orderChange("scroll down", () => orderPage.keyboard.press("ArrowDown"));
+      await orderChange("scroll up", () => orderPage.keyboard.press("ArrowUp"));
+      assert.ok(orderChanges.length >= 6,
+        "at least six of the row's changes sent the visible request beside a neighbour and carried the finish order");
+      await waitGateIdle(orderPage);
+    } finally {
+      await orderPage.close();
     }
   } finally {
     stopByPid(server.pid);
