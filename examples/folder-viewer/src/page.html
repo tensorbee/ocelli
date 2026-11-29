@@ -10081,8 +10081,10 @@ function imageExtentClient(vp) {
 function sculptBegin(vp, event) {
   // The lead ruling after review pass 6, D1: a held sculpt owns the
   // pointer, so a second press neither replaces the held drag nor takes
-  // the commit its pointerup owes it.
-  if (sculpt) return;
+  // the commit its pointerup owes it. The lead ruling after review pass 8,
+  // D1: the reverse holds too, so a held grip, move or drag refuses the
+  // sculptor as well and no two edits of a mark run at once.
+  if (sculpt || grip || move || drag) return;
   if (!buildsReady() || typeof coreModule.sculptPush !== "function") {
     status.textContent = SCULPT_LIBRARY_MISSING;
     return;
@@ -11490,6 +11492,11 @@ function beginGrip(vp, event, note, index) {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
   if (!remoteLocalAction(vp)) return;
   if (event.button !== 0 || vp.tileMode || vp.cell !== activeCell) return;
+  // The lead ruling after review pass 8, D1: a held sculpt owns the
+  // pointer, so a press on a selection handle refuses here, before the
+  // stopPropagation below hands it past onPointerDown's own refusal, and
+  // one sculpt gesture stays one history entry.
+  if (sculpt) return;
   // A chord press on a spline's control point belongs to the control
   // point gesture, P1-AC13, N10, not to the grip drag. The selection grip
   // sits exactly on a control point, which is a ring vertex inside the

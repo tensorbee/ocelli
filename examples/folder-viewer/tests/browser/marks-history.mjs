@@ -3,6 +3,11 @@
 // PS3.3 10.7.1.3 through C.7.6.2. The synthetic is anisotropic, so every
 // sculptor push here runs on a non-square aspect, AC2's aspect case.
 //
+// The pass 8 rows read the page's selection, its grip drag and the notes'
+// key and image through the page's own functions, the same page globals
+// histogram.mjs names.
+/* global selected, findNote, grip, noteKey, displayedImage */
+//
 //   eraser    AC1. A length and a rectangle: a press 8 client px from the
 //             rectangle's edge, off its six screen pixel hit stroke and
 //             inside the 10 px radius, erases it through the off-mark route
@@ -1135,7 +1140,12 @@ export async function observeSculptor(page, seen) {
     const cell = document.querySelector('.cell[data-cell="1"]');
     const base = { bubbles: true, cancelable: true, pointerId: 7, pointerType: "touch", isPrimary: false };
     cell.dispatchEvent(new window.PointerEvent("pointerdown", { ...base, button: 0, buttons: 1, clientX: x, clientY: y }));
-    cell.dispatchEvent(new window.PointerEvent("pointerup", { ...base, button: 0, buttons: 0, clientX: x, clientY: y }));
+    // The lead ruling after review pass 8, S1: each second pointer moves
+    // after its press, so a route that took the press would also be driven
+    // across the cell and the reads below could not sit on a press that
+    // changed nothing.
+    cell.dispatchEvent(new window.PointerEvent("pointermove", { ...base, buttons: 1, clientX: x - 200, clientY: y }));
+    cell.dispatchEvent(new window.PointerEvent("pointerup", { ...base, button: 0, buttons: 0, clientX: x - 200, clientY: y }));
   }, [holdSecondX, holdSecondY]);
   if ((await page.evaluate(() => activeCell)) !== holdCellAtSecond) {
     throw new Error("a second pointer's press on the other cell during the sculpt drag made that cell active");
@@ -1152,8 +1162,9 @@ export async function observeSculptor(page, seen) {
   }
   const [holdAgainX, holdAgainY] = await client(page, 127.5, 64);
   await page.evaluate(([x, y]) => {
+    const cell = document.querySelector('.cell[data-cell="' + activeCell + '"]');
     try {
-      document.querySelector('.cell[data-cell="' + activeCell + '"]').dispatchEvent(new window.PointerEvent("pointerdown", {
+      cell.dispatchEvent(new window.PointerEvent("pointerdown", {
         bubbles: true, cancelable: true, pointerId: 8, pointerType: "pen", isPrimary: false,
         button: 0, buttons: 1, clientX: x, clientY: y
       }));
@@ -1162,6 +1173,10 @@ export async function observeSculptor(page, seen) {
       // pointer the page has never seen and throw here. The state read
       // after this one catches the replacement either way.
     }
+    cell.dispatchEvent(new window.PointerEvent("pointermove", {
+      bubbles: true, cancelable: true, pointerId: 8, pointerType: "pen", isPrimary: false,
+      buttons: 1, clientX: x - 200, clientY: y
+    }));
   }, [holdAgainX, holdAgainY]);
   const holdSculptAtAgain = await page.evaluate(() => (sculpt ? {
     pointer: sculpt.pointer, cell: sculpt.cell, key: sculpt.key, tracking: sculpt.tracking
@@ -1174,15 +1189,23 @@ export async function observeSculptor(page, seen) {
   // press on the drag's own cell with Control held, or with button 2,
   // starts no pan, zoom or window drag, the view does not move and no
   // pushed point leaves the picture. Control turns a left press into the
-  // pan mode and button 2 takes the profile's right mode, so either one
-  // would build a generic drag under the held sculpt if the guard were
-  // missing. Columns (0028,0011) and Rows (0028,0010) of PS3.3 C.7.6.3
-  // fix the picture the push is clamped to.
+  // pan mode and button 2 takes the profile's right mode, the default
+  // profile's pan, so either one would build a generic drag under the
+  // held sculpt if the guard were missing. The lead ruling after review
+  // pass 8, S1: each second pointer then moves 200 client px left across
+  // the cell after its press, and the held sculpt drives toward the
+  // picture's edge before the view and the ring are read, so a route that
+  // took the press without setting drag, or a view that moved under the
+  // drag, cannot hide: the pan moves the view the reads can see and the
+  // pushes map back through the moved view and leave the picture.
+  // Columns (0028,0011) and Rows (0028,0010) of PS3.3 C.7.6.3 fix the
+  // picture the push is clamped to.
   const [holdCtrlX, holdCtrlY] = await client(page, 127.5, 64);
   const holdViewAtCtrl = await readView();
   await page.evaluate(([x, y]) => {
+    const cell = document.querySelector('.cell[data-cell="' + activeCell + '"]');
     try {
-      document.querySelector('.cell[data-cell="' + activeCell + '"]').dispatchEvent(new window.PointerEvent("pointerdown", {
+      cell.dispatchEvent(new window.PointerEvent("pointerdown", {
         bubbles: true, cancelable: true, pointerId: 9, pointerType: "touch", isPrimary: false,
         button: 0, buttons: 1, ctrlKey: true, clientX: x, clientY: y
       }));
@@ -1191,19 +1214,28 @@ export async function observeSculptor(page, seen) {
       // the page has never seen and throw here. The state read after
       // this one catches the drag either way.
     }
+    cell.dispatchEvent(new window.PointerEvent("pointermove", {
+      bubbles: true, cancelable: true, pointerId: 9, pointerType: "touch", isPrimary: false,
+      buttons: 1, clientX: x - 200, clientY: y
+    }));
   }, [holdCtrlX, holdCtrlY]);
   if (await page.evaluate(() => drag !== null)) {
     throw new Error("a second pointer's Control press on the drag's own cell started a drag under the held sculpt");
   }
   await page.evaluate(([x, y]) => {
+    const cell = document.querySelector('.cell[data-cell="' + activeCell + '"]');
     try {
-      document.querySelector('.cell[data-cell="' + activeCell + '"]').dispatchEvent(new window.PointerEvent("pointerdown", {
+      cell.dispatchEvent(new window.PointerEvent("pointerdown", {
         bubbles: true, cancelable: true, pointerId: 10, pointerType: "mouse", isPrimary: false,
         button: 2, buttons: 2, clientX: x, clientY: y
       }));
     } catch {
       // As above, the state read after this one catches the drag either way.
     }
+    cell.dispatchEvent(new window.PointerEvent("pointermove", {
+      bubbles: true, cancelable: true, pointerId: 10, pointerType: "mouse", isPrimary: false,
+      buttons: 2, clientX: x - 200, clientY: y
+    }));
   }, [holdCtrlX, holdCtrlY]);
   if (await page.evaluate(() => drag !== null)) {
     throw new Error("a second pointer's button 2 press on the drag's own cell started a drag under the held sculpt");
@@ -1214,6 +1246,12 @@ export async function observeSculptor(page, seen) {
   if (JSON.stringify(holdSculptAtButtons) !== JSON.stringify(holdSculptBefore)) {
     throw new Error("a second pointer's Control or button 2 press on the drag's own cell changed the held sculpt drag: " + JSON.stringify(holdSculptAtButtons) + " after " + JSON.stringify(holdSculptBefore));
   }
+  // The held sculpt drives toward the picture's edge before the view and
+  // the ring are read, the lead ruling after review pass 8, S1, so the
+  // view check and the bounds check each go red on their own when the
+  // press guard is gone: a view the second pointers moved makes the
+  // chained pushes map back through the moved view and leave the picture.
+  await holdDrive(6, 12);
   const holdViewAtButtons = await readView();
   if (JSON.stringify(holdViewAtButtons) !== JSON.stringify(holdViewAtCtrl)) {
     throw new Error("a second pointer's Control or button 2 press on the drag's own cell moved the view: before " + JSON.stringify(holdViewAtCtrl) + ", after " + JSON.stringify(holdViewAtButtons));
@@ -1256,7 +1294,7 @@ export async function observeSculptor(page, seen) {
   if (JSON.stringify(holdViewAfter) !== JSON.stringify(holdViewBefore)) {
     throw new Error("a wheel or a view key during the sculpt drag moved the view: before " + JSON.stringify(holdViewBefore) + ", after " + JSON.stringify(holdViewAfter));
   }
-  await holdDrive(6, 30);
+  await holdDrive(13, 30);
   await page.mouse.up();
   await settled(page);
   const holdRingAfter = (await notesOf(page, "contour")).at(-1);
@@ -1286,6 +1324,285 @@ export async function observeSculptor(page, seen) {
   await page.locator("#layout").click();
   await page.locator('#layout-picker [data-columns="1"][data-rows="1"]').click();
   await page.waitForTimeout(200);
+  // The lead ruling after review pass 8, D1. The ring is selected before
+  // the sculptor is chosen, so its grip handles are on screen under the
+  // held sculpt, and a second pointer then presses one of those handles
+  // mid-sculpt: beginGrip refuses while a sculpt is held, before its
+  // stopPropagation hands the press past onPointerDown's own refusal, so
+  // no grip starts, the ring's points stay only the sculpt's and the
+  // sculpt drag still commits exactly one history entry. The reverse
+  // holds too: with a grip held and no sculpt, the sculptor press on the
+  // ring's band finds sculptBegin refusing while a grip, a move or a drag
+  // is held, so no two edits of a mark run at once. The press points are
+  // read from the page's own geometry, the stored ring put through the
+  // page's own client mapping against the painted handles, and the row
+  // names its failure when no gap between two adjacent handles leaves
+  // both points clear of every handle's three and a half screen pixel
+  // hit, so a denser ring is a named red and never a silent pass. The
+  // cursor circle's largest radius is the page's own smaller client side
+  // over 24. Columns (0028,0011) and Rows (0028,0010) of PS3.3 C.7.6.3
+  // fix the picture the push is clamped to.
+  const d1Geometry = (ringId) => page.evaluate((id) => {
+    const vp = activeViewport();
+    const note = (notes.get(noteKey(displayedImage(vp))) || []).find((item) => item.id === id);
+    if (!note) return null;
+    // The measure reply can rebuild the note after the chrome was painted,
+    // so the read repaints the selection from the live note first and the
+    // handles always match the points below.
+    paintSelection(vp);
+    const cell = vp.dom.cell.getBoundingClientRect();
+    const maxRadius = Math.min(cell.width, cell.height) / 24;
+    const centroid = {
+      x: note.points.reduce((sum, point) => sum + point.x, 0) / note.points.length,
+      y: note.points.reduce((sum, point) => sum + point.y, 0) / note.points.length
+    };
+    const clients = note.points.map((point) => imageToClient(vp, point));
+    // The handles of the active cell's own ink only, and only the
+    // selection's own chrome: a length's painted end circles share the
+    // handle class without being grip targets, and a stale chrome in a
+    // cell the layout left behind must never enter the press points or
+    // the count.
+    const handles = [...vp.dom.ink.querySelectorAll('ellipse.handle[data-chrome="1"]')].map((node) => {
+      const box = node.getBoundingClientRect();
+      return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+    });
+    const nearestHandle = (point) => handles.length
+      ? Math.min(...handles.map((handle) => Math.hypot(handle.x - point.x, handle.y - point.y)))
+      : Infinity;
+    let best = null;
+    for (let index = 0; index + 1 < note.points.length; index += 1) {
+      const a = note.points[index], b = note.points[index + 1];
+      const span = Math.hypot(clients[index + 1].x - clients[index].x, clients[index + 1].y - clients[index].y);
+      if (span < 12) continue;
+      const midImage = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      const away = Math.hypot(centroid.x - midImage.x, centroid.y - midImage.y);
+      if (!away) continue;
+      // The press sits one image px inside the ring from the gap's
+      // midpoint, so the cursor is internal and its circle crosses the
+      // boundary the push follows.
+      const pressImage = {
+        x: midImage.x + (centroid.x - midImage.x) / away,
+        y: midImage.y + (centroid.y - midImage.y) / away
+      };
+      const mid = imageToClient(vp, midImage);
+      const press = imageToClient(vp, pressImage);
+      if (!mid || !press) continue;
+      const midClear = nearestHandle(mid);
+      const pressClear = nearestHandle(press);
+      let reach = Infinity;
+      for (const point of clients) {
+        const distance = Math.hypot(point.x - press.x, point.y - press.y);
+        if (distance < reach) reach = distance;
+      }
+      if (midClear < 6 || pressClear < 7 || reach > maxRadius - 1) continue;
+      if (!best || pressClear > best.pressClear) {
+        best = { mid, press, midClear, pressClear, reach, maxRadius, span };
+      }
+    }
+    return { best, handleCount: handles.length, pointCount: note.points.length,
+      diag: {
+        selected,
+        selectedType: (findNote(selected) || {}).type || null,
+        selectedPoints: (findNote(selected) || { points: [] }).points.length,
+        noteId: note.id,
+        livePoints: (notes.get(noteKey(displayedImage(vp))) || []).filter((item) => item.type === "contour").map((item) => ({ id: item.id, points: item.points.length }))
+      } };
+  }, ringId);
+  await page.locator("#tool-contour").click();
+  // The ring sits at (44,62)-(58,74), clear of every mark the earlier rows
+  // left and of everything the undo and redo walk draws after this row,
+  // whose length at (15,30)-(15,45) and clicks at (15,37) and (20,45) a
+  // ring over the image's left edge would swallow, and clear of the
+  // nearest earlier contour by more than the sculptor's reach.
+  const [d1x0, d1y0] = await client(page, 44, 62);
+  await page.mouse.move(d1x0, d1y0);
+  await page.mouse.down();
+  for (const at of [[58, 62], [58, 74], [44, 74], [44, 62]]) {
+    const [x, y] = await client(page, at[0], at[1]);
+    await page.mouse.move(x, y, { steps: 3 });
+  }
+  await page.mouse.up();
+  await settled(page);
+  const d1Drawn = (await notesOf(page, "contour")).at(-1);
+  if (!d1Drawn) throw new Error("the selected ring row's freeform did not draw");
+  // The draw already selects the mark, and the pan click on the band
+  // re-selects it through the route the pass 8 probe used, so the row's
+  // selection is the reader's own act, not the draw's side effect.
+  await page.locator("#tool-pan").click();
+  let d1Geom = await d1Geometry(d1Drawn.id);
+  if (!d1Geom || !d1Geom.best) {
+    throw new Error("the selected ring row found no handle gap for its press points: " + JSON.stringify(d1Geom));
+  }
+  if (d1Geom.handleCount !== d1Geom.pointCount || d1Geom.handleCount < 8) {
+    throw new Error("the selected ring row's handles are not one per ring point: " + d1Geom.handleCount + " handles over " + d1Geom.pointCount + " points, state " + JSON.stringify(d1Geom.diag));
+  }
+  await page.mouse.click(d1Geom.best.mid.x, d1Geom.best.mid.y);
+  if ((await page.evaluate(() => selected)) !== d1Drawn.id) {
+    throw new Error("the pan click on the ring's band did not select the ring before the sculptor was chosen");
+  }
+  await page.locator("#tool-sculpt").click();
+  const d1PressX = d1Geom.best.press.x, d1PressY = d1Geom.best.press.y;
+  const d1Span = Math.hypot(d1Geom.best.mid.x - d1Geom.best.press.x, d1Geom.best.mid.y - d1Geom.best.press.y);
+  const d1Outward = { x: (d1Geom.best.mid.x - d1Geom.best.press.x) / d1Span, y: (d1Geom.best.mid.y - d1Geom.best.press.y) / d1Span };
+  const d1DepthBefore = await depth(page);
+  await page.mouse.move(d1PressX, d1PressY);
+  await page.mouse.down();
+  if (await page.evaluate(() => sculpt === null)) {
+    throw new Error("the selected ring row's press never held a sculpt drag");
+  }
+  // The held sculpt drives outward from its press, so the ring's changes
+  // below are the sculpt's own pushes and the handle touch is read on a
+  // moving drag, not a still one.
+  for (const step of [1, 2, 3]) {
+    await page.mouse.move(d1PressX + d1Outward.x * 3 * step, d1PressY + d1Outward.y * 3 * step);
+  }
+  const d1Pushed = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(d1Pushed.points) === JSON.stringify(d1Drawn.points)) {
+    throw new Error("the sculpt drag on the selected ring moved nothing, so the row proves nothing");
+  }
+  const d1SculptAtTouch = await page.evaluate(() => (sculpt ? {
+    pointer: sculpt.pointer, cell: sculpt.cell, key: sculpt.key, tracking: sculpt.tracking
+  } : null));
+  const d1RingAtTouch = (await notesOf(page, "contour")).at(-1);
+  const d1Handle = await page.evaluate(([px, py]) => {
+    const handles = [...activeViewport().dom.ink.querySelectorAll('ellipse.handle[data-chrome="1"]')].map((node) => {
+      const box = node.getBoundingClientRect();
+      return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+    });
+    if (!handles.length) return null;
+    let far = null;
+    handles.forEach((handle, index) => {
+      const distance = Math.hypot(handle.x - px, handle.y - py);
+      if (!far || distance > far.distance) far = { index, x: handle.x, y: handle.y };
+    });
+    return far;
+  }, [d1PressX, d1PressY]);
+  if (!d1Handle) throw new Error("the selected ring row found no painted handle to touch");
+  await page.evaluate((handle) => {
+    const handles = activeViewport().dom.ink.querySelectorAll('ellipse.handle[data-chrome="1"]');
+    try {
+      handles[handle.index].dispatchEvent(new window.PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, pointerId: 11, pointerType: "touch", isPrimary: false,
+        button: 0, buttons: 1, clientX: handle.x, clientY: handle.y
+      }));
+    } catch {
+      // A press that started a grip would take the capture of a pointer
+      // the page has never seen and throw here. The reads after this one
+      // catch the grip either way.
+    }
+  }, d1Handle);
+  if (await page.evaluate(() => grip !== null)) {
+    throw new Error("a second pointer's press on the selected ring's handle started a grip drag under the held sculpt");
+  }
+  const d1SculptAfterTouch = await page.evaluate(() => (sculpt ? {
+    pointer: sculpt.pointer, cell: sculpt.cell, key: sculpt.key, tracking: sculpt.tracking
+  } : null));
+  if (JSON.stringify(d1SculptAfterTouch) !== JSON.stringify(d1SculptAtTouch)) {
+    throw new Error("a second pointer's handle press changed the held sculpt drag: " + JSON.stringify(d1SculptAfterTouch) + " after " + JSON.stringify(d1SculptAtTouch));
+  }
+  // The lead ruling after review pass 8, S1: the second pointer moves
+  // after its press, and the release re-queries the handle, because a
+  // grip's own move repaints the chrome and detaches the pressed node.
+  await page.evaluate((handle) => {
+    const handles = activeViewport().dom.ink.querySelectorAll('ellipse.handle[data-chrome="1"]');
+    const base = { bubbles: true, cancelable: true, pointerId: 11, pointerType: "touch", isPrimary: false };
+    handles[handle.index].dispatchEvent(new window.PointerEvent("pointermove", {
+      ...base, buttons: 1, clientX: handle.x - 60, clientY: handle.y
+    }));
+    handles[handle.index].dispatchEvent(new window.PointerEvent("pointerup", {
+      ...base, button: 0, buttons: 0, clientX: handle.x - 60, clientY: handle.y
+    }));
+  }, d1Handle);
+  const d1RingAfterTouch = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(d1RingAfterTouch.points) !== JSON.stringify(d1RingAtTouch.points)) {
+    throw new Error("a second pointer's handle press moved the ring's points under the held sculpt, whose pushes alone may");
+  }
+  await page.mouse.up();
+  await settled(page);
+  const d1DepthAfter = await depth(page);
+  if (d1DepthAfter !== d1DepthBefore + 1) {
+    throw new Error("the sculpt drag with the handle touch committed " + (d1DepthAfter - d1DepthBefore) + " history entries, not one");
+  }
+  await undoKey(page);
+  await settled(page);
+  const d1RingUndone = (await notesOf(page, "contour")).at(-1);
+  if (JSON.stringify(d1RingUndone.points) !== JSON.stringify(d1Drawn.points)) {
+    throw new Error("the selected ring row's sculpt undo did not restore the drawn ring");
+  }
+  // The reverse, the same ruling: with a grip held and no sculpt, the
+  // sculptor press on the ring's band finds sculptBegin refusing while a
+  // grip, a move or a drag is held, so the second pointer starts nothing.
+  // The undo's rebuild gives the note a fresh id, so the geometry reads
+  // the restored ring's own id, not the drawn one.
+  await page.locator("#tool-pan").click();
+  d1Geom = await d1Geometry(d1RingUndone.id);
+  if (!d1Geom || !d1Geom.best) {
+    throw new Error("the selected ring row lost its handle gap after the undo: " + JSON.stringify(d1Geom && d1Geom.diag));
+  }
+  await page.mouse.click(d1Geom.best.mid.x, d1Geom.best.mid.y);
+  if ((await page.evaluate(() => selected)) !== d1RingUndone.id) {
+    throw new Error("the pan click after the undo did not re-select the ring");
+  }
+  await page.locator("#tool-sculpt").click();
+  const d1GripHandle = await page.evaluate(([mx, my]) => {
+    const handles = [...activeViewport().dom.ink.querySelectorAll('ellipse.handle[data-chrome="1"]')].map((node) => {
+      const box = node.getBoundingClientRect();
+      return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+    });
+    if (!handles.length) return null;
+    let far = null;
+    handles.forEach((handle, index) => {
+      const distance = Math.hypot(handle.x - mx, handle.y - my);
+      if (!far || distance > far.distance) far = { index, x: handle.x, y: handle.y };
+    });
+    return far;
+  }, [d1Geom.best.mid.x, d1Geom.best.mid.y]);
+  if (!d1GripHandle) throw new Error("the selected ring row found no painted handle for the grip");
+  const d1DepthAtGrip = await depth(page);
+  await page.mouse.move(d1GripHandle.x, d1GripHandle.y);
+  await page.mouse.down();
+  if (await page.evaluate(() => grip === null)) {
+    throw new Error("the mouse press on the selected ring's handle never held a grip drag");
+  }
+  await page.evaluate((point) => {
+    const cell = document.querySelector('.cell[data-cell="' + activeCell + '"]');
+    try {
+      cell.dispatchEvent(new window.PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, pointerId: 12, pointerType: "touch", isPrimary: false,
+        button: 0, buttons: 1, clientX: point.x, clientY: point.y
+      }));
+    } catch {
+      // A press that started a sculpt would take the capture of a pointer
+      // the page has never seen and throw here. The read after this one
+      // catches the sculpt either way.
+    }
+  }, d1Geom.best.press);
+  if (!(await page.evaluate(() => sculpt === null))) {
+    throw new Error("a second pointer's sculptor press on the ring's band started a sculpt under the held grip");
+  }
+  await page.evaluate((point) => {
+    const cell = document.querySelector('.cell[data-cell="' + activeCell + '"]');
+    const base = { bubbles: true, cancelable: true, pointerId: 12, pointerType: "touch", isPrimary: false };
+    cell.dispatchEvent(new window.PointerEvent("pointermove", {
+      ...base, buttons: 1, clientX: point.x - 60, clientY: point.y
+    }));
+    cell.dispatchEvent(new window.PointerEvent("pointerup", {
+      ...base, button: 0, buttons: 0, clientX: point.x - 60, clientY: point.y
+    }));
+  }, d1Geom.best.press);
+  await page.mouse.up();
+  await settled(page);
+  if ((await depth(page)) !== d1DepthAtGrip) {
+    throw new Error("the unmoved grip drag or the refused sculptor press committed a history entry");
+  }
+  // A pan click on empty canvas clears the selection the row leaves, the
+  // fitted view unmoved, so the undo and redo walk after this row starts
+  // from no selection.
+  await page.locator("#tool-pan").click();
+  await click(page, [60, 12]);
+  if (await page.evaluate(() => grip !== null || sculpt !== null || drag !== null)) {
+    throw new Error("the selected ring row left a drag held");
+  }
 }
 
 // AC3 and AC7. The undo and redo walk, the guards, and the buttons.
