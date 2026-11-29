@@ -1032,3 +1032,14 @@ Redesign review passes 1 to 3 against the delivered volume worker route. Pass 3 
 - **S1.** A slab row on an unbound target clears before it draws, as a bound target already does, so a pan never leaves stale grey in pixels outside the drawn area. A native GPU row pans a slab on an unbound target and reads the uncovered pixels as the clear colour, red with the load op restored.
 - **S2.** AC3 and AC4's fixtures give their two texel columns different values, so a mirrored texel index goes red.
 - **N1.** The `CAMERA_WGSL` doc names `tier_b_fragment_module()` as the includer. **N2.** The slab Nearest override in `set_view` is removed if the slab pipeline has no linear lane, or made observable by a row if it does. **N3.** AC3's comment names the rows that reject window-then-average and an integer mean (tests/slab.rs around 620 to 640, and AC10). **N4.** `CAMERA_WGSL` becomes `pub(crate)` with no crate-root re-export.
+
+## Lead rulings after slice 2b review pass 1, 2026-11-29
+
+- **D1.** A GPU row reads the pixels `set_slab_blend` draws after a tick and asserts they are the new blend's hand-computed values, red when the pass blend is left unchanged. AC16's one redraw after `set_voi` is ticked and asserted.
+- **D2.** Rows for each of `set_slab_blend`'s refusals: tier C, an uncompiled blend and a row with no slab binding, each red with its check disabled.
+- **D3.** Rows assert `held_slab` is cleared after `rebind` and after `install_recovered`, each red with its clear removed.
+- **S1.** An unknown viewport id in `set_slab_blend` refuses as `show_slab` does, `SlabError::Upload(UploadError::UnknownViewport)`, with a row.
+- **S2.** The thickness row uses three samples, which `included_count` can produce, and expects 5.0 mm from PS3.3 C.7.6.2, and its comment is true.
+- **S3.** Rows pin the tag update on the same-pixels branch and the stamp update in `set_slab_blend`, so a later equal `show_slab` draws the blend the tag names.
+- **N3, decided.** An equal-pixels request for a different plane updates the held `PlaneStamp` to the new request, because the pixels on screen are what that request asked for and slice 3a reads the drawn index from it. A row asserts it.
+- **N1, N2.** The move row's doc says the frame-texture drop is not natively observable. The fixture exemption follows the move, and the grouping `debug_assert`'s comment lists every writer. **N4** is slice 6's.
