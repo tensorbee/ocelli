@@ -1571,6 +1571,22 @@ async function mprControls(page, url, folder) {
   };
 }
 
+// The wheel's turn step, shared by the MPR turn rows: single bursts of 10
+// degrees, scroll down adding 10, the AC14 step, over the cell named.
+// N3, review pass 2: the loop is bounded, so a page mutation that stops
+// the wheel from turning names its row instead of hanging the suite until
+// the outer timeout. The bound is twice the longest real climb, the 18
+// bursts from 180 back to 0.
+async function wheelTo(page, cell, target) {
+  for (let bursts = 0; bursts < 36; bursts += 1) {
+    const rotation = await page.evaluate((c) => viewports[c].rotation, cell);
+    if (rotation === target) return;
+    await page.mouse.wheel(0, 120);
+    await page.waitForTimeout(150);
+  }
+  throw new Error(`wheelTo did not reach ${target} degrees in 36 wheel bursts on cell ${cell}, the wheel stopped turning the plane`);
+}
+
 // F-283 review pass 1, D1 and D2, on the AC14 volume fixture. The wrap's
 // rotate is a display turn, so the pointer readout is taken back through
 // the same rotate step clientToImage uses before the grid mapping, and a
@@ -1611,15 +1627,7 @@ async function mprTurnRows(page, url, folder) {
   const clearedOnTurn = await page.evaluate(() => document.getElementById("cross-h").hidden);
   // Wheel to the target angle in single bursts of 10 degrees, scroll down
   // adding 10, the AC14 step.
-  const wheelTo = async (target) => {
-    for (;;) {
-      const rotation = await page.evaluate(() => viewports[0].rotation);
-      if (rotation === target) return;
-      await page.mouse.wheel(0, 120);
-      await page.waitForTimeout(150);
-    }
-  };
-  await wheelTo(90);
+  await wheelTo(page, 0, 90);
   // 3 px inside the drawn picture's top-left corner: the turned canvas's
   // own bounding box is the drawn picture's box at 90 and at 180 degrees.
   await page.mouse.move(await page.evaluate(() => {
@@ -1640,7 +1648,7 @@ async function mprTurnRows(page, url, folder) {
     side, hidden: viewports[0].dom.edges[side].hidden, words: viewports[0].dom.edges[side].textContent,
   })));
   const edges90 = await edges();
-  await wheelTo(180);
+  await wheelTo(page, 0, 180);
   await page.mouse.move(await page.evaluate(() => {
     const box = viewports[0].mprCanvas.getBoundingClientRect();
     return box.left + 3;
@@ -1659,7 +1667,7 @@ async function mprTurnRows(page, url, folder) {
   const letters = await page.evaluate(() => (viewports[0].mprFacts && Array.isArray(viewports[0].mprFacts.letters)) ? viewports[0].mprFacts.letters : null);
   // Eighteen bursts back round to 0 degrees: the letters return and the
   // wrap carries no transform.
-  await wheelTo(0);
+  await wheelTo(page, 0, 0);
   await page.waitForTimeout(250);
   const edges0 = await edges();
   const wrap0 = await page.evaluate(() => viewports[0].dom.mprWrap.style.transform);
@@ -1695,6 +1703,78 @@ async function mprTurnCarry(page, url, folder) {
     stage: viewports[0].dom.stage.style.transform,
   }));
   return { stack, entered, left };
+}
+
+// F-283 review pass 2, D1 and S1, on the AC14 volume fixture. D1: a
+// quarter turn of a non-square plane is fitted through the turned extents
+// the way the stack route's fitScale fits its own turned picture, so the
+// whole turned plane stays inside its cell. Hand computation from the
+// fixture's spec: the preset's sagittal plane is 32 columns by 20 rows
+// over the 48 slice column axis and the coronal plane 48 columns by 20
+// rows over the 32 slice row axis, so each plane's shown box is taller
+// than its cell is wide, and a 90 degree clockwise turn lays the plane's
+// long side across the cell's width. The fit through the turned extents
+// bounds that side by the cell's width, so the canvas's turned bounding
+// box lies inside the cell box. S1: a plane change inside an MPR mode
+// starts the new plane unturned, the way entering one does, so the axial
+// plane turned to 30 degrees reads 0 once Sagittal is chosen in the Plane
+// control.
+async function mprTurnFitRows(page, url, folder) {
+  await openLocal(page, url, folder, 1, 1, [[0, 1]], 1);
+  await page.locator("#mpr-preset").click();
+  await page.waitForFunction(() => viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
+  await page.waitForTimeout(800);
+  // The axial cell turned to 30 degrees: three wheel bursts with the
+  // rotate tool, the pointer brought back over the cell after the tool
+  // click moved it to the toolbar.
+  await clickCell(page, 0);
+  await page.locator("#tool-rotate-planar").click();
+  const axialCentre = await page.evaluate(() => {
+    const rect = viewports[0].dom.cell.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  await page.mouse.move(axialCentre.x, axialCentre.y);
+  await wheelTo(page, 0, 30);
+  const turnedAxial = await page.evaluate(() => ({
+    rotation: viewports[0].rotation,
+    wrap: viewports[0].dom.mprWrap.style.transform,
+    mode: viewports[0].mprMode,
+  }));
+  // Sagittal chosen in the Plane control on the turned cell: the new
+  // plane starts unturned.
+  await page.locator('.cell[data-cell="0"] .mpr-select').selectOption("sagittal");
+  await page.waitForFunction(() => viewports[0].mprMode === "sagittal" && viewports[0].mprFacts && viewports[0].mprResidency > 0, null, { timeout: 30000 });
+  await page.waitForTimeout(800);
+  const changed = await page.evaluate(() => ({
+    rotation: viewports[0].rotation,
+    wrap: viewports[0].dom.mprWrap.style.transform,
+    mode: viewports[0].mprMode,
+  }));
+  // The preset's sagittal and coronal cells turned 90 degrees: the drawn
+  // plane's turned bounding box, the canvas's own box under the wrap's
+  // rotate, lies inside the cell's box.
+  const fits = {};
+  for (const cell of [1, 2]) {
+    await clickCell(page, cell);
+    await page.locator("#tool-rotate-planar").click();
+    const centre = await page.evaluate((c) => {
+      const rect = viewports[c].dom.cell.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    }, cell);
+    await page.mouse.move(centre.x, centre.y);
+    await wheelTo(page, cell, 90);
+    await page.waitForTimeout(300);
+    fits[cell === 1 ? "sagittal" : "coronal"] = await page.evaluate((c) => {
+      const cellBox = viewports[c].dom.cell.getBoundingClientRect();
+      const turned = viewports[c].mprCanvas.getBoundingClientRect();
+      return {
+        rotation: viewports[c].rotation,
+        cell: { left: cellBox.left, top: cellBox.top, right: cellBox.right, bottom: cellBox.bottom },
+        turned: { left: turned.left, top: turned.top, right: turned.right, bottom: turned.bottom },
+      };
+    }, cell);
+  }
+  return { turnedAxial, changed, fits };
 }
 
 function problems(rows) {
@@ -2117,7 +2197,7 @@ function problems(rows) {
     found.push(`AC14: the wheel moved the plane's still index from ${mpr.indexBefore} to ${mpr.wheeled.index}, not none while the rotate tool turns it`);
   }
   const refusals = mpr.refusals;
-  if (refusals.lensWords !== "The lens is not available in an MPR mode, because the volume worker draws its plane.") {
+  if (refusals.lensWords !== "The lens is not available in an MPR mode, because the volume worker draws the cell's plane.") {
     found.push(`AC14: the lens refusal reads "${refusals.lensWords}", not the named sentence`);
   }
   if (refusals.lensState.armed || refusals.lensState.pressed === "true") {
@@ -2129,7 +2209,7 @@ function problems(rows) {
   if (refusals.sliceState.held || refusals.sliceState.pressed === "true") {
     found.push(`AC14: the slice intersection refusal left the toggle held (${JSON.stringify(refusals.sliceState)})`);
   }
-  if (refusals.gridWords !== "The overlay grid is not available in an MPR mode, because the volume worker draws its plane.") {
+  if (refusals.gridWords !== "The overlay grid is not available in an MPR mode, because the volume worker draws the cell's plane.") {
     found.push(`AC14: the overlay grid refusal reads "${refusals.gridWords}", not the named sentence`);
   }
   if (refusals.gridState.held || refusals.gridState.pressed === "true") {
@@ -2214,6 +2294,31 @@ function problems(rows) {
   }
   if (carry.left.rotation !== 90 || carry.left.stage !== "rotate(90deg) scale(1, 1)") {
     found.push(`S1: leaving the MPR mode did not restore the stack's own rotation (rotation ${carry.left.rotation}, stage "${carry.left.stage}")`);
+  }
+  // F-283 review pass 2, D1. A quarter turn of a non-square plane is
+  // fitted through the turned extents, the stack route's own fit, so the
+  // whole turned plane stays inside its cell. The only slack the hand
+  // computation allows is the half pixel the floor centring can leave at
+  // each edge, bounded here at one pixel.
+  for (const [name, fit] of [["sagittal", rows.mprTurnFit.fits.sagittal], ["coronal", rows.mprTurnFit.fits.coronal]]) {
+    if (fit.rotation !== 90) {
+      found.push(`D1: the preset's ${name} cell's wheel left rotation ${fit.rotation}, not 90 degrees`);
+    }
+    if (fit.turned.left < fit.cell.left - 1 || fit.turned.top < fit.cell.top - 1
+      || fit.turned.right > fit.cell.right + 1 || fit.turned.bottom > fit.cell.bottom + 1) {
+      found.push(`D1: the ${name} plane turned 90 degrees spans (${fit.turned.left}, ${fit.turned.top}) to (${fit.turned.right}, ${fit.turned.bottom}) beside its cell (${fit.cell.left}, ${fit.cell.top}) to (${fit.cell.right}, ${fit.cell.bottom}), not whole inside it, the fit through the turned extents`);
+    }
+  }
+  // F-283 review pass 2, S1. A plane change inside an MPR mode starts the
+  // new plane unturned, the way entering one does.
+  if (rows.mprTurnFit.turnedAxial.rotation !== 30 || rows.mprTurnFit.turnedAxial.wrap !== "rotate(30deg)") {
+    found.push(`S1: the axial plane's wheel left rotation ${rows.mprTurnFit.turnedAxial.rotation} with wrap "${rows.mprTurnFit.turnedAxial.wrap}", not the 30 degree turn the row turns to`);
+  }
+  if (rows.mprTurnFit.changed.mode !== "sagittal") {
+    found.push(`S1: the Plane control's Sagittal choice left mode ${JSON.stringify(rows.mprTurnFit.changed.mode)}, not the sagittal plane`);
+  }
+  if (rows.mprTurnFit.changed.rotation !== 0 || rows.mprTurnFit.changed.wrap !== "none") {
+    found.push(`S1: choosing Sagittal after a 30 degree axial turn left rotation ${rows.mprTurnFit.changed.rotation} with wrap "${rows.mprTurnFit.changed.wrap}", not the new plane started unturned`);
   }
   // F-283 slice B, AC16.
   const tile = rows.lensTileHide;
@@ -2334,6 +2439,8 @@ async function main() {
     rows.mprTurnRows = await run((page) => mprTurnRows(page, localServer.url, volumeFolder));
     console.log(`D1 and D2: standing hidden ${rows.mprTurnRows.standing.hidden}, cleared on turn ${rows.mprTurnRows.clearedOnTurn}, at 90 "${rows.mprTurnRows.read90}" probe ${rows.mprTurnRows.value90}, at 180 "${rows.mprTurnRows.read180}" probe ${rows.mprTurnRows.value180}, letters at 0 ${JSON.stringify(rows.mprTurnRows.edges0.map((edge) => edge.words))} against facts ${JSON.stringify(rows.mprTurnRows.letters)}`);
     rows.mprTurnCarry = await run((page) => mprTurnCarry(page, localServer.url, volumeFolder));
+    rows.mprTurnFit = await run((page) => mprTurnFitRows(page, localServer.url, volumeFolder));
+    console.log(`D1 and S1 pass 2: axial turned ${rows.mprTurnFit.turnedAxial.rotation} "${rows.mprTurnFit.turnedAxial.wrap}", after Sagittal rotation ${rows.mprTurnFit.changed.rotation} wrap "${rows.mprTurnFit.changed.wrap}", sagittal turned box (${rows.mprTurnFit.fits.sagittal.turned.left}, ${rows.mprTurnFit.fits.sagittal.turned.top}) to (${rows.mprTurnFit.fits.sagittal.turned.right}, ${rows.mprTurnFit.fits.sagittal.turned.bottom}) in cell (${rows.mprTurnFit.fits.sagittal.cell.left}, ${rows.mprTurnFit.fits.sagittal.cell.top}) to (${rows.mprTurnFit.fits.sagittal.cell.right}, ${rows.mprTurnFit.fits.sagittal.cell.bottom}), coronal turned box (${rows.mprTurnFit.fits.coronal.turned.left}, ${rows.mprTurnFit.fits.coronal.turned.top}) to (${rows.mprTurnFit.fits.coronal.turned.right}, ${rows.mprTurnFit.fits.coronal.turned.bottom}) in cell (${rows.mprTurnFit.fits.coronal.cell.left}, ${rows.mprTurnFit.fits.coronal.cell.top}) to (${rows.mprTurnFit.fits.coronal.cell.right}, ${rows.mprTurnFit.fits.coronal.cell.bottom})`);
     rmSync(volumeFolder, { recursive: true, force: true });
     console.log(`S1: stack ${rows.mprTurnCarry.stack.rotation} "${rows.mprTurnCarry.stack.stage}", entered rotation ${rows.mprTurnCarry.entered.rotation} wrap "${rows.mprTurnCarry.entered.wrap}", left rotation ${rows.mprTurnCarry.left.rotation} "${rows.mprTurnCarry.left.stage}"`);
     rows.mprSourceAndClear = await run((page) => mprSourceAndClear(page, localServer.url, folder));
@@ -2398,8 +2505,11 @@ async function main() {
     // AC14 is a live row now: F-203's MPR mode is on this branch, and the
     // mprControls row above drives the planar rotate, the lens and the two
     // link toggles on a real MPR cell, with the AC1 hand computation and
-    // the page's own refusal sentences.
-    if (!acFindings.some((line) => line.startsWith("AC14:"))) {
+    // the page's own refusal sentences. N2, review pass 2: the summary
+    // claims the whole AC14 surface, so every prefix the AC14 rows report
+    // under holds the line back, never the AC14 prefix alone.
+    const ac14Prefixes = ["AC14:", "D1:", "D2:", "D3:", "S1:"];
+    if (!acFindings.some((line) => ac14Prefixes.some((prefix) => line.startsWith(prefix)))) {
       console.log(`AC14: the view controls hold on an F-203 MPR cell, rotate ${rows.mprControls.rotated.rotation} through the stage transform, the lens and the two toggles refusing by name with no request and no worker message sent`);
     }
   } finally {

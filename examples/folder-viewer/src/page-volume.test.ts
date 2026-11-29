@@ -208,7 +208,7 @@ describe("F203 slice D page halves", () => {
     // the device extent squared again.
     const sent: Array<Record<string, unknown>> = [];
     const p = page(
-      ["volumeLayout", "volumeAspect", "volumeSendResize", "volumeNextId"],
+      ["volumeLayout", "volumeAspect", "volumeSendResize", "volumeNextId", "rotatedExtents"],
       {
         window: { devicePixelRatio: 2 },
         SQUARE_ASPECT: { x: 1, y: 1 },
@@ -225,6 +225,9 @@ describe("F203 slice D page halves", () => {
     const vp: Record<string, unknown> = {
       mprCanvas: canvas,
       mprFacts: null,
+      // The page's own viewport record always carries the stage rotation,
+      // 0 on a cell that never turned.
+      rotation: 0,
       mprSentWidth: 968, mprSentHeight: 645, mprSentDpr: 2,
       mprResizeDirty: false,
       // D9: the plane box follows the cell's own box, so the stub is the
@@ -244,6 +247,46 @@ describe("F203 slice D page halves", () => {
     expect(vp.mprResizeDirty).toBe(true);
     p.call("volumeSendResize", vp);
     expect(sent[0]).toMatchObject({ kind: "resize", width: 968, height: 363, dpr: 2 });
+  });
+
+  it("fits a quarter-turned non-square plane through the turned extents", () => {
+    // D1, review pass 2: the fit goes through rotatedExtents the way the
+    // stack route's fitScale does, so a quarter turn of a non-square plane
+    // stays whole in its cell. Hand computation: the facts give a shown
+    // grid 8 by 3 (width 4 over column 1.6, height 3 over row 0.8) in a
+    // 968 by 645 cell. At 90 degrees the turned extents are 3 by 8, so the
+    // fit is min(968 / 3, 645 / 8) = 80.625, and the unturned box is
+    // floor(8 * 80.625) = 645 by floor(3 * 80.625) = 241, whose own turn
+    // lays the 241 side across and stays inside the cell.
+    const sent: Array<Record<string, unknown>> = [];
+    const p = page(
+      ["volumeLayout", "volumeAspect", "volumeSendResize", "volumeNextId", "rotatedExtents"],
+      {
+        window: { devicePixelRatio: 2 },
+        SQUARE_ASPECT: { x: 1, y: 1 },
+        leavePointerFor: () => undefined,
+        volumeSchedule: () => undefined,
+        volumeSend: (_message: unknown, _transfer: unknown, onReply: unknown) => {
+          sent.push(_message as Record<string, unknown>);
+          void onReply;
+          return true;
+        },
+      },
+    );
+    const vp: Record<string, unknown> = {
+      mprCanvas: { style: {} as Record<string, string> },
+      mprFacts: { width: 4, height: 3, columnMm: 1.6, rowMm: 0.8 },
+      rotation: 90,
+      mprResizeDirty: false,
+      dom: { cell: { getBoundingClientRect: () => ({ width: 968, height: 645 }) } },
+    };
+    p.call("volumeLayout", vp);
+    expect(vp.mprSentWidth).toBe(645);
+    expect(vp.mprSentHeight).toBe(241);
+    expect(vp.mprSentDpr).toBe(2);
+    expect(vp.mprResizeDirty).toBe(true);
+    p.call("volumeSendResize", vp);
+    expect(sent[0]).toMatchObject({ kind: "resize", width: 645, height: 241, dpr: 2 });
   });
 
   it("paints an MPR cell's edge letters from the plane's own facts", () => {
@@ -420,6 +463,9 @@ describe("F203 slice D page halves", () => {
         scheduleHistogram: () => { scheduled += 1; },
         volumePrepareCell: () => undefined,
         volumeSchedule: () => undefined,
+        // S1, review pass 2: the mode change re-lays the cell for the new
+        // plane's unturned start, which is browser evidence here.
+        volumeLayout: () => undefined,
         volumeSend: () => true,
         seriesOf: (vp: unknown) => (vp as { __series: unknown }).__series,
         positions: new Map(),

@@ -11056,7 +11056,7 @@ function setLensArmed(on) {
   if (on) {
     if (remoteOwns(vp)) { remoteState("The lens is not available on the remote frame."); return; }
     if (vp.signalDisplayed) { status.textContent = "Not available on a waveform."; return; }
-    if (mprCell(vp)) { status.textContent = "The lens is not available in an MPR mode, because the volume worker draws its plane."; return; }
+    if (mprCell(vp)) { status.textContent = "The lens is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
     if (vp.tileMode) { status.textContent = "The lens is not available in tile mode, because the tiles draw through their own transforms."; return; }
     lensNode(vp);
   }
@@ -14553,7 +14553,7 @@ function setOverlayGrid(on) {
   if (!vp) return;
   if (remoteOwns(vp)) { remoteState("The overlay grid is not available on the remote frame."); return; }
   if (vp.signalDisplayed) { status.textContent = "Not available on a waveform."; return; }
-  if (mprCell(vp)) { status.textContent = "The overlay grid is not available in an MPR mode, because the volume worker draws its plane."; return; }
+  if (mprCell(vp)) { status.textContent = "The overlay grid is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   vp.overlayGrid = Boolean(on);
   if (vp.overlayGrid) {
     scheduleLink();
@@ -15573,6 +15573,14 @@ function volumeSetMode(vp, mode) {
     // facts stand beside the new label.
     vp.mprPlaneDirty = true;
     vp.mprFacts = null;
+    // S1, review pass 2: a plane change inside an MPR mode starts the new
+    // plane unturned, the way entering one does. A turn picked for one
+    // plane's shape has no meaning on another plane's, and the stack's own
+    // rotation stays saved in mprStackRotation for the return. The layout
+    // re-runs now, before the new facts reply, so the wrap's turn and the
+    // fitted box follow the reset at once.
+    vp.rotation = 0;
+    volumeLayout(vp);
     // The entry still index, D8's ruling: a named plane starts at the
     // centre of its own axis, the acquired plane at the slice holding the
     // image the cell left the stack with.
@@ -15964,7 +15972,13 @@ function volumeLayout(vp) {
     const aspect = volumeAspect(facts);
     const gridWidth = facts.width * aspect.x;
     const gridHeight = facts.height * aspect.y;
-    const fit = Math.min(frameBox.width / gridWidth, frameBox.height / gridHeight);
+    // D1, review pass 2: the fit goes through the turned extents, the way
+    // the stack route's fitScale fits its own turned picture, so a quarter
+    // turn of a non-square plane stays whole in its cell. At 0 degrees
+    // rotatedExtents answers the sizes unchanged, so the unturned box is
+    // the box this fit gave before.
+    const extents = rotatedExtents(gridWidth, gridHeight, vp.rotation);
+    const fit = Math.min(frameBox.width / extents.width, frameBox.height / extents.height);
     boxWidth = Math.max(1, Math.floor(gridWidth * fit));
     boxHeight = Math.max(1, Math.floor(gridHeight * fit));
   }
