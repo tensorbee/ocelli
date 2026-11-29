@@ -680,3 +680,9 @@ prerequisite before CPU sampling changes.
 - **D1.** Pass 7's ruling asked only for the visible draw to go first. The other two changes are undone. `schedulePrefetch` aborts the previous schedule again. Prefetch jobs stay out of `inflight`, so a draw never waits on a neighbour and the viewport's `superseded` guard never throws away a reply the reader asked for. A neighbour whose grey cannot fit in the cache budget is not prefetched, and a reply under a stale key is not remembered. A row makes two changes with no drain between them, invert twice and invert then scroll, and asserts each paints within the time of one render after it is asked, measured against the tree before this round.
 - **S1.** The comment that justified removing the abort goes with it. No comment claims a hold or an ordering the code does not show.
 - **N1.** The cleared drag wait uses the suite's display-wait margin, as its siblings do.
+
+## Lead rulings after slice C review pass 9
+
+- **D1.** The prefetch's budget check sizes the drawn side from the visible draw's own display request, the extent and ratio it was built under, never from whether the drawn grey is in the cache. A neighbour whose grey would not fit beside the visible one is not prefetched, so a neighbour reply never evicts the image the reader is looking at. A row zooms in from fit to the large Linear extent and asserts that no neighbour at that extent is sent, the visible draw is served first, and after an invert then a scroll the drawn grey is still cached.
+- **S1.** The abort, the exclusion from `inflight` and the stale-reply guard are each pinned by a vitest unit row over the scheduling functions, red when that one behaviour is removed. The browser row's comments say only what that row proves.
+- **N1.** `waitBacking` logs the canvas size, the wanted size, `mainBusy` and `owedDraw` when it times out.
