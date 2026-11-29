@@ -9,8 +9,9 @@ Scheduling and one-viewer scope were authorized by the operator on 2026-11-08.
 The operator started F-253 in S49 on 2026-11-29. This plan is redesigned
 against the browser WebGPU route F-203 delivered on `sprint/s49` at
 `40cc0b87`, source tree `4211eae913a9031a6a6d6da5cb9415c6c602d3e6` on
-`work/f-253-glm-s49` at `aa90783a`. Every tree citation below was read on
-that tree. The estimate is a provisional lead engineering estimate, not
+`work/f-253-glm-s49` at `aa90783a`, and revised after redesign review pass
+1 (`.claude/reviews/F-253-redesign-pass-1.md`) on the same source. Every
+tree citation below was read on that tree. The estimate is a provisional lead engineering estimate, not
 measured capacity or a calendar promise, and its reasoning is under Approach.
 
 ## Normative source, transcribed
@@ -71,6 +72,7 @@ else y = ((x - (c - 0.5)) / (w-1) + 0.5) * (ymax - ymin) + ymin
 and reduction rules:
 
 ```text
+[line 360, the `slab_plane` frame sentence, elided]
 `Volume::slab_samples` then walks along the patient normal. `M` is the
 matrix whose column `i` is `spacing[i] * direction.col(i)`. `d` is the
 inverse of `M` times the unit normal. The step in millimetres is
@@ -79,6 +81,7 @@ inverse of `M` times the unit normal. The step in millimetres is
 
 Integer `t` is included when `abs(t * step_mm)` is within half the
 thickness. `t = 0` is the centre. Thickness 0 is that one sample.
+[lines 368 to 372, the `SlabThickness` and `SlabNormal` refusals, elided]
 
 Each included index is one `sample_at` call. A pixel with any absent
 sample is `PlaneSample::Absent` in every slot of its column. It is not
@@ -104,10 +107,11 @@ same texel they would select on the stored samples, and for a negative slope
 MIP and MinIP swap.
 ```
 
-The two LLD statements reconcile through that last sentence. The shader
-comment (`crates/ocelli-render/shaders/slab.wgsl:1-10`) and the reduction
-(`slab.wgsl:17-42`) follow `render-graph.md`, and AC4's fixture decides the
-negative slope case by it.
+`volumes.md:378-379` is wrong for a negative slope and is corrected at
+`/complete-feature` step 9. The shader comment
+(`crates/ocelli-render/shaders/slab.wgsl:1-10`), the reduction
+(`slab.wgsl:17-42`) and `render-graph.md:356-360` are right, and AC4
+decides the case.
 
 `docs/lld/viewport.md:329-330`, "Thick slab", the tier C rule:
 
@@ -198,13 +202,13 @@ these decisions:
    to its cell through `plane_camera` (`volume.rs:2962-2967`) and `set_view`.
    This plan gives the slab module the stack pass's camera at group 0
    binding 4 (`graph.rs:699`) through one shared WGSL snippet, so the fit
-   arithmetic exists once (slice 2).
+   arithmetic exists once (slice 2a).
 5. The second row and its surface. The ruling on Q3 gives each slab cell a
    second render row. A bound surface belongs to one graph row
    (`graph.rs:2486-2518`, one `AttachedSurface` per index), so this plan adds
    a surface handover in `ocelli-render` that moves the cell's one surface
-   between its plane row and its slab row. Open question 1 asks the lead to
-   confirm that mechanism.
+   between its plane row and its slab row. The lead ruled OQ1 on
+   2026-11-29: `move_surface` in `ocelli-render`.
 6. The thickness control's units and ceiling. Millimetres, converted to a
    sample count only by `ocelli-volume` through the projected spacing
    (`slab.rs:1-5`). Neither `SpacingBetweenSlices` nor `SliceThickness` is
@@ -215,7 +219,10 @@ these decisions:
    sample in every column, so every pixel is absent. This plan refuses that
    request by name, the named-plane rule F-203 holds (`Background::Refuse`,
    `volume.rs:2826-2856`), and draws an oblique slab under F-203's
-   `Background::Mask`. Open question 2 asks the lead to confirm.
+   `Background::Mask`. The lead ruled OQ2 on 2026-11-29: refuse
+   `slab-incomplete` and fold the in-volume limit into the maximum, oblique
+   keeps `Background::Mask`. The reach is `ocelli-volume`'s
+   `named_slab_reach`.
 8. The composite divergence. Cornerstone's generic planar path maps
    COMPOSITE to a MEAN slab, ocelli's slab composite is the centre sample
    (`slab.wgsl:18-20`). The ocelli rule is kept and named under Parity
@@ -263,8 +270,14 @@ In scope, the local route, over F-203's volume worker:
     output pixel `(0, 0)` (`ortho.rs:477-489`'s rule), `column` and `row` are
     the signed unit index vectors of the display axes, `width`, `height`,
     `column_mm` and `row_mm` are `named_plane`'s, and `normal` is the still
-    axis direction signed to agree with `row x column`. Refuses as
+    axis direction signed to agree with the patient row cosine crossed with
+    the column cosine, `NamedPlane::row x NamedPlane::column`. Refuses as
     `named_plane` does.
+  - `pub fn named_slab_reach(volume: &Volume, name: PlaneName, index: u32) -> Result<u32, VolumeError>`,
+    the largest step count whose every slot stays inside the still axis,
+    the lesser of `index` and the still axis extent minus 1 minus `index`,
+    resolved through the same helper, so the in-volume rule of ruling OQ2 is
+    geometry owned here and the worker computes no index distance.
   - `pub fn oblique_slab_frame(volume: &Volume, plane: &ObliquePlane) -> Result<SlabPlane, VolumeError>`.
     `origin_index` is the plane origin under the index transform
     `fill_oblique` uses (`ortho.rs:188-192`), refactored into one private
@@ -302,11 +315,23 @@ In scope, the local route, over F-203's volume worker:
     `pub fn held_slab(&self, id: ViewportId) -> Option<SlabTag>` reads it
     back, in the pattern F-203's ruling D2 after slice D review pass 9 gave
     `show_ortho` and `held_plane` (`graph.rs:4325`, `4376`). `SlabTag` holds
-    the `PlaneStamp`, the thickness as `f32` and the blend.
+    the `PlaneStamp`, the thickness as `f32`, the blend, and the staged
+    width, height and sample count the byte budget's `held` reads.
+  - `pub fn slab_stagings(&self) -> u64`, incremented once per successful
+    `stage_slab` and never on the equal or same-pixels branches
+    (`graph.rs:4460-4486`), the ruling on review D4. `uploads` does not
+    count slabs (`graph.rs:4391`, `render-graph.md:374`), so this is the
+    only observable a no-restage claim can assert on.
   - `pub fn move_surface(&mut self, from: ViewportId, to: ViewportId) -> Result<(), GraphError>`,
     item 5 above: drops `from`'s frame texture, moves the `AttachedSurface`,
     sets both rows' `surface_bound` and marks `to` camera dirty, with no
-    upload and no reconfigure.
+    upload and no reconfigure. The flag, frame texture and dirt transition is
+    one private helper over the registry, so an in-crate row can drive it
+    through the fixture seam `place_surface_bound_for_fixture`
+    (`graph.rs:4854-4866`), because a native test cannot hold a surface
+    (`graph.rs:6875-6880`). A `from` with no attached surface refuses
+    `SurfaceError::NotAttached`, the refusal `reconfigure_surface` uses
+    (`graph.rs:2531`), and changes nothing.
   - The `show_slab` doc comment (`graph.rs:4393-4396`) says equal input does
     not mark dirt, while the equal-content branch marks data dirty
     (`graph.rs:4461-4465`). The comment is corrected to the code, which the
@@ -324,19 +349,30 @@ In scope, the local route, over F-203's volume worker:
     cell is a GPU cell (tier C refuses), the thickness is finite and above 0,
     the blend wire code is 0 to 3, the frame resolves, the count comes from
     `slab_sample_count`, width, height and count are each at most the
-    adapter's `max_tex_3d`, and width times height times count times the
-    per-sample host bytes is at most `SLAB_HOST_BYTES`, a named constant the
-    implementer measures, records with its reason beside it and pins in a
-    test, the residency constant's pattern (`F-203-design.md:1729-1737`
-    ruling 3). The per-sample host bytes are the staging path's own: the
+    adapter's `max_tex_3d`, a named plane's steps are at most
+    `named_slab_reach` (`slab-incomplete` otherwise), and the bytes pass
+    `held + request <= SLAB_HOST_BYTES`. `SLAB_HOST_BYTES` is a named
+    constant the implementer measures, records with its reason beside it and
+    pins in a test, the residency constant's pattern
+    (`F-203-design.md:1729-1737` ruling 3).
+  - The byte terms, the ruling on review D5. `held` is the host bytes every
+    slab binding in the graph still keeps, every cell's, read from each
+    row's `held_slab` width, height and count times `Bs`, the stamp bytes
+    per sample. Each binding keeps a `SlabStamp` with one entry per sample
+    (`graph.rs:1281-1301`, `5498-5505`), stored at `graph.rs:4501` until the
+    next staging or a device loss. `request` is the request's own peak,
+    width times height times count times `Br`, plus the clone of the same
+    cell's held stamp that `commit_slab` takes (`graph.rs:4459`). `Br` is the
     `SlabImage` sample, `pre_apply_slab`'s clone (`graph.rs:5524-5532`), the
-    stamp (`graph.rs:5482-5520`) and the value texel bytes, each pinned in a
-    test from `size_of` or the selected format, never written here.
+    incoming stamp (`graph.rs:4453`) and the value texel bytes. `Bs` and
+    `Br` are each pinned in a test from `size_of` or the selected format,
+    never written here.
   - The reported maximum. `C` is the least of `max_tex_3d` and the largest
-    count the byte budget admits for the plane's width and height. `S` is
-    `(C - 1) / 2` in integers, and for a named plane also at most the index
-    distance to the nearer end of the still axis (item 7). `maxThicknessMm`
-    is `slab_thickness_for(plane, S)`.
+    count whose `request` still fits beside `held` for the plane's width and
+    height, saturating at 0. When `C` is 0 every thickness refuses
+    `slab-budget` and `maxThicknessMm` is 0. Otherwise `S` is `(C - 1) / 2`
+    in integers, for a named plane also at most `named_slab_reach`, and
+    `maxThicknessMm` is `slab_thickness_for(plane, S)`.
   - A slab row per cell, registered with `Pass::Slab` through `register`
     (`graph.rs:2157`) at the cell's first slab request, tracked in the canvas
     table's `ViewportRow` beside the plane row's id (`canvas.rs:39-41`). A
@@ -370,6 +406,15 @@ In scope, the local route, over F-203's volume worker:
   - In slab mode the cell's `facts` record, which the window and resize
     replies carry, names the slab's grid and its absent column count, so the
     page's layout path reads one shape.
+  - The `facts` record gains one trailing field, `maxThicknessMm`, the
+    ruling on review S3: after every plane draw the worker computes the
+    maximum for a slab over that plane by the rule above, 0 on tier C, so
+    the control shows the maximum before the first slab draw and it follows
+    the still index. The `plane` message's keys are unchanged (ruling Q1).
+    F-203's facts layout tests in `volume.rs` and `volume-worker.test.ts`
+    move with the record.
+  - A slab refusal that reached the frame carries `maxThicknessMm` for the
+    requested frame beside the cell's drawn record.
   - A thickness above 0 whose count is 1 still draws through the slab pass,
     where every blend is the centre sample, and the reply names count 1.
   - Wire codes, the review's S4. `SlabThickness` and `SlabNormal` leave the
@@ -380,7 +425,13 @@ In scope, the local route, over F-203's volume worker:
     `slab-probe`. Tier C reuses `tier-c-unavailable` 41, whose doc comment
     (`volume.rs:166-169`) stops saying it is unreachable. `SlabError::Upload`
     stays `graph-refused` 42 with its text.
-  - The new exports join `VOLUME_EXPORTS` (`scripts/pin_and_size_check.py:733`).
+  - The two new exports, `volume_slab` and `volume_slab_facts`, join
+    `VOLUME_EXPORTS` (`scripts/pin_and_size_check.py:733`). No other export
+    is added: a blend change rides a repeated `slab` message and the probe
+    refusal rides `volume_probe` (`volume.rs:3825`).
+  - A worker counter `slab_sample_calls`, incremented by each
+    `slab_samples` call and read by the host tests of AC11, AC12 and AC16,
+    owned by slice 3a.
 - **`examples/folder-viewer/src/volume-worker.js`**: a new `slab` kind, the
   ruling on Q1, with exactly these own keys:
   `["kind", "id", "generation", "series", "viewport", "mode", "index", "horizontal", "vertical", "thicknessMm", "blend"]`.
@@ -395,9 +446,11 @@ In scope, the local route, over F-203's volume worker:
   `Thickness` number input in millimetres, default 0, and a `Blend` select
   with Composite, MIP, MinIP and Average, default Composite, both shown in
   every MPR mode and hidden in Stack. The page sends `plane` at thickness 0
-  and `slab` above 0, a selection rule with no arithmetic. It sets the
-  input's `max` from the reply's `maxThicknessMm` and prints the reply's
-  `sampleCount` and maximum. A refused reply restores the drawn still index
+  and `slab` above 0, a selection rule with no arithmetic. The thickness
+  input commits on `change`, never on `input`, and the blend select on
+  `change`. It sets the input's `max` from the latest `facts` or
+  `slabFacts` reply's `maxThicknessMm` and prints the reply's `sampleCount`
+  and maximum. A refused reply restores the drawn still index
   from the reply's drawn record. The slab request rides `volumeSchedule` and
   `volumeFlush` (`page.html:15502-15534`), one per dirty cell per frame,
   with F-203's generation and residency discard (`page.html:15963-15968`).
@@ -428,7 +481,7 @@ cell apply to a slab cell unchanged.
 | Consumer / entry point | Concrete provider | Caller context / policy | Observable output |
 |------------------------|-------------------|-------------------------|-------------------|
 | Page Thickness and Blend controls | `volume-worker.js` `slab` kind, `volume_slab` | Thickness 0 sends `plane`, above 0 sends `slab`, batched per frame | `slabFacts` or a named `status` refusal |
-| Worker slab admission | `named_slab_frame`, `oblique_slab_frame`, `slab_sample_count`, `slab_thickness_for` | Tier, wire values, `max_tex_3d`, `SLAB_HOST_BYTES`, named-plane in-volume rule | Admitted count and maximum, or a named refusal before allocation |
+| Worker slab admission | `named_slab_frame`, `oblique_slab_frame`, `named_slab_reach`, `slab_sample_count`, `slab_thickness_for` | Tier, wire values, `max_tex_3d`, `held + request <= SLAB_HOST_BYTES` | Admitted count and maximum, or a named refusal before allocation |
 | Worker slab sampling | `Volume::slab_samples` (`slab.rs:126`) | Resident volume, admitted frame and thickness | `SlabImage`, dropped after upload |
 | Slab draw, tiers A and B | `set_voi`, `set_view`, `show_slab`, `tick` | Cell chain, fitted camera, slab row holding the surface | Reduced, windowed, fitted pixels in the cell's canvas |
 | Blend change | `set_slab_blend` | Held slab binding | One redraw, no re-stage, no host recompute |
@@ -436,13 +489,14 @@ cell apply to a slab cell unchanged.
 | Mode switch | `move_surface` | Plane row and slab row of one cell | One canvas, the active row draws |
 | Device loss | `reshow_entries`, `recovery_steps`, `rebind_steps` | Slab request carried in the entry | The slab re-shown, or the plane with the refusal named |
 | Probe on a slab cell | `volume_probe` | Slab active | `slab-probe` refusal |
+| Thickness control maximum | `facts` and `slabFacts` `maxThicknessMm` | Computed after every draw by the admission rule | The control's `max`, before the first slab |
 | More row and slab section | Reachable viewer controls | Single-viewer inventory | `more.html:167` and `more.html:394-410` |
 | F-203 plane consumers | `resolve_plane`, `show_ortho`, `present_cpu_plane` | Unchanged | Unchanged output, AC10 |
 
 Owners: thickness and `step_mm` are millimetres and indexes are voxels
-(`F-054-design.md:173`). `ocelli-volume` owns the count, the step, the frame
-and the inverse used for the maximum. The worker owns admission order, the
-device limit and the byte budget. The page owns only the selection between
+(`F-054-design.md:173`). `ocelli-volume` owns the count, the step, the frame,
+the named in-volume reach and the inverse used for the maximum. The worker
+owns admission order, the device limit and the byte budget. The page owns only the selection between
 `plane` and `slab` and the per-cell control state. Display codes exist only
 after the one `lut_chain` following the reduction (`slab.wgsl:67`).
 
@@ -455,10 +509,11 @@ after the one `lut_chain` following the reduction (`slab.wgsl:67`).
 | Slab cell | Blend change | `set_slab_blend`, one redraw, no host recompute | A blend wire code outside 0 to 3 refuses `slab-blend` |
 | Slab cell | Window change | `set_voi`, one redraw | F-203's window refusals unchanged |
 | Slab cell | Thickness to 0 | `plane` sent, surface moves back, F-203's plane drawn | F-203's plane refusals unchanged |
-| Slab cell | Equal request repeated | No texture allocation, no re-stage, data marked dirty and one redraw (`graph.rs:4461-4465`) | Not an error |
+| Slab cell | Equal request repeated | `slab_stagings` unchanged, data marked dirty and one redraw (`graph.rs:4461-4465`) | Not an error |
 | Tier C cell | Thickness above 0, any blend | `tier-c-unavailable`, no host slab buffer | The tier C plane stays (ruling Q2) |
 | Full graph | First slab request of a cell | `slab-capacity` | The plane stays |
-| Named slab past an end | Thickness reaching past index 0 or the last index | `slab-incomplete`, maximum reported | The last drawn view stays (Open question 2) |
+| Any slab cell | Request whose bytes beside every held stamp exceed the budget | `slab-budget`, maximum reported | The last drawn view stays |
+| Named slab past an end | Thickness reaching past index 0 or the last index | `slab-incomplete`, maximum reported | The last drawn view stays (ruling OQ2) |
 | Slab cell | Series replace, release or generation change | F-203's discard applies to slab replies | No stale slab is drawn or adopted |
 | Slab cell | Device loss, `Unknown` reason | Re-shown as the slab | A refused re-show draws the plane and names the refusal |
 | Slab cell | Trap respawn | Re-stage, then `slab` with the held thickness and blend | Controls and drawn state agree |
@@ -476,6 +531,7 @@ surface last drew, and the presented report names the graph's held identity.
 | Resource or visible state | Acquired or staged by | Lifetime identity | Observable commit point | Failure and duplicate-operation behavior |
 |---------------------------|-----------------------|-------------------|-------------------------|------------------------------------------|
 | Host `SlabImage` | `volume_slab` after admission | One request, dropped after `show_slab` returns | None, it never reaches the page | Refused before allocation when over a ceiling |
+| Held `SlabStamp` | `commit_slab` (`graph.rs:4501`) | The slab binding | None | Counted in `held`, dropped by the next staging or `install_recovered` |
 | Slab value and mask textures | `stage_slab` (`graph.rs:5538`) | The slab row and its `SlabTag` | The tick after a successful upload | A failed upload keeps the last binding, a retry restages |
 | Slab row | `register` at the first slab request | The cell, until release | The surface moved onto it | Capacity refusal registers nothing |
 | The cell's one surface | `bind_surface` at the bind, then `move_surface` | The canvas, one per cell (`F-203-design.md:1769-1770`) | The row holding it draws | A refused move leaves it where it was |
@@ -486,7 +542,7 @@ surface move and `set_voi` happen before `show_slab`. A refusal after the
 surface move and before a successful upload moves the surface back, so a
 refused request never replaces the last usable view. The equal-request rule
 is the graph's, and an equal request still marks data dirty, so the
-duplicate control counts texture allocations, not dirt. The injected
+duplicate control asserts `slab_stagings`, not dirt. The injected
 failure between staging and publication is the failed-upload branch, then a
 valid retry, before and after settlement.
 
@@ -505,23 +561,24 @@ valid retry, before and after settlement.
 | AC9 | Composite at a sample count of 3 on a named plane is byte-identical, over the whole canvas, to F-203's plane at thickness 0 under the same window and cell, on the anisotropic sagittal of F-203's fixture spacing | `slab.mjs` GPU row, the band pattern of `mpr.mjs:46-52` | A slab drawn at the surface corner, squashed 1 texel to 1 pixel, or a different centre texel | integrated browser, GPU |
 | AC10 | Thickness 0 never reaches the slab path. `mpr.mjs` passes unchanged and `slab.mjs` asserts no `slab` message at 0 and a byte-identical canvas to F-203's on the headless tier C gate | `mpr.mjs`, `slab.mjs` tier C row | Defaults routed through the slab pass, which regresses tier C and a plane above `max_tex_3d` | integrated browser |
 | AC11 | Tier C, thickness above 0, every blend: `tier-c-unavailable`, the plane kept, `slab_samples` not called | Worker host test counting the call, `slab.mjs` tier C row | A CPU reducer, a silent composite, or the centre plane presented as a slab | implementation and integrated browser |
-| AC12 | Ceilings before allocation, hand-computed with step 1.0 and a 4 by 3 plane. With `max_tex_3d` 7: `S` 3, maximum 6.0, thickness 6.0 and 7.9 admit count 7, thickness 8.0 refuses `slab-extent`. With a budget of 4 * 3 * 5 * `B` bytes: maximum 4.0, thickness 6.0 refuses `slab-budget`. Width 4 above a `max_tex_3d` of 3 refuses `slab-extent` at every thickness. No refusal calls `slab_samples` | Pure admission host test with `B` the pinned per-sample bytes | `ExtentUnavailable` reached only after the host buffer exists, which traps the worker | implementation |
+| AC12 | Ceilings before allocation, hand-computed with step 1.0 and a 4 by 3 plane. With `max_tex_3d` 7: `S` 3, maximum 6.0, thickness 6.0 and 7.9 admit count 7, thickness 8.0 refuses `slab-extent`. With nothing held and a budget of 4 * 3 * 5 * `Br` bytes: `C` 5, maximum 4.0, thickness 6.0 refuses `slab-budget`. With a budget below 4 * 3 * `Br`: `C` 0, every thickness refuses `slab-budget` and the maximum is 0. Two cells, both 4 by 3: cell 1 holds a slab of count 5, the budget is 12 * (5 * `Bs` + 7 * `Br`), and cell 2's first request admits count 7, exactly at the budget, refuses count 9 with `slab-budget`, and reports `S` 3, maximum 6.0. Width 4 above a `max_tex_3d` of 3 refuses `slab-extent` at every thickness. No refusal changes `slab_sample_calls` | Pure admission host test with `Bs` and `Br` the pinned per-sample bytes, plus a host test driving two slab cells to the budget | `ExtentUnavailable` reached only after the host buffer exists, which traps the worker | implementation |
 | AC13 | The maximum round-trips. Step 0.8, `S` 3: `slab_thickness_for` is `f64` 6 * 0.8, which is 4.800000000000001, and counts 7. A typed 4.8 counts 5, because 3 * 0.8 is above 2.4, and the reply names 5 | `slab_frame.rs`, worker host test | A page or worker that derives the count from the thickness itself | implementation |
 | AC14 | Refusal and recovery: non-finite, negative or 0 thickness on `slab` refuses `slab-thickness`, blend 4 refuses `slab-blend`, an injected failed upload keeps the last binding and a valid retry draws, before and after settlement | Worker host tests, `slab.mjs` `f-253-refusal-retry` | A partial commit, a clipped image, a blanked cell | implementation and integrated browser |
-| AC15 | Slab row and surface: the first slab request registers one row, later requests reuse it, a full graph refuses `slab-capacity`, and thickness 0 then above 0 then 0 keeps one canvas, with `uploads` unchanged by the moves | `move_surface` GPU test in `crates/ocelli-render/tests/`, volume worker GPU row under `gate gpu` | A second surface on one canvas, or a re-registration per mode change | integrated, GPU adapter |
-| AC16 | Blend change: no re-stage and no `slab_samples` call, one redraw. Window change on a slab cell: a uniform update only | Graph test, worker host test counting calls | A control that recomputes or restages on blend or window | implementation |
-| AC17 | Lifecycle: source change, generation bump and release while a slab request is pending discard the late reply, and an equal request allocates no texture | `slab.mjs` `f-253-ownership`, graph allocation counter | A late reply adopted, a duplicate texture, a double release | integrated browser |
+| AC15 | Slab row and surface: the first slab request registers one row, later requests reuse it, a full graph refuses `slab-capacity`, and thickness 0 then above 0 then 0 keeps one canvas, with `uploads` unchanged by the moves | An in-crate `#[cfg(test)]` row in `graph.rs` beside `surface_grouping_tests` (`graph.rs:6890`), on the registry seam: the transition clears `from`'s `surface_bound` and frame texture, sets `to`'s, marks `to` camera dirty and leaves `uploads` and `slab_stagings` unchanged, and a `from` with no attached surface refuses `SurfaceError::NotAttached` and changes nothing. Registration and the capacity refusal on a volume worker GPU row under `gate gpu`. One canvas across thickness 0, above 0 and 0 is the `slab.mjs` GPU row `f-253-surface`, reading the canvas bytes after each switch and the worker's registration count | A second surface on one canvas, or a re-registration per mode change | implementation, integrated GPU and integrated browser |
+| AC16 | Blend change: `slab_stagings` unchanged by `set_slab_blend` and by `set_voi` on a slab row, `slab_sample_calls` unchanged, one redraw. Window change on a slab cell: a uniform update only | Graph test on `slab_stagings`, worker host test on `slab_sample_calls` | A control that recomputes or restages on blend or window | implementation |
+| AC17 | Lifecycle: source change, generation bump and release while a slab request is pending discard the late reply, and an equal `show_slab` leaves `slab_stagings` unchanged | `slab.mjs` `f-253-ownership` for the reply discard only, since the page cannot read the counter, and a graph test for the equal request | A late reply adopted, a duplicate texture, a double release | integrated browser |
 | AC18 | Device loss with a slab cell re-shows the slab, and the presented thickness names it. A re-show the rebuilt device refuses draws the plane with the refusal named | Host tests over `reshow_entries` and the step lists, F-203's `recovery_action` pattern (`F-203-design.md:1045`, `1115`) | A slab cell returning as its centre plane while the controls say MIP | implementation |
 | AC19 | Trap respawn: a slab cell comes back as its slab | `slab.mjs` trap row on the panic-probe build | Controls saying MIP over a plane | integrated browser |
 | AC20 | Probe on a slab cell refuses `slab-probe` and the readout names it. At thickness 0 the probe is F-203's | Worker host test, `slab.mjs` | A centre-plane value labelled as the slab's | implementation and integrated browser |
-| AC21 | Named slab past an end refuses `slab-incomplete` with the maximum reported. An oblique slab leaving the volume draws byte 0 at a hand-chosen absent pixel on the bound surface | `slab_frame.rs`, `slab.mjs` GPU row | Absent drawn as stored 0, or a reduction of the samples that landed (`volumes.md:374-376`) | implementation and integrated browser, contingent on Open question 2 |
+| AC21 | Named slab past an end, ruling OQ2. Dims [4, 3, 5], named sagittal: `named_slab_reach` is 1 at index 2 and 0 at index 0. At index 2 with step 1.6, thickness 5.0 (one step) admits and thickness 6.4 (two steps) refuses `slab-incomplete`, its refusal carrying the maximum 3.2, `slab_thickness_for` at one step. An oblique slab leaving the volume draws byte 0 at a hand-chosen absent pixel on the bound surface | `slab_frame.rs` for the reach, worker host test for the refusal and maximum, `slab.mjs` GPU row asserting the refusal's maximum on the past-end row and the oblique byte 0 | Absent drawn as stored 0, a reduction of the samples that landed (`volumes.md:374-376`), or the worker computing the reach itself | implementation and integrated browser |
 | AC22 | The presented report names the graph's held slab after a resize and a window change, F-203's angle-row pattern | `slab.mjs` GPU row | A report built from the request | integrated browser, GPU |
 | AC23 | Wire codes: each slab refusal has its own code and name in `VolumeRefusal` and `REFUSAL_NAMES`, and code 28 no longer covers the slab variants | Rust map test, JS vocabulary row | Two refusals sharing a code, or a code of 0 | implementation |
 | AC24 | Remote: on a DICOMweb cell the slab controls are absent or disabled wherever the MPR mode is refused, and nothing is sent | `slab.mjs` over the DICOMweb panel | A remote slab drawn through an undeclared surface | integrated browser |
 | AC25 | Existing suites pass on the integrated tree: `gate --floor`, `gate viewer-browser`, `gate gpu` | Permanent suites | A slab change that breaks the stack route, links, marks or F-203 | integration |
-| AC26 | More and Use name the delivered state, the tier answers, the oblique probe gap and the composite divergence | Updated pages, the inventory check | Library-only status passed off as viewer availability | integration |
+| AC26 | More and Use name the delivered state, the tier answers, the slab-cell probe refusal against cornerstone (ruling Q5), the composite divergence, and the corrected negative-slope sentence | Updated pages, with `preview.rs`'s `more_and_use_are_static_pages` (`examples/folder-viewer/tests/preview.rs:764`) green | Library-only status passed off as viewer availability | integration |
 | AC27 | Size: the volume module and the render module are measured before and after | `bin/ocelli.sh wasm-volume`, `bin/ocelli.sh wasm`, `python3 scripts/pin_and_size_check.py --with-size` | A guessed size, or a re-baseline past the ceiling | the size gate |
-| AC28 | Performance: `viewer.mpr_first_plane`, `viewer.mpr_plane_step` (`tools/bench/subjects.json:260`, `272`) and `viewer.resident_memory` (`subjects.json:212`) re-measured on the final tree in release, raw observations, no threshold, plus the slab subject if Open question 3 approves it | End-of-sprint measurement batch | A debug timing, an unrun measurement claimed, or a busy-host figure | external, idle host |
+| AC28 | Performance: `viewer.mpr_first_plane`, `viewer.mpr_plane_step` (`tools/bench/subjects.json:260`, `272`) and `viewer.resident_memory` (`subjects.json:212`) re-measured on the final tree in release, raw observations, no threshold, plus `viewer.slab_step`, one thickness step's post to its `slabFacts` reply on the runner's own series, registered with no threshold (ruling OQ3) | End-of-sprint measurement batch | A debug timing, an unrun measurement claimed, or a busy-host figure | external, idle host |
+| AC29 | A `slab` message with an extra or a missing own key is refused the F-230 way and nothing is drawn, and the `facts` record's trailing `maxThicknessMm` parses at its pinned offset | New rows in `examples/folder-viewer/src/volume-worker.test.ts` beside the existing per-kind key rows | A worker that ignores an unknown key, or a facts parse at F-203's old length | implementation, `gate packages` |
 
 Every display value in AC3 and AC4 is recomputed here with PS3.3
 C.11.2.1.2.1 LINEAR. For AC3, `c - 0.5` is 149.5 and `(w - 1)` is 399, the
@@ -541,19 +598,19 @@ fraction sits at least 0.12 from a half was rechecked and is wrong for
 ## Approach
 
 The smallest implementation in terms of the transcribed source, split into
-six slices one implementer can finish and test in one bounded run. Each
-slice ends with its own checks and a self-review before the coordinator's
-review. Slices 1 and 2 touch no F-203-owned file. Slices 3 to 6 edit
-F-203's files (Open question 4).
+eight slices one implementer can finish and test in one bounded run. Each
+slice ends with its own checks, which mirror every gate arm the slice's
+files reach, and a self-review before the coordinator's review. Every slice
+may start in order, slices 1, 2a and 2b first (ruling OQ4).
 
-### Slice 1, `ocelli-volume` frames, exact step, count and inverse
+### Slice 1, `ocelli-volume` frames, reach, exact step, count and inverse
 
-Write AC2, AC5, AC6, AC8 and AC13 in a new
+Write AC2, AC5, AC6, AC8, AC13 and AC21's reach rows in a new
 `crates/ocelli-volume/tests/slab_frame.rs` first, red against today's tree.
 Then refactor the named-plane axis resolution and the oblique index
-transform into private helpers with bit-identical output, add
-`named_slab_frame`, `oblique_slab_frame`, the exact axis branch,
-`slab_sample_count`, `slab_step_mm` and `slab_thickness_for`. If a
+transform into private helpers with bit-identical output, and add
+`named_slab_frame`, `named_slab_reach`, `oblique_slab_frame`, the exact axis
+branch, `slab_sample_count`, `slab_step_mm` and `slab_thickness_for`. If a
 hand-computed row fails, the plan or the crate is wrong and the slice stops
 for review. No tolerance changes.
 
@@ -562,49 +619,86 @@ Checks:
 - `bin/ocelli.sh test ocelli-volume`, every existing file green, `slab.rs`,
   `ortho.rs`, `oblique.rs`, `mpr_planes.rs` and `tilted.rs` among them
 - `bin/ocelli.sh clippy ocelli-volume` and `bin/ocelli.sh fmt`
+- `bin/ocelli.sh gate docs` for the new public items' doc comments, and
+  `bin/ocelli.sh gate native` for the shared crate's wasm32 and native build
 - Mutation: remove the exact branch and confirm AC6 goes red, swap the
-  normal's cross order and confirm AC5 goes red
+  normal's cross order and confirm AC5 goes red, return `index` from
+  `named_slab_reach` and confirm AC21's reach row goes red
 
-### Slice 2, `ocelli-render` camera, blend, identity and surface handover
+### Slice 2a, `ocelli-render` camera on the slab pass
 
 Extract `CAMERA_WGSL`, give the slab module and layout binding 4, map the
-slab fragment through it, admit `Pass::Slab` in `set_view`, add
-`set_slab_blend`, `SlabTag` with `held_slab`, and `move_surface`, and correct
-the `show_slab` doc comment. Write AC3 and AC4's native readbacks through a
-fitted camera on a slab row, the `set_slab_blend` no-restage row and the
-`move_surface` row in `crates/ocelli-render/tests/slab.rs`.
+slab fragment through it, and admit `Pass::Slab` in `set_view`. Write AC3
+and AC4's native readbacks through a fitted camera on a slab row in
+`crates/ocelli-render/tests/slab.rs`.
 
 Checks:
 - `bin/ocelli.sh check ocelli-render`, `bin/ocelli.sh test ocelli-render`
 - `bin/ocelli.sh gate gpu` on a host with an adapter, the new rows and every
   existing slab, ortho and stack GPU row
-- `bin/ocelli.sh clippy ocelli-render`, `bin/ocelli.sh fmt`
+- `bin/ocelli.sh clippy ocelli-render`, `bin/ocelli.sh fmt`,
+  `bin/ocelli.sh gate docs`, `bin/ocelli.sh gate native`
 - Mutation: drop the camera multiply in the slab fragment and confirm the
   fitted readback goes red, swap MIP and MinIP codes and confirm AC4 goes
   red
 
-### Slice 3, the worker's host half in `volume.rs`
+### Slice 2b, `ocelli-render` blend, identity, counter and surface handover
 
-Parse and admission as a pure function, the `SLAB_HOST_BYTES` constant and
-its pin, the codes and names, `CellSlab` state, the slab facts record, the
-probe refusal, `ReshowEntry` and the step lists, the presented payload, and
-the three exports with `VOLUME_EXPORTS`. Host tests for AC11 to AC14, AC16,
-AC18, AC20 and AC23. The GPU draw is a seam the wasm32 glue fills in slice 4.
+Add `set_slab_blend`, `SlabTag` with `held_slab`, `slab_stagings`, and
+`move_surface` with its private transition helper, and correct the
+`show_slab` doc comment. Write the `set_slab_blend` and equal-request rows
+on `slab_stagings` (AC16, AC17) in `crates/ocelli-render/tests/slab.rs` and
+the in-crate `move_surface` row beside `surface_grouping_tests` (AC15).
+
+Checks:
+- `bin/ocelli.sh check ocelli-render`, `bin/ocelli.sh test ocelli-render`,
+  the in-crate row included
+- `bin/ocelli.sh gate gpu` on an adapter for the `slab_stagings` rows
+- `bin/ocelli.sh clippy ocelli-render`, `bin/ocelli.sh fmt`,
+  `bin/ocelli.sh gate docs`, `bin/ocelli.sh gate native`
+- Mutation: restage in `set_slab_blend` and confirm AC16 goes red, leave
+  `from`'s `surface_bound` set and confirm the in-crate row goes red
+
+### Slice 3a, the worker's admission, codes, facts and exports
+
+Parse and admission as a pure function, the `held + request` byte rule with
+`SLAB_HOST_BYTES`, `Bs` and `Br` and their pins, the codes and names,
+`CellSlab` state, the `slabFacts` record and the `facts` record's trailing
+maximum, the `slab_sample_calls` counter, and the two exports with
+`VOLUME_EXPORTS`. Host tests for AC11 to AC14, AC16's worker half, AC21's
+refusal and AC23. The GPU draw is a seam the wasm32 glue fills in slice 4.
 
 Checks:
 - `cargo test -p ocelli-wasm --no-default-features --features volume-worker`
 - `cargo clippy -p ocelli-wasm --no-default-features --features volume-worker --all-targets -- -D warnings`
-- `bin/ocelli.sh fmt`, `python3 scripts/pin_and_size_check.py` unit suite
-  under `python3 -B -m unittest discover -s scripts/tests`
+- `cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown --no-default-features --features volume-worker --no-deps -- -D warnings`
+- `bin/ocelli.sh fmt`, `bin/ocelli.sh gate docs`, and the size check's unit
+  suite, `python3 -B -m unittest discover -s scripts/tests`, for the
+  `VOLUME_EXPORTS` change
 - Mutation: move the ceiling check after `slab_samples` and confirm the
-  call-count row goes red
+  `slab_sample_calls` row goes red, drop `held` from the byte rule and
+  confirm the two-cell row goes red
+
+### Slice 3b, the worker's recovery, probe and presented payload
+
+`ReshowEntry` with the slab request, the extended `recovery_steps` and
+`rebind_steps`, the `slab-probe` refusal, and the presented payload's
+thickness read from `held_slab`. Host tests for AC18 and AC20 and the
+payload layout.
+
+Checks:
+- the same four Rust lines as slice 3a
+- Mutation: drop the slab request from `ReshowEntry` and confirm AC18 goes
+  red, write the payload thickness from the request and confirm the payload
+  row goes red
 
 ### Slice 4, the wasm32 glue and the canvas table
 
 The slab draw arm through `with_volume_graph`, the slab row id in
 `ViewportRow`, `move_surface` on mode change, resize on the row holding the
-surface, and the recovery driver's slab steps. Native volume worker GPU rows
-for AC15 under `gate gpu`. Build and measure the volume module.
+surface, and the recovery driver's slab steps. Native volume worker GPU
+rows for AC15's registration and capacity under `gate gpu`. Build and
+measure the modules.
 
 Checks:
 - `cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown --no-default-features --features volume-worker --no-deps -- -D warnings`
@@ -612,43 +706,61 @@ Checks:
 - `bin/ocelli.sh wasm-volume` and `bin/ocelli.sh wasm`, then
   `python3 scripts/pin_and_size_check.py --with-size`, the before and after
   figures recorded in the slice handoff
-- `bin/ocelli.sh gate wasm`
+- `bin/ocelli.sh gate wasm`, `bin/ocelli.sh gate docs`
 
 ### Slice 5, the worker script, the page and `slab.mjs`
 
-The `slab` kind, its key list, the vocabulary and the `slabFacts` parse,
-the page controls, selection, batching, reply discard, drawn-index restore
-and trap resume, and `examples/folder-viewer/tests/browser/slab.mjs` with a
-tier C headless row set and a GPU row set launched with `mpr.mjs`'s
-`GPU_ARGS` (`mpr.mjs:114`) and its adapter counter. The fixture series is
-built in the test, never corpus data in git, with slices `k - 1`, `k`,
-`k + 1` holding 0, 30 and 300 around the still index `k`. `slab.mjs` joins
-the `viewer-browser` arm in `bin/ocelli.sh` beside `mpr.mjs` (`:395`) and
-its list (`:70`).
+The `slab` kind, its key list, the vocabulary, the `slabFacts` parse and
+the `facts` record's trailing maximum, the page controls committing on
+`change`, selection, batching, reply discard, drawn-index restore and trap
+resume, and `examples/folder-viewer/tests/browser/slab.mjs` with a tier C
+headless row set and a GPU row set launched with `mpr.mjs`'s `GPU_ARGS`
+(`mpr.mjs:114`) and its adapter counter, `f-253-surface` among them. The
+fixture series is built in the test, never corpus data in git, with slices
+`k - 1`, `k`, `k + 1` holding 0, 30 and 300 around the still index `k`.
+`slab.mjs` joins the `viewer-browser` arm in `bin/ocelli.sh` beside
+`mpr.mjs` (`:395`) and its list (`:70`).
 
 Checks:
+- `npm run test`, the `gate packages` arm (`bin/ocelli.sh:608-609`), with
+  new rows in `examples/folder-viewer/src/volume-worker.test.ts` for the
+  `slab` own-key list (AC29), the `slabFacts` parse, the `facts` record's
+  new length and every new `REFUSAL_NAMES` row, and new rows in
+  `examples/folder-viewer/src/page-volume.test.ts` for the plane-or-slab
+  selection and the drawn-index restore
+- `bin/ocelli.sh test ocelli-folder-viewer --test preview`, the `gate test`
+  arm for `examples/folder-viewer/tests/preview.rs`, which includes
+  `page.html` and holds F-203's page assertions
 - Rebuild all five wasm modules, then `bin/ocelli.sh gate viewer-browser`,
   every suite, `mpr.mjs` and `slab.mjs` included
 - `bin/ocelli.sh gate lint` and `bin/ocelli.sh gate types`, with
   `npx tsc --build --force` in a worktree
 - The page duplicate top-level declaration scan after the `page.html` edit
 - Mutation: send `slab` at thickness 0 and confirm AC10 goes red, drop the
-  drawn-index restore and confirm the refusal row goes red
+  drawn-index restore and confirm the refusal row goes red, admit an extra
+  `slab` key and confirm AC29 goes red
 
 ### Slice 6, documents, bench and LLD preparation
 
 `more.html:167` and the slab section `more.html:394-410` move to the
-delivered state with the tier answers, the oblique probe gap and the
-composite divergence. `use.html` gains the slab control sentence beside
+delivered state with the tier answers, the slab-cell probe refusal against
+cornerstone (ruling Q5), the composite divergence and the corrected
+negative-slope sentence. `use.html` gains the slab control sentence beside
 F-203's MPR text (the tier C sentence at `use.html:967` included). The
-`feature-availability.md`, `volumes.md`, `viewport.md` and
-`render-graph.md` text for `/complete-feature` step 9 is prepared in the
-handoff. The bench subject lands here if Open question 3 approves it, with
-its runner and no figure until the end-of-sprint batch.
+`feature-availability.md`, `volumes.md`, `viewport.md`, `render-graph.md`
+and `benchmarks.md` text for `/complete-feature` step 9 is prepared in the
+handoff. `viewer.slab_step` lands in `tools/bench/subjects.json` with its
+runner `tools/bench/src/runners/viewer_slab_step.mjs`, beside
+`viewer_mpr_plane_step.mjs`, reusing `tools/bench/src/viewer_mpr_work.mjs`'s
+workload, with F-203's sample validity and tier rules
+(`F-203-design.md:2108-2140`) and unit rows beside
+`tools/bench/tests/viewer_mpr_work_test.mjs`. No figure is recorded until
+the end-of-sprint batch (ruling OQ3).
 
 Checks:
-- `python3 scripts/prose_check.py`, `bin/ocelli.sh gate bench` when a
-  subject is added
+- `python3 scripts/prose_check.py`, `bin/ocelli.sh gate bench`
+- `bin/ocelli.sh test ocelli-folder-viewer --test preview` for the More and
+  Use pages
 - `bin/ocelli.sh gate --floor` once on the integrated tree, then the feature
   profile once
 
@@ -656,44 +768,51 @@ Rejected alternatives:
 
 - Re-registering one row between `Pass::Stack` and `Pass::Slab`. Ruled out
   by the answer to Q3.
-- Two wgpu surfaces over one OffscreenCanvas. Both would configure the same
-  canvas context, and no pinned behaviour says which presents.
-- A second canvas element per cell. It breaks F-203's one dedicated canvas
-  per cell (`F-203-design.md:1769-1770`) and puts visibility logic in the
-  page, where a stale canvas could show.
+- Two wgpu surfaces over one OffscreenCanvas, and a second canvas element
+  per cell. Ruled out by OQ1.
 - `slab_plane(OrthoPlane)` for named planes. It is not F-203's geometry.
 - A host reduction anywhere (`allocation.json:5570`, `F-054-design.md:171`).
 - Retaining the `SlabImage` for a blend change. `set_slab_blend` costs no
   host memory.
 
 Estimate, 6w provisional. The 4w estimate counted a server route and a
-transferred grid that no longer exist. The work now is two library slices
-with GPU readback evidence (about a week each, by F-054's and F-203's slab
-and plane rows of similar shape), a worker host slice and a glue slice of
-about a week each, judging by F-203's slices C2a to D, a page and browser
-slice of about a week including the GPU row set, and two to three days of
-documents and bench. F-203's slice reviews ran to twelve passes
-(`F-203-design.md:2104`), so the review loops are inside each week rather
-than added. S49 completion depends on F-203's close, and the operator
-already accepted that the volume stories may carry part of their work to S50
-(`F-203-design.md:1680-1681`).
+transferred grid that no longer exist. The work now is the library slices 1,
+2a and 2b with GPU readback evidence, about two weeks together by F-054's
+and F-203's slab and plane rows of similar shape, the worker slices 3a and
+3b and the glue slice 4, about two weeks together judging by F-203's slices
+C2a to D, slice 5's page and browser work, about a week including the GPU
+row set, and two to three days for slice 6. Splitting slices 2 and 3 moves
+no work, so the estimate does not change. F-203's slice reviews ran to
+twelve passes (`F-203-design.md:2104`), so the review loops are inside each
+week rather than added. The operator already accepted that the volume
+stories may carry part of their work to S50 (`F-203-design.md:1680-1681`).
+`docs/sprints/BACKLOG.md:443` still reads 4w. The coordinator changes it to
+6w, and `/complete-feature` reconciles the ledgers to it. This plan does not
+edit `BACKLOG.md`.
 
 ## Dependencies, write ownership and resources
 
 Declared dependencies (`docs/sprints/BACKLOG.md:443`): F-203 and F-054.
-F-054 is done. F-203's code is integrated on `sprint/s49` at `40cc0b87`, and
-`BACKLOG.md:432` still reads `in-progress` at this tree.
+F-054 is done. F-203's code is integrated on `sprint/s49` at `40cc0b87`,
+`BACKLOG.md:432` still reads `in-progress` at this tree, and the lead ruled
+F-203 code-complete with only its measurement rows remaining (ruling OQ4).
+Slices 1 and 2 do edit files F-203 changed: `git log -- crates/ocelli-render/src/graph.rs`
+shows F-203 slice D fix rounds, and `git log -- crates/ocelli-volume/src/ortho.rs`
+shows F-203 slice A. OQ4's ruling, not file ownership, is what lets them
+start.
 
 Write set by slice: slice 1 `crates/ocelli-volume/src/slab.rs`, `ortho.rs`,
-the new test file. Slice 2 `crates/ocelli-render/src/graph.rs`, `slab.rs`,
-`shaders/slab.wgsl`, `crates/ocelli-render/tests/slab.rs`. Slices 3 and 4
-`crates/ocelli-wasm/src/volume.rs`, `canvas.rs`,
-`scripts/pin_and_size_check.py`. Slice 5 `volume-worker.js`, `page.html`,
-the new `slab.mjs`, `bin/ocelli.sh`. Slice 6 `more.html`, `use.html`,
-`tools/bench/subjects.json` and its runner if approved. F-251, F-252 and
-F-254 also touch `page.html`, `volume.rs` or `graph.rs` this sprint, so the
-sprint's shared-file order applies. The adapter is one exclusive resource
-for `gate gpu` and the GPU browser rows.
+the new test file. Slices 2a and 2b `crates/ocelli-render/src/graph.rs`,
+`slab.rs`, `shaders/slab.wgsl`, `crates/ocelli-render/tests/slab.rs`.
+Slices 3a, 3b and 4 `crates/ocelli-wasm/src/volume.rs`, `canvas.rs`,
+`scripts/pin_and_size_check.py`. Slice 5 `volume-worker.js`,
+`volume-worker.test.ts`, `page.html`, `page-volume.test.ts`, the new
+`slab.mjs`, `bin/ocelli.sh`, and `preview.rs` where an F-203 page assertion
+moves. Slice 6 `more.html`, `use.html`, `tools/bench/subjects.json`, the new
+runner and its unit rows. F-251, F-252 and F-254 also touch `page.html`,
+`volume.rs` or `graph.rs` this sprint, so the sprint's shared-file order
+applies. The adapter is one exclusive resource for `gate gpu` and the GPU
+browser rows.
 
 ## Verification and evidence reuse
 
@@ -726,7 +845,8 @@ the tier C rows run in the gate.
 Performance: no threshold. The subjects in AC28 are measured in the
 end-of-sprint idle-host batch. The host time of one thickness step and the
 worker's peak heap on the bench series are measured there too. If one step
-exceeds a frame, the control already commits on change, not per keystroke.
+exceeds a frame, nothing changes in the design, because the thickness input
+already commits on `change`, not on `input`.
 
 What invalidates evidence: any provider, shader, tolerance, plan status or
 boundary change after a run, and a wasm boundary change re-runs the size
@@ -734,13 +854,15 @@ check.
 
 ## Boundary and tier
 
-- wasm-bindgen: `ocelli-wasm` only, the three new exports in `volume.rs`.
+- wasm-bindgen: `ocelli-wasm` only, the two new exports in `volume.rs`,
+  `volume_slab` and `volume_slab_facts`.
 - Pixels across the boundary: no. Control values go down, the slab facts
   record and ring events come up. The sample grid lives in the worker's
   linear memory and goes to the device.
 - Render-loop allocation: none. Textures are created at `show_slab`, a row
   at the first slab request, and the host grid once per accepted request,
-  bounded by `SLAB_HOST_BYTES`. A tick allocates nothing new.
+  bounded with every held stamp by `SLAB_HOST_BYTES`. A tick allocates
+  nothing new.
 - unsafe: none. No file in this story is one of the two permitted.
 - Tier A (WebGPU): full, through the four slab pipelines with the camera,
   within the adapter's reported `max_tex_3d` (`caps.rs:2096` states
@@ -752,8 +874,9 @@ check.
   thickness. Evidence open until a run resolves tier B.
 - Tier C (CPU): unavailable by name. Every blend at a thickness above 0
   refuses `tier-c-unavailable` before `slab_samples` allocates, and a
-  thickness 0 cell draws F-203's tier C plane through `present_cpu_plane`
-  (`volume.rs:2973`). No CPU reducer exists by ruling. Cornerstone's classic
+  thickness 0 cell draws F-203's tier C plane through the worker's
+  `present_cpu_slot` (`volume.rs:2973`), which calls `present_cpu_plane`
+  (`crates/ocelli-render/src/ortho.rs:239`). No CPU reducer exists by ruling. Cornerstone's classic
   volume viewport throws under CPU rendering (`BaseVolumeViewport.js:349`)
   and its generic planar CPU path drops the slab thickness
   (`CpuVolumeSliceRenderPath.js:186`), so this is at the 5.8.2 floor.
@@ -762,14 +885,16 @@ check.
 
 | Category | What it proves | Where |
 |----------|----------------|-------|
-| fixture | AC2 counts, AC5 named frame, AC6 identity and no edge absence, AC8 oblique frame, AC13 round trip, each hand-computed above, citing PS3.3 C.7.6.2.1.1 and Table C.7-10 and `docs/lld/volumes.md:358-381` | `crates/ocelli-volume/tests/slab_frame.rs`, new |
+| fixture | AC2 counts, AC5 named frame, AC6 identity and no edge absence, AC8 oblique frame, AC13 round trip, AC21 reach, each hand-computed above, citing PS3.3 C.7.6.2.1.1 and Table C.7-10 and `docs/lld/volumes.md:358-381` | `crates/ocelli-volume/tests/slab_frame.rs`, new |
 | fixture | AC3 and AC4 display values through the camera on a slab row, PS3.3 C.11.2.1.2.1 and C.11.1, HLD section 18.4 | `crates/ocelli-render/tests/slab.rs` |
-| fixture | AC21 named past-end refusal and the in-volume maximum, the oblique absent byte 0 | `slab_frame.rs`, `slab.mjs` |
-| fixture | AC12 ceilings with step 1.0 and a 4 by 3 plane | `volume.rs` host tests |
-| unit | `set_slab_blend` refusals and no restage, `move_surface` flags and `uploads`, `held_slab` after upload and after recovery | `crates/ocelli-render/tests/slab.rs` |
-| unit | Admission order, codes and names, slab facts layout, probe refusal, reshow entries and step order, presented payload | `crates/ocelli-wasm/src/volume.rs` tests |
-| GPU | AC15 row registration, capacity and surface moves on a real adapter | volume worker GPU rows, `gate gpu` |
-| browser | AC1, AC9 to AC11, AC14, AC17, AC19 to AC22, AC24 | `examples/folder-viewer/tests/browser/slab.mjs`, new |
+| fixture | AC21 named past-end refusal and its maximum, the oblique absent byte 0 | `volume.rs` host tests, `slab.mjs` |
+| fixture | AC12 ceilings with step 1.0 and a 4 by 3 plane, the `C` 0 row and the two-cell budget row | `volume.rs` host tests |
+| unit | `set_slab_blend` refusals and `slab_stagings` unchanged, the equal request on `slab_stagings`, `held_slab` after upload and after recovery | `crates/ocelli-render/tests/slab.rs` |
+| unit | The `move_surface` transition on the registry seam and its `NotAttached` refusal | in-crate `#[cfg(test)]` row in `crates/ocelli-render/src/graph.rs` beside `surface_grouping_tests` |
+| unit | Admission order, `slab_sample_calls`, codes and names, `slabFacts` and `facts` layouts, probe refusal, reshow entries and step order, presented payload | `crates/ocelli-wasm/src/volume.rs` tests |
+| unit | AC29 `slab` own keys, `slabFacts` parse, `facts` length, new vocabulary rows, the page's plane-or-slab selection and drawn-index restore | `examples/folder-viewer/src/volume-worker.test.ts`, `page-volume.test.ts`, under `gate packages` |
+| GPU | AC15 row registration and capacity on a real adapter | volume worker GPU rows, `gate gpu` |
+| browser | AC1, AC9 to AC11, AC14, AC15's `f-253-surface`, AC17's reply discard, AC19 to AC22, AC24 | `examples/folder-viewer/tests/browser/slab.mjs`, new |
 | regression | AC7 and AC25, F-054's fixtures and F-203's `mpr.mjs` as they stand | existing suites |
 
 ## Parity surface covered
@@ -792,7 +917,7 @@ Named divergences, not parity claims:
   path maps COMPOSITE to MEAN (`planarVolumeSliceBlendMode.js:11-12`). That
   mapping is the planar path's only.
 - No 0.05 mm floor. Thickness 0 is F-203's plane.
-- A named slab past an end refuses by name (Open question 2).
+- A named slab past an end refuses by name (ruling OQ2).
 - The probe refuses on a slab cell, which the More page names against
   cornerstone (ruling Q5).
 
@@ -806,25 +931,32 @@ are API, not departures from the HLD.
 
 `/complete-feature` step 9 updates:
 
-- `docs/lld/volumes.md`, "Thick slab": the two frame constructors, the exact
-  axis branch, the pre-count and the inverse.
+- `docs/lld/volumes.md`, "Thick slab": the two frame constructors,
+  `named_slab_reach`, the exact axis branch, the pre-count and the inverse,
+  and `:378-379` corrected to reduce modality values, per
+  `render-graph.md:356-360`.
 - `docs/lld/render-graph.md`, "Thick slab": the camera binding, `set_view`
-  on a slab, `set_slab_blend`, `held_slab`, `move_surface`, and the equal
-  content sentence at `:374-375` corrected to "re-stages nothing and marks
-  data dirty".
+  on a slab, `set_slab_blend`, `held_slab`, `slab_stagings` and
+  `move_surface`. `:374-375` gains "and marks data dirty". `:365-367` is
+  qualified to an unbound target, because a bound surface clears to black
+  (`graph.rs:5443-5450`).
 - `docs/lld/viewport.md`, "Thick slab": a bound surface clears, so an absent
   slab pixel on a cell draws black, and the previous-colour rule at `:327`
   holds for an unbound target only. The showcase paragraph at `:304-311`
   gains the slab row and the surface handover.
 - `docs/lld/feature-availability.md`: one row for the showcase slab with
   the three tier answers, beside the CPU MPR row at `:36`.
-- `docs/lld/benchmarks.md`: only if Open question 3 approves a subject.
+- `docs/lld/benchmarks.md`: the `viewer.slab_step` subject (ruling OQ3).
 
 ## User-facing documentation impact
 
 - `examples/folder-viewer/src/more.html`: the matrix row at `:167` and the
   slab section at `:394-410` move from "Not yet" to the delivered state, the
-  tier sentence at `:409` stays accurate, the library sample at `:399-407`
+  tier sentence at `:409` is corrected to "MIP, MinIP and average reduce
+  modality values, after the rescale, and then apply the one VOI stage.
+  Tiers A and B draw it. Tier C refuses by name, because there is no CPU
+  reducer.", because today's "reduce stored samples" is false for a
+  negative slope (`slab.wgsl:5-8`, AC4), the library sample at `:399-407`
   gains the frame constructors, and the MPR section at `:359` gains the two
   controls.
 - `examples/folder-viewer/src/use.html`: one sentence on the slab controls
@@ -834,29 +966,7 @@ are API, not departures from the HLD.
 
 ## Open questions
 
-1. **The surface handover.** The ruling on Q3 gives a slab cell a second
-   row, and a surface belongs to one row. Recommended: `move_surface` in
-   `ocelli-render`, moving the cell's one surface between its rows, so one
-   canvas always shows the row that drew last. Alternatives are under
-   Rejected alternatives. Affects AC15, AC18 and slices 2 and 4. Owner: the
-   lead. Deferral blocks slice 2's `move_surface` and all of slice 4.
-2. **A named slab past an end.** Recommended: refuse `slab-incomplete` and
-   fold the in-volume limit into the reported maximum, consistent with
-   F-203's `Background::Refuse` for named planes, and keep
-   `Background::Mask` for oblique slabs. The other option draws the absent
-   columns black under the library rule (`volumes.md:374-376`), which leaves
-   a black cell near the first and last slices. Affects AC12, AC21 and the
-   parity list. Owner: the lead. Deferral leaves AC21 contingent.
-3. **A slab benchmark subject.** Recommended: register `viewer.slab_step`,
-   one thickness step's post to its `slabFacts` reply on the runner's own
-   series, with F-203's sample validity and tier rules
-   (`F-203-design.md:2108-2140`), measured in the end-of-sprint batch with no
-   threshold. Otherwise AC28's existing subjects stand and no slab timing is
-   claimed. Owner: the lead with the design review.
-4. **Starting before F-203 completes.** `/start-feature` requires a
-   same-sprint dependency to be done. Recommended: slices 1 and 2 start now,
-   because they touch no F-203-owned file, and slices 3 to 6 start after
-   F-203 completes. Owner: the lead.
+None. OQ1 to OQ4 are ruled below and applied in the body.
 
 ## Lead rulings after the current-tree design review, 2026-11-29
 
