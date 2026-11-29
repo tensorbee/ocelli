@@ -689,6 +689,9 @@ const config = tseslint.config(
         clearTimeout: "readonly",
         seriesOf: "readonly",
         cacheKey: "readonly",
+        // F-246's pass 9 row reads the page's byte budget beside the
+        // zoom-in change it counts, and the cache itself is named above.
+        CACHE_BYTE_BUDGET: "readonly",
         PLAIN_VIEW: "readonly",
         // F-246's interpolation.mjs builds the corner line the draw reports
         // from the page's autoWords, and its refusal rows read the page's

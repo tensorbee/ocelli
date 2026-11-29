@@ -7960,6 +7960,19 @@ function schedulePrefetch(vp) {
   vp.prefetchAbort = new AbortController();
   const signal = vp.prefetchAbort.signal;
   const generation = cacheGeneration;
+  // Review pass 9, D1. The drawn side of the budget estimate is sized from
+  // the display request the visible draw names, the extent and ratio it was
+  // built under, never from whether the drawn grey is in the cache. At the
+  // change that reaches a large extent the drawn grey is still the small
+  // fit one, so a cache reading would pass every neighbour at the large
+  // extent, and once a neighbour reply evicts the drawn grey the cache
+  // reads zero and every change at the zoom prefetches again, each reply
+  // evicting the image the reader is looking at.
+  const drawnImage = currentImage(vp);
+  const drawnDisplay = drawnImage ? displayRequestFor(drawnImage, vp) : undefined;
+  const drawnColumns = drawnDisplay ? drawnDisplay[1] : Number(drawnImage && drawnImage.info.columns) || 0;
+  const drawnRows = drawnDisplay ? drawnDisplay[2] : Number(drawnImage && drawnImage.info.rows) || 0;
+  const drawnLen = drawnColumns * drawnRows * ((drawnImage && drawnImage.info.colour) ? 3 : 1);
   const offsets = [vp.scrollDir, vp.scrollDir * 2, -vp.scrollDir];
   for (const offset of offsets) {
     const index = vp.viewIndex + offset;
@@ -7970,9 +7983,9 @@ function schedulePrefetch(vp) {
     const video = videoImage(image);
     if (cache.has(key) || (!video && inflight.has(key))) continue;
     // Review pass 8, D1. A neighbour whose grey cannot sit in the cache
-    // beside the grey the viewport paints is not prefetched: at an extent
-    // where one display grey approaches CACHE_BYTE_BUDGET with the drawn
-    // one beside it, the speculative render is evicted on arrival together
+    // beside the grey the visible draw names is not prefetched: at an
+    // extent where one display grey approaches CACHE_BYTE_BUDGET beside
+    // the drawn one, the speculative render is evicted on arrival together
     // with the grey the reader is looking at, so it only delays the next
     // change. The estimate is the extent the reply would carry, the
     // display request the draw names, else the source grey.
@@ -7980,7 +7993,7 @@ function schedulePrefetch(vp) {
     const columns = display ? display[1] : Number(image.info.columns) || 0;
     const rows = display ? display[2] : Number(image.info.rows) || 0;
     const greyLen = columns * rows * (image.info.colour ? 3 : 1);
-    if (greyBytes(cache.get(vp.paintedKey)) + greyLen > CACHE_BYTE_BUDGET) continue;
+    if (drawnLen + greyLen > CACHE_BYTE_BUDGET) continue;
     const transport = { file: null };
     // Review pass 8, D1. The job stays out of inflight, so a draw never
     // waits on a neighbour and the viewport's superseded guard never

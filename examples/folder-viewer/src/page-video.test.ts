@@ -445,6 +445,57 @@ describe("page lifecycle and subordinate consumers", () => {
     expect(request).toHaveBeenCalledTimes(3);
     for (const args of request.mock.calls as unknown as [unknown, { owner: unknown; purpose: string }][]) expect(args[1]).toMatchObject({ owner: vp, purpose: "prefetch" });
   });
+  // S1, review pass 9. The three scheduling behaviours the browser rows
+  // cannot observe, pinned over the scheduling function itself, each red
+  // when that one behaviour is removed.
+  it("a second prefetch schedule aborts the first schedule's signal", () => {
+    const f = fixture(), images = [{ ...f.image, frame: 0 }, f.image, { ...f.image, frame: 2 }, { ...f.image, frame: 3 }];
+    const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
+    const request = vi.fn(async () => new Promise(() => {}));
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { seriesOf: () => ({ images }), seriesWindowWanted: () => false,
+      currentImage: () => f.image, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true,
+      cacheKey: (image: { frame: number }) => String(image.frame), cache: new Map(), inflight: new Map(),
+      CACHE_BYTE_BUDGET: 64 * 1024 * 1024, requestGrey: request, rememberGrey: vi.fn() });
+    p.call("schedulePrefetch", vp);
+    expect(request).toHaveBeenCalledTimes(3);
+    const first = (vp.prefetchAbort as AbortController).signal;
+    p.call("schedulePrefetch", vp);
+    expect(first.aborted).toBe(true);
+    expect((vp.prefetchAbort as AbortController).signal).not.toBe(first);
+  });
+  it("a prefetch job stays out of inflight", async () => {
+    const f = fixture(), images = [{ ...f.image, frame: 0 }, f.image, { ...f.image, frame: 2 }, { ...f.image, frame: 3 }];
+    const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
+    const inflight = new Map();
+    const request = vi.fn(async () => ({}));
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { seriesOf: () => ({ images }), seriesWindowWanted: () => false,
+      currentImage: () => f.image, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true,
+      cacheKey: (image: { frame: number }) => String(image.frame), cache: new Map(), inflight,
+      CACHE_BYTE_BUDGET: 64 * 1024 * 1024, requestGrey: request, rememberGrey: vi.fn() });
+    p.call("schedulePrefetch", vp);
+    await Promise.resolve();
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(inflight.size).toBe(0);
+  });
+  it("a reply that resolves after a replacement schedule is not remembered", async () => {
+    const f = fixture(), plain = { file: f.file, frame: 1, info: { colour: false }, seriesKey: "s" };
+    const images = [{ ...plain, frame: 0 }, plain, { ...plain, frame: 2 }, { ...plain, frame: 3 }];
+    const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
+    const pending: Array<{ signal: AbortSignal, resolve: (value: unknown) => void }> = [];
+    const request = vi.fn(async (_image: unknown, options: { signal: AbortSignal }) =>
+      new Promise((resolve) => { pending.push({ signal: options.signal, resolve }); }));
+    const remember = vi.fn();
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { seriesOf: () => ({ images }), seriesWindowWanted: () => false,
+      currentImage: () => plain, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true,
+      cacheKey: (image: { frame: number }) => String(image.frame), cache: new Map(), inflight: new Map(),
+      CACHE_BYTE_BUDGET: 64 * 1024 * 1024, requestGrey: request, rememberGrey: remember });
+    p.call("schedulePrefetch", vp);
+    p.call("schedulePrefetch", vp);
+    expect(request).toHaveBeenCalledTimes(6);
+    for (const entry of pending) if (entry.signal.aborted) entry.resolve({});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(remember).not.toHaveBeenCalled();
+  });
 });
 
 

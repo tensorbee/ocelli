@@ -602,10 +602,24 @@ async function changeRatio(page, session, factor) {
 }
 
 async function waitBacking(page, cell, want) {
-  await page.waitForFunction(({ cell, want }) => {
-    const canvas = viewports[cell].dom.canvas;
-    return canvas.width === want[0] && canvas.height === want[1];
-  }, { cell, want }, { timeout: 20000 });
+  try {
+    await page.waitForFunction(({ cell, want }) => {
+      const canvas = viewports[cell].dom.canvas;
+      return canvas.width === want[0] && canvas.height === want[1];
+    }, { cell, want }, { timeout: 20000 });
+  } catch (error) {
+    // N1, review pass 9. A timeout here should name its state, so a later
+    // run that fails this wait is not read as new: the canvas size, the
+    // wanted size, the pump's busy flag and the owed draw at the timeout.
+    const state = await page.evaluate(({ cell, want }) => ({
+      canvas: [viewports[cell].dom.canvas.width, viewports[cell].dom.canvas.height],
+      want,
+      mainBusy: viewports[cell].mainBusy,
+      owedDraw: viewports[cell].owedDraw,
+    }), { cell, want }).catch(() => null);
+    console.error("waitBacking timed out at cell", cell, JSON.stringify(state));
+    throw error;
+  }
 }
 
 /** The viewport's grey has become a display reply for the current choice. */
@@ -1375,6 +1389,15 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     }
     assert.equal(await page.evaluate(() => viewports[0].viewIndex), 0,
       "the pass 4 rows start at the first image of the series");
+    // D1, review pass 9. The zoom-in from fit is the change that reaches
+    // the large extent, so the budget estimate's drawn side is the display
+    // request the visible draw names, not the fit grey still in the cache:
+    // a cache reading would pass every neighbour at this extent, and the
+    // neighbour replies would evict the drawn grey and keep every later
+    // change at the zoom prefetching. The zoom-in change asks for the
+    // drawn image alone, and after an invert then a scroll the grey the
+    // reader is looking at is still cached.
+    const pass9ZoomMark = previews.headers.length;
     const pass4Zoom = await page.evaluate(() => {
       const vp = viewports[0];
       const rect = vp.dom.canvas.getBoundingClientRect();
@@ -1388,6 +1411,79 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     await waitBacking(page, 0, [pass4Want, pass4Want]);
     assert.ok(pass4Want <= 8192 && pass4Want * 2 > 8192,
       "the cell is zoomed near the cap: under it at ratio 1, over it at ratio 2");
+    const pass9Budget = await page.evaluate(() => CACHE_BYTE_BUDGET);
+    assert.ok(pass4Want * pass4Want * 2 > pass9Budget,
+      "two display greys at the zoomed extent cannot sit beside each other in the cache budget");
+    const pass9ZoomDraws = previews.headers.slice(pass9ZoomMark)
+      .filter((request) => request.mode === "1");
+    assert.equal(pass9ZoomDraws.length, 1,
+      "the zoom-in change asks for the drawn image alone: no neighbour at the large extent is sent (review pass 9, D1)");
+    let pass9ZoomPaint = null;
+    for (let waited = 0; waited < 200; waited += 1) {
+      pass9ZoomPaint = await page.evaluate(() => ({
+        key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+        busy: viewports[0].mainBusy || viewports[0].liveBusy,
+      }));
+      if (pass9ZoomPaint.key && !pass9ZoomPaint.busy) break;
+      await page.waitForTimeout(100);
+    }
+    assert.ok(pass9ZoomPaint.key && !pass9ZoomPaint.busy,
+      "the zoom-in paints inside the suite's display-wait margin");
+    const pass9ZoomServed = pass9ZoomDraws.map((request) => request.served)
+      .filter((served) => served !== null);
+    assert.ok(pass9ZoomServed.length >= 1, "the zoom-in change's request is answered");
+    assert.equal(Math.min(...pass9ZoomServed), pass9ZoomDraws[0].served,
+      "the visible draw's reply is the first the server answers after the zoom-in");
+    // The change after the zoom-in, then the scroll: each asks for the
+    // drawn image alone, and the grey the reader is looking at stays in the
+    // cache, because no neighbour reply evicted it.
+    const pass9InvertMark = previews.headers.length;
+    await page.locator("#invert").click();
+    let pass9InvertPaint = null;
+    for (let waited = 0; waited < 200; waited += 1) {
+      pass9InvertPaint = await page.evaluate(() => ({
+        key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+        busy: viewports[0].mainBusy || viewports[0].liveBusy,
+      }));
+      if (pass9InvertPaint.key && !pass9InvertPaint.busy) break;
+      await page.waitForTimeout(100);
+    }
+    const pass9InvertDraws = previews.headers.slice(pass9InvertMark)
+      .filter((request) => request.mode === "1");
+    assert.ok(pass9InvertPaint.key && !pass9InvertPaint.busy,
+      "the invert after the zoom-in paints inside the suite's display-wait margin");
+    assert.equal(pass9InvertDraws.length, 1,
+      "the change after the zoom-in asks for the drawn image alone");
+    const pass9BeforeScrollIndex = await page.evaluate(() => viewports[0].viewIndex);
+    const pass9ScrollMark = previews.headers.length;
+    await page.keyboard.press("ArrowDown");
+    let pass9ScrollPaint = null;
+    for (let waited = 0; waited < 200; waited += 1) {
+      pass9ScrollPaint = await page.evaluate(() => ({
+        key: viewports[0].paintedKey === cacheKey(currentImage(viewports[0]), viewports[0]),
+        busy: viewports[0].mainBusy || viewports[0].liveBusy,
+        index: viewports[0].viewIndex,
+      }));
+      if (pass9ScrollPaint.key && !pass9ScrollPaint.busy
+        && pass9ScrollPaint.index === pass9BeforeScrollIndex + 1) break;
+      await page.waitForTimeout(100);
+    }
+    const pass9ScrollDraws = previews.headers.slice(pass9ScrollMark)
+      .filter((request) => request.mode === "1");
+    assert.ok(pass9ScrollPaint.key && !pass9ScrollPaint.busy,
+      "the scroll after the invert paints inside the suite's display-wait margin");
+    assert.equal(pass9ScrollPaint.index, pass9BeforeScrollIndex + 1,
+      "the scroll lands on the image after the drawn one");
+    assert.equal(pass9ScrollDraws.length, 1,
+      "the scroll asks for the frame it names alone");
+    assert.ok(await page.evaluate(() => cache.has(viewports[0].paintedKey)),
+      "the drawn grey is still cached after the invert and the scroll: no neighbour reply evicted the image the reader is looking at");
+    // The rows below name the first image uninverted at this extent, so the
+    // row restores that state before the refusal rows act.
+    await page.keyboard.press("ArrowUp");
+    await waitSettled(page, 0);
+    await page.locator("#invert").click();
+    await waitSettled(page, 0);
     await page.evaluate(() => setActive(0));
     const pass4Session = await page.context().newCDPSession(page);
     const pass4Mark = previews.headers.length;
@@ -1778,12 +1874,10 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // made in a reader's stride lands in. At this extent one display grey
     // is larger than half the page's cache budget, so the budget rule
     // prefetches no neighbour: each change asks for the drawn image alone,
-    // the gate the second change joins holds only the render the reader
-    // asked for, and each change's draw paints within one render of being
-    // asked. The first change's own ask-to-paint is the one render this
-    // extent costs, measured here, and the second change is bounded by
-    // twice it, never by the stale neighbour renders a schedule without
-    // the abort leaves queued. The row restores the state the overlay row
+    // and each change's draw paints within one render of being asked. The
+    // first change's own ask-to-paint is the one render this extent costs,
+    // measured here, and the second change is bounded by twice it. The row
+    // restores the state the overlay row
     // below names, the second image uninverted at this extent, through
     // draws that ask for the drawn image alone the same way.
     const pass8FirstMark = previews.headers.length;
@@ -1803,10 +1897,9 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       .filter((request) => request.mode === "1");
     console.error("case measured:", "pass8-invert-first",
       JSON.stringify({ want: pass4Want, draws: pass8FirstDraws.length, ms: pass8FirstPainted - pass8FirstAsked }));
-    // The second change lands 800 ms after the first paint, the point
-    // where the first change's neighbour renders would still be queued on
-    // a tree whose schedule never aborts and whose prefetches join the
-    // inflight map. No drain runs between the two changes.
+    // The second change lands 800 ms after the first paint, with the gate
+    // idle since the first change's draw. No drain runs between the two
+    // changes.
     await page.waitForTimeout(800);
     const pass8SecondMark = previews.headers.length;
     const pass8ServedBefore = previews.served;
@@ -1829,11 +1922,7 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
         served: pass8SecondDraws[0] ? pass8SecondDraws[0].served : null,
         ms: pass8SecondPainted - pass8SecondAsked }));
     // The scroll half. The first change draws, and the second change lands
-    // 800 ms later as one ArrowDown, with no drain between them. On a tree
-    // whose prefetch joins the inflight map this scroll lands on a
-    // neighbour whose prefetch is on the wire, whose reply the viewport's
-    // superseded guard then throws away, so the frame the reader asked for
-    // is rendered twice.
+    // 800 ms later as one ArrowDown, with no drain between them.
     const pass8ScrollMark = previews.headers.length;
     const pass8ScrollAsked = Date.now();
     await page.locator("#invert").click();
