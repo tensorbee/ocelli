@@ -883,6 +883,7 @@ let stats = roi_statistics(&amp;samples, area_mm2)?;   // count, mean, sd, min, 
     <p>The closed spline ring is <code>closed_spline_ring</code> over a <code>SplineType</code> of CatmullRom, Linear, BSpline or Cardinal with a settable scale, scale 0.5 being Catmull-Rom. A non-Linear ring carries 21 chords per curve segment, so a four point square evaluates to 84 vertices, and its shoelace areas are 136.55335654039897, 67.71481247239805 and 166.51549508692366 at Catmull-Rom, B-spline and Cardinal scale 1.0, against the exact 410/3, 610/9 and 500/3. Linear's ring is the control polygon itself, exempt from the chord rule.</p>
     <p>The reference livewire cost is <code>livewire_costs</code> and <code>livewire_search</code>: the gradient term <code>1 &minus; g/gmax</code> against the frame's own maximum, the 5 by 5 Laplace kernel threshold flag against 0.33, the crossed unit gradient direction term, and the total <code>0.43 gradient + 0.43 laplace + 0.11 direction</code>, searched 8 connected over a padded window with an indexed heap. One search keeps at most 62 bytes per search cell plus the grey apron inside 128 MiB, so the largest square window is 1470 by 1470 search cells. <code>livewire_path</code> keeps its own 4-connected contract.</p>
     <p>The height is the row span between its two points, in millimetres from the spacing or pixels when the file gives none, never the distance the length answers. The circle answers the world radius between the millimetre points, the area and the perimeter of that true circle, and the statistics over the index-space ellipse the spacing gives, which on an anisotropic pair holds more sample centres than the pixel circle of the same radius. The viewer's ten new controls are the circle, height, spline, livewire, ETDRS grid, drag probe, eraser and sculptor, which have no key yet, and the Undo and Redo buttons, which ride Ctrl+Z and Ctrl+Shift+Z. The eraser removes every mark on the image whose drawn geometry comes within ten screen pixels of the click, in one undo step, and the sculptor pushes a freehand or spline mark to the edge of the cursor circle, the circle sized from the view and the distance to the contour, and the mark is measured again. A sculpt drag that starts with no freehand or spline mark within the cursor circle does nothing, a deliberate difference from cornerstone3D 5.8.2, whose sculptor takes the nearest freehand mark at any distance, so a stray drag across empty image would reshape a distant contour, the quietly wrong edit this project avoids. Every pushed point is clamped to the image extent, so a push cannot move a freehand contour outside the picture and the label measures the image for a freehand contour, while for a spline the pushed control points stay inside the picture and the curve between them may leave it. All four, the eraser, the sculptor and Undo and Redo, need the built <code>packages/core/dist</code> like the region window, and say so when it is missing.</p>
+    <p>The library functions the eraser and the sculptor ride are TypeScript exports of <code>@ocelli/core</code> over the drawn points in client pixels, which the page maps before it calls them. <code>markNearGeometry(points, kind, x, y, radius, chains)</code> answers whether the click sits within <code>radius</code> of a mark's drawn geometry, <code>kind</code> one name per drawn mark type from <code>probe</code> through <code>etdrs</code>, with <code>chains</code> the ETDRS grid's drawn rings and spokes for that kind and <code>null</code> for a refusal. <code>sculptExternal(points, x, y)</code> answers whether the press sits outside the closed ring, taken once at the press and kept for the whole drag. <code>sculptPush(points, x, y, radius, minSpacing, external, extent)</code> pushes the ring to the cursor circle and returns the pushed points, or <code>null</code> when nothing changed and no history entry is committed, the pushed points clamped to <code>extent</code>, the image extent in client pixels.</p>
     <p><code>livewire_path</code>, <code>livewire_mask</code> and <code>redact_rect</code> live here too.</p>
   </section>
 
@@ -984,17 +985,30 @@ const length = contentTree({
   ],
 });
 if (length === null) throw new Error("the tree was refused");</code></pre>
-    <p>Annotation state is immutable. Each call returns a new state or <code>null</code> for a refusal, and undo and redo are stacks on that state. Unchanged records are shared by identity, so one put copies one record, and the history holds at most fifty entries, the oldest dropped.</p>
+    <p>Annotation state is immutable. Each call returns a new state or <code>null</code> for a refusal, and undo and redo are stacks on that state. Unchanged records are shared by identity, so one put copies one record, and the history holds at most fifty entries, the oldest dropped, the exported constant <code>ANNOTATION_HISTORY_CAP</code>. Beside the single <code>putAnnotation(state, id, frameOfReference, tree)</code>, <code>putAnnotations(state, puts, removedIds)</code> commits many record puts and record removals as one history entry, <code>removeAnnotation(state, id)</code> drops the record named by <code>id</code> in one history entry, and <code>refreshAnnotations(state, puts)</code> replaces records by id and leaves undo and redo untouched, Save marks' non-history refresh.</p>
     <p>The folder viewer's Undo and Redo buttons ride those stacks over the open folder's marks, the same as Ctrl+Z and Ctrl+Shift+Z, and each button is disabled while its stack is empty. The buttons need the built <code>packages/core/dist</code> and say so when it is missing, like the eraser and the sculptor. The page awaits the build before a folder opens, so the history never starts before its builder is loaded.</p>
 <pre><code>import {
-  annotationsForFrame, createAnnotationState, putAnnotation, redoAnnotation, undoAnnotation,
+  ANNOTATION_HISTORY_CAP, annotationsForFrame, createAnnotationState, putAnnotation,
+  putAnnotations, redoAnnotation, refreshAnnotations, removeAnnotation, undoAnnotation,
 } from "@ocelli/core";
 
 let state = createAnnotationState();
 state = putAnnotation(state, "m1", frameOfReferenceUid, length) ?? state;
 const onThisFrame = annotationsForFrame(state, frameOfReferenceUid);
+
+// many puts and removals committed as one history entry, a Load marks commit,
+// every removal id naming a record that is already there
+state = putAnnotations(state, [recordA, recordB], ["m1"]) ?? state;
+
+// replaces the named records by id, undo and redo untouched
+state = refreshAnnotations(state, [editedA]) ?? state;
+
+// drops one record, one history entry
+state = removeAnnotation(state, recordB.id) ?? state;
+
 state = undoAnnotation(state) ?? state;
-state = redoAnnotation(state) ?? state;</code></pre>
+state = redoAnnotation(state) ?? state;
+// state.undo.length never exceeds ANNOTATION_HISTORY_CAP, the oldest entry dropped</code></pre>
     <p>A tree saves two ways. <code>persistMeasurements(items)</code> returns a JSON string and <code>loadMeasurements(text)</code> reads it back. <code>writeTid1500(items, source)</code> writes a TID 1500 Comprehensive 3D SR, SOP class <code>1.2.840.10008.5.1.4.1.1.88.34</code>, through <code>dcmjs</code>, and <code>readTid1500(bytes)</code> reads it.</p>
 <pre><code>import { readTid1500, writeTid1500 } from "@ocelli/core";
 

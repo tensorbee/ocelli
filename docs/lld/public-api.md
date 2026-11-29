@@ -368,7 +368,9 @@ because the rebuild re-measures, and the saved report's SOP Instance UID rides
 a private UIDREF so a rebuild restores the page's own report. `marksToRecord(marks, img)` is the root CONTAINER of one group per mark in drawn order,
 PS3.16 TID 1410 row 1's root, each group's IMAGE child omitted when either
 SOP Class UID or SOP Instance UID is empty, and one refused mark refuses the
-whole record so a commit writes nothing partial. `recordGroupToMark(group)`
+whole record so a commit writes nothing partial. `markToRecord(mark, img)` is
+its single-mark form, the whole record tree for one mark, the same refusal.
+`recordGroupToMark(group)`
 is the rebuild: the kind comes from the tracking text, the geometry from the
 group's own SCOORD items at full doubles, the colour, size, spline type token,
 livewire anchors, ETDRS row spacing and saved report from the private items,

@@ -96,6 +96,12 @@
 //             Laterality is L, undone and redone, keeps the stored L side
 //             through the rebuild and the readout still names the temporal
 //             side, red with the rebuild's side dropped.
+//   rebuildside N1, completion audit 2. The folder holds one series of an
+//             L image and an R image, the grid is placed on the L image and
+//             the R image is shown, and the undo and redo rebuild the L
+//             image's grid while the R image is displayed, so the rebuilt
+//             side must still be L, red when the rebuild reads the
+//             displayed image instead of the record's own.
 //   entries   AC3 (c), the completion audit. The Delete key, the Remove
 //             button, a text size change and a spline control point add
 //             and delete each push exactly one history entry, read at the
@@ -3078,6 +3084,73 @@ export async function observeEtdrsLaterality(page, seen) {
   }
 }
 
+// F-284 completion audit 2, N1. The rebuild reads the record's own image
+// through imageForKey(key), never the displayed one, the property the
+// dd1f9a1a fix established and the laterality row above cannot reach, that
+// row displaying only the L image. The folder holds one series of two
+// images, the first naming Image Laterality L, PS3.3 C.7.6.1, and the
+// second R. The row places the grid on the L image, shows the R image in
+// the cell, then undoes and redoes, so the history rebuilds the L image's
+// grid while the R image is displayed. A rebuild that read the displayed
+// image would rebuild the grid with the R side, and the stored side
+// assertion below goes red.
+export async function observeEtdrsRebuildSide(page, seen) {
+  const folder = mkdtempSync(join(tmpdir(), "ocelli-f284-"));
+  try {
+    writeFileSync(join(folder, "left.dcm"), isotropicImage("2.25.2901", "2.25.2900", "2.25.2902", "0.5", [], "L"));
+    writeFileSync(join(folder, "right.dcm"), isotropicImage("2.25.2903", "2.25.2900", "2.25.2902", "0.5", [], "R"));
+    await page.locator("#folder").setInputFiles(folder);
+    await bounded("the two-side folder never opened", page.waitForFunction(
+      (want) => (document.getElementById("status").textContent || "").startsWith(want),
+      "1 series.",
+    ));
+    await bounded("the first image never displayed", page.waitForFunction(() => {
+      const vp = activeViewport();
+      return Boolean(vp && vp.imageWidth && vp.scale);
+    }));
+    await page.locator("#tool-etdrs").click();
+    await click(page, [32, 32]);
+    await settled(page);
+    const placed = await page.evaluate(() => {
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") {
+        return { laterality: note.laterality || "" };
+      }
+      return null;
+    });
+    if (!placed) throw new Error("the grid did not place on the L image");
+    if (placed.laterality !== "L") throw new Error("the placed grid's side read " + JSON.stringify(placed.laterality) + ", not L");
+    // Show the R image, then rebuild the L image's grid under it.
+    await page.keyboard.press("ArrowDown");
+    await bounded("the R image never showed", page.waitForFunction(() => Boolean(activeViewport() && activeViewport().viewIndex === 1)));
+    const shownSide = await page.evaluate(() => {
+      const image = displayedImage(activeViewport());
+      return image && image.info ? image.info.laterality : "";
+    });
+    if (shownSide !== "R") throw new Error("the displayed image's side read " + JSON.stringify(shownSide) + ", not R");
+    await undoKey(page);
+    await settled(page);
+    const undone = await page.evaluate(() => {
+      let grids = 0;
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") grids += 1;
+      return grids;
+    });
+    if (undone !== 0) throw new Error("the undo left " + undone + " grids");
+    await redoKey(page);
+    await settled(page);
+    const rebuilt = await page.evaluate(() => {
+      for (const [, list] of notes) for (const note of list) if (note.type === "etdrs") {
+        return { laterality: note.laterality || "" };
+      }
+      return null;
+    });
+    if (!rebuilt) throw new Error("the redo did not rebuild the grid");
+    if (rebuilt.laterality !== "L") throw new Error("the rebuilt grid's side read " + JSON.stringify(rebuilt.laterality) + ", not L, with the R image displayed");
+    seen.push("etdrs rebuild read the record's own image, the L side kept with the R image displayed");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
 // F-284 completion audit AC3 (c). The Delete key, the Remove button, a text
 // size change and a spline control point add and delete each push exactly
 // one history entry. Every gesture's depth is read before and after, so a
@@ -3247,14 +3320,22 @@ export async function observeLoadEntry(page, seen) {
     const saved = await page.evaluate(() => document.getElementById("status").textContent);
     if (!saved.startsWith("Saved")) throw new Error("the two-image save said " + JSON.stringify(saved));
     // Undo the draws away and unflag the key image, so the load places
-    // both marks and the key image into an empty page.
+    // both marks and the key image into an empty page. Which assertion
+    // carries the weight: the unflag premise below only runs its click
+    // when the two undos left the flag standing, the real store's
+    // behaviour, so a history apply that clears the key set skips the
+    // click and reaches the load with an empty key set. The load's undo
+    // assertion at the end is then the line that catches it, the key set
+    // read right after that undo with the flag set by the load alone.
     await undoKey(page);
     await settled(page);
     await undoKey(page);
     await settled(page);
     const emptied = await notesCount(page);
     if (emptied !== 0) throw new Error("the two undos left " + emptied + " marks");
-    await page.locator("#key-image").click();
+    if ((await page.evaluate(() => keyImages.size)) === 1) {
+      await page.locator("#key-image").click();
+    }
     const flagged = await page.evaluate(() => keyImages.size);
     if (flagged !== 0) throw new Error("the unflag left " + flagged + " key images");
     page.off("download", onDownload);
@@ -3668,6 +3749,7 @@ async function main() {
     await observeReplacedPart(page, seen);
     await observeNoUid(page, seen);
     await observeEtdrsLaterality(page, seen);
+    await observeEtdrsRebuildSide(page, seen);
     await observeEntryKinds(page, seen);
     await observeHistoryGuards(page, seen);
     await observeLoadEntry(page, seen);
@@ -3681,7 +3763,7 @@ async function main() {
       failed = true;
     } else {
       for (const line of seen) console.log(line);
-      console.log("the eraser with its restored label, the sculptor, the undo and redo controls, the cap, the kind round trip with the save, load and recolour, the etdrs history and spacing, the unsaved kind, the history's study scope, the partly replaced load, the no-UID images, the etdrs laterality rebuild, the entry kinds, the history guards, the one-entry load with its key images, the in-flight reply drops, the absent build and the remote refusals all behave as the plan states, and the drawn grey bytes are unchanged");
+      console.log("the eraser with its restored label, the sculptor, the undo and redo controls, the cap, the kind round trip with the save, load and recolour, the etdrs history and spacing, the unsaved kind, the history's study scope, the partly replaced load, the no-UID images, the etdrs laterality rebuild, the etdrs rebuild's own image, the entry kinds, the history guards, the one-entry load with its key images, the in-flight reply drops, the absent build and the remote refusals all behave as the plan states, and the drawn grey bytes are unchanged");
     }
   } catch (error) {
     console.error(error);

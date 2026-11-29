@@ -227,7 +227,8 @@ not measured.
 F-284's eraser, sculptor and undo and redo controls declare the same answer in
 every tier. The four are page JavaScript over the already-held frame and SVG
 ink: the near test and sculpt push run client-side geometry on drawn points,
-and the history store mutates annotation records in the page, so they resolve
+and the history store returns a new annotation state per call rather than
+mutating the stored records in the page, so they resolve
 no adapter and are available identically on tier A, tier B and tier C. They
 are unavailable by name without the built `packages/core/dist`, the same
 refusal the other F-263 controls declare, and the remote frame refuses them by

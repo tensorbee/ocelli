@@ -635,8 +635,9 @@ const read = report === null ? null : readTid1500Groups(report);   // groups, pr
     <h3>Save, load, undo</h3>
 <details class="api-details"><summary>Library API details</summary>
 <pre><code>import {
-  createAnnotationState, loadMeasurements, persistMeasurements,
-  putAnnotation, redoAnnotation, undoAnnotation,
+  ANNOTATION_HISTORY_CAP, createAnnotationState, loadMeasurements, persistMeasurements,
+  putAnnotation, putAnnotations, redoAnnotation, refreshAnnotations, removeAnnotation,
+  undoAnnotation,
 } from "@ocelli/core";
 
 const text = persistMeasurements(items);            // JSON string, or null
@@ -644,8 +645,20 @@ const loaded = text === null ? null : loadMeasurements(text);
 
 let state = createAnnotationState();
 state = putAnnotation(state, "m1", frameOfReferenceUid, tree) ?? state;
+
+// many puts and removals committed as one history entry, a Load marks commit,
+// every removal id naming a record that is already there
+state = putAnnotations(state, [recordA, recordB], ["m1"]) ?? state;
+
+// replaces the named records by id, undo and redo untouched
+state = refreshAnnotations(state, [editedA]) ?? state;
+
+// drops one record, one history entry
+state = removeAnnotation(state, recordB.id) ?? state;
+
 state = undoAnnotation(state) ?? state;
-state = redoAnnotation(state) ?? state;</code></pre>
+state = redoAnnotation(state) ?? state;
+// state.undo.length never exceeds ANNOTATION_HISTORY_CAP, the oldest entry dropped</code></pre>
 </details>
     <h3>Key Object Selection</h3>
 <details class="api-details"><summary>Library API details</summary>
