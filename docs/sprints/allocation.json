@@ -6459,6 +6459,27 @@
         "F-284"
       ],
       "notes": "Filed on 2026-11-28 from F-284 slice B review pass 2. groupToMark restores the label only for the text kind, so a reloaded arrow comes back without it, F-263 phase 1 behaviour in a function F-284 does not change. After F-284 an arrow keeps its label through undo but loses it through save and load. One week is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
+    },
+    {
+      "fid": "F-293",
+      "eid": "E38.77",
+      "phase": "P1",
+      "epic": "E38 Series open",
+      "epic_key": "E38",
+      "depends_eids": [
+        "E38.47",
+        "E38.13"
+      ],
+      "story": "Crosshair rotation and oblique cells following the linked cursor: an ocelli-volume oblique provider carries a centre and a roll, so dragging a crosshair rotates the other viewports about the dragged viewport's normal around the cursor point as cornerstone3D 5.8.2's CrosshairsTool does, and an oblique cell follows the patient-space cursor",
+      "sprint": "",
+      "weeks": 3,
+      "layer": "All",
+      "milestone": "M21",
+      "depends_fids": [
+        "F-252",
+        "F-203"
+      ],
+      "notes": "Filed on 2026-11-29 from F-252's current-tree design review, Q2. F-203's oblique plane is centred on the volume and takes two angles, so it cannot carry cornerstone's rotation about a moving centre or its roll. In F-252 an oblique cell refuses to follow the cursor by name. Three weeks is provisional and unmeasured. Unscheduled, with no change to the agreed S49 allocation."
     }
   ]
 }
