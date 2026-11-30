@@ -301,6 +301,10 @@ const REFUSAL_NAMES = new Map([
   [56, "no-alpha-mode"],
   [57, "surface-format"],
   [58, "surface-create"],
+  // N2, review pass 1: the cursor point source's Frame of Reference UID
+  // over the 64 bytes PS3.5 Table 6.2-1 allows a UI, refused by name
+  // rather than truncated into a different UID.
+  [59, "cursor-uid-too-long"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -905,6 +909,16 @@ function validateCursorSource(source) {
   if (typeof source.frame !== "string") {
     throw invalid("InvalidValue", "the cursor source's frame is not a string");
   }
+  // PS3.5 Table 6.2-1 bounds UI at 64 characters, the bound the record's
+  // 64-byte frame field carries. A longer text is not a UID the worker can
+  // echo, so it is refused here before any export runs, the same rule the
+  // export answers cursor-uid-too-long on its own side.
+  if (source.frame.length > 64) {
+    throw invalid(
+      "InvalidValue",
+      "the cursor source's frame is longer than the 64 characters PS3.5 Table 6.2-1 allows a UI",
+    );
+  }
   return {
     kind: source.kind,
     x: finiteField(source.x, "cursor x"),
@@ -1213,6 +1227,19 @@ function runCursor(request) {
     });
     return;
   }
+  // Each target's record echoes the residency the cell actually holds,
+  // and the message named a series whose residency the worker resolved
+  // before the export ran. A cell that adopted another series would
+  // otherwise answer for that series with the page's echo check the only
+  // guard, so a mismatch refuses the reply by name.
+  parsed.targets.forEach((target, index) => {
+    if (target.residencyId !== targets[index].residency) {
+      throw invalid(
+        "ExportUnavailable",
+        "the cursor record's residency echo does not name the target's residency",
+      );
+    }
+  });
   post({
     kind: "cursor", id: request.id, ok: true,
     ...(source.kind === "cell"

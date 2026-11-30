@@ -161,14 +161,15 @@ impl HeldPlane {
 
     /// Signed millimetre offset of `point` from this plane's current origin,
     /// the anchor plus the stored index times spacing along the normal.
-    /// [`Self::index_through_point`] and [`Self::follow`] both call this, so
-    /// they cannot disagree about where the plane sits.
+    /// [`Self::index_through_point`], [`Self::follow`] and the volume
+    /// worker's draw distance all call this, so they cannot disagree about
+    /// where the plane sits or how far the point is from it.
     ///
     /// # Errors
     ///
     /// [`PlaneSyncError::Unavailable`] under the same conditions
     /// [`Self::index_through_point`] reports.
-    fn offset_from_plane(&self, point: Pt<World>) -> Result<f64, PlaneSyncError> {
+    pub fn offset_from_plane(&self, point: Pt<World>) -> Result<f64, PlaneSyncError> {
         if !finite_point(self.anchor)
             || !self.normal.x.is_finite()
             || !self.normal.y.is_finite()

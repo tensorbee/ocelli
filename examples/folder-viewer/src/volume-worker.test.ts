@@ -135,7 +135,9 @@ function probeRefusalRecord(code = 31, name = "wrong-residency"): Uint8Array {
  * page point as two f64 at 48..64, the threshold flag u8 at 64 and the
  * outside flag u8 at 65, little-endian throughout. The fixture target
  * record names an axial stamp at index 2 with status moved to index 4,
- * distance 1 mm, page (1.5, 3.5). */
+ * distance 1 mm, page (1.5, 3.5), and echoes the fixture residency the
+ * message's target series resolves to, the echo the export's own record
+ * carries. */
 function cursorRecord(
   targets: number,
   overrides: {
@@ -154,7 +156,7 @@ function cursorRecord(
   bytes.set([...(overrides.frame ?? "2.25.203")].map((char) => char.charCodeAt(0)), 24);
   for (let index = 0; index < targets; index += 1) {
     const start = 88 + index * 68;
-    view.setBigUint64(start, BigInt(overrides.residencyId ?? 9), true);
+    view.setBigUint64(start, BigInt(overrides.residencyId ?? RESIDENCY), true);
     view.setUint32(start + 8, 1, true);
     view.setFloat64(start + 12, 2, true);
     view.setUint32(start + 28, overrides.status ?? 1, true);
@@ -1050,7 +1052,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       ok: true, residencyId: RESIDENCY, generation: 1,
       point: [10, 20, 30], frame: "2.25.203",
       targets: [{
-        residencyId: 9, mode: 1, index: 2, horizontal: 0, vertical: 0,
+        residencyId: RESIDENCY, mode: 1, index: 2, horizontal: 0, vertical: 0,
         status: "moved", movedIndex: 4, distanceMm: 1,
         pageX: 1.5, pageY: 3.5, threshold: false, outside: false,
       }],
@@ -1098,7 +1100,9 @@ describe("the volume worker's message contract, F-203 slice D", () => {
   it("parses the cursor record by exact length", async () => {
     // AC11. A record that is neither the fixed refusal nor the fixed
     // header plus one fixed record per target is refused, so a record
-    // that grows silently cannot parse.
+    // that grows silently cannot parse. The 89-byte record is one byte
+    // short of one target's 156 and the 157-byte record one byte over it,
+    // so a floor that only refuses shorter records fails the second.
     const fixture = makeGlue({
       volume_cursor_point: () => new Uint8Array(89),
     });
@@ -1111,6 +1115,59 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     const refused = await waitReply(69, "status");
     expect(refused.ok).toBe(false);
     expect(refused.code).toBe("ExportUnavailable");
+    const grown = makeGlue({
+      // One byte longer than the fixed 156, cut from the fixture's own
+      // two-target record so the header and the whole first target are
+      // valid and only the length rule can refuse it.
+      volume_cursor_point: () => cursorRecord(2).slice(0, 157),
+    });
+    const grownRealm = await bindCell(grown);
+    send(grownRealm, {
+      kind: "cursor", id: 70,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: "-" },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const over = await waitReply(70, "status");
+    expect(over.ok).toBe(false);
+    expect(over.code).toBe("ExportUnavailable");
+  });
+
+  it("refuses a cursor record whose residency echo does not name the target's residency", async () => {
+    // S3, the lead ruling after slice D review pass 1. Each target's
+    // series resolves to a residency before the export runs, and the
+    // export's record echoes the residency the cell actually holds. A
+    // cell that adopted another series would otherwise answer for that
+    // series with the page's echo check the only guard, so the worker
+    // refuses the mismatch by name.
+    const fixture = makeGlue({
+      volume_cursor_cell: () => cursorRecord(1, { residencyId: 999 }),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 71,
+      source: { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const refused = await waitReply(71, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.code).toBe("ExportUnavailable");
+  });
+
+  it("refuses a point source whose frame is longer than the 64 characters a UI carries", async () => {
+    // N2, the lead ruling after slice D review pass 1. PS3.5 Table 6.2-1
+    // bounds UI at 64 characters, so a longer frame text is not a UID and
+    // the message is refused before any export runs.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 72,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: `2.25.777.${"1".repeat(56)}` },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const refused = await waitReply(72, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
   });
 
   it("resizes the cell's canvas through the per-tier resize export", async () => {
@@ -1181,6 +1238,9 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(names.get(56)).toBe("no-alpha-mode");
     expect(names.get(57)).toBe("surface-format");
     expect(names.get(58)).toBe("surface-create");
+    // N2, review pass 1: the cursor point source's UID over 64 bytes,
+    // beside the Rust table's own pin and the 20-byte refusal name field.
+    expect(names.get(59)).toBe("cursor-uid-too-long");
   });
 
   it("answers a wasm trap with the numeric code and poisons the worker", async () => {

@@ -23,6 +23,10 @@ use ocelli_pixel::ImagePlane;
 /// The UID type the rule takes, re-exported so a caller of this module does
 /// not need its own dependency on `ocelli-volume`.
 pub use ocelli_volume::FrameOfReferenceUid;
+/// The held plane the cursor rules run on, whose
+/// [`HeldPlane::offset_from_plane`] is the one signed offset the follow and
+/// the draw distance both read.
+pub use ocelli_volume::HeldPlane;
 
 /// cornerstone3D 5.8.2 `areViewportsCoplanar`: `abs(dot) > 0.9`.
 pub const COPLANAR_DOT: f64 = 0.9;

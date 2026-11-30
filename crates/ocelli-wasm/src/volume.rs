@@ -280,6 +280,13 @@ pub enum VolumeRefusal {
     /// [`resize_surface_refusal`], so the host check names this dead.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     SurfaceCreate,
+    /// The cursor point source's Frame of Reference UID is longer than the
+    /// 64 bytes the header carries, N2's lead ruling after slice D review
+    /// pass 1. PS3.5 Table 6.2-1 bounds UI at 64 characters, so a longer
+    /// text is not a UID this worker can echo: truncating it would answer
+    /// a different UID that links the wrong Frame of Reference, so the
+    /// call is refused `cursor-uid-too-long`.
+    CursorFrameTooLong,
 }
 
 impl VolumeRefusal {
@@ -374,6 +381,7 @@ impl VolumeRefusal {
             Self::NoAlphaMode => 56,
             Self::SurfaceFormat => 57,
             Self::SurfaceCreate => 58,
+            Self::CursorFrameTooLong => 59,
         }
     }
 
@@ -453,6 +461,7 @@ impl VolumeRefusal {
             Self::NoAlphaMode => "no-alpha-mode",
             Self::SurfaceFormat => "surface-format",
             Self::SurfaceCreate => "surface-create",
+            Self::CursorFrameTooLong => "cursor-uid-too-long",
         }
     }
 }
@@ -2109,15 +2118,8 @@ impl VolumeWorker {
                     .residencies
                     .get(position)
                     .ok_or((VolumeRefusal::UnknownResidency, id))?;
-                let stack = usize::try_from(stack).map_err(|_| out_of_range())?;
-                let mapped = residency
-                    .stack_slice
-                    .get(stack)
-                    .copied()
-                    .unwrap_or(u32::MAX);
-                if mapped == u32::MAX {
-                    return Err(out_of_range());
-                }
+                let mapped =
+                    staged_slice(&residency.stack_slice, stack).ok_or_else(out_of_range)?;
                 PlaneRequest::Named(PlaneName::Acquired, mapped)
             }
             other => other,
@@ -2659,27 +2661,42 @@ impl VolumeWorker {
             page_from_index(location.row),
         ];
         let outside = !page_inside(page[0], page[1], held.image.width, held.image.height);
-        if held.stamp.mode() == 4 {
-            return Ok(CursorTargetRecord {
-                residency: cell.residency,
-                stamp: Some(held.stamp),
-                status: CursorStatus::ObliqueFixedCentre,
-                moved_index: 0.0,
-                distance_mm: location.distance_mm,
-                page,
-                threshold: !within_display_threshold(location.distance_mm),
-                outside,
-            });
-        }
-        let name = match held.stamp.mode() {
-            0 => PlaneName::Acquired,
-            1 => PlaneName::Axial,
-            2 => PlaneName::Sagittal,
-            // The modes are 0 to 4 and 4 returned above, so the rest is
-            // coronal.
-            _ => PlaneName::Coronal,
+        // The stamp's mode and index go through the one parse the plane
+        // message itself went through, so the cursor names the plane the
+        // page drew and no second mode table or index domain can drift
+        // from `parse_request`'s. A stamp outside that domain names a
+        // defect the cursor answers with a degenerate target.
+        let request = match parse_request(
+            held.stamp.mode(),
+            held.stamp.index(),
+            f64::from(held.stamp.horizontal()),
+            f64::from(held.stamp.vertical()),
+        ) {
+            Ok(request) => request,
+            Err(_) => {
+                return Ok(CursorTargetRecord::refused(
+                    cell.residency,
+                    Some(held.stamp),
+                    CursorStatus::Degenerate,
+                ));
+            }
         };
-        let Some(spatial) = cursor_held_index(residency, &held.stamp) else {
+        let (name, spatial) = match request {
+            PlaneRequest::Oblique { .. } => {
+                return Ok(CursorTargetRecord {
+                    residency: cell.residency,
+                    stamp: Some(held.stamp),
+                    status: CursorStatus::ObliqueFixedCentre,
+                    moved_index: 0.0,
+                    distance_mm: location.distance_mm,
+                    page,
+                    threshold: !within_display_threshold(location.distance_mm),
+                    outside,
+                });
+            }
+            PlaneRequest::Named(name, spatial) => (name, spatial),
+        };
+        let Some(spatial) = cursor_held_index(residency, name, spatial) else {
             return Ok(CursorTargetRecord::refused(
                 cell.residency,
                 Some(held.stamp),
@@ -2711,8 +2728,8 @@ impl VolumeWorker {
                 // page index is the spatial index, the acquired plane's
                 // page index is a stack position, D6's mapping read
                 // backwards.
-                let page_index = match held.stamp.mode() {
-                    0 => stack_position_of_slice(&residency.stack_slice, k),
+                let page_index = match name {
+                    PlaneName::Acquired => stack_position_of_slice(&residency.stack_slice, k),
                     _ => Some(k),
                 };
                 match page_index {
@@ -3528,8 +3545,10 @@ struct CursorTargetRecord {
     /// The index the move names in the page's terms, 0.0 when the status
     /// names no move.
     moved_index: f64,
-    /// Signed millimetres against the plane the answer names, 0.0 when
-    /// the answer draws nothing.
+    /// Signed millimetres against the plane the answer names, 0.0 for a
+    /// frame-of-reference or degenerate answer. A threshold, edge or
+    /// outside answer draws nothing and still carries the distance, for
+    /// example 16 in the k 2, z 20 row.
     distance_mm: f64,
     /// The page point of the locate, (0.0, 0.0) when there is none.
     page: [f64; 2],
@@ -3620,41 +3639,27 @@ const fn next_nonzero(value: u32) -> u32 {
     if value == u32::MAX { 1 } else { value + 1 }
 }
 
-/// The whole `u32` index a held plane's stamp carries. The page's plane
-/// request checked it finite, integral and in range, so a stamp outside
-/// that domain names a defect the cursor answers with a degenerate target
-/// instead of an index it cannot hold.
-fn cursor_whole_index(value: f64) -> Option<u32> {
-    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > f64::from(u32::MAX) {
-        return None;
+/// The held spatial index a named or acquired request carries: the named
+/// planes' page index is the spatial index, and the acquired plane's page
+/// index is a stack position mapped through the residency's staged
+/// positions, D6's mapping. `None` names a request the volume cannot
+/// hold.
+fn cursor_held_index(residency: &Residency, name: PlaneName, index: u32) -> Option<u32> {
+    match name {
+        PlaneName::Acquired => staged_slice(&residency.stack_slice, index),
+        _ => Some(index),
     }
-    // The index is checked finite, non-negative, integral and inside the
-    // u32 range above, so the conversion is exact, the same checked shape
-    // `plane_index` applies to the page's own request.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the index is checked finite, non-negative, integral and inside the u32 range above, so the cast is exact"
-    )]
-    Some(value as u32)
 }
 
-/// The held spatial index a named or acquired stamp carries: the stamp's
-/// own index for the named planes, whose page index is the spatial index,
-/// and the stack position's spatial slice for the acquired plane, whose
-/// page index is a stack position, D6's mapping. `None` names a stamp the
-/// volume cannot hold.
-fn cursor_held_index(residency: &Residency, stamp: &PlaneStamp) -> Option<u32> {
-    let index = cursor_whole_index(stamp.index())?;
-    match stamp.mode() {
-        0 => {
-            let position = usize::try_from(index).ok()?;
-            let held = *residency.stack_slice.get(position)?;
-            if held == u32::MAX { None } else { Some(held) }
-        }
-        1..=3 => Some(index),
-        _ => None,
-    }
+/// The spatial slice one staged stack position holds, D6's mapping: the
+/// residency's `stack_slice` read at the position, `None` for a position
+/// the residency does not stage. `plane_draw` and the cursor share this
+/// one lookup, so a change to the staged mapping cannot land in one and
+/// not the other.
+fn staged_slice(stack_slice: &[u32], position: u32) -> Option<u32> {
+    let position = usize::try_from(position).ok()?;
+    let held = *stack_slice.get(position)?;
+    if held == u32::MAX { None } else { Some(held) }
 }
 
 /// The stack position whose staged slot holds spatial slice `spatial`,
@@ -3668,13 +3673,13 @@ fn stack_position_of_slice(stack_slice: &[u32], spatial: u32) -> Option<u32> {
 }
 
 /// The signed offset of `point` from the hold's plane moved to `index`,
-/// through the same helper `follow` reads: the moved plane's own
-/// index-through-point, scaled back by the spacing. The draw distance and
-/// the dead zone therefore read one quantity, the hold's own.
+/// read through the hold's own [`HeldPlane::offset_from_plane`], the same
+/// helper `follow` compares against the dead zone. The draw distance, the
+/// dead zone and the threshold therefore read one quantity, the hold's
+/// own, and no product rebuilt from an index stands between them.
 fn cursor_distance(hold: &HeldPlane, point: Pt<World>, index: f64) -> Option<f64> {
     let moved = HeldPlane { index, ..*hold };
-    let through = moved.index_through_point(point).ok()?;
-    Some((through - index) * moved.spacing_mm)
+    moved.offset_from_plane(point).ok()
 }
 
 thread_local! {
@@ -4298,7 +4303,9 @@ pub fn volume_cursor_cell(
 /// source's Frame of Reference UID as text, `-` when missing. The reply
 /// is the fixed 88-byte header plus one fixed 68-byte record per target,
 /// and a refused call is the probe refusal's own 32-byte record, the
-/// residency field 0 because a point source names no handle.
+/// residency field 0 because a point source names no handle. A frame text
+/// longer than the 64 bytes PS3.5 Table 6.2-1 allows a UI is refused
+/// `cursor-uid-too-long` rather than truncated into a different UID.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_cursor_point))]
 #[must_use]
 pub fn volume_cursor_point(x: f64, y: f64, z: f64, frame: &str, targets: &[u32]) -> Vec<u8> {
@@ -4306,7 +4313,16 @@ pub fn volume_cursor_point(x: f64, y: f64, z: f64, frame: &str, targets: &[u32])
     // and `None` links nothing, PS3.3 C.7.4.1.1.1.
     let frame = match frame {
         "-" | "" => None,
-        text => Some(FrameOfReferenceUid(text.to_string())),
+        text => {
+            if text.len() > CURSOR_FRAME_BYTES {
+                return ProbeRefusal {
+                    residency: 0,
+                    refusal: VolumeRefusal::CursorFrameTooLong,
+                }
+                .encode();
+            }
+            Some(FrameOfReferenceUid(text.to_string()))
+        }
     };
     match with_worker(|worker| {
         worker.cursor(
@@ -5694,6 +5710,31 @@ mod tests {
                 &SliceSpec {
                     instance: p,
                     ipp: [0.0, 0.0, f64::from(4 - p) * 2.0],
+                    rows: 4,
+                    columns: 4,
+                    pixel: vec![0_u8; 16],
+                    spacing: "0.5\\0.5",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+    }
+
+    /// A three-millimetre eight-slice axial series, Rows 4 by Columns 4,
+    /// IOP `1\0\0\0\1\0`, Pixel Spacing `0.5\0.5` and IPP of slice k
+    /// `(0, 0, 3k)`, so Equation C.7.6.2.1-1 places voxel `(i, j, k)` at
+    /// `(0.5 i, 0.5 j, 3 k)`. The 3 mm slice spacing is the spacing the D1
+    /// lead ruling needs: a 5 mm offset at k = 7 reads exactly through the
+    /// hold's own offset and not exactly through a product rebuilt from
+    /// the index.
+    fn stage_spacing3(series: u32) {
+        for k in 0..8_u32 {
+            stage_slice(
+                series,
+                k,
+                &SliceSpec {
+                    instance: k,
+                    ipp: [0.0, 0.0, f64::from(k) * 3.0],
                     rows: 4,
                     columns: 4,
                     pixel: vec![0_u8; 16],
@@ -8440,6 +8481,12 @@ mod tests {
         assert_exact(view.moved_index, 4.0, "the inward edge tie");
         assert_exact(view.distance_mm, 1.0, "the moved plane's signed offset");
         assert_eq!(view.threshold, 0, "1 mm is inside the threshold");
+        // AC9: the moved row draws at page (1.5, 3.5), the held plane's
+        // own page point, whose origin Equation C.7.6.2.1-1 places at
+        // (0, 0, 4) with both in-plane steps 0.5 mm.
+        assert_exact(view.page[0], 1.5, "the held plane's page column");
+        assert_exact(view.page[1], 3.5, "the held plane's page row");
+        assert_eq!(view.outside, 0, "page (1.5, 3.5) is inside 4 by 4");
     }
 
     #[test]
@@ -8491,6 +8538,43 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_threshold_reads_the_holds_own_offset() {
+        // D1, the lead ruling after slice D review pass 1. The series is
+        // eight axial slices with IPP of slice k (0, 0, 3k), so Equation
+        // C.7.6.2.1-1 places voxel (i, j, k) at (0.5 i, 0.5 j, 3 k) and
+        // the hold `named_hold` builds at k = 7 has anchor (0, 0, 0),
+        // normal (0, 0, 1), spacing 3 mm and index 7, the plane at
+        // z = 21. The point (0.5, 1.5, 26) has the signed offset
+        // 26 - 21 = 5 mm along the normal, the hold's own, which `follow`
+        // reads for the dead zone and the rounding: the fractional index
+        // 7 + 5 / 3 is past the extent 8's 7.5 face, so the follow
+        // refuses Edge and the plane is kept. The draw distance is that
+        // same offset, 5 mm, and cornerstone3D 5.8.2's `displayThreshold`
+        // keeps the cursor only when the distance is under 5 mm
+        // (`ReferenceCursors.js:275`), so exactly 5 mm answers threshold.
+        // The distance rebuilt from the index instead,
+        // (7 + 5/3 - 7) * 3, is not exactly 5 in binary f64, so a worker
+        // that recomputes it answers drawn here.
+        reset();
+        stage_spacing3(89);
+        bind_cpu_cells(1, 32.0, 32.0);
+        let handle = volume_construct(89, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 1, 7.0, 0.0, 0.0), 1);
+        let record = volume_cursor_point(0.5, 1.5, 26.0, FRAME_OF_REFERENCE, &[0]);
+        let view = cursor_target(&record, 0);
+        assert_eq!(view.status, CursorStatus::Edge.code());
+        assert_exact(view.moved_index, 0.0, "an edge names no move");
+        assert_eq!(view.mode, 1, "the held plane's stamp mode, axial");
+        assert_exact(view.index, 7.0, "the held plane's stamp index");
+        assert_exact(view.distance_mm, 5.0, "the hold's own signed offset");
+        assert_eq!(view.threshold, 1, "exactly 5 mm is not within 5 mm");
+        assert_exact(view.page[0], 1.5, "the page column of x 0.5");
+        assert_exact(view.page[1], 3.5, "the page row of y 1.5");
+        assert_eq!(view.outside, 0, "page (1.5, 3.5) is inside 4 by 4");
+    }
+
+    #[test]
     fn the_cursor_page_rules_on_a_sagittal_target() {
         // AC9, the sagittal rows. The sagittal plane at i = 2 holds x
         // index 2, so Equation C.7.6.2.1-1 places its origin at voxel
@@ -8525,6 +8609,30 @@ mod tests {
         assert_eq!(view.status, CursorStatus::Kept.code());
         assert_exact(view.page[0], 4.5, "half a pixel past the width");
         assert_eq!(view.outside, 1);
+        // AC9, the moved row the review's pass 1 S4 names, the one row
+        // that pins a negative distance against a moved plane. The point
+        // x 0.25 has the signed offset 0.25 - 1 = -0.75 from the held
+        // plane at x = 1, past the 0.5 mm dead zone, and the fractional
+        // index 2 - 1.5 = 0.5 ties 0 and 1, which the stack rule's
+        // direction resolves to the higher index 1, the plane at x = 0.5.
+        // The distance is signed against the moved plane, 0.25 - 0.5 =
+        // -0.25 mm, absolute 0.25, inside the 5 mm threshold, and the
+        // moved index in the page's terms is the spatial index 1. The
+        // page point stays the held plane's own, column 3.5, row 2, so
+        // page (4.0, 2.5) inside.
+        let record = volume_cursor_point(0.25, 1.75, 4.0, FRAME_OF_REFERENCE, &[0]);
+        let view = cursor_target(&record, 0);
+        assert_eq!(view.status, CursorStatus::Moved.code());
+        assert_exact(
+            view.moved_index,
+            1.0,
+            "the interior tie to the higher index",
+        );
+        assert_exact(view.distance_mm, -0.25, "signed against the moved plane");
+        assert_eq!(view.threshold, 0, "0.25 mm is inside the threshold");
+        assert_exact(view.page[0], 4.0, "the held plane's page column");
+        assert_exact(view.page[1], 2.5, "the held plane's page row");
+        assert_eq!(view.outside, 0);
     }
 
     #[test]
@@ -8627,6 +8735,44 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_holds_an_acquired_target_at_its_own_spatial_slice() {
+        // D2, the lead ruling after slice D review pass 1. The series is
+        // staged in reverse, so the slice at stack position p carries IPP
+        // (0, 0, 2 (4 - p)) and Equation C.7.6.2.1-1 sorts it to spatial
+        // slice 4 - p: stack position 1 is spatial slice 3, the plane at
+        // z = 6. The target cell holds the acquired plane at stack
+        // position 1, so the cursor must build its hold from spatial
+        // slice 3 through `stack_slice`, not from the stamp's own index.
+        // The point (0.5, 1.5, 6) sits on that plane, offset 6 - 6 = 0,
+        // inside the 0.5 mm dead zone, so the follow answers Kept and the
+        // distance is 0. The point (0.5, 1.5, 2) has offset 2 - 6 = -4
+        // and f = 3 - 4 / 2 = 1, so the follow moves to spatial slice 1,
+        // whose stack position is 3, and the distance against the moved
+        // plane z = 2 is 0. A hold built from the stamp index instead
+        // would sit at spatial slice 1, z = 2, and answer the first point
+        // Moved and the second Kept.
+        reset();
+        stage_v_reverse(90);
+        bind_cpu_cells(1, 32.0, 32.0);
+        let handle = volume_construct(90, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 0, 1.0, 0.0, 0.0), 1);
+        let record = volume_cursor_point(0.5, 1.5, 6.0, FRAME_OF_REFERENCE, &[0]);
+        let view = cursor_target(&record, 0);
+        assert_eq!(view.status, CursorStatus::Kept.code());
+        assert_exact(view.distance_mm, 0.0, "the point sits on the held plane");
+        assert_eq!(view.mode, 0, "the acquired stamp mode");
+        assert_exact(view.index, 1.0, "the stamp's stack position");
+        // The point two slices below moves the plane to spatial slice 1,
+        // named back in the page's terms as stack position 3.
+        let record = volume_cursor_point(0.5, 1.5, 2.0, FRAME_OF_REFERENCE, &[0]);
+        let view = cursor_target(&record, 0);
+        assert_eq!(view.status, CursorStatus::Moved.code());
+        assert_exact(view.moved_index, 3.0, "the moved stack position");
+        assert_exact(view.distance_mm, 0.0, "the moved plane's signed offset");
+    }
+
+    #[test]
     fn the_cursor_refuses_a_foreign_or_missing_frame_of_reference() {
         // AC11, the UID rule. The target residency's UID is 2.25.203. A
         // cell source of UID 2.25.777 links nothing, PS3.3 C.7.4.1.1.1:
@@ -8646,13 +8792,24 @@ mod tests {
         assert_eq!(volume_plane(target, 0, 1, 0.0, 0.0, 0.0), 1);
         assert_eq!(volume_plane(source, 1, 1, 0.0, 0.0, 0.0), 1);
         // A cell source of the other UID answers frame-of-reference: no
-        // move, no draw, the zero distance.
+        // move, no draw, the zero distance. The refusal still echoes the
+        // target's residency id and the held plane's stamp, AC11, so the
+        // page's commit rule can tell a refusal about the plane it was
+        // computed on from one about no plane at all.
         let record = volume_cursor_cell(source, 1, 1, 1, &[0]);
         let view = cursor_target(&record, 0);
         assert_eq!(view.status, CursorStatus::FrameOfReference.code());
+        assert_eq!(
+            view.residency,
+            u64::from(target),
+            "the refusal echoes the target's residency id"
+        );
+        assert_eq!(view.mode, 1, "the held plane's stamp mode, axial");
+        assert_exact(view.index, 0.0, "the held plane's stamp index");
         assert_exact(view.distance_mm, 0.0, "a refusal names no draw");
         assert_exact(view.moved_index, 0.0, "a refusal names no move");
-        // So do the point source's missing-UID spellings.
+        // So do the point source's missing-UID spellings, and each
+        // refusal carries the same echo.
         for frame in ["-", ""] {
             let record = volume_cursor_point(0.5, 1.5, 4.0, frame, &[0]);
             let view = cursor_target(&record, 0);
@@ -8661,12 +8818,73 @@ mod tests {
                 CursorStatus::FrameOfReference.code(),
                 "the missing UID {frame} links nothing"
             );
+            assert_eq!(
+                view.residency,
+                u64::from(target),
+                "the refusal echoes the target's residency id"
+            );
+            assert_eq!(view.mode, 1, "the held plane's stamp mode, axial");
+            assert_exact(view.index, 0.0, "the held plane's stamp index");
         }
         // The same UID links: the point source of the target's own UID
         // reaches the follow and answers the dead zone's kept.
         let record = volume_cursor_point(0.5, 1.5, 0.0, FRAME_OF_REFERENCE, &[0]);
         let view = cursor_target(&record, 0);
         assert_eq!(view.status, CursorStatus::Kept.code());
+    }
+
+    #[test]
+    fn the_cursor_refuses_a_frame_of_reference_over_its_64_bytes() {
+        // N2, the lead ruling after slice D review pass 1. PS3.5 Table
+        // 6.2-1 bounds UI at 64 characters, the bound the header's frame
+        // field carries. A point source whose frame text is longer is not
+        // a UID this worker can echo: truncating it would answer a
+        // different UID that links the wrong Frame of Reference, so the
+        // call is refused by name instead, the residency field 0 because
+        // a point source names no handle. The target's own Frame of
+        // Reference UID is exactly 64 bytes here, so the boundary itself
+        // is exercised on both sides: the same UID at 64 bytes links, and
+        // one byte past it refuses.
+        let long_uid: &'static str =
+            Box::leak(format!("2.25.203.{}", "1".repeat(55)).into_boxed_str());
+        reset();
+        stage_v_uid(91, long_uid);
+        bind_cpu_cells(1, 32.0, 32.0);
+        let handle = volume_construct(91, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 1, 0.0, 0.0, 0.0), 1);
+        assert_eq!(long_uid.len(), 64, "exactly the bound a UI carries");
+        let over = format!("{long_uid}1");
+        assert_eq!(over.len(), 65, "one byte past the 64 a UI carries");
+        let record = volume_cursor_point(0.5, 1.5, 4.0, &over, &[0]);
+        assert_eq!(record.len(), 32, "the fixed refusal record");
+        assert_eq!(
+            bytes_to_u64(&record, 0),
+            0,
+            "a point source names no handle"
+        );
+        assert_eq!(
+            le_u32(&record, 8),
+            VolumeRefusal::CursorFrameTooLong.code(),
+            "the refusal's own code"
+        );
+        let name = b"cursor-uid-too-long";
+        for (at, byte) in name.iter().enumerate() {
+            assert_eq!(record.get(12 + at), Some(byte), "the refusal's name");
+        }
+        assert_eq!(
+            record.get(12 + name.len()),
+            Some(&0),
+            "the name is NUL-padded"
+        );
+        // The 64-byte boundary itself still links: the header carries the
+        // UID whole and the follow answers the dead zone's kept.
+        let record = volume_cursor_point(0.5, 1.5, 0.0, long_uid, &[0]);
+        let (point, frame) = cursor_header(&record);
+        assert_eq!(frame, long_uid, "the source UID echo, untruncated");
+        assert_exact(point[2], 0.0, "the source point's z");
+        let view = cursor_target(&record, 0);
+        assert_eq!(view.status, CursorStatus::Kept.code(), "the dead zone");
     }
 
     #[test]
