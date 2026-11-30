@@ -1043,3 +1043,9 @@ Redesign review passes 1 to 3 against the delivered volume worker route. Pass 3 
 - **S3.** Rows pin the tag update on the same-pixels branch and the stamp update in `set_slab_blend`, so a later equal `show_slab` draws the blend the tag names.
 - **N3, decided.** An equal-pixels request for a different plane updates the held `PlaneStamp` to the new request, because the pixels on screen are what that request asked for and slice 3a reads the drawn index from it. A row asserts it.
 - **N1, N2.** The move row's doc says the frame-texture drop is not natively observable. The fixture exemption follows the move, and the grouping `debug_assert`'s comment lists every writer. **N4** is slice 6's.
+
+## Lead rulings after slice 2b review pass 2, 2026-11-30
+
+- **D2, tier C.** `set_slab_blend`'s tier C refusal is reachable natively: `install_recovered` sets the graph's tier from `Recovered.caps`, whose fields are public. A row builds a tier A graph, installs a recovery with `Caps { tier: Tier::Cpu, .. }`, and asserts `set_slab_blend` refuses `TierCUnavailable`, red with the check at graph.rs around 4828 disabled. The doc comment that called the case unreachable is corrected.
+- **Citation.** The blend rows cite PS3.3 C.11.2.1.3.2, LINEAR_EXACT, the function this chain uses. The pass 1 ruling's C.11.2.1.2.1 was the coordinator's error.
+- **Nitpicks.** A row ticks after a `move_surface` so the exemption transfer is pinned, the AC16 doc says the frame after `set_voi` is counted rather than read (or the row reads it), and a row asserts `held_slab` is cleared by `rebind_stored`.
