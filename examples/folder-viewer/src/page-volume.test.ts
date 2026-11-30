@@ -379,7 +379,7 @@ describe("F203 slice D page halves", () => {
     // D4 and D9: the per-frame corner lines hide, and the bottom right
     // corner names the applied window the facts reply adopted.
     const p = page(
-      ["paintOverlays", "assignText", "mprCell"],
+      ["paintOverlays", "assignText", "mprCell", "cursorPendingPaint", "cursorPending"],
       {
         remoteOwns: () => false,
         // F-246's interpolation control, merged in from the sprint: its own
@@ -486,7 +486,8 @@ describe("F203 slice D page halves", () => {
     // the entry path asks the panel, whose own refusal hides them.
     let scheduled = 0;
     const p = page(
-      ["volumeSetMode", "volumeEnterCell", "volumeLeaveCell", "mprCell", "volumeEntryRefusal"],
+      ["volumeSetMode", "volumeEnterCell", "volumeLeaveCell", "mprCell", "volumeEntryRefusal",
+        "clearCursor", "cursorPending", "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"],
       {
         setTileMode: () => undefined,
         syncStage: () => undefined,
@@ -728,13 +729,18 @@ describe("F203 slice D page halves", () => {
     const vp = {
       mprMode: "sagittal", mprGeneration: 4, mprResidency: 7,
       mprFacts: null, mprWindow: null, mprEntryWindow: null,
+      mprShownStamp: null as { mode: number; index: number } | null,
     };
-    p.call("volumePlaneReply", vp, 4, {
+    // F-252. The closure records the mode and index its plane message
+    // carried, wire code 2 for sagittal from the mode table above, and the
+    // accepted reply stamps what the cell shows with them.
+    p.call("volumePlaneReply", vp, 4, 2, 5, {
       ok: true, residencyId: 7,
       width: 3, height: 3, columnMm: 0.8, rowMm: 10, absent: 0,
       letters: ["A", "P", "H", "F"],
       windowCentre: 40, windowWidth: 400, windowFunction: 1,
     });
+    expect(vp.mprShownStamp).toEqual({ mode: 2, index: 5 });
     expect(vp.mprFacts).toEqual({
       width: 3, height: 3, columnMm: 0.8, rowMm: 10, absent: 0,
       letters: ["A", "P", "H", "F"],
@@ -745,8 +751,10 @@ describe("F203 slice D page halves", () => {
     // The accepted facts reply repaints the edges and the corners, D3.
     expect(painted).toBe(2);
     // A reply whose residency no longer names the cell's volume is
-    // discarded before use.
-    p.call("volumePlaneReply", vp, 4, { ok: true, residencyId: 8 });
+    // discarded before use, and the stamp it would have written never
+    // lands.
+    p.call("volumePlaneReply", vp, 4, 2, 6, { ok: true, residencyId: 8 });
+    expect(vp.mprShownStamp).toEqual({ mode: 2, index: 5 });
     expect(laid).toBe(1);
     expect(painted).toBe(2);
   });
@@ -822,7 +830,8 @@ describe("F203 slice D page halves", () => {
     // hidden or shown, learns of the trap and shows its named refusal.
     let prepared = 0;
     const p = page(
-      ["volumeTrap", "mprCell"],
+      ["volumeTrap", "mprCell", "clearCursor", "cursorPending",
+        "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"],
       {
         volumeWorker: { terminate: () => undefined } as unknown,
         volumeSpawn: 2,

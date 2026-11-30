@@ -41,6 +41,9 @@ const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWavef
   "remoteShutdownOwner", "remotePairPoisoned", "remotePairDisposeAll", "remoteDecodeReply",
   "remoteRenderReply", "remoteRelease", "remoteFetchInstance", "onWheel", "onKey",
   "assignText", "assignEdge", "paintOverlays", "presentationNotice", "paintScale", "paintEdges", "renderInk", "clearLine",
+  // F-252. paintOverlays checks the deferred cursor entries beside the
+  // paint, and onPointerMove schedules the cursor beside the readout.
+  "cursorPendingPaint", "scheduleCursor", "clearCursor",
   "clearImageLines", "syncRefLayer", "hideLineNodes", "mprCell", "countLinkSources", "clearLinkCapSentence",
   "remotePresentationNotice",
   "chooseWindow", "remoteChooseWindow", "honourOwedDraw"];
@@ -319,7 +322,11 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
   runInContext(scaleSizes.getText(parsed), context);
   for (const node of parsed.statements) {
     if (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => ts.isIdentifier(d.name)
-      && ["DRAW", "NAV", "TOOLS", "PROFILES", "remoteMaskPending"].includes(d.name.text))) runInContext(node.getText(parsed), context);
+      && ["DRAW", "NAV", "TOOLS", "PROFILES", "remoteMaskPending",
+        // F-252. The cursor's own state, the pending entries and the two
+        // follow-refusal words the painters read.
+        "cursorPending", "cursorState", "cursorFrame",
+        "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"].includes(d.name.text))) runInContext(node.getText(parsed), context);
   }
   for (const name of new Set(["remoteSyncPresets", "remoteCatalogue", "positionRemotePanel", "remoteOwns", "remoteState", "remoteError", "blankViewport", "fileSerial", "drawable", "autoWords", "iccWarning", "turnedOrFlipped",
     // F-246. The selector state paintOverlays and the lifecycle resync.

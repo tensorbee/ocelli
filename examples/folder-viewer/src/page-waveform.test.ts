@@ -272,6 +272,18 @@ describe("local waveform route, draw and lifetime", () => {
 
 function installActual(h: ReturnType<typeof signalHarness>, ...names: string[]) {
   for (const name of names) runInContext(functions.get(name)!, h.context);
+  // F-252. onPointerMove's cursor entry beside the readout is the page's
+  // actual source, so its schedule half and state come with it, off while
+  // cursorState.on stays false.
+  if (names.includes("onPointerMove")) {
+    runInContext(functions.get("scheduleCursor")!, h.context);
+    for (const node of parsed.statements) {
+      if (ts.isVariableStatement(node) && node.declarationList.declarations.some((d) => ts.isIdentifier(d.name)
+        && ["cursorState", "cursorFrame"].includes(d.name.text))) {
+        runInContext(node.getText(parsed), h.context);
+      }
+    }
+  }
 }
 
 describe("actual page source transitions for a local waveform", () => {
@@ -630,7 +642,7 @@ describe("independent waveform controls consumer combinations", () => {
   it("does not read the active waveform while hovering another cell", async () => {
     const h = await committedSignal(), dom = signalDom(); h.context.document = dom.document; h.call("syncSignalControls");
     h.context.viewportAt = () => ({ cell: 1 }); h.context.pointReadout = vi.fn();
-    runInContext(functions.get("onPointerMove")!, h.context);
+    installActual(h, "onPointerMove");
     h.call("onPointerMove", { clientX: 510, clientY: 70, pointerId: 1 });
     expect((h.vp.signal as { ui: { readout: { textContent: string } } }).ui.readout.textContent).toBe("");
   });

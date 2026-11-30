@@ -485,6 +485,16 @@
     inset: 0;
     z-index: 3;
   }
+  /* F-252. The linked cursor's per-cell layer, a sibling of .mpr-wrap in
+     the cell template, above the stage and above the plane canvas, and
+     never taking the pointer. */
+  .cursor-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+    overflow: visible;
+  }
   .mpr-plane {
     position: absolute;
     display: block;
@@ -996,6 +1006,7 @@
   <button type="button" class="icon active" id="toggle-reference" aria-label="Reference lines" aria-pressed="true"><svg class="i"><use href="#i-reference"/></svg><span class="sr">Reference lines</span></button>
   <button type="button" class="icon" id="toggle-sliceinter" aria-label="Slice intersection" aria-pressed="false"><svg class="i"><use href="#i-sliceinter"/></svg><span class="sr">Slice intersection</span></button>
   <button type="button" class="icon" id="toggle-overlaygrid" aria-label="Overlay grid" aria-pressed="false"><svg class="i"><use href="#i-overlaygrid"/></svg><span class="sr">Overlay grid</span></button>
+  <button type="button" class="icon" id="toggle-cursor" aria-label="Linked cursor" aria-pressed="false"><svg class="i"><use href="#i-reference"/></svg><span class="sr">Linked cursor</span></button>
   <span class="spacer"></span>
   <button type="button" class="icon" id="key-image" aria-label="Key image" data-key="K"><svg class="i"><use href="#i-key"/></svg><span class="sr">Key image</span></button>
   <button type="button" class="icon" id="headers" aria-label="Headers" data-key="D"><svg class="i"><use href="#i-headers"/></svg><span class="sr">Headers</span><span class="badge" id="headers-badge" hidden></span></button>
@@ -1053,6 +1064,7 @@
     <div class="edge bottom" hidden></div>
     <p class="fault" hidden></p>
     <div class="mpr-wrap" hidden></div>
+    <svg class="cursor-layer" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" hidden></svg>
     <div class="mpr-bar" hidden>
       <label>Plane
         <select class="mpr-select">
@@ -1435,6 +1447,7 @@ const SENTENCE = {
   "link-window": "A window set in the outlined viewport is copied to the others when the drag ends, and on a window row, a region window or Reset. The outlined viewport's own window centre and width travel, so series whose files carry different windows show the same values. A preset is not sent to an image the local process does not offer it on, and windows are copied only between images of the same kind, monochrome or colour.",
   "link-zoom": "The other viewports take the outlined one's zoom over their own fit. Pan is not copied.",
   "toggle-reference": "A yellow line shows where the outlined viewport's image cuts this one, when both share a Frame of Reference UID. The local process computes it.",
+  "toggle-cursor": "While the pointer moves over one viewport, every other viewport sharing the patient point draws a full-span crosshair there and steps to the slice or plane holding it. The toggle starts off at every page open.",
   "toggle-sliceinter": "The outlined viewport draws the plane cut of every other shown viewport's displayed image, when both share a Frame of Reference UID. The local process computes it. A cell in an MPR mode or owned by a remote frame gives no line.",
   "toggle-overlaygrid": "The outlined viewport draws where each image of the other shown viewports' series cuts it, when they share a Frame of Reference UID. The local process computes it. A cell in an MPR mode or owned by a remote frame gives no line.",
   "source-synthetic": "A generated CT. It is not a patient.",
@@ -1587,6 +1600,7 @@ const linkMenu = document.getElementById("link-menu");
 const referenceButton = document.getElementById("toggle-reference");
 const sliceInterButton = document.getElementById("toggle-sliceinter");
 const overlayGridButton = document.getElementById("toggle-overlaygrid");
+const cursorButton = document.getElementById("toggle-cursor");
 const lensButton = document.getElementById("toggle-lens");
 const scrubber = document.getElementById("scrub");
 const counter = document.getElementById("counter");
@@ -1878,6 +1892,19 @@ const links = { scroll: false, window: false, zoom: false };
 let showReference = true;
 // One series' listed images as `/link` text, made once per series.
 const linkLists = new WeakMap();
+
+// F-252. The linked cursor's own state, independent of linkState. The
+// toggle is off at every page open and is not a preference. One cursor
+// exchange is in flight at a time and a newer pointer state replaces
+// want, in the style of the preview's one-per-frame slot. A reply applies
+// only while its ticket is the latest, so turning the toggle off drops
+// the exchange and clears every layer.
+const cursorState = { on: false, busy: false, want: null, ticket: 0 };
+// The exchange's one animation-frame slot and the target cells whose
+// answers wait for the moved image to paint or the moved plane's facts
+// reply to land, keyed by cell.
+let cursorFrame = 0;
+const cursorPending = new Map();
 
 // The viewports. Columns and rows each run 1 to 3, and cells are numbered
 // 0 to 8 row by row. A record is made the first time its cell is shown and
@@ -2255,6 +2282,9 @@ function blankViewport(cell) {
     mprSentWidth: 0, mprSentHeight: 0, mprSentDpr: 0,
     mprPlaneDirty: false, mprWindowDirty: false, mprResizeDirty: false,
     mprProbeDirty: false, mprProbeColumn: -1, mprProbeRow: -1,
+    // F-252. The mode and index the last accepted facts reply's plane
+    // message carried, the commit rule's record of what the cell shows.
+    mprShownStamp: null,
     dom: null
   };
 }
@@ -4968,6 +4998,7 @@ document.addEventListener("pointerover", sculptHoldGate, true);
 // clearing the refusing layer on blur would reopen the pass 10 D1 late
 // click for a touch held across a blur.
 referenceButton.addEventListener("click", () => setReference(!showReference));
+cursorButton.addEventListener("click", () => setCursor(!cursorState.on));
 sliceInterButton.addEventListener("click", () => setSliceInter(!activeViewport()?.sliceInter));
 overlayGridButton.addEventListener("click", () => setOverlayGrid(!activeViewport()?.overlayGrid));
 // The lens button reads pressed while the arming is held or a lens is on
@@ -9308,6 +9339,9 @@ function paintOverlays(vp) {
       if (preset) windowLine += "  " + preset.name;
     }
     assignText(corners.br, hidden ? "" : windowLine);
+    // F-252. The moved plane's deferred cursor draws once the facts reply
+    // the move waited for has landed and painted.
+    cursorPendingPaint(vp);
     paintScale(vp);
     return;
   }
@@ -9340,6 +9374,9 @@ function paintOverlays(vp) {
     paintScale(vp);
     return;
   }
+  // F-252. The moved stack target's deferred cursor draws once its new
+  // image has painted and still shows what the request carried.
+  cursorPendingPaint(vp);
   const image = displayedImage(vp);
   const hidden = !showCorners;
   if (corners.tl.hidden !== hidden) {
@@ -10846,6 +10883,10 @@ function onPointerMove(event) {
     if (viewportAt(event.clientX, event.clientY) !== signalVp && owner?.ui) owner.ui.readout.textContent = "";
   }
   const under = viewportAt(event.clientX, event.clientY);
+  // F-252. The cursor's entry, beside the readout and before the gesture
+  // branches return: every pointermove evaluates the cell under the
+  // pointer, so a cell that is no source clears the layers too.
+  scheduleCursor(under, event);
   if (under?.signalDisplayed && !remoteOwns(under)) { pointReadout(event); return; }
   const gesture = grip || move || drag || draft || sculpt;
   if (gesture && !remoteLocalAction(viewports[gesture.cell])) return;
@@ -15988,6 +16029,7 @@ function ensureViewport(cell) {
       fault: node.querySelector(".fault"),
       remoteWrap: node.querySelector(".remote-wrap"),
       mprWrap: node.querySelector(".mpr-wrap"),
+      cursor: node.querySelector(".cursor-layer"),
       mprBar: node.querySelector(".mpr-bar"),
       mprSelect: node.querySelector(".mpr-select"),
       mprAngleX: node.querySelector(".mpr-angle-x"),
@@ -16985,6 +17027,524 @@ function settleLinkNotes(dropped) {
   }
 }
 
+// F-252. The linked cursor. The page does no geometry of its own beyond
+// its existing layout transforms: every point, distance and index comes
+// from the `/cursor` route's reply or the volume worker's, and the page
+// only places what they answer through imageToClient and the plane box's
+// inverse mapping. Pixels never cross the boundary. The toggle is off at
+// every page open, one exchange is in flight at a time, a newer pointer
+// state replaces want, and a reply applies only while its ticket is the
+// latest and its target still shows what the request carried.
+
+// The two follow refusals the plan words finally, named in the target
+// cell, never silent.
+const CURSOR_OBLIQUE_WORDS = "This oblique plane does not follow the cursor yet.";
+const CURSOR_EDGE_WORDS = "The cursor is beyond this volume.";
+
+// The worker cursor message queued for the frame's one flush, which sends
+// it after the loop over the cells and before the status drain.
+let volumeCursorQueued = null;
+
+function cursorRefusalWords(status) {
+  if (status === "oblique-fixed-centre") return CURSOR_OBLIQUE_WORDS;
+  if (status === "edge") return CURSOR_EDGE_WORDS;
+  return "";
+}
+
+function setCursor(on) {
+  cursorState.on = Boolean(on);
+  // The bump drops any reply in flight, off or on.
+  cursorState.ticket += 1;
+  cursorState.want = null;
+  cursorState.busy = false;
+  if (cursorFrame) {
+    cancelAnimationFrame(cursorFrame);
+    cursorFrame = 0;
+  }
+  cursorButton.classList.toggle("active", cursorState.on);
+  cursorButton.setAttribute("aria-pressed", cursorState.on ? "true" : "false");
+  volumeCursorQueued = null;
+  cursorPending.clear();
+  for (const vp of viewports) clearCursor(vp);
+}
+
+// One request per animation frame, the preview's own slot. The want is
+// the pointer state the next frame sends, so a newer pointer state
+// replaces it while an exchange is in flight.
+function scheduleCursor(under, event) {
+  if (!cursorState.on) return;
+  cursorState.want = { cell: under ? under.cell : -1, clientX: event.clientX, clientY: event.clientY };
+  if (cursorState.busy || cursorFrame) return;
+  cursorFrame = requestAnimationFrame(sendCursor);
+}
+
+function sendCursor() {
+  cursorFrame = 0;
+  if (!cursorState.on) return;
+  const want = cursorState.want;
+  cursorState.want = null;
+  if (!want) return;
+  const flight = cursorExchange(want);
+  if (!flight) return;
+  cursorState.busy = true;
+  flight.catch(() => {}).then(() => {
+    cursorState.busy = false;
+    if (cursorState.on && cursorState.want && !cursorFrame) {
+      cursorFrame = requestAnimationFrame(sendCursor);
+    }
+  });
+}
+
+// A cell that is remote-owned, signal-displayed, in tile mode, empty, or
+// an MPR cell without a residency is no source, and the layers clear.
+function cursorSourceKind(vp) {
+  if (!vp || !cellShown(vp)) return null;
+  if (remoteOwns(vp) || vp.signalDisplayed || vp.tileMode) return null;
+  if (mprCell(vp)) return vp.mprResidency && vp.mprFacts ? "mpr" : null;
+  return displayedImage(vp) ? "stack" : null;
+}
+
+// The target set, stated once: every shown cell other than the source
+// that is not remote-owned, not signal-displayed and not in tile mode,
+// and that shows either a stack image whose series is at most the count
+// the process lists, or an MPR plane with a residency and facts. It does
+// not depend on any F-209 link state.
+function cursorTargetKind(vp, sourceCell) {
+  if (!vp || vp.cell === sourceCell || !cellShown(vp)) return null;
+  if (remoteOwns(vp) || vp.signalDisplayed || vp.tileMode) return null;
+  if (mprCell(vp)) return vp.mprResidency && vp.mprFacts ? "mpr" : null;
+  const painted = displayedImage(vp);
+  const series = painted ? seriesByKey.get(painted.seriesKey) : null;
+  if (!painted || !series || series.images.length > FRAME_LIST_CAP) return null;
+  return "stack";
+}
+
+function cursorTargets(sourceCell) {
+  const stackTargets = [];
+  const mprTargets = [];
+  for (const vp of shownViewports()) {
+    const kind = cursorTargetKind(vp, sourceCell);
+    if (!kind) continue;
+    if (kind === "mpr") {
+      mprTargets.push({ vp, generation: vp.mprGeneration, series: volumeSeriesId(vp.seriesKey) });
+      continue;
+    }
+    const painted = displayedImage(vp);
+    const series = seriesByKey.get(painted.seriesKey);
+    stackTargets.push({
+      vp, series, shown: series.images.indexOf(painted),
+      loadToken: vp.loadToken, viewIndex: vp.viewIndex,
+    });
+  }
+  return { stackTargets, mprTargets };
+}
+
+// Every layer the request does not name goes, the source's included.
+function sweepCursorLayers(sourceCell, taken) {
+  const named = new Set(taken.stackTargets.map((target) => target.vp.cell));
+  for (const target of taken.mprTargets) named.add(target.vp.cell);
+  for (const vp of shownViewports()) {
+    if (vp.cell === sourceCell || !named.has(vp.cell)) clearCursor(vp);
+  }
+}
+
+async function cursorExchange(want) {
+  const source = want.cell >= 0 ? viewports[want.cell] : null;
+  const kind = cursorSourceKind(source);
+  if (!kind) {
+    clearAllCursors();
+    return null;
+  }
+  const ticket = ++cursorState.ticket;
+  const taken = cursorTargets(source.cell);
+  if (!taken.stackTargets.length && !taken.mprTargets.length) {
+    sweepCursorLayers(source.cell, taken);
+    return null;
+  }
+  if (kind === "mpr") {
+    const pixel = cursorMprPixel(source, want);
+    if (!pixel) {
+      sweepCursorLayers(source.cell, taken);
+      return null;
+    }
+    // The worker message rides volumeFlush, after the frame's plane,
+    // window and probe messages and before the status drain, so the
+    // worker still sees one batch per animation frame and answers the
+    // cursor on the planes those plane messages leave held.
+    volumeCursorQueued = {
+      message: {
+        kind: "cursor", id: volumeNextId++,
+        source: {
+          kind: "cell", viewport: source.cell, generation: source.mprGeneration,
+          series: volumeSeriesId(source.seriesKey), column: pixel.column, row: pixel.row,
+        },
+        targets: taken.mprTargets.map((target) => ({
+          viewport: target.vp.cell, generation: target.generation, series: target.series,
+        })),
+      },
+      context: { ticket, stackTargets: taken.stackTargets, mprTargets: taken.mprTargets, from: "mpr" },
+    };
+    sweepCursorLayers(source.cell, taken);
+    volumeSchedule();
+    return null;
+  }
+  const painted = displayedImage(source);
+  const point = clampedImagePoint(source, want);
+  if (!point) {
+    sweepCursorLayers(source.cell, taken);
+    return null;
+  }
+  const lines = ["source " + source.cell + " " + frameUid(painted) + " " + planeToken(painted)
+    + " " + String(point.x) + " " + String(point.y)];
+  for (const target of taken.stackTargets) {
+    lines.push("target " + target.vp.cell + " " + target.shown + linkList(target.series));
+  }
+  let reply = null;
+  try {
+    const response = await fetch("/cursor", { method: "POST", body: lines.join("\n") });
+    reply = response.ok ? await response.json() : null;
+    if (!response.ok) await response.text();
+  } catch {
+    reply = null;
+  }
+  cursorReply(reply, taken.stackTargets, ticket);
+  // The MPR targets take the reply's patient point and the source UID the
+  // body carried, both forwarded unread.
+  if (taken.mprTargets.length && reply && Array.isArray(reply.point)
+      && reply.point.length === 3 && reply.point.every(Number.isFinite)) {
+    queueWorkerCursorPoint(reply.point, frameUid(painted), taken.mprTargets, ticket);
+  }
+  sweepCursorLayers(source.cell, taken);
+  return true;
+}
+
+// A stack source queues the worker cursor message with the route reply's
+// point and the source UID it sent.
+function queueWorkerCursorPoint(point, frame, mprTargets, ticket) {
+  if (!volumeWorker) return;
+  volumeCursorQueued = {
+    message: {
+      kind: "cursor", id: volumeNextId++,
+      source: { kind: "point", x: point[0], y: point[1], z: point[2], frame },
+      targets: mprTargets.map((target) => ({
+        viewport: target.vp.cell, generation: target.generation, series: target.series,
+      })),
+    },
+    context: { ticket, stackTargets: [], mprTargets, from: "stack" },
+  };
+  volumeSchedule();
+}
+
+// The worker's cursor reply. An MPR source's answer forwards its point
+// and frame to /cursor with the stack targets, and a stack source's
+// answer moves and draws its MPR targets.
+function cursorWorkerReply(queued, reply) {
+  const context = queued.context;
+  if (!cursorState.on || context.ticket !== cursorState.ticket) return;
+  if (context.from === "mpr") {
+    if (!reply || reply.ok !== true || !Array.isArray(reply.point) || reply.point.length !== 3
+        || !reply.point.every(Number.isFinite)
+        || typeof reply.frame !== "string" || !reply.frame) {
+      for (const target of context.stackTargets) clearCursor(target.vp);
+      return;
+    }
+    cursorPointPost(reply.point, reply.frame, context.stackTargets, context.ticket);
+    return;
+  }
+  applyCursorMpr(reply, context.mprTargets, context.ticket);
+}
+
+async function cursorPointPost(point, frame, stackTargets, ticket) {
+  const lines = ["point " + frame + " " + String(point[0]) + " " + String(point[1]) + " " + String(point[2])];
+  for (const target of stackTargets) {
+    lines.push("target " + target.vp.cell + " " + target.shown + linkList(target.series));
+  }
+  let reply = null;
+  try {
+    const response = await fetch("/cursor", { method: "POST", body: lines.join("\n") });
+    reply = response.ok ? await response.json() : null;
+    if (!response.ok) await response.text();
+  } catch {
+    reply = null;
+  }
+  cursorReply(reply, stackTargets, ticket);
+}
+
+// The commit rule's stack half. A reply applies only while its ticket is
+// the latest, and per target only while that target still shows what the
+// request carried, the loadToken and viewIndex the /link targets snapshot
+// too. Every named target is drawn or cleared by every reply, so nothing
+// stale stays on a lost or refused answer.
+function cursorReply(reply, stackTargets, ticket) {
+  if (!cursorState.on || ticket !== cursorState.ticket) return;
+  const answers = reply && Array.isArray(reply.targets) ? reply.targets : [];
+  for (let at = 0; at < stackTargets.length; at += 1) {
+    const target = stackTargets[at];
+    const answer = answers[at];
+    const vp = target.vp;
+    if (!answer || answer.cell !== vp.cell
+        || vp.loadToken !== target.loadToken || vp.viewIndex !== target.viewIndex) {
+      clearCursor(vp);
+      continue;
+    }
+    if (answer.refused || !Number.isInteger(answer.shown)
+        || !Number.isFinite(answer.x) || !Number.isFinite(answer.y)) {
+      clearCursor(vp);
+      continue;
+    }
+    if (answer.shown !== target.shown) {
+      // The move: scroll through showIndex, and draw only once the new
+      // image has painted, the deferred entry checked beside the paint.
+      // The entry is recorded before the move, because a target whose
+      // image the prefetch already holds paints inside showIndex's own
+      // synchronous prefix.
+      cursorPending.set(vp.cell, {
+        kind: "stack", ticket, loadToken: vp.loadToken, viewIndex: answer.shown,
+        x: answer.x, y: answer.y,
+      });
+      showIndex(vp, answer.shown);
+    } else {
+      cursorPending.delete(vp.cell);
+      drawCursorStack(vp, answer.x, answer.y, ticket);
+    }
+  }
+}
+
+// The commit rule's MPR half. An answer applies only while its echoed
+// residency matches and its echoed stamp, mode and index, equals the
+// stamp the last accepted facts reply recorded. A target whose answer
+// names a move draws its cursor only once that move has landed, a facts
+// reply accepted whose recorded index is the move's index, and a refused
+// move clears the layer, so the cursor never sits on a plane the cell
+// does not show.
+function applyCursorMpr(reply, mprTargets, ticket) {
+  const records = reply && reply.ok === true && Array.isArray(reply.targets) ? reply.targets : [];
+  for (let at = 0; at < mprTargets.length; at += 1) {
+    const target = mprTargets[at];
+    const record = records[at];
+    const vp = target.vp;
+    if (!record || !mprCell(vp) || record.residencyId !== vp.mprResidency
+        || !cursorStampHolds(record, vp)) {
+      clearCursor(vp);
+      continue;
+    }
+    if (record.status === "moved" && Number.isFinite(record.movedIndex)) {
+      // The entry is recorded before the move, the stack half's own
+      // ordering, and a refused move's clearCursor drops it.
+      cursorPending.set(vp.cell, {
+        kind: "mpr", ticket, residency: vp.mprResidency, mode: record.mode,
+        movedIndex: record.movedIndex, pageX: record.pageX, pageY: record.pageY,
+        drawable: !(record.threshold || record.outside),
+      });
+      if (!moveCursorMpr(vp, record)) {
+        cursorPending.delete(vp.cell);
+      }
+      continue;
+    }
+    cursorPending.delete(vp.cell);
+    if (record.status === "kept" && !(record.threshold || record.outside)
+        && Number.isFinite(record.pageX) && Number.isFinite(record.pageY)) {
+      drawCursorMpr(vp, record.pageX, record.pageY, ticket);
+      continue;
+    }
+    clearCursor(vp);
+    showLinkNote(vp, cursorRefusalWords(record.status));
+  }
+}
+
+// The commit rule's stamp comparison, the echoed mode and index against
+// the record the last accepted facts reply wrote.
+function cursorStampHolds(record, vp) {
+  return Boolean(vp.mprShownStamp) && record.mode === vp.mprShownStamp.mode
+    && record.index === vp.mprShownStamp.index;
+}
+
+// A named MPR target's moved index goes through the same showIndex, whose
+// MPR branch sets vp.mprIndex and marks the plane dirty. For an acquired
+// cell the worker's index is a staged stack position, and the page finds
+// the series image holding it by lookup, with no arithmetic.
+function moveCursorMpr(vp, record) {
+  if (vp.mprMode === "acquired") {
+    const instance = volumeStackInstance(seriesOf(vp), record.movedIndex);
+    if (instance === null) {
+      clearCursor(vp);
+      return false;
+    }
+    showIndex(vp, instance);
+    return true;
+  }
+  showIndex(vp, record.movedIndex);
+  return true;
+}
+
+// The inverse of volumeStagedPosition's lookup: the series image holding
+// one staged stack position, found in the staged plan, never computed.
+function volumeStackInstance(series, stack) {
+  const item = volumeStagePlan(series).find((entry) => entry.stack === stack);
+  return item ? item.instance : null;
+}
+
+// The deferred entries, checked beside the paint: a stack target's once
+// its new image has painted, an MPR target's once the facts reply whose
+// recorded index is the move's index has landed. An entry whose ticket or
+// target state moved past it dies with the layer, so nothing stale draws.
+function cursorPendingPaint(vp) {
+  const entry = cursorPending.get(vp.cell);
+  if (!entry) return;
+  if (entry.kind === "mpr") {
+    if (entry.ticket !== cursorState.ticket || !mprCell(vp) || vp.mprResidency !== entry.residency) {
+      cursorPending.delete(vp.cell);
+      clearCursor(vp);
+      return;
+    }
+    if (!vp.mprShownStamp) return;
+    if (vp.mprShownStamp.mode !== entry.mode || vp.mprShownStamp.index !== entry.movedIndex) {
+      cursorPending.delete(vp.cell);
+      clearCursor(vp);
+      return;
+    }
+    cursorPending.delete(vp.cell);
+    if (entry.drawable) drawCursorMpr(vp, entry.pageX, entry.pageY, entry.ticket);
+    return;
+  }
+  if (entry.ticket !== cursorState.ticket || vp.loadToken !== entry.loadToken
+      || vp.viewIndex !== entry.viewIndex || vp.remoteDisplayed || vp.signalDisplayed
+      || vp.tileMode || !displayedImage(vp)) {
+    cursorPending.delete(vp.cell);
+    clearCursor(vp);
+    return;
+  }
+  cursorPending.delete(vp.cell);
+  drawCursorStack(vp, entry.x, entry.y, entry.ticket);
+}
+
+function drawCursorStack(vp, pageX, pageY, ticket) {
+  if (!cursorState.on || ticket !== cursorState.ticket) return;
+  const client = imageToClient(vp, { x: pageX, y: pageY });
+  if (!client) {
+    clearCursor(vp);
+    return;
+  }
+  drawCursor(vp, client.x, client.y);
+}
+
+function drawCursorMpr(vp, pageX, pageY, ticket) {
+  if (!cursorState.on || ticket !== cursorState.ticket) return;
+  const box = volumePlaneBox(vp);
+  const client = box ? volumePlaneClient(vp.mprFacts, box, pageX, pageY) : null;
+  if (!client) {
+    clearCursor(vp);
+    return;
+  }
+  drawCursor(vp, client.x, client.y);
+}
+
+// The two full-span lines and the point are the library's own, F-088's
+// shape the lead ruling keeps, placed at the reply's page point through
+// the cell's own layout transform. The page projects nothing.
+function drawCursor(vp, clientX, clientY) {
+  const layer = vp && vp.dom && vp.dom.cursor;
+  if (!layer || !cursorState.on) return;
+  loadLibrary().then((core) => {
+    if (!core || typeof core.crosshairLines !== "function" || typeof core.referenceCursor !== "function") return;
+    if (!cursorState.on || vp.remoteDisplayed || vp.signalDisplayed) return;
+    const box = vp.dom.cell.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    const lines = core.crosshairLines(clientX - box.left, clientY - box.top, box.width, box.height);
+    const point = core.referenceCursor(clientX - box.left, clientY - box.top, box.width, box.height);
+    if (!lines || !point) {
+      clearCursor(vp);
+      return;
+    }
+    const nodes = [];
+    for (const segment of lines) {
+      const under = document.createElementNS(SVGNS, "line");
+      stroke(under, "#000000", 4);
+      under.setAttribute("opacity", "0.8");
+      paintCursorSegment(under, segment);
+      const over = document.createElementNS(SVGNS, "line");
+      stroke(over, INKS[0], 2);
+      paintCursorSegment(over, segment);
+      nodes.push(under, over);
+    }
+    const dot = document.createElementNS(SVGNS, "circle");
+    stroke(dot, INKS[0], 2);
+    dot.setAttribute("cx", String(point.x));
+    dot.setAttribute("cy", String(point.y));
+    dot.setAttribute("r", "4");
+    nodes.push(dot);
+    layer.replaceChildren(...nodes);
+    if (layer.hidden) layer.hidden = false;
+  });
+}
+
+function paintCursorSegment(node, segment) {
+  node.setAttribute("x1", String(segment.x0));
+  node.setAttribute("y1", String(segment.y0));
+  node.setAttribute("x2", String(segment.x1));
+  node.setAttribute("y2", String(segment.y1));
+}
+
+function clearCursor(vp) {
+  const dom = vp && vp.dom;
+  if (dom && dom.cursor) {
+    if (dom.cursor.childElementCount) dom.cursor.replaceChildren();
+    if (!dom.cursor.hidden) dom.cursor.hidden = true;
+  }
+  if (vp) cursorPending.delete(vp.cell);
+  const note = dom && dom.linkNote;
+  if (note && !note.hidden
+      && (note.textContent === CURSOR_OBLIQUE_WORDS || note.textContent === CURSOR_EDGE_WORDS)) {
+    showLinkNote(vp, "");
+  }
+}
+
+function clearAllCursors() {
+  for (const vp of viewports) clearCursor(vp);
+}
+
+// The plane canvas box the probe maps through, the canvas's unturned box
+// whose offset pair inside the cell no display transform moves.
+function volumePlaneBox(vp) {
+  const canvas = vp && vp.mprCanvas;
+  if (!canvas || !canvas.offsetWidth || !canvas.offsetHeight) return null;
+  const cellBox = vp.dom.cell.getBoundingClientRect();
+  return {
+    left: cellBox.left + canvas.offsetLeft,
+    top: cellBox.top + canvas.offsetTop,
+    width: canvas.offsetWidth,
+    height: canvas.offsetHeight,
+  };
+}
+
+// The exact inverse of volumeProbePixel's box mapping over the same plane
+// canvas box and the same facts extent, with no floor because the reply
+// carries the page pixel.
+function volumePlaneClient(facts, rect, pageX, pageY) {
+  if (!facts || !rect || !facts.width || !facts.height || !rect.width || !rect.height) return null;
+  return {
+    x: rect.left + pageX / facts.width * rect.width,
+    y: rect.top + pageY / facts.height * rect.height,
+  };
+}
+
+// The pointer's integer pixel on the plane's grid for an MPR source, the
+// pointer taken back through the cell's display turn, the same step
+// volumePoint takes, then mapped through the canvas's unturned box.
+function cursorMprPixel(vp, want) {
+  const box = volumePlaneBox(vp);
+  if (!box || !vp.mprFacts) return null;
+  const cellBox = vp.dom.cell.getBoundingClientRect();
+  const rad = -vp.rotation * Math.PI / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const x = want.clientX - (cellBox.left + cellBox.width / 2);
+  const y = want.clientY - (cellBox.top + cellBox.height / 2);
+  return volumeProbePixel(vp.mprFacts, box,
+    cellBox.left + cellBox.width / 2 + x * cos - y * sin,
+    cellBox.top + cellBox.height / 2 + x * sin + y * cos);
+}
+
 // A window committed in the outlined viewport goes to every other shown one
 // that can take it. The source's own numbers travel, as cornerstone3D
 // 5.8.2's VOI synchronizer sends them: a linked viewport receives the
@@ -17385,6 +17945,15 @@ function volumeFlush() {
       volumeSendProbe(vp);
     }
   }
+  // F-252. The cursor message rides the frame's one flush, after every
+  // plane, window and probe message of that frame and before the status
+  // drain, so the worker answers the cursor on the planes those plane
+  // messages leave held. The worker handles its messages in order.
+  if (volumeCursorQueued) {
+    const queued = volumeCursorQueued;
+    volumeCursorQueued = null;
+    volumeSend(queued.message, null, (reply) => cursorWorkerReply(queued, reply));
+  }
   // S3: the ring's one drain per animation frame rides the same callback
   // that flushed the batched requests, the `status` message the contract
   // reserves for it. No message drains as a side effect and no timer runs.
@@ -17406,6 +17975,11 @@ function volumeSetMode(vp, mode) {
     // facts stand beside the new label.
     vp.mprPlaneDirty = true;
     vp.mprFacts = null;
+    // F-252. The previous plane's stamp dies with its facts, and the layer
+    // is cleared: the layer is cleared when the cell enters or leaves an
+    // MPR mode, a mode change included.
+    vp.mprShownStamp = null;
+    clearCursor(vp);
     // S1, review pass 2: a plane change inside an MPR mode starts the new
     // plane unturned, the way entering one does. A turn picked for one
     // plane's shape has no meaning on another plane's, and the stack's own
@@ -17479,6 +18053,8 @@ function volumeEnterCell(vp, mode) {
   }
   vp.mprMode = mode;
   vp.mprStackIndex = vp.viewIndex;
+  // F-252. The layer is cleared when the cell enters an MPR mode.
+  clearCursor(vp);
   // S1, review pass 1: the plane starts unturned, the way the flips stay
   // with the stack view, and the stack's own rotation comes back on the
   // return, so no stack turn reaches the plane unchosen.
@@ -17523,6 +18099,10 @@ function volumeLeaveCell(vp) {
   vp.mprGeneration += 1;
   vp.mprResidency = 0;
   vp.mprFacts = null;
+  // F-252. The plane's stamp dies with the mode, and the layer is cleared:
+  // the layer is cleared when the cell enters or leaves an MPR mode.
+  vp.mprShownStamp = null;
+  clearCursor(vp);
   vp.mprWindow = null;
   vp.mprEntryWindow = null;
   vp.mprExtents = null;
@@ -17857,12 +18437,17 @@ function volumeSendPlane(vp) {
   const fields = volumePlaneFields(vp);
   if (!fields) return;
   const generation = vp.mprGeneration;
+  // F-252. The closure records the mode and index its plane message
+  // carried, so the accepted facts reply stamps what the cell shows with
+  // them and the cursor's commit rule can compare the worker's echo
+  // against it. showIndex sets mprIndex when it sends, not when the plane
+  // lands, so the stamp is the reply's record, never the live field.
   volumeSend({
     kind: "plane", id: volumeNextId++, generation,
     series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
     mode: fields.mode, index: fields.index,
     horizontal: fields.horizontal, vertical: fields.vertical,
-  }, null, (reply) => volumePlaneReply(vp, generation, reply));
+  }, null, (reply) => volumePlaneReply(vp, generation, fields.mode, fields.index, reply));
 }
 
 // A reply from a generation the page has left, or whose residency no
@@ -17872,12 +18457,15 @@ function volumeSendPlane(vp) {
 // shown window, so the corner text, the highlighted window-list row and
 // the start of a W/L drag all read the window actually drawn, and the
 // residency's first applied window is the list's auto row's restore.
-function volumePlaneReply(vp, generation, reply) {
+function volumePlaneReply(vp, generation, mode, index, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
   if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
     volumeRefuseSentence(reply);
     return;
   }
+  // F-252. The accepted reply stamps what the cell shows with the mode
+  // and index its plane message carried.
+  vp.mprShownStamp = { mode, index };
   vp.mprFacts = {
     width: reply.width, height: reply.height,
     columnMm: reply.columnMm, rowMm: reply.rowMm,
@@ -18099,6 +18687,9 @@ function volumeTrap() {
     vp.mprWindowDirty = false;
     vp.mprResizeDirty = false;
     vp.mprProbeDirty = false;
+    // F-252. The trap's reset drops the stamp and the layer with the rest.
+    vp.mprShownStamp = null;
+    clearCursor(vp);
     if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
     vp.dom.fault.hidden = false;
     vp.dom.fault.textContent = "The volume worker hit a trap, so this cell's plane stopped. Use the cell again to restart the volume route.";
