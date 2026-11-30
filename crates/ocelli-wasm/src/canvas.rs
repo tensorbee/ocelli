@@ -406,7 +406,11 @@ pub(crate) fn volume_rebind_surface(
         // an owned slot because `bind_surface` consumes it, and the
         // rebind, the seam's last step, returns before the loop would.
         let mut surface = Some(surface);
-        for step in crate::volume::rebind_steps() {
+        // F-253 slice 3b: the re-attach runs the plane row's order alone
+        // until slice 4 registers the cell's slab row in this table, which
+        // is when the held-slab steps, the slab row's rebind and the
+        // surface move, join the list.
+        for step in crate::volume::rebind_steps(false) {
             match step {
                 crate::volume::RebindStep::Configure => {
                     let held = surface.as_ref().unwrap_or_else(|| {
@@ -435,6 +439,15 @@ pub(crate) fn volume_rebind_surface(
                 // again through `reshow_gpu`'s `show_ortho`.
                 crate::volume::RebindStep::RebindStored => {
                     return crate::volume::rebind_volume_row(graph, context, adapter, id);
+                }
+                // F-253 slice 4's wiring: the slab row's rebind and the
+                // surface move read this table's slab row. The re-attach
+                // runs the plane order alone until that row exists, so the
+                // step is not reached, and slice 4 replaces this refusal
+                // with the row's own work.
+                crate::volume::RebindStep::RebindSlabRow
+                | crate::volume::RebindStep::MoveToSlab => {
+                    return Err("the cell's slab row is not registered yet".to_owned());
                 }
             }
         }
