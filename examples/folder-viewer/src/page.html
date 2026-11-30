@@ -7410,7 +7410,9 @@ function updateInterpControl(vp) {
   const remoteImage = remoteOwns(vp) && remoteOwner && remoteOwner.vp === vp
     && remoteOwner.sourceKind === 0 && remoteOwner.facts;
   const image = currentImage(vp);
-  const offered = Boolean(remoteImage || image);
+  // An MPR cell's plane is the volume worker's draw, F-203, so the stack
+  // route's interpolation control has nothing to act on there and hides.
+  const offered = !mprCell(vp) && Boolean(remoteImage || image);
   if (dom.interp.hidden !== !offered) dom.interp.hidden = !offered;
   const committed = String(vp.interpolation);
   if (dom.interpSelect.value !== committed) dom.interpSelect.value = committed;
