@@ -821,6 +821,16 @@ const SLAB_STAMP_SAMPLE_BYTES: u64 = ocelli_render::graph::SLAB_STAMP_SAMPLE_BYT
 /// row, not per sample, and `slab_row_bytes` states them, ruling S1.
 const SLAB_SAMPLE_HOST_BYTES: u64 = 3 * SLAB_STAMP_SAMPLE_BYTES;
 
+/// The host bytes one re-shown slab sample costs outside the device
+/// upload, D1's lead ruling after slice 3b review pass 1: the recovery
+/// re-show reuses the retained [`SlabImage`] and `held` already counts
+/// it, pass 3's S1 ruling, so the re-show's per-sample term drops the
+/// image sample the first draw allocated and keeps `pre_apply_slab`'s
+/// clone and the incoming stamp's per-sample entry, two enum entries of
+/// the same 8-byte shape. The staging's own terms are per row, not per
+/// sample, and `slab_row_bytes` states them.
+const SLAB_RESHOW_SAMPLE_BYTES: u64 = 2 * SLAB_STAMP_SAMPLE_BYTES;
+
 /// The host bytes one retained `SlabImage` sample costs, the worker's own
 /// copy of a held slab's grid, one [`PlaneSample`] per sample, ruling S2.
 /// The value is measured from the type in
@@ -1116,6 +1126,52 @@ pub(crate) fn recovery_steps(
     steps
 }
 
+/// One step of the slab re-show's order, F-253 slice 3b, AC18, D2's lead
+/// ruling after this slice's review pass 1, host-testable because none of
+/// it touches the canvas table.
+#[allow(
+    dead_code,
+    reason = "consumed by the wasm32 driver's slab re-show, slice 4's wiring"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlabReshowStep {
+    /// The admission runs against the rebuilt device's ceilings, D1's
+    /// byte rule charging no second image.
+    Admit,
+    /// The cell's one surface moves to the slab row through
+    /// `move_surface`, ruling OQ1, only after the admission answered Ok,
+    /// so a refused re-show leaves the surface on the plane row the
+    /// fallback's plane draws on.
+    MoveToSlab,
+    /// The retained slab shows on the slab row the surface now owns,
+    /// slice 4's wiring.
+    ShowSlab,
+}
+
+/// The slab re-show's order, D2's lead ruling after slice 3b review pass
+/// 1: the surface moves to the slab row only once the admission succeeds.
+/// A refused re-show's list is the admission alone: no surface move and
+/// no slab draw, the fallback plane drawing with the surface still on the
+/// plane row, the plan's ownership rule's "a refusal after the surface
+/// move and before a successful upload moves the surface back" never
+/// reaching a move at all. The wasm32 driver consumes these steps beside
+/// the admission's answer, slice 4's wiring.
+#[allow(
+    dead_code,
+    reason = "consumed by the wasm32 driver's slab re-show, slice 4's wiring"
+)]
+pub(crate) fn slab_reshow_steps(admitted: bool) -> Vec<SlabReshowStep> {
+    if admitted {
+        vec![
+            SlabReshowStep::Admit,
+            SlabReshowStep::MoveToSlab,
+            SlabReshowStep::ShowSlab,
+        ]
+    } else {
+        vec![SlabReshowStep::Admit]
+    }
+}
+
 /// One step of the re-attach driver's order, N3's review note after slice
 /// C2b review pass 3, host-testable because none of it touches the canvas
 /// table.
@@ -1138,21 +1194,25 @@ pub(crate) enum RebindStep {
     /// slice 3b, AC18: the slab row owns no stored texture, so `rebind`
     /// does not refuse, and the recreated slot clears the row's
     /// `held_slab` with it, slice 2b's D3 ruling. The slab re-show then
-    /// re-stages the binding beside the retained image.
+    /// re-stages the binding beside the retained image, and the surface
+    /// moves to the row only once that admission succeeds, D2's lead
+    /// ruling after this slice's review pass 1, `slab_reshow_steps`'s
+    /// plan, never here in the re-attach.
     RebindSlabRow,
-    /// The cell's one surface moves to the slab row through
-    /// `move_surface`, ruling OQ1, so the slab re-show's tick acquires
-    /// from the cell's canvas.
-    MoveToSlab,
 }
 
 /// The re-attach driver's order, N3: the surface configures, then the
 /// graph binds it, then the stored slot is recreated. A cell that holds a
-/// slab row, F-253 slice 3b, then rebinds that row and moves the surface
-/// to it, so the slab re-show draws on the row that owns the canvas. The
-/// wasm32 driver in `canvas.rs` runs exactly these steps in this order,
-/// so the order is pinned here and consumed there instead of checked by
-/// reading.
+/// slab row, F-253 slice 3b, then rebinds that row and stops: the surface
+/// moves nowhere in the re-attach, D2's lead ruling after slice 3b review
+/// pass 1, the move being the slab re-show's own step after its
+/// admission. The wasm32 driver in `canvas.rs` runs the plane order's
+/// first three steps and returns at the stored rebind today, F-253 slice
+/// 3b's shape, so the slab row's rebind step is unreachable by that
+/// loop's shape and not by the `held_slab` argument alone, S2's review
+/// note after this slice's review pass 1: slice 4 restructures the loop
+/// to reach the slab steps, and slice 4's rows drive them. The order is
+/// pinned here and consumed there instead of checked by reading.
 pub(crate) fn rebind_steps(held_slab: bool) -> Vec<RebindStep> {
     let mut steps = vec![
         RebindStep::Configure,
@@ -1161,7 +1221,6 @@ pub(crate) fn rebind_steps(held_slab: bool) -> Vec<RebindStep> {
     ];
     if held_slab {
         steps.push(RebindStep::RebindSlabRow);
-        steps.push(RebindStep::MoveToSlab);
     }
     steps
 }
@@ -1309,8 +1368,12 @@ struct Cell {
     /// cell, ruling D5, `None` until an admitted slab request. A plane
     /// request does not clear it, the same lifetime as the graph's
     /// `slot.slab` binding, so a slab, plane, slab sequence charges the
-    /// real peak. It clears only where the graph drops the binding,
-    /// slice 4's recovery rebind.
+    /// real peak. Through recovery the mirror follows the graph on all
+    /// three paths, S5's lead ruling after slice 3b review pass 1:
+    /// `reshow_entries` clears it, the device's bindings having died with
+    /// the device, an admitted re-show sets it beside the admission, a
+    /// refused one clears it with the slab state, and a slab-then-plane
+    /// cell's stays cleared because the recovery re-shows no slab for it.
     slab_stamp: Option<CellSlabStamp>,
     /// The maximum thickness a slab over the cell's current presentation
     /// admits, F-253's ruling S3. 0 on tier C, the requested frame's
@@ -2961,6 +3024,7 @@ impl VolumeWorker {
                 self.slab_held_bytes,
                 own_stamp,
                 self.slab_host_budget,
+                SLAB_SAMPLE_HOST_BYTES,
             )
         };
         let admission = match admission {
@@ -3266,6 +3330,14 @@ impl VolumeWorker {
             let Some(cell) = self.cells.get_mut(index).and_then(Option::as_mut) else {
                 continue;
             };
+            // S5's lead ruling after slice 3b review pass 1: the device's
+            // slab bindings died with it, so the mirror clears here, the
+            // one place the recovery names the cells, and the re-show
+            // itself decides what the rebuilt graph holds beside the
+            // retained image: an admitted re-show sets it, a refused one
+            // leaves it cleared, and a slab-then-plane cell re-shows no
+            // slab, so it stays cleared.
+            cell.slab_stamp = None;
             let Some(request) = cell.request else {
                 continue;
             };
@@ -3420,7 +3492,14 @@ impl VolumeWorker {
     /// S2 ruling, and the reported maximum follows the rebuilt device's
     /// ceilings, ruling S3. The clone term is 0: the recovery dropped
     /// every graph slab binding before the re-show, slice 2b's D3 ruling,
-    /// and the slab row's rebind recreates the slot empty.
+    /// and the slab row's rebind recreates the slot empty, S1's row's
+    /// pin. The byte rule charges what the rebuilt device allocates, D1's
+    /// lead ruling after slice 3b review pass 1: the per-sample term is
+    /// [`SLAB_RESHOW_SAMPLE_BYTES`], the retained [`SlabImage`] never
+    /// charged twice, because `held` holds every surviving held slab's
+    /// stamp plus retained image, the re-showing cell's own image
+    /// included, pass 3's S1 ruling, and the re-show reuses that image
+    /// rather than allocating a second one.
     ///
     /// # Errors
     ///
@@ -3474,9 +3553,13 @@ impl VolumeWorker {
                 self.slab_held_bytes,
                 // The recovery dropped every graph slab binding, slice 2b's
                 // D3 ruling, so the clone term `commit_slab` would take is
-                // nothing.
+                // nothing, S1's row's pin.
                 0,
                 self.slab_host_budget,
+                // D1's lead ruling after slice 3b review pass 1: the
+                // re-show reuses the retained image, so its request
+                // charges the clone and the stamp, never a second image.
+                SLAB_RESHOW_SAMPLE_BYTES,
             )
         };
         let admission = match admission {
@@ -3501,6 +3584,19 @@ impl VolumeWorker {
             cell.slab_max_mm = admission.max_thickness_mm;
             if let Some(facts) = cell.facts.as_mut() {
                 facts.max_thickness_mm = admission.max_thickness_mm;
+            }
+            // S5's lead ruling after slice 3b review pass 1: the mirror
+            // follows the graph on the admitted path too. The entries
+            // cleared it, the device's bindings having died with the
+            // device, and the admitted re-show re-stages the retained
+            // grid beside the admission, so the mirror takes the retained
+            // grid's own dimensions back.
+            if let Some(held) = cell.slab.as_ref() {
+                cell.slab_stamp = Some(CellSlabStamp {
+                    width: held.image.width,
+                    height: held.image.height,
+                    sample_count: held.image.sample_count,
+                });
             }
         }
         Ok(())
@@ -3554,7 +3650,11 @@ impl VolumeWorker {
     /// the plane's mode, index and two oblique angles. F-253 slice 3b's
     /// payload rule: the thickness is what the graph's `held_slab` names
     /// after the tick, never the request, and 0.0 on a plane draw, which
-    /// names no slab. A present whose plane the worker cannot name, the
+    /// names no slab. The held thickness is the staged span, the sample
+    /// count's span, `(count - 1)` times the step, N3's review note after
+    /// slice 3b review pass 1, not the requested thickness, so slice 5's
+    /// page never compares it with the control's value. A present whose
+    /// plane the worker cannot name, the
     /// window tick's present before any plane drew, names none: the mode
     /// reads [`NO_PLANE_MODE`], which no plane request carries, and the
     /// page's transcription forwards no plane fields for it.
@@ -3753,13 +3853,17 @@ struct SlabAdmission {
 /// height is 0 or above `max_tex_3d` admits nothing. Otherwise the count
 /// is the least of `max_tex_3d` and the largest count whose
 /// `held + request` fits the budget, the request being the plane's pixels
-/// times the count times the per-sample host term plus the value rows the
-/// upload stages, one padded row set per slice, plus the mask the upload
-/// stages once, plus the requesting cell's own clone, the stamp
+/// times the count times the caller's per-sample host term plus the value
+/// rows the upload stages, one padded row set per slice, plus the mask the
+/// upload stages once, plus the requesting cell's own clone, the stamp
 /// [`commit_slab`] clones, rulings S1, D5 and S2. The worker's retained
 /// image is not part of the clone: `held` covers every held slab, the
 /// requesting cell's included, and the new image replaces the old one
-/// rather than living beside a copy.
+/// rather than living beside a copy. The per-sample term is the caller's,
+/// D1's lead ruling after slice 3b review pass 1: a first draw charges
+/// [`SLAB_SAMPLE_HOST_BYTES`], the image sample included, and a recovery
+/// re-show charges [`SLAB_RESHOW_SAMPLE_BYTES`], the retained image
+/// already in `held`.
 /// `held` is every held cell's [`slab_held_cell_bytes`], and the room is
 /// what stays of the budget beside `held` and `own_stamp`.
 fn slab_ceiling(
@@ -3769,6 +3873,7 @@ fn slab_ceiling(
     held: u64,
     own_stamp: u64,
     budget: u64,
+    request_sample_bytes: u64,
 ) -> u32 {
     if width == 0 || height == 0 || width > max_tex_3d || height > max_tex_3d {
         return 0;
@@ -3778,7 +3883,7 @@ fn slab_ceiling(
     let rows = u64::from(height).saturating_mul(row_bytes);
     // One padded value row set per slice, and the mask layer once.
     let per_count = pixels
-        .saturating_mul(SLAB_SAMPLE_HOST_BYTES)
+        .saturating_mul(request_sample_bytes)
         .saturating_add(rows);
     let mask_bytes = rows;
     let room = budget
@@ -3855,7 +3960,11 @@ fn resolve_slab(
 /// `max_tex_3d`, a named plane's steps are at most `named_slab_reach`,
 /// and the count is at most the extent and byte ceiling's own, which is
 /// where the `held + request <= budget` rule lives once, ruling S1. The
-/// reported maximum is computed for the requested frame on every refusal
+/// request's per-sample term is the caller's, D1's lead ruling after
+/// slice 3b review pass 1: a first draw charges
+/// [`SLAB_SAMPLE_HOST_BYTES`], a recovery re-show charges
+/// [`SLAB_RESHOW_SAMPLE_BYTES`], the retained image never charged twice.
+/// The reported maximum is computed for the requested frame on every refusal
 /// whose frame and step resolved, so the reply carries it beside the
 /// drawn record, ruling S3 and AC21. A thickness of 0 or negative zero
 /// refuses here by name, AC14 as ruled after slice 3a review pass 1, D1:
@@ -3876,6 +3985,7 @@ fn admit_slab(
     held: u64,
     own_stamp: u64,
     budget: u64,
+    request_sample_bytes: u64,
 ) -> Result<SlabAdmission, SlabRefusal> {
     let refused = |refusal: VolumeRefusal, max_thickness_mm: Option<f64>| SlabRefusal {
         refusal,
@@ -3913,6 +4023,7 @@ fn admit_slab(
         held,
         own_stamp,
         budget,
+        request_sample_bytes,
     );
     let steps_pre = ceiling.saturating_sub(1) / 2;
     let reach = match request {
@@ -4002,6 +4113,7 @@ fn slab_max_for_plane(
         held,
         own_stamp,
         budget,
+        SLAB_SAMPLE_HOST_BYTES,
     );
     if ceiling == 0 {
         return 0.0;
@@ -5257,6 +5369,30 @@ pub(crate) fn publication_rebuild_extent(
     Some(extent)
 }
 
+/// The graph's own held identity after one tick, D1's pass 10 ruling
+/// with F-253 slice 3b's thickness added: the plane the row holds, or,
+/// on the row a slab's surface is moved to, the slab's stamp and the
+/// drawn thickness, read from the graph's `held_slab` after the tick,
+/// never from the request. The plane row never names a slab, so its
+/// thickness is `None` and the payload writes 0.0. Host-compiled and
+/// host-callable, S4's lead ruling after slice 3b review pass 1: the row
+/// drives the choice against a real staged slab, and the wasm32 glue only
+/// calls it with the tick's own graph and id, so the request the cell
+/// holds has no path into this function at all.
+fn held_frame(graph: &RenderGraph, id: ViewportId) -> GpuFrame {
+    if let Some(stamp) = graph.held_plane(id) {
+        return GpuFrame {
+            stamp: Some(stamp),
+            slab_thickness: None,
+        };
+    }
+    let slab = graph.held_slab(id);
+    GpuFrame {
+        stamp: slab.map(ocelli_render::graph::SlabTag::plane),
+        slab_thickness: slab.map(ocelli_render::graph::SlabTag::thickness_mm),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The wasm32-only canvas edge: the OffscreenCanvas binds, the GPU plane
 // draw through the canvas table's graph, and the recovery driver. Everything
@@ -5293,26 +5429,6 @@ mod glue {
 
     fn refusal_string(error: VolumeRefusal) -> String {
         error.name().to_owned()
-    }
-
-    /// The graph's own held identity after one tick, D1's pass 10 ruling
-    /// with F-253 slice 3b's thickness added: the plane the row holds, or,
-    /// on the row a slab's surface is moved to, the slab's stamp and the
-    /// drawn thickness, read from the graph's `held_slab` after the tick,
-    /// never from the request. The plane row never names a slab, so its
-    /// thickness is `None` and the payload writes 0.0.
-    fn held_frame(graph: &super::RenderGraph, id: super::ViewportId) -> super::GpuFrame {
-        if let Some(stamp) = graph.held_plane(id) {
-            return super::GpuFrame {
-                stamp: Some(stamp),
-                slab_thickness: None,
-            };
-        }
-        let slab = graph.held_slab(id);
-        super::GpuFrame {
-            stamp: slab.map(ocelli_render::graph::SlabTag::plane),
-            slab_thickness: slab.map(ocelli_render::graph::SlabTag::thickness_mm),
-        }
     }
 
     /// One recovery step's plane re-show, the Reshow step's own path and
@@ -5576,7 +5692,7 @@ mod glue {
                         // presented copy, D1's lead ruling after slice D
                         // review pass 10, with F-253's thickness read from
                         // `held_slab` after the tick.
-                        held_frame(graph, id)
+                        super::held_frame(graph, id)
                     } else {
                         super::GpuFrame {
                             stamp: None,
@@ -5661,11 +5777,14 @@ mod glue {
                             // ruling. A refusal clears the cell's slab
                             // state, pushes the refusal named, and falls
                             // back to the entry's plane, the plane path the
-                            // Reshow step runs. An admitted re-show's GPU
-                            // draw, the slab row's rebind and surface move
-                            // beside it, is slice 4's seam: the driver shows
-                            // the retained slab there and the tick's record
-                            // names the drawn thickness.
+                            // Reshow step runs, the surface never having
+                            // left the plane row, D2's lead ruling after
+                            // slice 3b review pass 1. An admitted re-show's
+                            // GPU draw is slice 4's seam: the surface moves
+                            // to the slab row only after the admission
+                            // succeeded, `slab_reshow_steps`'s plan, the
+                            // driver shows the retained slab there, and the
+                            // tick's record names the drawn thickness.
                             let Some(slab) = entry.slab else {
                                 return Err("a slab re-show entry names no slab request".to_owned());
                             };
@@ -5863,7 +5982,7 @@ mod glue {
                 // The slab row's thickness rides the same record, F-253
                 // slice 3b's rule, so the payload names the slab the graph
                 // staged.
-                let held = held_frame(graph, id);
+                let held = super::held_frame(graph, id);
                 if let Some(stamp) = held.stamp {
                     super::record_graph_drawn(draw, stamp, held.slab_thickness);
                 }
@@ -5905,7 +6024,7 @@ mod glue {
                 // the graph's held identity, never the cell's last
                 // presented copy, D1's pass 10 ruling, with F-253's
                 // thickness read from `held_slab` after the tick.
-                held_frame(graph, id)
+                super::held_frame(graph, id)
             } else {
                 super::GpuFrame {
                     stamp: None,
@@ -5970,7 +6089,7 @@ mod glue {
                 // stamp, D1's pass 10 ruling: a reshow draws and reports
                 // the same plane, with F-253's thickness read from
                 // `held_slab` after the tick.
-                held_frame(graph, id)
+                super::held_frame(graph, id)
             } else {
                 super::GpuFrame {
                     stamp: None,
@@ -10572,15 +10691,17 @@ mod tests {
     }
 
     #[test]
-    fn the_rebind_steps_gains_the_slab_rows_rebind_and_the_surface_move() {
-        // AC18's re-attach half, F-253 slice 3b: a cell that holds a slab
-        // row re-attaches in the plane order and then rebinds the slab row
+    fn the_rebind_steps_rebind_the_slab_row_and_move_no_surface() {
+        // AC18's re-attach half, F-253 slice 3b, D2's lead ruling after
+        // this slice's review pass 1: a cell that holds a slab row
+        // re-attaches in the plane order and then rebinds the slab row
         // with the graph's `rebind`, which recreates the row's GPU slot
-        // and clears its `held_slab` with it, slice 2b's D3 ruling, and
-        // moves the cell's one surface to that row through `move_surface`,
-        // ruling OQ1. The plan's order is the recovery sentence's own: the
-        // surface re-attaches, the slab row rebinds, the surface moves to
-        // it, and then the slab re-show draws.
+        // and clears its `held_slab` with it, slice 2b's D3 ruling. The
+        // surface moves nowhere in the re-attach: the cell's one surface
+        // moves to the slab row only once the re-show's admission
+        // succeeds, so a refused re-show leaves the surface on the plane
+        // row the fallback's plane draws on, the move being the slab
+        // re-show's own step, `slab_reshow_steps`'s plan.
         assert_eq!(
             rebind_steps(true),
             vec![
@@ -10588,9 +10709,86 @@ mod tests {
                 RebindStep::Bind,
                 RebindStep::RebindStored,
                 RebindStep::RebindSlabRow,
-                RebindStep::MoveToSlab,
             ],
-            "the plane row re-attaches, the slab row rebinds, then the surface moves"
+            "the plane row re-attaches, the slab row rebinds, and no \
+             surface moves ahead of the re-show's admission"
+        );
+    }
+
+    #[test]
+    fn the_slab_reshow_moves_the_surface_only_after_its_admission() {
+        // D2's lead ruling after slice 3b review pass 1, the slab
+        // re-show's own plan: an admitted re-show admits, then moves the
+        // cell's one surface to the slab row through `move_surface`,
+        // ruling OQ1, then shows the retained slab on the row that owns
+        // the canvas, slice 4's wiring. A refused re-show's list is the
+        // admission alone, so the surface never leaves the plane row and
+        // the fallback plane draws on the surfaced row, the plan's
+        // ownership rule "a refusal after the surface move and before a
+        // successful upload moves the surface back" never reaching a move
+        // at all.
+        assert_eq!(
+            slab_reshow_steps(true),
+            vec![
+                SlabReshowStep::Admit,
+                SlabReshowStep::MoveToSlab,
+                SlabReshowStep::ShowSlab,
+            ],
+            "the surface moves after the admission answers, and the \
+             retained slab draws on the row the surface moved to"
+        );
+        assert_eq!(
+            slab_reshow_steps(false),
+            vec![SlabReshowStep::Admit],
+            "a refused re-show moves no surface, so the fallback plane \
+             draws on the plane row the surface never left"
+        );
+        // The driven half: the refused re-show leaves the fallback's plane
+        // standing on the plane row. The fixture is the 4 by 3, step 1.0
+        // volume with 9 slices, PS3.3 C.7.6.2.1-1, the slab at axial index
+        // 4. The rebuilt device's 3D texture limit shrank below the
+        // plane's 4 columns, so the admission refuses slab-extent before
+        // anything is allocated.
+        reset();
+        let handle = slab_residency(122, 9, 1.0);
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 1);
+        held_plane_state(handle, 1, 4.0);
+        with_worker(|worker| worker.set_slab_max_tex_3d(2));
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let entry = require(entries.first().copied(), "the slab cell's entry");
+        let slab = require(entry.slab, "the entry's slab request");
+        assert!(
+            with_worker(|worker| worker.reshow_slab(&entry, slab).is_err()).unwrap_or(true),
+            "the rebuilt device refuses the slab"
+        );
+        let (request_stands, plane_stands, slab_gone) = with_worker(|worker| {
+            let cell = worker.cells.first().and_then(Option::as_ref);
+            (
+                cell.map(|cell| {
+                    matches!(cell.request, Some(PlaneRequest::Named(PlaneName::Axial, 4)))
+                }),
+                cell.map(|cell| cell.held.is_some()),
+                cell.map(|cell| cell.slab.is_none()),
+            )
+        })
+        .unwrap_or((None, None, None));
+        assert_eq!(
+            request_stands,
+            Some(true),
+            "the entry's plane request stands, the plane the fallback \
+             draws on the surfaced row"
+        );
+        assert_eq!(
+            plane_stands,
+            Some(true),
+            "the held plane stands for the fallback's draw"
+        );
+        assert_eq!(
+            slab_gone,
+            Some(true),
+            "the refused re-show leaves the cell a plane cell"
         );
     }
 
@@ -11861,6 +12059,159 @@ mod tests {
         );
     }
 
+    /// S4's lead ruling after slice 3b review pass 1: the choice
+    /// `held_frame` makes, the thickness from `held_slab` after the tick,
+    /// is host-callable, and this row drives it against a real staged
+    /// slab. The graph stages a 5-sample slab at the 1.0 mm step, so the
+    /// tag's thickness is the staged span, (5 - 1) * 1.0 = 4.0 mm, N3's
+    /// span rule, PS3.3 C.7.6.2.1-1, while the request that asked for
+    /// 5.0 mm names the thickness the controls asked for, the value a
+    /// request-shaped read would produce. The row that also holds a
+    /// plane, the state ruling D5 leaves behind a slab cell's plane draw,
+    /// answers the plane first with no thickness, and a row that holds
+    /// neither answers empty.
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn the_held_frame_reads_the_held_slab_after_the_tick() {
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let Ok(mut graph) = RenderGraph::new(&mut context, 2, wgpu::TextureFormat::Rgba32Float)
+        else {
+            return;
+        };
+        let voi = VoiParams {
+            center: 0.0,
+            width: 1.0,
+            slope: 1.0,
+            intercept: 0.0,
+            ymin: 0.0,
+            ymax: 255.0,
+            fn_kind: 0,
+            invert: 0,
+        };
+        let slab_row = {
+            let view = placeholder_target(context.device(), graph.color_format());
+            match graph.register_stored(
+                &context,
+                &adapter,
+                view,
+                1,
+                1,
+                Pass::Slab(ocelli_render::SlabPass {
+                    blend: BlendMode::Average,
+                    voi,
+                }),
+                StoredRoute::PreApplied,
+            ) {
+                Ok(id) => id,
+                Err(_) => unreachable!("the slab row fits"),
+            }
+        };
+        let empty_row = {
+            let view = placeholder_target(context.device(), graph.color_format());
+            match graph.register_stored(
+                &context,
+                &adapter,
+                view,
+                1,
+                1,
+                Pass::Slab(ocelli_render::SlabPass {
+                    blend: BlendMode::Average,
+                    voi,
+                }),
+                StoredRoute::PreApplied,
+            ) {
+                Ok(id) => id,
+                Err(_) => unreachable!("the second slab row fits"),
+            }
+        };
+        // One 1 by 1 slab of 5 samples at the 1.0 mm step, so the staged
+        // span is (5 - 1) * 1.0 = 4.0 mm.
+        let image = SlabImage {
+            width: 1,
+            height: 1,
+            step_mm: 1.0,
+            index_step: [0.0, 0.0, 1.0],
+            sample_count: 5,
+            samples: vec![PlaneSample::Present(100.0); 5],
+        };
+        let slab_stamp = PlaneStamp::new(1, 4.0, 0.0, 0.0);
+        assert!(
+            graph
+                .show_slab(
+                    &context,
+                    &adapter,
+                    slab_row,
+                    &image,
+                    BlendMode::Average,
+                    Some(slab_stamp)
+                )
+                .is_ok(),
+            "the slab stages"
+        );
+        // The slab-only row: the tag's stamp and the staged span, never
+        // the request's 5.0 mm.
+        let frame = held_frame(&graph, slab_row);
+        assert_eq!(
+            frame.stamp,
+            Some(slab_stamp),
+            "the held frame names the staged slab's stamp"
+        );
+        assert_eq!(
+            frame.slab_thickness.map(f32::to_bits),
+            Some(4.0_f32.to_bits()),
+            "the thickness is the staged span, 4.0 mm, never the \
+             request's 5.0 mm"
+        );
+        // The state ruling D5 leaves behind a slab cell's plane draw: the
+        // row now holds the plane beside the slab binding, and the plane
+        // answers first with no thickness, the payload's plane draw
+        // reading 0.0 even on the cell that holds a slab.
+        let plane_image = OrthoImage {
+            width: 1,
+            height: 1,
+            column_mm: 1.0,
+            row_mm: 1.0,
+            samples: vec![PlaneSample::Present(100.0)],
+        };
+        let plane_stamp = PlaneStamp::new(1, 1.0, 0.0, 0.0);
+        assert!(
+            graph
+                .show_ortho(
+                    &context,
+                    &adapter,
+                    slab_row,
+                    &plane_image,
+                    Background::Refuse,
+                    Some(plane_stamp)
+                )
+                .is_ok(),
+            "the plane uploads beside the slab binding"
+        );
+        let frame = held_frame(&graph, slab_row);
+        assert_eq!(
+            frame.stamp,
+            Some(plane_stamp),
+            "the held plane answers first, D5's state"
+        );
+        assert_eq!(
+            frame.slab_thickness, None,
+            "a plane draw's held frame names no slab, whatever the row \
+             still holds"
+        );
+        // A row that holds neither answers empty.
+        assert_eq!(
+            held_frame(&graph, empty_row),
+            GpuFrame {
+                stamp: None,
+                slab_thickness: None
+            },
+            "a row with no held identity answers empty"
+        );
+    }
+
     /// S1's lead ruling after slice D review pass 8 and pass 10's own,
     /// hand-read: every drawn frame lands a presented event, so a draw path
     /// that forgets its record is reported, not silent. The caller passes
@@ -12027,7 +12378,7 @@ mod tests {
     /// rows 0.8 mm, PS3.3 Table C.7-10, IPP of slice k `(0, 0, k * step_mm)`
     /// so the step along the axial normal is `step_mm`, PS3.3
     /// C.7.6.2.1-1, rows 3 by columns 4, the stored value of voxel
-    /// `(i, j, k)` `100k + 10j + i`.
+    /// `(i, j, k)` `k + 10j + i`, the rule `slab_pixels` computes.
     fn stage_slab_series(series: u32, slices: u32, step_mm: f64) {
         for k in 0..slices {
             stage_slice(
@@ -12102,6 +12453,10 @@ mod tests {
                 held,
                 own_stamp,
                 budget,
+                // The rows drive a first draw's admission, the image
+                // sample included, D1's lead ruling after slice 3b review
+                // pass 1.
+                SLAB_SAMPLE_HOST_BYTES,
             )
         })
         .unwrap_or_else(|| unreachable!("the worker thread local is always present"))
@@ -13508,6 +13863,258 @@ mod tests {
         assert_eq!(calls, 1, "the refused re-show computed no grid");
     }
 
+    /// D1's lead ruling after slice 3b review pass 1: the re-show charges
+    /// what the rebuilt device actually allocates, the stamp and the
+    /// staging, never a second image, because the retained [`SlabImage`]
+    /// is what the re-show reuses and `held` already counts it, pass 3's
+    /// S1 ruling. The fixture is the 4 by 3, step 1.0 volume with 9
+    /// slices, PS3.3 C.7.6.2.1-1. One count costs 12 samples times the
+    /// 24-byte per-sample host term plus one padded row set,
+    /// 4 * 3 * 24 + 768 = 1,056 bytes, and the mask row set is 3 * 256 =
+    /// 768 once, so a 4 by 3 by 7 slab's request is 7 * 1,056 + 768 =
+    /// 8,160 bytes, and the budget is exactly that. The slab admits. The
+    /// rebuilt device is identical, so the ceilings are, but the graph's
+    /// stamp died with the old device: the retained image alone is the
+    /// re-show's held term, 4 * 3 * 7 * 8 = 672 bytes. The re-show's
+    /// request drops the image sample its per-sample term, 12 * 16 per
+    /// count, so count 7 costs 7 * (12 * 16 + 768) + 768 = 7,488 bytes
+    /// and 672 + 7,488 = 8,160 fits exactly. With the second image
+    /// charged the request is 8,160 bytes again, 672 + 8,160 is 144 bytes
+    /// over, and the re-show refuses slab-budget: the identical rebuilt
+    /// device refusing the slab it drew before the loss, AC18's wrong
+    /// outcome.
+    #[test]
+    fn a_slab_reshow_at_the_exact_budget_readmits_the_retained_image() {
+        reset();
+        let handle = slab_residency(120, 9, 1.0);
+        let row_set = slab_row_bytes(4) * u64::from(3_u32);
+        let per_count = u64::from(4_u32) * u64::from(3_u32) * SLAB_SAMPLE_HOST_BYTES + row_set;
+        with_worker(|worker| worker.set_slab_host_budget(7 * per_count + row_set));
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 1);
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            1,
+            "the slab admits at the exact budget"
+        );
+        held_plane_state(handle, 1, 4.0);
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let entry = require(entries.first().copied(), "the slab cell's entry");
+        let slab = require(entry.slab, "the entry's slab request");
+        // The rebuilt device is identical, so the ceilings are, and the
+        // graph's stamp died with the old device: the retained image alone
+        // survives in `held`, the retained grid's own bytes.
+        with_worker(|worker| {
+            worker.slab_held_bytes = slab_image_bytes(4, 3, 7);
+        });
+        assert!(
+            with_worker(|worker| worker.reshow_slab(&entry, slab).is_ok()).unwrap_or(false),
+            "the identical rebuilt device readmits the slab it drew, the \
+             re-show charging no second image"
+        );
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            1,
+            "the re-show recomputed no grid, the retained image being its \
+             source"
+        );
+    }
+
+    /// S1's lead ruling after slice 3b review pass 1: the re-show's clone
+    /// term is 0, the recovery having dropped every graph slab binding
+    /// before it, slice 2b's D3 ruling. The fixture and the byte rule are
+    /// the exact-budget row's, PS3.3 C.7.6.2.1-1, with the budget one byte
+    /// above the re-show's own peak: the retained image in `held`,
+    /// 4 * 3 * 7 * 8 = 672 bytes, plus count 7's re-show request at the
+    /// image-free per-sample term, 7 * (12 * 16 + 768) + 768 = 7,488
+    /// bytes, plus the stamp the mutation would clone, 672 bytes, is
+    /// 8,832, so the budget is 8,831. The re-show admits with the clone
+    /// term 0. With the cell's own stamp charged as the clone the room
+    /// buys 6 counts and the re-show refuses slab-budget, so the row goes
+    /// red under a non-zero clone.
+    #[test]
+    fn the_slab_reshows_clone_term_is_the_nothing_the_recovery_left() {
+        reset();
+        let handle = slab_residency(121, 9, 1.0);
+        let row_set = slab_row_bytes(4) * u64::from(3_u32);
+        let per_count = u64::from(4_u32) * u64::from(3_u32) * SLAB_SAMPLE_HOST_BYTES + row_set;
+        let stamp = u64::from(4_u32) * u64::from(3_u32) * 7 * SLAB_STAMP_SAMPLE_BYTES;
+        with_worker(|worker| {
+            worker.set_slab_host_budget(7 * per_count + row_set + stamp - 1);
+        });
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 1);
+        held_plane_state(handle, 1, 4.0);
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let entry = require(entries.first().copied(), "the slab cell's entry");
+        let slab = require(entry.slab, "the entry's slab request");
+        // The rebuilt device holds the retained image alone, the stamp
+        // having died with the old device.
+        with_worker(|worker| {
+            worker.slab_held_bytes = slab_image_bytes(4, 3, 7);
+        });
+        assert!(
+            with_worker(|worker| worker.reshow_slab(&entry, slab).is_ok()).unwrap_or(false),
+            "the re-show admits with the clone term the recovery left, \
+             nothing"
+        );
+    }
+
+    /// S5's lead ruling after slice 3b review pass 1, the admitted path:
+    /// the mirror follows the graph through recovery, and the admitted
+    /// re-show sets it beside the admission. `reshow_entries` clears the
+    /// mirror, the device's slab bindings having died with the device,
+    /// and the admitted re-show re-stages the retained grid, so the
+    /// mirror takes the retained grid's own dimensions back, 4 by 3 with
+    /// 7 samples for the fixture's 6.0 mm at the 1.0 mm step, PS3.3
+    /// C.7.6.2.1-1. The row goes red with the admitted path's set
+    /// removed, the mirror staying None beside a slab the rebuilt graph
+    /// will hold.
+    #[test]
+    fn an_admitted_slab_reshow_sets_the_stamp_mirror() {
+        reset();
+        let handle = slab_residency(123, 9, 1.0);
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 1);
+        held_plane_state(handle, 1, 4.0);
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let entry = require(entries.first().copied(), "the slab cell's entry");
+        let slab = require(entry.slab, "the entry's slab request");
+        assert_eq!(
+            with_worker(|worker| worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(|cell| cell.slab_stamp.is_none())),
+            Some(Some(true)),
+            "the device's bindings died with it, so the entries clear the \
+             mirror"
+        );
+        assert!(
+            with_worker(|worker| worker.reshow_slab(&entry, slab).is_ok()).unwrap_or(false),
+            "the re-show admits"
+        );
+        let stamp = with_worker(|worker| {
+            worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .and_then(|cell| cell.slab_stamp)
+        });
+        assert_eq!(
+            stamp.flatten().map(|s| (s.width, s.height, s.sample_count)),
+            Some((4, 3, 7)),
+            "the admitted re-show sets the mirror to the retained grid's \
+             own dimensions"
+        );
+    }
+
+    /// S5's lead ruling after slice 3b review pass 1, the refused path:
+    /// the mirror clears with the cell's slab state, so the next slab
+    /// request charges no clone the graph does not hold. The entry is
+    /// hand-built, the driver's own shape, because the refusal's clear is
+    /// the re-show's own update and the row drives it without the
+    /// entries' blanket clear. The rebuilt device's 3D texture limit
+    /// shrank below the plane's 4 columns, so the admission refuses
+    /// slab-extent, and the mirror goes from the drawn stamp to None.
+    #[test]
+    fn a_refused_slab_reshow_clears_the_stamp_mirror() {
+        reset();
+        let handle = slab_residency(124, 9, 1.0);
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 1);
+        held_plane_state(handle, 1, 4.0);
+        with_worker(|worker| worker.set_slab_max_tex_3d(2));
+        let entry = ReshowEntry {
+            viewport: 0,
+            residency: u64::from(handle),
+            request: PlaneRequest::Named(PlaneName::Axial, 4),
+            base: PlaneName::Axial,
+            generation: 1,
+            stamp: PlaneStamp::new(1, 4.0, 0.0, 0.0),
+            slab: Some(SlabRequest {
+                mode: 1,
+                index: 4.0,
+                horizontal: 0.0,
+                vertical: 0.0,
+                thickness_mm: 6.0,
+                blend: 0,
+            }),
+        };
+        let slab = require(entry.slab, "the entry's slab request");
+        assert!(
+            with_worker(|worker| worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(|cell| cell.slab_stamp.is_some()))
+            .unwrap_or(None)
+            .unwrap_or(false),
+            "the drawn slab's mirror stands before the refusal"
+        );
+        assert!(
+            with_worker(|worker| worker.reshow_slab(&entry, slab).is_err()).unwrap_or(true),
+            "the rebuilt device refuses the slab"
+        );
+        assert_eq!(
+            with_worker(|worker| worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(|cell| cell.slab_stamp.is_none())),
+            Some(Some(true)),
+            "the refused re-show clears the mirror with the slab state"
+        );
+    }
+
+    /// S5's lead ruling after slice 3b review pass 1, the slab-then-plane
+    /// cell: the recovery re-shows no slab for it, so the mirror clears
+    /// with the entries, the graph's binding having died with the device
+    /// and nothing re-staging it. The plane path's success arm leaves the
+    /// mirror standing, ruling D5, which is the state the entries clear.
+    /// The row goes red with the entries' clear removed.
+    #[test]
+    fn the_entries_clear_a_slab_then_plane_cells_stamp_mirror() {
+        reset();
+        let handle = slab_residency(125, 9, 1.0);
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 1);
+        held_plane_state(handle, 1, 4.0);
+        // The plane path's success arm on a GPU cell: the held slab's
+        // worker state clears and the staged stamp stays, ruling D5.
+        with_worker(|worker| {
+            let Some(Some(cell)) = worker.cells.get_mut(0) else {
+                unreachable!("the gpu-shaped cell is bound");
+            };
+            cell.slab = None;
+            assert!(
+                cell.slab_stamp.is_some(),
+                "the plane path leaves the mirror standing, ruling D5"
+            );
+        });
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        assert_eq!(entries.len(), 1, "the plane cell still re-shows");
+        assert!(
+            entries
+                .first()
+                .map(|entry| entry.slab.is_none())
+                .unwrap_or(false),
+            "the plane cell's entry names no slab"
+        );
+        assert_eq!(
+            with_worker(|worker| worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(|cell| cell.slab_stamp.is_none())),
+            Some(Some(true)),
+            "the entries clear the mirror the recovery will not re-stage"
+        );
+    }
+
     /// AC20's second half: the slab refusal is the slab cell's own. A cell
     /// at thickness 0 holds no slab, so the probe is F-203's value record.
     /// The held plane is the fixture's axial plane at slice index 1, whose
@@ -13540,14 +14147,60 @@ mod tests {
         );
     }
 
+    /// N4's lead ruling after slice 3b review pass 1: the probe answers
+    /// F-203's value record for a cell that held a slab and then a plane,
+    /// the sequence the AC means, driven at the state the plane path's
+    /// success arm leaves behind on a GPU cell, the clone-term row's own
+    /// pattern. The staged stamp's mirror stays, ruling D5, and the probe
+    /// keys on the held slab state, not the mirror, so the record is the
+    /// plane's own value and not a slab-probe refusal.
+    #[test]
+    fn the_probe_after_slab_then_plane_is_f_203s() {
+        reset();
+        let handle = slab_residency(126, 9, 1.0);
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 1);
+        // The plane path's success arm on a GPU cell, the plane the
+        // controls re-ask at thickness 0: the held slab's worker state
+        // clears and the staged stamp stays, ruling D5.
+        with_worker(|worker| {
+            let Some(Some(cell)) = worker.cells.get_mut(0) else {
+                unreachable!("the gpu-shaped cell is bound");
+            };
+            cell.slab = None;
+            assert!(
+                cell.slab_stamp.is_some(),
+                "the plane path leaves the mirror standing, ruling D5"
+            );
+        });
+        held_plane_state(handle, 1, 4.0);
+        let record = volume_probe(handle, 0, 0, 0);
+        assert_eq!(record.len(), 36, "the probe's fixed value record");
+        // The held plane is the fixture's axial plane at slice index 4,
+        // whose pixel `(0, 0)` is voxel `(i = 0, j = 0, k = 4)`, stored
+        // value `k + 10j + i` = 4 by the fixture's own rule, and the
+        // fixture's rescale is the identity, so the modality value is
+        // 4.0, PS3.3 C.7.6.2.1-1 and C.11.1.
+        assert_eq!(
+            record
+                .get(8..12)
+                .map(|slot| f32::from_le_bytes(slot.try_into().unwrap_or([0_u8; 4])).to_bits())
+                .unwrap_or(0),
+            4.0_f32.to_bits(),
+            "the probe answers the plane's own value after the slab, then \
+             plane sequence"
+        );
+    }
+
     /// F-253's payload rule: the presented event's bytes 28..32 carry the
     /// drawn slab's thickness as an f32, read from the graph's held_slab
     /// after the tick, never from the request. The cell here holds a
     /// request for 3.0 mm while the tick's record names the slab the
     /// graph actually staged, 5.0 mm, so a payload written from the
-    /// request reads 3.0 and this row is red. A plane draw's payload
-    /// thickness is 0.0 even on the cell that holds the slab request,
-    /// because the tick drew the plane row.
+    /// request reads 3.0 and this row is red. The row's second half is
+    /// the tier C present, a `DrawnFrame::Slot` carrying the plane stamp
+    /// the slot presented and no slab, and its payload thickness is 0.0
+    /// even on the cell that holds the slab request, because the frame
+    /// names no slab.
     #[test]
     fn the_presented_thickness_is_the_held_slabs_after_the_tick() {
         reset();

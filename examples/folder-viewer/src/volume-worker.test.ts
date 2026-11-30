@@ -600,9 +600,12 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     // The payload `push_presented` writes, D2's lead ruling after slice D
     // review pass 7: the residency id at 0..8, the mode at 8..12, the
     // still index as an f64 at 12..20 and the two oblique angles as f32s
-    // at 20..24 and 24..28, all little endian. The stamp is the angle
-    // row's own commit, the oblique plane at index 16 turned 30 degrees
-    // against horizontal and 15 against vertical.
+    // at 20..24 and 24..28, all little endian. F-253 slice 3b adds the
+    // drawn slab's thickness as an f32 at 28..32, the staged span, never
+    // the requested thickness, and 0.0 when the draw names no slab. The
+    // stamp is the angle row's own commit, the oblique plane at index 16
+    // turned 30 degrees against horizontal and 15 against vertical, and
+    // the slab it staged spans 4.0 mm.
     const payload = new Uint8Array(32);
     const view = new DataView(payload.buffer);
     view.setBigUint64(0, BigInt(RESIDENCY), true);
@@ -610,6 +613,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     view.setFloat64(12, 16, true);
     view.setFloat32(20, -30, true);
     view.setFloat32(24, 15, true);
+    view.setFloat32(28, 4, true);
     fixture.nextRing(ringBytes([{ kind: 6, viewport: 2, payload }]));
     const realm = await bindCell(fixture);
     send(realm, { kind: "status", id: 31 });
@@ -622,6 +626,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(list[0]).toMatchObject({
       kind: "presented", viewport: 2, residency: RESIDENCY,
       mode: 4, index: 16, horizontal: -30, vertical: 15,
+      slabThickness: 4,
     });
   });
 
@@ -629,7 +634,9 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     const fixture = makeGlue();
     // The no-plane mode `push_presented` writes when the worker cannot
     // name the plane it presented, the window tick's present before any
-    // plane drew. No plane request carries it, the modes are 0 to 4.
+    // plane drew. No plane request carries it, the modes are 0 to 4. The
+    // thickness still forwards, the payload's zero writing 0.0, a draw
+    // that names no slab.
     const payload = new Uint8Array(32);
     const view = new DataView(payload.buffer);
     view.setBigUint64(0, BigInt(RESIDENCY), true);
@@ -643,7 +650,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     );
     const list = events.events as Array<Record<string, unknown>>;
     expect(list).toHaveLength(1);
-    expect(list[0]).toMatchObject({ kind: "presented", viewport: 2, residency: RESIDENCY });
+    expect(list[0]).toMatchObject({ kind: "presented", viewport: 2, residency: RESIDENCY, slabThickness: 0 });
     expect(list[0]).not.toHaveProperty("mode");
     expect(list[0]).not.toHaveProperty("index");
     expect(list[0]).not.toHaveProperty("horizontal");

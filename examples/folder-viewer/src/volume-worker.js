@@ -519,8 +519,11 @@ const NO_PLANE_MODE = 0xffffffff;
  * the vocabulary below answers. A presented event carries the drawn
  * plane's page fields, D2's lead ruling after slice D review pass 7: the
  * mode at 8..12, the still index as an f64 at 12..20 and the two oblique
- * angles as f32s at 20..24 and 24..28, all little endian, the fields
- * `push_presented` writes. A presented event whose mode reads
+ * angles as f32s at 20..24 and 24..28, all little endian, and the drawn
+ * slab's thickness as an f32 at 28..32, F-253 slice 3b's payload rule,
+ * the staged span and never the requested thickness, 0.0 when the draw
+ * names no slab, the fields `push_presented` writes. A presented event
+ * whose mode reads
  * NO_PLANE_MODE names no plane, the window tick's present before any
  * plane drew, and forwards no plane fields. The caller reuses the returned
  * list to name its own refusals, so one message drains once.
@@ -547,6 +550,10 @@ function drainRing() {
         event.name = REFUSAL_NAMES.get(code) ?? "unknown-refusal";
       }
       if (kind === KIND_PRESENTED) {
+        // The drawn slab's thickness as an f32 at 28..32, the staged
+        // span, F-253 slice 3b's payload rule, forwarded on every
+        // presented event, 0.0 when the draw names no slab.
+        event.slabThickness = header.getFloat32(payload + 28, true);
         const mode = header.getUint32(payload + 8, true);
         if (mode !== NO_PLANE_MODE) {
           event.mode = mode;

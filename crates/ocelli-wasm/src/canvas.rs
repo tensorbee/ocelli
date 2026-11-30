@@ -408,8 +408,14 @@ pub(crate) fn volume_rebind_surface(
         let mut surface = Some(surface);
         // F-253 slice 3b: the re-attach runs the plane row's order alone
         // until slice 4 registers the cell's slab row in this table, which
-        // is when the held-slab steps, the slab row's rebind and the
-        // surface move, join the list.
+        // is when the held-slab step, the slab row's rebind, joins the
+        // list. The loop returns at the stored rebind today, so that step
+        // is unreachable by this loop's shape and not by the `false`
+        // argument alone, S2's review note after slice 3b review pass 1:
+        // slice 4 restructures this loop, whose rows drive the slab
+        // steps. The surface moves nowhere here, D2's lead ruling after
+        // slice 3b review pass 1: it moves to the slab row only once the
+        // slab re-show's admission succeeds, `slab_reshow_steps`'s plan.
         for step in crate::volume::rebind_steps(false) {
             match step {
                 crate::volume::RebindStep::Configure => {
@@ -440,13 +446,13 @@ pub(crate) fn volume_rebind_surface(
                 crate::volume::RebindStep::RebindStored => {
                     return crate::volume::rebind_volume_row(graph, context, adapter, id);
                 }
-                // F-253 slice 4's wiring: the slab row's rebind and the
-                // surface move read this table's slab row. The re-attach
-                // runs the plane order alone until that row exists, so the
-                // step is not reached, and slice 4 replaces this refusal
-                // with the row's own work.
-                crate::volume::RebindStep::RebindSlabRow
-                | crate::volume::RebindStep::MoveToSlab => {
+                // F-253 slice 4's wiring: the slab row's rebind reads this
+                // table's slab row. The re-attach runs the plane order
+                // alone until that row exists, so the step is not reached,
+                // and slice 4 replaces this refusal with the row's own
+                // work. No surface move exists in this list, D2's lead
+                // ruling after slice 3b review pass 1.
+                crate::volume::RebindStep::RebindSlabRow => {
                     return Err("the cell's slab row is not registered yet".to_owned());
                 }
             }
