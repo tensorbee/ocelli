@@ -93,13 +93,16 @@
  * F-253 slice 3a adds `slab`, Q1's ruling: the same mode, index and angle
  * fields as a plane, plus `thicknessMm` in millimetres and `blend`, wire
  * code 0 composite, 1 MIP, 2 MinIP, 3 average, the shader's own codes. A
- * thickness of exactly 0 never reaches the slab path: the message draws
- * F-203's plane and answers the unchanged facts reply. The thickness's
- * finiteness is the admission's own refusal, `slab-thickness`, so the
- * field asks only for a number and the reply names the slab rule and not
- * the generic invalid value. A refusal reply carries its code and name,
- * the requested frame's maximum from the facts record, and the cell's
- * drawn slab record when one is held.
+ * thickness of 0 or negative zero refuses `slab-thickness`, AC14 as ruled
+ * after slice 3a review pass 1, D1: the message never draws the plane,
+ * because Q1's thickness-0 rule is the page's own, which sends `plane` at
+ * 0 and never `slab`. The thickness's finiteness is the admission's own
+ * refusal, `slab-thickness`, so the field asks only for a number and the
+ * reply names the slab rule and not the generic invalid value. A refusal
+ * reply carries its code and name, the requested frame's maximum from the
+ * facts record, and the cell's drawn slab record under `drawn` when one
+ * is held, ruling S5, so the drawn record's own maximum never overwrites
+ * the requested one.
  *
  * Volume worker to page, always plain data, never an ArrayBuffer and never
  * a transfer list:
@@ -1013,7 +1016,8 @@ function runPlane(request) {
 /** Draw one thick slab and answer the flattened slab facts, F-253 slice
  * 3a. A refusal names its code, carries the requested frame's maximum from
  * the facts record when the frame resolved, and carries the cell's drawn
- * slab record beside it when one is held. */
+ * slab record under `drawn` when one is held, ruling S5: the merge never
+ * overwrites the requested maximum with the drawn record's. */
 function runSlab(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
@@ -1025,9 +1029,10 @@ function runSlab(request) {
   );
   if (!drawn) {
     // The requested frame's maximum rides the refusal when the frame
-    // resolved, ruling S3: the facts record's trailing field, which the
-    // admission updated for the requested frame. A held slab's own record
-    // rides beside it, AC21's shape.
+    // resolved, ruling D2: read from the facts record the refusal answers
+    // with, which the admission updated for the requested frame, never
+    // from the last draw's value. A held slab's own record rides beside
+    // it under `drawn`, ruling S5, AC21's shape.
     const context = {
       residencyId: residency,
       viewport: request.viewport,
@@ -1047,26 +1052,12 @@ function runSlab(request) {
     try {
       const held = requireExport("volume_slab_facts")(request.viewport);
       if (held.byteLength === 96) {
-        Object.assign(context, parseSlabFactsRecord(held));
+        context.drawn = parseSlabFactsRecord(held);
       }
     } catch {
       // No drawn record rides a refusal the worker cannot read one for.
     }
     replyRefusal(request.id, refusalOfLastCode(), context);
-    return;
-  }
-  // Q1: a thickness of exactly 0 never reaches the slab path, so the
-  // message drew F-203's plane and answers the plane path's own unchanged
-  // facts reply. No slab record exists to parse.
-  if (request.thicknessMm === 0) {
-    const record = requireExport("volume_facts")(request.viewport);
-    post({
-      kind: "facts", id: request.id, ok: true,
-      viewport: request.viewport,
-      residencyId: Number(new DataView(record.buffer, record.byteOffset, 8).getBigUint64(0, true)),
-      generation: cellGeneration(request.viewport),
-      ...parseFactsRecord(record),
-    });
     return;
   }
   const record = requireExport("volume_slab_facts")(request.viewport);

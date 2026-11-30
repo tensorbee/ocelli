@@ -1419,6 +1419,15 @@ enum SlabSampleStamp {
     Absent,
 }
 
+/// The host bytes one `SlabSampleStamp` entry costs, the per-sample
+/// term of the graph's held slab stamps and of `commit_slab`'s clone.
+/// The volume worker's byte rule reads this size, never a stand-in for
+/// the private enum, F-253 slice 3a's ruling S1. The compile-time assert
+/// pins the value to the type, so a change to the enum breaks here before
+/// it can drift into the byte rule.
+pub const SLAB_STAMP_SAMPLE_BYTES: u64 = 8;
+const _: () = assert!(std::mem::size_of::<SlabSampleStamp>() == 8);
+
 /// One ready brick already uploaded for a volume ray.
 pub struct VolumeBrick<'a> {
     /// The key `upload_brick` stored.

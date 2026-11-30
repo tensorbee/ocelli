@@ -722,13 +722,18 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     const fixture = makeGlue({
       volume_slab: () => 0,
       // The admission updated the facts record's trailing maximum for the
-      // requested frame before refusing, ruling S3, so the stub record
+      // requested frame before refusing, ruling D2, so the stub record
       // carries it.
       volume_facts: () => factsRecord(2, 3.2),
       // No held slab on this cell, so the drawn record is empty and the
       // refusal carries the requested frame's maximum from the facts
-      // record alone, AC21's shape.
-      volume_slab_facts: () => new Uint8Array(0),
+      // record alone, AC21's shape. The stub logs the call, so the row
+      // asserts the worker's own read of the held record, which the
+      // worker does ask for on this path.
+      volume_slab_facts: (viewport: number) => {
+        fixture.calls.push(`volume_slab_facts:${viewport}`);
+        return new Uint8Array(0);
+      },
     });
     fixture.setRefusal(65);
     const realm = await bindCell(fixture);
@@ -742,28 +747,108 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       residencyId: RESIDENCY, viewport: 2, generation: 1,
       maxThicknessMm: 3.2,
     });
-    expect(fixture.calls).not.toContain("volume_slab_facts:2");
+    expect(fixture.calls).toContain("volume_slab_facts:2");
   });
 
-  it("answers a thickness-0 slab message with the plane path's own facts reply", async () => {
-    // Q1: the thickness of exactly 0 never reaches the slab path. The
-    // message draws F-203's plane, and the reply is the unchanged facts
-    // kind, never a slab record parse of an empty record.
+  it("refuses a thickness-0 slab message by name, AC14's worker row", async () => {
+    // D1's ruling: a slab message at thickness 0, or negative zero,
+    // refuses slab-thickness and never draws the plane. Q1's
+    // thickness-0 rule is the page's own, which sends plane at 0 and
+    // never slab. The stub answers the refusal the worker recorded.
     const fixture = makeGlue({
+      volume_slab: (
+        handle: number, viewport: number, mode: number,
+        index: number, horizontal: number, vertical: number,
+        thicknessMm: number, blend: number,
+      ) => {
+        fixture.calls.push(
+          `volume_slab:${handle}:${viewport}:${mode}:${index}:${horizontal}:${vertical}:${thicknessMm}:${blend}`,
+        );
+        return 0;
+      },
       volume_facts: () => factsRecord(2, 0),
+      volume_slab_facts: () => new Uint8Array(0),
     });
+    fixture.setRefusal(59);
     const realm = await bindCell(fixture);
     send(realm, {
       kind: "slab", id: 26, generation: 1, series: SERIES, viewport: 2,
       mode: 1, index: 0, horizontal: 0, vertical: 0, thicknessMm: 0, blend: 0,
     });
-    const reply = await waitReply(26, "facts");
+    const refused = await waitReply(26, "status");
+    expect(refused).toMatchObject({
+      ok: false, code: 59, name: "slab-thickness",
+      residencyId: RESIDENCY, viewport: 2, generation: 1,
+    });
+    send(realm, {
+      kind: "slab", id: 27, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0, thicknessMm: -0, blend: 0,
+    });
+    const negativeZero = await waitReply(27, "status");
+    expect(negativeZero).toMatchObject({
+      ok: false, code: 59, name: "slab-thickness",
+    });
+    // Both sends reached the export: the worker never routes a 0 or -0
+    // thickness to the plane path. The template spells -0 as 0, the
+    // number the export receives.
+    expect(fixture.calls).toContain(`volume_slab:${RESIDENCY}:2:1:0:0:0:0:0`);
+  });
+
+  it("answers a drawn thickness-0 slab like any slab, no JS special case", async () => {
+    // D1's ruling, the worker's own half: the reply kind follows the
+    // export's outcome, never the thickness. The Rust admission refuses
+    // 0 by name, and when the export answers drawn the worker replies
+    // the slab facts, so a JavaScript thickness-0 branch has nothing to
+    // answer. The stub draws, which the real export never does at 0, to
+    // pin the absence of the special case.
+    const fixture = makeGlue({
+      volume_slab: (
+        handle: number, viewport: number, mode: number,
+        index: number, horizontal: number, vertical: number,
+        thicknessMm: number, blend: number,
+      ) => {
+        fixture.calls.push(
+          `volume_slab:${handle}:${viewport}:${mode}:${index}:${horizontal}:${vertical}:${thicknessMm}:${blend}`,
+        );
+        return 1;
+      },
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 29, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0, thicknessMm: 0, blend: 0,
+    });
+    const reply = await waitReply(29, "slabFacts");
     expect(reply).toMatchObject({
       ok: true, residencyId: RESIDENCY, viewport: 2, generation: 1,
-      width: 4, height: 3, maxThicknessMm: 0,
     });
-    expect(fixture.calls).toContain(`volume_slab:${RESIDENCY}:2:1:0:0:0:0:0`);
-    expect(fixture.calls).not.toContain("volume_slab_facts:2");
+  });
+
+  it("keeps the requested maximum beside the drawn record on a refusal, ruling S5", async () => {
+    const fixture = makeGlue({
+      volume_slab: () => 0,
+      // The requested frame's maximum, which the admission updated before
+      // refusing, ruling D2.
+      volume_facts: () => factsRecord(2, 6.4),
+      // A held slab whose own record names a different maximum, 3.2.
+      volume_slab_facts: () => slabFactsRecord(2),
+    });
+    fixture.setRefusal(62);
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 28, generation: 1, series: SERIES, viewport: 2,
+      mode: 2, index: 2, horizontal: 0, vertical: 0, thicknessMm: 6.4, blend: 0,
+    });
+    const refused = await waitReply(28, "status");
+    expect(refused).toMatchObject({
+      ok: false, code: 62, name: "slab-budget",
+      residencyId: RESIDENCY, viewport: 2, generation: 1,
+      maxThicknessMm: 6.4,
+    });
+    expect(refused.drawn).toMatchObject({
+      width: 4, height: 3, maxThicknessMm: 3.2,
+      sampleCount: 5, blend: 2, stepMm: 1.6, thicknessMm: 4.8, index: 2,
+    });
   });
 
   it("refuses a slab message's unknown own key the F-230 way", async () => {
