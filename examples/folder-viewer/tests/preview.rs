@@ -5409,32 +5409,89 @@ fn cursor_route_carries_the_moved_shown() -> Result<(), String> {
 }
 
 #[test]
-fn cursor_route_round_trips_the_point() -> Result<(), String> {
-    // AC6. Page x 0.65 on S has no short decimal world form: the index is
-    // 0.65 - 0.5 = 0.15000000000000002, whose world x is
-    // 0.15000000000000002 * 2.0 = 0.30000000000000004 by C.7.6.2.1.1. The
-    // reply writes it with Rust's `{}`, the shortest text that parses back
-    // to the same value, which JSON.parse and String both round-trip, so
-    // the point the page reads back is the value Rust computed. The row
-    // reads the three numbers back, re-sends them on a point line written
-    // the way String(number) writes, and the route answers the same
-    // projection: 6 - 0.30000000000000004 = 5.699999999999999 mm, refused
-    // at the threshold, the same answer the source line drew.
+fn cursor_route_carries_the_moved_shown_when_drawn() -> Result<(), String> {
+    // The target lists T1 and the 12 mm plane and shows the second. The
+    // nearest slice is the first: PS3.3 C.7.6.2.1.1 puts the AC1 source
+    // page (2.5, 1.5) at the world point (4, 0.5, 4), which lies 2 mm from
+    // T1's plane at x 6 and 12 mm from the plane at x 16, so the shown
+    // moves from 1 to 0. 2 mm is below the 5 mm display threshold
+    // (ReferenceCursors.js:275), so the cursor is drawn at AC1's page point
+    // (0.75, 8.5). The drawn answer still carries the new shown, so the
+    // page scrolls the target under the cursor in the primary case, where
+    // the nearest slice is drawable.
     let body = format!(
-        "source 0 2.25.44000 {CURSOR_SOURCE} 0.65 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 1 2.25.44000 {CURSOR_TARGET} 2.25.44000 {CURSOR_TARGET_TWELVE_MM}"
     );
     let want = concat!(
-        r#"{"point":[0.30000000000000004,0.5,4],"targets":"#,
-        r#"[{"cell":1,"shown":0,"refused":"threshold"}]}"#
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"x":0.75,"y":8.5}]}"#
     );
-    let round = r#"{"targets":[{"cell":1,"shown":0,"refused":"threshold"}]}"#;
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_carries_the_moved_shown_outside() -> Result<(), String> {
+    // The target lists T3, Rows 8, and the 12 mm plane and shows the
+    // second. The nearest slice is the first, 2 mm from the AC1 point
+    // against 12 mm, so the shown moves from 1 to 0. AC5's projection puts
+    // the cursor at j = 4 / 0.5 = 8 on T1's geometry, page y 8.5, past
+    // T3's 8 rows (PS3.3 C.7.6.2.1.1 and 10.7.1.3), so the answer is
+    // refused `outside`. The refusal still carries the new shown.
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 1 2.25.44000 {CURSOR_TARGET_EIGHT_ROWS} 2.25.44000 {CURSOR_TARGET_TWELVE_MM}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"refused":"outside"}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_round_trips_the_point() -> Result<(), String> {
+    // AC6. Page y 2.0001 on S has no short decimal world form: the index is
+    // 2.0001 - 0.5 = 1.5001000000000002 (the subtraction is exact in f64),
+    // whose world y is 1.5001000000000002 * 0.5 = 0.7500500000000001 by
+    // C.7.6.2.1.1, the halving exact. The reply writes it with Rust's `{}`,
+    // the shortest text that parses back to the same value, which
+    // JSON.parse and String both round-trip, so the point the page reads
+    // back is the value Rust computed. The row reads the three numbers
+    // back, re-sends them on a point line written with this file's own
+    // js_string, the model of String(number), and the route answers the
+    // same projection drawn: the point lies 2 mm from T1's plane, below the
+    // 5 mm threshold (ReferenceCursors.js:275), at the page point
+    // 0.7500500000000001 / 2.0 + 0.5 = 0.875025, y (8 - 4) / 0.5 + 0.5 =
+    // 8.5 (C.7.6.2.1.1), inside 8 by 20. The drawn answer pins the
+    // re-sent value: the last written digit of the y text picks between
+    // three neighbouring f64 values, and each writes a different page x,
+    // 0.8750249999999999, 0.875025 and 0.8750250000000002, so a text that
+    // parses to a different value is red.
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 2.0001\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.7500500000000001,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"x":0.875025,"y":8.5}]}"#
+    );
+    let round = r#"{"targets":[{"cell":1,"shown":0,"x":0.875025,"y":8.5}]}"#;
     for (name, addr) in link_viewers()? {
         let (header, reply) = post_cursor(addr, body.as_bytes())?;
         if !header.starts_with("HTTP/1.1 200 ") || reply != want {
             return Err(format!("{name}: {header} {reply}"));
         }
         let [x, y, z] = point_numbers(&reply)?;
-        let sent = format!("point 2.25.44000 {x} {y} {z}\ntarget 1 0 2.25.44000 {CURSOR_TARGET}");
+        let sent = format!(
+            "point 2.25.44000 {} {} {}\ntarget 1 0 2.25.44000 {CURSOR_TARGET}",
+            js_string(x)?,
+            js_string(y)?,
+            js_string(z)?
+        );
         expect_cursor(addr, name, &sent, round)?;
     }
     Ok(())
@@ -5446,7 +5503,8 @@ fn cursor_route_refuses_a_malformed_body() -> Result<(), String> {
     // is 400 `cursor` and moves nothing. Every number field is parsed as
     // `f64` and must be finite, because Rust's parse accepts NaN and inf,
     // and no number field may be longer than the measured String(number)
-    // bound.
+    // bound. The two target-cap rows' bodies stay far under the body cap,
+    // so the parse is the only guard against them.
     let good = format!(
         "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
     );
@@ -5488,6 +5546,19 @@ fn cursor_route_refuses_a_malformed_body() -> Result<(), String> {
             "a source cell past 8",
             format!(
                 "source 9 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        (
+            "a target cell past 8",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 9 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        (
+            "a target with one image too many",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0{}",
+                " - -".repeat(FRAME_LIST_CAP + 1)
             ),
         ),
         (
@@ -5581,7 +5652,10 @@ fn cursor_route_refuses_a_malformed_body() -> Result<(), String> {
 fn cursor_number_field_measures_javascript_string() -> Result<(), String> {
     // The number fields the page writes are String(number) texts, so the
     // field bound and the body cap are measured over the extremes, never
-    // guessed. The longest fixed-notation form sits at the boundary where
+    // guessed. The measurement runs on js_string below, a Rust model of
+    // ECMA-262 Number::toString(10), not on JavaScript itself, and node
+    // cross-checks the model on the two pinned extreme texts. The longest
+    // fixed-notation form sits at the boundary where
     // the decimal exponent leaves fixed notation: a sign, `0.`, five zeros
     // and seventeen significant digits, `-0.0000010000000000000002`, 25
     // characters. The longest exponential form is the negative extreme,
