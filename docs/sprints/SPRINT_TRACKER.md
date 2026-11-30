@@ -248,6 +248,7 @@ Otherwise record `not measured` rather than inventing a capacity input.
 | F-280 | Viewer window has one owner | S48 | 1w | not measured | 2026-11-23 |
 | F-288 | Measured cornerstone comparison of ECG waveform viewing in the showcase | S49 | 1w | not measured | 2026-11-24 |
 | F-202 | Worker decode and owned frame render in the single showcase viewer | S49 | 6w | not measured | 2026-11-28 |
+| F-284 | Annotation eraser, sculptor and visible undo and redo in the showcase | S49 | 3w | not measured | 2026-11-29 |
 
 ## S46 acceptance status correction, 2026-11-09
 

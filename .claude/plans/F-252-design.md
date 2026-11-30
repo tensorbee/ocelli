@@ -1426,3 +1426,10 @@ Redesign review passes 1 and 2 against the delivered volume worker route. Pass 2
 - **D3.** The exact-length row also feeds a record one byte longer and asserts the refusal, so a `<` floor goes red.
 - **S1.** `cursor_whole_index` calls `plane_index` rather than copying it, the worker shares `parse_request`'s mode table and names the oblique mode by that table, and no new `as` cast is added. **S2.** A row pins a refusal's residency and stamp echo. **S3.** `runCursor` either uses each target's resolved residency or does not resolve it. **S4.** The review's sagittal x 0.25 row (moved, distance -0.25) and the page assertion on the z 9 row are added.
 - **N1.** The distance field's doc is true for threshold and edge answers. **N2.** A Frame of Reference UID over 64 bytes, the PS3.5 Table 6.2-1 limit for UI, is refused by name rather than truncated.
+## Lead rulings after slice B review pass 1, 2026-11-29
+
+- **D1.** `ocelli_viewport::link` re-exports every item Scope item 1 names for it, `DISPLAY_THRESHOLD_MM`, `DEAD_ZONE_MM`, `PAGE_PIXEL_CENTRE`, `page_from_index`, `index_from_page` and `page_inside` beside `PlaneLocation` and `within_display_threshold`, so slice C reaches every rule through the crate the folder viewer already depends on. tests/cursor.rs imports them through `ocelli_viewport::link`. The slice B extract omitted Scope item 1, the coordinator's error.
+- **D2.** The crate fixture's source S is Columns 4, Rows 3, as the plan states, and S0 matches it, so slice C's route fixture and the crate fixture are one source.
+- **S1.** Rows T5 and S1 from the review zero the column spacing, red with `|| column_mm <= 0.0` removed.
+- **S2.** A row from page (4.0, 1.5) asserts the signed distance -1, red with `.abs()` added.
+- **Nitpicks** as the review states, the cornerstone walk agreement pinned by a row rather than only a comment.
