@@ -791,6 +791,10 @@ const SLAB_SAMPLE_HOST_BYTES: u64 = 3 * SLAB_STAMP_SAMPLE_BYTES;
 /// copy of a held slab's grid, one [`PlaneSample`] per sample, ruling S2.
 /// The value is measured from the type in
 /// `the_slab_byte_constants_are_pinned`, never written from memory here.
+#[allow(
+    dead_code,
+    reason = "read by the wasm32 glue's held-slab sum, slice 4's wiring"
+)]
 const SLAB_IMAGE_SAMPLE_BYTES: u64 = 8;
 
 /// The widest texel the stored-value format selection can return. The
@@ -880,6 +884,10 @@ fn slab_stamp_bytes(width: u32, height: u32, sample_count: u32) -> u64 {
 /// The host bytes of one retained [`SlabImage`], the worker's own copy of
 /// a held slab's grid, ruling S2: the stamp's width times height times
 /// count times [`SLAB_IMAGE_SAMPLE_BYTES`].
+#[allow(
+    dead_code,
+    reason = "read by the wasm32 glue's held-slab sum, slice 4's wiring"
+)]
 fn slab_image_bytes(width: u32, height: u32, sample_count: u32) -> u64 {
     u64::from(width)
         .checked_mul(u64::from(height))
@@ -889,15 +897,20 @@ fn slab_image_bytes(width: u32, height: u32, sample_count: u32) -> u64 {
 }
 
 /// The host bytes one held slab keeps alive, the byte rule's per-cell
-/// `held` term, ruling S2: the graph's stamp, [`slab_stamp_bytes`], plus
-/// the [`SlabImage`] the worker's `CellSlab` retains for the same grid,
-/// [`slab_image_bytes`]. Both stay resident from the admitted draw until
-/// the cell's next plane request, and the clone term charges the same sum
-/// for a requesting cell that still holds its own slab, whose old image
-/// is alive while `slab_samples` builds the new one. A cell the plane
-/// path moved back to its plane row retains no image, so its clone term
-/// is [`slab_stamp_bytes`] alone. The wasm32 glue sums this term over the
-/// graph's held slab rows into `slab_held_bytes`, slice 4's wiring.
+/// `held` term, rulings S2 and S1: the graph's stamp,
+/// [`slab_stamp_bytes`], plus the [`SlabImage`] the worker's `CellSlab`
+/// retains for the same grid, [`slab_image_bytes`]. Both stay resident
+/// from the admitted draw until the cell's next plane request. `held`
+/// covers every cell's held slab, the requesting cell included, so a
+/// re-request's peak charges the old image here and nowhere else: the
+/// clone term is the stamp [`commit_slab`] clones alone, because the new
+/// image replaces the old one rather than living beside a copy. The
+/// wasm32 glue sums this term over the graph's held slab rows into
+/// `slab_held_bytes`, slice 4's wiring.
+#[allow(
+    dead_code,
+    reason = "read by the wasm32 glue's held-slab sum, slice 4's wiring"
+)]
 fn slab_held_cell_bytes(width: u32, height: u32, sample_count: u32) -> u64 {
     slab_stamp_bytes(width, height, sample_count).saturating_add(slab_image_bytes(
         width,
@@ -1150,11 +1163,12 @@ struct VolumeWorker {
     /// slice 5, so no page path in this slice acts on a maximum computed
     /// from the placeholder.
     slab_max_tex_3d: u32,
-    /// The host bytes every held slab still keeps, each cell's
-    /// [`slab_held_cell_bytes`], the graph's stamp plus the `SlabImage`
-    /// the worker's `CellSlab` retains, F-253's `held` input, ruling S2.
-    /// A cell the plane path moved back to its plane row retains no
-    /// image, so its term is the stamp alone, and the glue's wiring keeps
+    /// The host bytes every held slab still keeps, every held cell's
+    /// [`slab_held_cell_bytes`], the requesting cell included, each the
+    /// graph's stamp plus the `SlabImage` the worker's `CellSlab`
+    /// retains, F-253's `held` input, rulings S2 and S1. A cell the
+    /// plane path moved back to its plane row retains no image, so its
+    /// term is the stamp alone, and the glue's wiring keeps
     /// that in step with the graph's rows. The wasm32 glue reads each
     /// row's `held_slab` width, height and count, slice 4's wiring, so a
     /// host test sets it directly.
@@ -2372,9 +2386,10 @@ impl VolumeWorker {
         // before the first slab draw and it follows the still index. Tier C
         // reports 0: it can never draw a slab. The clone term is the
         // cell's staged stamp, ruling D5: the graph keeps the slab binding
-        // across the move back to the plane row, and that move drops the
-        // worker's retained image with the held slab, so a slab over this
-        // plane clones the stamp alone, ruling S2.
+        // across the move back to the plane row, so a slab over this
+        // plane clones it. The clone is the stamp `commit_slab` clones
+        // alone, ruling S1: the retained image is `held`'s charge, never
+        // the clone's.
         let is_cpu = self
             .cells
             .get(cell_index)
@@ -2834,21 +2849,17 @@ impl VolumeWorker {
             let request = mapped_request(residency, mode, index, horizontal, vertical)
                 .map_err(|r| (r, id))?;
             // The clone of the requesting cell's own held slab that
-            // `commit_slab` takes, rulings D5 and S2: the graph's stamp,
+            // `commit_slab` takes, rulings D5 and S1: the graph's stamp,
             // which the plane path's move back to the plane row does not
-            // clear, plus the worker's retained image while the cell
-            // still holds its slab, because that old image is alive while
-            // `slab_samples` builds the new one. A cell the plane path
-            // moved back to its plane row retains no image, so its clone
-            // is the stamp alone.
+            // clear. The worker's retained image is not part of the clone:
+            // `held` covers every held slab, the requesting cell's
+            // included, so the old image is charged there and the new
+            // image replaces it rather than living beside a copy. The
+            // term is the stamp alone for a cell that still holds its
+            // slab and for one the plane path moved back to its plane
+            // row alike.
             let own_stamp = match cell.slab_stamp {
-                Some(stamp) => {
-                    if cell.slab.is_some() {
-                        slab_held_cell_bytes(stamp.width, stamp.height, stamp.sample_count)
-                    } else {
-                        slab_stamp_bytes(stamp.width, stamp.height, stamp.sample_count)
-                    }
-                }
+                Some(stamp) => slab_stamp_bytes(stamp.width, stamp.height, stamp.sample_count),
                 None => 0,
             };
             (request, own_stamp)
@@ -3541,8 +3552,11 @@ struct SlabAdmission {
 /// `held + request` fits the budget, the request being the plane's pixels
 /// times the count times the per-sample host term plus the value rows the
 /// upload stages, one padded row set per slice, plus the mask the upload
-/// stages once, plus the requesting cell's own clone, its stamp plus its
-/// retained image while it still holds its slab, rulings S1, D5 and S2.
+/// stages once, plus the requesting cell's own clone, the stamp
+/// [`commit_slab`] clones, rulings S1, D5 and S2. The worker's retained
+/// image is not part of the clone: `held` covers every held slab, the
+/// requesting cell's included, and the new image replaces the old one
+/// rather than living beside a copy.
 /// `held` is every held cell's [`slab_held_cell_bytes`], and the room is
 /// what stays of the budget beside `held` and `own_stamp`.
 fn slab_ceiling(
@@ -3763,8 +3777,8 @@ fn admit_slab(
 /// The clone term is the requesting cell's own, ruling D5: the graph
 /// keeps the slab binding across the move back to the plane row, so a
 /// slab over this plane clones it, the same term the admission takes.
-/// That move drops the worker's retained image with the held slab, so
-/// the term is the stamp alone, ruling S2.
+/// The term is the stamp `commit_slab` clones alone, ruling S1: the
+/// retained image is `held`'s charge, never the clone's.
 fn slab_max_for_plane(
     volume: &Volume,
     base: PlaneName,
@@ -12497,45 +12511,61 @@ mod tests {
     }
 
     #[test]
-    fn the_clone_term_charges_the_retained_image() {
-        // Ruling S2. The clone term charges the `SlabImage` the worker's
-        // `CellSlab` retains as well as the graph's stamp, because the
-        // requesting cell's old image is alive while `slab_samples` builds
-        // the new one. The row drives the real path, no state set by hand:
+    fn the_clone_term_leaves_the_retained_image_to_held() {
+        // Ruling S1, the pass 2 ruling corrected. The clone term is the
+        // stamp `commit_slab` clones and nothing more: `held` covers every
+        // held slab, the requesting cell's included, and charges each one's
+        // stamp and retained `SlabImage`, so the requesting cell's old
+        // image is charged once, in `held`, and the new image replaces the
+        // old one rather than living beside a copy. The row drives the
+        // real path, no state set by hand beyond the glue's `held` sum:
         // the cell holds a count-5 slab and re-requests at another
         // thickness, so the blend-change short-circuit never fires and the
         // admission runs beside the held slab. The fixture is 4 by 3 at
         // step 1.0, PS3.3 C.7.6.2.1-1. One count costs 12 * 24 + 768 =
         // 1,056 bytes and the mask row set is 3 * 256 = 768, so count 7's
         // request is 7 * 1,056 + 768 = 8,160 bytes and count 5's is
-        // 5 * 1,056 + 768 = 6,048. The count-5 clone at the real cost is
+        // 5 * 1,056 + 768 = 6,048. The requesting cell's own held cost is
         // the stamp, 12 * 5 * 8 = 480, plus the retained image, 480 more,
-        // 960 bytes. The budget is count 7's request plus that clone, one
-        // byte short, 8,160 + 960 - 1 = 9,119, so the first slab, with no
-        // clone of its own, admits, and the re-request leaves
-        // 9,119 - 960 = 8,159 bytes of room, which buys
-        // (8,159 - 768) / 1,056 = 6 counts and refuses slab-budget. Under
-        // the old stamp-only accounting the room would be 9,119 - 480 =
-        // 8,639 bytes, which buys (8,639 - 768) / 1,056 = 7 counts, and
-        // the request the old accounting admitted would draw again. The
-        // row goes red when the worker image term is dropped from the
-        // clone.
+        // 960 bytes, and the clone is the stamp alone, 480. The budget is
+        // 9,647 bytes: the first slab's room is 9,647, which buys
+        // (9,647 - 768) / 1,056 = 8 counts and admits. The re-request
+        // leaves 9,647 - 960 - 480 = 8,207 bytes of room, which buys
+        // (8,207 - 768) / 1,056 = 7 counts and admits. Under the
+        // withdrawn accounting, the image added back to the clone, the
+        // room is 9,647 - 960 - 960 = 7,727 bytes, which buys
+        // (7,727 - 768) / 1,056 = 6 counts, and the request that fits
+        // would refuse slab-budget. The row goes red under that mutation.
         reset();
         let handle = slab_residency(100, 9, 1.0);
         with_worker(|worker| worker.set_slab_max_tex_3d(7));
-        with_worker(|worker| worker.set_slab_host_budget(9_119));
+        with_worker(|worker| worker.set_slab_host_budget(9_647));
         assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 4.0, 0), 1);
         assert_eq!(
             with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
             1,
             "the first slab admits with no clone of its own"
         );
-        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 0);
-        assert_eq!(volume_refusal_code(), 62, "slab-budget");
+        with_worker(|worker| {
+            // The per-cell term the wasm32 glue sums over the graph's
+            // held slab rows, slice 4's wiring, over the one cell that
+            // holds a slab, the requesting cell itself. The hand value is
+            // 480 + 480 = 960.
+            let held: u64 = worker
+                .cells
+                .iter()
+                .flatten()
+                .filter_map(|cell| cell.slab_stamp)
+                .map(|stamp| slab_held_cell_bytes(stamp.width, stamp.height, stamp.sample_count))
+                .sum();
+            assert_eq!(held, 960, "the requesting cell's own held cost");
+            worker.slab_held_bytes = held;
+        });
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 1);
         assert_eq!(
             with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
-            1,
-            "the charged re-request computes no grid"
+            2,
+            "the re-request the double count would refuse draws"
         );
     }
 
