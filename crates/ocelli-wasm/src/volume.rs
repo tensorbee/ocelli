@@ -772,8 +772,11 @@ struct CellPlane {
 /// The host bytes one held slab sample costs in the graph's `SlabStamp`:
 /// one `SlabSampleStamp` entry per sample. The entry is ocelli-render's
 /// own private enum of a `u32` payload and a discriminant, so the value is
-/// the size ocelli-render exposes for that type, pinned against it in
-/// `the_slab_byte_constants_are_pinned`, never a stand-in, ruling S1.
+/// the size ocelli-render exposes for that type, never a stand-in,
+/// ruling S1. Ocelli-render's compile-time assert ties its constant to
+/// the type's real size, ruling N1, and the per-sample host term's pin
+/// here ties this constant to `PlaneSample`'s measured size, so a change
+/// to either enum moves a pin instead of drifting.
 const SLAB_STAMP_SAMPLE_BYTES: u64 = ocelli_render::graph::SLAB_STAMP_SAMPLE_BYTES;
 
 /// The host bytes one requested slab sample costs outside the device
@@ -783,6 +786,12 @@ const SLAB_STAMP_SAMPLE_BYTES: u64 = ocelli_render::graph::SLAB_STAMP_SAMPLE_BYT
 /// enum entries of the same 8-byte shape. The upload's own terms are per
 /// row, not per sample, and `slab_row_bytes` states them, ruling S1.
 const SLAB_SAMPLE_HOST_BYTES: u64 = 3 * SLAB_STAMP_SAMPLE_BYTES;
+
+/// The host bytes one retained `SlabImage` sample costs, the worker's own
+/// copy of a held slab's grid, one [`PlaneSample`] per sample, ruling S2.
+/// The value is measured from the type in
+/// `the_slab_byte_constants_are_pinned`, never written from memory here.
+const SLAB_IMAGE_SAMPLE_BYTES: u64 = 8;
 
 /// The widest texel the stored-value format selection can return. The
 /// stored-value texture's format is the first preserving candidate
@@ -812,13 +821,15 @@ fn slab_row_bytes(width: u32) -> u64 {
 /// instances of 340 by 340: a full-thickness slab over it holds
 /// 340 * 340 * 27 = 3,121,200 samples, a request of 128,525,440 bytes as
 /// the upload stages them (the per-sample host runs, the 27 padded value
-/// row sets and the mask) and a stamp of 3,121,200 * 8 = 24,969,600
-/// bytes. Six concurrent full-thickness slabs fit: the sixth's request
-/// fits beside five held stamps, 5 * 24,969,600 + 128,525,440 =
-/// 253,373,440 bytes, inside the budget, and a seventh's request beside
-/// six held stamps, 278,343,040 bytes, exceeds it, so the budget holds
-/// six full slabs of the largest corpus series and no more. Pinned by
-/// that derivation in `the_slab_byte_constants_are_pinned`, ruling S2.
+/// row sets and the mask), and one held slab of 2 * 3,121,200 * 8 =
+/// 49,939,200 bytes at the real cost, the graph's stamp and the worker's
+/// retained `SlabImage` alike, ruling S2. Three concurrent full-thickness
+/// slabs fit: the third's request fits beside two held slabs,
+/// 2 * 49,939,200 + 128,525,440 = 228,403,840 bytes, inside the budget,
+/// and a fourth's request beside three held slabs, 149,817,600 +
+/// 128,525,440 = 278,343,040 bytes, exceeds it, so the budget holds three
+/// full slabs of the largest corpus series and no more. Pinned by that
+/// derivation in `the_slab_byte_constants_are_pinned`, ruling S2.
 const SLAB_HOST_BYTES: u64 = 268_435_456;
 
 /// One cell's held slab, F-253 slice 3a: the admitted request's frame, the
@@ -855,15 +866,44 @@ struct CellSlabStamp {
     sample_count: u32,
 }
 
-/// The host bytes of one staged slab stamp, the clone term ruling D5
-/// charges: the stamp's width times height times count times
-/// [`SLAB_STAMP_SAMPLE_BYTES`].
+/// The host bytes of one staged slab stamp, the graph's half of the clone
+/// term, rulings D5 and S2: the stamp's width times height times count
+/// times [`SLAB_STAMP_SAMPLE_BYTES`].
 fn slab_stamp_bytes(width: u32, height: u32, sample_count: u32) -> u64 {
     u64::from(width)
         .checked_mul(u64::from(height))
         .and_then(|pixels| pixels.checked_mul(u64::from(sample_count)))
         .map(|samples| samples.saturating_mul(SLAB_STAMP_SAMPLE_BYTES))
         .unwrap_or(u64::MAX)
+}
+
+/// The host bytes of one retained [`SlabImage`], the worker's own copy of
+/// a held slab's grid, ruling S2: the stamp's width times height times
+/// count times [`SLAB_IMAGE_SAMPLE_BYTES`].
+fn slab_image_bytes(width: u32, height: u32, sample_count: u32) -> u64 {
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(u64::from(sample_count)))
+        .map(|samples| samples.saturating_mul(SLAB_IMAGE_SAMPLE_BYTES))
+        .unwrap_or(u64::MAX)
+}
+
+/// The host bytes one held slab keeps alive, the byte rule's per-cell
+/// `held` term, ruling S2: the graph's stamp, [`slab_stamp_bytes`], plus
+/// the [`SlabImage`] the worker's `CellSlab` retains for the same grid,
+/// [`slab_image_bytes`]. Both stay resident from the admitted draw until
+/// the cell's next plane request, and the clone term charges the same sum
+/// for a requesting cell that still holds its own slab, whose old image
+/// is alive while `slab_samples` builds the new one. A cell the plane
+/// path moved back to its plane row retains no image, so its clone term
+/// is [`slab_stamp_bytes`] alone. The wasm32 glue sums this term over the
+/// graph's held slab rows into `slab_held_bytes`, slice 4's wiring.
+fn slab_held_cell_bytes(width: u32, height: u32, sample_count: u32) -> u64 {
+    slab_stamp_bytes(width, height, sample_count).saturating_add(slab_image_bytes(
+        width,
+        height,
+        sample_count,
+    ))
 }
 
 /// The tier C draw slot of one cell: the pre-sized raster, the output
@@ -1110,10 +1150,14 @@ struct VolumeWorker {
     /// slice 5, so no page path in this slice acts on a maximum computed
     /// from the placeholder.
     slab_max_tex_3d: u32,
-    /// The host bytes every slab binding in the graph still keeps, every
-    /// cell's, times [`SLAB_STAMP_SAMPLE_BYTES`], F-253's `held` input.
-    /// The wasm32 glue reads it from each row's `held_slab` width, height
-    /// and count, slice 4's wiring, so a host test sets it directly.
+    /// The host bytes every held slab still keeps, each cell's
+    /// [`slab_held_cell_bytes`], the graph's stamp plus the `SlabImage`
+    /// the worker's `CellSlab` retains, F-253's `held` input, ruling S2.
+    /// A cell the plane path moved back to its plane row retains no
+    /// image, so its term is the stamp alone, and the glue's wiring keeps
+    /// that in step with the graph's rows. The wasm32 glue reads each
+    /// row's `held_slab` width, height and count, slice 4's wiring, so a
+    /// host test sets it directly.
     slab_held_bytes: u64,
     /// The slab host budget, [`SLAB_HOST_BYTES`] in production and the
     /// tests' seam value after `set_slab_host_budget`, the residency
@@ -2328,7 +2372,9 @@ impl VolumeWorker {
         // before the first slab draw and it follows the still index. Tier C
         // reports 0: it can never draw a slab. The clone term is the
         // cell's staged stamp, ruling D5: the graph keeps the slab binding
-        // across the move back to the plane row.
+        // across the move back to the plane row, and that move drops the
+        // worker's retained image with the held slab, so a slab over this
+        // plane clones the stamp alone, ruling S2.
         let is_cpu = self
             .cells
             .get(cell_index)
@@ -2787,15 +2833,24 @@ impl VolumeWorker {
                 .ok_or((VolumeRefusal::UnknownResidency, id))?;
             let request = mapped_request(residency, mode, index, horizontal, vertical)
                 .map_err(|r| (r, id))?;
-            // The clone of the requesting cell's held stamp that
-            // `commit_slab` takes, ruling D5: the graph's slab binding
-            // survives a plane request, so the term reads the staged
-            // stamp's dimensions, which the plane path's move back to the
-            // plane row does not clear.
-            let own_stamp = cell
-                .slab_stamp
-                .map(|stamp| slab_stamp_bytes(stamp.width, stamp.height, stamp.sample_count))
-                .unwrap_or(0);
+            // The clone of the requesting cell's own held slab that
+            // `commit_slab` takes, rulings D5 and S2: the graph's stamp,
+            // which the plane path's move back to the plane row does not
+            // clear, plus the worker's retained image while the cell
+            // still holds its slab, because that old image is alive while
+            // `slab_samples` builds the new one. A cell the plane path
+            // moved back to its plane row retains no image, so its clone
+            // is the stamp alone.
+            let own_stamp = match cell.slab_stamp {
+                Some(stamp) => {
+                    if cell.slab.is_some() {
+                        slab_held_cell_bytes(stamp.width, stamp.height, stamp.sample_count)
+                    } else {
+                        slab_stamp_bytes(stamp.width, stamp.height, stamp.sample_count)
+                    }
+                }
+                None => 0,
+            };
             (request, own_stamp)
         };
         let admission = {
@@ -3486,9 +3541,10 @@ struct SlabAdmission {
 /// `held + request` fits the budget, the request being the plane's pixels
 /// times the count times the per-sample host term plus the value rows the
 /// upload stages, one padded row set per slice, plus the mask the upload
-/// stages once, plus the requesting cell's own stamp clone, rulings S1
-/// and D5. The room is what stays of the budget beside `held` and
-/// `own_stamp`.
+/// stages once, plus the requesting cell's own clone, its stamp plus its
+/// retained image while it still holds its slab, rulings S1, D5 and S2.
+/// `held` is every held cell's [`slab_held_cell_bytes`], and the room is
+/// what stays of the budget beside `held` and `own_stamp`.
 fn slab_ceiling(
     width: u32,
     height: u32,
@@ -3707,6 +3763,8 @@ fn admit_slab(
 /// The clone term is the requesting cell's own, ruling D5: the graph
 /// keeps the slab binding across the move back to the plane row, so a
 /// slab over this plane clones it, the same term the admission takes.
+/// That move drops the worker's retained image with the held slab, so
+/// the term is the stamp alone, ruling S2.
 fn slab_max_for_plane(
     volume: &Volume,
     base: PlaneName,
@@ -11649,23 +11707,26 @@ mod tests {
 
     #[test]
     fn the_slab_byte_constants_are_pinned() {
-        // Bs is the stamp bytes per sample, pinned against the stamp type
-        // itself: ocelli-render exposes the size its own SlabSampleStamp
-        // entry measures, the type the graph stores one of per sample and
-        // the type commit_slab clones, so a change to the enum moves this
-        // pin, ruling S1.
-        assert_eq!(
-            SLAB_STAMP_SAMPLE_BYTES,
-            ocelli_render::graph::SLAB_STAMP_SAMPLE_BYTES,
-            "Bs is the graph's own stamp entry size"
-        );
-        // The per-sample host term is the two PlaneSample runs the
-        // resident SlabImage and pre_apply_slab's clone hold plus the
-        // incoming stamp's one entry, three 8-byte enum entries.
+        // Bs is the stamp bytes per sample, ocelli-render's own constant
+        // for its private SlabSampleStamp entry, the type the graph stores
+        // one of per sample and the type commit_slab clones. A
+        // volume-local restatement compared with its source pins nothing,
+        // ruling N1, so ocelli-render's compile-time assert ties its
+        // constant to the type's real size, and the pin here is the
+        // per-sample host term's: three equal 8-byte entries, two measured
+        // from PlaneSample and one the constant, which fails at 16 and at
+        // 4.
         assert_eq!(
             SLAB_SAMPLE_HOST_BYTES,
             2 * u64::try_from(size_of::<PlaneSample>()).unwrap_or(0) + SLAB_STAMP_SAMPLE_BYTES,
             "the host runs are two PlaneSample runs and one stamp entry"
+        );
+        // The retained image sample is PlaneSample's own size, measured,
+        // ruling S2.
+        assert_eq!(
+            SLAB_IMAGE_SAMPLE_BYTES,
+            u64::try_from(size_of::<PlaneSample>()).unwrap_or(0),
+            "the retained image sample is PlaneSample's own size"
         );
         // The value texel is the widest candidate the stored-format
         // selection can return, read from Rgba32Float's own block copy
@@ -11702,12 +11763,15 @@ mod tests {
         // The host budget, derived by its reason, ruling S2: the largest
         // corpus series is 27 instances of 340 by 340, so a
         // full-thickness slab over it holds 340 * 340 * 27 = 3,121,200
-        // samples. One held stamp is the sample count times Bs, the
+        // samples. One held stamp is the sample count times Bs, one
+        // retained image is the count times the PlaneSample size, the
         // staged rows of one slice are the padded 340-texel row times the
         // 340 rows, the value upload is that row set 27 times, and the
         // mask is one row set more.
         let samples = u64::from(340_u32) * u64::from(340_u32) * 27;
         let stamp = samples.saturating_mul(SLAB_STAMP_SAMPLE_BYTES);
+        let image = samples.saturating_mul(SLAB_IMAGE_SAMPLE_BYTES);
+        let held_cell = stamp.saturating_add(image);
         let rows = slab_row_bytes(340).saturating_mul(u64::from(340_u32));
         let request = samples
             .saturating_mul(SLAB_SAMPLE_HOST_BYTES)
@@ -11715,6 +11779,8 @@ mod tests {
             .saturating_add(rows);
         assert_eq!(samples, 3_121_200, "the full-thickness sample count");
         assert_eq!(stamp, 24_969_600, "one held stamp");
+        assert_eq!(image, 24_969_600, "one retained image");
+        assert_eq!(held_cell, 49_939_200, "one held slab at the real cost");
         assert_eq!(
             slab_row_bytes(340),
             5_632,
@@ -11727,17 +11793,18 @@ mod tests {
             u64::from(256_u32) * 1024 * 1024,
             "256 MiB, the round budget the measurement chose"
         );
-        // Six concurrent full-thickness slabs fit: the sixth's request
-        // beside five held stamps is inside the budget, and a seventh's
-        // request beside six held stamps exceeds it, so the budget holds
-        // six full slabs of the largest corpus series and no more.
+        // Three concurrent full-thickness slabs fit, ruling S2: the
+        // third's request beside two held slabs is inside the budget, and
+        // a fourth's request beside three held slabs exceeds it, so the
+        // budget holds three full slabs of the largest corpus series and
+        // no more.
         assert!(
-            5 * stamp + request <= SLAB_HOST_BYTES,
-            "the sixth slab's request fits beside five held stamps"
+            2 * held_cell + request <= SLAB_HOST_BYTES,
+            "the third slab's request fits beside two held slabs"
         );
         assert!(
-            SLAB_HOST_BYTES < 6 * stamp + request,
-            "a seventh's request exceeds the budget beside six held stamps"
+            SLAB_HOST_BYTES < 3 * held_cell + request,
+            "a fourth's request exceeds the budget beside three held slabs"
         );
     }
 
@@ -12426,6 +12493,115 @@ mod tests {
             maximum.to_bits(),
             4.0_f64.to_bits(),
             "the plane draw's maximum charges the clone term"
+        );
+    }
+
+    #[test]
+    fn the_clone_term_charges_the_retained_image() {
+        // Ruling S2. The clone term charges the `SlabImage` the worker's
+        // `CellSlab` retains as well as the graph's stamp, because the
+        // requesting cell's old image is alive while `slab_samples` builds
+        // the new one. The row drives the real path, no state set by hand:
+        // the cell holds a count-5 slab and re-requests at another
+        // thickness, so the blend-change short-circuit never fires and the
+        // admission runs beside the held slab. The fixture is 4 by 3 at
+        // step 1.0, PS3.3 C.7.6.2.1-1. One count costs 12 * 24 + 768 =
+        // 1,056 bytes and the mask row set is 3 * 256 = 768, so count 7's
+        // request is 7 * 1,056 + 768 = 8,160 bytes and count 5's is
+        // 5 * 1,056 + 768 = 6,048. The count-5 clone at the real cost is
+        // the stamp, 12 * 5 * 8 = 480, plus the retained image, 480 more,
+        // 960 bytes. The budget is count 7's request plus that clone, one
+        // byte short, 8,160 + 960 - 1 = 9,119, so the first slab, with no
+        // clone of its own, admits, and the re-request leaves
+        // 9,119 - 960 = 8,159 bytes of room, which buys
+        // (8,159 - 768) / 1,056 = 6 counts and refuses slab-budget. Under
+        // the old stamp-only accounting the room would be 9,119 - 480 =
+        // 8,639 bytes, which buys (8,639 - 768) / 1,056 = 7 counts, and
+        // the request the old accounting admitted would draw again. The
+        // row goes red when the worker image term is dropped from the
+        // clone.
+        reset();
+        let handle = slab_residency(100, 9, 1.0);
+        with_worker(|worker| worker.set_slab_max_tex_3d(7));
+        with_worker(|worker| worker.set_slab_host_budget(9_119));
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 4.0, 0), 1);
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            1,
+            "the first slab admits with no clone of its own"
+        );
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 0);
+        assert_eq!(volume_refusal_code(), 62, "slab-budget");
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            1,
+            "the charged re-request computes no grid"
+        );
+    }
+
+    #[test]
+    fn the_held_term_charges_the_retained_image() {
+        // Ruling S2. `held` charges the `SlabImage` each held `CellSlab`
+        // retains as well as the graph's stamp. Two cells hold count-5
+        // slabs on the 4 by 3, step 1.0 fixture, PS3.3 C.7.6.2.1-1, and a
+        // third cell requests count 7. One count costs 12 * 24 + 768 =
+        // 1,056 bytes and the mask row set is 3 * 256 = 768, so count 7's
+        // request is 7 * 1,056 + 768 = 8,160 bytes. Each held cell keeps
+        // the count-5 stamp, 12 * 5 * 8 = 480 bytes, plus the retained
+        // image, 480 more, 960 bytes, so two held cells keep
+        // 2 * 960 = 1,920 bytes. The budget is two held cells plus count
+        // 7's request, one byte short, 1,920 + 8,160 - 1 = 10,079, so the
+        // third cell's request leaves 10,079 - 1,920 = 8,159 bytes of
+        // room, which buys (8,159 - 768) / 1,056 = 6 counts and refuses
+        // slab-budget. Under the old stamp-only accounting the two cells
+        // would keep 2 * 480 = 960 bytes, the room would be 10,079 - 960
+        // = 9,119 bytes, which buys (9,119 - 768) / 1,056 = 7 counts, and
+        // the request the old accounting admitted would draw again. The
+        // row goes red when the worker image term is dropped from the
+        // held term.
+        reset();
+        let handle = slab_residency(101, 9, 1.0);
+        with_worker(|worker| {
+            assert!(
+                worker.bind_gpu_cell(1, 8.0, 8.0, 1.0).is_ok(),
+                "cell 1 binds"
+            );
+            assert!(
+                worker.bind_gpu_cell(2, 8.0, 8.0, 1.0).is_ok(),
+                "cell 2 binds"
+            );
+        });
+        assert_ne!(volume_construct(101, 1), 0, "cell 1 links");
+        assert_ne!(volume_construct(101, 2), 0, "cell 2 links");
+        with_worker(|worker| worker.set_slab_max_tex_3d(7));
+        with_worker(|worker| worker.set_slab_host_budget(10_079));
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 4.0, 0), 1);
+        assert_eq!(volume_slab(handle, 1, 1, 4.0, 0.0, 0.0, 4.0, 0), 1);
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            2,
+            "both held slabs draw"
+        );
+        with_worker(|worker| {
+            // The per-cell term the wasm32 glue sums over the graph's
+            // held slab rows, slice 4's wiring, over the two cells that
+            // hold slabs. The hand value is 2 * (480 + 480) = 1,920.
+            let held: u64 = worker
+                .cells
+                .iter()
+                .flatten()
+                .filter_map(|cell| cell.slab_stamp)
+                .map(|stamp| slab_held_cell_bytes(stamp.width, stamp.height, stamp.sample_count))
+                .sum();
+            assert_eq!(held, 1_920, "two held cells at the real cost");
+            worker.slab_held_bytes = held;
+        });
+        assert_eq!(volume_slab(handle, 2, 1, 4.0, 0.0, 0.0, 6.0, 0), 0);
+        assert_eq!(volume_refusal_code(), 62, "slab-budget");
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            2,
+            "the refused request computes no grid"
         );
     }
 

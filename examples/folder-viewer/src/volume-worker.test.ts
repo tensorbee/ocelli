@@ -790,8 +790,13 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     });
     // Both sends reached the export: the worker never routes a 0 or -0
     // thickness to the plane path. The template spells -0 as 0, the
-    // number the export receives.
-    expect(fixture.calls).toContain(`volume_slab:${RESIDENCY}:2:1:0:0:0:0:0`);
+    // number the export receives, so the first send alone satisfies a
+    // `toContain` and the row counts both calls.
+    expect(
+      fixture.calls.filter(
+        (call) => call === `volume_slab:${RESIDENCY}:2:1:0:0:0:0:0`,
+      ).length,
+    ).toBe(2);
   });
 
   it("answers a drawn thickness-0 slab like any slab, no JS special case", async () => {

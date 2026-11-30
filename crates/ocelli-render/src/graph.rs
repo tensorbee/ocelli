@@ -1423,10 +1423,11 @@ enum SlabSampleStamp {
 /// term of the graph's held slab stamps and of `commit_slab`'s clone.
 /// The volume worker's byte rule reads this size, never a stand-in for
 /// the private enum, F-253 slice 3a's ruling S1. The compile-time assert
-/// pins the value to the type, so a change to the enum breaks here before
-/// it can drift into the byte rule.
+/// names the constant, so the value is the type's own size and a change
+/// to the enum breaks here against the constant the byte rule reads,
+/// ruling N1. The widening cast is lossless, `usize` to `u64`.
 pub const SLAB_STAMP_SAMPLE_BYTES: u64 = 8;
-const _: () = assert!(std::mem::size_of::<SlabSampleStamp>() == 8);
+const _: () = assert!(std::mem::size_of::<SlabSampleStamp>() as u64 == SLAB_STAMP_SAMPLE_BYTES);
 
 /// One ready brick already uploaded for a volume ray.
 pub struct VolumeBrick<'a> {
