@@ -142,9 +142,9 @@ fn purpose_of(text: &str) -> Option<Purpose> {
 }
 
 /// One listed image: its frame of reference and its plane, either absent.
-struct Listed {
-    uid: Option<FrameOfReferenceUid>,
-    plane: Option<ImagePlane>,
+pub(crate) struct Listed {
+    pub(crate) uid: Option<FrameOfReferenceUid>,
+    pub(crate) plane: Option<ImagePlane>,
 }
 
 struct SourceLine {
@@ -235,7 +235,7 @@ pub(crate) fn link_json(body: &[u8]) -> Result<String, LinkRefused> {
 /// The one Frame of Reference every listed image carries, or none when any
 /// is missing or differs. A missing UID identifies none, PS3.3
 /// C.7.4.1.1.1, so it links nothing, not even to another missing one.
-fn common_frame(images: &[Listed]) -> Option<FrameOfReferenceUid> {
+pub(crate) fn common_frame(images: &[Listed]) -> Option<FrameOfReferenceUid> {
     let mut frame: Option<&FrameOfReferenceUid> = None;
     for image in images {
         match (frame, image.uid.as_ref()) {
@@ -429,7 +429,7 @@ fn target_line(line: &str) -> Option<Target> {
 }
 
 /// A decimal index of at most [`COUNT_FIELD_CHARS`] digits.
-fn small_number(text: &str) -> Option<usize> {
+pub(crate) fn small_number(text: &str) -> Option<usize> {
     if text.is_empty()
         || text.len() > COUNT_FIELD_CHARS
         || !text.bytes().all(|byte| byte.is_ascii_digit())
@@ -439,7 +439,7 @@ fn small_number(text: &str) -> Option<usize> {
     text.parse().ok()
 }
 
-fn listed(uid: &str, plane: &str) -> Option<Listed> {
+pub(crate) fn listed(uid: &str, plane: &str) -> Option<Listed> {
     let uid = match uid {
         "-" => None,
         text if !text.is_empty()

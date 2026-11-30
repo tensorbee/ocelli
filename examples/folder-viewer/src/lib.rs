@@ -12,6 +12,7 @@
 mod colour;
 mod compare;
 mod corners;
+mod cursor;
 mod dicomweb;
 #[cfg(not(target_arch = "wasm32"))]
 mod display;
@@ -43,6 +44,7 @@ pub use corners::{
     age_text, dicom_date_text, dicom_time_text, exposure_mas, fd_text, patient_orientation_letters,
     person_name_text,
 };
+pub use cursor::CURSOR_NUMBER_CHARS;
 pub use link::{LINK_SOURCES, plane_from_token};
 pub use measure::{
     FREEFORM_POINT_CAP, HistogramRefusal, LivewireBody, LivewireFunction, LivewireRefusal,
@@ -64,4 +66,4 @@ pub use display::{DisplayPreview, DisplayRequest, DisplayRequestError, preview_d
 #[cfg(not(target_arch = "wasm32"))]
 pub use held::{Viewer, ViewerConfig};
 #[cfg(not(target_arch = "wasm32"))]
-pub use serve::{handle_connection, handle_connection_with, serve, serve_on};
+pub use serve::{CURSOR_BODY_CAP, handle_connection, handle_connection_with, serve, serve_on};
