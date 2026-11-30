@@ -603,9 +603,12 @@ In scope:
    `threshold` and `outside`.
 
    The body cap, `CURSOR_BODY_CAP`, sits beside `LINK_BODY_CAP`
-   (`serve.rs:4957-4962`) and is derived the same way from the grammar's
-   longest lines, one source or point line and `CELLS` target lines, with
-   its `const` assertions. It is enforced twice, as `/link`'s is: from the
+   (`serve.rs:4957-4962`) and is the longest body the grammar admits, a
+   `point` line and `CELLS` target lines, because a `source` line's own
+   cell is never a target and so a stack-source body carries at most
+   `CELLS - 1` of them. A `const` assertion pins that this form is at least
+   a `source` line and `CELLS - 1` target lines, and a second pins it below
+   `BODY_CAP`. It is enforced twice, as `/link`'s is: from the
    declared length in `read_request_charged`'s per-path arm
    (`serve.rs:3839`) beside the `/link` arm (`serve.rs:3953-3959`), before any body byte is read, and by the parse.
 
@@ -1426,3 +1429,10 @@ Redesign review passes 1 and 2 against the delivered volume worker route. Pass 2
 - **S1.** Rows T5 and S1 from the review zero the column spacing, red with `|| column_mm <= 0.0` removed.
 - **S2.** A row from page (4.0, 1.5) asserts the signed distance -1, red with `.abs()` added.
 - **Nitpicks** as the review states, the cornerstone walk agreement pinned by a row rather than only a comment.
+
+## Lead rulings after slice C review pass 1, 2026-11-30
+
+- **Plan amendment.** Scope item 3's cap sentence is replaced with the review's text, which the implementer's cap already follows.
+- **S1.** Two rows beside `cursor_route_carries_the_moved_shown`: T1 then the 12 mm target showing index 1 expects shown 0 drawn at AC1's page point, and T3 then the 12 mm target showing index 1 expects shown 0 `outside` (AC5's values), each red when the answer echoes the request's `shown`.
+- **S2.** `cursor_route_refuses_a_malformed_body` gains a target cell past 8 and a target line with `FRAME_LIST_CAP + 1` images, each red with its check removed or loosened.
+- **N1.** The round-trip row re-sends with the file's own `js_string`, and uses a source point whose drawn page coordinate depends on the re-sent value's last digit, if one exists. **N2.** The comment on the 25-character bound says it is measured on a Rust model of `String(number)` and cross-checked in node. **N3** stays as written.
