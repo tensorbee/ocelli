@@ -366,7 +366,8 @@ const realSleep = (ms: number) =>
 
 async function boot(fixture: GlueFixture): Promise<WorkerRealm> {
   vi.resetModules();
-  selfPosts.length = 0;
+  const posts: SelfPost[] = [];
+  selfPosts = posts;
   vi.doMock(BULK_URL, async () => await vi.importActual("../../../packages/core/src/bulk.js"));
   vi.doMock(PANIC_URL, async () => await vi.importActual("../../../packages/core/src/panic.js"));
   vi.doMock(LOAD_URL, async () => await vi.importActual("../../../packages/core/src/load.js"));
@@ -378,7 +379,7 @@ async function boot(fixture: GlueFixture): Promise<WorkerRealm> {
   vi.stubGlobal("self", {
     onmessage: null,
     postMessage: (message: unknown, transfer?: Transferable[]) => {
-      selfPosts.push({ message: message as Record<string, unknown>, transfer: transfer ?? [] });
+      posts.push({ message: message as Record<string, unknown>, transfer: transfer ?? [] });
     },
     addEventListener: () => undefined,
     removeEventListener: () => undefined,
@@ -398,7 +399,10 @@ async function boot(fixture: GlueFixture): Promise<WorkerRealm> {
   return realm;
 }
 
-const selfPosts: SelfPost[] = [];
+// Each boot gets its own log, and each realm's postMessage closes over the
+// log of the boot that made it, so a reply a previous test's worker posts
+// late, under load, lands in that test's log and never in the next one's.
+let selfPosts: SelfPost[] = [];
 
 function send(realm: WorkerRealm, data: unknown): void {
   realm.onmessage?.(new MessageEvent("message", { data }));
