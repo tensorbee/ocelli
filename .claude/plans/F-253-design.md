@@ -1084,3 +1084,11 @@ Redesign review passes 1 to 3 against the delivered volume worker route. Pass 3 
 - **S4.** The choice `held_frame` makes, the thickness from `held_slab` after the tick, is a host-callable function with a row, red when it reads the request. The wasm32 glue only calls it.
 - **S5.** The worker's `slab_stamp` mirror follows the graph on all three recovery paths: set on an admitted re-show, cleared on a refused one and on a slab-then-plane cell. A row covers each, red with its update removed, and the comment claiming the mirror stays in step is true.
 - **Nitpicks.** The `stage_slab_series` doc says `k + 10j + i`. The payload row's comment names the tier C `Slot` frame it uses. The payload doc says the thickness is the staged span, (count - 1) times the step, not the requested value. A host row probes a cell after slab, then plane, and gets F-203's probe.
+
+## Lead rulings after slice 3b review pass 2, 2026-11-30
+
+- **D1.** A re-show admits with the re-show's term and reports the control's maximum with the first-draw term, because the next request allocates a new image. A row pins the reported maximum after a re-show equal to the one before the loss on an identical device, red with the re-show term in the maximum.
+- **S1.** The D1 row's comment states the bytes over as the assertion computes them.
+- **S2.** A cell's held cost is its stamp, read from the `slab_stamp` mirror, plus its image, read from `cell.slab`. `slab_held_cell_bytes`' doc says so, and the D1 and S1 rows use that rule.
+- **S3.** The host row pins the step lists, and its comment says the driven half cannot see a surface. Slice 4's `gate gpu` rows read the plane drawn on the surfaced row after a refused re-show, a fourth named row beside pass 2's three. `slab_reshow_steps` takes the admission's answer and starts at what follows it.
+- **Nitpicks.** The S4 row stays ignored and runs under `gate gpu`, whose comment counts the ignored rows it runs. Slice 4 sets the stamp mirror only once the re-show's show succeeds. `reshow_slab`'s doc says `held` covers the surviving cells and the re-showing cell's retained image.
