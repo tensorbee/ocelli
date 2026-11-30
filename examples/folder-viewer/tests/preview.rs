@@ -397,7 +397,7 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
     for used in [
         "const pictureW = Math.max(1, imageWidth * scale * aspectX);",
         "const pictureH = Math.max(1, imageHeight * scale * aspectY);",
-        "node.dataset.aspect = String(aspect.y / aspect.x);",
+        "node.dataset.aspect = grey.sourceWidth ? \"1\" : String(aspect.y / aspect.x);",
     ] {
         if !page.contains(used) {
             return Err(format!(
@@ -447,7 +447,7 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
         "const SCALE_SIZES = [16000, 8000, 4000, 2000, 1000, 500, 250, 100, 50, 25, 10, 5, 2];",
         "SCALE_SIZES.find((mm) => mm < viewMm * 0.6 && mm > viewMm * 0.2)",
         "if (facts.calibrationSource === \"detector\") label += \" at the detector\";",
-        "const perMm = show ? vp.scale * vp.aspectX / column : 0;",
+        "const perMm = show ? vp.cssScaleX / column : 0;",
     ] {
         if !page.contains(used) {
             return Err(format!("the scale bar lacks {used}"));

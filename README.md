@@ -172,7 +172,29 @@ also offers a DICOMweb source, described under Start the local series viewer
 below. The viewer draws the file's DICOM overlay planes and display shutter
 with one toolbar toggle, described on the More page, on the local route and
 on the remote display alike, and a remote frame names a refused mask or an
-absent shutter value on screen. The Use book the viewer
+absent shutter value on screen. Each viewport draws with its own
+interpolation mode, chosen per cell in the selector under the image:
+Nearest is the default and shows stored texels, Linear blends the display
+chain's own values at the drawn size, Reset keeps the mode, and the window
+and zoom links never copy the choice. A waveform or a video frame refuses
+by name, and a Linear target that would exceed the device pixel cap refuses
+with its named sentence before any geometry changes, at the choice, the zoom
+gesture, a linked zoom, one to one, a window drag or window choice and a
+device pixel ratio change alike, each keeping the committed mode and the
+last usable frame: the ratio change keeps the kept frame laid out at the
+zoom its label names, a refused window keeps the drawn window the corner
+names, and the sentence leaves the status line when the refusal no longer
+holds. The canvas lays out at the drawn target's exact device-size extent
+so the browser adds no second filter, except while a ratio refusal holds,
+when the kept frame keeps the extent it was drawn at and each target pixel
+shows as a square of device pixels whose side is the new ratio over the
+ratio the kept frame was drawn at, until the refusal clears.
+While Linear is
+selected the magnify lens refuses with its own sentence, because its
+sampling is nearest only, and shows again on the return to Nearest. The
+selector hides in an MPR mode, because the volume worker draws the plane,
+and Stack shows it again with the cell's committed mode. The Use
+book the viewer
 serves at `/use` and the More page at `/more`
 carry the user-facing detail.
 
@@ -508,7 +530,9 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    grid held before the entry does not follow the cell in: the held toggles
    clear with their named sentence, "The slice intersection and the overlay
    grid are not available in an MPR mode, because the volume worker draws
-   the cell's plane." Stack returns the cell to its
+   the cell's plane." The interpolation selector hides in an MPR mode,
+   because the volume worker draws the plane, and Stack shows it again with
+   the cell's committed mode. Stack returns the cell to its
    acquired-frame view, where those tools work again. A series a DICOMweb
    frame owns refuses MPR with "MPR is not available for a DICOMweb series
    yet.", because the remote route is not available yet. The mouse profile picks

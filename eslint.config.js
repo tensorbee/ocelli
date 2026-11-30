@@ -721,7 +721,15 @@ const config = tseslint.config(
         clearTimeout: "readonly",
         seriesOf: "readonly",
         cacheKey: "readonly",
+        // F-246's pass 9 row reads the page's byte budget beside the
+        // zoom-in change it counts, and the cache itself is named above.
+        CACHE_BYTE_BUDGET: "readonly",
         PLAIN_VIEW: "readonly",
+        // F-246's interpolation.mjs builds the corner line the draw reports
+        // from the page's autoWords, and its refusal rows read the page's
+        // mask flag around the toggle press.
+        autoWords: "readonly",
+        showPresentationMask: "readonly",
         // F-205's preferences.mjs spies on the page's storage accessor,
         // reads the whole origin's stores and counts the page's greys.
         Storage: "readonly",
@@ -738,7 +746,16 @@ const config = tseslint.config(
         // F-283's view-tools.mjs drives the layout entry point and the lens
         // factor helper directly and reads the page's draft state. It names
         // getComputedStyle in its own global comment, as its neighbours do.
+        // F-246's interpolation.mjs drives the page's own zoomAt for the
+        // size-cap refusal row, whose zooms are synchronous page state
+        // changes, and names getComputedStyle in its own global comment.
+        // The pass 2 rows drive the choice entry point and the zoom link's
+        // copy the same way, and view-tools's race row starts the Nearest
+        // trial inside the task it reads.
         layoutViewport: "readonly",
+        zoomAt: "readonly",
+        copyZoom: "readonly",
+        chooseInterpolation: "readonly",
         lensFactor: "readonly",
         draft: "readonly",
         // F-226's forget.mjs bounds its node-side census fetches with

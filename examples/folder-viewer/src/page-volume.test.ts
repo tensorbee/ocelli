@@ -351,6 +351,30 @@ describe("F203 slice D page halves", () => {
     expect(vp.dom.scale.hidden).toBe(true);
   });
 
+  it("hides the interpolation control on an MPR cell, whose plane the worker draws", () => {
+    // F-246's control acts on the stack route's draw. On an F-203 MPR cell
+    // the volume worker draws the plane, so the control hides even though
+    // the cell still holds a stack image.
+    const p = page(
+      ["updateInterpControl", "mprCell"],
+      {
+        remoteOwns: () => false,
+        remoteOwner: null,
+        currentImage: () => ({ info: {} }),
+      },
+    );
+    const control = () => ({
+      interp: { hidden: false },
+      interpSelect: { value: "0" },
+    });
+    const mpr = { mprMode: "axial", interpolation: 0, dom: control() };
+    p.call("updateInterpControl", mpr);
+    expect(mpr.dom.interp.hidden).toBe(true);
+    const stack = { mprMode: null, interpolation: 0, dom: control() };
+    p.call("updateInterpControl", stack);
+    expect(stack.dom.interp.hidden).toBe(false);
+  });
+
   it("paints an MPR cell's corners from the window the plane was drawn under", () => {
     // D4 and D9: the per-frame corner lines hide, and the bottom right
     // corner names the applied window the facts reply adopted.
@@ -358,6 +382,9 @@ describe("F203 slice D page halves", () => {
       ["paintOverlays", "assignText", "mprCell"],
       {
         remoteOwns: () => false,
+        // F-246's interpolation control, merged in from the sprint: its own
+        // MPR behaviour has the row below.
+        updateInterpControl: () => undefined,
         showCorners: true,
         displayedImage: () => null,
         paintScale: () => undefined,
