@@ -29,6 +29,10 @@
 //     +y from y 0 and the rows run -z from z 31. PixelSpacing `1\1`, IPP
 //     of slice k `(8k, 0, 31)`, Instance Number k+1, so the stack order
 //     and the spatial order agree and the planes sit at patient x = 8k.
+//   series 3, two more axial slices at z 0 and 1 in the same Frame of
+//     Reference, so an MPR cell holding it has a still axis of extent 2
+//     and a source point at patient z 3 lies past its edge, the AC14 edge
+//     row's drive.
 //
 // Every expected value below is computed by hand from these attributes,
 // never from the page or the route: the source line's page point (x, y)
@@ -36,10 +40,23 @@
 // the first pixel centre sits at index 0, PS3.3 C.7.6.2.1-1. The patient
 // point over the source's slice 0 is (x - 0.5, y - 0.5, 0). The nearest
 // sagittal slice is the k whose 8k is nearest that patient x, ties to the
-// lower index, and the distance is at most 4 mm, inside the 5 mm display
-// threshold. The located column on the target is the patient y and the
-// located row satisfies z = 31 - row, so the row is 31 and the reply's
-// page point, index + 0.5, is (y, 31.5).
+// higher index as the plan's nearest-slice rule does, and the distance is
+// at most 4 mm, inside the 5 mm display threshold. The located column on
+// the target is the patient y and the located row satisfies
+// z = 31 - row, so the row is 31 and the reply's page point,
+// index + 0.5, is (y, 31.5).
+//
+// The MPR rows read the volume the preset builds from series 1: 32
+// columns over x, 32 rows over y, 4 slices over z, 1 mm steps, PS3.3
+// C.7.6.2.1-1. The named planes open at the centre of their own axis,
+// floor(32 / 2) = 16 over x and y and floor(4 / 2) = 2 over z, D8's
+// ruling. The worker's plane grids put the first pixel's corner at the
+// plane origin, PS3.3 C.7.6.2.1.1's plane equation, so an MPR source
+// pixel (c, r) on the axial plane at index 2 names the patient point
+// (c, r, 2). The sagittal and coronal planes run their columns over +y
+// and +x and their rows over -z from z 3, the letters A, P, H, F and
+// R, L, H, F the facts reply names, so the page point of a locate is
+// column + 0.5 and (3 - z) + 0.5 on both.
 //
 // The files carry no patient attributes and live in a temporary folder
 // removed at exit. The viewer starts with OCELLI_PORT=0, the URL it
@@ -123,7 +140,8 @@ function slice({ sop, series, number, instance, position, orientation }) {
   ]);
 }
 
-/** Series 1 axial at z = 0 to 3, series 2 sagittal at x = 0 to 24. */
+/** Series 1 axial at z = 0 to 3, series 2 sagittal at x = 0 to 24, and
+ * series 3 two axial slices at z = 0 and 1. */
 function writeFolder(folder) {
   for (let k = 0; k < 4; k += 1) {
     writeFileSync(join(folder, `axial-${k}.dcm`), slice({
@@ -143,6 +161,16 @@ function writeFolder(folder) {
       orientation: "0\\1\\0\\0\\0\\-1",
     }));
   }
+  for (let k = 0; k < 2; k += 1) {
+    writeFileSync(join(folder, `short-${k}.dcm`), slice({
+      sop: `2.25.25203${k}`,
+      series: "2.25.252003",
+      number: 3,
+      instance: k + 1,
+      position: `0\\0\\${k}`,
+      orientation: "1\\0\\0\\0\\1\\0",
+    }));
+  }
 }
 
 /**
@@ -159,10 +187,11 @@ function expectedFromSource(body) {
   // (x - 0.5, y - 0.5) on the axial plane, PS3.3 C.7.6.2.1-1.
   const patientX = x - 0.5;
   const patientY = y - 0.5;
-  // The nearest sagittal plane, x = 8k, ties to the lower index.
+  // The nearest sagittal plane, x = 8k, ties to the higher index, the
+  // plan's nearest-slice rule.
   let shown = 0;
   for (let k = 1; k < 4; k += 1) {
-    if (Math.abs(patientX - 8 * k) < Math.abs(patientX - 8 * shown)) shown = k;
+    if (Math.abs(patientX - 8 * k) <= Math.abs(patientX - 8 * shown)) shown = k;
   }
   // The located column is the patient y and the located row satisfies
   // z = 31 - row, so the row is 31 with the source's patient z of 0. The
@@ -175,9 +204,22 @@ function sourcePointOf(body) {
   return { x: Number(source[4]), y: Number(source[5]) };
 }
 
-/** The worker hook: every worker message body of kind cursor, recorded. */
+/** The worker hook: every worker message body of kind cursor, recorded;
+ * an incoming-message log for the tier row; and two holds the lifecycle
+ * rows use. `__cursorHold` keeps the page's outgoing cursor messages from
+ * reaching the worker until `__cursorReleaseHeld` posts them, and
+ * `__factsHold` keeps the worker's facts replies from the page until
+ * `__releaseFacts` replays them, so a mid-flight change can be made
+ * between the request and the reply. The hook's own message listener runs
+ * before the page's onmessage, so stopImmediatePropagation holds the
+ * reply from the page without holding it from the log. */
 const WORKER_HOOK = `
   window.__cursorWorkerLog = [];
+  window.__volumeInLog = [];
+  window.__cursorHold = false;
+  window.__cursorHeld = [];
+  window.__factsHold = false;
+  window.__factsHeld = [];
   const OriginalWorker = window.Worker;
   window.Worker = function (...args) {
     const worker = new OriginalWorker(...args);
@@ -186,10 +228,36 @@ const WORKER_HOOK = `
       const body = postArgs[0];
       if (body && typeof body === "object" && body.kind === "cursor") {
         window.__cursorWorkerLog.push(JSON.parse(JSON.stringify(body)));
+        if (window.__cursorHold) {
+          window.__cursorHeld.push({ post: originalPost, body: JSON.parse(JSON.stringify(body)) });
+          return;
+        }
       }
       return originalPost(...postArgs);
     };
+    worker.addEventListener("message", (event) => {
+      const body = event && event.data;
+      if (!(body && typeof body === "object")) return;
+      window.__volumeInLog.push(JSON.parse(JSON.stringify(body)));
+      if (window.__factsHold && body.kind === "facts") {
+        window.__factsHeld.push({ worker, body });
+        event.stopImmediatePropagation();
+      }
+    });
     return worker;
+  };
+  window.__cursorReleaseHeld = () => {
+    const held = window.__cursorHeld;
+    window.__cursorHeld = [];
+    for (const item of held) item.post(item.body);
+  };
+  window.__releaseFacts = () => {
+    window.__factsHold = false;
+    const held = window.__factsHeld;
+    window.__factsHeld = [];
+    for (const item of held) {
+      item.worker.dispatchEvent(new MessageEvent("message", { data: item.body }));
+    }
   };
 `;
 
@@ -210,7 +278,7 @@ function watchCursor(page) {
 async function openViewer(page, url, folder) {
   await page.goto(url);
   await page.locator("#folder").setInputFiles(folder);
-  await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
+  await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("3 series."));
   await page.locator("#layout").click();
   await page.locator('#layout-picker [aria-label="2 by 1"]').click();
   await page.locator('.cell[data-cell="0"]').click();
@@ -265,6 +333,28 @@ async function observeOffState(url, chromium, folder) {
     const layers = await cursorLayers(page);
     if (layers.some((layer) => !layer.hidden && layer.children > 0)) problems.push("with the toggle off a cursor layer drew");
     if (seen.responses.length !== 0) problems.push("with the toggle off a /cursor reply arrived");
+    // S5: AC12's off state covers the MPR preset too. The preset builds
+    // the three planes of series 1, the pointer crosses the axial cell,
+    // and no worker cursor message is queued and no plane steps off the
+    // axis centres 2, 16, 16, the head comment's volume facts.
+    await page.locator('.cell[data-cell="0"]').click();
+    await page.locator("#mpr-preset").click();
+    await page.waitForFunction(() => [0, 1, 2].every((c) => viewports[c].mprFacts && viewports[c].mprResidency > 0), null, { timeout: 30000 });
+    await page.waitForTimeout(300);
+    const offCentres = await page.evaluate(() => [0, 1, 2].map((c) => viewports[c].mprIndex));
+    const offBox = await page.locator('.cell[data-cell="0"]').boundingBox();
+    for (const step of [0.3, 0.5, 0.7]) {
+      await page.mouse.move(offBox.x + offBox.width * step, offBox.y + offBox.height * 0.5);
+      await page.waitForTimeout(120);
+    }
+    await page.waitForTimeout(400);
+    const offWorkerLog = await page.evaluate(() => window.__cursorWorkerLog);
+    if (offWorkerLog.length !== 0) problems.push(`with the toggle off over the MPR preset ${offWorkerLog.length} worker cursor messages queued`);
+    const offMpr = await page.evaluate(() => [0, 1, 2].map((c) => viewports[c].mprIndex));
+    if (offMpr.join() !== offCentres.join()) {
+      problems.push(`with the toggle off the planes stepped from ${JSON.stringify(offCentres)} to ${JSON.stringify(offMpr)}`);
+    }
+    if (seen.requests.length !== 0) problems.push("with the toggle off over the MPR preset a /cursor request posted");
   } finally {
     await browser.close();
   }
@@ -346,6 +436,35 @@ async function observeStackToStack(url, chromium, folder) {
     // The source draws no layer of its own: the targets are the other
     // cells, never the source.
     if (layers[0] && !layers[0].hidden && layers[0].children > 0) problems.push("the source cell drew a cursor layer");
+    // D1: a refusal whose answer names a different slice still scrolls the
+    // target. The pointer sits at image page x 30.7 on the source's slice
+    // 0, the index point 30.2, so the patient point is (30.2, 10, 0) by
+    // PS3.3 C.7.6.2.1-1, the head comment's arithmetic. The sagittal
+    // planes sit at patient x = 8k, so the nearest is slice 3 at x 24 and
+    // the distance is 6.2 mm, past the 5 mm display threshold, so the
+    // route refuses the draw and still names slice 3. The target scrolls
+    // to 3 and draws nothing, the position sync cornerstone3D 5.8.2 keeps
+    // by syncing before its display filters.
+    await page.evaluate(() => showIndex(viewports[1], 0));
+    await page.waitForFunction(() => viewports[1].viewIndex === 0 && viewports[1].paintedImage, null, { timeout: 10000 });
+    const farCount = seen.requests.length;
+    const far = await page.evaluate(() => imageToClient(viewports[0], { x: 30.7, y: 10.5 }));
+    await page.mouse.move(far.x, far.y);
+    await page.waitForFunction(() => viewports[1].viewIndex === 3, null, { timeout: 10000 });
+    await page.waitForTimeout(400);
+    if (seen.responses.length <= farCount) {
+      problems.push("the threshold reply did not arrive");
+    } else {
+      const refused = await seen.responses[seen.responses.length - 1].json();
+      const answer = Array.isArray(refused.targets) ? refused.targets[0] : null;
+      if (!answer || answer.refused !== "threshold" || answer.shown !== 3) {
+        problems.push(`the reply at patient x 30.2 is ${JSON.stringify(answer)}, not a threshold refusal naming slice 3`);
+      }
+    }
+    const refusedLayers = await cursorLayers(page);
+    if (refusedLayers[1] && !refusedLayers[1].hidden && refusedLayers[1].children > 0) {
+      problems.push("the target whose answer refused the draw drew a cursor anyway");
+    }
     // AC12, second half: off again, every layer clears. A later pointer
     // move posts nothing.
     await page.locator("#toggle-cursor").click();
@@ -360,6 +479,33 @@ async function observeStackToStack(url, chromium, folder) {
     if (seen.requests.length !== count) problems.push("with the toggle off a later pointer move posted a /cursor request");
     const workerLog = await page.evaluate(() => window.__cursorWorkerLog);
     if (workerLog.length !== 0) problems.push(`the stack rows queued ${workerLog.length} worker cursor messages`);
+    // D4: the slice-intersection note survives the cursor, the note's own
+    // rule the fix keeps. The target cell holds slice intersection beside
+    // the parallel axial series 3, so its link note names the parallel
+    // refusal, and with the cursor on a drawn answer and the pointer's
+    // departure, whose clear sweeps every layer, leave the note alone.
+    await page.locator("#toggle-cursor").click();
+    await page.locator('.cell[data-cell="1"]').click();
+    await page.locator("#series-list button", { hasText: "#3" }).click();
+    await page.waitForFunction(() => viewports[1].paintedImage && viewports[1].viewIndex === 0, null, { timeout: 10000 });
+    await page.locator("#toggle-sliceinter").click();
+    await page.waitForFunction(() => {
+      const note = viewports[1] && viewports[1].dom && viewports[1].dom.linkNote;
+      return Boolean(note && !note.hidden && note.textContent.includes("the planes are parallel"));
+    }, null, { timeout: 15000 });
+    const noteAt = await page.evaluate(() => imageToClient(viewports[0], { x: 16.5, y: 16.5 }));
+    await page.mouse.move(noteAt.x, noteAt.y);
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
+      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+    }, null, { timeout: 10000 });
+    const noteHolder = await page.locator('.cell[data-cell="1"]').boundingBox();
+    await page.mouse.move(noteHolder.x + noteHolder.width * 0.5, noteHolder.y + noteHolder.height * 0.5);
+    await page.waitForTimeout(400);
+    const parallelNote = await noteOf(page, 1);
+    if (!parallelNote.includes("the planes are parallel")) {
+      problems.push(`the slice-intersection note did not survive the cursor: ${JSON.stringify(parallelNote)}`);
+    }
   } finally {
     await browser.close();
   }
@@ -375,6 +521,46 @@ async function waitFor(what, bound, timeoutMs = 10000) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new Error("timed out waiting for " + bound);
+}
+
+/** The client point of one page pixel of an MPR cell's plane, through the
+ * page's own plane box and its inverse mapping, the transforms the marks
+ * use. The test computes no transform of its own. */
+async function planeClientOf(page, cell, pageX, pageY) {
+  return page.evaluate(([c, x, y]) => {
+    const vp = viewports[c];
+    const box = volumePlaneBox(vp);
+    const client = box ? volumePlaneClient(vp.mprFacts, box, x, y) : null;
+    return client ? { x: client.x, y: client.y } : null;
+  }, [cell, pageX, pageY]);
+}
+
+/** The plane page pixel the page itself reads back at one client point,
+ * volumePoint's own undoing of the cell's display turn. */
+async function volumeReadBack(page, cell, clientX, clientY) {
+  return page.evaluate(([c, x, y]) => {
+    const point = volumePoint(viewports[c], { clientX: x, clientY: y });
+    return point ? { x: point.x, y: point.y } : null;
+  }, [cell, clientX, clientY]);
+}
+
+/** The drawn cursor dot's client position in one cell, or null. */
+async function cursorDotClient(page, cell) {
+  return page.evaluate((c) => {
+    const layer = document.querySelector(`.cell[data-cell="${c}"] .cursor-layer`);
+    const dot = layer && !layer.hidden ? layer.querySelector("circle") : null;
+    if (!dot) return null;
+    const box = document.querySelector(`.cell[data-cell="${c}"]`).getBoundingClientRect();
+    return { x: box.left + Number(dot.getAttribute("cx")), y: box.top + Number(dot.getAttribute("cy")) };
+  }, cell);
+}
+
+/** One cell's link note text, or "" while it is hidden. */
+async function noteOf(page, cell) {
+  return page.evaluate((c) => {
+    const note = viewports[c] && viewports[c].dom && viewports[c].dom.linkNote;
+    return note && !note.hidden ? note.textContent : "";
+  }, cell);
 }
 
 async function observeLifecycle(url, chromium, folder) {
@@ -489,6 +675,584 @@ async function observeLifecycle(url, chromium, folder) {
     if (droppedLayers.some((layer) => !layer.hidden && layer.children > 0)) {
       problems.push("after the toggle-off drop a cursor layer drew");
     }
+    // S1: the ticket half of the commit rule, pinned apart from the toggle
+    // being off. The block above left the toggle off and the target on the
+    // reader's slice. The toggle goes on, the exchange goes out held, the
+    // toggle goes off and on again, so the cursor is on and the ticket has
+    // moved twice while the flight stayed live, and the released reply is
+    // dropped under its dead ticket: no move, no draw.
+    let release4 = null;
+    let held4 = 0;
+    await page.unroute("**/cursor");
+    await page.route("**/cursor", async (route) => {
+      const response = await route.fetch();
+      if (held4++ === 0) {
+        await new Promise((resolve) => { release4 = resolve; });
+      }
+      await route.fulfill({ response });
+    });
+    await page.locator("#toggle-cursor").click();
+    await page.mouse.move(box.x + box.width * 0.7, box.y + box.height * 0.5);
+    await waitFor(() => seen.requests.length > 4, "the fifth exchange");
+    await page.locator("#toggle-cursor").click();
+    await page.locator("#toggle-cursor").click();
+    release4();
+    await page.waitForTimeout(500);
+    // The row means something only if the held reply names a move: the
+    // request snapshotted the reader's slice, so a reply whose shown
+    // differs would move the target under a live ticket.
+    const ticketReply = await seen.responses[seen.responses.length - 1].json();
+    const ticketAnswer = Array.isArray(ticketReply.targets) ? ticketReply.targets[0] : null;
+    if (!ticketAnswer || ticketAnswer.shown === manual) {
+      problems.push(`the held reply names shown ${JSON.stringify(ticketAnswer && ticketAnswer.shown)}, the reader's slice ${manual}, so the ticket row shows no move`);
+    }
+    const ticketShown = await page.evaluate(() => viewports[1].viewIndex);
+    if (ticketShown !== manual) {
+      problems.push(`the reply under the bumped ticket moved the target to ${ticketShown}, the slice the reader chose is ${manual}`);
+    }
+    const ticketLayers = await cursorLayers(page);
+    if (ticketLayers.some((layer) => !layer.hidden && layer.children > 0)) {
+      problems.push("the reply under the bumped ticket drew a cursor");
+    }
+    // S2: a dropped exchange returns at once. The toggle's off and on
+    // kills a held exchange's ticket while its reply is still held, a
+    // later live exchange completes and draws, and a third exchange goes
+    // out held with a newer pointer frame queued behind it. Releasing the
+    // dead reply then must sweep no layer, queue no worker message and
+    // leave busy to the live flight: no further request posts and the
+    // drawn layer survives.
+    await page.unroute("**/cursor");
+    // The pointer over the sagittal cell at image page (16.5, 31.2) names
+    // patient z 31.5 - 31.2 = 0.3, the sagittal rows running -z from z 31
+    // by PS3.3 C.7.6.2.1.1, so the axial target's nearest slice 0 sits
+    // 0.3 mm away, inside the threshold, and the kept answer draws at
+    // once. The cell's centre would name z 15.5, a threshold refusal that
+    // draws nothing.
+    const draw1 = await page.evaluate(() => imageToClient(viewports[1], { x: 16.5, y: 31.2 }));
+    await page.mouse.move(draw1.x, draw1.y);
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="0"] .cursor-layer');
+      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+    }, null, { timeout: 10000 });
+    let release5 = null;
+    let held5 = 0;
+    await page.route("**/cursor", async (route) => {
+      const response = await route.fetch();
+      if (held5++ === 0) {
+        await new Promise((resolve) => { release5 = resolve; });
+      }
+      await route.fulfill({ response });
+    });
+    const s2Count = seen.requests.length;
+    const s2a = await page.evaluate(() => imageToClient(viewports[0], { x: 16.5, y: 16.5 }));
+    await page.mouse.move(s2a.x, s2a.y);
+    await waitFor(() => seen.requests.length > s2Count, "the exchange whose ticket dies");
+    await page.locator("#toggle-cursor").click();
+    await page.locator("#toggle-cursor").click();
+    await page.mouse.move(draw1.x, draw1.y);
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="0"] .cursor-layer');
+      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+    }, null, { timeout: 10000 });
+    // The hold-everything route stacks on the hold-first one, so the dead
+    // reply stays inside the first handler while the live one is held here.
+    const s2Held = [];
+    await page.route("**/cursor", async (route) => {
+      const response = await route.fetch();
+      await new Promise((resolve) => { s2Held.push(resolve); });
+      await route.fulfill({ response });
+    });
+    const s2c = await page.evaluate(() => imageToClient(viewports[1], { x: 17.5, y: 31.2 }));
+    await page.mouse.move(s2c.x, s2c.y);
+    await waitFor(() => seen.requests.length > s2Count + 2, "the live exchange held");
+    const s2w = await page.evaluate(() => imageToClient(viewports[0], { x: 17.5, y: 16.5 }));
+    await page.mouse.move(s2w.x, s2w.y);
+    await page.waitForTimeout(300);
+    if (seen.requests.length !== s2Count + 3) {
+      problems.push(`a pointer frame while the live exchange flew posted ${seen.requests.length - s2Count - 2} requests, not 0`);
+    }
+    release5();
+    await page.waitForTimeout(500);
+    if (seen.requests.length !== s2Count + 3) {
+      problems.push(`the dropped exchange's tail posted ${seen.requests.length - s2Count - 3} requests, not 0`);
+    }
+    const s2Worker = await page.evaluate(() => window.__cursorWorkerLog.length);
+    if (s2Worker !== 0) {
+      problems.push(`the dropped exchange's tail queued ${s2Worker} worker cursor messages, not 0`);
+    }
+    const s2Layers = await cursorLayers(page);
+    if (!s2Layers[0] || s2Layers[0].hidden || s2Layers[0].children === 0) {
+      problems.push("the dropped exchange's tail swept the layer the live exchange drew");
+    }
+    while (s2Held.length) s2Held.shift()();
+    await page.waitForTimeout(300);
+    await page.unroute("**/cursor");
+  } finally {
+    await browser.close();
+  }
+  return problems;
+}
+
+/**
+ * AC15 and AC21, over the MPR preset's 3 by 1 layout of series 1, with D3's
+ * turned-cell row and D2's oblique row. The preset opens the axial plane at
+ * z index 2 and the sagittal and coronal planes at x and y index 16,
+ * floor(4 / 2) and floor(32 / 2), D8's ruling, the head comment's volume
+ * facts. The pointer over the axial cell at plane page (10.7, 20.7) probes
+ * pixel (10, 20), whose corner is the patient point (10, 20, 2) by the
+ * plane equation, PS3.3 C.7.6.2.1.1, so the sagittal target moves from its
+ * axis centre 16 to 10, the distance 0 mm at the moved index, and draws at
+ * the page point (20.5, 1.5), the column the patient y 20 names and the
+ * row 3 - z = 1, and the coronal target moves to y 20 and draws at
+ * (10.5, 1.5). The test reads both drawn points back through the page's
+ * own volumePoint, never through arithmetic of its own.
+ */
+async function observeMprPreset(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true });
+  const problems = [];
+  let tier = null;
+  try {
+    const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await page.addInitScript(WORKER_HOOK);
+    const seen = watchCursor(page);
+    await openViewer(page, url, folder);
+    await page.locator('.cell[data-cell="0"]').click();
+    await page.locator("#mpr-preset").click();
+    await page.waitForFunction(() => [0, 1, 2].every((c) => viewports[c].mprFacts && viewports[c].mprResidency > 0), null, { timeout: 30000 });
+    await page.waitForTimeout(500);
+    // AC21: the tier the run resolves, taken from the worker's own bind
+    // reply and claimed as nothing else.
+    const bind = await page.evaluate(() => window.__volumeInLog.find((m) => m.kind === "status" && "gpu" in m) || null);
+    if (!bind || (bind.gpu !== 0 && bind.gpu !== 1)) {
+      problems.push(`the volume worker's bind answered ${JSON.stringify(bind)}, not a tier the run can claim`);
+    } else {
+      tier = bind.gpu;
+    }
+    const centres = await page.evaluate(() => [0, 1, 2].map((c) => viewports[c].mprIndex));
+    if (centres[0] !== 2 || centres[1] !== 16 || centres[2] !== 16) {
+      problems.push(`the preset opened the planes at ${JSON.stringify(centres)}, not the axis centres 2, 16, 16`);
+    }
+    await page.locator("#toggle-cursor").click();
+    // AC15: the pointer over the axial cell steps and draws both named
+    // planes through the worker's answer.
+    const at = await planeClientOf(page, 0, 10.7, 20.7);
+    await page.mouse.move(at.x, at.y);
+    await page.waitForFunction(() => viewports[1].mprIndex === 10 && viewports[2].mprIndex === 20, null, { timeout: 15000 });
+    await page.waitForTimeout(500);
+    const stepped = await page.evaluate(() => [0, 1, 2].map((c) => viewports[c].mprIndex));
+    if (stepped[0] !== 2) problems.push(`the axial source cell stepped to ${stepped[0]}, its own plane stays at 2`);
+    // The drawn points read back through the page's own volumePoint at the
+    // hand-computed page pixels, the sagittal (20.5, 1.5) and the coronal
+    // (10.5, 1.5).
+    for (const [cell, want] of [[1, { x: 20.5, y: 1.5 }], [2, { x: 10.5, y: 1.5 }]]) {
+      const dot = await cursorDotClient(page, cell);
+      if (!dot) {
+        problems.push(`the MPR target cell ${cell} drew no cursor dot`);
+        continue;
+      }
+      const readBack = await volumeReadBack(page, cell, dot.x, dot.y);
+      if (!readBack || Math.abs(readBack.x - want.x) > 1e-6 || Math.abs(readBack.y - want.y) > 1e-6) {
+        problems.push(`cell ${cell}'s drawn point reads back as ${JSON.stringify(readBack)}, the hand-computed page point is (${want.x}, ${want.y})`);
+      }
+      const words = await noteOf(page, cell);
+      if (words !== "") problems.push(`cell ${cell}'s answer named words: ${words}`);
+    }
+    // D3: the same target read back through a 90 degree planar turn. The
+    // wheel turns the sagittal cell, then the pointer names patient
+    // (16, 12, 2), which moves the sagittal plane from 10 to 16 and draws
+    // at the page point (12.5, 1.5), the column y 12 and the row 3 - 2.
+    // The turn is the cell's own display transform, so the drawn point
+    // must read back through volumePoint's undoing of it.
+    await page.locator('.cell[data-cell="1"]').click();
+    await page.locator("#tool-rotate-planar").click();
+    const box1 = await page.locator('.cell[data-cell="1"]').boundingBox();
+    await page.mouse.move(box1.x + box1.width / 2, box1.y + box1.height / 2);
+    for (let i = 0; i < 9; i += 1) {
+      await page.mouse.wheel(0, 40);
+      await page.waitForTimeout(30);
+    }
+    await page.locator("#tool-scroll").click().catch(() => {});
+    await page.waitForFunction(() => viewports[1].rotation === 90, null, { timeout: 10000 });
+    await page.waitForTimeout(500);
+    // The positioning move over the sagittal cell made it the source, and
+    // its answer followed the axial plane to the point's nearest slice.
+    // The axial plane returns to 2, so the turned row's pointer names
+    // patient (16, 12, 2) and the draw reads back at the answered page
+    // point (12.5, 1.5), the row 3 - 2.
+    await page.evaluate(() => showIndex(viewports[0], 2));
+    await page.waitForFunction(() => viewports[0].mprIndex === 2, null, { timeout: 10000 });
+    await page.waitForTimeout(300);
+    const turned = await planeClientOf(page, 0, 16.7, 12.7);
+    await page.mouse.move(turned.x, turned.y);
+    await page.waitForFunction(() => viewports[1].mprIndex === 16, null, { timeout: 15000 });
+    await page.waitForTimeout(500);
+    const turnedDot = await cursorDotClient(page, 1);
+    if (!turnedDot) {
+      problems.push("the turned sagittal cell drew no cursor dot");
+    } else {
+      const turnedBack = await volumeReadBack(page, 1, turnedDot.x, turnedDot.y);
+      if (!turnedBack || Math.abs(turnedBack.x - 12.5) > 1e-6 || Math.abs(turnedBack.y - 1.5) > 1e-6) {
+        problems.push(`the turned cell's drawn point reads back as ${JSON.stringify(turnedBack)}, the answered page point is (12.5, 1.5)`);
+      }
+    }
+    // D2 and AC15's oblique half: the coronal cell switched to oblique
+    // draws the cursor where the point locates on it and names
+    // oblique-fixed-centre, and its angles stay 0, the plane unturned by
+    // the cursor.
+    await page.locator('.cell[data-cell="2"] .mpr-select').selectOption("oblique");
+    await page.waitForFunction(() => viewports[2].mprMode === "oblique" && viewports[2].mprFacts, null, { timeout: 30000 });
+    await page.waitForTimeout(500);
+    await page.mouse.move(at.x, at.y);
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="2"] .cursor-layer');
+      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+    }, null, { timeout: 15000 });
+    const obliqueNote = await noteOf(page, 2);
+    if (obliqueNote !== "This oblique plane does not follow the cursor yet.") {
+      problems.push(`the oblique target's note reads ${JSON.stringify(obliqueNote)}, not the plan's sentence`);
+    }
+    const angles = await page.evaluate(() => ({ h: viewports[2].mprHorizontal, v: viewports[2].mprVertical }));
+    if (angles.h !== 0 || angles.v !== 0) {
+      problems.push(`the oblique plane followed the cursor by turning to ${JSON.stringify(angles)}`);
+    }
+    // AC17: the cursor works with no F-209 link set. None of the link
+    // picker's toggles is on, and the stepping and drawing above happened
+    // anyway, so the target set never read the link state. The mutation
+    // coupling cursorTargets to the link state leaves every draw above
+    // undone.
+    const linkSet = await page.evaluate(() => ({ scroll: links.scroll, window: links.window, zoom: links.zoom }));
+    if (linkSet.scroll || linkSet.window || linkSet.zoom) {
+      problems.push("a F-209 link was set, so the independence row shows nothing");
+    }
+    // AC14, mode change: the drawn layer clears when the cell changes MPR
+    // mode, the plan's "the layer is cleared when the cell enters or
+    // leaves an MPR mode". The last exchange left a dot on the coronal
+    // cell, wait, the oblique cell, and the turned sagittal one: the
+    // pointer's last position was the axial source, so cell 1 holds the
+    // sagittal draw from the turned row. The sagittal cell switches to
+    // coronal and its layer is empty at once, before any reply.
+    const beforeMode = await cursorLayers(page);
+    if (!beforeMode[1] || beforeMode[1].hidden || beforeMode[1].children === 0) {
+      problems.push("cell 1 holds no drawn cursor before the mode-change row, so the row shows nothing");
+    }
+    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("coronal");
+    await page.waitForFunction(() => viewports[1].mprMode === "coronal" && viewports[1].mprFacts, null, { timeout: 30000 });
+    const afterMode = await cursorLayers(page);
+    if (afterMode[1] && !afterMode[1].hidden && afterMode[1].children > 0) {
+      problems.push("the sagittal cell's cursor stayed drawn through the mode change");
+    }
+    // AC14, generation change: the exchange goes out held, the coronal
+    // cell returns to the stack and re-enters coronal, so its generation
+    // and residency changed mid-flight, and the released message's stale
+    // generation refuses whole. Nothing stale draws and the re-entered
+    // plane is not moved by the cursor.
+    await page.evaluate(() => { window.__cursorHold = true; });
+    await page.mouse.move(at.x + 3, at.y);
+    await page.waitForFunction(() => window.__cursorHeld.length > 0, null, { timeout: 15000 });
+    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("stack");
+    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("coronal");
+    await page.waitForFunction(() => viewports[1].mprMode === "coronal" && viewports[1].mprFacts, null, { timeout: 30000 });
+    await page.evaluate(() => { window.__cursorHold = false; });
+    const refusalBefore = await page.evaluate(() => window.__volumeInLog.length);
+    await page.evaluate(() => window.__cursorReleaseHeld());
+    // The worker answers the stale generation with a refusal, which rides
+    // the status kind, ok false.
+    await page.waitForFunction((before) => window.__volumeInLog.some((m, at) => at >= before
+      && m.kind === "status" && m.ok === false), refusalBefore, { timeout: 15000 });
+    await page.waitForTimeout(300);
+    const afterGeneration = await cursorLayers(page);
+    if (afterGeneration[1] && !afterGeneration[1].hidden && afterGeneration[1].children > 0) {
+      problems.push("the re-entered cell drew a cursor from the reply its stale generation refused");
+    }
+    // AC14, shown slice changed mid-flight: the facts replies are held, so
+    // the reader's scroll moves the coronal cell to 4 while its stamp
+    // still names the re-entry centre 16. The pointer then names patient
+    // (20, 6, 2), pixel (20, 6) of the axial source plane by the plane
+    // equation, PS3.3 C.7.6.2.1.1. The worker answers on the plane it
+    // holds, the reader's coronal 4: the point's y 6 is 2 mm off that
+    // plane, outside the dead zone, so the record names moved 6 and echoes
+    // the index 4. The echo names coronal 4 while the page's stamp still
+    // names coronal 16, so the commit rule refuses: nothing draws and the
+    // cell is not moved.
+    await page.evaluate(() => { window.__factsHold = true; });
+    await page.evaluate(() => showIndex(viewports[1], 4));
+    await page.waitForFunction(() => viewports[1].mprIndex === 4, null, { timeout: 10000 });
+    const lagged = await planeClientOf(page, 0, 20.7, 6.7);
+    await page.mouse.move(lagged.x, lagged.y);
+    await page.waitForTimeout(600);
+    const lagIndex = await page.evaluate(() => viewports[1].mprIndex);
+    if (lagIndex !== 4) {
+      problems.push(`the cursor moved the mid-flight-changed cell to ${lagIndex}, the reader's slice is 4`);
+    }
+    const lagLayers = await cursorLayers(page);
+    if (lagLayers[1] && !lagLayers[1].hidden && lagLayers[1].children > 0) {
+      problems.push("the cell whose shown slice changed mid-flight drew a stale cursor");
+    }
+    await page.evaluate(() => window.__releaseFacts());
+    await page.waitForFunction(() => viewports[1].mprShownStamp && viewports[1].mprShownStamp.index === 4, null, { timeout: 10000 });
+    await page.waitForTimeout(300);
+    const lagLate = await cursorLayers(page);
+    if (lagLate[1] && !lagLate[1].hidden && lagLate[1].children > 0) {
+      problems.push("the refused answer drew late, after the stamp caught up");
+    }
+    // S6: a repaint before the moved plane lands keeps the deferred draw.
+    // The coronal cell sits at 4 and the pointer names patient (20, 12, 2)
+    // on the axial source, pixel (20, 12), so the coronal target's
+    // distance is 8 mm, past the 5 mm display threshold, and the answer
+    // moves it to 12. The facts replies stay held, so the stamp still
+    // names 4 while the move is in flight: a repaint then must keep the
+    // deferred entry, and the released facts reply, whose recorded index
+    // is the move's 12, draws at the answered page point (20.5, 1.5), the
+    // column x 20 and the row 3 - 2.
+    await page.evaluate(() => { window.__factsHold = true; });
+    const repaint = await planeClientOf(page, 0, 20.7, 12.7);
+    await page.mouse.move(repaint.x, repaint.y);
+    await page.waitForFunction(() => viewports[1].mprIndex === 12, null, { timeout: 15000 });
+    await page.evaluate(() => paintOverlays(viewports[1]));
+    await page.waitForTimeout(200);
+    const keptEntry = await cursorLayers(page);
+    if (keptEntry[1] && !keptEntry[1].hidden && keptEntry[1].children > 0) {
+      problems.push("the deferred draw landed before the move did, so the S6 row shows nothing");
+    }
+    await page.evaluate(() => window.__releaseFacts());
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
+      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+    }, null, { timeout: 15000 });
+    const deferredDot = await cursorDotClient(page, 1);
+    const deferredBack = deferredDot ? await volumeReadBack(page, 1, deferredDot.x, deferredDot.y) : null;
+    if (!deferredBack || Math.abs(deferredBack.x - 20.5) > 1e-6 || Math.abs(deferredBack.y - 1.5) > 1e-6) {
+      problems.push(`the deferred draw reads back as ${JSON.stringify(deferredBack)}, the answered page point is (20.5, 1.5)`);
+    }
+    // S3: an MPR source keeps one exchange in flight. The route holds
+    // every /cursor reply, so the follow-up post never completes: ten
+    // pointer frames over the axial source replace the want and post one
+    // /cursor request through the one worker leg, the count the ruling
+    // asks for. The exchange's flight owns busy across the worker leg and
+    // the post, so a newer pointer state waits instead of posting.
+    const held = [];
+    await page.route("**/cursor", async (route) => {
+      const response = await route.fetch();
+      await new Promise((resolve) => { held.push(resolve); });
+      await route.fulfill({ response });
+    });
+    const s3Posts = seen.requests.length;
+    const s3Worker = await page.evaluate(() => window.__cursorWorkerLog.length);
+    const s3Box = await page.locator('.cell[data-cell="0"]').boundingBox();
+    for (const step of [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.35, 0.55, 0.75]) {
+      await page.mouse.move(s3Box.x + s3Box.width * step, s3Box.y + s3Box.height * 0.5);
+      await page.waitForTimeout(60);
+    }
+    await page.waitForTimeout(800);
+    const s3After = seen.requests.length - s3Posts;
+    if (s3After !== 1) {
+      problems.push(`ten pointer frames over an MPR source posted ${s3After} /cursor requests, not 1`);
+    }
+    const s3WorkerAfter = await page.evaluate(() => window.__cursorWorkerLog.length);
+    if (s3WorkerAfter !== s3Worker + 1) {
+      problems.push(`ten pointer frames over an MPR source queued ${s3WorkerAfter - s3Worker} worker cursor messages, not 1`);
+    }
+    while (held.length) held.pop()();
+  } finally {
+    await browser.close();
+  }
+  return { problems, tier };
+}
+
+/**
+ * AC16, AC17's named refusal and the enter and leave clears, over a 2 by 2
+ * layout of three MPR cells and one stack cell, all series 1 in one Frame
+ * of Reference. The volume facts are the head comment's: 32 columns over x,
+ * 32 rows over y, 4 slices over z, 1 mm steps, the planes at the axis
+ * centres 2, 16, 16. A stack source point at image page (x, y) on slice k
+ * names the patient point (x - 0.5, y - 0.5, k) by PS3.3 C.7.6.2.1-1's
+ * pixel-centre rule, and an MPR source pixel (c, r) on the axial plane at
+ * index 2 names (c, r, 2) by the plane equation, PS3.3 C.7.6.2.1.1. The
+ * located page point is index + 0.5 on every grid, the sagittal and
+ * coronal rows running -z from z 3.
+ */
+async function observeMixed(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true });
+  const problems = [];
+  try {
+    const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await page.addInitScript(WORKER_HOOK);
+    const seen = watchCursor(page);
+    await openViewer(page, url, folder);
+    await page.locator("#layout").click();
+    await page.locator('#layout-picker [aria-label="2 by 2"]').click();
+    for (const cell of [1, 2, 3]) {
+      await page.locator(`.cell[data-cell="${cell}"]`).click();
+      await page.locator("#series-list button", { hasText: "#1" }).click();
+    }
+    await page.waitForFunction(() => [1, 2, 3].every((c) => viewports[c] && viewports[c].paintedImage), null, { timeout: 10000 });
+    await page.locator('.cell[data-cell="0"] .mpr-select').selectOption("axial");
+    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("sagittal");
+    await page.locator('.cell[data-cell="2"] .mpr-select').selectOption("coronal");
+    await page.waitForFunction(() => [0, 1, 2].every((c) => viewports[c].mprFacts && viewports[c].mprResidency > 0), null, { timeout: 30000 });
+    await page.waitForFunction(() => viewports[3].viewIndex === 0, null, { timeout: 10000 });
+    await page.waitForTimeout(300);
+    await page.locator("#toggle-cursor").click();
+    // AC16, MPR source: the pointer at plane page (6.7, 9.7) on the axial
+    // cell probes pixel (6, 9), patient (6, 9, 2) by the plane equation,
+    // PS3.3 C.7.6.2.1.1, the axial plane at its entry centre 2. The stack
+    // target scrolls to the nearest slice z 2 and draws at page (6.5, 9.5),
+    // the located column 6 and row 9. The sagittal target at plane x 16 is
+    // 10 mm from the point, past the 5 mm display threshold, so it moves to
+    // 6 and draws at page (9.5, 1.5), the column y 9 and the row 3 - 2. The
+    // coronal target at plane y 16 moves to 9 and draws at (6.5, 1.5). The
+    // MPR source reaches /cursor through the worker reply's forwarded
+    // point, so a request posts.
+    const posts = seen.requests.length;
+    const sourceAt = await planeClientOf(page, 0, 6.7, 9.7);
+    await page.mouse.move(sourceAt.x, sourceAt.y);
+    await page.waitForFunction(() => viewports[3].viewIndex === 2, null, { timeout: 15000 });
+    await page.waitForTimeout(500);
+    if (seen.requests.length <= posts) problems.push("the MPR source posted no /cursor request");
+    const stackShown = await page.evaluate(() => viewports[3].viewIndex);
+    if (stackShown !== 2) problems.push(`the stack target shows ${stackShown}, the nearest slice is 2`);
+    const stackDot = await cursorDotClient(page, 3);
+    const stackBack = stackDot
+      ? await page.evaluate(({ clientX, clientY }) => {
+        const point = clientToImage(viewports[3], clientX, clientY);
+        return point ? { x: point.x, y: point.y } : null;
+      }, { clientX: stackDot.x, clientY: stackDot.y })
+      : null;
+    if (!stackBack || Math.abs(stackBack.x - 6.5) > 1e-6 || Math.abs(stackBack.y - 9.5) > 1e-6) {
+      problems.push(`the stack target's drawn point reads back as ${JSON.stringify(stackBack)}, the hand point is (6.5, 9.5)`);
+    }
+    const mprStepped = await page.evaluate(() => [0, 1, 2].map((c) => viewports[c].mprIndex));
+    if (mprStepped[0] !== 2) problems.push(`the axial source cell stepped to ${mprStepped[0]}, its own plane stays at 2`);
+    for (const [cell, want] of [[1, { x: 9.5, y: 1.5 }], [2, { x: 6.5, y: 1.5 }]]) {
+      const dot = await cursorDotClient(page, cell);
+      const readBack = dot ? await volumeReadBack(page, cell, dot.x, dot.y) : null;
+      if (!readBack || Math.abs(readBack.x - want.x) > 1e-6 || Math.abs(readBack.y - want.y) > 1e-6) {
+        problems.push(`the mixed MPR-source row's cell ${cell} reads back as ${JSON.stringify(readBack)}, the hand point is (${want.x}, ${want.y})`);
+      }
+    }
+    // AC16, stack source: the pointer at image page (6.5, 9.5) on the
+    // stack cell's slice 2 names patient (6, 9, 2) by PS3.3 C.7.6.2.1-1's
+    // pixel-centre rule. The axial target's plane sits at z 2, the point's
+    // own slice, so the answer is kept and draws at page (6.5, 9.5). The
+    // sagittal target's plane sits at 6, the point's own slice, kept, drawn
+    // at (9.5, 1.5), and the coronal at 9, kept, drawn at (6.5, 1.5). A
+    // source never moves.
+    const stackAt = await page.evaluate(() => imageToClient(viewports[3], { x: 6.5, y: 9.5 }));
+    await page.mouse.move(stackAt.x, stackAt.y);
+    await page.waitForTimeout(600);
+    const stepped = await page.evaluate(() => [0, 1, 2].map((c) => viewports[c].mprIndex).concat([viewports[3].viewIndex]));
+    if (stepped[0] !== 2 || stepped[1] !== 6 || stepped[2] !== 9) {
+      problems.push(`the planes sit at ${JSON.stringify(stepped)}, the point's own slices 2, 6, 9`);
+    }
+    if (stepped[3] !== 2) problems.push(`the stack source scrolled to ${stepped[3]}, a source never moves`);
+    for (const [cell, want] of [[0, { x: 6.5, y: 9.5 }], [1, { x: 9.5, y: 1.5 }], [2, { x: 6.5, y: 1.5 }]]) {
+      const dot = await cursorDotClient(page, cell);
+      const readBack = dot ? await volumeReadBack(page, cell, dot.x, dot.y) : null;
+      if (!readBack || Math.abs(readBack.x - want.x) > 1e-6 || Math.abs(readBack.y - want.y) > 1e-6) {
+        problems.push(`the mixed stack-source row's cell ${cell} reads back as ${JSON.stringify(readBack)}, the hand point is (${want.x}, ${want.y})`);
+      }
+    }
+    // D2's edge half: the sagittal cell returns to the stack, takes the
+    // two-slice series 3 and re-enters as an axial plane of extent 2, the
+    // entry centre floor(2 / 2) = 1. The stack cell shows slice 3, patient
+    // z 3, and the pointer names (10, 20, 3). The point's still coordinate
+    // lies past the volume's edge, so the answer is edge and kept: the
+    // plane stays, the cursor draws at the located page point (10.5, 20.5)
+    // and the cell names the edge sentence, AC9's edge rows and D2.
+    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("stack");
+    await page.locator('.cell[data-cell="1"]').click();
+    await page.locator("#series-list button", { hasText: "#3" }).click();
+    await page.waitForFunction(() => viewports[1].paintedImage, null, { timeout: 10000 });
+    await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("axial");
+    await page.waitForFunction(() => viewports[1].mprMode === "axial" && viewports[1].mprFacts, null, { timeout: 30000 });
+    await page.waitForTimeout(300);
+    await page.evaluate(() => showIndex(viewports[3], 3));
+    await page.waitForFunction(() => viewports[3].viewIndex === 3 && viewports[3].paintedImage, null, { timeout: 10000 });
+    const edgeAt = await page.evaluate(() => imageToClient(viewports[3], { x: 10.5, y: 20.5 }));
+    await page.mouse.move(edgeAt.x, edgeAt.y);
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
+      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+    }, null, { timeout: 15000 });
+    const edgeDot = await cursorDotClient(page, 1);
+    const edgeBack = edgeDot ? await volumeReadBack(page, 1, edgeDot.x, edgeDot.y) : null;
+    if (!edgeBack || Math.abs(edgeBack.x - 10.5) > 1e-6 || Math.abs(edgeBack.y - 20.5) > 1e-6) {
+      problems.push(`the edge answer drew at ${JSON.stringify(edgeBack)}, the located page point is (10.5, 20.5)`);
+    }
+    const edgeNote = await noteOf(page, 1);
+    if (edgeNote !== "The cursor is beyond this volume.") {
+      problems.push(`the edge target's note reads ${JSON.stringify(edgeNote)}, not the plan's sentence`);
+    }
+    const edgeIndex = await page.evaluate(() => viewports[1].mprIndex);
+    if (edgeIndex !== 1) problems.push(`the edge answer moved the plane to ${edgeIndex}, an edge answer keeps it at 1`);
+    // AC17 and D4: the stack cell holds slice intersection, so its link
+    // note names the MPR cells' refusal, an MPR mode drawing its plane in
+    // the volume worker, F-209's mpr word. The MPR cells are cursor
+    // sources and targets at the same time, and the refusal stays named
+    // while the cursor works: a drawn answer, the toggle's own clear, and
+    // the note holder becoming the source, whose sweep clears its layer,
+    // each leave the note alone.
+    await page.locator('.cell[data-cell="3"]').click();
+    await page.locator("#toggle-sliceinter").click();
+    await page.waitForFunction(() => {
+      const note = viewports[3] && viewports[3].dom && viewports[3].dom.linkNote;
+      return Boolean(note && !note.hidden && note.textContent.includes("an MPR mode draws its plane in the volume worker"));
+    }, null, { timeout: 15000 });
+    const refAt = await planeClientOf(page, 0, 6.7, 9.7);
+    await page.mouse.move(refAt.x, refAt.y);
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="3"] .cursor-layer');
+      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+    }, null, { timeout: 15000 });
+    let refusalNote = await noteOf(page, 3);
+    if (!refusalNote.includes("an MPR mode draws its plane in the volume worker")) {
+      problems.push(`the mpr refusal note did not survive the drawn answer: ${JSON.stringify(refusalNote)}`);
+    }
+    await page.locator("#toggle-cursor").click();
+    refusalNote = await noteOf(page, 3);
+    if (!refusalNote.includes("an MPR mode draws its plane in the volume worker")) {
+      problems.push(`the mpr refusal note did not survive the toggle's clear: ${JSON.stringify(refusalNote)}`);
+    }
+    await page.locator("#toggle-cursor").click();
+    await page.mouse.move(refAt.x, refAt.y);
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="3"] .cursor-layer');
+      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+    }, null, { timeout: 15000 });
+    const holder = await page.locator('.cell[data-cell="3"]').boundingBox();
+    await page.mouse.move(holder.x + holder.width * 0.5, holder.y + holder.height * 0.5);
+    await page.waitForTimeout(400);
+    refusalNote = await noteOf(page, 3);
+    if (!refusalNote.includes("an MPR mode draws its plane in the volume worker")) {
+      problems.push(`the mpr refusal note did not survive the cursor: ${JSON.stringify(refusalNote)}`);
+    }
+    // The layer is cleared when the cell enters or leaves an MPR mode, the
+    // plan's drawing rule. A drawn cursor on the stack cell goes with the
+    // cell's entry into an MPR mode, and a drawn cursor on the MPR cell
+    // goes with its return to the stack, each before any reply or sweep.
+    await page.mouse.move(refAt.x, refAt.y);
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="3"] .cursor-layer');
+      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+    }, null, { timeout: 15000 });
+    await page.locator('.cell[data-cell="3"] .mpr-select').selectOption("axial");
+    const entered = await cursorLayers(page);
+    if (entered[3] && !entered[3].hidden && entered[3].children > 0) {
+      problems.push("the stack cell's cursor stayed drawn through its entry into an MPR mode");
+    }
+    await page.waitForFunction(() => viewports[3].mprMode === "axial" && viewports[3].mprFacts, null, { timeout: 30000 });
+    await page.waitForTimeout(300);
+    await page.mouse.move(refAt.x, refAt.y);
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="3"] .cursor-layer');
+      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+    }, null, { timeout: 15000 });
+    await page.locator('.cell[data-cell="3"] .mpr-select').selectOption("stack");
+    await page.waitForFunction(() => !viewports[3].mprMode, null, { timeout: 10000 });
+    const left = await cursorLayers(page);
+    if (left[3] && !left[3].hidden && left[3].children > 0) {
+      problems.push("the MPR cell's cursor stayed drawn through its return to the stack");
+    }
   } finally {
     await browser.close();
   }
@@ -505,13 +1269,19 @@ async function main() {
     const off = await observeOffState(server.url, chromium, folder);
     const stack = await observeStackToStack(server.url, chromium, folder);
     const lifecycle = await observeLifecycle(server.url, chromium, folder);
-    const problems = [...off, ...stack, ...lifecycle];
+    const preset = await observeMprPreset(server.url, chromium, folder);
+    const mixed = await observeMixed(server.url, chromium, folder);
+    const problems = [...off, ...stack, ...lifecycle, ...preset.problems, ...mixed];
     if (problems.length) {
       for (const problem of problems) console.error(problem);
       process.exitCode = 1;
       return;
     }
-    console.log("the linked cursor's stack rows: off at open and silent, the stack target draws the reply's point and scrolls, the lifecycle drops what changed");
+    const tierWord = preset.tier === 1 ? "a GPU tier, A or B" : "tier C, the CPU raster";
+    console.log("the linked cursor's rows: off at open and silent, the stack target draws the reply's point and scrolls,"
+      + " the lifecycle drops what changed, the MPR preset steps and draws both named planes and the turned and oblique"
+      + ` targets draw where the worker answers, the mixed layout steps both ways and keeps the refusal notes,`
+      + ` the bind answered ${tierWord}`);
   } finally {
     await stopByPid(server.pid);
     rmSync(folder, { recursive: true, force: true });

@@ -830,7 +830,8 @@ describe("F203 slice D page halves", () => {
     // hidden or shown, learns of the trap and shows its named refusal.
     let prepared = 0;
     const p = page(
-      ["volumeTrap", "mprCell", "clearCursor", "cursorPending",
+      ["volumeTrap", "mprCell", "clearCursor", "cursorPending", "cursorState",
+        "volumeCursorQueued", "cursorFlight",
         "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"],
       {
         volumeWorker: { terminate: () => undefined } as unknown,
@@ -840,6 +841,11 @@ describe("F203 slice D page halves", () => {
         volumePrepareCell: () => { prepared += 1; },
       },
     );
+    // F-252, S3: the trap ends any cursor exchange in flight, dropping the
+    // queued worker message and leaving busy to the next exchange.
+    (p.context.cursorState as Record<string, unknown>).busy = true;
+    p.context.volumeCursorQueued = { message: { kind: "cursor" } };
+    p.context.cursorFlight = 5;
     p.context.volumePending = new Map();
     p.context.volumeStagedKeys = new Map([["s1", "resident"]]);
     p.context.volumeStageWaiters = new Map();
@@ -860,6 +866,9 @@ describe("F203 slice D page halves", () => {
     expect(prepared).toBe(0);
     expect(p.context.volumeWorker).toBeNull();
     expect((p.context.volumeStagedKeys as Map<string, string>).size).toBe(0);
+    expect(p.context.volumeCursorQueued).toBeNull();
+    expect((p.context.cursorState as Record<string, unknown>).busy).toBe(false);
+    expect(p.context.cursorFlight).toBe(6);
     expect(shown.mprMode).toBe("axial");
     expect(shown.mprResidency).toBe(0);
     expect(shown.dom.fault.hidden).toBe(false);

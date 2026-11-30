@@ -148,4 +148,22 @@ describe("F252 slice E1 page halves", () => {
     expect(p.call("cursorTargetKind", { cell: 1, mprMode: "axial", mprResidency: 0, mprFacts: null }, 0)).toBeNull();
     expect(p.call("cursorTargetKind", null, 0)).toBeNull();
   });
+
+  it("builds the /cursor body in one place, the head line then one target line per stack target", () => {
+    // The real linkList caches the series' " uid token" run, so the fake
+    // returns the same shape: one space, the frame UID and the plane token
+    // per image, here two images and one.
+    const p = page(["cursorBody"], { linkList: (series: { list?: string }) => series.list ?? "" });
+    // The head line stands alone when no stack target is named.
+    expect(p.call("cursorBody", "source 0 2.25.1 1 3.5 4.5", [])).toBe("source 0 2.25.1 1 3.5 4.5");
+    // One line per target, the cell, the shown index and the cached list,
+    // whose own leading space separates the index from the first UID:
+    // "target 1 2 2.25.7 1 2.25.8 1" and "target 3 0 2.25.9 1".
+    const targets = [
+      { vp: { cell: 1 }, shown: 2, series: { list: " 2.25.7 1 2.25.8 1" } },
+      { vp: { cell: 3 }, shown: 0, series: { list: " 2.25.9 1" } },
+    ];
+    expect(p.call("cursorBody", "point 2.25.5 1 2 3", targets))
+      .toBe("point 2.25.5 1 2 3\ntarget 1 2 2.25.7 1 2.25.8 1\ntarget 3 0 2.25.9 1");
+  });
 });

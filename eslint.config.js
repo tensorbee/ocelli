@@ -769,6 +769,15 @@ const config = tseslint.config(
         annState: "readonly",
         remoteOwns: "readonly",
         noteText: "readonly",
+        // F-252's cursor.mjs reads the page's plane box and its inverse
+        // mapping, the pointer read-back through volumePoint, the plane
+        // repaint the S6 row drives, and the link state the AC17
+        // independence row asserts is unset.
+        volumePlaneBox: "readonly",
+        volumePlaneClient: "readonly",
+        volumePoint: "readonly",
+        paintOverlays: "readonly",
+        links: "readonly",
       },
     },
   },

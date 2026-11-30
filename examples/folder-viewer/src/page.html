@@ -906,6 +906,7 @@
   <symbol id="i-layout" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M9.33 4v16M14.67 4v16M4 9.33h16M4 14.67h16"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></symbol>
   <symbol id="i-reference" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M3 13.5h18" stroke-dasharray="2.5 2"/></symbol>
+  <symbol id="i-cursor" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5.5"/><path d="M12 2.5v4M12 17.5v4M2.5 12h4M17.5 12h4"/><circle cx="12" cy="12" r="1" fill="currentColor"/></symbol>
   <symbol id="i-sliceinter" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M4.5 19.5L19.5 4.5" stroke-dasharray="2.5 2"/></symbol>
   <symbol id="i-overlaygrid" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M9.5 4v16M14.5 4v16" stroke-dasharray="2 2"/></symbol>
   <symbol id="i-grid-2" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M12 4v16M4 12h16"/></symbol>
@@ -1006,7 +1007,7 @@
   <button type="button" class="icon active" id="toggle-reference" aria-label="Reference lines" aria-pressed="true"><svg class="i"><use href="#i-reference"/></svg><span class="sr">Reference lines</span></button>
   <button type="button" class="icon" id="toggle-sliceinter" aria-label="Slice intersection" aria-pressed="false"><svg class="i"><use href="#i-sliceinter"/></svg><span class="sr">Slice intersection</span></button>
   <button type="button" class="icon" id="toggle-overlaygrid" aria-label="Overlay grid" aria-pressed="false"><svg class="i"><use href="#i-overlaygrid"/></svg><span class="sr">Overlay grid</span></button>
-  <button type="button" class="icon" id="toggle-cursor" aria-label="Linked cursor" aria-pressed="false"><svg class="i"><use href="#i-reference"/></svg><span class="sr">Linked cursor</span></button>
+  <button type="button" class="icon" id="toggle-cursor" aria-label="Linked cursor" aria-pressed="false"><svg class="i"><use href="#i-cursor"/></svg><span class="sr">Linked cursor</span></button>
   <span class="spacer"></span>
   <button type="button" class="icon" id="key-image" aria-label="Key image" data-key="K"><svg class="i"><use href="#i-key"/></svg><span class="sr">Key image</span></button>
   <button type="button" class="icon" id="headers" aria-label="Headers" data-key="D"><svg class="i"><use href="#i-headers"/></svg><span class="sr">Headers</span><span class="badge" id="headers-badge" hidden></span></button>
@@ -17045,6 +17046,11 @@ const CURSOR_EDGE_WORDS = "The cursor is beyond this volume.";
 // it after the loop over the cells and before the status drain.
 let volumeCursorQueued = null;
 
+// S2: the id of the exchange that owns busy. A toggle or a trap ends the
+// owning exchange, so a dropped flight's tail leaves busy, and the want,
+// to the exchange that replaced it.
+let cursorFlight = 0;
+
 function cursorRefusalWords(status) {
   if (status === "oblique-fixed-centre") return CURSOR_OBLIQUE_WORDS;
   if (status === "edge") return CURSOR_EDGE_WORDS;
@@ -17057,6 +17063,7 @@ function setCursor(on) {
   cursorState.ticket += 1;
   cursorState.want = null;
   cursorState.busy = false;
+  cursorFlight += 1;
   if (cursorFrame) {
     cancelAnimationFrame(cursorFrame);
     cursorFrame = 0;
@@ -17078,6 +17085,16 @@ function scheduleCursor(under, event) {
   cursorFrame = requestAnimationFrame(sendCursor);
 }
 
+// One exchange finished, the stack fetch's tail or the MPR source's
+// worker reply: busy clears and a want the exchange accumulated sends on
+// the next frame.
+function cursorFlightDone() {
+  cursorState.busy = false;
+  if (cursorState.on && cursorState.want && !cursorFrame) {
+    cursorFrame = requestAnimationFrame(sendCursor);
+  }
+}
+
 function sendCursor() {
   cursorFrame = 0;
   if (!cursorState.on) return;
@@ -17087,11 +17104,12 @@ function sendCursor() {
   const flight = cursorExchange(want);
   if (!flight) return;
   cursorState.busy = true;
-  flight.catch(() => {}).then(() => {
-    cursorState.busy = false;
-    if (cursorState.on && cursorState.want && !cursorFrame) {
-      cursorFrame = requestAnimationFrame(sendCursor);
-    }
+  // S2: only the current flight clears busy, so a dropped exchange's tail
+  // leaves busy, and the want, to the exchange that replaced it.
+  const id = ++cursorFlight;
+  flight.catch(() => {}).then((kept) => {
+    if (id !== cursorFlight || kept === "worker") return;
+    cursorFlightDone();
   });
 }
 
@@ -17186,7 +17204,11 @@ async function cursorExchange(want) {
     };
     sweepCursorLayers(source.cell, taken);
     volumeSchedule();
-    return null;
+    // S3: the MPR source's flight owns busy across the worker leg and the
+    // follow-up post, so one exchange is in flight at a time for an MPR
+    // source the way it is for a stack one. The reply releases it, a trap
+    // or a toggle the same way.
+    return "worker";
   }
   const painted = displayedImage(source);
   const point = clampedImagePoint(source, want);
@@ -17194,19 +17216,19 @@ async function cursorExchange(want) {
     sweepCursorLayers(source.cell, taken);
     return null;
   }
-  const lines = ["source " + source.cell + " " + frameUid(painted) + " " + planeToken(painted)
-    + " " + String(point.x) + " " + String(point.y)];
-  for (const target of taken.stackTargets) {
-    lines.push("target " + target.vp.cell + " " + target.shown + linkList(target.series));
-  }
   let reply = null;
   try {
-    const response = await fetch("/cursor", { method: "POST", body: lines.join("\n") });
+    const response = await fetch("/cursor", { method: "POST", body: cursorBody("source " + source.cell + " " + frameUid(painted) + " " + planeToken(painted)
+      + " " + String(point.x) + " " + String(point.y), taken.stackTargets) });
     reply = response.ok ? await response.json() : null;
     if (!response.ok) await response.text();
   } catch {
     reply = null;
   }
+  // S2: a ticket that died while the exchange waited returns at once,
+  // moving nothing, sweeping no layer and queuing no worker message, and
+  // busy belongs to the exchange that replaced it.
+  if (ticket !== cursorState.ticket) return false;
   cursorReply(reply, taken.stackTargets, ticket);
   // The MPR targets take the reply's patient point and the source UID the
   // body carried, both forwarded unread.
@@ -17216,6 +17238,17 @@ async function cursorExchange(want) {
   }
   sweepCursorLayers(source.cell, taken);
   return true;
+}
+
+// The /cursor body, stated once, AC18's request builder as a pure page
+// function: the head line the source kind writes, then one target line per
+// stack target, the shown index and the series' cached image list.
+function cursorBody(head, stackTargets) {
+  const lines = [head];
+  for (const target of stackTargets) {
+    lines.push("target " + target.vp.cell + " " + target.shown + linkList(target.series));
+  }
+  return lines.join("\n");
 }
 
 // A stack source queues the worker cursor message with the route reply's
@@ -17235,33 +17268,43 @@ function queueWorkerCursorPoint(point, frame, mprTargets, ticket) {
   volumeSchedule();
 }
 
-// The worker's cursor reply. An MPR source's answer forwards its point
-// and frame to /cursor with the stack targets, and a stack source's
-// answer moves and draws its MPR targets.
+// The worker's cursor reply. Every target the message named takes its
+// record, an MPR source's included: the records move and draw the MPR
+// cells whatever kind of source sent them. An MPR source's answer also
+// forwards its point and frame to /cursor with the stack targets, and a
+// stack source's answer names no point to forward.
 function cursorWorkerReply(queued, reply) {
   const context = queued.context;
-  if (!cursorState.on || context.ticket !== cursorState.ticket) return;
-  if (context.from === "mpr") {
-    if (!reply || reply.ok !== true || !Array.isArray(reply.point) || reply.point.length !== 3
-        || !reply.point.every(Number.isFinite)
-        || typeof reply.frame !== "string" || !reply.frame) {
-      for (const target of context.stackTargets) clearCursor(target.vp);
-      return;
-    }
-    cursorPointPost(reply.point, reply.frame, context.stackTargets, context.ticket);
+  if (context.from !== "mpr") {
+    if (!cursorState.on || context.ticket !== cursorState.ticket) return;
+    applyCursorMpr(reply, context.mprTargets, context.ticket);
     return;
   }
-  applyCursorMpr(reply, context.mprTargets, context.ticket);
+  // S3: the MPR source's flight owns busy across the worker leg and the
+  // follow-up post, so one /cursor request is in flight with the latest
+  // pointer pending, as a stack source's is. The flight ends when the
+  // post's reply lands, and a refused or dead answer ends it at once.
+  let posted = null;
+  if (cursorState.on && context.ticket === cursorState.ticket) {
+    applyCursorMpr(reply, context.mprTargets, context.ticket);
+    if (reply && reply.ok === true && Array.isArray(reply.point) && reply.point.length === 3
+        && reply.point.every(Number.isFinite)
+        && typeof reply.frame === "string" && reply.frame) {
+      posted = cursorPointPost(reply.point, reply.frame, context.stackTargets, context.ticket);
+    } else {
+      // The worker refused the source's own point, so no /cursor post
+      // carries it: the stack targets' layers go, the sweep's own rule.
+      for (const target of context.stackTargets) clearCursor(target.vp);
+    }
+  }
+  if (posted) posted.catch(() => {}).then(() => cursorFlightDone());
+  else cursorFlightDone();
 }
 
 async function cursorPointPost(point, frame, stackTargets, ticket) {
-  const lines = ["point " + frame + " " + String(point[0]) + " " + String(point[1]) + " " + String(point[2])];
-  for (const target of stackTargets) {
-    lines.push("target " + target.vp.cell + " " + target.shown + linkList(target.series));
-  }
   let reply = null;
   try {
-    const response = await fetch("/cursor", { method: "POST", body: lines.join("\n") });
+    const response = await fetch("/cursor", { method: "POST", body: cursorBody("point " + frame + " " + String(point[0]) + " " + String(point[1]) + " " + String(point[2]), stackTargets) });
     reply = response.ok ? await response.json() : null;
     if (!response.ok) await response.text();
   } catch {
@@ -17287,8 +17330,22 @@ function cursorReply(reply, stackTargets, ticket) {
       clearCursor(vp);
       continue;
     }
-    if (answer.refused || !Number.isInteger(answer.shown)
-        || !Number.isFinite(answer.x) || !Number.isFinite(answer.y)) {
+    if (!Number.isInteger(answer.shown)) {
+      clearCursor(vp);
+      continue;
+    }
+    if (answer.refused) {
+      // D1: the route answers the nearest slice even where it refuses the
+      // draw, so the target scrolls to it and draws nothing, the position
+      // sync cornerstone3D 5.8.2 keeps by syncing before its display
+      // filters. A refusal that echoes the request's own shown,
+      // frame-of-reference, no-plane and degenerate, compares equal here
+      // and only clears.
+      if (answer.shown !== target.shown) showIndex(vp, answer.shown);
+      clearCursor(vp);
+      continue;
+    }
+    if (!Number.isFinite(answer.x) || !Number.isFinite(answer.y)) {
       clearCursor(vp);
       continue;
     }
@@ -17342,14 +17399,38 @@ function applyCursorMpr(reply, mprTargets, ticket) {
       continue;
     }
     cursorPending.delete(vp.cell);
-    if (record.status === "kept" && !(record.threshold || record.outside)
+    const words = cursorRefusalWords(record.status);
+    // D2: an edge answer and an oblique answer draw at the located page
+    // point when the distance and the extent admit a draw, AC9 and AC10's
+    // rows, and name their words beside the draw. A kept answer names no
+    // words. An answer the threshold or the extent refuses draws nothing.
+    if ((record.status === "kept" || record.status === "edge"
+         || record.status === "oblique-fixed-centre")
+        && !(record.threshold || record.outside)
         && Number.isFinite(record.pageX) && Number.isFinite(record.pageY)) {
+      showCursorNote(vp, words);
       drawCursorMpr(vp, record.pageX, record.pageY, ticket);
       continue;
     }
     clearCursor(vp);
-    showLinkNote(vp, cursorRefusalWords(record.status));
+    showCursorNote(vp, words);
   }
+}
+
+// The cursor's own note rule, D4: the cursor writes only its two refusal
+// sentences and clears only a sentence it wrote, so an F-209 refusal or a
+// slice-intersection note beside it survives a cursor answer, and a
+// cursor answer with no words never touches the note at all.
+function showCursorNote(vp, words) {
+  const note = vp && vp.dom && vp.dom.linkNote;
+  if (!note) return;
+  const held = !note.hidden
+    && (note.textContent === CURSOR_OBLIQUE_WORDS || note.textContent === CURSOR_EDGE_WORDS);
+  if (words) {
+    if (held || note.hidden) showLinkNote(vp, words);
+    return;
+  }
+  if (held) showLinkNote(vp, "");
 }
 
 // The commit rule's stamp comparison, the echoed mode and index against
@@ -17398,11 +17479,16 @@ function cursorPendingPaint(vp) {
       return;
     }
     if (!vp.mprShownStamp) return;
-    if (vp.mprShownStamp.mode !== entry.mode || vp.mprShownStamp.index !== entry.movedIndex) {
+    if (vp.mprShownStamp.mode !== entry.mode) {
       cursorPending.delete(vp.cell);
       clearCursor(vp);
       return;
     }
+    // S6: a repaint before the moved plane lands keeps the entry, the
+    // stamp's index still the pre-move one, so the draw waits for the
+    // facts reply whose recorded index is the move's index. Only a mode
+    // or residency change clears it early.
+    if (vp.mprShownStamp.index !== entry.movedIndex) return;
     cursorPending.delete(vp.cell);
     if (entry.drawable) drawCursorMpr(vp, entry.pageX, entry.pageY, entry.ticket);
     return;
@@ -17425,7 +17511,7 @@ function drawCursorStack(vp, pageX, pageY, ticket) {
     clearCursor(vp);
     return;
   }
-  drawCursor(vp, client.x, client.y);
+  drawCursor(vp, client.x, client.y, ticket);
 }
 
 function drawCursorMpr(vp, pageX, pageY, ticket) {
@@ -17436,18 +17522,25 @@ function drawCursorMpr(vp, pageX, pageY, ticket) {
     clearCursor(vp);
     return;
   }
-  drawCursor(vp, client.x, client.y);
+  // D3: the reply's plane pixel is placed through the same turn the
+  // cell's own image takes, the step volumePoint undoes on the way in, so
+  // a turned cell reads the drawn point back at the answered page pixel.
+  const turned = volumeReturnPoint(volumeTurnAbout(vp), client.x, client.y);
+  drawCursor(vp, turned.x, turned.y, ticket);
 }
 
 // The two full-span lines and the point are the library's own, F-088's
 // shape the lead ruling keeps, placed at the reply's page point through
 // the cell's own layout transform. The page projects nothing.
-function drawCursor(vp, clientX, clientY) {
+function drawCursor(vp, clientX, clientY, ticket) {
   const layer = vp && vp.dom && vp.dom.cursor;
   if (!layer || !cursorState.on) return;
   loadLibrary().then((core) => {
     if (!core || typeof core.crosshairLines !== "function" || typeof core.referenceCursor !== "function") return;
-    if (!cursorState.on || vp.remoteDisplayed || vp.signalDisplayed) return;
+    // N4: the library's first load answers late, so the callback re-checks
+    // the ticket the draw went out under, beside the toggle, so a clear
+    // that landed while it loaded stays cleared.
+    if (!cursorState.on || ticket !== cursorState.ticket || vp.remoteDisplayed || vp.signalDisplayed) return;
     const box = vp.dom.cell.getBoundingClientRect();
     if (!box.width || !box.height) return;
     const lines = core.crosshairLines(clientX - box.left, clientY - box.top, box.width, box.height);
@@ -17528,21 +17621,52 @@ function volumePlaneClient(facts, rect, pageX, pageY) {
   };
 }
 
+// The cell's display turn, written once for both directions, D3: the
+// unturned client point of a turned one and the turned client point of an
+// unturned one, each about the cell's centre. volumePoint and
+// cursorMprPixel read the pointer through the first, and drawCursorMpr
+// places the worker's page pixel through the second, the same turn the
+// cell's own image takes through the wrap's rotate.
+function volumeTurnAbout(vp) {
+  const cellBox = vp.dom.cell.getBoundingClientRect();
+  const rad = vp.rotation * Math.PI / 180;
+  return {
+    centreX: cellBox.left + cellBox.width / 2,
+    centreY: cellBox.top + cellBox.height / 2,
+    cos: Math.cos(rad),
+    sin: Math.sin(rad),
+  };
+}
+
+// The unturned client point of a turned one, the pointer's step inward.
+function volumeUnturnPoint(turn, clientX, clientY) {
+  const x = clientX - turn.centreX;
+  const y = clientY - turn.centreY;
+  return {
+    x: turn.centreX + x * turn.cos + y * turn.sin,
+    y: turn.centreY - x * turn.sin + y * turn.cos,
+  };
+}
+
+// The turned client point of an unturned one, the draw's step outward,
+// the inverse of volumeUnturnPoint about the same centre.
+function volumeReturnPoint(turn, x, y) {
+  const dx = x - turn.centreX;
+  const dy = y - turn.centreY;
+  return {
+    x: turn.centreX + dx * turn.cos - dy * turn.sin,
+    y: turn.centreY + dx * turn.sin + dy * turn.cos,
+  };
+}
+
 // The pointer's integer pixel on the plane's grid for an MPR source, the
 // pointer taken back through the cell's display turn, the same step
 // volumePoint takes, then mapped through the canvas's unturned box.
 function cursorMprPixel(vp, want) {
   const box = volumePlaneBox(vp);
   if (!box || !vp.mprFacts) return null;
-  const cellBox = vp.dom.cell.getBoundingClientRect();
-  const rad = -vp.rotation * Math.PI / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  const x = want.clientX - (cellBox.left + cellBox.width / 2);
-  const y = want.clientY - (cellBox.top + cellBox.height / 2);
-  return volumeProbePixel(vp.mprFacts, box,
-    cellBox.left + cellBox.width / 2 + x * cos - y * sin,
-    cellBox.top + cellBox.height / 2 + x * sin + y * cos);
+  const unturned = volumeUnturnPoint(volumeTurnAbout(vp), want.clientX, want.clientY);
+  return volumeProbePixel(vp.mprFacts, box, unturned.x, unturned.y);
 }
 
 // A window committed in the outlined viewport goes to every other shown one
@@ -18585,20 +18709,14 @@ function volumePoint(vp, event) {
   if (!canvas || !vp.mprFacts) return null;
   const cellBox = vp.dom.cell.getBoundingClientRect();
   if (!cellBox.width || !cellBox.height || !canvas.offsetWidth || !canvas.offsetHeight) return null;
-  const rad = -vp.rotation * Math.PI / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  const x = event.clientX - (cellBox.left + cellBox.width / 2);
-  const y = event.clientY - (cellBox.top + cellBox.height / 2);
-  const unturned = {
+  const unturned = volumeUnturnPoint(volumeTurnAbout(vp), event.clientX, event.clientY);
+  const box = {
     left: cellBox.left + canvas.offsetLeft,
     top: cellBox.top + canvas.offsetTop,
     width: canvas.offsetWidth,
     height: canvas.offsetHeight,
   };
-  const pixel = volumeProbePixel(vp.mprFacts, unturned,
-    cellBox.left + cellBox.width / 2 + x * cos - y * sin,
-    cellBox.top + cellBox.height / 2 + x * sin + y * cos);
+  const pixel = volumeProbePixel(vp.mprFacts, box, unturned.x, unturned.y);
   if (!pixel) return null;
   return { x: pixel.column + 0.5, y: pixel.row + 0.5, width: vp.mprFacts.width, height: vp.mprFacts.height };
 }
@@ -18668,6 +18786,12 @@ function volumeTrap() {
   volumeStagedKeys.clear();
   volumeStageWaiters.clear();
   volumeSeriesIds.clear();
+  // F-252, S3: the trap ends any cursor exchange in flight, dropping the
+  // queued worker message and leaving busy to the next exchange, once per
+  // trap, not once per cell.
+  volumeCursorQueued = null;
+  cursorState.busy = false;
+  cursorFlight += 1;
   for (const vp of viewports) {
     if (!mprCell(vp) || !vp.dom) continue;
     vp.mprGeneration += 1;

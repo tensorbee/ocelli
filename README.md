@@ -493,7 +493,8 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    layout (Layout `G`, which opens a 3 by 3 picker, Four images `Shift G`,
    which shows four neighbouring images in the outlined viewport, the MPR
    preset, which has no key, Link,
-   Reference lines, Slice intersection and Overlay grid, which have no key),
+   Reference lines, Slice intersection, Overlay grid and Linked cursor,
+   which have no key),
    and Key image, Headers, Fit, One to one, Reset and Full screen. Rotate
    planar and Magnify lens take no key. Key image
    flags the image, and Save marks
