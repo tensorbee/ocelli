@@ -6723,9 +6723,10 @@ async function showIndex(vp, next) {
   // neighbour's key at once, and a prefetch scheduled before the draw put
   // three speculative renders on the wire ahead of the frame the reader
   // asked for, which a server that answers in order served fourth. The
-  // pump schedules from its own send point, and a cache hit paints
-  // synchronously and schedules after the paint. A held viewport schedules
-  // when its trial's ending repaints it.
+  // pump schedules from the visible reply, and only while the viewport
+  // still names the state that request was sent under, and a cache hit
+  // paints synchronously and schedules after the paint. A held viewport
+  // schedules when its trial's ending repaints it.
   // A series that is still to get its window is drawn only once it has it,
   // so no grey of this image's own window is taken from the cache first.
   const hit = videoImage(image) || seriesWindowWanted(vp, image) ? null : takeGrey(cacheKey(image, vp));
@@ -6844,12 +6845,16 @@ async function pumpMain(vp) {
           break;
         }
         const transport = { file: null };
-        // Review pass 7, D1. The neighbours are scheduled from the visible
-        // request's own send point: the builder calls back once the request
-        // is dispatched, so a server that answers in order serves the frame
-        // the reader is looking at first, ahead of any speculative
-        // neighbour render.
-        const grey = await fetchGrey(image, vp, { owner: vp, purpose: "render", signal: vp.mainAbort.signal, current: () => !moved() && !vp.videoTrial, transport, sent: () => schedulePrefetch(vp) });
+        // Review pass 12, D1. The neighbours are scheduled from the visible
+        // reply, and only while the viewport still names the state the
+        // request was sent under: a reply that arrives after a second
+        // change, a second zoom step among them, is stale, so its own
+        // callback schedules nothing and the pump's next request, the
+        // visible draw for the new state, is dispatched first. The new
+        // state's neighbours are then scheduled from that draw's own reply,
+        // so a server that answers in order serves the frame the reader is
+        // looking at first, ahead of any speculative neighbour render.
+        const grey = await fetchGrey(image, vp, { owner: vp, purpose: "render", signal: vp.mainAbort.signal, current: () => !moved() && !vp.videoTrial, transport, sent: () => { if (!moved()) schedulePrefetch(vp); } });
         if (moved()) {
           if (supersededByChoice()) break;
           continue;
@@ -7949,7 +7954,7 @@ function schedulePrefetch(vp) {
   const series = seriesOf(vp);
   if (!series || !series.images.length) return;
   // F-227. Nothing is fetched at an image's own window while its series
-  // window is on its way. `pumpMain` schedules from its own send point,
+  // window is on its way. `pumpMain` schedules from the visible reply,
   // which the window's arrival precedes (review pass 7, D1).
   if (seriesWindowWanted(vp, currentImage(vp))) return;
   const count = series.images.length;

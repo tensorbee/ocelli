@@ -524,6 +524,61 @@ describe("page lifecycle and subordinate consumers", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(remember).not.toHaveBeenCalled();
   });
+  it("schedules the neighbour prefetch from a current visible reply alone", async () => {
+    // F-246, the lead ruling after review pass 12, S1 and D1. The ordering
+    // is pinned deterministically, in two halves that compose the real
+    // chain. postPreview's half: the caller's `sent` runs only once a
+    // non-410 reply is held, never at the send, so the prefetch is never
+    // scheduled in the same task as the visible fetch. The pump's half: the
+    // `sent` the pump hands down reads the viewport at the reply, so a
+    // reply for a viewport that moved while the draw rendered schedules
+    // nothing, and the current reply's `sent` schedules the neighbours
+    // exactly once. Each case is red under a schedule made at the send
+    // point or from a stale reply.
+    const f = fixture();
+    const plain = { file: f.file, frame: 1, info: { colour: false }, seriesKey: "s" };
+    {
+      const sent = vi.fn(), pending = held<Response>();
+      const p = page([...common, "postPreview"], { filePosts: new Map([[f.file, "a.b"]]), ensureFile: async () => "a.b", sendPreview: vi.fn(() => pending.promise) });
+      const work = p.call<Promise<Response>>("postPreview", plain, {}, undefined, { sent });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(sent).not.toHaveBeenCalled();
+      pending.resolve(new Response(null, { status: 200 }));
+      await work;
+      expect(sent).toHaveBeenCalledTimes(1);
+    }
+    {
+      const sent = vi.fn(), send = vi.fn(async () => new Response(null, { status: 410 }));
+      const p = page([...common, "postPreview"], { filePosts: new Map([[f.file, "a.b"]]), ensureFile: vi.fn(async () => "a.b"), sendPreview: send });
+      const response = await p.call<Promise<Response>>("postPreview", plain, {}, undefined, { sent });
+      expect(response.status).toBe(410);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(sent).not.toHaveBeenCalled();
+    }
+    {
+      const sent = vi.fn();
+      const p = page([...common, "postPreview"], { filePosts: new Map([[f.file, "a.b"]]), ensureFile: async () => "a.b",
+        sendPreview: async () => { throw new Error("the connection dropped"); } });
+      await expect(p.call<Promise<unknown>>("postPreview", plain, {}, undefined, { sent })).rejects.toThrow("the connection dropped");
+      expect(sent).not.toHaveBeenCalled();
+    }
+    {
+      const schedule = vi.fn();
+      let calls = 0;
+      const vp = { ...f.owner, paintedImage: null, mainBusy: false, mainAbort: new AbortController(), tileMode: false };
+      const p = page([...common, "pumpMain"], { currentImage: () => plain, drawable: () => true, cellShown: () => true,
+        cacheKey: () => "k", seriesWindowWanted: () => false, paintHeld: () => false, schedulePrefetch: schedule, applyGrey: vi.fn(() => true),
+        fetchGrey: async (_image: unknown, _view: unknown, options: { sent: () => void }) => {
+          calls += 1;
+          if (calls === 1) vp.viewIndex = 2;
+          options.sent();
+          return { width: 1, height: 1, channels: 1 };
+        } });
+      await p.call<Promise<boolean>>("pumpMain", vp);
+      expect(calls).toBe(2);
+      expect(schedule).toHaveBeenCalledTimes(1);
+    }
+  });
 });
 
 

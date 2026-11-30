@@ -2541,7 +2541,10 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
     // neighbour. The row makes ten changes, invert toggles and a scroll
     // down and back, and on every one that sends the visible request
     // beside a neighbour asserts that the visible request finished before
-    // any neighbour did.
+    // any neighbour did. The ordering's deterministic weight sits in the
+    // page-video.test.ts unit row, which holds the visible reply by hand
+    // and pins the schedule case by case, so this probabilistic row stays
+    // as the admission-order corroboration on the real wire.
     const orderPage = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
     orderPage.setDefaultTimeout(30000);
     try {
@@ -2642,6 +2645,117 @@ async function runLocal(browser, binary, folder, oneFolder, observations) {
       await waitGateIdle(orderPage);
     } finally {
       await orderPage.close();
+    }
+
+    // D1, the lead ruling after review pass 12. A second zoom made while
+    // the first zoom's visible draw still renders must not put the new
+    // state's neighbour on the wire ahead of the new state's visible draw.
+    // The pump schedules the neighbours from the visible reply, and only
+    // while the viewport still names the state the request was sent under,
+    // so the first zoom's stale reply schedules nothing and the first
+    // request after the second zoom is the second zoom's own visible draw,
+    // with its neighbours scheduled from that draw's reply. The row zooms
+    // to near 4400 square, waits only for the first request's dispatch, and
+    // then zooms to near 4800 square inside the same render: a display
+    // reply at this extent takes about three seconds on this host, so the
+    // second zoom, made within milliseconds of the first dispatch, cannot
+    // be overtaken by the first reply. No route interception: the requests
+    // are observed through page.on("request") and "requestfinished". The
+    // page-video.test.ts unit row pins the ordering case by case with a
+    // held reply stub, so this row is the real-wire corroboration of the
+    // zoom-twice gesture.
+    const rezoomPage = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 1 });
+    rezoomPage.setDefaultTimeout(30000);
+    try {
+      const rezoomLog = [];
+      const rezoomT0 = Date.now();
+      rezoomPage.on("request", (request) => {
+        if (!request.url().endsWith("/preview")) return;
+        const entry = {
+          id: request.headers()["x-ocelli-file"] || null,
+          width: request.headers()["x-ocelli-display-width"] || null,
+          sent: Date.now() - rezoomT0,
+          finished: null,
+          failed: false,
+        };
+        rezoomLog.push(entry);
+        request._rezoomEntry = entry;
+      });
+      rezoomPage.on("requestfinished", (request) => {
+        if (request._rezoomEntry) request._rezoomEntry.finished = Date.now() - rezoomT0;
+      });
+      rezoomPage.on("requestfailed", (request) => {
+        if (request._rezoomEntry) {
+          request._rezoomEntry.failed = true;
+          request._rezoomEntry.finished = Date.now() - rezoomT0;
+        }
+      });
+      await rezoomPage.goto(server.url);
+      await rezoomPage.locator("#folder").setInputFiles(folder);
+      await rezoomPage.waitForFunction(() => activeViewport().imageWidth, null, { timeout: 20000 });
+      await rezoomPage.locator("#layout").click();
+      await rezoomPage.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
+      await rezoomPage.waitForFunction(() => Boolean(viewports[1] && viewports[1].imageWidth), null, { timeout: 20000 });
+      await choose(rezoomPage, 0, 1);
+      await waitDisplayReply(rezoomPage, 0);
+      await waitSettled(rezoomPage, 0);
+      await rezoomPage.evaluate(() => setActive(0));
+      await waitGateIdle(rezoomPage);
+      const rezoomMark = rezoomLog.length;
+      const rezoomZoom = (target) => rezoomPage.evaluate((target) => {
+        const vp = viewports[0];
+        const rect = vp.dom.canvas.getBoundingClientRect();
+        zoomAt(vp, rect.left + rect.width / 2, rect.top + rect.height / 2, target / (32 * vp.scale));
+        return { scale: vp.scale };
+      }, target);
+      const rezoomFirst = await rezoomZoom(4400);
+      const rezoomWantFirst = Math.round(32 * rezoomFirst.scale);
+      for (let waited = 0; rezoomLog.length === rezoomMark && waited < 200; waited += 1) {
+        await rezoomPage.waitForTimeout(50);
+      }
+      assert.ok(rezoomLog.length > rezoomMark,
+        "the first zoom's visible request was dispatched");
+      assert.ok(rezoomLog[rezoomMark].finished === null,
+        "the second zoom is made while the first zoom's visible draw renders");
+      const rezoomSecond = await rezoomZoom(4800);
+      const rezoomWantSecond = Math.round(32 * rezoomSecond.scale);
+      assert.ok(Math.abs(rezoomWantFirst - 4400) <= 40,
+        "the row's first zoom is near 4400 square");
+      assert.ok(Math.abs(rezoomWantSecond - 4800) <= 40,
+        "the row's second zoom is near 4800 square");
+      await waitBacking(rezoomPage, 0, [rezoomWantSecond, rezoomWantSecond]);
+      await waitSettled(rezoomPage, 0);
+      await waitGateIdle(rezoomPage);
+      const rezoomRequests = rezoomLog.slice(rezoomMark);
+      assert.ok(rezoomRequests.every((entry) => entry.finished !== null),
+        "every request the row sent finished");
+      const rezoomVis = await rezoomPage.evaluate(() => filePosts.get(currentImage(viewports[0]).file));
+      const rezoomAlive = rezoomRequests.filter((entry) => !entry.failed);
+      const rezoomVisible = rezoomAlive.filter((entry) => entry.id === rezoomVis);
+      const rezoomNeighbours = rezoomAlive.filter((entry) => entry.id !== rezoomVis);
+      assert.ok(rezoomVisible.length >= 2,
+        "the row sent the first zoom's visible draw and the second zoom's visible draw");
+      const rezoomNew = rezoomVisible[rezoomVisible.length - 1];
+      assert.ok(Math.abs(Number(rezoomNew.width) - rezoomWantSecond) <= 40,
+        "the last visible request is the second zoom's own visible draw");
+      assert.ok(rezoomNeighbours.length >= 1,
+        "the second zoom's reply scheduled a neighbour, so the row exercises the ordering");
+      for (const neighbour of rezoomNeighbours) {
+        assert.ok(neighbour.sent > rezoomNew.sent,
+          "no neighbour was dispatched before the new state's visible draw was");
+        assert.ok(neighbour.finished > rezoomNew.finished,
+          "the new state's visible draw finished before a neighbour did");
+      }
+      console.error("case measured:", "zoom 4400 then 4800 inside one render",
+        JSON.stringify({
+          requests: rezoomAlive.length,
+          visible: rezoomVisible.length,
+          neighbours: rezoomNeighbours.length,
+          firstWant: rezoomWantFirst,
+          secondWant: rezoomWantSecond,
+        }));
+    } finally {
+      await rezoomPage.close();
     }
   } finally {
     stopByPid(server.pid);
