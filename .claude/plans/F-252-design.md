@@ -1418,3 +1418,11 @@ Redesign review passes 1 and 2 against the delivered volume worker route. Pass 2
 - **S2.** Rows drive each of `follow`'s two `Unavailable` refusals and assert `Unavailable`, so mapping either to `Edge` goes red. The review names the rows.
 - **Plan correction for slice C.** `page_inside` is new in `sync.rs`, not moved from `value.rs`, which has no such function. Slice C moves `value.rs`'s half-pixel rule onto the shared functions and removes the copy at `value.rs:49`.
 - **Nitpicks.** The test header names V's fixture and attributes truthfully, the redundant `assert_ne` rows go, the comment's sign matches its assertion, the unreachable `u8::try_from` reports its own error or is removed, and the unit rows that the plan's Tests table places in `sync.rs` move there.
+
+## Lead rulings after slice D review pass 1, 2026-11-30
+
+- **D1.** The worker reads the draw distance from the hold's own offset, the same value `HeldPlane::follow` compares against the threshold, never a recomputation from `index_through_point`. Slice A's offset helper becomes public in `ocelli-volume` (re-exported through `ocelli_viewport::link` too, as Scope item 1's items are), and `cursor_distance` calls it. A row holds a 3 mm, 8-slice series at k 7 with the point 5 mm beyond and asserts the worker answers threshold, as the follow does, red with the recomputation restored.
+- **D2.** A row holds a stack position whose acquired-to-spatial mapping is not its own index, so skipping `stack_slice` in `cursor_held_index` goes red.
+- **D3.** The exact-length row also feeds a record one byte longer and asserts the refusal, so a `<` floor goes red.
+- **S1.** `cursor_whole_index` calls `plane_index` rather than copying it, the worker shares `parse_request`'s mode table and names the oblique mode by that table, and no new `as` cast is added. **S2.** A row pins a refusal's residency and stamp echo. **S3.** `runCursor` either uses each target's resolved residency or does not resolve it. **S4.** The review's sagittal x 0.25 row (moved, distance -0.25) and the page assertion on the z 9 row are added.
+- **N1.** The distance field's doc is true for threshold and edge answers. **N2.** A Frame of Reference UID over 64 bytes, the PS3.5 Table 6.2-1 limit for UI, is refused by name rather than truncated.
