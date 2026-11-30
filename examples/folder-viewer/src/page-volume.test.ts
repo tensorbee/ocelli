@@ -15,7 +15,7 @@
  * lead rulings after slice D review pass 1 before the implementation was
  * written: the plane modes 0 acquired, 1 axial, 2 sagittal, 3 coronal, 4
  * oblique and the window function wire codes 0 LINEAR, 1 LINEAR_EXACT, 2
- * SIGMOID of `crates/ocelli-wasm/src/volume.rs`'s export docs, the 56-byte
+ * SIGMOID of `crates/ocelli-wasm/src/volume.rs`'s export docs, the 64-byte
  * facts record's fields the volume worker's facts reply parses, the stack
  * order the page already sorts by Instance Number, then file name, then
  * frame, and the D8 ruling that a named plane's still index runs over that

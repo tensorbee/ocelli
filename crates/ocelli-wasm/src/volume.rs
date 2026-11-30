@@ -68,8 +68,8 @@ use ocelli_viewport::ring::{EventRing, RING_CAPACITY};
 use ocelli_viewport::view::View;
 use ocelli_volume::{
     FrameOfReferenceUid, ModalityLutKind, ObliquePlane, OrthoImage, PlaneName, PlaneRecord,
-    PlaneSample, Volume, VolumeError, VoxelKind, frame_plane, group_planes, named_plane,
-    oblique_plane,
+    PlaneSample, SlabImage, SlabPlane, Volume, VolumeError, VoxelKind, frame_plane, group_planes,
+    named_plane, named_slab_frame, named_slab_reach, oblique_plane, oblique_slab_frame,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -163,9 +163,11 @@ pub enum VolumeRefusal {
     /// The viewport is sampling linearly. The reslice is not blended
     /// again, and the refusal comes before the image is read.
     SecondInterpolant,
-    /// Tier C holds no device image. Unreachable on the worker's own
-    /// routes, which dispatch by tier before any present, and named so a
-    /// new variant asks for its own code instead of inheriting silently.
+    /// Tier C holds no device image. F-253's slab route reaches this
+    /// variant on every tier C cell at a thickness above 0, Q2's ruling,
+    /// where F-203's own routes dispatch by tier before any present. Named
+    /// so a new variant asks for its own code instead of inheriting
+    /// silently.
     TierCUnavailable,
     /// The render graph refused a call the plane or window path made, the
     /// graph's own error text carried for the status reply's detail.
@@ -278,6 +280,31 @@ pub enum VolumeRefusal {
     /// [`resize_surface_refusal`], so the host check names this dead.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     SurfaceCreate,
+    /// The slab plane is wider or taller than the adapter's
+    /// `max_texture_dimension_3d`, or the thickness counts more samples
+    /// than it, F-253's ceiling, ruling Q4. Nothing is allocated and the
+    /// cell keeps its drawn record.
+    SlabExtent,
+    /// The request's host bytes do not fit beside the bytes the graph's
+    /// slab bindings still hold, F-253's `held + request` rule, the
+    /// redesign's ruling on review D5. Nothing is allocated.
+    SlabBudget,
+    /// The blend wire code is not 0 composite, 1 MIP, 2 MinIP or 3
+    /// average, the shader's own codes.
+    SlabBlend,
+    /// The graph has no free slot for the cell's second render row, the
+    /// ruling on Q3. The capacity is the same limit F-203 already holds
+    /// and the cell keeps its plane.
+    #[allow(dead_code)]
+    SlabCapacity,
+    /// A named slab's half thickness reaches past the volume's first or
+    /// last index, where every pixel would be absent, ruling OQ2. The
+    /// reply carries the in-volume maximum beside the drawn record.
+    SlabIncomplete,
+    /// The probe ran against a cell that holds a slab, the ruling on Q5:
+    /// the probe refuses by name on a slab cell, as F-203 refuses
+    /// per-frame tools on an MPR cell.
+    SlabProbe,
 }
 
 impl VolumeRefusal {
@@ -325,18 +352,20 @@ impl VolumeRefusal {
                 // produce them.
                 VolumeError::PlaneOutOfRange { .. } => 26,
                 VolumeError::ObliquePlane => 27,
-                // The level, brick and slab refusals are the slab and
-                // level stories' own exports on this module and cannot
-                // arise on the construct or plane paths, which assemble
-                // and reslice level 0 only. Named here so a new variant
-                // asks for its own code instead of inheriting silently.
+                // The level and brick refusals are the level story's own
+                // exports on this module and cannot arise on the construct
+                // or plane paths, which assemble and reslice level 0 only.
+                // F-253 moved the slab thickness and normal out of this
+                // lump onto their own codes 59 and 60, so 28 names the
+                // level lump alone. Named here so a new variant asks for
+                // its own code instead of inheriting silently.
                 VolumeError::LevelAbsent { .. }
                 | VolumeError::LevelShape
                 | VolumeError::BrickNotReady { .. }
                 | VolumeError::SliceNotPresent { .. }
-                | VolumeError::BrickCut { .. }
-                | VolumeError::SlabThickness
-                | VolumeError::SlabNormal => 28,
+                | VolumeError::BrickCut { .. } => 28,
+                VolumeError::SlabThickness => 59,
+                VolumeError::SlabNormal => 60,
             },
             Self::NoCell => 29,
             Self::UnknownResidency => 30,
@@ -372,6 +401,15 @@ impl VolumeRefusal {
             Self::NoAlphaMode => 56,
             Self::SurfaceFormat => 57,
             Self::SurfaceCreate => 58,
+            // F-253's slab refusals, from 59 after SurfaceCreate's 58: the
+            // thickness and normal leave the level lump's 28 for their own
+            // codes, and each admission refusal answers for itself.
+            Self::SlabExtent => 61,
+            Self::SlabBudget => 62,
+            Self::SlabBlend => 63,
+            Self::SlabCapacity => 64,
+            Self::SlabIncomplete => 65,
+            Self::SlabProbe => 66,
         }
     }
 
@@ -451,6 +489,12 @@ impl VolumeRefusal {
             Self::NoAlphaMode => "no-alpha-mode",
             Self::SurfaceFormat => "surface-format",
             Self::SurfaceCreate => "surface-create",
+            Self::SlabExtent => "slab-extent",
+            Self::SlabBudget => "slab-budget",
+            Self::SlabBlend => "slab-blend",
+            Self::SlabCapacity => "slab-capacity",
+            Self::SlabIncomplete => "slab-incomplete",
+            Self::SlabProbe => "slab-probe",
         }
     }
 }
@@ -722,6 +766,59 @@ struct CellPlane {
     stamp: PlaneStamp,
 }
 
+/// The host bytes one held slab sample costs in the graph's `SlabStamp`:
+/// one `SlabSampleStamp` entry per sample, an enum of a `u32` payload and
+/// a discriminant, the same shape as [`PlaneSample`] (`Present(f32)` or
+/// `Absent`), so the entry measures `size_of::<PlaneSample>()` bytes. The
+/// shape claim is pinned against that `size_of` in the test
+/// `the_slab_byte_constants_are_pinned`, never assumed.
+const SLAB_STAMP_SAMPLE_BYTES: u64 = 8;
+
+/// The host bytes one requested slab sample costs at its peak, `Br`: the
+/// resident [`SlabImage`] sample (one [`PlaneSample`]), `pre_apply_slab`'s
+/// clone (a second `PlaneSample` run), the incoming stamp's per-sample
+/// entry (the [`SLAB_STAMP_SAMPLE_BYTES`] shape), and the value texel. The
+/// stored-value texture's format is the first preserving candidate
+/// `selected_stored_format` can sample, one of `R32Float`, `Rg32Float` or
+/// `Rgba32Float`, so the texel is at most 16 bytes and the ceiling takes
+/// the largest candidate: a format an adapter selects can never undercut
+/// the budget.
+const SLAB_REQUEST_SAMPLE_BYTES: u64 = 40;
+
+/// The worker's slab host budget, in bytes, the `held + request` rule's
+/// ceiling, ruling Q4. Measured against the largest corpus series, 27
+/// instances of 340 by 340: a full-thickness slab over it holds
+/// 340 * 340 * 27 = 3,121,200 samples, a request of
+/// 3,121,200 * 40 = 124,848,000 bytes and a stamp of
+/// 3,121,200 * 8 = 24,969,600 bytes. Five concurrent full-thickness slabs
+/// cost five stamps plus one request, 5 * 24,969,600 + 124,848,000 =
+/// 249,696,000 bytes, inside the budget, and a sixth's request pushes the
+/// total to 274,665,600, above it, so the budget holds five full slabs of
+/// the largest corpus series and no more. Pinned in
+/// `the_slab_byte_constants_are_pinned`.
+const SLAB_HOST_BYTES: u64 = 268_435_456;
+
+/// One cell's held slab, F-253 slice 3a: the admitted request's frame, the
+/// sample grid computed in the worker's linear memory, the wire blend, the
+/// thickness and the page fields of the request. Slice 4 reads it for the
+/// GPU upload and draw, so no sample crosses to JavaScript from here.
+struct CellSlab {
+    plane: SlabPlane,
+    image: SlabImage,
+    blend: u32,
+    thickness_mm: f64,
+    /// The request's own page fields, compared bit for bit by the blend
+    /// change and staged beside the upload in slice 4.
+    mode: u32,
+    index: f64,
+    horizontal: f64,
+    vertical: f64,
+    /// The patient row and column cosines the facts letters read, PS3.3
+    /// C.7.6.1.1.1.
+    row_patient: [f64; 3],
+    column_patient: [f64; 3],
+}
+
 /// The tier C draw slot of one cell: the pre-sized raster, the output
 /// bytes the wasm32 glue blits into the cell's canvas, and the
 /// presentation a window or residency change rebuilds before the next
@@ -753,6 +850,11 @@ struct PlaneFacts {
     /// width and the VOI LUT Function the drawn pixels name, `None` only
     /// when no window was applied at all.
     window: Option<(f32, f32, VoiFunction)>,
+    /// The maximum thickness a slab over this plane admits, F-253's
+    /// trailing field, ruling S3: 0 on tier C, the in-volume, budgeted
+    /// maximum on tiers A and B, so the control shows the maximum before
+    /// the first slab draw and it follows the still index.
+    max_thickness_mm: f64,
 }
 
 /// The probe reply's fixed record, copied out in the `copy_state` pattern:
@@ -939,8 +1041,8 @@ struct VolumeWorker {
     /// large enough to move tiny volumes near 256 MiB, so the eviction
     /// tests shrink the field through `set_residency_budget`.
     residency_budget: u64,
-    /// The code of the refusal the most recent construct, plane or window
-    /// call answered, 0 after a call that drew, S2's reply the worker names
+    /// The code of the refusal the most recent construct, plane, slab or
+    /// window call answered, 0 after a call that drew, S2's reply the worker names
     /// without a ring read, S3: the ring drains once per animation frame,
     /// never after each message.
     last_refusal: u32,
@@ -951,6 +1053,27 @@ struct VolumeWorker {
     /// nothing, D2's pass 9 ruling keeps the record's contents the graph's
     /// own held identity.
     draw_nonce: u64,
+    /// The adapter's `max_texture_dimension_3d`, F-253's sample-count
+    /// ceiling, ruling Q4. The wasm32 glue sets it from the resolved
+    /// context's caps at the bind, slice 4's wiring. Until then the field
+    /// holds the HLD section 7 tier B floor of 256, the conservative
+    /// bound, so a ceiling computed before the glue's set cannot
+    /// overpromise.
+    slab_max_tex_3d: u32,
+    /// The host bytes every slab binding in the graph still keeps, every
+    /// cell's, times [`SLAB_STAMP_SAMPLE_BYTES`], F-253's `held` input.
+    /// The wasm32 glue reads it from each row's `held_slab` width, height
+    /// and count, slice 4's wiring, so a host test sets it directly.
+    slab_held_bytes: u64,
+    /// The slab host budget, [`SLAB_HOST_BYTES`] in production and the
+    /// tests' seam value after `set_slab_host_budget`, the residency
+    /// budget's pattern.
+    slab_host_budget: u64,
+    /// The number of `slab_samples` calls the worker has made, F-253's
+    /// counter, read by the host tests of AC11, AC12 and AC16. A ceiling
+    /// refusal never moves it, because the admission runs before the grid
+    /// is computed.
+    slab_sample_calls: u64,
     #[cfg(not(target_arch = "wasm32"))]
     next_address: u32,
     /// Each GPU cell's retained canvas, one slot per viewport, AC22 and
@@ -989,6 +1112,14 @@ struct Cell {
     drawn: Option<PlaneStamp>,
     /// The last plane's facts, the reply the page's aspect path consumes.
     facts: Option<PlaneFacts>,
+    /// The cell's held slab, F-253 slice 3a, `None` until an admitted slab
+    /// request and cleared by the next plane request, which moves the cell
+    /// back to its plane row.
+    slab: Option<CellSlab>,
+    /// The maximum thickness a slab over the cell's current presentation
+    /// admits, F-253's ruling S3. 0 on tier C, the requested frame's
+    /// maximum after every admitted or ceiling-refused slab request.
+    slab_max_mm: f64,
     /// The generation the recovery planner bumps. No export returns it
     /// and no path compares it yet: the page replies that carry it are
     /// slice D's, so the stale-against-the-re-show rule describes nothing
@@ -1028,6 +1159,10 @@ impl VolumeWorker {
             last_refusal: 0,
             next_use: 0,
             draw_nonce: 0,
+            slab_max_tex_3d: 256,
+            slab_held_bytes: 0,
+            slab_host_budget: SLAB_HOST_BYTES,
+            slab_sample_calls: 0,
             #[cfg(not(target_arch = "wasm32"))]
             next_address: 1,
             #[cfg(target_arch = "wasm32")]
@@ -1041,6 +1176,32 @@ impl VolumeWorker {
     #[cfg(test)]
     fn set_residency_budget(&mut self, budget: u64) {
         self.residency_budget = budget;
+    }
+
+    /// Point the slab sample-count ceiling at a test value, the residency
+    /// budget seam's pattern, F-253's AC12 rows.
+    #[cfg(test)]
+    fn set_slab_max_tex_3d(&mut self, max_tex_3d: u32) {
+        self.slab_max_tex_3d = max_tex_3d;
+    }
+
+    /// Point the slab host budget at a test value, the residency budget
+    /// seam's pattern, F-253's AC12 rows.
+    #[cfg(test)]
+    fn set_slab_host_budget(&mut self, budget: u64) {
+        self.slab_host_budget = budget;
+    }
+
+    /// One cell's reported slab maximum, the ruling S3 field the facts
+    /// record trails. `None` for an unbound viewport, so a host test can
+    /// tell an absent cell from a reported 0.
+    #[cfg(test)]
+    fn cell_slab_max_mm(&self, viewport: u32) -> Option<f64> {
+        let index = usize::try_from(viewport).ok()?;
+        self.cells
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|cell| cell.slab_max_mm)
     }
 
     /// Advance and return the last-use stamp counter, never through 0.
@@ -1767,6 +1928,8 @@ impl VolumeWorker {
             held: None,
             drawn: None,
             facts: None,
+            slab: None,
+            slab_max_mm: 0.0,
             generation: 0,
             css_width,
             css_height,
@@ -1832,6 +1995,8 @@ impl VolumeWorker {
             held: None,
             drawn: None,
             facts: None,
+            slab: None,
+            slab_max_mm: 0.0,
             generation: 0,
             css_width,
             css_height,
@@ -2080,38 +2245,12 @@ impl VolumeWorker {
             .and_then(Option::as_ref)
             .map(|cell| cell.base)
             .unwrap_or(PlaneName::Axial);
-        let request = parse_request(mode, index, horizontal, vertical).map_err(|r| (r, id))?;
-        // D6's ruling: the acquired plane's index is the page's staged
-        // stack position, and the volume's slices are in spatial order, so
-        // it is mapped through the residency's stack positions to the
-        // volume slice that holds the image, never sent as the stack
-        // position. The named patient planes take spatial indices
-        // directly and pass through unmapped.
-        let request = match request {
-            PlaneRequest::Named(PlaneName::Acquired, stack) => {
-                let out_of_range = || {
-                    (
-                        VolumeRefusal::Volume(VolumeError::PlaneOutOfRange { axis: 2, index }),
-                        id,
-                    )
-                };
-                let residency = self
-                    .residencies
-                    .get(position)
-                    .ok_or((VolumeRefusal::UnknownResidency, id))?;
-                let stack = usize::try_from(stack).map_err(|_| out_of_range())?;
-                let mapped = residency
-                    .stack_slice
-                    .get(stack)
-                    .copied()
-                    .unwrap_or(u32::MAX);
-                if mapped == u32::MAX {
-                    return Err(out_of_range());
-                }
-                PlaneRequest::Named(PlaneName::Acquired, mapped)
-            }
-            other => other,
-        };
+        let residency = self
+            .residencies
+            .get(position)
+            .ok_or((VolumeRefusal::UnknownResidency, id))?;
+        let request =
+            mapped_request(residency, mode, index, horizontal, vertical).map_err(|r| (r, id))?;
         let (geometry, image, background) = {
             let volume = self
                 .residencies
@@ -2125,7 +2264,41 @@ impl VolumeWorker {
             .get(cell_index)
             .and_then(Option::as_ref)
             .and_then(|cell| cell.window);
-        let facts = plane_facts(id, viewport, &geometry, &image, applied_window.as_ref());
+        // Ruling S3: after every plane draw the worker computes the maximum
+        // a slab over that plane admits, so the control shows the maximum
+        // before the first slab draw and it follows the still index. Tier C
+        // reports 0: it can never draw a slab.
+        let is_cpu = self
+            .cells
+            .get(cell_index)
+            .and_then(Option::as_ref)
+            .map(|cell| cell.cpu.is_some())
+            .unwrap_or(true);
+        let max_thickness_mm = if is_cpu {
+            0.0
+        } else {
+            let volume = self
+                .residencies
+                .get(position)
+                .map(|residency| &residency.volume)
+                .ok_or((VolumeRefusal::UnknownResidency, id))?;
+            slab_max_for_plane(
+                volume,
+                base,
+                request,
+                self.slab_max_tex_3d,
+                self.slab_held_bytes,
+                self.slab_host_budget,
+            )
+        };
+        let facts = plane_facts(
+            id,
+            viewport,
+            &geometry,
+            &image,
+            applied_window.as_ref(),
+            max_thickness_mm,
+        );
         // The stamp is the request's own page fields and rides as the
         // identity `show_ortho` stores beside the texture, D1's pass 10
         // ruling: it lives in `CellPlane` beside the image it names, so a
@@ -2234,6 +2407,12 @@ impl VolumeWorker {
                 }
                 cell.held = Some(cell_plane);
                 cell.facts = Some(facts);
+                // A plane request moves the cell back to its plane row,
+                // F-253's mode switching: the held slab's state clears and
+                // the reported maximum follows the drawn plane. The
+                // surface handover itself is slice 4's `move_surface`.
+                cell.slab = None;
+                cell.slab_max_mm = max_thickness_mm;
                 #[cfg(target_arch = "wasm32")]
                 if cell.cpu.is_none() {
                     cell.needs_chain = false;
@@ -2401,6 +2580,272 @@ impl VolumeWorker {
         Ok(())
     }
 
+    /// The `slab` message's worker side, F-253 slice 3a: admit the request
+    /// through the pure admission, compute the sample grid in the worker's
+    /// linear memory, and hold the cell's slab state. The GPU upload and
+    /// draw are slice 4's seam. A thickness of exactly 0 never reaches the
+    /// slab path, Q1's ruling: the cell draws F-203's plane through the
+    /// plane message's own path.
+    ///
+    /// # Errors
+    ///
+    /// [`VolumeRefusal`], named.
+    // The message's own eight fields plus the worker, the plane draw's
+    // shape with the thickness and the blend added.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn slab(
+        &mut self,
+        handle: u32,
+        viewport: u32,
+        mode: u32,
+        index: f64,
+        horizontal: f64,
+        vertical: f64,
+        thickness_mm: f64,
+        blend: u32,
+    ) -> Result<(), VolumeRefusal> {
+        match self.slab_draw(
+            handle,
+            viewport,
+            mode,
+            index,
+            horizontal,
+            vertical,
+            thickness_mm,
+            blend,
+        ) {
+            Ok(()) => Ok(()),
+            Err((refusal, residency)) => {
+                self.push_refused(viewport, refusal.clone(), residency);
+                Err(refusal)
+            }
+        }
+    }
+
+    // The message's own eight fields plus the worker, the plane draw's
+    // shape with the thickness and the blend added.
+    #[allow(clippy::too_many_arguments)]
+    fn slab_draw(
+        &mut self,
+        handle: u32,
+        viewport: u32,
+        mode: u32,
+        index: f64,
+        horizontal: f64,
+        vertical: f64,
+        thickness_mm: f64,
+        blend: u32,
+    ) -> Result<(), (VolumeRefusal, u64)> {
+        let id = u64::from(handle);
+        if handle == 0 {
+            return Err((VolumeRefusal::UnknownResidency, 0));
+        }
+        let Some(position) = self
+            .residencies
+            .iter()
+            .position(|residency| residency.id == id)
+        else {
+            return Err((VolumeRefusal::UnknownResidency, 0));
+        };
+        let cell_index = self.cell_index(viewport).map_err(|refusal| (refusal, id))?;
+        let base = {
+            let cell = self
+                .cells
+                .get(cell_index)
+                .and_then(Option::as_ref)
+                .ok_or((VolumeRefusal::NoCell, id))?;
+            if cell.residency != id {
+                return Err((VolumeRefusal::WrongResidency, id));
+            }
+            // Q1: the thickness of exactly 0 stays on F-203's plane path on
+            // every tier, so a thickness-0 slab message draws the plane.
+            if thickness_mm == 0.0 {
+                return self.plane_draw(handle, viewport, mode, index, horizontal, vertical);
+            }
+            // AC11 and Q2: a tier C cell holds no device image, so every
+            // blend at a thickness above 0 refuses by name and the cell
+            // keeps its plane. The cell check runs first, the admission
+            // order's own first step.
+            if cell.cpu.is_some() {
+                return Err((VolumeRefusal::TierCUnavailable, id));
+            }
+            cell.base
+        };
+        // AC16's blend change on the held slab: the same request with
+        // another blend updates the blend and never re-runs the grid or
+        // the admission. The request fields compare by bits, not by
+        // margin: a different wire value is a different request, and two
+        // identical wire values resolve to the same frame, so a re-request
+        // that would resolve differently never takes this path.
+        let blend_change = {
+            let cell = self.cells.get(cell_index).and_then(Option::as_ref);
+            match cell.and_then(|cell| cell.slab.as_ref()) {
+                Some(held)
+                    if blend <= 3
+                        && held.mode == mode
+                        && held.index.to_bits() == index.to_bits()
+                        && held.horizontal.to_bits() == horizontal.to_bits()
+                        && held.vertical.to_bits() == vertical.to_bits()
+                        && held.thickness_mm.to_bits() == thickness_mm.to_bits() =>
+                {
+                    Some(blend != held.blend)
+                }
+                _ => None,
+            }
+        };
+        if blend_change == Some(true) {
+            let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
+                return Err((VolumeRefusal::NoCell, id));
+            };
+            if let Some(held) = cell.slab.as_mut() {
+                held.blend = blend;
+            }
+        }
+        if blend_change.is_some() {
+            return Ok(());
+        }
+        let (request, own_stamp) = {
+            let cell = self
+                .cells
+                .get(cell_index)
+                .and_then(Option::as_ref)
+                .ok_or((VolumeRefusal::NoCell, id))?;
+            let residency = self
+                .residencies
+                .get(position)
+                .ok_or((VolumeRefusal::UnknownResidency, id))?;
+            let request = mapped_request(residency, mode, index, horizontal, vertical)
+                .map_err(|r| (r, id))?;
+            // The clone of the requesting cell's own held stamp that
+            // `commit_slab` takes, ruling D5, 0 on the cell's first slab.
+            let own_stamp = cell
+                .slab
+                .as_ref()
+                .map(|held| {
+                    u64::from(held.plane.width)
+                        .checked_mul(u64::from(held.plane.height))
+                        .and_then(|pixels| pixels.checked_mul(u64::from(held.image.sample_count)))
+                        .map(|samples| samples.saturating_mul(SLAB_STAMP_SAMPLE_BYTES))
+                        .unwrap_or(u64::MAX)
+                })
+                .unwrap_or(0);
+            (request, own_stamp)
+        };
+        let admission = {
+            let residency = self
+                .residencies
+                .get(position)
+                .ok_or((VolumeRefusal::UnknownResidency, id))?;
+            admit_slab(
+                &residency.volume,
+                request,
+                base,
+                thickness_mm,
+                blend,
+                self.slab_max_tex_3d,
+                self.slab_held_bytes,
+                own_stamp,
+                self.slab_host_budget,
+            )
+        };
+        let admission = match admission {
+            Ok(admitted) => admitted,
+            Err(refused) => {
+                // A refusal whose frame resolved carries the requested
+                // frame's maximum beside the drawn record, ruling S3.
+                if let Some(max) = refused.max_thickness_mm
+                    && let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut)
+                {
+                    cell.slab_max_mm = max;
+                }
+                return Err((refused.refusal, id));
+            }
+        };
+        // The admission passed every ceiling, so the grid is computed now,
+        // the one `slab_samples` call an admitted request makes.
+        let image = {
+            let residency = self
+                .residencies
+                .get(position)
+                .ok_or((VolumeRefusal::UnknownResidency, id))?;
+            residency
+                .volume
+                .slab_samples(admission.plane, thickness_mm)
+                .map_err(|error| (VolumeRefusal::Volume(error), id))?
+        };
+        self.slab_sample_calls = self.slab_sample_calls.saturating_add(1);
+        let absent = slab_absent_columns(&image);
+        {
+            let Some(cell) = self.cells.get_mut(cell_index).and_then(Option::as_mut) else {
+                return Err((VolumeRefusal::NoCell, id));
+            };
+            let letters = edge_letters(admission.row_patient, admission.column_patient);
+            cell.slab = Some(CellSlab {
+                plane: admission.plane,
+                image,
+                blend,
+                thickness_mm,
+                mode,
+                index,
+                horizontal,
+                vertical,
+                row_patient: admission.row_patient,
+                column_patient: admission.column_patient,
+            });
+            cell.slab_max_mm = admission.max_thickness_mm;
+            // In slab mode the cell's facts record names the slab's grid
+            // and its absent column count, so the page's layout path reads
+            // one shape, and the applied window is the cell's own, the
+            // window the slab draws under.
+            cell.facts = Some(PlaneFacts {
+                residency: id,
+                viewport,
+                width: admission.plane.width,
+                height: admission.plane.height,
+                column_mm: admission.plane.column_mm,
+                row_mm: admission.plane.row_mm,
+                absent,
+                letters,
+                window: cell
+                    .window
+                    .map(|applied| (applied.centre, applied.width, applied.function)),
+                max_thickness_mm: admission.max_thickness_mm,
+            });
+        }
+        Ok(())
+    }
+
+    /// One cell's held slab's facts, the `slabFacts` reply's record, F-253
+    /// slice 3a. Empty when the viewport names no cell or the cell holds
+    /// no slab.
+    pub(crate) fn slab_facts(&self, viewport: u32) -> Option<SlabFacts> {
+        let index = usize::try_from(viewport).ok()?;
+        let cell = self.cells.get(index).and_then(Option::as_ref)?;
+        let held = cell.slab.as_ref()?;
+        let letters = edge_letters(held.row_patient, held.column_patient);
+        Some(SlabFacts {
+            facts: PlaneFacts {
+                residency: cell.residency,
+                viewport,
+                width: held.plane.width,
+                height: held.plane.height,
+                column_mm: held.plane.column_mm,
+                row_mm: held.plane.row_mm,
+                absent: slab_absent_columns(&held.image),
+                letters,
+                window: cell
+                    .window
+                    .map(|applied| (applied.centre, applied.width, applied.function)),
+                max_thickness_mm: cell.slab_max_mm,
+            },
+            sample_count: held.image.sample_count,
+            step_mm: held.image.step_mm,
+            thickness_mm: held.thickness_mm,
+            blend: held.blend,
+            index: held.index,
+        })
+    }
+
     /// Put one cell's window back after a refused present or tick, review
     /// N4, and mark the tier C slot's presentation stale so its next
     /// present rebuilds from the restored window.
@@ -2498,6 +2943,12 @@ impl VolumeWorker {
             .ok_or(VolumeRefusal::NoCell)?;
         if cell.residency != id {
             return Err(VolumeRefusal::WrongResidency);
+        }
+        // Q5's ruling: on a slab cell at a thickness above 0 the probe
+        // refuses by name, as F-203 refuses per-frame tools on an MPR
+        // cell. The refusal lands no value and adds no mark.
+        if cell.slab.is_some() {
+            return Err(VolumeRefusal::SlabProbe);
         }
         let held = cell.held.as_ref().ok_or(VolumeRefusal::NoSample)?;
         if column >= held.image.width || row >= held.image.height {
@@ -2644,19 +3095,35 @@ impl VolumeWorker {
             .and_then(|cell| cell.window)
             .ok_or(VolumeRefusal::Window)?;
         let chain = chain_of(&residency.modality, residency.photometric, &window)?;
-        let facts = plane_facts(
-            entry.residency,
-            entry.viewport,
-            &geometry,
-            &image,
-            Some(&window),
-        );
         let cpu = self
             .cells
             .get(index)
             .and_then(Option::as_ref)
             .map(|cell| cell.cpu.is_some())
             .unwrap_or(false);
+        // Ruling S3: the re-show's facts carry the maximum a slab over the
+        // re-shown plane admits, 0 on tier C, the same rule the plane draw
+        // applies.
+        let max_thickness_mm = if cpu {
+            0.0
+        } else {
+            slab_max_for_plane(
+                &residency.volume,
+                entry.base,
+                entry.request,
+                self.slab_max_tex_3d,
+                self.slab_held_bytes,
+                self.slab_host_budget,
+            )
+        };
+        let facts = plane_facts(
+            entry.residency,
+            entry.viewport,
+            &geometry,
+            &image,
+            Some(&window),
+            max_thickness_mm,
+        );
         {
             let Some(cell) = self.cells.get_mut(index).and_then(Option::as_mut) else {
                 return Err(VolumeRefusal::NoCell);
@@ -2801,6 +3268,40 @@ fn parse_request(
     }
 }
 
+/// The request one draw resolves: the parsed request with the acquired
+/// plane's index mapped from the stack position to the spatial slice,
+/// D6's ruling. The volume's slices are in spatial order and the page's
+/// staged positions are in stack order, so the acquired plane's index is
+/// mapped through the residency's stack positions, never sent as the
+/// stack position. The named patient planes take spatial indices directly
+/// and pass through unmapped.
+fn mapped_request(
+    residency: &Residency,
+    mode: u32,
+    index: f64,
+    horizontal: f64,
+    vertical: f64,
+) -> Result<PlaneRequest, VolumeRefusal> {
+    let request = parse_request(mode, index, horizontal, vertical)?;
+    match request {
+        PlaneRequest::Named(PlaneName::Acquired, stack) => {
+            let out_of_range =
+                || VolumeRefusal::Volume(VolumeError::PlaneOutOfRange { axis: 2, index });
+            let stack = usize::try_from(stack).map_err(|_| out_of_range())?;
+            let mapped = residency
+                .stack_slice
+                .get(stack)
+                .copied()
+                .unwrap_or(u32::MAX);
+            if mapped == u32::MAX {
+                return Err(out_of_range());
+            }
+            Ok(PlaneRequest::Named(PlaneName::Acquired, mapped))
+        }
+        other => Ok(other),
+    }
+}
+
 fn plane_index(index: f64) -> Result<u32, VolumeRefusal> {
     let refused = || VolumeRefusal::Volume(VolumeError::PlaneOutOfRange { axis: 2, index });
     if !index.is_finite() || index < 0.0 || index.fract() != 0.0 || index > f64::from(u32::MAX) {
@@ -2853,6 +3354,275 @@ fn resolve_plane(
             Ok((geometry, image, Background::Mask))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// F-253 slice 3a, the slab admission. Parse and admission are pure: the
+// ceilings run before `slab_samples` allocates, and the only inputs the
+// caller supplies beyond the request are the adapter's `max_tex_3d`, the
+// held bytes and the budget.
+// ---------------------------------------------------------------------------
+
+/// Why a slab request was refused, with the reported maximum the reply
+/// carries when the frame and the step resolved for the requested frame.
+/// A refusal before the frame carries none, and the reply keeps the drawn
+/// record's maximum.
+#[derive(Debug)]
+struct SlabRefusal {
+    refusal: VolumeRefusal,
+    max_thickness_mm: Option<f64>,
+}
+
+/// What a successful admission admits: the resolved frame with the patient
+/// cosines the facts letters read, the sample count the thickness counts,
+/// the step along the normal, the largest count the extent and byte
+/// ceilings admit for the plane's grid before the named reach folds in,
+/// and the reported maximum, ruling S3. The sample count, the step and the
+/// ceiling are the host tests' hand-computed pins, AC12 and AC13, and the
+/// drawn slab's own `SlabImage` carries the count and the step slice 4
+/// reads, so the non-test builds read none of the three.
+#[cfg_attr(not(test), allow(dead_code))]
+struct SlabAdmission {
+    plane: SlabPlane,
+    row_patient: [f64; 3],
+    column_patient: [f64; 3],
+    sample_count: u32,
+    step_mm: f64,
+    ceiling: u32,
+    max_thickness_mm: f64,
+}
+
+/// The largest sample count the plane's extent and the host byte budget
+/// admit for one plane grid, saturating at 0. A plane whose width or
+/// height is 0 or above `max_tex_3d` admits nothing. Otherwise the count
+/// is the least of `max_tex_3d` and the largest count whose
+/// `held + request` fits the budget, the request being the plane's pixels
+/// times the count times [`SLAB_REQUEST_SAMPLE_BYTES`] plus the
+/// requesting cell's own stamp clone, ruling D5.
+fn slab_ceiling(
+    width: u32,
+    height: u32,
+    max_tex_3d: u32,
+    held: u64,
+    own_stamp: u64,
+    budget: u64,
+) -> u32 {
+    if width == 0 || height == 0 || width > max_tex_3d || height > max_tex_3d {
+        return 0;
+    }
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    let per_count = pixels.saturating_mul(SLAB_REQUEST_SAMPLE_BYTES);
+    let room = budget
+        .checked_sub(held)
+        .and_then(|rest| rest.checked_sub(own_stamp))
+        .unwrap_or(0);
+    let count = room / per_count;
+    u32::try_from(count).unwrap_or(u32::MAX).min(max_tex_3d)
+}
+
+/// The absent column count of one slab grid: the number of pixels whose
+/// sample column holds at least one absent sample, the LLD's column rule,
+/// docs/lld/volumes.md. Absence is never a stored zero and never a
+/// reduction, so the count is the page's shape for the blanked columns.
+fn slab_absent_columns(image: &SlabImage) -> u32 {
+    let count = usize::try_from(image.sample_count).unwrap_or(0);
+    let absent = image
+        .samples
+        .chunks(count.max(1))
+        .filter(|column| {
+            column
+                .iter()
+                .any(|sample| matches!(sample, PlaneSample::Absent))
+        })
+        .count();
+    u32::try_from(absent).unwrap_or(u32::MAX)
+}
+
+/// Resolve one slab request from the resident volume, the slab analogue of
+/// [`resolve_plane`]: the named planes through `named_slab_frame`, the
+/// user oblique through `oblique_plane` and `oblique_slab_frame`, with
+/// F-203's background choice and the patient cosines the facts letters
+/// read, PS3.3 C.7.6.1.1.1.
+fn resolve_slab(
+    volume: &Volume,
+    base: PlaneName,
+    request: PlaneRequest,
+) -> Result<(SlabPlane, [f64; 3], [f64; 3], Background), VolumeRefusal> {
+    match request {
+        PlaneRequest::Named(name, index) => {
+            let plane = named_plane(volume, name, index).map_err(VolumeRefusal::Volume)?;
+            let frame = named_slab_frame(volume, name, index).map_err(VolumeRefusal::Volume)?;
+            Ok((
+                frame,
+                [plane.row.x, plane.row.y, plane.row.z],
+                [plane.column.x, plane.column.y, plane.column.z],
+                Background::Refuse,
+            ))
+        }
+        PlaneRequest::Oblique {
+            horizontal,
+            vertical,
+        } => {
+            let geometry =
+                oblique_plane(volume, base, horizontal, vertical).map_err(VolumeRefusal::Volume)?;
+            let frame = oblique_slab_frame(volume, &geometry).map_err(VolumeRefusal::Volume)?;
+            Ok((
+                frame,
+                [geometry.row.x, geometry.row.y, geometry.row.z],
+                [geometry.column.x, geometry.column.y, geometry.column.z],
+                Background::Mask,
+            ))
+        }
+    }
+}
+
+/// Admit one slab request, F-253's admission order, every step before
+/// `slab_samples` allocates: the thickness is finite and above 0, the
+/// blend wire code is 0 to 3, the frame resolves, the count comes from
+/// `slab_sample_count`, width, height and count are each at most
+/// `max_tex_3d`, a named plane's steps are at most `named_slab_reach`,
+/// and the bytes pass `held + request <= budget`. The reported maximum is
+/// computed for the requested frame on every refusal whose frame and step
+/// resolved, so the reply carries it beside the drawn record, ruling S3
+/// and AC21. The thickness of exactly 0 never reaches this function, Q1's
+/// ruling routes it to F-203's plane path first, so the refusal here is
+/// the guard that no caller slips a non-positive thickness through.
+// The request's own fields plus the four ceilings the caller supplies,
+// the admission's declared inputs.
+#[allow(clippy::too_many_arguments)]
+fn admit_slab(
+    volume: &Volume,
+    request: PlaneRequest,
+    base: PlaneName,
+    thickness_mm: f64,
+    blend: u32,
+    max_tex_3d: u32,
+    held: u64,
+    own_stamp: u64,
+    budget: u64,
+) -> Result<SlabAdmission, SlabRefusal> {
+    let refused = |refusal: VolumeRefusal, max_thickness_mm: Option<f64>| SlabRefusal {
+        refusal,
+        max_thickness_mm,
+    };
+    if !thickness_mm.is_finite() || thickness_mm <= 0.0 {
+        return Err(refused(
+            VolumeRefusal::Volume(VolumeError::SlabThickness),
+            None,
+        ));
+    }
+    if blend > 3 {
+        return Err(refused(VolumeRefusal::SlabBlend, None));
+    }
+    let (plane, row_patient, column_patient, _background) =
+        resolve_slab(volume, base, request).map_err(|refusal| refused(refusal, None))?;
+    let step_mm = volume
+        .slab_step_mm(plane)
+        .map_err(|error| refused(VolumeRefusal::Volume(error), None))?;
+    let sample_count = volume
+        .slab_sample_count(plane, thickness_mm)
+        .map_err(|error| refused(VolumeRefusal::Volume(error), None))?;
+    // The maximum, computed before the checks that carry it. C is the
+    // extent and byte ceiling, S is (C - 1) / 2 folded with the named
+    // reach, ruling OQ2, and the maximum is `slab_thickness_for` at S, 0
+    // when C is 0.
+    let ceiling = slab_ceiling(
+        plane.width,
+        plane.height,
+        max_tex_3d,
+        held,
+        own_stamp,
+        budget,
+    );
+    let steps_pre = ceiling.saturating_sub(1) / 2;
+    let reach = match request {
+        PlaneRequest::Named(name, index) => {
+            let reach = named_slab_reach(volume, name, index)
+                .map_err(|error| refused(VolumeRefusal::Volume(error), None))?;
+            Some(reach)
+        }
+        PlaneRequest::Oblique { .. } => None,
+    };
+    let steps = match reach {
+        Some(reach) => steps_pre.min(reach),
+        None => steps_pre,
+    };
+    let max_thickness_mm = if ceiling == 0 {
+        0.0
+    } else {
+        volume
+            .slab_thickness_for(plane, steps)
+            .map_err(|error| refused(VolumeRefusal::Volume(error), None))?
+    };
+    if plane.width == 0
+        || plane.height == 0
+        || plane.width > max_tex_3d
+        || plane.height > max_tex_3d
+        || sample_count > max_tex_3d
+    {
+        return Err(refused(VolumeRefusal::SlabExtent, Some(max_thickness_mm)));
+    }
+    if let Some(reach) = reach {
+        let request_steps = sample_count.saturating_sub(1) / 2;
+        if request_steps > reach {
+            return Err(refused(
+                VolumeRefusal::SlabIncomplete,
+                Some(max_thickness_mm),
+            ));
+        }
+    }
+    let request_bytes = u64::from(plane.width)
+        .checked_mul(u64::from(plane.height))
+        .and_then(|pixels| pixels.checked_mul(u64::from(sample_count)))
+        .and_then(|samples| samples.checked_mul(SLAB_REQUEST_SAMPLE_BYTES))
+        .and_then(|image| image.checked_add(own_stamp));
+    let over = match request_bytes {
+        None => true,
+        Some(bytes) => held.checked_add(bytes).is_none_or(|total| total > budget),
+    };
+    if over {
+        return Err(refused(VolumeRefusal::SlabBudget, Some(max_thickness_mm)));
+    }
+    Ok(SlabAdmission {
+        plane,
+        row_patient,
+        column_patient,
+        sample_count,
+        step_mm,
+        ceiling,
+        max_thickness_mm,
+    })
+}
+
+/// The maximum thickness a slab over one drawn plane admits, ruling S3:
+/// the admission's maximum rule applied to the plane the cell just drew,
+/// 0.0 when the frame or the step cannot resolve. A named request folds
+/// its still index's reach in, an oblique keeps the budget's own maximum.
+fn slab_max_for_plane(
+    volume: &Volume,
+    base: PlaneName,
+    request: PlaneRequest,
+    max_tex_3d: u32,
+    held: u64,
+    budget: u64,
+) -> f64 {
+    let (plane, _, _, _) = match resolve_slab(volume, base, request) {
+        Ok(resolved) => resolved,
+        Err(_) => return 0.0,
+    };
+    let ceiling = slab_ceiling(plane.width, plane.height, max_tex_3d, held, 0, budget);
+    if ceiling == 0 {
+        return 0.0;
+    }
+    let steps_pre = ceiling.saturating_sub(1) / 2;
+    let steps = match request {
+        PlaneRequest::Named(name, index) => match named_slab_reach(volume, name, index) {
+            Ok(reach) => steps_pre.min(reach),
+            Err(_) => return 0.0,
+        },
+        PlaneRequest::Oblique { .. } => steps_pre,
+    };
+    volume.slab_thickness_for(plane, steps).unwrap_or(0.0)
 }
 
 /// The VOI LUT Function's wire code, 0 LINEAR, 1 LINEAR_EXACT, 2 SIGMOID,
@@ -3030,20 +3800,34 @@ fn present_cpu_slot(
 /// left, right, top, bottom order, PS3.3 C.7.6.2.1-1 and C.7.6.1.1.1. D9
 /// adds the window the plane was drawn under, the applied window the page
 /// holds as the cell's shown window.
+/// The four edge letters of one plane's patient cosines, PS3.3
+/// C.7.6.1.1.1: the strongest component of each cosine names the axis and
+/// its sign the letter, left, right, top, bottom order. The plane draw and
+/// the slab draw share it, so the letters exist once.
+fn edge_letters(row_patient: [f64; 3], column_patient: [f64; 3]) -> [&'static str; 4] {
+    let right = direction_letter(row_patient[0], row_patient[1], row_patient[2]);
+    let bottom = direction_letter(column_patient[0], column_patient[1], column_patient[2]);
+    [
+        opposite_letter(right),
+        right,
+        opposite_letter(bottom),
+        bottom,
+    ]
+}
+
 fn plane_facts(
     residency: u64,
     viewport: u32,
     geometry: &ObliquePlane,
     image: &OrthoImage,
     window: Option<&CellWindow>,
+    max_thickness_mm: f64,
 ) -> PlaneFacts {
     let absent = image
         .samples
         .iter()
         .filter(|sample| matches!(sample, PlaneSample::Absent))
         .count();
-    let right = direction_letter(geometry.row.x, geometry.row.y, geometry.row.z);
-    let bottom = direction_letter(geometry.column.x, geometry.column.y, geometry.column.z);
     PlaneFacts {
         residency,
         viewport,
@@ -3052,13 +3836,12 @@ fn plane_facts(
         column_mm: image.column_mm,
         row_mm: image.row_mm,
         absent: u32::try_from(absent).unwrap_or(u32::MAX),
-        letters: [
-            opposite_letter(right),
-            right,
-            opposite_letter(bottom),
-            bottom,
-        ],
+        letters: edge_letters(
+            [geometry.row.x, geometry.row.y, geometry.row.z],
+            [geometry.column.x, geometry.column.y, geometry.column.z],
+        ),
         window: window.map(|applied| (applied.centre, applied.width, applied.function)),
+        max_thickness_mm,
     }
 }
 
@@ -3220,11 +4003,13 @@ impl PlaneFacts {
     /// viewport as a `u32` at 8..12, width and height as `u32` at 12..20,
     /// the two millimetre steps as `f64` at 20..36, the absent count as a
     /// `u32` at 36..40, the four letters as single ASCII bytes at 40..44 in
-    /// left, right, top, bottom order, and D9's applied window: the centre
+    /// left, right, top, bottom order, D9's applied window: the centre
     /// as an `f32` at 44..48, the width as an `f32` at 48..52, the VOI LUT
-    /// Function wire code as a `u8` at 52, and three zero bytes at 53..56.
+    /// Function wire code as a `u8` at 52, and three zero bytes at 53..56,
+    /// and F-253's trailing maximum: the thickness a slab over this plane
+    /// admits as an `f64` at 56..64, 0 on tier C.
     fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(56);
+        let mut out = Vec::with_capacity(64);
         out.extend_from_slice(&self.residency.to_le_bytes());
         out.extend_from_slice(&self.viewport.to_le_bytes());
         out.extend_from_slice(&self.width.to_le_bytes());
@@ -3244,6 +4029,40 @@ impl PlaneFacts {
         out.extend_from_slice(&width.to_le_bytes());
         out.push(u8::try_from(function).unwrap_or(0));
         out.extend_from_slice(&[0_u8; 3]);
+        out.extend_from_slice(&self.max_thickness_mm.to_le_bytes());
+        out
+    }
+}
+
+/// One cell's held slab's facts, the `slabFacts` reply's fixed record,
+/// F-253 slice 3a: the plane facts record's 64 bytes, then the sample
+/// count as a `u32` at 64..68, the blend wire code as a `u32` at 68..72,
+/// the step as an `f64` at 72..80, the thickness as an `f64` at 80..88 and
+/// the drawn still index as an `f64` at 88..96, little-endian throughout.
+/// The layout is pinned in `the_slab_facts_record_layout_is_fixed`.
+#[derive(Clone, Debug, PartialEq)]
+struct SlabFacts {
+    /// The plane facts fields with the slab's own grid, absent column
+    /// count, applied window and reported maximum.
+    facts: PlaneFacts,
+    sample_count: u32,
+    step_mm: f64,
+    thickness_mm: f64,
+    blend: u32,
+    index: f64,
+}
+
+impl SlabFacts {
+    /// The fixed record's 96 bytes, the plane facts record's 64 then the
+    /// slab's own fields.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(96);
+        out.extend_from_slice(&self.facts.encode());
+        out.extend_from_slice(&self.sample_count.to_le_bytes());
+        out.extend_from_slice(&self.blend.to_le_bytes());
+        out.extend_from_slice(&self.step_mm.to_le_bytes());
+        out.extend_from_slice(&self.thickness_mm.to_le_bytes());
+        out.extend_from_slice(&self.index.to_le_bytes());
         out
     }
 }
@@ -3784,6 +4603,63 @@ pub fn volume_plane(
     })
     .unwrap_or(false);
     u32::from(drawn)
+}
+
+/// Draw one thick slab into one MPR cell, F-253 slice 3a: the thickness in
+/// millimetres, never derived from `SpacingBetweenSlices` or
+/// `SliceThickness`, and the blend wire code, 0 composite, 1 MIP, 2 MinIP,
+/// 3 average, the shader's own codes. The admission runs every ceiling
+/// before anything allocates, the sample grid is computed in the worker's
+/// linear memory from the resident volume, and the refusal is recorded for
+/// `volume_refusal_code`. A thickness of exactly 0 never reaches the slab
+/// path, Q1's ruling: the cell draws F-203's plane. The GPU upload and
+/// draw are slice 4's seam. Returns 1 on an admitted request and 0 on a
+/// refusal, which keeps the cell's drawn record.
+// The message's own eight fields, the plane export's shape with the
+// thickness and the blend added.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_slab))]
+#[must_use]
+pub fn volume_slab(
+    handle: u32,
+    viewport: u32,
+    mode: u32,
+    index: f64,
+    horizontal: f64,
+    vertical: f64,
+    thickness_mm: f64,
+    blend: u32,
+) -> u32 {
+    let drawn = with_worker(|worker| {
+        let outcome = worker.slab(
+            handle,
+            viewport,
+            mode,
+            index,
+            horizontal,
+            vertical,
+            thickness_mm,
+            blend,
+        );
+        let ok = outcome.is_ok();
+        worker.record_refusal(outcome.err());
+        ok
+    })
+    .unwrap_or(false);
+    u32::from(drawn)
+}
+
+/// One cell's held slab's facts, the `slabFacts` reply's fixed 96-byte
+/// record, F-253 slice 3a: the plane facts fields with the slab's grid,
+/// absent column count, applied window and reported maximum, then the
+/// sample count, the blend wire code, the step, the thickness and the
+/// drawn still index. Empty when the cell holds no slab.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(js_name = volume_slab_facts))]
+#[must_use]
+pub fn volume_slab_facts(viewport: u32) -> Vec<u8> {
+    with_worker(|worker| worker.slab_facts(viewport).map(|facts| facts.encode()))
+        .unwrap_or(None)
+        .unwrap_or_default()
 }
 
 /// Set one cell's window without a re-reslice: the numeric centre, width,
@@ -9504,16 +10380,18 @@ mod tests {
         // 0..8, the viewport as a u32 at 8..12, width and height as u32 at
         // 12..20, the two millimetre steps as f64 at 20..36, the absent
         // count as a u32 at 36..40, the four letters as single ASCII bytes
-        // at 40..44 in left, right, top, bottom order, and D9's applied
+        // at 40..44 in left, right, top, bottom order, D9's applied
         // window: the centre as an f32 at 44..48, the width as an f32 at
         // 48..52, the VOI LUT Function wire code as a u8 at 52, 0 LINEAR,
-        // 1 LINEAR_EXACT, 2 SIGMOID, and three zero bytes at 53..56. The
-        // AC1 sagittal plane's facts are the hand-computed ones: width 3,
-        // height 3, column_mm 0.8, row_mm 10.0, no absent sample, letters
-        // A, P, H, F, PS3.3 C.7.6.2.1-1 and C.7.6.1.1.1. The window is the
-        // one the worker applied to the drawn plane, D9: the file window
-        // the construct set, centre 11 and width 4 under LINEAR, PS3.3
-        // C.11.2.
+        // 1 LINEAR_EXACT, 2 SIGMOID, three zero bytes at 53..56, and
+        // F-253's trailing maximum: the thickness a slab over this plane
+        // admits as an f64 at 56..64. The AC1 sagittal plane's facts are
+        // the hand-computed ones: width 3, height 3, column_mm 0.8, row_mm
+        // 10.0, no absent sample, letters A, P, H, F, PS3.3 C.7.6.2.1-1
+        // and C.7.6.1.1.1. The window is the one the worker applied to the
+        // drawn plane, D9: the file window the construct set, centre 11
+        // and width 4 under LINEAR, PS3.3 C.11.2. The maximum is 0 on tier
+        // C, ruling S3: the cell can never draw a slab.
         reset();
         for k in 0..3_u32 {
             stage_slice(
@@ -9535,7 +10413,7 @@ mod tests {
         assert_ne!(handle, 0);
         assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
         let record = volume_facts(0);
-        assert_eq!(record.len(), 56, "the fixed record's length");
+        assert_eq!(record.len(), 64, "the fixed record's length");
         let residency = bytes_to_u64(&record, 0);
         assert_eq!(residency, u64::from(handle));
         let viewport = le_u32(&record, 8);
@@ -9587,6 +10465,18 @@ mod tests {
                 .iter()
                 .all(|byte| *byte == 0),
             "the reserved bytes are zero"
+        );
+        // F-253's trailing maximum, 0 on tier C, ruling S3.
+        let maximum = f64::from_le_bytes(
+            record
+                .get(56..64)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        assert_eq!(
+            maximum.to_bits(),
+            0.0_f64.to_bits(),
+            "tier C reports no slab maximum"
         );
         // A window the reader set answers as the applied window: the same
         // values the next plane would draw under, D9.
@@ -10525,6 +11415,761 @@ mod tests {
             Some(second),
             "the held identity after two uploads is the second one's, what a \
              draw report reads back"
+        );
+    }
+
+    // -------------------------------------------------------------------
+    // F-253 slice 3a, the worker's admission, codes, facts and exports
+    // -------------------------------------------------------------------
+
+    /// One slab fixture slice's pixel bytes, row-major: row j then column
+    /// i, the stored value `k + 10j + i`, which fits a byte for every
+    /// slice count the slab fixtures use. The slab fixtures pin geometry,
+    /// never stored values, so the rule only has to stay in domain.
+    fn slab_pixels(k: u32) -> Vec<u8> {
+        let mut pixel = Vec::new();
+        for j in 0..3_u32 {
+            for i in 0..4_u32 {
+                let value = k + 10 * j + i;
+                pixel.push(
+                    u8::try_from(value).unwrap_or_else(|_| {
+                        unreachable!("the fixture value {value} is at most 49")
+                    }),
+                );
+            }
+        }
+        pixel
+    }
+
+    /// A slab fixture series: `slices` axial slices, IOP `1\0\0\0\1\0`,
+    /// PixelSpacing `0.8\1.6` so adjacent columns are 1.6 mm and adjacent
+    /// rows 0.8 mm, PS3.3 Table C.7-10, IPP of slice k `(0, 0, k * step_mm)`
+    /// so the step along the axial normal is `step_mm`, PS3.3
+    /// C.7.6.2.1-1, rows 3 by columns 4, the stored value of voxel
+    /// `(i, j, k)` `100k + 10j + i`.
+    fn stage_slab_series(series: u32, slices: u32, step_mm: f64) {
+        for k in 0..slices {
+            stage_slice(
+                series,
+                k,
+                &SliceSpec {
+                    instance: k,
+                    ipp: [0.0, 0.0, f64::from(k) * step_mm],
+                    rows: 3,
+                    columns: 4,
+                    pixel: slab_pixels(k),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+    }
+
+    /// Stage one slab series, bind a GPU-shaped cell at viewport 0 and
+    /// construct, the host test's slab cell. The value is the residency
+    /// handle. A GPU-shaped cell has no tier C slot, so the slab path's
+    /// tier check passes and the host tests drive the admission and the
+    /// linear-memory grid without a device.
+    fn slab_residency(series: u32, slices: u32, step_mm: f64) -> u32 {
+        stage_slab_series(series, slices, step_mm);
+        let bound =
+            with_worker(|worker| worker.bind_gpu_cell(0, 8.0, 8.0, 1.0).is_ok()).unwrap_or(false);
+        assert!(bound, "the gpu-shaped cell bind was refused");
+        let handle = volume_construct(series, 0);
+        assert_ne!(handle, 0, "the slab fixture constructs");
+        handle
+    }
+
+    /// One admission decision against the fixture residency, the pure
+    /// function `slab_draw` runs after the tier check, with the ceilings
+    /// the caller supplies so each row pins its own hand-computed inputs.
+    // The request's own fields plus the four ceilings each row pins.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_of(
+        handle: u32,
+        mode: u32,
+        index: f64,
+        horizontal: f64,
+        vertical: f64,
+        thickness_mm: f64,
+        blend: u32,
+        max_tex_3d: u32,
+        held: u64,
+        own_stamp: u64,
+        budget: u64,
+    ) -> Result<SlabAdmission, SlabRefusal> {
+        with_worker(|worker| {
+            let id = u64::from(handle);
+            let Some(residency) = worker.residencies.iter().find(|r| r.id == id) else {
+                unreachable!("the fixture handle names a residency");
+            };
+            let request = match mapped_request(residency, mode, index, horizontal, vertical) {
+                Ok(request) => request,
+                Err(refusal) => {
+                    return Err(SlabRefusal {
+                        refusal,
+                        max_thickness_mm: None,
+                    });
+                }
+            };
+            admit_slab(
+                &residency.volume,
+                request,
+                PlaneName::Axial,
+                thickness_mm,
+                blend,
+                max_tex_3d,
+                held,
+                own_stamp,
+                budget,
+            )
+        })
+        .unwrap_or_else(|| unreachable!("the worker thread local is always present"))
+    }
+
+    #[test]
+    fn the_slab_byte_constants_are_pinned() {
+        // Bs is the stamp bytes per sample: the graph's SlabStamp holds one
+        // SlabSampleStamp entry per sample, an enum of a u32 payload and a
+        // discriminant, the same shape as ocelli-volume's PlaneSample
+        // (`Present(f32)` or `Absent`), so the entry measures
+        // size_of::<PlaneSample>().
+        assert_eq!(
+            SLAB_STAMP_SAMPLE_BYTES,
+            u64::try_from(size_of::<PlaneSample>()).unwrap_or(0),
+            "Bs is the per-sample stamp entry, PlaneSample's shape"
+        );
+        // Br is the request's own peak per sample: the resident SlabImage
+        // sample and pre_apply_slab's clone are two PlaneSample runs, the
+        // incoming stamp's entry is the Bs shape, and the value texel is
+        // the largest texel the stored-format selection can return,
+        // Rgba32Float's 16 bytes, so the format an adapter selects can
+        // never undercut the ceiling.
+        assert_eq!(
+            SLAB_REQUEST_SAMPLE_BYTES,
+            3 * SLAB_STAMP_SAMPLE_BYTES + 16,
+            "Br is the two image runs, the stamp entry and the widest texel"
+        );
+        // The host budget, measured against the largest corpus series, 27
+        // instances of 340 by 340: a full-thickness slab over it holds
+        // 340 * 340 * 27 = 3,121,200 samples, a request of
+        // 3,121,200 * 40 = 124,848,000 bytes and a stamp of
+        // 3,121,200 * 8 = 24,969,600 bytes. Five concurrent full-thickness
+        // slabs cost five stamps plus one request,
+        // 5 * 24,969,600 + 124,848,000 = 249,696,000 bytes, inside the
+        // budget, and a sixth refuses, so the budget holds five full
+        // slabs of the largest corpus series and no more.
+        assert_eq!(SLAB_HOST_BYTES, 268_435_456, "the measured host budget");
+    }
+
+    #[test]
+    fn the_slab_ceilings_are_hand_computed_before_any_grid() {
+        // AC12, hand-computed with step 1.0 and a 4 by 3 plane. The
+        // fixture's dims are [4, 3, 9], the axial plane at index 4, so the
+        // named reach is 4 and never folds in, PS3.3 C.7.6.2.1-1 for the
+        // geometry.
+        reset();
+        let handle = slab_residency(91, 9, 1.0);
+        // Row 1, max_tex_3d 7 and an unbounded budget: C is 7, S is
+        // (7 - 1) / 2 = 3 and the maximum is 2 * 3 * 1.0 = 6.0. Thickness
+        // 6.0 counts |t| <= 3.0, 7 samples, and admits. Thickness 7.9
+        // counts |t| <= 3.95, still 7, and admits. Thickness 8.0 counts
+        // |t| <= 4.0, 9 samples, above C, and refuses slab-extent.
+        let admitted = admit_of(handle, 1, 4.0, 0.0, 0.0, 6.0, 0, 7, 0, 0, u64::MAX)
+            .unwrap_or_else(|refused| {
+                unreachable!("thickness 6.0 admits under the extent ceiling: {refused:?}")
+            });
+        assert_eq!(admitted.sample_count, 7, "thickness 6.0 counts 7");
+        assert_eq!(admitted.ceiling, 7, "C is max_tex_3d's 7");
+        assert_eq!(
+            admitted.step_mm.to_bits(),
+            1.0_f64.to_bits(),
+            "the axial step is the IPP spacing"
+        );
+        assert_eq!(
+            admitted.max_thickness_mm.to_bits(),
+            6.0_f64.to_bits(),
+            "S 3 at step 1.0 is 6.0"
+        );
+        let admitted = admit_of(handle, 1, 4.0, 0.0, 0.0, 7.9, 0, 7, 0, 0, u64::MAX)
+            .unwrap_or_else(|refused| {
+                unreachable!("thickness 7.9 admits under the extent ceiling: {refused:?}")
+            });
+        assert_eq!(admitted.sample_count, 7, "thickness 7.9 counts 7");
+        let refused = match admit_of(handle, 1, 4.0, 0.0, 0.0, 8.0, 0, 7, 0, 0, u64::MAX) {
+            Ok(_) => unreachable!("thickness 8.0 counts 9, above C"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.refusal, VolumeRefusal::SlabExtent, "slab-extent");
+        assert_eq!(
+            refused.max_thickness_mm,
+            Some(6.0),
+            "the extent refusal carries the maximum 6.0"
+        );
+        // Row 2, nothing held and a budget of 4 * 3 * 5 * Br bytes: C is
+        // 5, S is 2 and the maximum is 4.0. Thickness 4.0 counts
+        // |t| <= 2.0, 5 samples, whose request is exactly the budget, and
+        // admits. Thickness 6.0 counts 7, whose request 84 * Br is above
+        // the 60 * Br room, and refuses slab-budget.
+        let budget = u64::from(4_u32) * u64::from(3_u32) * 5 * SLAB_REQUEST_SAMPLE_BYTES;
+        let admitted =
+            admit_of(handle, 1, 4.0, 0.0, 0.0, 4.0, 0, 7, 0, 0, budget).unwrap_or_else(|refused| {
+                unreachable!("thickness 4.0 fits the 5-count budget: {refused:?}")
+            });
+        assert_eq!(admitted.sample_count, 5, "thickness 4.0 counts 5");
+        assert_eq!(admitted.ceiling, 5, "C is the budget's 5");
+        assert_eq!(
+            admitted.max_thickness_mm.to_bits(),
+            4.0_f64.to_bits(),
+            "S 2 at step 1.0 is 4.0"
+        );
+        let refused = match admit_of(handle, 1, 4.0, 0.0, 0.0, 6.0, 0, 7, 0, 0, budget) {
+            Ok(_) => unreachable!("thickness 6.0 counts 7, above the budget"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.refusal, VolumeRefusal::SlabBudget, "slab-budget");
+        assert_eq!(
+            refused.max_thickness_mm,
+            Some(4.0),
+            "the budget refusal carries the maximum 4.0"
+        );
+        // Row 3, a budget below 4 * 3 * Br, one count's request: C is 0,
+        // every thickness refuses slab-budget and the maximum is 0.
+        let small = u64::from(4_u32) * u64::from(3_u32) * SLAB_REQUEST_SAMPLE_BYTES;
+        let refused = match admit_of(handle, 1, 4.0, 0.0, 0.0, 0.5, 0, 7, 0, 0, small - 1) {
+            Ok(_) => unreachable!("count 1 does not fit the smaller budget"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.refusal, VolumeRefusal::SlabBudget, "slab-budget");
+        assert_eq!(
+            refused.max_thickness_mm,
+            Some(0.0),
+            "a zero ceiling reports no maximum"
+        );
+        // Row 4, the two-cell row. Both cells hold 4 by 3 planes. Cell 1
+        // holds a slab of count 5, so the held input is 12 * 5 * Bs. The
+        // budget is 12 * (5 * Bs + 7 * Br). max_tex_3d is 9, above every
+        // count this row names, so the extent ceiling never folds in and
+        // C is the byte rule's own. Cell 2's first request has no stamp of
+        // its own to clone, so count 7's request 84 * Br is exactly the
+        // room beside held and admits, C is 7, S is 3 and the maximum is
+        // 6.0. Count 9's request 108 * Br is above the room and refuses
+        // slab-budget. The ceiling itself is pinned at 7: the room 84 * Br
+        // buys exactly seven 12 * Br requests, so a byte rule that drops
+        // held buys more and this row goes red.
+        let held = u64::from(4_u32) * u64::from(3_u32) * 5 * SLAB_STAMP_SAMPLE_BYTES;
+        let budget = held + u64::from(4_u32) * u64::from(3_u32) * 7 * SLAB_REQUEST_SAMPLE_BYTES;
+        let admitted = admit_of(handle, 1, 4.0, 0.0, 0.0, 6.0, 0, 9, held, 0, budget)
+            .unwrap_or_else(|refused| {
+                unreachable!("count 7 is exactly at the two-cell budget: {refused:?}")
+            });
+        assert_eq!(admitted.sample_count, 7, "count 7 admits");
+        assert_eq!(admitted.ceiling, 7, "the room buys exactly seven");
+        assert_eq!(
+            admitted.max_thickness_mm.to_bits(),
+            6.0_f64.to_bits(),
+            "S 3 at step 1.0 is 6.0"
+        );
+        let refused = match admit_of(handle, 1, 4.0, 0.0, 0.0, 8.0, 0, 9, held, 0, budget) {
+            Ok(_) => unreachable!("count 9 is above the two-cell budget"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.refusal, VolumeRefusal::SlabBudget, "slab-budget");
+        // Row 5, width 4 above a max_tex_3d of 3: every thickness refuses
+        // slab-extent and the maximum is 0.
+        let refused = match admit_of(handle, 1, 4.0, 0.0, 0.0, 6.0, 0, 3, 0, 0, u64::MAX) {
+            Ok(_) => unreachable!("width 4 is above max_tex_3d 3"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.refusal, VolumeRefusal::SlabExtent, "slab-extent");
+        assert_eq!(
+            refused.max_thickness_mm,
+            Some(0.0),
+            "an over-extent plane reports no maximum"
+        );
+    }
+
+    #[test]
+    fn the_slab_thickness_round_trips_through_the_count() {
+        // AC13. Step 0.8, S 3: slab_thickness_for is f64 6 * 0.8, which is
+        // 4.800000000000001, and that thickness counts 7, because
+        // |3 * 0.8| = 2.4000000000000004 is at most half of it. A typed
+        // 4.8 counts 5, because 2.4000000000000004 is above 2.4. The
+        // maximum the reply names is the true 4.800000000000001 in both
+        // cases, PS3.3 C.7.6.2.1-1 for the 0.8 step the IPPs carry. The
+        // fixture holds 8 slices, because the volume's slice spacing is
+        // the median of the projected gaps and 8 slices' median gap is
+        // exactly the f64 0.8, which the pinned literal needs.
+        reset();
+        let handle = slab_residency(92, 8, 0.8);
+        let admitted = admit_of(
+            handle,
+            1,
+            3.0,
+            0.0,
+            0.0,
+            4.800_000_000_000_001,
+            0,
+            7,
+            0,
+            0,
+            u64::MAX,
+        )
+        .unwrap_or_else(|refused| unreachable!("the true maximum counts 7: {refused:?}"));
+        assert_eq!(admitted.sample_count, 7, "the true maximum counts 7");
+        assert_eq!(
+            admitted.max_thickness_mm.to_bits(),
+            4.800_000_000_000_001_f64.to_bits(),
+            "the maximum is slab_thickness_for at S 3, pinned literally"
+        );
+        let admitted = admit_of(handle, 1, 3.0, 0.0, 0.0, 4.8, 0, 7, 0, 0, u64::MAX)
+            .unwrap_or_else(|refused| unreachable!("a typed 4.8 counts 5: {refused:?}"));
+        assert_eq!(admitted.sample_count, 5, "a typed 4.8 counts 5");
+        assert_eq!(
+            admitted.max_thickness_mm.to_bits(),
+            4.800_000_000_000_001_f64.to_bits(),
+            "the maximum does not move with the typed thickness"
+        );
+        // The reply names the count the admission admitted, never a count
+        // the page or the worker derives from the thickness. The typed 4.8
+        // is sent, the grid is computed once, and the slab facts name 5
+        // beside the true maximum.
+        with_worker(|worker| worker.set_slab_max_tex_3d(7));
+        assert_eq!(volume_slab(handle, 0, 1, 3.0, 0.0, 0.0, 4.8, 0), 1);
+        let record = volume_slab_facts(0);
+        assert_eq!(record.len(), 96, "the fixed slab facts record's length");
+        assert_eq!(le_u32(&record, 64), 5, "the reply names the count 5");
+        let thickness = f64::from_le_bytes(
+            record
+                .get(80..88)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        assert_eq!(
+            thickness.to_bits(),
+            4.8_f64.to_bits(),
+            "the reply names the typed thickness"
+        );
+        let maximum = f64::from_le_bytes(
+            record
+                .get(56..64)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        assert_eq!(
+            maximum.to_bits(),
+            4.800_000_000_000_001_f64.to_bits(),
+            "the reply names the true maximum"
+        );
+    }
+
+    #[test]
+    fn the_named_slab_reach_refuses_the_past_end_request() {
+        // AC21, ruling OQ2. Dims [4, 3, 5], named sagittal, whose still
+        // axis is the volume's 4-column axis: named_slab_reach is
+        // min(index, 3 - index), 1 at index 2 and 0 at index 0. The step
+        // along the sagittal normal is the volume's 1.6 mm column spacing,
+        // PS3.3 C.7.6.2.1-1. At index 2, thickness 5.0 counts
+        // |t| <= 2.5 / 1.6, one step, 3 samples, within the reach, and
+        // admits. Thickness 6.4 counts two steps, past the reach, and
+        // refuses slab-incomplete, its refusal carrying the maximum 3.2,
+        // slab_thickness_for at one step. At index 0 the reach is 0, so
+        // the one-step thickness refuses too and the folded maximum is 0.
+        reset();
+        let handle = slab_residency(93, 5, 1.6);
+        with_worker(|worker| {
+            let id = u64::from(handle);
+            let Some(residency) = worker.residencies.iter().find(|r| r.id == id) else {
+                unreachable!("the fixture handle names a residency");
+            };
+            assert_eq!(
+                named_slab_reach(&residency.volume, PlaneName::Sagittal, 2).unwrap_or(0),
+                1,
+                "the reach at index 2 of a 4-slice axis is 1"
+            );
+            assert_eq!(
+                named_slab_reach(&residency.volume, PlaneName::Sagittal, 0).unwrap_or(0),
+                0,
+                "the reach at index 0 is 0"
+            );
+        });
+        let admitted = admit_of(handle, 2, 2.0, 0.0, 0.0, 5.0, 0, 7, 0, 0, u64::MAX)
+            .unwrap_or_else(|refused| {
+                unreachable!("one step at index 2 is inside the reach: {refused:?}")
+            });
+        assert_eq!(admitted.sample_count, 3, "thickness 5.0 counts 3");
+        assert_eq!(
+            admitted.max_thickness_mm.to_bits(),
+            3.2_f64.to_bits(),
+            "the reach folds in: S 1"
+        );
+        let refused = match admit_of(handle, 2, 2.0, 0.0, 0.0, 6.4, 0, 7, 0, 0, u64::MAX) {
+            Ok(_) => unreachable!("two steps at index 2 leave the volume"),
+            Err(refused) => refused,
+        };
+        assert_eq!(
+            refused.refusal,
+            VolumeRefusal::SlabIncomplete,
+            "slab-incomplete"
+        );
+        assert_eq!(
+            refused.max_thickness_mm,
+            Some(3.2),
+            "the refusal carries the maximum 3.2"
+        );
+        let refused = match admit_of(handle, 2, 0.0, 0.0, 0.0, 5.0, 0, 7, 0, 0, u64::MAX) {
+            Ok(_) => unreachable!("one step at index 0 leaves the volume"),
+            Err(refused) => refused,
+        };
+        assert_eq!(
+            refused.refusal,
+            VolumeRefusal::SlabIncomplete,
+            "slab-incomplete at the first index"
+        );
+        assert_eq!(
+            refused.max_thickness_mm,
+            Some(0.0),
+            "a reach of 0 folds the maximum to 0"
+        );
+        // The worker's own refusal names the code, keeps the counter, and
+        // carries the requested frame's maximum beside the drawn record.
+        with_worker(|worker| worker.set_slab_max_tex_3d(7));
+        assert_eq!(volume_slab(handle, 0, 2, 2.0, 0.0, 0.0, 5.0, 0), 1);
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            1
+        );
+        assert_eq!(volume_slab(handle, 0, 2, 2.0, 0.0, 0.0, 6.4, 0), 0);
+        assert_eq!(volume_refusal_code(), 65, "slab-incomplete's code");
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            1,
+            "a refusal computes no grid"
+        );
+        assert_eq!(
+            with_worker(|worker| worker.cell_slab_max_mm(0)),
+            Some(Some(3.2)),
+            "the requested frame's maximum rides the refusal"
+        );
+    }
+
+    #[test]
+    fn the_slab_refusals_carry_their_own_codes() {
+        // AC23. Each slab refusal has its own code and name, and code 28
+        // no longer covers the slab variants. The codes run from 59, after
+        // SurfaceCreate's 58.
+        let rows = [
+            (
+                VolumeRefusal::Volume(VolumeError::SlabThickness),
+                59,
+                "slab-thickness",
+            ),
+            (
+                VolumeRefusal::Volume(VolumeError::SlabNormal),
+                60,
+                "slab-normal",
+            ),
+            (VolumeRefusal::SlabExtent, 61, "slab-extent"),
+            (VolumeRefusal::SlabBudget, 62, "slab-budget"),
+            (VolumeRefusal::SlabBlend, 63, "slab-blend"),
+            (VolumeRefusal::SlabCapacity, 64, "slab-capacity"),
+            (VolumeRefusal::SlabIncomplete, 65, "slab-incomplete"),
+            (VolumeRefusal::SlabProbe, 66, "slab-probe"),
+        ];
+        let mut codes = Vec::new();
+        for (refusal, code, name) in rows {
+            // `code` and `name` both take the refusal by value, so the
+            // row's one clone carries both reads, the probe's own pattern.
+            assert_eq!(refusal.clone().code(), code, "{name}'s code");
+            assert_eq!(refusal.name(), name, "code {code}'s name");
+            codes.push(code);
+        }
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), 8, "no two slab refusals share a code");
+        assert_eq!(
+            VolumeRefusal::Volume(VolumeError::LevelShape).code(),
+            28,
+            "code 28 is the level lump's alone now"
+        );
+    }
+
+    #[test]
+    fn tier_c_refuses_a_slab_by_name_and_keeps_the_plane() {
+        // AC11 and Q2. A tier C cell holds no device image, so a thickness
+        // above 0 refuses tier-c-unavailable on every blend, the plane
+        // stays, and the counter never moves. A thickness of 0 never
+        // reaches the slab path: the cell draws F-203's plane, Q1.
+        reset();
+        for k in 0..3_u32 {
+            stage_slice(
+                25,
+                k,
+                &SliceSpec {
+                    instance: k,
+                    ipp: [0.0, 0.0, f64::from(k) * 10.0],
+                    rows: 3,
+                    columns: 4,
+                    pixel: ac1_pixels(k),
+                    ..SliceSpec::default()
+                },
+            );
+        }
+        bind_cpu_cells(1, 8.0, 8.0);
+        let handle = volume_construct(25, 0);
+        assert_ne!(handle, 0);
+        assert_eq!(volume_plane(handle, 0, 2, 2.0, 0.0, 0.0), 1);
+        let held_before = cell_held_image(0);
+        assert_eq!(volume_slab(handle, 0, 2, 2.0, 0.0, 0.0, 5.0, 0), 0);
+        assert_eq!(volume_refusal_code(), 41, "tier-c-unavailable");
+        assert_eq!(volume_slab(handle, 0, 2, 2.0, 0.0, 0.0, 5.0, 3), 0);
+        assert_eq!(volume_refusal_code(), 41, "every blend, Q2");
+        assert_eq!(volume_slab(handle, 0, 2, 2.0, 0.0, 0.0, 5.0, 4), 0);
+        assert_eq!(
+            volume_refusal_code(),
+            41,
+            "the cell check runs before the blend's own, the admission order"
+        );
+        assert_eq!(
+            cell_held_image(0).samples,
+            held_before.samples,
+            "the plane stays beside every refusal"
+        );
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            0,
+            "tier C computes no grid"
+        );
+        // Thickness 0 draws F-203's plane on the tier C cell.
+        assert_eq!(volume_slab(handle, 0, 2, 2.0, 0.0, 0.0, 0.0, 0), 1);
+        assert_eq!(volume_refusal_code(), 0, "the plane draw named nothing");
+        assert_eq!(
+            cell_held_image(0).samples,
+            held_before.samples,
+            "the drawn plane is the same sagittal plane"
+        );
+    }
+
+    #[test]
+    fn the_slab_byte_rule_refuses_before_the_grid_is_computed() {
+        // AC12's counter row and AC16's worker half. The budget seam puts
+        // the two-cell row's arithmetic on the worker's own path: cell 2's
+        // request counts 7, whose request is above the small budget's
+        // room, so the refusal lands before slab_samples and the counter
+        // never moves. An admitted request moves it exactly once, and a
+        // blend change and a window change on the held slab never move it
+        // again.
+        reset();
+        let handle = slab_residency(94, 9, 1.0);
+        with_worker(|worker| {
+            worker.set_slab_max_tex_3d(7);
+            let budget = u64::from(4_u32) * u64::from(3_u32) * 5 * SLAB_REQUEST_SAMPLE_BYTES;
+            worker.set_slab_host_budget(budget);
+        });
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 0);
+        assert_eq!(volume_refusal_code(), 62, "slab-budget's code");
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            0,
+            "a ceiling refusal computes no grid"
+        );
+        with_worker(|worker| worker.set_slab_host_budget(SLAB_HOST_BYTES));
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 0), 1);
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            1,
+            "the admitted request computed one grid"
+        );
+        // The blend change rides the same request: no admission, no grid.
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 1), 1);
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            1,
+            "a blend change never re-runs the grid"
+        );
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 6.0, 1), 1);
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            1,
+            "equal arguments stage nothing"
+        );
+        // A window change on a slab cell is a uniform update, never a
+        // re-grid.
+        assert_eq!(volume_window(handle, 0, 40.0, 400.0, 0, 0), 1);
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            1,
+            "a window change never re-runs the grid"
+        );
+        // A different thickness re-admits and computes a new grid.
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 4.0, 1), 1);
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            2,
+            "a new thickness computes a new grid"
+        );
+    }
+
+    #[test]
+    fn the_slab_facts_record_layout_is_fixed() {
+        // The slab facts reply's fixed record: the plane facts record's 64
+        // bytes, then the sample count as a u32 at 64..68, the blend wire
+        // code as a u32 at 68..72, the step as an f64 at 72..80, the
+        // thickness as an f64 at 80..88 and the drawn still index as an
+        // f64 at 88..96, little-endian throughout. The fixture is the
+        // 3-slice axial volume at 10.0 mm steps, the slab drawn at index 1
+        // with thickness 20.0, which counts |t| <= 10.0 / 10.0, one step,
+        // 3 samples, PS3.3 C.7.6.2.1-1. max_tex_3d 7 gives C 7 and S 3,
+        // and the named reach at index 1 of 3 slices is 1, so the maximum
+        // folds to 2 * 1 * 10.0 = 20.0. The letters come from the axial
+        // plane's own cosines, row (1, 0, 0) toward the patient's left and
+        // column (0, 1, 0) toward the posterior, PS3.3 C.7.6.1.1.1, so the
+        // edges read R, L, A, P. The window is the one the reader set,
+        // centre 40 and width 400 under SIGMOID.
+        reset();
+        let handle = slab_residency(95, 3, 10.0);
+        with_worker(|worker| worker.set_slab_max_tex_3d(7));
+        assert_eq!(volume_window(handle, 0, 40.0, 400.0, 0, 2), 1);
+        assert_eq!(volume_slab(handle, 0, 1, 1.0, 0.0, 0.0, 20.0, 2), 1);
+        let record = volume_slab_facts(0);
+        assert_eq!(record.len(), 96, "the fixed record's length");
+        assert_eq!(bytes_to_u64(&record, 0), u64::from(handle), "residency");
+        assert_eq!(le_u32(&record, 8), 0, "viewport");
+        assert_eq!(le_u32(&record, 12), 4, "the slab grid's width");
+        assert_eq!(le_u32(&record, 16), 3, "the slab grid's height");
+        let column_mm = f64::from_le_bytes(
+            record
+                .get(20..28)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        let row_mm = f64::from_le_bytes(
+            record
+                .get(28..36)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        assert!((column_mm - 1.6).abs() < 1e-12, "the column step");
+        assert!((row_mm - 0.8).abs() < 1e-12, "the row step");
+        assert_eq!(le_u32(&record, 36), 0, "no absent column");
+        let letters: Vec<u8> = record
+            .get(40..44)
+            .map(|slot| slot.to_vec())
+            .unwrap_or_default();
+        assert_eq!(letters, b"RLAP".to_vec(), "left, right, top, bottom");
+        let centre = f32::from_le_bytes(
+            record
+                .get(44..48)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        let width = f32::from_le_bytes(
+            record
+                .get(48..52)
+                .and_then(|slot| <[u8; 4]>::try_from(slot).ok())
+                .unwrap_or([0; 4]),
+        );
+        assert!((centre - 40.0).abs() < 1e-6, "the applied centre");
+        assert!((width - 400.0).abs() < 1e-6, "the applied width");
+        assert_eq!(record.get(52), Some(&2_u8), "the applied function");
+        let maximum = f64::from_le_bytes(
+            record
+                .get(56..64)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        assert_eq!(
+            maximum.to_bits(),
+            20.0_f64.to_bits(),
+            "the reach folds the maximum to one step"
+        );
+        assert_eq!(le_u32(&record, 64), 3, "the sample count");
+        assert_eq!(le_u32(&record, 68), 2, "the blend wire code");
+        let step = f64::from_le_bytes(
+            record
+                .get(72..80)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        assert!((step - 10.0).abs() < 1e-12, "the step along the normal");
+        let thickness = f64::from_le_bytes(
+            record
+                .get(80..88)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        assert!((thickness - 20.0).abs() < 1e-12, "the thickness");
+        let index = f64::from_le_bytes(
+            record
+                .get(88..96)
+                .and_then(|slot| <[u8; 8]>::try_from(slot).ok())
+                .unwrap_or([0; 8]),
+        );
+        assert!((index - 1.0).abs() < 1e-12, "the drawn still index");
+        // A viewport whose cell holds no slab answers an empty record.
+        assert_eq!(volume_slab_facts(5), Vec::<u8>::new());
+        assert!(!volume_slab_facts(0).is_empty(), "the held slab answers");
+    }
+
+    #[test]
+    fn the_absent_column_count_counts_pixels_with_an_absent_sample() {
+        // The LLD's column rule, docs/lld/volumes.md: a pixel with any
+        // absent sample is absent in every slot of its column, so the
+        // facts record's absent field counts pixels, not samples. The
+        // hand-built image has two pixels of three samples, the second
+        // pixel's middle slot absent, so one column is absent.
+        let image = SlabImage {
+            width: 2,
+            height: 1,
+            step_mm: 1.0,
+            index_step: [0.0, 0.0, 1.0],
+            sample_count: 3,
+            samples: vec![
+                PlaneSample::Present(1.0),
+                PlaneSample::Present(2.0),
+                PlaneSample::Present(3.0),
+                PlaneSample::Present(4.0),
+                PlaneSample::Absent,
+                PlaneSample::Present(6.0),
+            ],
+        };
+        assert_eq!(slab_absent_columns(&image), 1, "one absent pixel column");
+        let complete = SlabImage {
+            width: 2,
+            height: 1,
+            step_mm: 1.0,
+            index_step: [0.0, 0.0, 1.0],
+            sample_count: 3,
+            samples: vec![
+                PlaneSample::Present(1.0),
+                PlaneSample::Present(2.0),
+                PlaneSample::Present(3.0),
+                PlaneSample::Present(4.0),
+                PlaneSample::Present(5.0),
+                PlaneSample::Present(6.0),
+            ],
+        };
+        assert_eq!(slab_absent_columns(&complete), 0, "no absent column");
+    }
+
+    #[test]
+    fn a_slab_cell_refuses_the_probe_by_name() {
+        // Q5's ruling: on a slab cell at a thickness above 0 the probe
+        // refuses by name, as F-203 refuses per-frame tools on an MPR
+        // cell. The refusal record carries the code and the name.
+        reset();
+        let handle = slab_residency(96, 3, 10.0);
+        assert_eq!(volume_slab(handle, 0, 1, 1.0, 0.0, 0.0, 20.0, 0), 1);
+        let record = volume_probe(handle, 0, 0, 0);
+        assert_eq!(record.len(), 32, "the refused probe's fixed record");
+        assert_eq!(le_u32(&record, 8), 66, "slab-probe's code");
+        let name: Vec<u8> = record
+            .get(12..22)
+            .map(|slot| slot.to_vec())
+            .unwrap_or_default();
+        assert_eq!(
+            name,
+            b"slab-probe".to_vec(),
+            "the refusal's own name, NUL-padded"
         );
     }
 }

@@ -90,6 +90,17 @@
  * `fileWindowIndex` key on a window message is refused by its own name,
  * because a plane has no file window.
  *
+ * F-253 slice 3a adds `slab`, Q1's ruling: the same mode, index and angle
+ * fields as a plane, plus `thicknessMm` in millimetres and `blend`, wire
+ * code 0 composite, 1 MIP, 2 MinIP, 3 average, the shader's own codes. A
+ * thickness of exactly 0 never reaches the slab path: the message draws
+ * F-203's plane and answers the unchanged facts reply. The thickness's
+ * finiteness is the admission's own refusal, `slab-thickness`, so the
+ * field asks only for a number and the reply names the slab rule and not
+ * the generic invalid value. A refusal reply carries its code and name,
+ * the requested frame's maximum from the facts record, and the cell's
+ * drawn slab record when one is held.
+ *
  * Volume worker to page, always plain data, never an ArrayBuffer and never
  * a transfer list:
  *
@@ -101,10 +112,17 @@
  *                                       refusal carries its code and name
  *   facts      { kind, id, ok, viewport, generation, residencyId, width,
  *               height, columnMm, rowMm, absent, letters, windowCentre,
- *               windowWidth, windowFunction }
+ *               windowWidth, windowFunction, maxThicknessMm }
  *                                       the plane reply, parsed from the
- *                                       fixed 56-byte record, D9's
- *                                       applied window included
+ *                                       fixed 64-byte record, D9's
+ *                                       applied window and F-253's
+ *                                       trailing slab maximum included
+ *   slabFacts  { kind, id, ok, viewport, generation, residencyId, ...the
+ *               facts fields, sampleCount, blend, stepMm, thicknessMm,
+ *               index }
+ *                                       the slab reply, parsed from the
+ *                                       fixed 96-byte record, F-253
+ *                                       slice 3a
  *   probe      { kind, id, ok, viewport, generation, residencyId, value?,
  *               patientX?, patientY?, patientZ?, refusal? }
  *                                       the probe's own reply
@@ -165,6 +183,10 @@ const REQUEST_KEYS = {
   plane: [
     "kind", "id", "generation", "series", "viewport",
     "mode", "index", "horizontal", "vertical",
+  ],
+  slab: [
+    "kind", "id", "generation", "series", "viewport",
+    "mode", "index", "horizontal", "vertical", "thicknessMm", "blend",
   ],
   window: [
     "kind", "id", "generation", "series", "viewport",
@@ -271,6 +293,17 @@ const REFUSAL_NAMES = new Map([
   [56, "no-alpha-mode"],
   [57, "surface-format"],
   [58, "surface-create"],
+  // F-253's slab refusals, each with its own code from 59. The thickness
+  // and normal leave the level lump's 28 for their own codes, and every
+  // admission refusal answers for itself, AC23.
+  [59, "slab-thickness"],
+  [60, "slab-normal"],
+  [61, "slab-extent"],
+  [62, "slab-budget"],
+  [63, "slab-blend"],
+  [64, "slab-capacity"],
+  [65, "slab-incomplete"],
+  [66, "slab-probe"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -587,13 +620,9 @@ function refusalCodeOf(name) {
   return 0;
 }
 
-/** Read the fixed 56-byte facts record into the flattened facts reply,
- * D9's applied window included. */
-function parseFactsRecord(record) {
-  if (record.byteLength !== 56) {
-    throw invalid("ExportUnavailable", "the facts record is not the fixed 56-byte record");
-  }
-  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+/** The facts record's own fields, read through one view. The two fixed
+ * records share the layout, and each caller checks its own length. */
+function parseFactsFields(view) {
   const letter = (offset) => String.fromCharCode(view.getUint8(offset));
   return {
     width: view.getUint32(12, true),
@@ -605,6 +634,35 @@ function parseFactsRecord(record) {
     windowCentre: view.getFloat32(44, true),
     windowWidth: view.getFloat32(48, true),
     windowFunction: view.getUint8(52),
+    maxThicknessMm: view.getFloat64(56, true),
+  };
+}
+
+/** Read the fixed 64-byte facts record into the flattened facts reply,
+ * D9's applied window and F-253's trailing slab maximum included. */
+function parseFactsRecord(record) {
+  if (record.byteLength !== 64) {
+    throw invalid("ExportUnavailable", "the facts record is not the fixed 64-byte record");
+  }
+  return parseFactsFields(new DataView(record.buffer, record.byteOffset, record.byteLength));
+}
+
+/** Read the fixed 96-byte slab facts record into the flattened slab facts
+ * reply, F-253 slice 3a: the 64-byte facts record's fields, then the
+ * sample count, the blend wire code, the step, the thickness and the drawn
+ * still index. */
+function parseSlabFactsRecord(record) {
+  if (record.byteLength !== 96) {
+    throw invalid("ExportUnavailable", "the slab facts record is not the fixed 96-byte record");
+  }
+  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+  return {
+    ...parseFactsFields(view),
+    sampleCount: view.getUint32(64, true),
+    blend: view.getUint32(68, true),
+    stepMm: view.getFloat64(72, true),
+    thicknessMm: view.getFloat64(80, true),
+    index: view.getFloat64(88, true),
   };
 }
 
@@ -665,7 +723,7 @@ function validateRequest(data) {
   if (keys === undefined) {
     throw invalid(
       "InvalidOptions",
-      "volume worker message kind is not one of stage, bytes, construct, plane, window, resize, probe, release, status",
+      "volume worker message kind is not one of stage, bytes, construct, plane, slab, window, resize, probe, release, status",
     );
   }
   // The window message's file window index is refused by its own name
@@ -738,6 +796,25 @@ function validateRequest(data) {
     request.index = finiteField(data.index, "index");
     request.horizontal = finiteField(data.horizontal, "horizontal");
     request.vertical = finiteField(data.vertical, "vertical");
+  } else if (data.kind === "slab") {
+    request.generation = u32Field(data.generation, "generation");
+    request.series = u32Field(data.series, "series");
+    request.viewport = u32Field(data.viewport, "viewport");
+    request.mode = u32Field(data.mode, "mode");
+    if (request.mode > 4) {
+      throw invalid("InvalidValue", "slab mode is not one of the five");
+    }
+    request.index = finiteField(data.index, "index");
+    request.horizontal = finiteField(data.horizontal, "horizontal");
+    request.vertical = finiteField(data.vertical, "vertical");
+    // The thickness asks only for a number. Its finiteness is the
+    // admission's own refusal, slab-thickness, so a non-finite thickness
+    // crosses and the reply names the slab rule.
+    if (typeof data.thicknessMm !== "number") {
+      throw invalid("InvalidValue", "the volume worker's thicknessMm is not a number");
+    }
+    request.thicknessMm = data.thicknessMm;
+    request.blend = u32Field(data.blend, "blend");
   } else if (data.kind === "window") {
     request.generation = u32Field(data.generation, "generation");
     request.series = u32Field(data.series, "series");
@@ -933,6 +1010,75 @@ function runPlane(request) {
   });
 }
 
+/** Draw one thick slab and answer the flattened slab facts, F-253 slice
+ * 3a. A refusal names its code, carries the requested frame's maximum from
+ * the facts record when the frame resolved, and carries the cell's drawn
+ * slab record beside it when one is held. */
+function runSlab(request) {
+  requireCell(request.viewport);
+  checkedGeneration(request.viewport, request.generation);
+  const residency = requireResidency(request.series);
+  const drawn = requireExport("volume_slab")(
+    residency, request.viewport, request.mode,
+    request.index, request.horizontal, request.vertical,
+    request.thicknessMm, request.blend,
+  );
+  if (!drawn) {
+    // The requested frame's maximum rides the refusal when the frame
+    // resolved, ruling S3: the facts record's trailing field, which the
+    // admission updated for the requested frame. A held slab's own record
+    // rides beside it, AC21's shape.
+    const context = {
+      residencyId: residency,
+      viewport: request.viewport,
+      generation: cellGeneration(request.viewport),
+    };
+    try {
+      const facts = requireExport("volume_facts")(request.viewport);
+      if (facts.byteLength === 64) {
+        context.maxThicknessMm = new DataView(
+          facts.buffer, facts.byteOffset, facts.byteLength,
+        ).getFloat64(56, true);
+      }
+    } catch {
+      // A facts record the worker cannot read leaves the maximum out, the
+      // refusal's code and name still stand.
+    }
+    try {
+      const held = requireExport("volume_slab_facts")(request.viewport);
+      if (held.byteLength === 96) {
+        Object.assign(context, parseSlabFactsRecord(held));
+      }
+    } catch {
+      // No drawn record rides a refusal the worker cannot read one for.
+    }
+    replyRefusal(request.id, refusalOfLastCode(), context);
+    return;
+  }
+  // Q1: a thickness of exactly 0 never reaches the slab path, so the
+  // message drew F-203's plane and answers the plane path's own unchanged
+  // facts reply. No slab record exists to parse.
+  if (request.thicknessMm === 0) {
+    const record = requireExport("volume_facts")(request.viewport);
+    post({
+      kind: "facts", id: request.id, ok: true,
+      viewport: request.viewport,
+      residencyId: Number(new DataView(record.buffer, record.byteOffset, 8).getBigUint64(0, true)),
+      generation: cellGeneration(request.viewport),
+      ...parseFactsRecord(record),
+    });
+    return;
+  }
+  const record = requireExport("volume_slab_facts")(request.viewport);
+  post({
+    kind: "slabFacts", id: request.id, ok: true,
+    viewport: request.viewport,
+    residencyId: Number(new DataView(record.buffer, record.byteOffset, 8).getBigUint64(0, true)),
+    generation: cellGeneration(request.viewport),
+    ...parseSlabFactsRecord(record),
+  });
+}
+
 /** Set one cell's window without a re-reslice. */
 function runWindow(request) {
   requireCell(request.viewport);
@@ -1089,6 +1235,8 @@ async function dispatch(data) {
       runConstruct(request);
     } else if (request.kind === "plane") {
       runPlane(request);
+    } else if (request.kind === "slab") {
+      runSlab(request);
     } else if (request.kind === "window") {
       runWindow(request);
     } else if (request.kind === "resize") {

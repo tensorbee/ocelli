@@ -733,16 +733,20 @@ VOLUME_RENDER_ONLY_EXPORT = "previewCpuCanvasResize"
 VOLUME_EXPORTS = (
     # The volume surface. volume_plane, volume_window and volume_probe are
     # slice C2b's plane path; volume_facts is the facts reply's record,
-    # which the message layer copies out beside the probe's.
+    # which the message layer copies out beside the probe's. F-253 adds
+    # volume_slab, the thick-slab request's admission and linear-memory
+    # grid, and volume_slab_facts, the slabFacts reply's record.
     "volume_alloc",
     "volume_bulk_ticket",
     "volume_release_bulk",
     "volume_stage",
     "volume_construct",
     "volume_plane",
+    "volume_slab",
     "volume_window",
     "volume_probe",
     "volume_facts",
+    "volume_slab_facts",
     "volume_release",
     "volume_drain_events",
     # F-203 slice D's own exports on the volume surface: the staged set's

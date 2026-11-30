@@ -28,7 +28,8 @@
  * `VolumeRefusal::code` and `VolumeRefusal::name` state in
  * `crates/ocelli-wasm/src/volume.rs`, the one table both vocabularies live
  * in: 8 too-few-slices, 22 residency-exceeded, 31 wrong-residency, 34
- * capacity, 37 plane-incomplete, 38 oversize-plane, 40 second-interpolant.
+ * capacity, 37 plane-incomplete, 38 oversize-plane, 40 second-interpolant,
+ * and F-253's slab rows 59 to 66.
  *
  * A thrown `WebAssembly.RuntimeError` from a mocked export is unit evidence
  * for the trap path only. The unit mocks are not real worker or browser
@@ -77,15 +78,16 @@ interface SelfPost {
   transfer?: Transferable[];
 }
 
-/** The 56-byte facts record, hand-built from `PlaneFacts::encode`: the
+/** The 64-byte facts record, hand-built from `PlaneFacts::encode`: the
  * residency id u64 at 0..8, the viewport u32 at 8..12, width and height
  * u32 at 12..20, the two millimetre steps f64 at 20..36, the absent count
  * u32 at 36..40, the four letters at 40..44 in left, right, top, bottom
- * order, and D9's applied window: the centre f32 at 44..48, the width f32
- * at 48..52, the VOI LUT Function wire code u8 at 52 and three zero bytes.
- * The letters spell L, R, H, F. */
-function factsRecord(viewport = 2): Uint8Array {
-  const bytes = new Uint8Array(56);
+ * order, D9's applied window: the centre f32 at 44..48, the width f32
+ * at 48..52, the VOI LUT Function wire code u8 at 52 and three zero bytes,
+ * and F-253's trailing maximum: the thickness a slab over the plane admits
+ * as an f64 at 56..64. The letters spell L, R, H, F. */
+function factsRecord(viewport = 2, maxThicknessMm = 6.4): Uint8Array {
+  const bytes = new Uint8Array(64);
   const view = new DataView(bytes.buffer);
   view.setBigUint64(0, BigInt(RESIDENCY), true);
   view.setUint32(8, viewport, true);
@@ -98,6 +100,23 @@ function factsRecord(viewport = 2): Uint8Array {
   view.setFloat32(44, -823, true);
   view.setFloat32(48, 400, true);
   view.setUint8(52, 0);
+  view.setFloat64(56, maxThicknessMm, true);
+  return bytes;
+}
+
+/** The 96-byte slab facts record, hand-built from `SlabFacts::encode`: the
+ * 64-byte facts record's fields, then the sample count u32 at 64..68, the
+ * blend wire code u32 at 68..72, the step f64 at 72..80, the thickness f64
+ * at 80..88 and the drawn still index f64 at 88..96. */
+function slabFactsRecord(viewport = 2): Uint8Array {
+  const bytes = new Uint8Array(96);
+  bytes.set(factsRecord(viewport, 3.2));
+  const view = new DataView(bytes.buffer);
+  view.setUint32(64, 5, true);
+  view.setUint32(68, 2, true);
+  view.setFloat64(72, 1.6, true);
+  view.setFloat64(80, 4.8, true);
+  view.setFloat64(88, 2, true);
   return bytes;
 }
 
@@ -233,6 +252,20 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
     volume_facts: (viewport: number) => {
       calls.push(`volume_facts:${viewport}`);
       return factsRecord(viewport);
+    },
+    volume_slab: (
+      handle: number, viewport: number, mode: number,
+      index: number, horizontal: number, vertical: number,
+      thicknessMm: number, blend: number,
+    ) => {
+      calls.push(
+        `volume_slab:${handle}:${viewport}:${mode}:${index}:${horizontal}:${vertical}:${thicknessMm}:${blend}`,
+      );
+      return 1;
+    },
+    volume_slab_facts: (viewport: number) => {
+      calls.push(`volume_slab_facts:${viewport}`);
+      return slabFactsRecord(viewport);
     },
     volume_release: (series: number, viewport: number) => {
       calls.push(`volume_release:${series}:${viewport}`);
@@ -633,6 +666,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       width: 4, height: 3, columnMm: 1.5, rowMm: 0.75, absent: 0,
       letters: ["L", "R", "H", "F"],
       windowCentre: -823, windowWidth: 400, windowFunction: 0,
+      maxThicknessMm: 6.4,
     });
     expect(fixture.calls).toContain(`volume_plane:${RESIDENCY}:2:1:0:0:0`);
     expect(fixture.calls).toContain("volume_facts:2");
@@ -660,6 +694,113 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     const refused = await waitReply(12, "status");
     expect(refused).toMatchObject({ ok: false, code: 37, name: "plane-incomplete", residencyId: RESIDENCY, viewport: 2 });
     expect(fixture.calls).not.toContain("volume_facts:2");
+  });
+
+  it("answers a slab with the flattened slab facts and the residency id", async () => {
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 21, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 2, horizontal: 0, vertical: 0, thicknessMm: 4.8, blend: 2,
+    });
+    const reply = await waitReply(21, "slabFacts");
+    expect(reply).toMatchObject({
+      ok: true, residencyId: RESIDENCY, viewport: 2, generation: 1,
+      width: 4, height: 3, columnMm: 1.5, rowMm: 0.75, absent: 0,
+      letters: ["L", "R", "H", "F"],
+      windowCentre: -823, windowWidth: 400, windowFunction: 0,
+      maxThicknessMm: 3.2, sampleCount: 5, blend: 2, stepMm: 1.6,
+      thicknessMm: 4.8, index: 2,
+    });
+    expect(fixture.calls).toContain(
+      `volume_slab:${RESIDENCY}:2:1:2:0:0:4.8:2`,
+    );
+    expect(fixture.calls).toContain("volume_slab_facts:2");
+  });
+
+  it("refuses a slab by the code the failed call recorded, carrying the requested frame's maximum", async () => {
+    const fixture = makeGlue({
+      volume_slab: () => 0,
+      // The admission updated the facts record's trailing maximum for the
+      // requested frame before refusing, ruling S3, so the stub record
+      // carries it.
+      volume_facts: () => factsRecord(2, 3.2),
+      // No held slab on this cell, so the drawn record is empty and the
+      // refusal carries the requested frame's maximum from the facts
+      // record alone, AC21's shape.
+      volume_slab_facts: () => new Uint8Array(0),
+    });
+    fixture.setRefusal(65);
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 22, generation: 1, series: SERIES, viewport: 2,
+      mode: 2, index: 2, horizontal: 0, vertical: 0, thicknessMm: 6.4, blend: 0,
+    });
+    const refused = await waitReply(22, "status");
+    expect(refused).toMatchObject({
+      ok: false, code: 65, name: "slab-incomplete",
+      residencyId: RESIDENCY, viewport: 2, generation: 1,
+      maxThicknessMm: 3.2,
+    });
+    expect(fixture.calls).not.toContain("volume_slab_facts:2");
+  });
+
+  it("answers a thickness-0 slab message with the plane path's own facts reply", async () => {
+    // Q1: the thickness of exactly 0 never reaches the slab path. The
+    // message draws F-203's plane, and the reply is the unchanged facts
+    // kind, never a slab record parse of an empty record.
+    const fixture = makeGlue({
+      volume_facts: () => factsRecord(2, 0),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 26, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0, thicknessMm: 0, blend: 0,
+    });
+    const reply = await waitReply(26, "facts");
+    expect(reply).toMatchObject({
+      ok: true, residencyId: RESIDENCY, viewport: 2, generation: 1,
+      width: 4, height: 3, maxThicknessMm: 0,
+    });
+    expect(fixture.calls).toContain(`volume_slab:${RESIDENCY}:2:1:0:0:0:0:0`);
+    expect(fixture.calls).not.toContain("volume_slab_facts:2");
+  });
+
+  it("refuses a slab message's unknown own key the F-230 way", async () => {
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 23, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0, thicknessMm: 4.8,
+      blend: 0, extra: 1,
+    });
+    const extra = await waitReply(23, "status");
+    expect(extra.ok).toBe(false);
+    expect(extra.code).toBe("UnknownOption");
+    send(realm, {
+      kind: "slab", id: 24, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0,
+    });
+    const missing = await waitReply(24, "status");
+    expect(missing.ok).toBe(false);
+    expect(missing.code).toBe("InvalidValue");
+    expect(
+      fixture.calls.filter((call) => call.startsWith("volume_slab")),
+    ).toHaveLength(0);
+  });
+
+  it("refuses a facts record at the old 56-byte length, AC29's parse at its pinned offset", async () => {
+    const fixture = makeGlue({
+      volume_facts: () => new Uint8Array(56),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "plane", id: 25, generation: 1, series: SERIES, viewport: 2,
+      mode: 1, index: 0, horizontal: 0, vertical: 0,
+    });
+    const refused = await waitReply(25, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.code).toBe("ExportUnavailable");
   });
 
   it("checks the generation on every cell message and echoes the current one", async () => {
@@ -990,6 +1131,17 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(names.get(56)).toBe("no-alpha-mode");
     expect(names.get(57)).toBe("surface-format");
     expect(names.get(58)).toBe("surface-create");
+    // F-253's slab refusals, each with its own code from 59, AC23's
+    // vocabulary row: the thickness and normal leave the level lump's 28
+    // for their own codes, and every admission refusal answers for itself.
+    expect(names.get(59)).toBe("slab-thickness");
+    expect(names.get(60)).toBe("slab-normal");
+    expect(names.get(61)).toBe("slab-extent");
+    expect(names.get(62)).toBe("slab-budget");
+    expect(names.get(63)).toBe("slab-blend");
+    expect(names.get(64)).toBe("slab-capacity");
+    expect(names.get(65)).toBe("slab-incomplete");
+    expect(names.get(66)).toBe("slab-probe");
   });
 
   it("answers a wasm trap with the numeric code and poisons the worker", async () => {
