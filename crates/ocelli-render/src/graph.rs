@@ -8146,11 +8146,14 @@ mod surface_handover_tests {
     /// sets `to`'s, marks `to` camera dirty and leaves `from`'s camera
     /// alone, and neither counter moves: the move uploads nothing and
     /// stages nothing. One clean frame first, so the dirt the row reads is
-    /// the dirt the handover wrote. The transition's frame-texture drop is
-    /// not natively observable, for the reason the module note records:
-    /// between two public calls the slot is always `None`, so the row
-    /// asserts the flags, the dirt and the counters, which are the
-    /// observable effects.
+    /// the dirt the handover wrote. A tick after the move submits the one
+    /// row the handover left dirty, which the grouping assert reads
+    /// through the exemption the handover transferred, so the row pins the
+    /// transfer, and the frame observes the camera mark the move wrote.
+    /// The transition's frame-texture drop is not natively observable, for
+    /// the reason the module note records: between two public calls the
+    /// slot is always `None`, so the row asserts the flags, the dirt and
+    /// the counters, which are the observable effects.
     #[test]
     #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
     fn the_surface_handover_moves_the_bound_state_and_marks_the_target_camera() {
@@ -8206,6 +8209,19 @@ mod surface_handover_tests {
         );
         assert_eq!(graph.uploads(), uploads_before);
         assert_eq!(graph.slab_stagings(), stagings_before);
+
+        // The tick after the seam-driven move: the grouping assert reads
+        // the exemption the handover transferred to `to`, so a handover
+        // that left the exemption on `from` dies here before the frame
+        // encodes. The frame submits the one row the move left dirty,
+        // which also observes the camera mark through a real encode.
+        assert_eq!(
+            graph.tick(&context),
+            FrameOutcome::Submitted {
+                viewports: 1,
+                passes: 1
+            }
+        );
     }
 
     /// **AC15, the not-attached refusal.** A registered `from` with no

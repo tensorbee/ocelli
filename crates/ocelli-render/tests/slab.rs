@@ -2003,8 +2003,10 @@ fn a_stale_stack_clears_after_an_overlay_stops_encoding_on_the_shared_target() {
 /// restages on a blend or window change would move it. The window change
 /// moves the staged rescale pair, so the next `show_slab` of the same
 /// image re-stages and the counter moves to two, which proves the counter
-/// was live across both changes. Each change still draws one frame, and
-/// each frame is read.
+/// was live across both changes. Each change still draws one frame. The
+/// two blend frames are read. The frame the window change draws is
+/// counted, not read: its pixels are pair B's under the new window, which
+/// the neighbouring rows pin, and the row asserts the frame submitted.
 ///
 /// The blend change's pixels are hand-computed. Pair A's stage 1 maps the
 /// raw samples 2100.0 and 2372.5 to the staged values `0x44E7C30B` and
@@ -2411,12 +2413,12 @@ fn the_held_slab_names_what_the_graph_staged() {
 /// that submits nothing, because a refusal that marked dirt or moved a
 /// fact would not be a refusal.
 ///
-/// No row covers the tier C refusal, because no tier C graph can be built
-/// natively: a tier C context holds no device, and `RenderGraph::new`
-/// refuses one with `GraphError::TierCUnavailable`, so
-/// `set_slab_blend`'s own tier C check is unreachable from a native row.
-/// The admission half of the tier C refusal stays covered by
-/// `present_slab`'s tier C row above, which pins the same
+/// The tier C refusal is reachable natively: `RenderGraph::new` refuses a
+/// tier C context, but [`RenderGraph::install_recovered`] sets the graph's
+/// tier from `Recovered.caps`, whose fields are public, so a tier A graph
+/// whose recovery reports tier C reaches `set_slab_blend`'s own tier C
+/// check. The row below pins it. The admission half of the tier C refusal
+/// stays covered by `present_slab`'s tier C row above, which pins the same
 /// [`SlabError::TierCUnavailable`] the blend change returns.
 ///
 /// **The uncompiled blend.** A staged slab row offered
@@ -2596,6 +2598,79 @@ fn a_set_slab_blend_on_a_stack_row_refuses_and_changes_nothing() {
     );
 }
 
+/// **The `set_slab_blend` tier C refusal is reachable through a recovery.**
+///
+/// `RenderGraph::new` refuses a tier C context, but
+/// [`RenderGraph::install_recovered`] sets the graph's tier from
+/// `Recovered.caps`, whose fields are public, so a tier A graph whose
+/// recovery reports tier C reaches `set_slab_blend`'s own tier C check,
+/// which no admission row reaches: `present_slab`'s tier C row never calls
+/// `set_slab_blend`. The row stages a slab on tier A, installs a recovery
+/// whose caps are the context's own with the tier alone rewritten to C,
+/// and the blend change refuses [`SlabError::TierCUnavailable`] and moves
+/// no staging: a refusal that marked dirt or staged would not be a
+/// refusal.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn a_set_slab_blend_after_a_tier_c_recovery_refuses_and_stages_nothing() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let source = dummy_source(context.device(), context.queue());
+    let slab = match graph.register(
+        &context,
+        view,
+        source,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the slab viewport fits"),
+    };
+    let image = one_sample(PlaneSample::Present(2371.5));
+    let stamp = PlaneStamp::new(0, 2.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Average,
+                Some(stamp)
+            )
+            .is_ok()
+    );
+    assert_eq!(graph.slab_stagings(), 1);
+
+    let recovered = ocelli_render::Recovered {
+        caps: ocelli_render::Caps {
+            tier: Tier::Cpu,
+            ..*context.caps()
+        },
+        graph: None,
+    };
+    graph.install_recovered(&context, &recovered);
+    assert!(
+        matches!(
+            graph.set_slab_blend(slab, BlendMode::Mip),
+            Err(SlabError::TierCUnavailable)
+        ),
+        "a graph whose recovery reported tier C accepted a blend change"
+    );
+    assert_eq!(graph.slab_stagings(), 1, "a refusal restaged the slab");
+}
+
 /// **An unknown viewport id refuses as `show_slab` refuses.** An id this
 /// graph never issued is [`SlabError::Upload`] with
 /// [`ocelli_render::UploadError::UnknownViewport`], the refusal
@@ -2735,6 +2810,69 @@ fn held_slab_clears_when_a_rebind_recreates_the_slot() {
         graph.held_slab(slab),
         None,
         "a rebind kept the identity of a binding it dropped"
+    );
+}
+
+/// **`held_slab` clears when `rebind_stored` recreates the slot.** A slab
+/// row can be registered with an owned texture through `register_stored`,
+/// and its recovery half is `rebind_stored`, not `rebind`: the owned
+/// texture was created on the dead device, so the caller recreates it and
+/// the slot with it. The recreated slot holds no slab binding, and the
+/// identity clears with it: a surviving tag would name a thickness and a
+/// blend for a slab the rebuilt slot never staged.
+#[test]
+#[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+fn held_slab_clears_when_a_rebind_stored_recreates_the_slot() {
+    let Some((adapter, mut context)) = session() else {
+        println!("this machine resolved tier C, so there is no device");
+        return;
+    };
+    let mut graph = match RenderGraph::new(&mut context, 1, wgpu::TextureFormat::Rgba32Float) {
+        Ok(graph) => graph,
+        Err(_) => return,
+    };
+    let pair_a = pair_chain(SLOPE_A, INTERCEPT_A, AC8_WINDOW.0, AC8_WINDOW.1);
+    let (view, _texture) = single_target(context.device());
+    let slab = match graph.register_stored(
+        &context,
+        &adapter,
+        view,
+        1,
+        1,
+        Pass::Slab(SlabPass {
+            blend: BlendMode::Average,
+            voi: params(&pair_a),
+        }),
+        StoredRoute::PreApplied,
+    ) {
+        Ok(id) => id,
+        Err(_) => unreachable!("the stored slab viewport fits"),
+    };
+    let image = one_sample(PlaneSample::Present(2371.5));
+    let stamp = PlaneStamp::new(0, 2.0, 0.0, 0.0);
+    assert!(
+        graph
+            .show_slab(
+                &context,
+                &adapter,
+                slab,
+                &image,
+                BlendMode::Average,
+                Some(stamp)
+            )
+            .is_ok()
+    );
+    assert_eq!(graph.held_slab(slab).map(SlabTag::plane), Some(stamp));
+
+    let (rebound_view, _rebound_texture) = single_target(context.device());
+    assert_eq!(
+        graph.rebind_stored(&context, &adapter, slab, rebound_view),
+        Ok(())
+    );
+    assert_eq!(
+        graph.held_slab(slab),
+        None,
+        "a rebind_stored kept the identity of a binding it dropped"
     );
 }
 
