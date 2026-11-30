@@ -125,6 +125,49 @@ function probeRefusalRecord(code = 31, name = "wrong-residency"): Uint8Array {
   return bytes;
 }
 
+/** The cursor reply's fixed record, hand-built from the pinned layout of
+ * `crates/ocelli-wasm/src/volume.rs`: one 88-byte header, the point as
+ * three f64 at 0..24 and the source UID NUL-padded to 64 bytes at 24..88,
+ * then one 68-byte record per target: the residency id u64 at 0..8, the
+ * held plane's stamp mode u32 at 8..12, the stamp's still index f64 at
+ * 12..20, the two oblique angles f32 at 20..28, the status u32 at 28..32,
+ * the moved index f64 at 32..40, the signed distance f64 at 40..48, the
+ * page point as two f64 at 48..64, the threshold flag u8 at 64 and the
+ * outside flag u8 at 65, little-endian throughout. The fixture target
+ * record names an axial stamp at index 2 with status moved to index 4,
+ * distance 1 mm, page (1.5, 3.5). */
+function cursorRecord(
+  targets: number,
+  overrides: {
+    point?: [number, number, number];
+    frame?: string;
+    residencyId?: number;
+    status?: number;
+  } = {},
+): Uint8Array {
+  const bytes = new Uint8Array(88 + targets * 68);
+  const view = new DataView(bytes.buffer);
+  const [px, py, pz] = overrides.point ?? [10, 20, 30];
+  view.setFloat64(0, px, true);
+  view.setFloat64(8, py, true);
+  view.setFloat64(16, pz, true);
+  bytes.set([...(overrides.frame ?? "2.25.203")].map((char) => char.charCodeAt(0)), 24);
+  for (let index = 0; index < targets; index += 1) {
+    const start = 88 + index * 68;
+    view.setBigUint64(start, BigInt(overrides.residencyId ?? 9), true);
+    view.setUint32(start + 8, 1, true);
+    view.setFloat64(start + 12, 2, true);
+    view.setUint32(start + 28, overrides.status ?? 1, true);
+    view.setFloat64(start + 32, 4, true);
+    view.setFloat64(start + 40, 1, true);
+    view.setFloat64(start + 48, 1.5, true);
+    view.setFloat64(start + 56, 3.5, true);
+    view.setUint8(start + 64, 0);
+    view.setUint8(start + 65, 0);
+  }
+  return bytes;
+}
+
 /** One section 17.3 ring copy: the 16-byte header, then `events` records of
  * the 48-byte stride. `payload` is the event's 32-byte payload. */
 function ringBytes(events: Array<{ kind: number; viewport: number; payload: Uint8Array }>): Uint8Array {
@@ -229,6 +272,19 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
     volume_probe: (handle: number, viewport: number, column: number, row: number) => {
       calls.push(`volume_probe:${handle}:${viewport}:${column}:${row}`);
       return probeRecord();
+    },
+    volume_cursor_cell: (
+      handle: number, viewport: number, column: number, row: number,
+      targets: number[],
+    ) => {
+      calls.push(
+        `volume_cursor_cell:${handle}:${viewport}:${column}:${row}:${targets.join(",")}`,
+      );
+      return cursorRecord(1);
+    },
+    volume_cursor_point: (x: number, y: number, z: number, frame: string, targets: number[]) => {
+      calls.push(`volume_cursor_point:${x}:${y}:${z}:${frame}:${targets.join(",")}`);
+      return cursorRecord(1);
     },
     volume_facts: (viewport: number) => {
       calls.push(`volume_facts:${viewport}`);
@@ -920,6 +976,141 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(reply.ok).toBe(false);
     expect(reply.refusal).toMatchObject({ code: 31, name: "wrong-residency" });
     expect(reply.residencyId).toBe(RESIDENCY);
+  });
+
+  it("refuses a cursor message's unknown keys on the message, source and targets the F-230 way", async () => {
+    // AC11. Each nested object is checked against its own exact key
+    // list, refused like every message, and a refused cursor calls no
+    // export.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    const source = { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 };
+    const targets = [{ viewport: 2, generation: 1, series: SERIES }];
+    send(realm, { kind: "cursor", id: 60, source, targets, extra: 1 });
+    const message = await waitReply(60, "status");
+    expect(message.ok).toBe(false);
+    expect(message.code).toBe("UnknownOption");
+    send(realm, { kind: "cursor", id: 61, source: { ...source, extra: 1 }, targets });
+    const refusedSource = await waitReply(61, "status");
+    expect(refusedSource.ok).toBe(false);
+    expect(refusedSource.code).toBe("UnknownOption");
+    send(realm, {
+      kind: "cursor", id: 62, source,
+      targets: [{ ...targets[0]!, extra: 1 }],
+    });
+    const refusedTarget = await waitReply(62, "status");
+    expect(refusedTarget.ok).toBe(false);
+    expect(refusedTarget.code).toBe("UnknownOption");
+    send(realm, { kind: "cursor", id: 63, source: { ...source, kind: "angle" }, targets });
+    const kind = await waitReply(63, "status");
+    expect(kind.ok).toBe(false);
+    expect(kind.code).toBe("InvalidOptions");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
+  });
+
+  it("refuses a stale generation on the cursor's source cell and on each target", async () => {
+    // AC11. The generation check runs on the source cell and on every
+    // target, each before its call.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 64,
+      source: { kind: "cell", viewport: 2, generation: 99, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const staleSource = await waitReply(64, "status");
+    expect(staleSource.ok).toBe(false);
+    expect(staleSource.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
+    send(realm, {
+      kind: "cursor", id: 65,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: "-" },
+      targets: [{ viewport: 2, generation: 99, series: SERIES }],
+    });
+    const staleTarget = await waitReply(65, "status");
+    expect(staleTarget.ok).toBe(false);
+    expect(staleTarget.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
+  });
+
+  it("cursors from a cell and forwards the point and frame with the parsed targets", async () => {
+    // AC11. The reply carries the point and frame a cell source names,
+    // for the page to forward to /cursor, and each target's fixed
+    // record parsed by exact length. A cursor drains no ring, like a
+    // refused probe: a pointer's batched moves would flood the ring.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 66,
+      source: { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const reply = await waitReply(66, "cursor");
+    expect(reply).toMatchObject({
+      ok: true, residencyId: RESIDENCY, generation: 1,
+      point: [10, 20, 30], frame: "2.25.203",
+      targets: [{
+        residencyId: 9, mode: 1, index: 2, horizontal: 0, vertical: 0,
+        status: "moved", movedIndex: 4, distanceMm: 1,
+        pageX: 1.5, pageY: 3.5, threshold: false, outside: false,
+      }],
+    });
+    expect(fixture.calls).toContain(`volume_cursor_cell:${RESIDENCY}:2:1:3:2`);
+    expect(fixture.calls).not.toContain("volume_drain_events");
+  });
+
+  it("cursors from a patient point and carries no point or frame of its own", async () => {
+    // AC11. The page already holds a point source's point and frame, so
+    // the reply carries the targets alone.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 67,
+      source: { kind: "point", x: 0.5, y: 1.5, z: 4, frame: "2.25.777" },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const reply = await waitReply(67, "cursor");
+    expect(reply.ok).toBe(true);
+    expect(reply.point).toBeUndefined();
+    expect(reply.frame).toBeUndefined();
+    expect(reply.targets).toHaveLength(1);
+    expect(fixture.calls).toContain("volume_cursor_point:0.5:1.5:4:2.25.777:2");
+  });
+
+  it("answers a refused cursor call in its own reply, naming the refusal", async () => {
+    // AC11. The 32-byte refusal record is the probe refusal's own
+    // shape, told apart by length.
+    const fixture = makeGlue({
+      volume_cursor_cell: () => probeRefusalRecord(),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 68,
+      source: { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const reply = await waitReply(68, "cursor");
+    expect(reply.ok).toBe(false);
+    expect(reply.refusal).toMatchObject({ code: 31, name: "wrong-residency" });
+    expect(reply.targets).toEqual([]);
+  });
+
+  it("parses the cursor record by exact length", async () => {
+    // AC11. A record that is neither the fixed refusal nor the fixed
+    // header plus one fixed record per target is refused, so a record
+    // that grows silently cannot parse.
+    const fixture = makeGlue({
+      volume_cursor_point: () => new Uint8Array(89),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 69,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: "-" },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const refused = await waitReply(69, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.code).toBe("ExportUnavailable");
   });
 
   it("resizes the cell's canvas through the per-tier resize export", async () => {
