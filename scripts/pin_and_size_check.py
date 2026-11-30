@@ -745,6 +745,11 @@ VOLUME_EXPORTS = (
     "volume_facts",
     "volume_release",
     "volume_drain_events",
+    # F-252 slice D's cursor exports: the MPR cell source and the stack
+    # point source, the fixed per-target record's two halves. No record
+    # carries a pixel.
+    "volume_cursor_cell",
+    "volume_cursor_point",
     # F-203 slice D's own exports on the volume surface: the staged set's
     # extents record, the residency id a reply echoes, and the last
     # refusal's vocabulary code.
