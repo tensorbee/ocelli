@@ -1049,3 +1049,17 @@ Redesign review passes 1 to 3 against the delivered volume worker route. Pass 3 
 - **D2, tier C.** `set_slab_blend`'s tier C refusal is reachable natively: `install_recovered` sets the graph's tier from `Recovered.caps`, whose fields are public. A row builds a tier A graph, installs a recovery with `Caps { tier: Tier::Cpu, .. }`, and asserts `set_slab_blend` refuses `TierCUnavailable`, red with the check at graph.rs around 4828 disabled. The doc comment that called the case unreachable is corrected.
 - **Citation.** The blend rows cite PS3.3 C.11.2.1.3.2, LINEAR_EXACT, the function this chain uses. The pass 1 ruling's C.11.2.1.2.1 was the coordinator's error.
 - **Nitpicks.** A row ticks after a `move_surface` so the exemption transfer is pinned, the AC16 doc says the frame after `set_voi` is counted rather than read (or the row reads it), and a row asserts `held_slab` is cleared by `rebind_stored`.
+
+## Lead rulings after slice 3a review pass 1, 2026-11-30
+
+- **D1.** A `slab` message at thickness 0, or negative zero, refuses `slab-thickness` as AC14 says. The self-review change that routed it to the plane path is undone. Q1's thickness 0 rule is the page's: it sends `plane` at 0, never `slab`.
+- **D2.** A refusal's reply carries the requested frame's maximum, read from the record the refusal answers with, never from the last draw's facts. A row tells the two apart.
+- **D3.** Rows for the thickness and blend refusals, each red with its check removed.
+- **D4.** A row where `held` changes admission's answer (sample counts chosen so the request fits alone and not beside the held stamps), and a row that pins the `own_stamp` clone term, each red with its term dropped.
+- **D5.** The clone term reads the graph's held slab binding, which a plane request does not clear, so a slab, plane, slab sequence charges the real peak. A row drives that sequence.
+- **S1.** `Br` counts the upload's padded row (256-byte alignment) and its mask, per texel and per row as the upload actually stages them, and `Bs` is pinned against the stamp type itself. The doc claim is true for narrow planes.
+- **S2.** The `SLAB_HOST_BYTES` comment states the count its arithmetic gives, and its pin derives the count rather than comparing the literal with itself.
+- **S3.** A row pins the plane draw's reported maximum on a GPU cell.
+- **S4, and an amendment to slice 4.** The 256 tier B floor stays only as the value before a device opens. Slice 4 sets `slab_max_tex_3d` from the adapter's `max_texture_dimension_3d` when the device opens and again after every recovery, with a row each, and the facts index reads the graph's held stamp rather than the request.
+- **S5.** The JS refusal merge keeps the requested maximum, with a row, and the vacuous assertion is replaced by one that can fail.
+- **Nitpicks.** `SlabCapacity`'s allow gives its reason, and `SlabAdmission`'s test-only fields are `cfg(test)`. Slice 3b's probe refusal stays where it landed and slice 3b's review counts it.
