@@ -1738,7 +1738,8 @@ pub struct RenderGraph {
     /// placed without an attached surface. The tick's grouping assert
     /// exempts exactly these, because the fixture seam is the plan's own
     /// sanction and any other flag without an object is a violated
-    /// invariant.
+    /// invariant. A handover moves the exemption from `from` to `to`,
+    /// because after the move it is `to` that is bound with no object.
     #[cfg(test)]
     test_surface_exemptions: Vec<usize>,
 }
@@ -2776,7 +2777,26 @@ impl RenderGraph {
             state.surface_bound = true;
             state.dirty.camera = true;
         }
+        self.transfer_fixture_exemption(from_index, to_index);
     }
+
+    /// The fixture exemption follows the move: a seam-placed `from` was the
+    /// sanctioned flag without an object, and after the handover it is `to`
+    /// that is bound with no object, so the grouping assert exempts `to`
+    /// and stops exempting `from`, whose flag and object agree again. An
+    /// index the seam never placed transfers nothing.
+    #[cfg(test)]
+    fn transfer_fixture_exemption(&mut self, from_index: usize, to_index: usize) {
+        if self.test_surface_exemptions.contains(&from_index) {
+            self.test_surface_exemptions
+                .retain(|index| *index != from_index);
+            self.test_surface_exemptions.push(to_index);
+        }
+    }
+
+    /// No fixture seam exists outside a test build, so nothing transfers.
+    #[cfg(not(test))]
+    fn transfer_fixture_exemption(&mut self, _from_index: usize, _to_index: usize) {}
 
     /// Rebind a viewport's GPU objects after a device rebuild.
     ///
@@ -4616,10 +4636,12 @@ impl RenderGraph {
     /// `stamp` is the slab's identity, the plane request the slab slices,
     /// stored beside the binding on a full stage, D2's lead ruling in the
     /// pattern `show_ortho` and `held_plane` set. An equal request and a
-    /// same-pixels blend change store nothing and leave the previous
-    /// identity standing, with the held blend kept in step, and `None`
-    /// names no slab, which a full stage carrying it answers as `None`
-    /// through [`RenderGraph::held_slab`].
+    /// same-pixels blend change store nothing, keep the held blend in step,
+    /// and rewrite the held plane when the request names one, because the
+    /// pixels on screen are what that request asked for: slice 3a reads the
+    /// drawn still index from it. A request that names none leaves the held
+    /// identity standing, and `None` names no slab, which a full stage
+    /// carrying it answers as `None` through [`RenderGraph::held_slab`].
     ///
     /// # Errors
     ///
@@ -4690,6 +4712,18 @@ impl RenderGraph {
                 // Equal content re-stages nothing, but it marks data dirty so
                 // a frame that a stale clear wiped draws again.
                 self.mark_slab_blend(id, blend);
+                // The pixels on screen are what this request asked for, so
+                // an equal request that names a different plane rewrites
+                // the held identity's plane: the drawn still index is read
+                // from it. A request that names none leaves the identity
+                // standing, and an identity a `None` stage cleared stays
+                // cleared.
+                if let Some(plane) = stamp
+                    && let Some(state) = self.registry.state_mut(id)
+                    && let Some(tag) = state.held_slab.as_mut()
+                {
+                    tag.plane = plane;
+                }
                 return Ok(());
             }
             if held.same_pixels(&incoming) {
@@ -4702,13 +4736,19 @@ impl RenderGraph {
                     binding.stamp.blend = blend;
                 }
                 // The same pixels re-staged nothing, but the blend moved, so
-                // the held identity's blend stays in step with the stamp. The
-                // plane request is not rewritten: a skipped stage stores
-                // nothing and leaves the identity standing.
+                // the held identity's blend stays in step with the stamp, and
+                // a request that names a different plane rewrites the held
+                // plane for the same reason the equal branch gives. The
+                // plane request is not otherwise rewritten: a skipped stage
+                // stores nothing and a request that names none leaves the
+                // identity standing.
                 if let Some(state) = self.registry.state_mut(id)
                     && let Some(tag) = state.held_slab.as_mut()
                 {
                     tag.blend = blend;
+                    if let Some(plane) = stamp {
+                        tag.plane = plane;
+                    }
                 }
                 self.mark_slab_blend(id, blend);
                 return Ok(());
@@ -4774,9 +4814,12 @@ impl RenderGraph {
     /// move. The held identity's blend stays in step with the stamp.
     ///
     /// Tier C is refused by [`SlabError::TierCUnavailable`]. An uncompiled
-    /// blend, and a row that holds no slab binding to re-blend, which
-    /// includes an id this graph never issued, return
-    /// [`SlabError::BlendUnavailable`]. Each refusal changes nothing.
+    /// blend, and a known row that holds no slab binding to re-blend,
+    /// return [`SlabError::BlendUnavailable`]. An id this graph never
+    /// issued refuses [`SlabError::Upload`] with
+    /// [`UploadError::UnknownViewport`], as [`RenderGraph::show_slab`]
+    /// refuses it, so the refusal a caller records names the cause. Each
+    /// refusal changes nothing.
     ///
     /// # Errors
     ///
@@ -4788,6 +4831,13 @@ impl RenderGraph {
         if slab::slab_blend_code(blend).is_none() {
             return Err(SlabError::BlendUnavailable);
         }
+        if self.slot_state(id).is_err() {
+            // An id this graph never issued is `show_slab`'s unknown
+            // viewport, not a blend question: the precedent distinguishes
+            // the two, and `BlendUnavailable`'s own doc does not describe
+            // an unknown id.
+            return Err(SlabError::Upload(UploadError::UnknownViewport));
+        }
         let index = usize::try_from(id.0).unwrap_or(usize::MAX);
         let holds_slab = self
             .gpu
@@ -4796,9 +4846,7 @@ impl RenderGraph {
             .and_then(|slot| slot.slab.as_ref())
             .is_some();
         if !holds_slab {
-            // A row with no slab binding has no slab blend to change. An id
-            // this graph never issued lands here too: it holds no binding
-            // by definition.
+            // A known row with no slab binding has no slab blend to change.
             return Err(SlabError::BlendUnavailable);
         }
         if let Some(binding) = self
@@ -5240,10 +5288,11 @@ impl RenderGraph {
         // surface and the grouping reads the bound flag, so the two must
         // agree in both directions: an attached surface is marked bound,
         // and a marked bound viewport has an attached surface.
-        // `bind_surface` writes both together and the dead-device rebuild
-        // clears both together. The surface grouping fixture is the one
-        // sanctioned placement of the flag without an object, and its
-        // index is in the exemption set the placement helper records.
+        // `bind_surface` writes both together, the dead-device rebuild
+        // clears both together, and `move_surface` moves both together.
+        // The surface grouping fixture is the one sanctioned placement of
+        // the flag without an object, and its index is in the exemption
+        // set the placement helper records and the handover transfers.
         debug_assert!(
             self.surfaces.iter().enumerate().all(|(index, attached)| {
                 let bound = self
@@ -7952,6 +8001,16 @@ mod surface_grouping_tests {
 /// state the handover reads, and the graph holds no bound object. The
 /// transition clears `from`'s flag, sets `to`'s, marks `to` camera dirty
 /// and moves no counter. Each refusal changes nothing.
+///
+/// The frame-texture half of the transition is not natively observable,
+/// and no row claims it: `frame_textures` holds a `wgpu::SurfaceTexture`,
+/// which a native test cannot fabricate, and every tick presents or drops
+/// each one before it returns, so between two public calls the slot is
+/// always `None` and the drop is a guard on an impossible state, the same
+/// guard `remove` and the dead-device rebuild carry. The assert reads flag
+/// and object, and a tick after a seam-driven move is safe because the
+/// handover transfers the fixture exemption to `to`, the row the seam left
+/// bound with no object.
 #[cfg(test)]
 mod surface_handover_tests {
     use crate::caps::TierRequest;
@@ -8087,7 +8146,11 @@ mod surface_handover_tests {
     /// sets `to`'s, marks `to` camera dirty and leaves `from`'s camera
     /// alone, and neither counter moves: the move uploads nothing and
     /// stages nothing. One clean frame first, so the dirt the row reads is
-    /// the dirt the handover wrote.
+    /// the dirt the handover wrote. The transition's frame-texture drop is
+    /// not natively observable, for the reason the module note records:
+    /// between two public calls the slot is always `None`, so the row
+    /// asserts the flags, the dirt and the counters, which are the
+    /// observable effects.
     #[test]
     #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
     fn the_surface_handover_moves_the_bound_state_and_marks_the_target_camera() {
