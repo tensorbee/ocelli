@@ -2005,8 +2005,10 @@ fn a_stale_stack_clears_after_an_overlay_stops_encoding_on_the_shared_target() {
 /// image re-stages and the counter moves to two, which proves the counter
 /// was live across both changes. Each change still draws one frame. The
 /// two blend frames are read. The frame the window change draws is
-/// counted, not read: its pixels are pair B's under the new window, which
-/// the neighbouring rows pin, and the row asserts the frame submitted.
+/// counted, not read: the window change makes the slab stale, so that
+/// frame is a clear-only pass in the clear colour, which
+/// `the_stale_slab_clears_and_recovers_on_a_restage` pins with the same
+/// pair B, and this row asserts only that the frame submitted.
 ///
 /// The blend change's pixels are hand-computed. Pair A's stage 1 maps the
 /// raw samples 2100.0 and 2372.5 to the staged values `0x44E7C30B` and
