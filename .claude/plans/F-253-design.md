@@ -1073,3 +1073,14 @@ Redesign review passes 1 to 3 against the delivered volume worker route. Pass 3 
 ## Lead rulings after slice 3a review pass 3, 2026-11-30
 
 - **S1, the pass 2 ruling corrected.** `held` covers every cell's held slab, the requesting cell included, and charges each one's stamp and retained `SlabImage`. The clone term is the stamp `commit_slab` clones and nothing more, because the requesting cell's old image is already in `held` and the new image replaces it rather than living beside a copy. The pass 2 sentence charging the image in the clone term double counts and is withdrawn. The `slab_held_bytes` doc says which cells `held` covers. The clone row is re-derived with `held` at the requesting cell's own real held cost, and goes red with the image added back to the clone term. The `SLAB_HOST_BYTES` comment's full-slab count is re-derived by its pin.
+
+## Lead rulings after slice 3b review pass 1, 2026-11-30
+
+- **D1.** A re-show charges what the rebuilt device actually allocates. The retained `SlabImage` is already in `held` under pass 3's ruling and the re-show reuses it, so `reshow_slab`'s admission charges no second image. A row stages a slab at exactly the budget and re-shows it on an identical rebuilt device, admitted, red with the second image charged.
+- **D2.** The surface moves to the slab row only once the re-show's admission succeeds. A refused re-show leaves the surface on the plane row, or moves it back there, and the plane draws with the refusal named, as the ownership section's rule says. A row drives the refused re-show and reads the plane drawn on the surfaced row, red with the move ahead of the admission.
+- **S1.** A row pins the re-show's clone term, red under a non-zero clone.
+- **S2.** The `rebind_steps` doc says what canvas.rs runs today. Slice 4 owns the canvas loop reaching the slab steps, and its rows drive them.
+- **S3.** The JS half lands in this slice: the worker's presented-payload parser reads bytes 28..32 into the presented event as the thickness, and its header comment and the vitest fixtures describe the new length. Slice 5 consumes the value on the page.
+- **S4.** The choice `held_frame` makes, the thickness from `held_slab` after the tick, is a host-callable function with a row, red when it reads the request. The wasm32 glue only calls it.
+- **S5.** The worker's `slab_stamp` mirror follows the graph on all three recovery paths: set on an admitted re-show, cleared on a refused one and on a slab-then-plane cell. A row covers each, red with its update removed, and the comment claiming the mirror stays in step is true.
+- **Nitpicks.** The `stage_slab_series` doc says `k + 10j + i`. The payload row's comment names the tier C `Slot` frame it uses. The payload doc says the thickness is the staged span, (count - 1) times the step, not the requested value. A host row probes a cell after slab, then plane, and gets F-203's probe.
