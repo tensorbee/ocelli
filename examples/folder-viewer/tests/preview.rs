@@ -347,6 +347,12 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
         "\"tool-bidirectional\": \"Drag the long axis. A short axis is placed across its middle at half its length. The local process reports both lengths as drawn. Save marks writes it as TID 1500.\"",
         "\"tool-arrow\": \"Drag from the tail to the head, then type an optional note and press Enter. It has no number. Save marks writes it as TID 1500.\"",
         "\"tool-probe\": \"Click a pixel. The local process reports its modality value with its unit. Save marks writes it as TID 1500.\"",
+        // F-284 slice B. The eraser, the sculptor and the undo and redo
+        // buttons name their sentences, the plan's compatibility row.
+        "\"tool-eraser\": \"Click. Every mark on this image whose drawn geometry comes within 10 screen pixels of the click is removed in one undo step, and Undo brings it back. The ETDRS grid answers near its rings, spokes or centre, and a text mark near its anchor or its label box.\"",
+        "\"tool-sculpt\": \"Press inside the cursor circle on a freehand or spline mark and drag. The contour moves to the circle's edge and the mark is measured again. Undo brings the drawn contour back.\"",
+        "\"undo-button\": \"Take the last mark change in the open folder back, the same as Ctrl+Z, or Cmd+Z on a Mac.\"",
+        "\"redo-button\": \"Apply the last undone mark change again, the same as Ctrl+Shift+Z, or Cmd+Shift+Z on a Mac.\"",
         "\"key-image\": \"Marks this image in the series list. Save marks writes the key images as a Key Object Selection.\"",
     ] {
         if !page.contains(sentence) {
@@ -703,11 +709,15 @@ fn the_page_has_viewport_cells() -> Result<(), String> {
             ));
         }
     }
-    // In the whole page, `setLayout(`, `openLayoutPicker(` and
-    // `toggleTileMode` each appear exactly 3 times, which is their
-    // definition and their two uses today.
+    // In the whole page, `setLayout(` and `openLayoutPicker(` appear
+    // exactly 4 and 3 times and `toggleTileMode` 3, which is each one's
+    // definition and its uses today: setLayout's uses are the layout
+    // picker, the boot's restore and the MPR preset's three by one,
+    // openLayoutPicker's are the picker button and the keyboard's G with
+    // its definition, and toggleTileMode's are the tile button and the
+    // keyboard's Shift G with its definition.
     for (token, expected) in [
-        ("setLayout(", 3),
+        ("setLayout(", 4),
         ("openLayoutPicker(", 3),
         ("toggleTileMode", 3),
     ] {
@@ -10535,22 +10545,32 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("onPointerUp", function_body(page, "onPointerUp")?),
         ("setLayout", function_body(page, "setLayout")?),
         ("setActive", function_body(page, "setActive")?),
+        // F-203 slice D, fix round 2. The MPR window state's own writers:
+        // the entry clears the stack view's reader override, D9's ruling
+        // that the worker's applied window rules the plane at entry, the
+        // leave dies with the mode, and the trap reset clears the cell's
+        // whole window record with the residency.
+        ("volumeEnterCell", function_body(page, "volumeEnterCell")?),
+        ("volumeLeaveCell", function_body(page, "volumeLeaveCell")?),
+        ("volumeTrap", function_body(page, "volumeTrap")?),
     ];
     // S3, review pass 1. The census is the plan's "exactly", not set
     // membership: each declared writer carries its own expected count, so
     // a new write inside a declared body moves a number here as surely as
     // one outside them. The commit block carries one of each field,
-    // loadSeries's reset and showIndex's kind clear and its
-    // preset-not-offered clear and resetView's undrawable clear carry the
-    // rest, and the retired drafts (the activation clear and the
-    // hidden-cell, drag, pointer-up, layout and focus clears) are one
-    // draft write each, exactly as D9 declares them.
+    // chooseWindow's MPR branch carries three more of each, S6's preset
+    // and the auto row's restore beside the numeric window, loadSeries's
+    // reset and showIndex's kind clear and its preset-not-offered clear
+    // and resetView's undrawable clear carry the rest, and the retired
+    // drafts (the activation clear and the hidden-cell, drag, pointer-up,
+    // layout and focus clears) are one draft write each, exactly as D9
+    // declares them.
     let expected: &[(&str, &str, usize)] = &[
-        ("chooseWindow", ".overrideWindow =", 1),
+        ("chooseWindow", ".overrideWindow =", 4),
         ("loadSeries", ".overrideWindow =", 1),
         ("showIndex", ".overrideWindow =", 1),
         ("resetView", ".overrideWindow =", 1),
-        ("chooseWindow", ".draftWindow =", 1),
+        ("chooseWindow", ".draftWindow =", 4),
         ("loadSeries", ".draftWindow =", 1),
         ("showIndex", ".draftWindow =", 1),
         ("resetView", ".draftWindow =", 1),
@@ -10559,7 +10579,7 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("onPointerUp", ".draftWindow =", 1),
         ("setLayout", ".draftWindow =", 1),
         ("setActive", ".draftWindow =", 1),
-        ("chooseWindow", ".activePreset =", 1),
+        ("chooseWindow", ".activePreset =", 4),
         ("loadSeries", ".activePreset =", 1),
         ("showIndex", ".activePreset =", 2),
         ("resetView", ".activePreset =", 1),
@@ -10567,6 +10587,15 @@ fn the_window_fields_are_written_only_by_the_entry_point_and_the_declared_resets
         ("loadSeries", ".windowIndex =", 1),
         ("showIndex", ".windowIndex =", 1),
         ("resetView", ".windowIndex =", 1),
+        ("volumeEnterCell", ".overrideWindow =", 1),
+        ("volumeLeaveCell", ".overrideWindow =", 1),
+        ("volumeTrap", ".overrideWindow =", 1),
+        ("volumeEnterCell", ".draftWindow =", 1),
+        ("volumeLeaveCell", ".draftWindow =", 1),
+        ("volumeTrap", ".draftWindow =", 1),
+        ("volumeEnterCell", ".activePreset =", 1),
+        ("volumeLeaveCell", ".activePreset =", 1),
+        ("volumeTrap", ".activePreset =", 1),
     ];
     for (writer, token, want) in expected {
         let body = declared

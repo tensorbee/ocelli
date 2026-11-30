@@ -1,0 +1,865 @@
+/**
+ * The F-203 slice D page halves that are pure functions: the wire mappings,
+ * the staged stack positions, the probe's client mapping and the entry
+ * refusals, plus the fix round 1 halves: the still axis extents and the
+ * entry start (D8), the applied window's adoption (D9), the CSS-plus-ratio
+ * extent (D3), the plane's own edge letters and corner window (D4), the
+ * pointer-down refusal (D5), the histogram refusal on entry (D6), the link
+ * target refusal (D7), the staged-once record and the not-staged re-stage
+ * (S1, D1), and the trap's respawn on next use (S4). The harness is
+ * page-region.test.ts's: actual inline page functions, extracted and run in
+ * a context with injected globals. The imperative worker lifecycle is
+ * browser evidence and belongs to the mpr.mjs case, slice E.
+ *
+ * The expected values are transcribed from the approved contracts and the
+ * lead rulings after slice D review pass 1 before the implementation was
+ * written: the plane modes 0 acquired, 1 axial, 2 sagittal, 3 coronal, 4
+ * oblique and the window function wire codes 0 LINEAR, 1 LINEAR_EXACT, 2
+ * SIGMOID of `crates/ocelli-wasm/src/volume.rs`'s export docs, the 56-byte
+ * facts record's fields the volume worker's facts reply parses, the stack
+ * order the page already sorts by Instance Number, then file name, then
+ * frame, and the D8 ruling that a named plane's still index runs over that
+ * plane's own axis, starting at the axis centre, while the acquired plane
+ * starts at the slice holding the cell's current image. Every number here
+ * is synthetic.
+ */
+
+import { readFileSync } from "node:fs";
+import { createContext, runInContext } from "node:vm";
+import * as ts from "typescript";
+import { describe, expect, it } from "vitest";
+
+const html = readFileSync(new URL("./page.html", import.meta.url), "utf8");
+const source = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</script>"));
+const parsed = ts.createSourceFile("page.js", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map(node => [node.name?.text, node.getText(parsed)]));
+const declarations = parsed.statements.filter(ts.isVariableStatement).flatMap(node => Array.from(node.declarationList.declarations));
+const constants = new Map(declarations
+  .filter(node => ts.isVariableDeclaration(node))
+  .map(node => [node.name.getText(parsed), node.getText(parsed)]));
+
+function page(names: string[], globals: Record<string, unknown> = {}) {
+  const context = createContext({ Error, Number, Map, Set, Array, Object, Promise, JSON, Math, Boolean, String, isNaN, parseInt, parseFloat, ...globals });
+  for (const [name, text] of constants) {
+    if (names.includes(name) && name.startsWith("VOLUME_")) runInContext(text, context);
+  }
+  for (const name of names) {
+    if (!name.startsWith("VOLUME_")) {
+      const text = functions.get(name) ?? constants.get(name);
+      if (!text) throw new Error("missing actual page function " + name);
+      runInContext(text, context);
+    }
+  }
+  return { context, call(name: string, ...args: unknown[]): unknown {
+    const fn = runInContext(name, context) as (...args: unknown[]) => unknown;
+    return fn(...args);
+  } };
+}
+
+describe("F203 slice D page halves", () => {
+  it("maps the five plane modes to the worker's wire codes", () => {
+    const p = page(["volumeModeWire"]);
+    expect(p.call("volumeModeWire", "acquired")).toBe(0);
+    expect(p.call("volumeModeWire", "axial")).toBe(1);
+    expect(p.call("volumeModeWire", "sagittal")).toBe(2);
+    expect(p.call("volumeModeWire", "coronal")).toBe(3);
+    expect(p.call("volumeModeWire", "oblique")).toBe(4);
+    expect(p.call("volumeModeWire", "stack")).toBeNull();
+    expect(p.call("volumeModeWire", null)).toBeNull();
+  });
+
+  it("maps the page's window function tokens to the wire codes, defaulting LINEAR", () => {
+    const p = page(["volumeWindowFnWire"]);
+    expect(p.call("volumeWindowFnWire", "LINEAR")).toBe(0);
+    expect(p.call("volumeWindowFnWire", "LINEAR_EXACT")).toBe(1);
+    expect(p.call("volumeWindowFnWire", "SIGMOID")).toBe(2);
+    expect(p.call("volumeWindowFnWire", "")).toBe(0);
+    expect(p.call("volumeWindowFnWire", undefined)).toBe(0);
+  });
+
+  it("maps the wire codes back to the window function tokens, D9's reply", () => {
+    const p = page(["volumeWindowFnName"]);
+    expect(p.call("volumeWindowFnName", 0)).toBe("LINEAR");
+    expect(p.call("volumeWindowFnName", 1)).toBe("LINEAR_EXACT");
+    expect(p.call("volumeWindowFnName", 2)).toBe("SIGMOID");
+    expect(p.call("volumeWindowFnName", 9)).toBe("LINEAR");
+    expect(p.call("volumeWindowFnName", undefined)).toBe("LINEAR");
+  });
+
+  it("derives the plane's display aspect from the facts' millimetre steps", () => {
+    const p = page(["volumeAspect", "SQUARE_ASPECT"], { SQUARE_ASPECT: { x: 1, y: 1 } });
+    expect(p.call("volumeAspect", { columnMm: 1.6, rowMm: 0.8 })).toEqual({ x: 2, y: 1 });
+    expect(p.call("volumeAspect", { columnMm: 0.8, rowMm: 0.8 })).toEqual({ x: 1, y: 1 });
+    expect(p.call("volumeAspect", { columnMm: 0, rowMm: 0.8 })).toEqual({ x: 1, y: 1 });
+    expect(p.call("volumeAspect", null)).toEqual({ x: 1, y: 1 });
+  });
+
+  it("stages each drawable slice at its dense position over the staged images", () => {
+    // N1: an image the volume route cannot stage is left out before the
+    // positions are numbered, so the positions are exactly 0..staged-1 and
+    // construct never sees a gap.
+    const p = page(["volumeStagePlan"]);
+    const dicom = { video: null };
+    const video = { video: { source: null } };
+    const plain = [{ file: "a" }, { file: "b" }, { file: "c" }];
+    expect(p.call("volumeStagePlan", { images: plain })).toEqual([
+      { instance: 0, stack: 0 },
+      { instance: 1, stack: 1 },
+      { instance: 2, stack: 2 },
+    ]);
+    expect(p.call("volumeStagePlan", { images: [video, dicom, dicom] })).toEqual([
+      { instance: 1, stack: 0 },
+      { instance: 2, stack: 1 },
+    ]);
+    expect(p.call("volumeStagePlan", { images: [] })).toEqual([]);
+  });
+
+  it("finds one image's dense staged position, the nearest staged image standing in", () => {
+    const p = page(["volumeStagedPosition", "volumeStagePlan"]);
+    const video = { video: { source: null } };
+    const dicom = { file: "a" };
+    const series = { images: [video, dicom, dicom, dicom] };
+    expect(p.call("volumeStagedPosition", series, 2)).toBe(1);
+    expect(p.call("volumeStagedPosition", series, 3)).toBe(2);
+    // An image with no staged position of its own stands on the nearest
+    // staged image at or before it.
+    expect(p.call("volumeStagedPosition", series, 1)).toBe(0);
+    expect(p.call("volumeStagedPosition", series, 0)).toBe(0);
+    expect(p.call("volumeStagedPosition", { images: [] }, 0)).toBeNull();
+  });
+
+  it("reads each named plane's still axis extent from the construct reply", () => {
+    // D8: sagittal over the columns, coronal over the rows, axial and
+    // acquired over the slices, learned from the reply, never computed.
+    const p = page(["volumeAxisExtent"]);
+    const extents = [48, 32, 20];
+    expect(p.call("volumeAxisExtent", "sagittal", extents)).toBe(48);
+    expect(p.call("volumeAxisExtent", "coronal", extents)).toBe(32);
+    expect(p.call("volumeAxisExtent", "axial", extents)).toBe(20);
+    expect(p.call("volumeAxisExtent", "acquired", extents)).toBe(20);
+    expect(p.call("volumeAxisExtent", "oblique", extents)).toBeNull();
+    expect(p.call("volumeAxisExtent", "sagittal", null)).toBeNull();
+    expect(p.call("volumeAxisExtent", "sagittal", [48, 32])).toBeNull();
+  });
+
+  it("starts a named plane at its axis centre and the acquired plane at the cell's image", () => {
+    // D8's entry ruling: the sagittal plane of a volume wider than the
+    // slice count starts at floor(48 / 2) = 24, a position the slice count
+    // could never name, and the acquired plane starts at the dense staged
+    // position of the image the cell left the stack with.
+    const dicom = { file: "a" };
+    const video = { video: { source: null } };
+    const series = { key: "s1", images: [dicom, video, dicom, dicom, dicom] };
+    const p = page(
+      ["volumeStartIndex", "volumeStagePlan", "volumeStagedPosition", "volumeAxisExtent"],
+      { seriesOf: (vp: unknown) => (vp as { __series: unknown }).__series, positions: new Map() },
+    );
+    const sagittal = {
+      mprMode: "sagittal", mprExtents: [48, 32, 20], mprPendingStart: true,
+      mprIndex: 0, viewIndex: 3, __series: series,
+    };
+    p.call("volumeStartIndex", sagittal);
+    expect(sagittal.mprIndex).toBe(24);
+    expect(sagittal.viewIndex).toBe(24);
+    expect(sagittal.mprPendingStart).toBe(false);
+    const acquired = {
+      mprMode: "acquired", mprExtents: [48, 32, 20], mprPendingStart: true,
+      mprIndex: 0, mprStackIndex: 3, viewIndex: 3, __series: series,
+    };
+    p.call("volumeStartIndex", acquired);
+    expect(acquired.mprIndex).toBe(2);
+    expect(acquired.viewIndex).toBe(3);
+  });
+
+  it("moves a sagittal plane to index 25 on a volume wider than 25 slices", () => {
+    // D8: the still index is never wrapped by the slice count. A 20-slice
+    // series whose volume is 48 columns wide reaches sagittal position 25.
+    const images = Array.from({ length: 20 }, (_, at) => ({ file: "f" + at }));
+    const series = { key: "s1", images };
+    const sent: Array<Record<string, unknown>> = [];
+    const p = page(
+      [
+        "showIndex", "mprCell", "volumeStagePlan", "volumeStagedPosition",
+        "volumeAxisExtent",
+      ],
+      {
+        remoteOwns: () => false,
+        seriesOf: (vp: unknown) => (vp as { __series: unknown }).__series,
+        positions: new Map(),
+        volumePrepareCell: () => undefined,
+        volumeSchedule: () => undefined,
+        volumeSpawn: 1,
+      },
+    );
+    const vp = {
+      mprMode: "sagittal", mprExtents: [48, 32, 20], mprIndex: 0, viewIndex: 0,
+      mprSeriesKey: "s1", seriesKey: "s1", mprPlaneDirty: false, __series: series,
+    };
+    void p.call("showIndex", vp, 25);
+    expect(vp.mprIndex).toBe(25);
+    expect(vp.viewIndex).toBe(25);
+    expect(vp.mprPlaneDirty).toBe(true);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("sends the CSS box and the device scale separately at a device scale of 2", () => {
+    // D3: the bind and resize exports take CSS width, CSS height and dpr,
+    // so a 968 by 645 CSS frame at scale 2 sends 968 and 645 with 2, not
+    // the device extent squared again.
+    const sent: Array<Record<string, unknown>> = [];
+    const p = page(
+      ["volumeLayout", "volumeAspect", "volumeSendResize", "volumeNextId", "rotatedExtents"],
+      {
+        window: { devicePixelRatio: 2 },
+        SQUARE_ASPECT: { x: 1, y: 1 },
+        leavePointerFor: () => undefined,
+        volumeSchedule: () => undefined,
+        volumeSend: (_message: unknown, _transfer: unknown, onReply: unknown) => {
+          sent.push(_message as Record<string, unknown>);
+          void onReply;
+          return true;
+        },
+      },
+    );
+    const canvas = { style: {} as Record<string, string> };
+    const vp: Record<string, unknown> = {
+      mprCanvas: canvas,
+      mprFacts: null,
+      // The page's own viewport record always carries the stage rotation,
+      // 0 on a cell that never turned.
+      rotation: 0,
+      mprSentWidth: 968, mprSentHeight: 645, mprSentDpr: 2,
+      mprResizeDirty: false,
+      // D9: the plane box follows the cell's own box, so the stub is the
+      // cell's.
+      dom: { cell: { getBoundingClientRect: () => ({ width: 968, height: 645 }) } },
+    };
+    // No facts yet: the box fills the cell and no resize goes out.
+    p.call("volumeLayout", vp);
+    expect(vp.mprResizeDirty).toBe(false);
+    // The facts' aspect sizes the box in CSS pixels, and the sent extent
+    // follows the box, still CSS plus the ratio: 363 and 2, never 726.
+    vp.mprFacts = { width: 4, height: 3, columnMm: 1.6, rowMm: 0.8 };
+    p.call("volumeLayout", vp);
+    expect(vp.mprSentWidth).toBe(968);
+    expect(vp.mprSentHeight).toBe(363);
+    expect(vp.mprSentDpr).toBe(2);
+    expect(vp.mprResizeDirty).toBe(true);
+    p.call("volumeSendResize", vp);
+    expect(sent[0]).toMatchObject({ kind: "resize", width: 968, height: 363, dpr: 2 });
+  });
+
+  it("fits a quarter-turned non-square plane through the turned extents", () => {
+    // D1, review pass 2: the fit goes through rotatedExtents the way the
+    // stack route's fitScale does, so a quarter turn of a non-square plane
+    // stays whole in its cell. Hand computation: the facts give a shown
+    // grid 8 by 3 (width 4 over column 1.6, height 3 over row 0.8) in a
+    // 968 by 645 cell. At 90 degrees the turned extents are 3 by 8, so the
+    // fit is min(968 / 3, 645 / 8) = 80.625, and the unturned box is
+    // floor(8 * 80.625) = 645 by floor(3 * 80.625) = 241, whose own turn
+    // lays the 241 side across and stays inside the cell.
+    const sent: Array<Record<string, unknown>> = [];
+    const p = page(
+      ["volumeLayout", "volumeAspect", "volumeSendResize", "volumeNextId", "rotatedExtents"],
+      {
+        window: { devicePixelRatio: 2 },
+        SQUARE_ASPECT: { x: 1, y: 1 },
+        leavePointerFor: () => undefined,
+        volumeSchedule: () => undefined,
+        volumeSend: (_message: unknown, _transfer: unknown, onReply: unknown) => {
+          sent.push(_message as Record<string, unknown>);
+          void onReply;
+          return true;
+        },
+      },
+    );
+    const vp: Record<string, unknown> = {
+      mprCanvas: { style: {} as Record<string, string> },
+      mprFacts: { width: 4, height: 3, columnMm: 1.6, rowMm: 0.8 },
+      rotation: 90,
+      mprResizeDirty: false,
+      dom: { cell: { getBoundingClientRect: () => ({ width: 968, height: 645 }) } },
+    };
+    p.call("volumeLayout", vp);
+    expect(vp.mprSentWidth).toBe(645);
+    expect(vp.mprSentHeight).toBe(241);
+    expect(vp.mprSentDpr).toBe(2);
+    expect(vp.mprResizeDirty).toBe(true);
+    p.call("volumeSendResize", vp);
+    expect(sent[0]).toMatchObject({ kind: "resize", width: 645, height: 241, dpr: 2 });
+  });
+
+  it("paints an MPR cell's edge letters from the plane's own facts", () => {
+    // D4: the sagittal facts say A, P, H, F, so the edges read A and P at
+    // the left and right and H and F at the top and bottom, never the
+    // acquired frame's R and L.
+    const p = page(
+      ["paintEdges", "assignEdge", "mprCell"],
+      { remoteOwns: () => false, showLetters: true, turnedOrFlipped: () => false },
+    );
+    const edge = () => ({ hidden: true, textContent: "" });
+    const vp = {
+      mprMode: "sagittal",
+      mprFacts: { letters: ["A", "P", "H", "F"] } as { letters: string[] } | null,
+      shownFacts: { left: "R", right: "L", top: "A", bottom: "P" },
+      tileMode: false,
+      rotation: 0,
+      dom: { edges: { left: edge(), right: edge(), top: edge(), bottom: edge() } },
+    };
+    p.call("paintEdges", vp);
+    expect(vp.dom.edges.left).toMatchObject({ hidden: false, textContent: "A" });
+    expect(vp.dom.edges.right).toMatchObject({ hidden: false, textContent: "P" });
+    expect(vp.dom.edges.top).toMatchObject({ hidden: false, textContent: "H" });
+    expect(vp.dom.edges.bottom).toMatchObject({ hidden: false, textContent: "F" });
+    // No facts yet, no letters.
+    vp.mprFacts = null;
+    p.call("paintEdges", vp);
+    expect(vp.dom.edges.left.hidden).toBe(true);
+    // D2, review pass 1: a turned plane's edge nodes do not turn with the
+    // picture, so the letters hide for any non-zero turn, the stack
+    // branch's own rule, and return at 0.
+    vp.mprFacts = { letters: ["A", "P", "H", "F"] };
+    vp.rotation = 180;
+    p.call("paintEdges", vp);
+    expect(vp.dom.edges.left.hidden).toBe(true);
+    vp.rotation = 0;
+    p.call("paintEdges", vp);
+    expect(vp.dom.edges.left).toMatchObject({ hidden: false, textContent: "A" });
+  });
+
+  it("hides an MPR cell's scale bar, the acquired frame's calibration", () => {
+    // D4: the 10 mm bar beside a plane is the stack's.
+    const p = page(
+      ["paintScale", "mprCell"],
+      { remoteOwns: () => false, showCorners: true, displayedImage: () => ({ info: {} }) },
+    );
+    const vp = {
+      mprMode: "coronal",
+      shownFacts: { calibrationColumn: 4, calibrationSource: "detector" },
+      scale: 2,
+      aspectX: 1,
+      tileMode: false,
+      dom: {
+        scale: { hidden: false },
+        scaleLabel: { textContent: "" },
+        scaleLine: { style: {} },
+        stage: { hidden: false },
+        cell: { clientWidth: 800 },
+      },
+    };
+    p.call("paintScale", vp);
+    expect(vp.dom.scale.hidden).toBe(true);
+  });
+
+  it("paints an MPR cell's corners from the window the plane was drawn under", () => {
+    // D4 and D9: the per-frame corner lines hide, and the bottom right
+    // corner names the applied window the facts reply adopted.
+    const p = page(
+      ["paintOverlays", "assignText", "mprCell"],
+      {
+        remoteOwns: () => false,
+        showCorners: true,
+        displayedImage: () => null,
+        paintScale: () => undefined,
+        windowInfo: () => ({ presets: [] }),
+      },
+    );
+    const corner = () => ({ hidden: true, textContent: "" });
+    const vp = {
+      mprMode: "axial",
+      mprWindow: { center: 40, width: 400, fn: "LINEAR" },
+      activePreset: null,
+      dom: { corners: { tl: corner(), tr: corner(), bl: corner(), br: corner() } },
+    };
+    p.call("paintOverlays", vp);
+    expect(vp.dom.corners.tl).toMatchObject({ hidden: false, textContent: "" });
+    expect(vp.dom.corners.tr).toMatchObject({ hidden: false, textContent: "" });
+    expect(vp.dom.corners.bl).toMatchObject({ hidden: false, textContent: "" });
+    expect(vp.dom.corners.br).toMatchObject({ hidden: false, textContent: "WW 400  WL 40" });
+  });
+
+  it("refuses a draw at the pointer down on an MPR cell, by name", () => {
+    // D5: a Length drag on an MPR cell makes no mark, whether the tool was
+    // chosen there or while the cell still showed its acquired frame.
+    const p = page(
+      ["onPointerDown", "mprCell", "isDraw", "DRAW"],
+      {
+        activeViewport: () => vp,
+        remoteOwns: () => false,
+        viewportAt: () => vp,
+        remoteLocalAction: () => true,
+        displayedImage: () => ({ info: {} }),
+        pointerMode: () => "length",
+        // F-283 slice B's lens press handling, merged in from the sprint:
+        // no lens is placed or armed in this harness.
+        lensPressMode: () => "",
+        // F-284's held-sculpt guard in onPointerDown: no sculpt is held here.
+        sculpt: null,
+        knownFunction: (fn: unknown) => (fn === "SIGMOID" ? "SIGMOID" : "LINEAR"),
+        status: { textContent: "" },
+        draft: null,
+        dragWindow: () => ({ center: 0, width: 1, fn: "LINEAR" }),
+        wrap: { setPointerCapture: () => undefined },
+        stopPlay: () => undefined,
+        clampedImagePoint: () => ({ x: 1, y: 1, width: 4, height: 3 }),
+        noteKey: () => "k",
+        SHAPES: ["contour", "rect", "ellipse", "length", "angle", "cobb", "bidirectional", "arrow", "circle", "height"],
+        CLICK_SHAPES: ["spline", "livewire"],
+        NAV: ["scroll", "pan", "zoom", "wl", "wlregion"],
+      },
+    );
+    const vp = {
+      mprMode: "coronal", signalDisplayed: false, tileMode: false, cell: 1,
+    };
+    const event = {
+      button: 0, pointerId: 1, clientX: 5, clientY: 5,
+      target: { closest: () => null },
+      preventDefault: () => undefined,
+    };
+    p.call("onPointerDown", event);
+    expect((p.context.status as { textContent: string }).textContent).toContain("The length tool is not available in an MPR mode");
+    expect(runInContext("typeof draft === \"undefined\" || draft === null", p.context)).toBe(true);
+    // A stack cell with the same press draws: the refusal names the cell's
+    // own mode, not the tool everywhere.
+    const stackVp = { mprMode: null, signalDisplayed: false, tileMode: false, cell: 1 };
+    const p2 = page(
+      ["onPointerDown", "mprCell", "isDraw", "DRAW"],
+      {
+        activeViewport: () => stackVp,
+        remoteOwns: () => false,
+        viewportAt: () => stackVp,
+        remoteLocalAction: () => true,
+        displayedImage: () => ({ info: {} }),
+        pointerMode: () => "length",
+        // F-283 slice B's lens press handling, merged in from the sprint:
+        // no lens is placed or armed in this harness.
+        lensPressMode: () => "",
+        // F-284's held-sculpt guard in onPointerDown: no sculpt is held here.
+        sculpt: null,
+        knownFunction: (fn: unknown) => (fn === "SIGMOID" ? "SIGMOID" : "LINEAR"),
+        status: { textContent: "" },
+        draft: null,
+        dragWindow: () => ({ center: 0, width: 1, fn: "LINEAR" }),
+        wrap: { setPointerCapture: () => undefined },
+        stopPlay: () => undefined,
+        clampedImagePoint: () => ({ x: 1, y: 1, width: 4, height: 3 }),
+        noteKey: () => "k",
+        SHAPES: ["contour", "rect", "ellipse", "length", "angle", "cobb", "bidirectional", "arrow", "circle", "height"],
+        CLICK_SHAPES: ["spline", "livewire"],
+        NAV: ["scroll", "pan", "zoom", "wl", "wlregion"],
+      },
+    );
+    p2.call("onPointerDown", event);
+    expect((p2.context.status as { textContent: string }).textContent).toBe("");
+    expect(runInContext("draft && draft.kind", p2.context)).toBe("length");
+  });
+
+  it("schedules the histogram on an MPR entry, leave and mode change", () => {
+    // D6: the previous frame's bars must not stand beside the plane, so
+    // the entry path asks the panel, whose own refusal hides them.
+    let scheduled = 0;
+    const p = page(
+      ["volumeSetMode", "volumeEnterCell", "volumeLeaveCell", "mprCell", "volumeEntryRefusal"],
+      {
+        setTileMode: () => undefined,
+        syncStage: () => undefined,
+        scheduleLink: () => undefined,
+        scheduleHistogram: () => { scheduled += 1; },
+        volumePrepareCell: () => undefined,
+        volumeSchedule: () => undefined,
+        // S1, review pass 2: the mode change re-lays the cell for the new
+        // plane's unturned start, which is browser evidence here.
+        volumeLayout: () => undefined,
+        volumeSend: () => true,
+        seriesOf: (vp: unknown) => (vp as { __series: unknown }).__series,
+        positions: new Map(),
+        currentImage: () => null,
+        showIndex: () => undefined,
+        hideFault: () => undefined,
+        volumeSpawn: 1,
+        // D3: the entry, the mode change and the leave repaint the MPR
+        // state beside the histogram schedule.
+        paintEdges: () => undefined,
+        paintOverlays: () => undefined,
+        volumeStagedPosition: () => null,
+        volumeAxisExtent: () => null,
+      },
+    );
+    const vp = {
+      mprMode: null, mprGeneration: 0, mprResidency: 0, viewIndex: 2,
+      mprStackIndex: 0, mprPendingStart: false, seriesKey: "s1",
+      tileMode: false, dom: { mprWrap: { hidden: false } },
+      mprPlaneDirty: false, mprWindowDirty: false, mprResizeDirty: false,
+      mprProbeDirty: false, __series: { key: "s1", images: [{}] },
+    };
+    void p.call("volumeSetMode", vp, "sagittal");
+    expect(scheduled).toBe(1);
+    void p.call("volumeSetMode", vp, "coronal");
+    expect(scheduled).toBe(2);
+    void p.call("volumeSetMode", vp, "stack");
+    expect(scheduled).toBe(3);
+    expect(vp.mprMode).toBeNull();
+  });
+
+  it("refuses an MPR cell as a link target and names the drop", () => {
+    // D7: no reference line from the cell's stale acquired image and no
+    // linked scroll moving its plane.
+    const lines: Array<number> = [];
+    const sourceVp = { cell: 0, sliceInter: false, overlayGrid: false, mprMode: null };
+    const mprVp = { cell: 1, sliceInter: false, overlayGrid: false, mprMode: "sagittal" };
+    const p = page(
+      ["linkRequest", "mprCell", "countLinkSources", "clearLinkCapSentence"],
+      {
+        activeViewport: () => sourceVp,
+        activeCell: 0,
+        remoteOwns: () => false,
+        displayedImage: () => ({ seriesKey: "s1" }),
+        shownViewports: () => [sourceVp, mprVp],
+        LINK_SOURCES: 64,
+        status: { dataset: {}, textContent: "" },
+        frameUid: () => "uid",
+        planeToken: () => "1\\0\\0\\0\\1\\0",
+        linkList: () => "",
+        FRAME_LIST_CAP: 512,
+        seriesByKey: new Map([["s1", { images: [{}] }]]),
+        clearLine: (vp: { cell: number }) => { lines.push(vp.cell); },
+      },
+    );
+    const record: { dropped?: Array<{ cell: number; reason: string }> } = {};
+    const request = p.call("linkRequest", record);
+    expect(request).toBeNull();
+    expect(record.dropped).toEqual([{ cell: 1, reason: "mpr" }]);
+    expect(lines).toEqual([1]);
+  });
+
+  it("posts the series' bytes once for three preset cells over one series", async () => {
+    // S1: three cells' constructs over one staged set, the bytes posted
+    // once and the two later cells waiting on the same staging.
+    const bytes: Array<Record<string, unknown>> = [];
+    const constructs: Array<number> = [];
+    const p = page(
+      [
+        "volumeStageSeries", "volumeConstructCell", "volumeStagePlan",
+        "volumeStagedKeys", "volumeStageWaiters", "mprCell", "volumeNextId",
+      ],
+      {
+        seriesOf: (vp: unknown) => (vp as { __series: unknown }).__series,
+        volumeSeriesId: (key: string) => (key === "s1" ? 3 : 0),
+        volumeSentence: () => undefined,
+        volumeRefuseSentence: () => undefined,
+        volumeSchedule: () => undefined,
+        volumeSend: (message: Record<string, unknown>, transfer: unknown, onReply: (reply: unknown) => void) => {
+          void transfer;
+          if (message.kind === "bytes") {
+            bytes.push(message);
+            queueMicrotask(() => onReply({ ok: true }));
+          } else if (message.kind === "construct") {
+            constructs.push(message.viewport as number);
+          }
+          return true;
+        },
+      },
+    );
+    const file = () => ({ arrayBuffer: () => Promise.resolve(new ArrayBuffer(4)) });
+    const series = { key: "s1", images: [{ file: file() }, { file: file() }] };
+    const makeVp = (cell: number) => ({
+      cell, seriesKey: "s1", mprMode: "axial", mprGeneration: 1,
+      mprResidency: 0, mprExtents: null, mprEntryWindow: null,
+      mprPendingStart: true, mprPlaneDirty: false, mprSeriesKey: "", __series: series,
+    });
+    const vpA = makeVp(0);
+    const vpB = makeVp(1);
+    const vpC = makeVp(2);
+    // All three arrive while the first cell's bytes are still in flight,
+    // the preset's own order: the two later cells wait on one staging.
+    p.call("volumeStageSeries", vpA, 1);
+    p.call("volumeStageSeries", vpB, 1);
+    p.call("volumeStageSeries", vpC, 1);
+    expect(bytes).toHaveLength(0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(bytes).toHaveLength(2);
+    expect(constructs).toEqual([0, 1, 2]);
+    // Still two: the waiters never staged their own copies.
+    expect(bytes).toHaveLength(2);
+  });
+
+  it("re-stages a series whose construct answers not-staged", async () => {
+    // D1: leave, Stack, re-enter on a series the worker dropped after its
+    // construct: the page's record is a plan, the worker's answer the
+    // truth, so the construct's not-staged re-stages and constructs once.
+    const bytes: Array<Record<string, unknown>> = [];
+    const constructs: Array<number> = [];
+    let refusals = 0;
+    const p = page(
+      [
+        "volumeStageSeries", "volumeConstructCell", "volumeStagePlan",
+        "volumeStagedKeys", "volumeStageWaiters", "mprCell", "volumeNextId",
+        "volumeStartIndex", "volumeStagedPosition", "volumeAxisExtent",
+      ],
+      {
+        seriesOf: (vp: unknown) => (vp as { __series: unknown }).__series,
+        positions: new Map(),
+        volumeSeriesId: (key: string) => (key === "s1" ? 3 : 0),
+        volumeSentence: () => undefined,
+        volumeRefuseSentence: () => undefined,
+        volumeSchedule: () => undefined,
+        volumeSend: (message: Record<string, unknown>, transfer: unknown, onReply: (reply: unknown) => void) => {
+          void transfer;
+          if (message.kind === "bytes") {
+            bytes.push(message);
+            queueMicrotask(() => onReply({ ok: true }));
+          } else if (message.kind === "construct") {
+            constructs.push(message.viewport as number);
+            const refuse = refusals < 1;
+            refusals += 1;
+            queueMicrotask(() => onReply(refuse
+              ? { ok: false, name: "not-staged" }
+              : { ok: true, residencyId: 7, extents: [4, 3, 3] }));
+          }
+          return true;
+        },
+      },
+    );
+    const file = () => ({ arrayBuffer: () => Promise.resolve(new ArrayBuffer(4)) });
+    const series = { key: "s1", images: [{ file: file() }] };
+    const vp = {
+      cell: 0, seriesKey: "s1", mprMode: "axial", mprGeneration: 1,
+      mprResidency: 0, mprExtents: null, mprEntryWindow: null,
+      mprPendingStart: true, mprPlaneDirty: false, mprSeriesKey: "", __series: series,
+    };
+    // The record says resident, the worker disagrees.
+    (p.context.volumeStagedKeys as Map<string, string>).set("s1", "resident");
+    p.call("volumeConstructCell", vp, 1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The re-stage posted the bytes again and constructed once more.
+    expect(bytes).toHaveLength(1);
+    expect(constructs).toHaveLength(2);
+    expect((p.context.volumeStagedKeys as Map<string, string>).get("s1")).toBe("resident");
+  });
+
+  it("constructs a resident series again without staging it twice", async () => {
+    // D1's other half: re-enter on a series whose residency other cells
+    // still hold. The page's resident record constructs straight off the
+    // adopt path and posts no bytes a second time.
+    const bytes: Array<Record<string, unknown>> = [];
+    const constructs: Array<number> = [];
+    const p = page(
+      [
+        "volumeStageSeries", "volumeConstructCell", "volumeStagePlan",
+        "volumeStagedKeys", "volumeStageWaiters", "mprCell", "volumeNextId",
+        "volumeStartIndex", "volumeStagedPosition", "volumeAxisExtent",
+      ],
+      {
+        seriesOf: (vp: unknown) => (vp as { __series: unknown }).__series,
+        positions: new Map(),
+        volumeSeriesId: (key: string) => (key === "s1" ? 3 : 0),
+        volumeSentence: () => undefined,
+        volumeRefuseSentence: () => undefined,
+        volumeSchedule: () => undefined,
+        volumeSend: (message: Record<string, unknown>, transfer: unknown, onReply: (reply: unknown) => void) => {
+          void transfer;
+          if (message.kind === "bytes") {
+            bytes.push(message);
+            queueMicrotask(() => onReply({ ok: true }));
+          } else if (message.kind === "construct") {
+            constructs.push(message.viewport as number);
+            queueMicrotask(() => onReply({ ok: true, residencyId: 7, extents: [4, 3, 3] }));
+          }
+          return true;
+        },
+      },
+    );
+    const series = { key: "s1", images: [{ file: { arrayBuffer: () => Promise.resolve(new ArrayBuffer(4)) } }] };
+    const vp = {
+      cell: 0, seriesKey: "s1", mprMode: "axial", mprGeneration: 1,
+      mprResidency: 0, mprExtents: null, mprEntryWindow: null,
+      mprPendingStart: true, mprPlaneDirty: false, mprSeriesKey: "", __series: series,
+    };
+    (p.context.volumeStagedKeys as Map<string, string>).set("s1", "resident");
+    p.call("volumeStageSeries", vp, 1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(bytes).toHaveLength(0);
+    expect(constructs).toEqual([0]);
+  });
+
+  it("adopts the applied window from the flattened facts reply", () => {
+    // D9 and S2: the facts reply is flat, and its applied window becomes
+    // the cell's shown window and the residency's entry window.
+    let laid = 0;
+    let painted = 0;
+    const p = page(
+      ["volumePlaneReply", "volumeWindowFnName", "mprCell"],
+      {
+        volumeLayout: () => { laid += 1; },
+        volumeRefuseSentence: () => undefined,
+        // D3: each accepted facts reply repaints the letters and the
+        // corners beside the layout.
+        paintEdges: () => { painted += 1; },
+        paintOverlays: () => { painted += 1; },
+      },
+    );
+    const vp = {
+      mprMode: "sagittal", mprGeneration: 4, mprResidency: 7,
+      mprFacts: null, mprWindow: null, mprEntryWindow: null,
+    };
+    p.call("volumePlaneReply", vp, 4, {
+      ok: true, residencyId: 7,
+      width: 3, height: 3, columnMm: 0.8, rowMm: 10, absent: 0,
+      letters: ["A", "P", "H", "F"],
+      windowCentre: 40, windowWidth: 400, windowFunction: 1,
+    });
+    expect(vp.mprFacts).toEqual({
+      width: 3, height: 3, columnMm: 0.8, rowMm: 10, absent: 0,
+      letters: ["A", "P", "H", "F"],
+    });
+    expect(vp.mprWindow).toEqual({ center: 40, width: 400, fn: "LINEAR_EXACT" });
+    expect(vp.mprEntryWindow).toEqual({ center: 40, width: 400, fn: "LINEAR_EXACT" });
+    expect(laid).toBe(1);
+    // The accepted facts reply repaints the edges and the corners, D3.
+    expect(painted).toBe(2);
+    // A reply whose residency no longer names the cell's volume is
+    // discarded before use.
+    p.call("volumePlaneReply", vp, 4, { ok: true, residencyId: 8 });
+    expect(laid).toBe(1);
+    expect(painted).toBe(2);
+  });
+
+  it("prints the probe's flattened value and patient point", () => {
+    const p = page(["volumeProbeWords"]);
+    expect(p.call("volumeProbeWords", { value: -800, patientX: 10, patientY: 20.5, patientZ: -3.25 }))
+      .toBe("-800  (10.00, 20.50, -3.25)");
+    expect(p.call("volumeProbeWords", { value: "x" })).toBe("");
+  });
+
+  it("maps the pointer's client position onto the plane's pixel grid", () => {
+    const p = page(["volumeProbePixel"]);
+    const facts = { width: 4, height: 3 };
+    const rect = { left: 10, top: 20, width: 8, height: 6 };
+    expect(p.call("volumeProbePixel", facts, rect, 10, 20)).toEqual({ column: 0, row: 0 });
+    expect(p.call("volumeProbePixel", facts, rect, 14, 23)).toEqual({ column: 2, row: 1 });
+    expect(p.call("volumeProbePixel", facts, rect, 18, 26)).toEqual({ column: 3, row: 2 });
+    // A point that lands inside a pixel, not on a boundary: the floor
+    // names the pixel the pointer is over, S5's P3 row.
+    expect(p.call("volumeProbePixel", facts, rect, 13, 23)).toEqual({ column: 1, row: 1 });
+    // Outside the canvas clamps to the plane's edge pixels.
+    expect(p.call("volumeProbePixel", facts, rect, 0, 0)).toEqual({ column: 0, row: 0 });
+    expect(p.call("volumeProbePixel", facts, rect, 99, 99)).toEqual({ column: 3, row: 2 });
+    expect(p.call("volumeProbePixel", null, rect, 1, 1)).toBeNull();
+  });
+
+  it("refuses the MPR entry on a remote-owned cell before anything loads", () => {
+    const p = page(["volumeEntryRefusal"]);
+    const remote = { remoteDisplayed: true, mprMode: null, seriesKey: "s1" };
+    expect(p.call("volumeEntryRefusal", remote)).toBe(
+      "MPR is not available for a DICOMweb series yet.",
+    );
+    const empty = { remoteDisplayed: false, mprMode: null, seriesKey: "" };
+    expect(p.call("volumeEntryRefusal", empty)).toBe(
+      "Open a series in the cell before entering an MPR mode.",
+    );
+    const local = { remoteDisplayed: false, mprMode: null, seriesKey: "s1" };
+    expect(p.call("volumeEntryRefusal", local)).toBeNull();
+  });
+
+  it("builds the window message from the page's window and the cell's invert", () => {
+    const p = page(["volumeWindowMessage", "volumeWindowFnWire"]);
+    const vp = { invert: false };
+    expect(p.call("volumeWindowMessage", vp, { center: -823, width: 4, fn: "LINEAR" })).toEqual({
+      centre: -823, width: 4, invert: 0, function: 0,
+    });
+    expect(p.call("volumeWindowMessage", vp, { center: 40, width: 400, fn: "LINEAR_EXACT" })).toEqual({
+      centre: 40, width: 400, invert: 0, function: 1,
+    });
+    expect(p.call("volumeWindowMessage", { invert: true }, { center: 40, width: 400, fn: "SIGMOID" })).toEqual({
+      centre: 40, width: 400, invert: 1, function: 2,
+    });
+  });
+
+  it("sends the plane message's fields from the cell's mode and still index", () => {
+    const p = page(["volumePlaneFields", "volumeModeWire"]);
+    expect(p.call("volumePlaneFields", { mprMode: "axial", mprIndex: 2 })).toEqual({
+      mode: 1, index: 2, horizontal: 0, vertical: 0,
+    });
+    expect(p.call("volumePlaneFields", { mprMode: "acquired", mprIndex: 5 })).toEqual({
+      mode: 0, index: 5, horizontal: 0, vertical: 0,
+    });
+    expect(p.call("volumePlaneFields", { mprMode: "oblique", mprIndex: 0, mprHorizontal: 30, mprVertical: -15 })).toEqual({
+      mode: 4, index: 0, horizontal: 30, vertical: -15,
+    });
+    expect(p.call("volumePlaneFields", { mprMode: null })).toBeNull();
+  });
+
+  it("marks the trap on every MPR cell and respawns only on the next use", () => {
+    // S4: the respawn waits for the next user action that needs the
+    // worker, never immediate and never in a loop, and every MPR cell,
+    // hidden or shown, learns of the trap and shows its named refusal.
+    let prepared = 0;
+    const p = page(
+      ["volumeTrap", "mprCell"],
+      {
+        volumeWorker: { terminate: () => undefined } as unknown,
+        volumeSpawn: 2,
+        viewports: [] as Array<Record<string, unknown>>,
+        volumeSentence: () => undefined,
+        volumePrepareCell: () => { prepared += 1; },
+      },
+    );
+    p.context.volumePending = new Map();
+    p.context.volumeStagedKeys = new Map([["s1", "resident"]]);
+    p.context.volumeStageWaiters = new Map();
+    p.context.volumeSeriesIds = new Map();
+    const shown = {
+      mprMode: "axial", mprResidency: 7, dom: {
+        mprWrap: { hidden: false }, fault: { hidden: true, textContent: "" },
+      },
+    };
+    const hidden = {
+      mprMode: "coronal", dom: {
+        mprWrap: { hidden: true }, fault: { hidden: true, textContent: "" },
+      },
+    };
+    const stack = { mprMode: null, dom: { mprWrap: null, fault: { hidden: true, textContent: "" } } };
+    (p.context.viewports as Array<unknown>).push(shown, hidden, stack);
+    p.call("volumeTrap");
+    expect(prepared).toBe(0);
+    expect(p.context.volumeWorker).toBeNull();
+    expect((p.context.volumeStagedKeys as Map<string, string>).size).toBe(0);
+    expect(shown.mprMode).toBe("axial");
+    expect(shown.mprResidency).toBe(0);
+    expect(shown.dom.fault.hidden).toBe(false);
+    expect(shown.dom.fault.textContent).toContain("trap");
+    expect(shown.dom.mprWrap.hidden).toBe(true);
+    expect(hidden.dom.fault.hidden).toBe(false);
+    expect(stack.dom.fault.textContent).toBe("");
+  });
+
+  it("re-asks the readout on every presented event, the unmatched one included, S1", () => {
+    // S1's lead ruling after slice D review pass 8: every drawn frame lands
+    // a presented event, a GPU draw whose record does not answer reports
+    // itself as unmatched, and the page's readout re-ask runs on that event
+    // too. The transcription forwards a matched event with the drawn
+    // plane's fields and an unmatched one with none, so both re-asks ride
+    // the same kind here. The event fields are `volume-worker.test.ts`'s
+    // forwarded shapes, and the values are synthetic.
+    const probes: Array<[unknown, number, number]> = [];
+    const vp = { cell: 3, mprResidency: 9 };
+    const p = page(["volumeEvents"], {
+      viewports: [null, null, null, vp] as unknown,
+      mprCell: () => true,
+      valueState: { cell: 3, column: 2, row: 1 },
+      volumeRequestProbe: (cell: unknown, column: number, row: number) => {
+        probes.push([cell, column, row]);
+      },
+    });
+    p.call("volumeEvents", [
+      {
+        kind: "presented", viewport: 3, residency: 9, seq: 1,
+        mode: 4, index: 16, horizontal: -30, vertical: 15,
+      },
+    ]);
+    p.call("volumeEvents", [
+      { kind: "presented", viewport: 3, residency: 9, seq: 2 },
+    ]);
+    expect(probes).toEqual([[vp, 2, 1], [vp, 2, 1]]);
+  });
+});

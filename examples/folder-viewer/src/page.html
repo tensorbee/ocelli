@@ -474,6 +474,39 @@
     display: block;
     image-rendering: pixelated;
   }
+  /* F-203. The MPR cell's dedicated plane canvas and its orientation bar.
+     The wrap covers the frame like the remote wrap does but lets the
+     pointer through, so the probe and the tools read the plane the volume
+     worker drew. The canvas box is sized and centred by the page from the
+     facts reply's aspect, and it stays hidden while the cell is in stack
+     mode. */
+  .mpr-wrap {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+  }
+  .mpr-plane {
+    position: absolute;
+    display: block;
+    image-rendering: pixelated;
+  }
+  .mpr-bar {
+    position: absolute;
+    left: 50%;
+    bottom: 6px;
+    transform: translateX(-50%);
+    z-index: 3;
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    padding: 2px 6px;
+    background: var(--panel);
+    border-radius: 4px;
+    font-size: 12px;
+  }
+  .mpr-bar input {
+    width: 5em;
+  }
   .scrubber {
     grid-column: 2;
     grid-row: 4;
@@ -493,6 +526,18 @@
   #use-slider { font-size: 12px; padding: 2px 8px; white-space: nowrap; }
   #use-slider.active { background: var(--on); color: var(--on-ink); border-color: var(--on); }
   #cine-line { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+  /* The lead ruling after review pass 10, D2: while a sculpt is held the
+     hold class on the document root takes pointer input away from the
+     toolbar, the panels and every form control, so a default action such
+     as a range drag cannot start. The lead ruling after review pass 11,
+     D1: the class is tied to the held sculpt alone and lifts when the
+     sculpt ends, whatever refused pointers remain. */
+  html.sculpt-hold .topbar, html.sculpt-hold .toolbar, html.sculpt-hold .scrubber,
+  html.sculpt-hold #series, html.sculpt-hold #inspector,
+  html.sculpt-hold button, html.sculpt-hold input, html.sculpt-hold select,
+  html.sculpt-hold textarea {
+    pointer-events: none;
+  }
   #sentence {
     grid-column: 2;
     grid-row: 5;
@@ -870,6 +915,8 @@
   <symbol id="i-livewire" viewBox="0 0 24 24"><path d="M4 20 9 8l4 7 3-11 4 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></symbol>
   <symbol id="i-etdrs" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M6.6 6.6 4.2 4.2M17.4 6.6 19.8 4.2M6.6 17.4 4.2 19.8M17.4 17.4 19.8 19.8" stroke="currentColor" stroke-width="1.6"/></symbol>
   <symbol id="i-dragprobe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4" stroke="currentColor" stroke-width="2"/></symbol>
+  <symbol id="i-eraser" viewBox="0 0 24 24"><path d="M5 16 14 7l6 6-9 9H8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M11 10l6 6" stroke="currentColor" stroke-width="2"/></symbol>
+  <symbol id="i-sculpt" viewBox="0 0 24 24"><path d="M5 13c0-4 3-7 7-7s7 3 7 7-3 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="17.5" cy="6.5" r="2.5" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
 </svg>
 <header class="topbar">
   <button type="button" class="icon" id="toggle-series" aria-label="Series panel" data-key="["><svg class="i"><use href="#i-left"/></svg></button>
@@ -924,6 +971,8 @@
   <button type="button" class="icon" id="tool-livewire" aria-label="Livewire contour"><svg class="i"><use href="#i-livewire"/></svg><span class="sr">Livewire</span></button>
   <button type="button" class="icon" id="tool-etdrs" aria-label="ETDRS grid"><svg class="i"><use href="#i-etdrs"/></svg><span class="sr">ETDRS grid</span></button>
   <button type="button" class="icon" id="tool-dragprobe" aria-label="Drag probe"><svg class="i"><use href="#i-dragprobe"/></svg><span class="sr">Drag probe</span></button>
+  <button type="button" class="icon" id="tool-eraser" aria-label="Eraser"><svg class="i"><use href="#i-eraser"/></svg><span class="sr">Eraser</span></button>
+  <button type="button" class="icon" id="tool-sculpt" aria-label="Sculptor"><svg class="i"><use href="#i-sculpt"/></svg><span class="sr">Sculptor</span></button>
   <button type="button" class="icon" id="tool-text" aria-label="Text" data-key="T"><svg class="i"><use href="#i-text"/></svg><span class="sr">Text</span></button>
   <span class="sep"></span>
   <button type="button" class="icon" id="invert" aria-label="Invert" data-key="I"><svg class="i"><use href="#i-invert"/></svg><span class="sr">Invert</span></button>
@@ -942,6 +991,7 @@
   <span class="sep"></span>
   <button type="button" class="icon" id="layout" aria-label="Layout" data-key="G" aria-haspopup="true" aria-expanded="false"><svg class="i"><use href="#i-layout"/></svg><span class="sr">Layout</span></button>
   <button type="button" class="icon" id="tile-mode" aria-label="Four images" data-key="Shift G"><svg class="i"><use href="#i-grid-2"/></svg><span class="sr">Four images</span></button>
+  <button type="button" class="icon" id="mpr-preset" aria-label="MPR preset"><svg class="i"><use href="#i-layout"/></svg><span class="sr">MPR</span></button>
   <button type="button" class="icon" id="link" aria-label="Link viewports" aria-haspopup="true" aria-expanded="false"><svg class="i"><use href="#i-link"/></svg><span class="sr">Link viewports</span></button>
   <button type="button" class="icon active" id="toggle-reference" aria-label="Reference lines" aria-pressed="true"><svg class="i"><use href="#i-reference"/></svg><span class="sr">Reference lines</span></button>
   <button type="button" class="icon" id="toggle-sliceinter" aria-label="Slice intersection" aria-pressed="false"><svg class="i"><use href="#i-sliceinter"/></svg><span class="sr">Slice intersection</span></button>
@@ -1002,6 +1052,21 @@
     <div class="edge top" hidden></div>
     <div class="edge bottom" hidden></div>
     <p class="fault" hidden></p>
+    <div class="mpr-wrap" hidden></div>
+    <div class="mpr-bar" hidden>
+      <label>Plane
+        <select class="mpr-select">
+          <option value="stack">Stack</option>
+          <option value="acquired">Acquired</option>
+          <option value="axial">Axial</option>
+          <option value="sagittal">Sagittal</option>
+          <option value="coronal">Coronal</option>
+          <option value="oblique">Oblique</option>
+        </select>
+      </label>
+      <label class="mpr-angle" hidden>H <input class="mpr-angle-x" type="number" step="1" value="0" aria-label="Oblique horizontal angle"></label>
+      <label class="mpr-angle" hidden>V <input class="mpr-angle-y" type="number" step="1" value="0" aria-label="Oblique vertical angle"></label>
+    </div>
     <div class="remote-wrap" hidden></div>
   </div>
 </template>
@@ -1059,6 +1124,8 @@
     <h2>MARKS</h2>
     <p class="note-text">Marks stay in this browser until you save them. Save marks downloads a DICOM SR TID 1500 file, and a Key Object Selection file for key images. Nothing is written into the opened folder. Put the downloaded files in the folder and open it again to see the marks. Colour and text size are not saved.</p>
     <div class="row" id="marks-files">
+      <button type="button" id="undo-button" disabled>Undo</button>
+      <button type="button" id="redo-button" disabled>Redo</button>
       <button type="button" id="save-marks">Save marks</button>
       <button type="button" id="load-marks">Load marks</button>
     </div>
@@ -1187,7 +1254,10 @@ const SVGNS = "http://www.w3.org/2000/svg";
 // the bootstrap line under OCELLI_TEST_ARMING only, so without it nothing
 // here runs and the query flags are inert on every code path whatever the
 // query string carries. Each flag is consumed the first time it is used.
-const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render"];
+// The volume flag is D8's, the F-202 pair's armed-only shape carried to the
+// volume worker's spawn.
+const REMOTE_TEST_FLAG_NAMES = ["ocelli-test-trap-decode", "ocelli-test-trap-render",
+  "ocelli-test-wrong-uid", "ocelli-test-probe-adapter", "ocelli-test-trap-volume"];
 if (window.__ocelliTestArming === true) {
   const asked = new URLSearchParams(window.location.search);
   window.__ocelliTestFlags = REMOTE_TEST_FLAG_NAMES.filter((name) => asked.has(name));
@@ -1205,7 +1275,18 @@ const CACHE_BYTE_BUDGET = 64 * 1024 * 1024;
 // A larger frame stays on the draw path so a second RGBA buffer is not held.
 const PREPARED_PIXEL_CAP = 512 * 512;
 const INKS = ["#00d1ff", "#3ee06a", "#fff04d", "#ff4fd8", "#ffffff"];
-const DRAW = ["contour", "rect", "ellipse", "text", "length", "angle", "cobb", "bidirectional", "arrow", "probe", "circle", "height", "spline", "livewire", "etdrs", "dragprobe"];
+const DRAW = ["contour", "rect", "ellipse", "text", "length", "angle", "cobb", "bidirectional", "arrow", "probe", "circle", "height", "spline", "livewire", "etdrs", "dragprobe", "eraser", "sculpt"];
+// F-284 slice B. The eraser removes every mark whose drawn geometry comes
+// within this many client CSS pixels of the click, in one undo step.
+const ERASER_RADIUS_PX = 10;
+// The sculptor's cursor radius follows the reference's rule, the smaller
+// of the element's client width and height over 24
+// (CircleSculptCursor.js 25 to 26), shrinking to the distance to the
+// contour when that is smaller, as its updateToolSize does (31 to 37).
+const SCULPT_MAX_RADIUS_DIVISOR = 24;
+// The push's floor: any point closer than this to its predecessor is
+// dropped, the plan's own addition.
+const SCULPT_MIN_SPACING_PX = 1;
 // Tools whose mark is a drag of points. Text and probe are a click.
 const SHAPES = ["contour", "rect", "ellipse", "length", "angle", "cobb", "bidirectional", "arrow", "circle", "height"];
 // F-263 phase 1. The click-per-point drafts: each click places one point,
@@ -1245,6 +1326,7 @@ const HISTOGRAM_TOO_LARGE_IMAGE = "This image is larger than the 4096 by 4096 sa
 const HISTOGRAM_TOO_LARGE_REGION = "This region is larger than the 4096 by 4096 sample walk limit, or above the freeform work cap, so there is no histogram.";
 const HISTOGRAM_COLOUR = "Histograms are available on monochrome images. This image is colour.";
 const HISTOGRAM_REMOTE = "Histograms are not available on the remote frame.";
+const HISTOGRAM_MPR = "Histograms are not available in an MPR mode, because the volume worker draws the plane.";
 // S48 whole-sprint review, D1. The waveform sentence is the page's existing
 // one, already carried by the readouts and the window note, named here so
 // the histogram panel writes the same words.
@@ -1320,8 +1402,12 @@ const SENTENCE = {
   "tool-height": "Two points. The local process reports the row span between them, in millimetres from the spacing or pixels when the file gives none. Save marks writes it as TID 1500.",
   "tool-spline": "Click to place three or more control points, then double click or press Enter. The local process evaluates the closed ring and reports its area and statistics. Shift click adds a control point and Ctrl click, Cmd click on a Mac, deletes one within six pixels. A chord press on the spline itself away from a control point does nothing. The B-spline refuses both. Save marks writes the evaluated ring as TID 1500.",
   "tool-livewire": "Click to place an anchor, move to see the cheapest path, click to add the anchor. Close with a double click, Enter, or a click within ten canvas pixels of the first anchor. The local process searches the reference livewire cost over the window the viewport shows. Save marks writes the path as TID 1500.",
-  "tool-etdrs": "Click a centre. The grid needs isotropic Pixel Spacing or Imager Pixel Spacing, so the circles are 0.5, 1.5 and 3 mm and the spokes run the diagonals. The pointer readout names the region, and no nasal or temporal side while Image Laterality is not shown. The grid is not saved.",
+  "tool-etdrs": "Click a centre. The grid needs isotropic Pixel Spacing or Imager Pixel Spacing, so the circles are 0.5, 1.5 and 3 mm and the spokes run the diagonals. The pointer readout names the region, with the nasal or temporal side when the image's Image Laterality, or else its Laterality, names a side. The grid is not saved.",
   "tool-dragprobe": "Press and drag. The readout shows the column and row, counted from 1, and the modality value with its unit, one value request per batched move. Nothing is kept on release.",
+  "tool-eraser": "Click. Every mark on this image whose drawn geometry comes within 10 screen pixels of the click is removed in one undo step, and Undo brings it back. The ETDRS grid answers near its rings, spokes or centre, and a text mark near its anchor or its label box.",
+  "tool-sculpt": "Press inside the cursor circle on a freehand or spline mark and drag. The contour moves to the circle's edge and the mark is measured again. Undo brings the drawn contour back.",
+  "undo-button": "Take the last mark change in the open folder back, the same as Ctrl+Z, or Cmd+Z on a Mac.",
+  "redo-button": "Apply the last undone mark change again, the same as Ctrl+Shift+Z, or Cmd+Shift+Z on a Mac.",
   fit: "Fit the image in the view.",
   "one-to-one": "Show one stored pixel on one device pixel. A stored frame smaller than the device pixel ratio keeps its view and the corner says so.",
   reset: "Put the image back to the first usable window in the file, or to the automatic window when it stores none, and the fitted view.",
@@ -1374,6 +1460,13 @@ const ONE_VALUE = "This region holds one value, so it gives no window.";
 // the library through the import map. Nothing takes its place when it fails.
 const SAVE_LIBRARY_MISSING = "Saving needs the library build. Run npm run build in the repository, then start the viewer again.";
 const READ_LIBRARY_MISSING = "Reading marks needs the library build. Run npm run build in the repository, then start the viewer again.";
+// F-284 slice B. The named unavailable sentences of the history controls.
+// Each names the one control that reports it, so the absent build is never
+// stated nowhere.
+const UNDO_LIBRARY_MISSING = "Undo needs the library build. Run npm run build in the repository, then start the viewer again.";
+const REDO_LIBRARY_MISSING = "Redo needs the library build. Run npm run build in the repository, then start the viewer again.";
+const ERASER_LIBRARY_MISSING = "The eraser needs the library build. Run npm run build in the repository, then start the viewer again.";
+const SCULPT_LIBRARY_MISSING = "The sculptor needs the library build. Run npm run build in the repository, then start the viewer again.";
 // F-225. The conformance report of the file the active viewport shows. It is
 // asked for this long after that file's first paint, so a scroll or a cine
 // loop that keeps changing the file asks for nothing.
@@ -1590,6 +1683,17 @@ let debugBuild = false;
 let thumbAbort = new AbortController();
 const notes = new Map();
 const keyImages = new Set();
+// F-284 slice B. The one annotation store for the page, the only carrier of
+// mark history. It is created when a folder opens, where `readFolder` clears
+// `notes`, so history never crosses a folder open. `notes` stays the derived
+// view the ink reads, rebuilt from the store only on a put, an undo or a
+// redo, and `notesBaseline` is the record list that view was last derived
+// from, the structural baseline every commit moves. `revisionCounter` is the
+// page-wide monotonic revision that never resets, so a rebuilt note can
+// never match a reply addressed to an earlier shape.
+let annState = null;
+let notesBaseline = null;
+let revisionCounter = 0;
 // F-215. The state of the open folder, which `resetFolderState` clears when
 // a folder is opened, the operator's decision after review pass 10: a
 // folder's marks are saved from that folder, and nothing carries to the
@@ -1624,6 +1728,10 @@ function resetFolderState() {
   sessionTracking.clear();
 }
 let marksModule = null;
+// The load in flight. `marksModule` holds the resolved module once the
+// import settles, so the store plumbing can read it directly, and the
+// promise is what the awaiting callers get.
+let marksModuleLoad = null;
 // The page's kept choices and the sentences still outstanding about them.
 // `loadPreferences` fills both from storage, and the save helpers keep them
 // current. `resolved` holds the choices storage last held as this page knows
@@ -1665,6 +1773,9 @@ let draft = null;
 let draftPreview = null;
 let move = null;
 let grip = null;
+// F-284 slice B. The live sculptor drag, its pointer, cell, target mark by
+// tracking UID, cursor radius in client px and whether any push landed.
+let sculpt = null;
 let pendingPoint = null;
 let pendingKey = "";
 let editingId = null;
@@ -1726,6 +1837,12 @@ let windowNotice = "";
 // The built `@ocelli/core`, imported once through the import map when the
 // region window is first used. `null` when the build is not served.
 let libraryLoad = null;
+// F-284 review pass 1, D5. Whether each module's load has settled. Until
+// both have, the build is not known to be absent, so a history press says
+// nothing and the buttons sit disabled: the named unavailable sentence is
+// for a build the page cannot load, not for one it has not asked for yet.
+let librarySettled = false;
+let marksSettled = false;
 let tipTimer = 0;
 let thumbGeneration = 0;
 
@@ -2108,6 +2225,36 @@ function blankViewport(cell) {
     tileAbort: new AbortController(),
     layoutDirty: true, layoutStamp: "",
     viewContext: null, inkViewBox: "",
+    // F-203 slice D. The cell's MPR state. The mode token is null in stack
+    // mode, or acquired, axial, sagittal, coronal or oblique while the
+    // volume worker draws the cell's plane. mprGeneration is the page's
+    // per-cell token, bumped on every re-stage, series replace, stack
+    // return and worker respawn, so a reply from a state the page has left
+    // is discarded before use. mprResidency is the construct reply's
+    // handle, mprFacts the last plane reply's parsed record, mprWindow the
+    // window the worker applied to the drawn plane, D9, mprEntryWindow the
+    // first applied window of the residency, the list's auto row's
+    // restore, mprExtents the construct reply's axis extents, D8,
+    // mprStackIndex the stack image the cell left, mprPendingStart whether
+    // the entry still index is still the ruling's, mprCanvas the
+    // cell's dedicated canvas element (transferred once per worker spawn
+    // and kept hidden while the cell is in stack mode), mprSpawn the spawn
+    // the canvas was made for, mprTransferred whether this spawn already
+    // took the transfer, and mprSeriesKey the series whose staged set and
+    // residency this cell's hold names. The dirty flags mark the batched
+    // request the next animation frame sends, one per cell per frame.
+    mprMode: null, mprIndex: 0, mprHorizontal: 0, mprVertical: 0,
+    mprGeneration: 0, mprResidency: 0, mprFacts: null,
+    mprWindow: null, mprEntryWindow: null, mprExtents: null,
+    mprStackIndex: 0, mprPendingStart: false,
+    // S1, review pass 1: the stack view's own rotation, saved at the entry
+    // so the plane starts unturned and the stack view comes back as the
+    // reader left it.
+    mprStackRotation: null,
+    mprCanvas: null, mprSpawn: -1, mprTransferred: false, mprSeriesKey: "",
+    mprSentWidth: 0, mprSentHeight: 0, mprSentDpr: 0,
+    mprPlaneDirty: false, mprWindowDirty: false, mprResizeDirty: false,
+    mprProbeDirty: false, mprProbeColumn: -1, mprProbeRow: -1,
     dom: null
   };
 }
@@ -2143,6 +2290,9 @@ window.addEventListener("pagehide", () => {
   for (const vp of viewports) if (vp.signal || vp.signalRequest || vp.signalDisplayed) retireSignal(vp);
   closeFolderVideo();
   remotePairDisposeAll();
+  // The volume worker's cohort dies with the page, the same rule the
+  // remote pair keeps.
+  volumeDispose();
   // F-248. The panel's settle timer dies here with the page. An ask that
   // fired after the beacon would read 410 for an id the beacon just forgot
   // and post the file again, putting back what the forget removed.
@@ -2861,6 +3011,15 @@ async function remoteDisplay(target) {
     // The test-only trap arm of AC25, stated only on the armed page.
     const trapArm = remoteTestTrapArm("ocelli-test-trap-decode");
     if (trapArm !== undefined) message.testTrap = trapArm;
+    // The test-only wrong-uid arm of AC3, stated only on the armed page.
+    // One shot: the expected instance UID in the stage arguments alone is
+    // replaced with a different, well-formed UID, so the served payload
+    // stays valid and the provider's receipt and the native validation
+    // pass, and the decode route's own triple check refuses `wrong-uid`
+    // before decode. The body itself is never touched.
+    if (remoteTestTrapArm("ocelli-test-wrong-uid") === true) {
+      message.instance = identity.instanceUid + ".1";
+    }
     const transfer = [body];
     if (first) {
       message.port = pair.channel.port1;
@@ -2944,7 +3103,7 @@ function remoteStageReply(pair, owner, reply) {
     || !Number.isSafeInteger(reply.generation) || reply.generation <= 0 || reply.generation > 0xffffffff) {
     owner.decodeGeneration = pair.decodeGeneration;
     remoteReleaseDecode(pair, owner);
-    const code = remoteWaveformRefusalCode(reply?.code);
+    const code = remoteWaveformRefusalCode(reply?.code) || remoteImageRefusalCode(reply?.code);
     remoteFailOwner(owner, pair, "The remote instance could not be staged." + (code ? " " + code + "." : ""));
     return;
   }
@@ -3005,6 +3164,11 @@ function remoteStageRender(pair, owner) {
   // is this spawn's first activating stage, where the flag is consumed.
   const trapArm = remoteTestTrapArm("ocelli-test-trap-render");
   if (trapArm !== undefined) message.testTrap = trapArm;
+  // The test-only adapter probe arm of AC14, stated only on the armed
+  // page. One shot: the render worker's counted wrapper makes one real
+  // adapter attempt, and the worker's counters read 1. An unarmed page
+  // never sends the field, so the normal route counts zero.
+  if (remoteTestTrapArm("ocelli-test-probe-adapter") === true) message.probeAdapter = true;
   let transfer = [];
   if (!pair.renderBound) {
     pair.renderBound = true;
@@ -3284,6 +3448,18 @@ function remoteWaveformRefusalCode(value) {
   const codes = ["record", "class", "groups", "interpretation", "channels", "count", "too-large", "truncated",
     "extra", "frequency", "skew", "bits-stored", "sign-bits", "calibration", "vr", "none"];
   return codes.some(code => value === "waveform-" + code) ? value : null;
+}
+
+// The image route's stage refusal vocabulary, the decode worker's closed
+// native set of `remote.rs` codes. The stage sentence names the code the
+// decode route refused, exactly as it names the waveform route's codes
+// (review pass 1, D1), so the browser case reads a `wrong-uid` refusal by
+// its own name and a malformed UID refused under another name cannot pass
+// for it. A foreign string is never forwarded.
+function remoteImageRefusalCode(value) {
+  const codes = ["wrong-uid", "not-part10", "unsupported-syntax", "too-large", "decode", "frame",
+    "voi-lut", "modality-lut", "attribute", "staged", "not-staged", "not-image"];
+  return codes.some((code) => value === code) ? value : null;
 }
 
 function remoteWaveformRefused(pair, reply) {
@@ -3789,6 +3965,11 @@ function remoteLostPointerCapture(event) {
     remoteClearWaveformPoints(vp, waveform); remoteQueueWaveform(vp, waveform, false);
   }
   if (drag?.remote && drag.id === event.pointerId) remoteEndGesture(drag);
+  // The lead ruling after review pass 6, S1: a sculpt whose capture is
+  // lost without a pointerup ends here as on pointerup, through
+  // sculptEnd, so what was pushed commits with its one history entry and
+  // the keyboard is never left held.
+  if (sculpt && sculpt.pointer === event.pointerId) sculptEnd();
 }
 
 function remoteVisibilityChanged() {
@@ -4548,6 +4729,18 @@ document.getElementById("invert").addEventListener("click", () => {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
   if (remoteOwns(vp)) { remoteViewAction(vp, "invert"); return; }
   if (!remoteLocalAction(vp)) return;
+  // An MPR cell's invert rides the window message, which updates without a
+  // re-reslice.
+  if (mprCell(vp)) {
+    vp.invert = !vp.invert;
+    document.getElementById("invert").classList.toggle("active", vp.invert);
+    volumeSendWindow(vp);
+    // S1: the commit's presented event is not held to the next scheduled
+    // frame. The direct send schedules nothing, so the frame's one drain
+    // is armed here.
+    volumeSchedule();
+    return;
+  }
   vp.invert = !vp.invert;
   document.getElementById("invert").classList.toggle("active", vp.invert);
   showIndex(vp, vp.viewIndex);
@@ -4557,6 +4750,7 @@ document.getElementById("rotate").addEventListener("click", () => {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
   if (remoteOwns(vp)) { remoteViewAction(vp, "rotate"); return; }
   if (!remoteLocalAction(vp)) return;
+  if (mprCell(vp)) { status.textContent = "Rotate is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   vp.rotation = (vp.rotation + 90) % 360;
   layoutViewport(vp);
   renderInk(vp);
@@ -4567,6 +4761,7 @@ document.getElementById("flip-h").addEventListener("click", () => {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
   if (remoteOwns(vp)) { remoteViewAction(vp, "flip-h"); return; }
   if (!remoteLocalAction(vp)) return;
+  if (mprCell(vp)) { status.textContent = "Flip is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   vp.flipH = !vp.flipH;
   document.getElementById("flip-h").classList.toggle("active", vp.flipH);
   layoutViewport(vp);
@@ -4578,6 +4773,7 @@ document.getElementById("flip-v").addEventListener("click", () => {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
   if (remoteOwns(vp)) { remoteViewAction(vp, "flip-v"); return; }
   if (!remoteLocalAction(vp)) return;
+  if (mprCell(vp)) { status.textContent = "Flip is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   vp.flipV = !vp.flipV;
   document.getElementById("flip-v").classList.toggle("active", vp.flipV);
   layoutViewport(vp);
@@ -4605,6 +4801,12 @@ document.getElementById("toggle-overlays").addEventListener("click", () => {
   showPresentationMask = !showPresentationMask;
   document.getElementById("toggle-overlays").classList.toggle("active", showPresentationMask);
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; }
+  // An MPR cell's plane is the volume worker's: the file's overlay planes
+  // and display shutter are not applied to it, and the press says so
+  // instead of redrawing the plane.
+  if (shownViewports().some((vp) => mprCell(vp))) {
+    status.textContent = "The overlay planes and the display shutter are not available in an MPR mode, because the volume worker draws the cell's plane.";
+  }
   for (const vp of shownViewports()) {
     if (vp.signalDisplayed && !remoteOwns(vp)) continue;
     if (remoteOwns(vp)) {
@@ -4618,6 +4820,7 @@ document.getElementById("toggle-overlays").addEventListener("click", () => {
       paintOverlays(vp);
       continue;
     }
+    if (mprCell(vp)) continue;
     showIndex(vp, vp.viewIndex);
   }
 });
@@ -4667,6 +4870,103 @@ document.addEventListener("pointerdown", (event) => {
   if (linkMenu.contains(event.target) || linkButton.contains(event.target)) return;
   closeLinkMenu();
 }, true);
+// The lead ruling after review pass 9, D1: a held sculpt owns the page's
+// pointer input through one choke point rather than a guard per handler.
+// While a sculpt is held, this capture-phase listener refuses every
+// pointerdown from any pointer other than the sculpt's own, and the click
+// that pointerdown would produce, so no toolbar button, the layout picker,
+// Remove, bindShape, a grip handle or a viewport handler sees the press.
+// The per-handler guards already written stay as defence in depth. The
+// sculpt's own pointerdown passes, and every click that arrives while a
+// sculpt is held is another pointer's, because the sculpt's own pointerup
+// clears the sculpt before its click dispatches.
+// The lead ruling after review pass 10, D1: a touch's click is dispatched
+// at its touchend, so a tap that starts under the sculpt runs its click if
+// the sculpt lifts first. The gate remembers each pointer whose press it
+// refused and refuses that pointer's pointerup and click, whether or not
+// the sculpt is still held by then.
+// The lead ruling after review pass 11, D1, as amended by the lead ruling
+// after review pass 12, S1: the page must never stay inert once the sculpt
+// has ended. The memory forgets a pointer at the click that follows its
+// lift, at its cancel, on a fresh press from the same pointer with no
+// sculpt held, and on a pointermove or pointerover from it with buttons 0.
+// It survives the pointerup and the blur, so a refused pointer's late
+// pointerup and click stay refused until that click consumes them, and the
+// pass 10 D1 late-click refusal stands.
+// The lead ruling after review pass 10, D2: for as long as the
+// hold lasts, a class on the document root takes pointer input away from
+// the toolbar, the panels and every form control, so a default action such
+// as a range drag cannot start. The lead ruling after review pass 11, D1:
+// the class is tied to the held sculpt alone and lifts when the sculpt
+// ends, whatever refused pointers remain, so a lost press can never leave
+// the page's controls inert.
+const sculptRefusedUp = new Set();
+function updateSculptHold() {
+  document.documentElement.classList.toggle("sculpt-hold", Boolean(sculpt));
+}
+function sculptHoldGate(event) {
+  const id = event.pointerId;
+  if (event.type === "pointerdown") {
+    if (!sculpt) {
+      // The lead ruling after review pass 11, D1: a fresh press from the
+      // same pointer proves any refused press of that pointer is over, so
+      // the memory forgets it and this press is never refused for it.
+      sculptRefusedUp.delete(id);
+      return;
+    }
+    if (id === sculpt.pointer) return;
+    sculptRefusedUp.add(id);
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
+  if (event.type === "pointercancel") {
+    sculptRefusedUp.delete(id);
+    return;
+  }
+  if (event.type === "pointerup") {
+    if (!sculptRefusedUp.has(id)) return;
+    // The up and click layer stays for the click that follows the lift.
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
+  if (event.type === "pointermove" || event.type === "pointerover") {
+    // The lead ruling after review pass 11, D1: a move or an entry with no
+    // button held proves the refused press is over, even where the browser
+    // never delivered its pointerup, so the memory forgets the pointer
+    // before the user has to press again.
+    if (event.buttons === 0 && sculptRefusedUp.has(id)) {
+      sculptRefusedUp.delete(id);
+    }
+    return;
+  }
+  if (sculptRefusedUp.delete(id)) {
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
+  if (sculpt) {
+    // An unmatched click while a sculpt is held is still another pointer's
+    // or a keyboard Enter's, so it stays refused.
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}
+document.addEventListener("pointerdown", sculptHoldGate, true);
+document.addEventListener("pointerup", sculptHoldGate, true);
+document.addEventListener("pointercancel", sculptHoldGate, true);
+document.addEventListener("click", sculptHoldGate, true);
+document.addEventListener("pointermove", sculptHoldGate, true);
+document.addEventListener("pointerover", sculptHoldGate, true);
+// The lead ruling after review pass 12, S1: the refusing layer keeps no
+// blur or visibilitychange clear and deliberately survives a blur, so a
+// touch pressed under the sculpt still cannot click after the sculpt ends.
+// The pass 11 ruling's blur and visibilitychange forgetting clause needs no
+// code once the hold class is tied to the held sculpt alone, because the
+// class already lifts with the sculpt whatever refused pointers remain, and
+// clearing the refusing layer on blur would reopen the pass 10 D1 late
+// click for a touch held across a blur.
 referenceButton.addEventListener("click", () => setReference(!showReference));
 sliceInterButton.addEventListener("click", () => setSliceInter(!activeViewport()?.sliceInter));
 overlayGridButton.addEventListener("click", () => setOverlayGrid(!activeViewport()?.overlayGrid));
@@ -4690,6 +4990,22 @@ for (const button of sizeRow.querySelectorAll("[data-size]")) {
   button.addEventListener("click", () => chooseSize(Number(button.dataset.size)));
 }
 document.getElementById("remove").addEventListener("click", deleteSelected);
+document.getElementById("undo-button").addEventListener("click", () => {
+  const vp = activeViewport();
+  if (vp?.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
+  if (remoteOwns(vp)) { remoteState("Undo is unavailable on the remote frame."); return; }
+  if (!remoteLocalAction(vp)) return;
+  if (historyLocked()) return;
+  undoAnnotations();
+});
+document.getElementById("redo-button").addEventListener("click", () => {
+  const vp = activeViewport();
+  if (vp?.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
+  if (remoteOwns(vp)) { remoteState("Redo is unavailable on the remote frame."); return; }
+  if (!remoteLocalAction(vp)) return;
+  if (historyLocked()) return;
+  redoAnnotations();
+});
 document.getElementById("save-marks").addEventListener("click", saveMarks);
 document.getElementById("load-marks").addEventListener("click", () => {
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; return; }
@@ -4744,7 +5060,13 @@ filter.addEventListener("keydown", (event) => {
 filterPrev.addEventListener("click", () => showHeaderMatch(-1));
 filterNext.addEventListener("click", () => showHeaderMatch(1));
 playButton.addEventListener("click", togglePlay);
-fpsInput.addEventListener("input", () => { fpsValue.textContent = fpsInput.value; });
+fpsInput.addEventListener("input", () => {
+  // The lead ruling after review pass 10, D2: the frame rate's range drag
+  // is refused the same way while a sculpt is held, and the value snaps
+  // back to the saved play rate.
+  if (sculpt) fpsInput.value = String(prefs.values.cineFps);
+  fpsValue.textContent = fpsInput.value;
+});
 fpsInput.addEventListener("change", () => { savePreference("cineFps", Number(fpsInput.value)); });
 defaultPresetSelect.addEventListener("change", () => { savePreference("defaultPreset", defaultPresetSelect.value); });
 // Another same-origin page's write. The same resolve the load uses runs
@@ -4802,7 +5124,16 @@ window.addEventListener("storage", (event) => {
   paintPrefsNote();
 });
 scrubber.addEventListener("input", () => {
+  // The lead ruling after review pass 10, D2: a range drag is the
+  // element's default action, which neither a refused pointerdown nor a
+  // refused click cancels, so while a sculpt is held the change is refused
+  // here too, as defence in depth behind the hold class, and the value
+  // snaps back to the displayed index.
   const vp = activeViewport();
+  if (sculpt) {
+    scrubber.value = String(vp.viewIndex);
+    return;
+  }
   if (remoteOwns(vp)) { remoteSelectFrame(vp, Number(scrubber.value)); return; }
   if (!remoteLocalAction(vp)) return;
   showIndex(vp, Number(scrubber.value));
@@ -5504,6 +5835,15 @@ function setTool(next) {
   }
   if (!remoteLocalAction(activeViewport())) return;
   const vp = activeViewport();
+  // An MPR cell's plane is the volume worker's: the scroll tool moves the
+  // plane's still index and the W/L tool windows it, the planar rotate tool
+  // turns the drawn plane through the stage transform (AC14, a display
+  // turn of the canvas the worker already drew, no re-reslice), and every
+  // other tool refuses by name and keeps the plane.
+  if (mprCell(vp) && next !== "scroll" && next !== "wl" && next !== "rotate-planar") {
+    status.textContent = "The " + next + " tool is not available in an MPR mode, because the volume worker draws the cell's plane.";
+    return false;
+  }
   const leavingTiles = vp.tileMode && isDraw(next);
   tool = next;
   windowNotice = "";
@@ -5608,6 +5948,9 @@ async function readFolder(fileList) {
   seriesList = [];
   seriesByKey.clear();
   notes.clear();
+  // The store is replaced here, so history never crosses a folder open.
+  annState = null;
+  notesBaseline = null;
   keyImages.clear();
   dropCache();
   positions.clear();
@@ -5626,6 +5969,19 @@ async function readFolder(fileList) {
   // synthetic open that pagehide superseded before it reached here leaves
   // the previous source in place.
   restoredSource = { mode: sourceMode, files };
+  // F-284 slice B. Both modules a store commit depends on load once at
+  // folder open, awaited before beginOpen, so no image displays and no
+  // commit precedes resolution while the build is present and no mark is
+  // ever drawn outside the store in that window. With the build absent a
+  // commit keeps today's behaviour and the store stays null.
+  const library = await loadLibrary();
+  const marks = await loadMarksModule();
+  if (generation !== currentGeneration) return false;
+  if (library && marks) {
+    annState = library.createAnnotationState();
+    notesBaseline = annState.records;
+  }
+  syncHistoryButtons();
   beginOpen(files);
   const opened = openIds;
   let cursor = 0;
@@ -6618,6 +6974,64 @@ async function showIndex(vp, next) {
   // remoteRelease clears the field, and the release itself clears it before
   // its own restore repaint.
   if (remoteOwns(vp)) return false;
+  // An MPR cell draws its plane in the volume worker: navigation moves the
+  // plane's still index, not the acquired stack, and the batched request
+  // goes out with the next animation frame. A series replace arrives the
+  // same way, because loadSeries calls showIndex after it moved seriesKey,
+  // so the staged set is replaced and the cell's generation bumps with it.
+  // D8: a named plane's still index runs over that plane's own axis,
+  // wrapped against the construct reply's extent, never by the slice
+  // count, and the stack image the cell left stays saved for the return.
+  if (mprCell(vp)) {
+    const mprSeries = seriesOf(vp);
+    if (!mprSeries || !mprSeries.images.length) return false;
+    // A real series replace is one the cell had staged: the trap clears
+    // the record, so its recovery is not one and never overwrites the
+    // stack image the cell left with, D7.
+    const replaced = Boolean(vp.mprSeriesKey) && vp.mprSeriesKey !== vp.seriesKey;
+    const shown = ((next % mprSeries.images.length) + mprSeries.images.length) % mprSeries.images.length;
+    if (vp.mprMode === "acquired") {
+      const mprCount = mprSeries.images.length;
+      const mprAt = ((next % mprCount) + mprCount) % mprCount;
+      vp.viewIndex = mprAt;
+      positions.set(mprSeries.key, mprAt);
+      const staged = volumeStagedPosition(mprSeries, mprAt);
+      if (staged !== null && staged !== vp.mprIndex) {
+        vp.mprIndex = staged;
+        vp.mprPendingStart = false;
+      }
+    } else {
+      const extent = volumeAxisExtent(vp.mprMode, vp.mprExtents);
+      if (extent) {
+        const mprAt = ((next % extent) + extent) % extent;
+        if (mprAt !== vp.mprIndex) {
+          vp.mprIndex = mprAt;
+          vp.viewIndex = mprAt;
+          vp.mprPendingStart = false;
+        }
+      }
+    }
+    vp.mprPlaneDirty = true;
+    // D8's ruling: any MPR action after a trap respawns the worker, a
+    // plane change included. A scroll on a cell the trap left with no
+    // residency prepares it, and a cell whose own stage chain is in
+    // flight, or whose canvas this spawn still holds, waits for it.
+    if (!vp.mprResidency && (vp.mprSpawn !== volumeSpawn || !vp.mprTransferred)) {
+      volumePrepareCell(vp);
+    }
+    if (replaced) {
+      // D7's ruling: the replace takes the new series' shown position as
+      // the stack image the cell left with, so the acquired plane opens on
+      // the new series' current image, found through its staged stack
+      // positions, and the new series' remembered position is never
+      // overwritten with the old series' index.
+      vp.mprStackIndex = shown;
+      vp.mprPendingStart = true;
+      volumePrepareCell(vp);
+    }
+    volumeSchedule();
+    return true;
+  }
   const signalSeries = seriesOf(vp);
   if (signalSeries && signalSeries.images.length) {
     const at = ((next % signalSeries.images.length) + signalSeries.images.length) % signalSeries.images.length;
@@ -6763,7 +7177,7 @@ async function pumpMain(vp) {
       const token = vp.loadToken;
       const wanted = vp.viewIndex;
       const image = currentImage(vp);
-      if (!image || image.info.waveform || vp.signalDisplayed || vp.signalRequest || remoteOwns(vp) || !drawable(image.info) || !cellShown(vp)) break;
+      if (!image || image.info.waveform || vp.signalDisplayed || vp.signalRequest || remoteOwns(vp) || mprCell(vp) || !drawable(image.info) || !cellShown(vp)) break;
       if (videoImage(image) && (folderVideoClosed || changedFiles.has(image.file))) {
         if (!folderVideoClosed) retainedVideoFault(vp, image, changedError());
         break;
@@ -7040,6 +7454,9 @@ function applyGrey(vp, grey, image, key) {
   // A remote frame owns the cell: no local grey is adopted over it, and an
   // in-flight reply from before the activation paints nothing.
   if (remoteOwns(vp)) return false;
+  // An MPR cell's plane is the volume worker's: no acquired frame's grey
+  // is adopted over it, however late the fetch returns.
+  if (mprCell(vp)) return false;
   if (!drawGrey(vp, grey)) return false;
   const adopted = adoptGrey(vp, grey, image, key);
   // F-283 slice B, review D1. The lens renders here, after adoptGrey wrote
@@ -8157,6 +8574,19 @@ function drawGrey(vp, grey) {
 
 function syncStage(vp) {
   const dom = vp.dom;
+  // An MPR cell shows the plane canvas the volume worker draws into, never
+  // the stack stage: the stack canvas stays hidden and the dedicated
+  // element shows once the worker holds it.
+  if (mprCell(vp)) {
+    dom.stage.hidden = true;
+    dom.frame.hidden = false;
+    dom.tiles.hidden = true;
+    dom.empty.hidden = true;
+    if (dom.mprWrap) dom.mprWrap.hidden = !vp.mprCanvas;
+    syncVolumeBar(vp);
+    return;
+  }
+  if (dom.mprWrap && !dom.mprWrap.hidden) dom.mprWrap.hidden = true;
   if (vp.signalDisplayed) { dom.stage.hidden = false; dom.frame.hidden = false; dom.tiles.hidden = true; dom.empty.hidden = true; return; }
   const single = !vp.tileMode && vp.imageWidth > 0 && !dom.fault.textContent;
   if (dom.stage.hidden !== !single) dom.stage.hidden = !single;
@@ -8164,6 +8594,7 @@ function syncStage(vp) {
   if (dom.frame.hidden !== !single) dom.frame.hidden = !single;
   const empty = !vp.seriesKey && seriesList.length > 0;
   if (dom.empty.hidden !== !empty) dom.empty.hidden = !empty;
+  syncVolumeBar(vp);
 }
 
 async function publishVideoGrid(vp, image, view, commit) {
@@ -8537,6 +8968,10 @@ function paintOneToOne(vp, boxW, boxH, screenW, screenH, ox, oy) {
 function layoutViewport(vp) {
   if (remoteOwns(vp)) { remoteLayoutWaveform(vp); return; }
   if (vp.signal) { queueSignalDraw(vp, vp.signal); return; }
+  // An MPR cell's picture is the plane canvas: the page sizes it from the
+  // facts reply's aspect and sends the resize message when the device
+  // extent changed. No stack zoom or pan applies.
+  if (mprCell(vp)) { volumeLayout(vp); return; }
   const { imageWidth, imageHeight, aspectX, aspectY, dom } = vp;
   if (!imageWidth || dom.stage.hidden) {
     if (dom.lens) renderLens(vp);
@@ -8840,6 +9275,40 @@ function assignText(node, text) {
 function paintOverlays(vp) {
   const corners = vp.dom.corners;
   updateInterpControl(vp);
+  // An MPR cell's plane is the volume worker's, D4: the per-frame corner
+  // lines are the acquired frame's, so they hide, and the bottom right
+  // corner names the window the plane was drawn under, D9, the shown
+  // window the facts reply adopted. The scale is hidden by its own
+  // guarded entry.
+  if (mprCell(vp)) {
+    const hidden = !showCorners;
+    if (corners.tl.hidden !== hidden) {
+      corners.tl.hidden = hidden;
+      corners.tr.hidden = hidden;
+      corners.bl.hidden = hidden;
+      corners.br.hidden = hidden;
+    }
+    assignText(corners.tl, "");
+    assignText(corners.tr, "");
+    assignText(corners.bl, "");
+    // The shown window's precedence, D4 and D9: a drag's draft leads, the
+    // reader's own commit leads the worker's last applied window until
+    // the next facts reply confirms the commit, and the entry window is
+    // the worker's own, the stack's override never following the cell
+    // into an MPR mode.
+    const win = vp.draftWindow || vp.overrideWindow || vp.mprWindow;
+    let windowLine = win ? "WW " + win.width + "  WL " + win.center : "";
+    if (vp.activePreset) {
+      const image = displayedImage(vp);
+      const preset = image
+        ? windowInfo(image).presets.find((row) => row.token === vp.activePreset)
+        : null;
+      if (preset) windowLine += "  " + preset.name;
+    }
+    assignText(corners.br, hidden ? "" : windowLine);
+    paintScale(vp);
+    return;
+  }
   // A remote frame owns the cell: nothing derived from the local image is
   // written over it, whatever the corners toggle does. The scale is hidden
   // by its own guarded entry.
@@ -8991,8 +9460,10 @@ const SCALE_SIZES = [16000, 8000, 4000, 2000, 1000, 500, 250, 100, 50, 25, 10, 5
 // axes, because the display stretches each axis by its own spacing.
 function paintScale(vp) {
   const dom = vp.dom;
-  // A remote frame owns the cell: no local scale bar over it.
-  if (remoteOwns(vp) || vp.signalDisplayed) {
+  // A remote frame owns the cell: no local scale bar over it. An MPR
+  // cell's plane is the volume worker's, D4: the scale bar is the acquired
+  // frame's calibration, so it hides and the plane keeps its box.
+  if (remoteOwns(vp) || vp.signalDisplayed || mprCell(vp)) {
     if (!dom.scale.hidden) dom.scale.hidden = true;
     return;
   }
@@ -9022,6 +9493,22 @@ function paintEdges(vp) {
     assignEdge(edges.right, true, "");
     assignEdge(edges.top, true, "");
     assignEdge(edges.bottom, true, "");
+    return;
+  }
+  // An MPR cell's letters are the plane's own, D4: the facts reply's edge
+  // letters in left, right, top, bottom order, never the acquired frame's
+  // shown facts beside a plane.
+  if (mprCell(vp)) {
+    const edges = vp.dom.edges;
+    const letters = vp.mprFacts && Array.isArray(vp.mprFacts.letters) ? vp.mprFacts.letters : null;
+    // D2, review pass 1: a turned plane's edge nodes do not turn with the
+    // picture, so the letters hide for any non-zero turn, the stack
+    // branch's own rule for a turned picture.
+    const hide = !showLetters || !letters || vp.tileMode || vp.rotation % 360 !== 0;
+    assignEdge(edges.left, hide, letters ? letters[0] : "");
+    assignEdge(edges.right, hide, letters ? letters[1] : "");
+    assignEdge(edges.top, hide, letters ? letters[2] : "");
+    assignEdge(edges.bottom, hide, letters ? letters[3] : "");
     return;
   }
   const facts = vp.shownFacts;
@@ -9129,6 +9616,13 @@ function resetViewports() {
       dom.remoteWrap.hidden = true;
       dom.remoteWrap.replaceChildren();
     }
+    // A new study holds no MPR cell either: the plane canvas the previous
+    // study's worker owned goes with the record.
+    if (dom.mprWrap) {
+      dom.mprWrap.hidden = true;
+      dom.mprWrap.replaceChildren();
+    }
+    if (dom.mprBar) dom.mprBar.hidden = true;
     hideFault(vp);
     dom.ink.replaceChildren();
     clearImageLines(vp);
@@ -9373,7 +9867,15 @@ function windowRows(image) {
 }
 
 // The row the viewport's window state names, or -1 for a numeric window.
+// An MPR cell's list reads the window the plane was drawn under, D9: the
+// preset row while a preset is applied, no row for the plane's own
+// numeric window, never the acquired frame's state beside the plane.
 function activeRow(vp, image, rows) {
+  if (mprCell(vp)) {
+    return vp.activePreset
+      ? rows.findIndex((row) => row.kind === "preset" && row.token === vp.activePreset)
+      : -1;
+  }
   if (vp.draftWindow || vp.overrideWindow) return -1;
   if (vp.activePreset) return rows.findIndex((row) => row.kind === "preset" && row.token === vp.activePreset);
   if (autoEligible(image)) return rows.findIndex((row) => row.kind === "auto");
@@ -9481,6 +9983,76 @@ function chooseRow(vp, number) {
 async function chooseWindow(vp, next, options = {}) {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return false; }
   if (remoteOwns(vp)) return remoteChooseWindow(vp, next, options);
+  // An MPR cell's window is the volume worker's: a numeric window the
+  // reader set commits here and goes out as the window message without a
+  // re-reslice, and S6: a preset is a window and the volume worker takes a
+  // window, so a preset works on an MPR cell exactly as on a stack cell,
+  // its numbers resolved from the offered list the reader chose from. The
+  // list's auto row restores the window the worker applied at entry, D9's
+  // first applied window, and a file window index refuses by its own
+  // name, because a plane has no file window.
+  if (mprCell(vp)) {
+    if (next && next.override) {
+      vp.overrideWindow = next.override;
+      vp.draftWindow = null;
+      vp.activePreset = null;
+      if (vp.cell === activeCell) { windowNotice = ""; showSentence(); }
+      volumeSendWindow(vp);
+      // S1: the commit's presented event is not held to the next scheduled
+      // frame. The direct send schedules nothing, so the frame's one drain
+      // is armed here.
+      volumeSchedule();
+      return true;
+    }
+    if (next && next.preset) {
+      const image = currentImage(vp);
+      if (!image || !presetOffered(image, next.preset)) {
+        if (vp.cell === activeCell) {
+          setWindowNotice("The preset is not offered on this series, so the plane keeps its window.");
+        }
+        return false;
+      }
+      const preset = windowInfo(image).presets.find((row) => row.token === next.preset);
+      if (!preset || preset.center == null || preset.width == null) {
+        if (vp.cell === activeCell) {
+          setWindowNotice("The preset carries no window numbers, so the plane keeps its window.");
+        }
+        return false;
+      }
+      vp.overrideWindow = { center: preset.center, width: preset.width, fn: "LINEAR", from: "preset" };
+      vp.draftWindow = null;
+      vp.activePreset = next.preset;
+      if (vp.cell === activeCell) { windowNotice = ""; showSentence(); }
+      volumeSendWindow(vp);
+      // S1: the commit's presented event is not held to the next scheduled
+      // frame. The direct send schedules nothing, so the frame's one drain
+      // is armed here.
+      volumeSchedule();
+      return true;
+    }
+    if (next && Number.isInteger(next.index) && next.index !== 0) {
+      if (vp.cell === activeCell) {
+        setWindowNotice("The window list's file rows name the acquired stack's windows, and a plane has no file window.");
+      }
+      return false;
+    }
+    if (next && next.index === 0 && vp.mprEntryWindow) {
+      vp.overrideWindow = { ...vp.mprEntryWindow, from: "preset" };
+      vp.draftWindow = null;
+      vp.activePreset = null;
+      if (vp.cell === activeCell) { windowNotice = ""; showSentence(); }
+      volumeSendWindow(vp);
+      // S1: the commit's presented event is not held to the next scheduled
+      // frame. The direct send schedules nothing, so the frame's one drain
+      // is armed here.
+      volumeSchedule();
+      return true;
+    }
+    if (vp.cell === activeCell) {
+      setWindowNotice("The window list and the presets name the acquired stack's windows. Drag with the W/L tool to window the plane.");
+    }
+    return false;
+  }
   const propagate = options.propagate !== false;
   const image = currentImage(vp);
   if (!image || !drawable(image.info)) return false;
@@ -9744,6 +10316,7 @@ function loadLibrary() {
   if (!libraryLoad) {
     libraryLoad = import("@ocelli/core").then((core) => (core && typeof core.windowRegion === "function" ? core : null), () => null);
     libraryLoad.then((core) => {
+      librarySettled = true;
       if (!core) libraryMissing();
       else coreModule = core;
     });
@@ -9801,6 +10374,10 @@ async function fetchRegion(image, rect) {
 // override a W/L drag sends, with the function already shown.
 async function applyRegion(vp, a, b, origin) {
   if (remoteOwns(vp)) return;
+  if (mprCell(vp)) {
+    setWindowNotice("The region window is not available in an MPR mode, because the volume worker draws the cell's plane.");
+    return;
+  }
   const image = currentImage(vp);
   if (!image) return;
   if (!image.info.monochrome && !image.info.colour) {
@@ -9884,7 +10461,10 @@ function onWheel(event) {
   // The wheel acts on the viewport under the pointer and makes it active,
   // except while a press is held, which keeps its own viewport.
   const under = viewportAt(event.clientX, event.clientY);
-  const held = Boolean(draft || move || grip || drag || remoteOwner?.waveform?.gesture);
+  // F-284 review pass 4, D2, the lead ruling: a sculpt drag holds the
+  // view as a move drag does, so the extent captured at the press stays
+  // the image's extent for the whole drag.
+  const held = Boolean(draft || move || grip || drag || sculpt || remoteOwner?.waveform?.gesture);
   if (under && under.cell !== activeCell) {
     if (held) {
       event.preventDefault();
@@ -9924,15 +10504,19 @@ function onWheel(event) {
   if (event.ctrlKey) {
     event.preventDefault();
     if (!currentImage(vp) || vp.dom.stage.hidden || vp.tileMode) return;
-    if (!noteInput.hidden || !modal.hidden || move) return;
+    if (!noteInput.hidden || !modal.hidden || move || sculpt) return;
     const dy = clamp(pixelDelta(event), -10, 10);
     zoomAt(vp, event.clientX, event.clientY, Math.exp(-dy * 0.01));
     copyZoom(vp);
     return;
   }
   if (!noteInput.hidden || !modal.hidden) return;
-  if (!currentImage(vp)) return;
-  if (draft || move) return;
+  // D3, review pass 1: an MPR cell's wheel gates on the plane the worker
+  // drew, never on the stack image the cell left, because a named plane's
+  // still index runs over its own axis and can sit past the stack's image
+  // count, which left the rotate and the scroll wheel dead on those cells.
+  if (mprCell(vp) ? !vp.mprFacts : !currentImage(vp)) return;
+  if (draft || move || sculpt) return;
   event.preventDefault();
   const dy = pixelDelta(event);
   if (!dy) return;
@@ -9978,6 +10562,13 @@ function onWheel(event) {
 async function scheduleLive(vp) {
   if (vp.signalDisplayed || vp.signalRequest) return false;
   if (remoteOwns(vp)) return;
+  // An MPR cell's drag preview is the window message, sent with the next
+  // animation frame's batched flush. No grey trial is fetched.
+  if (mprCell(vp)) {
+    vp.mprWindowDirty = true;
+    volumeSchedule();
+    return;
+  }
   if (vp.liveBusy) {
     vp.liveDirty = true;
     return;
@@ -10100,6 +10691,13 @@ function onPointerDown(event) {
     return;
   }
   if (viewportAt(event.clientX, event.clientY) !== vp) return;
+  // A held sculpt owns the pointer, the lead ruling after review pass 7:
+  // while one is held, onPointerDown refuses every further press, before
+  // the eraser, the sculptor and the generic drag, so no second pointer
+  // starts a pan, zoom, window or any other drag under it, whatever its
+  // button or modifier, the view cannot move and no push commits a point
+  // outside the picture.
+  if (sculpt) return;
   if (!remoteLocalAction(vp)) return;
   if (!displayedImage(vp) || vp.tileMode) {
     if (vp.tileMode) pointReadout(event);
@@ -10107,13 +10705,22 @@ function onPointerDown(event) {
   }
   if (event.button === 1) event.preventDefault();
   let mode = pointerMode(event);
+  // An MPR cell's plane is the volume worker's, D5: a draw, a click-shape,
+  // a text click and a Probe mark refuse at the pointer down on the cell,
+  // by name, whether the tool was chosen there or while the cell still
+  // showed its acquired frame, and the plane keeps. The value readout is
+  // the drag probe's own tool and stays.
+  if (mprCell(vp) && (isDraw(mode) || mode === "wlregion")) {
+    status.textContent = "The " + mode + " tool is not available in an MPR mode, because the volume worker draws the cell's plane.";
+    return;
+  }
   // F-283 slice B. A press on a placed lens moves it, and one near its rim
   // resizes it, ahead of every tool dispatch. An armed lens consumes the
   // primary click before the dispatch instead, so it never reaches the
-  // active tool.
-  const lensMode = event.button === 0 && !event.ctrlKey ? lensPressMode(vp, event) : "";
+  // active tool. An MPR cell has no lens, AC14, so neither applies there.
+  const lensMode = event.button === 0 && !event.ctrlKey && !mprCell(vp) ? lensPressMode(vp, event) : "";
   if (lensMode) mode = lensMode;
-  else if (event.button === 0 && !event.ctrlKey && vp.lensArmed) {
+  else if (event.button === 0 && !event.ctrlKey && vp.lensArmed && !mprCell(vp)) {
     // F-246, the D3 ruling. The placing click refuses by name in a Linear
     // cell and places nothing, the same refusal the arming press shows.
     if ((vp.interpTrial ? vp.interpTrial.mode : vp.interpolation) === 1) {
@@ -10135,7 +10742,27 @@ function onPointerDown(event) {
   const waiting = Boolean(draft && draft.waiting);
   const onMark = !waiting && event.button === 0 && !event.ctrlKey && event.target.closest("[data-id]");
   if (onMark && isDraw(tool)) return;
+  // An MPR cell's first W/L drag waits for the window the worker applied,
+  // D9: with none adopted yet there is no window to start from, so the
+  // drag keeps the plane.
+  if (mode === "wl" && mprCell(vp) && !vp.draftWindow && !vp.mprWindow && !vp.overrideWindow) return;
   if (mode === "wl" && !vp.shownWindow && !vp.overrideWindow && currentWindowText(vp, "windowCenter") === "") return;
+  // The eraser and the sculptor route here, before the generic drag the
+  // press would otherwise start. A press on a mark's own six screen pixel
+  // hit stroke never reaches this line, because the early return above
+  // leaves it to `bindShape`, so the eraser's 10 pixel radius and the
+  // sculptor's cursor circle both answer presses off the band through this
+  // route and presses on the band through the mark's own listener.
+  if (event.button === 0 && !event.ctrlKey && mode === "eraser") {
+    stopPlay();
+    eraseNear(vp, event);
+    return;
+  }
+  if (event.button === 0 && !event.ctrlKey && mode === "sculpt") {
+    stopPlay();
+    sculptBegin(vp, event);
+    return;
+  }
   const origin = dragWindow(vp);
   drag = {
     id: event.pointerId,
@@ -10218,7 +10845,7 @@ function onPointerMove(event) {
   }
   const under = viewportAt(event.clientX, event.clientY);
   if (under?.signalDisplayed && !remoteOwns(under)) { pointReadout(event); return; }
-  const gesture = grip || move || drag || draft;
+  const gesture = grip || move || drag || draft || sculpt;
   if (gesture && !remoteLocalAction(viewports[gesture.cell])) return;
   // A pan or zoom drag moves the picture under the pointer, so its readout
   // is placed after the new layout, for the geometry it now shows.
@@ -10226,6 +10853,10 @@ function onPointerMove(event) {
   if (!moving) pointReadout(event);
   if (grip && grip.pointer === event.pointerId) {
     moveGrip(event);
+    return;
+  }
+  if (sculpt && sculpt.pointer === event.pointerId) {
+    sculptMove(event);
     return;
   }
   const vp = activeViewport();
@@ -10403,9 +11034,17 @@ function onPointerUp(event) {
       if (note.type === "livewire") delete note.anchors;
       markStudyChanged(noteKey(displayedImage(vp)));
       renderInkAll();
-      remeasure(note, noteKey(displayedImage(vp)), displayedImage(vp));
+      // The put rebuilds the changed group and re-measures it through
+      // `remeasure`, one history entry for the handle move.
+      if (!commitMarks(noteKey(displayedImage(vp)), note.tracking)) {
+        remeasure(note, noteKey(displayedImage(vp)), displayedImage(vp));
+      }
       paintMarks();
     } else paintSelection(vp);
+    return;
+  }
+  if (sculpt && sculpt.pointer === event.pointerId) {
+    sculptEnd();
     return;
   }
   if (move && move.pointer === event.pointerId) {
@@ -10416,7 +11055,9 @@ function onPointerUp(event) {
       if (note && note.type === "livewire") delete note.anchors;
       markStudyChanged(noteKey(displayedImage(vp)));
       renderInkAll();
-      if (note) remeasure(note, noteKey(displayedImage(vp)), displayedImage(vp));
+      if (note && !commitMarks(noteKey(displayedImage(vp)), note.tracking)) {
+        remeasure(note, noteKey(displayedImage(vp)), displayedImage(vp));
+      }
       paintMarks();
     } else paintSelection(vp);
   }
@@ -10627,8 +11268,9 @@ function sendPreviewJob() {
 // The ETDRS grid, P1-AC5. One centre point; the grid refuses on a
 // detector or uncalibrated source and on an anisotropic pair; the circles
 // are the library's 0.5, 1.5 and 3 mm and the spokes its diagonals. The
-// readout names the region and refuses the nasal and temporal sides while
-// Image Laterality is not in the shown attributes.
+// readout names the region and the nasal or temporal side when Image
+// Laterality (0020,0062), read first, or Laterality (0020,0060) names L or
+// R, PS3.3 C.7.6.1 and C.7.3.1, and refuses the side otherwise.
 const ETDRS_UNCALIBRATED = "The ETDRS grid needs Pixel Spacing or Imager Pixel Spacing, so the circles are millimetres. This image is uncalibrated or at the detector.";
 const ETDRS_ANISOTROPIC = "The ETDRS grid needs the row and column spacing equal. This image is anisotropic.";
 const ETDRS_LIBRARY = "The ETDRS grid needs the library build. Run npm run build -w @ocelli/core in the repository, then start the viewer again.";
@@ -10661,15 +11303,30 @@ async function placeEtdrs(vp, point) {
     type: "etdrs",
     points: [{ x: point.x, y: point.y }],
     color: currentColor,
+    // F-284 review pass 1, D1. The placement's row spacing rides the note,
+    // PS3.16 TID 1410's row spacing item through the record builder's
+    // refusal of a grid without one, so the image's record is accepted and
+    // the history continues on this image.
+    rowSpacing: row,
     marks: built.marks.map((mark) => mark.points.map((item) => ({ x: item.x, y: item.y }))),
     laterality
   }, noteKey(displayedImage(vp)));
 }
 
-// Image Laterality (0020,0062) has no shown attribute on this page yet, so
-// the readout refuses the nasal and temporal sides and says so, P1-AC5.
-function etdrsLaterality() {
-  return "";
+// The image's side rides the inspect field the local process answers on
+// the file and inspect posts, Image Laterality (0020,0062) first and
+// Laterality (0020,0060) second, PS3.3 C.7.6.1 and C.7.3.1. An image that
+// names neither, or names something else, leaves the readout's refusal in
+// place, F-283.
+function etdrsLaterality(vp) {
+  return etdrsImageLaterality(displayedImage(vp));
+}
+
+// The same rule for an image named by its note key, so a grid rebuilt from
+// the mark history keeps the side its image names.
+function etdrsImageLaterality(image) {
+  const laterality = image && image.info ? image.info.laterality : "";
+  return laterality === "L" || laterality === "R" ? laterality : "";
 }
 
 // The region name for one pointer point over an image that holds a grid,
@@ -10690,7 +11347,7 @@ function etdrsReadout(vp, point) {
   if (region === "frame") return "";
   if (!named && (region === "inner temporal" || region === "outer temporal" ||
     region === "inner nasal" || region === "outer nasal")) {
-    return region.split(" ")[0] + ", no nasal or temporal name without Image Laterality";
+    return region.split(" ")[0] + ", no nasal or temporal name without Image Laterality or Laterality";
   }
   return region;
 }
@@ -10808,7 +11465,7 @@ async function splineGesture(vp, event) {
       note.points.splice(segment + 1, 0, { x: point.x, y: point.y });
       markStudyChanged(key);
       renderInkAll();
-      remeasure(note, key, displayedImage(vp));
+      if (!commitMarks(key, note.tracking)) remeasure(note, key, displayedImage(vp));
       paintMarks();
       return;
     }
@@ -10821,7 +11478,7 @@ async function splineGesture(vp, event) {
     note.points.splice(index, 1);
     markStudyChanged(key);
     renderInkAll();
-    remeasure(note, key, displayedImage(vp));
+    if (!commitMarks(key, note.tracking)) remeasure(note, key, displayedImage(vp));
     paintMarks();
     return;
   }
@@ -10836,11 +11493,329 @@ function finishAngle() {
   addNote({ type: "angle", points, color: currentColor }, key, image);
 }
 
+// F-284 slice B. The eraser and the sculptor. The near test and the push
+// are the core functions, `markNearGeometry` and `sculptPush`: the page
+// only maps each mark's image-space geometry through `imageToClient`,
+// which rotates by the viewport's rotation and carries the flips and the
+// non-square aspect, and maps the push's result back through
+// `clientToImage`. The push's extent is the image rectangle's four corners
+// put through the same `imageToClient`, the bounds handed to the rule, and
+// the push's external or internal side is the core's `sculptExternal` read
+// once at the press, the lead ruling after review pass 3, D1. No other
+// geometry arithmetic lives here.
+
+/** The mark's drawn image-space geometry mapped to client points, or null. */
+function mappedClientPoints(vp, points) {
+  const out = [];
+  for (const point of points) {
+    const at = imageToClient(vp, point);
+    if (!at) return null;
+    out.push(at);
+  }
+  return out;
+}
+
+/** The spline's drawn ring, the reply's evaluated ring or the control points. */
+function splineRing(note) {
+  return note.result && Array.isArray(note.result.ring) ? flatToPoints(note.result.ring) : note.points;
+}
+
+/**
+ * The client geometry one mark's near test rides, the plan's per-kind
+ * cases. The height bracket is its three drawn segments as four points,
+ * the rect its four drawn edges as the corner chain, the circle and the
+ * ellipse the analytic outline of what is drawn, the ETDRS grid its rings
+ * and spokes with the centre, and the text mark its anchor and the label
+ * box the page measures.
+ */
+function nearGeometry(vp, note) {
+  const points = note.points || [];
+  if (note.type === "probe") return { kind: "probe", points: mappedClientPoints(vp, points) };
+  if (note.type === "text") {
+    const anchor = mappedClientPoints(vp, [points[0]]);
+    if (!anchor) return null;
+    // The label's drawn bounding box, measured from the mark's own text
+    // node in image space and mapped as two opposite corners.
+    const node = vp.dom.ink.querySelector('[data-id="' + note.id + '"]');
+    let box = null;
+    if (node && typeof node.getBBox === "function") {
+      try {
+        box = node.getBBox();
+      } catch {}
+    }
+    const corners = box
+      ? mappedClientPoints(vp, [{ x: box.x, y: box.y }, { x: box.x + box.width, y: box.y + box.height }])
+      : [anchor[0], anchor[0]];
+    return corners ? { kind: "text", points: [anchor[0], corners[0], corners[1]] } : null;
+  }
+  if (note.type === "height") {
+    // The three drawn bracket segments, start to the mid column, up the
+    // mid column, to the end. The undrawn straight chord is not near.
+    const a = points[0];
+    const b = points[1] || a;
+    if (!a) return null;
+    const mid = { x: (a.x + b.x) / 2, y: b.y };
+    return { kind: "height", points: mappedClientPoints(vp, [a, { x: mid.x, y: a.y }, mid, b]) };
+  }
+  if (note.type === "rect") {
+    const a = points[0];
+    const b = points[1];
+    if (!a || !b) return null;
+    const x0 = Math.min(a.x, b.x);
+    const x1 = Math.max(a.x, b.x);
+    const y0 = Math.min(a.y, b.y);
+    const y1 = Math.max(a.y, b.y);
+    return { kind: "rect", points: mappedClientPoints(vp, [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }]) };
+  }
+  if (note.type === "ellipse" || note.type === "circle") {
+    // What is drawn: the reply's index-space ellipse for a circle, the
+    // box's axis endpoints for an ellipse, the centre and rim circle
+    // before a circle's reply lands.
+    let axes = null;
+    if (note.type === "circle") {
+      const node = vp.dom.ink.querySelector('g[data-id="' + note.id + '"] ellipse');
+      const a = points[0];
+      const b = points[1] || a;
+      if (!a) return null;
+      if (node) {
+        const cx = Number(node.getAttribute("cx"));
+        const cy = Number(node.getAttribute("cy"));
+        const rx = Number(node.getAttribute("rx"));
+        const ry = Number(node.getAttribute("ry"));
+        if ([cx, cy, rx, ry].every((value) => Number.isFinite(value))) {
+          axes = [{ x: cx - rx, y: cy }, { x: cx + rx, y: cy }, { x: cx, y: cy - ry }, { x: cx, y: cy + ry }];
+        }
+      }
+      if (!axes) {
+        const radius = Math.hypot(b.x - a.x, b.y - a.y);
+        axes = [{ x: a.x - radius, y: a.y }, { x: a.x + radius, y: a.y }, { x: a.x, y: a.y - radius }, { x: a.x, y: a.y + radius }];
+      }
+    } else {
+      const a = points[0];
+      const b = points[1];
+      if (!a || !b) return null;
+      const x0 = Math.min(a.x, b.x);
+      const x1 = Math.max(a.x, b.x);
+      const y0 = Math.min(a.y, b.y);
+      const y1 = Math.max(a.y, b.y);
+      const cx = (x0 + x1) / 2;
+      const cy = (y0 + y1) / 2;
+      axes = x1 - x0 >= y1 - y0
+        ? [{ x: x0, y: cy }, { x: x1, y: cy }, { x: cx, y: y0 }, { x: cx, y: y1 }]
+        : [{ x: cx, y: y0 }, { x: cx, y: y1 }, { x: x0, y: cy }, { x: x1, y: cy }];
+    }
+    return { kind: "ellipse", points: mappedClientPoints(vp, axes) };
+  }
+  if (note.type === "etdrs") {
+    // Near any drawn ring or spoke, or within the grid's centre radius,
+    // the reference's rule.
+    const centre = mappedClientPoints(vp, [points[0]]);
+    if (!centre) return null;
+    const chains = [];
+    for (const ring of note.marks || []) {
+      const mapped = mappedClientPoints(vp, ring);
+      if (!mapped) return null;
+      chains.push(mapped);
+    }
+    return { kind: "etdrs", points: centre, chains };
+  }
+  const kind = note.type;
+  const drawn = kind === "spline" ? splineRing(note) : points;
+  return { kind, points: mappedClientPoints(vp, drawn) };
+}
+
+/** Every mark on the image whose drawn geometry is within the eraser radius. */
+function marksNear(vp, at) {
+  const key = noteKey(displayedImage(vp));
+  const list = key ? notes.get(key) || [] : [];
+  const near = [];
+  for (const note of list) {
+    const geometry = nearGeometry(vp, note);
+    if (!geometry || !geometry.points) continue;
+    const verdict = coreModule.markNearGeometry(geometry.points, geometry.kind, at.x, at.y, ERASER_RADIUS_PX, geometry.chains);
+    if (verdict) near.push(note);
+  }
+  return near;
+}
+
+/** One erase click: every near mark goes in one undo step, or nothing changes. */
+function eraseNear(vp, event) {
+  if (!buildsReady() || typeof coreModule.markNearGeometry !== "function") {
+    status.textContent = ERASER_LIBRARY_MISSING;
+    return;
+  }
+  const image = displayedImage(vp);
+  const key = image ? noteKey(image) : "";
+  const at = pressClientPoint(vp, event);
+  if (!key || !at) return;
+  const near = marksNear(vp, at);
+  if (!near.length) return;
+  const gone = new Set(near);
+  for (const note of near) cancelVideoMeasurement(note);
+  notes.set(key, (notes.get(key) || []).filter((note) => !gone.has(note)));
+  if (near.some((note) => note.id === selected)) selected = null;
+  markStudyChanged(key);
+  commitMarks(key);
+}
+
+/** The sculptor's cursor radius in client px: the element's smaller client side over 24, shrinking to the distance to the contour as the reference's updateToolSize does. */
+function sculptRadius(vp, geometry, cursor) {
+  const max = sculptMaxRadius(vp);
+  let nearest = Infinity;
+  for (const point of geometry) {
+    const distance = Math.hypot(point.x - cursor.x, point.y - cursor.y);
+    if (distance < nearest) nearest = distance;
+  }
+  return nearest > 0 ? Math.min(max, nearest) : max;
+}
+
+/** The cursor circle's largest radius in client px: the element's smaller client side over 24. */
+function sculptMaxRadius(vp) {
+  const rect = vp.dom.cell.getBoundingClientRect();
+  return Math.min(rect.width, rect.height) / SCULPT_MAX_RADIUS_DIVISOR;
+}
+
+/** The nearest freehand or spline mark with a vertex inside the cursor circle. F-284 ruling S7: a drag that starts with no freehand or spline within the radius has no target, unlike cornerstone3D 5.8.2's nearest mark at any distance, so a stray drag across empty image reshapes nothing. */
+function sculptTarget(vp, cursor) {
+  const key = noteKey(displayedImage(vp));
+  const list = key ? notes.get(key) || [] : [];
+  const max = sculptMaxRadius(vp);
+  let best = null;
+  let bestDistance = Infinity;
+  for (const note of list) {
+    if (note.type !== "contour" && note.type !== "spline") continue;
+    const geometry = mappedClientPoints(vp, note.points);
+    if (!geometry) continue;
+    for (const point of geometry) {
+      const distance = Math.hypot(point.x - cursor.x, point.y - cursor.y);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = note;
+      }
+    }
+  }
+  return bestDistance <= max ? best : null;
+}
+
+/** The image extent in client px: the image rectangle's four corners put through imageToClient and their bounds taken, the extent the sculptor rule clamps the pushed ring to, the lead ruling after review pass 3, D1. The four mappings are the only arithmetic here, the rotation is a quadrant turn and the flips and the aspect are axis wise, so the mapped rectangle stays axis aligned and its bounds are the image extent. */
+function imageExtentClient(vp) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  const corners = [
+    { x: 0, y: 0 },
+    { x: vp.imageWidth, y: 0 },
+    { x: 0, y: vp.imageHeight },
+    { x: vp.imageWidth, y: vp.imageHeight }
+  ];
+  for (const corner of corners) {
+    const client = imageToClient(vp, corner);
+    if (!client) return null;
+    minX = Math.min(minX, client.x);
+    minY = Math.min(minY, client.y);
+    maxX = Math.max(maxX, client.x);
+    maxY = Math.max(maxY, client.y);
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+/** One sculptor press: the nearest mark within the cursor radius is the drag's target. */
+function sculptBegin(vp, event) {
+  // The lead ruling after review pass 6, D1: a held sculpt owns the
+  // pointer, so a second press neither replaces the held drag nor takes
+  // the commit its pointerup owes it. The lead ruling after review pass 8,
+  // D1: the reverse holds too, so a held grip, move or drag refuses the
+  // sculptor as well and no two edits of a mark run at once. The lead
+  // ruling after review pass 9: the document's capture-phase hold gate
+  // refuses other pointers first, so this guard is defence in depth, and
+  // the pass 9 rows reach it under a held drag and a held move.
+  if (sculpt || grip || move || drag) return;
+  if (!buildsReady() || typeof coreModule.sculptPush !== "function") {
+    status.textContent = SCULPT_LIBRARY_MISSING;
+    return;
+  }
+  const image = displayedImage(vp);
+  const key = image ? noteKey(image) : "";
+  const cursor = pressClientPoint(vp, event);
+  if (!key || !cursor) return;
+  const target = sculptTarget(vp, cursor);
+  if (!target) return;
+  const geometry = mappedClientPoints(vp, target.points);
+  if (!geometry) return;
+  // The lead ruling after review pass 3, D1: the external or internal side
+  // and the image extent are read once at the press and kept for the whole
+  // drag, as the radius is, so a boundary clamped on the image edge never
+  // turns an outward drag into a bite back into the region.
+  const external = coreModule.sculptExternal(geometry, cursor.x, cursor.y);
+  const extent = imageExtentClient(vp);
+  if (external === null || !extent) return;
+  sculpt = {
+    pointer: event.pointerId,
+    cell: vp.cell,
+    key,
+    tracking: target.tracking,
+    radius: sculptRadius(vp, geometry, cursor),
+    external,
+    extent,
+    moved: false
+  };
+  // The lead ruling after review pass 10, D2: the hold owns the page's
+  // controls from the press that starts the sculpt.
+  updateSculptHold();
+  wrap.setPointerCapture(event.pointerId);
+}
+
+/** One push of the drag: the contour moves to the cursor circle's edge. */
+function sculptMove(event) {
+  const vp = activeViewport();
+  if (!vp || vp.cell !== sculpt.cell) return;
+  const note = (notes.get(sculpt.key) || []).find((item) => item.tracking === sculpt.tracking);
+  if (!note || (note.type !== "contour" && note.type !== "spline")) return;
+  const cursor = pressClientPoint(vp, event);
+  if (!cursor) return;
+  const geometry = mappedClientPoints(vp, note.points);
+  if (!geometry) return;
+  const pushed = coreModule.sculptPush(geometry, cursor.x, cursor.y, sculpt.radius, SCULPT_MIN_SPACING_PX, sculpt.external, sculpt.extent);
+  if (!pushed) return;
+  const back = [];
+  for (const client of pushed) {
+    const image = clientToImage(vp, client.x, client.y);
+    if (!image) return;
+    back.push({ x: image.x, y: image.y });
+  }
+  note.points = back;
+  sculpt.moved = true;
+  markStudyChanged(sculpt.key);
+  const node = vp.dom.ink.querySelector('[data-id="' + note.id + '"]');
+  if (node) repaintNote(vp, node, note);
+  paintSelection(vp);
+}
+
+/** The drag's end: one history entry for the whole push, the mark remeasured. */
+function sculptEnd() {
+  const done = sculpt;
+  sculpt = null;
+  // The lead ruling after review pass 10, D2, with the lead ruling after
+  // review pass 11, D1: the class lifts when the sculpt ends, whatever
+  // refused pointers remain down.
+  updateSculptHold();
+  if (!done) return;
+  const note = (notes.get(done.key) || []).find((item) => item.tracking === done.tracking);
+  if (!note || !done.moved) return;
+  markStudyChanged(done.key);
+  renderInkAll();
+  commitMarks(done.key, done.tracking);
+}
+
 function imagePoint(vp, event) {
   const point = clientToImage(vp, event.clientX, event.clientY);
   if (!point) return null;
   if (point.x < 0 || point.y < 0 || point.x > vp.imageWidth || point.y > vp.imageHeight) return null;
   return point;
+}
+
+/** The press's own client point, unclamped, so a press outside the picture is judged from where the user pressed, F-284 review pass 2 S6, not from the nearest edge point the clamp would give. */
+function pressClientPoint(vp, event) {
+  if (!vp.imageWidth || !vp.imageHeight || !vp.scale) return null;
+  return { x: event.clientX, y: event.clientY };
 }
 
 function clampedImagePoint(vp, event) {
@@ -10922,7 +11897,11 @@ function pointReadout(event) {
   // A point is mapped only through a picture on screen: a tile under the
   // pointer, or the single view while its stage shows. A faulted cell and
   // the strip between tiles give none, so no cross, readout or magnifier.
-  const point = tile ? tilePoint(tile, event) : (vp.tileMode || vp.dom.stage.hidden ? null : imagePoint(vp, event));
+  // An MPR cell maps through its plane canvas and the facts reply's grid.
+  const point = tile ? tilePoint(tile, event)
+    : vp.tileMode ? null
+    : mprCell(vp) ? volumePoint(vp, event)
+    : vp.dom.stage.hidden ? null : imagePoint(vp, event);
   // The drag probe keeps the readout visible for the whole drag, P1-AC6.
   const probeDrag = Boolean(drag && drag.mode === "dragprobe");
   if ((showCross || probeDrag) && point && !vp.tileMode) {
@@ -10939,18 +11918,24 @@ function pointReadout(event) {
     crossV.style.left = (event.clientX - local.left) + "px";
     crossV.style.top = (box.top - local.top) + "px";
     crossV.style.bottom = (local.bottom - box.bottom) + "px";
-    const column = Math.min(vp.imageWidth, Math.max(1, Math.floor(point.x) + 1));
-    const row = Math.min(vp.imageHeight, Math.max(1, Math.floor(point.y) + 1));
+    // An MPR cell counts columns and rows on the plane's own grid, the
+    // facts reply's extent, not the acquired frame's.
+    const planeWidth = mprCell(vp) && vp.mprFacts ? vp.mprFacts.width : vp.imageWidth;
+    const planeHeight = mprCell(vp) && vp.mprFacts ? vp.mprFacts.height : vp.imageHeight;
+    const column = Math.min(planeWidth, Math.max(1, Math.floor(point.x) + 1));
+    const row = Math.min(planeHeight, Math.max(1, Math.floor(point.y) + 1));
     const read = document.getElementById("cross-read");
     read.style.left = (event.clientX - local.left) + "px";
     read.style.top = (event.clientY - local.top) + "px";
     valueState.base = "C " + column + "  R " + row;
-    const gridRegion = etdrsReadout(vp, point);
+    const gridRegion = mprCell(vp) ? null : etdrsReadout(vp, point);
     if (gridRegion) valueState.base += "  " + gridRegion;
     requestValue(vp, point, column - 1, row - 1);
     paintValue();
   } else hideCross();
-  if (showMag && point) updateMag(vp, event, tile, point);
+  // The magnifier magnifies the acquired frame's buffer, which an MPR cell
+  // does not show.
+  if (showMag && point && !mprCell(vp)) updateMag(vp, event, tile, point);
   else mag.hidden = true;
 }
 
@@ -10999,6 +11984,22 @@ function paintValue() {
 }
 
 function requestValue(vp, point, column, row) {
+  // An MPR cell's value and patient position come from the volume worker's
+  // probe, batched one request per animation frame, never from the
+  // acquired slice at the plane's pixel position. D1, review pass 1: the
+  // readout's own record names its cell and pixel the way the stack
+  // branch's does, so the probe reply prints under the pointer and a
+  // geometry change clears the readout through leavePointerFor.
+  if (mprCell(vp)) {
+    if (valueState.cell !== vp.cell) {
+      resetValue();
+      valueState.cell = vp.cell;
+    }
+    valueState.column = column;
+    valueState.row = row;
+    volumeRequestProbe(vp, column, row);
+    return;
+  }
   if (vp.signalDisplayed) return;
   const image = displayedImage(vp);
   if (!image || !drawable(image.info)) return;
@@ -11422,7 +12423,7 @@ function setLensArmed(on) {
   if (on) {
     if (remoteOwns(vp)) { remoteState("The lens is not available on the remote frame."); return; }
     if (vp.signalDisplayed) { status.textContent = "Not available on a waveform."; return; }
-    if (mprCell(vp)) { status.textContent = "The lens is not available in an MPR mode, because the volume worker draws its plane."; return; }
+    if (mprCell(vp)) { status.textContent = "The lens is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
     if (vp.tileMode) { status.textContent = "The lens is not available in tile mode, because the tiles draw through their own transforms."; return; }
     // F-246, the D3 ruling. A Linear cell's grey is the target raster, so
     // the lens refuses by name there too.
@@ -11574,6 +12575,292 @@ function stroke(node, color, width) {
   node.setAttribute("vector-effect", "non-scaling-stroke");
 }
 
+// F-284 slice B. The annotation store plumbing. The store is the only
+// carrier of mark history and `notes` is the derived view the ink reads,
+// rebuilt from the store only on a put, an undo or a redo.
+
+/** Both modules a store commit depends on are present. */
+function buildsReady() {
+  return Boolean(coreModule && marksModule && coreModule.createAnnotationState);
+}
+
+/** The store of the open folder exists, so a commit can carry history. */
+function historyReady() {
+  return Boolean(buildsReady() && annState);
+}
+
+/**
+ * F-284 review pass 1, D5. Neither module has settled yet, so the build is
+ * not known to be absent: a press says nothing, because the named
+ * unavailable sentence would be false about a build the page has not asked
+ * for. Both modules settle at the first folder open, which awaits them.
+ */
+function buildPending() {
+  return !(librarySettled && marksSettled);
+}
+
+/** The image whose note key is `key`, through the page's own index. */
+function imageForKey(key) {
+  if (!key) return null;
+  for (const image of allImages()) {
+    if (noteKey(image) === key) return image;
+  }
+  return null;
+}
+
+/** The tracking UID of the note whose id is `id`, or "" when there is none. */
+function trackingOfNoteId(id) {
+  for (const [, list] of notes) {
+    for (const note of list) {
+      if (note.id === id) return note.tracking || "";
+    }
+  }
+  return "";
+}
+
+/**
+ * One note from one record group, through the extended rebuild path. The
+ * rebuilt note takes a fresh id from `nextNote` and its revision from the
+ * page-wide counter, so a reply addressed to an earlier note's id or
+ * revision can never match it. Returns null for a group the rebuild
+ * refuses, leaving the record in the store and reporting the named
+ * sentence.
+ */
+function noteFromGroup(group, key) {
+  const read = marksModule.recordGroupToMark(group);
+  if (!("mark" in read)) {
+    status.textContent = "A mark in the history could not be rebuilt, so it is not drawn.";
+    return null;
+  }
+  const mark = read.mark;
+  const note = {
+    type: mark.type,
+    points: mark.points.map((point) => ({ x: point.x, y: point.y })),
+    color: mark.color || INKS[0],
+    tracking: mark.tracking || newUid(),
+    id: nextNote,
+    revision: ++revisionCounter
+  };
+  nextNote += 1;
+  if (typeof mark.text === "string") note.text = mark.text;
+  if (Number.isFinite(mark.size)) note.size = mark.size;
+  if (typeof mark.splineType === "string" && mark.splineType) note.splineType = mark.splineType;
+  if (Array.isArray(mark.anchors)) note.anchors = mark.anchors.map((point) => ({ x: point.x, y: point.y }));
+  if (typeof mark.report === "string" && mark.report) note.report = mark.report;
+  if (mark.type === "etdrs") {
+    // The rebuilt rings read against the placement's, drawn from the
+    // record's stored ETDRS row spacing, never the displayed image's
+    // facts, because an undo can run while an image of another spacing is
+    // displayed. A refusal leaves the record in the store and reports the
+    // named sentence.
+    // The rebuild passes the same side flag placement does, computed from
+    // the record's own image, so two call sites of one rule agree. The
+    // flag does not move the grid, packages/core/src/marks.ts, it only
+    // names the side the readout cites.
+    const laterality = etdrsImageLaterality(imageForKey(key));
+    const built = typeof coreModule.etdrsMarks === "function"
+      ? coreModule.etdrsMarks("etdrs-" + String(++etdrsCounter), { x: mark.points[0].x, y: mark.points[0].y }, mark.rowSpacing, laterality === "L")
+      : null;
+    if (!built || !built.ok) {
+      status.textContent = "The ETDRS grid needs a centre on the image.";
+      return null;
+    }
+    // F-284 review pass 1, D1. The rebuilt note keeps the record's row
+    // spacing, so the next commit on this image is accepted again and the
+    // history continues past the rebuild.
+    note.rowSpacing = mark.rowSpacing;
+    note.marks = built.marks.map((one) => one.points.map((item) => ({ x: item.x, y: item.y })));
+    note.laterality = laterality;
+  }
+  return note;
+}
+
+/**
+ * Rebuild the notes view from the store. Only the notes whose per-mark
+ * group differs structurally from the same tracking UID's group in the
+ * record list the view was last derived from are rebuilt and re-measured,
+ * and a rebuilt note takes a fresh id from `nextNote` with its revision
+ * from the page-wide counter. A note carried over keeps its runtime
+ * fields and is not re-measured. Selection is remapped through the
+ * tracking UID. The baseline moves to the store's current record list,
+ * which every put, batch put, removal, refresh, undo, redo and folder
+ * reset replaces.
+ */
+function rebuildNotes() {
+  if (!historyReady()) return null;
+  const baseline = new Map((notesBaseline || []).map((record) => [record.id, record]));
+  const selectedTracking = trackingOfNoteId(selected);
+  const rebuilt = [];
+  const nextNotes = new Map();
+  for (const record of annState.records) {
+    const before = baseline.get(record.id);
+    const diff = marksModule.changedGroups(before ? before.tree : null, record.tree);
+    const changed = new Set(diff.changed);
+    const kept = new Set(diff.kept);
+    const beforeByTracking = new Map();
+    for (const note of notes.get(record.id) || []) beforeByTracking.set(note.tracking || "", note);
+    const list = [];
+    for (const group of record.tree.children) {
+      const tracking = marksModule.groupTrackingUid(group);
+      let note = tracking && !changed.has(tracking) && kept.has(tracking) ? beforeByTracking.get(tracking) || null : null;
+      if (!note) {
+        note = noteFromGroup(group, record.id);
+        if (!note) continue;
+        rebuilt.push({ note, key: record.id });
+      }
+      list.push(note);
+    }
+    if (list.length) nextNotes.set(record.id, list);
+  }
+  notes.clear();
+  for (const [key, list] of nextNotes) notes.set(key, list);
+  // A rebuilt note's fresh id takes the selection with it, remapped
+  // through its tracking UID.
+  if (selected != null && !findNote(selected) && selectedTracking) {
+    for (const [, list] of notes) {
+      const found = list.find((note) => note.tracking === selectedTracking);
+      if (found) {
+        selected = found.id;
+        break;
+      }
+    }
+  }
+  notesBaseline = annState.records;
+  const imageByKey = new Map(allImages().map((image) => [noteKey(image), image]));
+  for (const { note, key } of rebuilt) {
+    const image = imageByKey.get(key);
+    if (image) remeasure(note, key, image);
+  }
+  renderInkAll();
+  paintMarks();
+  syncHistoryButtons();
+  return rebuilt.length;
+}
+
+/**
+ * Commit the image whose note key is `key`: one put of the image's whole
+ * record, or a removal when its last mark went, then the notes view
+ * rebuilt from the store. A refused change pushes nothing. When `tracking`
+ * names the note this commit is about, the rebuilt live note is returned,
+ * so a caller that holds the pre-put note can follow its fresh id.
+ */
+function commitMarks(key, tracking) {
+  if (!historyReady()) return null;
+  const image = imageForKey(key);
+  if (!image) return null;
+  const list = notes.get(key) || [];
+  const frameOfReference = (image.info || {}).frameOfReferenceUid || key;
+  let next = null;
+  if (!list.length) {
+    if (annState.records.some((record) => record.id === key)) {
+      next = coreModule.removeAnnotation(annState, key);
+    }
+  } else {
+    const marks = list.map((note) => ({
+      type: note.type,
+      points: note.points,
+      text: note.text,
+      tracking: note.tracking,
+      color: note.color,
+      size: note.size,
+      splineType: note.splineType,
+      anchors: note.anchors,
+      report: note.report,
+      rowSpacing: note.rowSpacing
+    }));
+    const tree = marksModule.marksToRecord(marks, markImage(image));
+    if (!tree) return null;
+    next = coreModule.putAnnotation(annState, key, frameOfReference, tree);
+  }
+  if (!next) return null;
+  annState = next;
+  rebuildNotes();
+  if (!tracking) return null;
+  for (const note of notes.get(key) || []) {
+    if (note.tracking === tracking) return note;
+  }
+  return null;
+}
+
+/** The studies whose records an undo or a redo actually changed, marked so the next Save rewrites only those. The stacks share unchanged records by identity, so identity decides, and a record the change removed counts through its study. */
+function markHistoryChanged(previous) {
+  if (!historyReady()) return;
+  const prior = previous ? new Map(previous.records.map((record) => [record.id, record])) : null;
+  const touched = [];
+  for (const record of annState.records) {
+    const before = prior ? prior.get(record.id) : undefined;
+    if (prior) prior.delete(record.id);
+    if (before === record) continue;
+    touched.push(record.id);
+  }
+  if (prior) {
+    for (const id of prior.keys()) touched.push(id);
+  }
+  for (const id of touched) {
+    const image = imageForKey(id);
+    const study = image ? (image.info || {}).studyUid : "";
+    if (study) changedStudies.add(study);
+  }
+}
+
+/** A modal, a draft, a note input or an in-flight move, grip or drag is open. */
+function historyLocked() {
+  return Boolean(!modal.hidden || draft || !noteInput.hidden || move || grip || drag || sculpt);
+}
+
+function applyHistory(next) {
+  if (!next) return false;
+  const previous = annState;
+  annState = next;
+  markHistoryChanged(previous);
+  rebuildNotes();
+  return true;
+}
+
+/** Undo one history entry, the named unavailable sentence when the build is absent. */
+function undoAnnotations() {
+  if (!buildsReady()) {
+    if (!buildPending()) status.textContent = UNDO_LIBRARY_MISSING;
+    return;
+  }
+  if (!annState || remoteOwns(activeViewport())) return;
+  applyHistory(coreModule.undoAnnotation(annState));
+}
+
+/** Redo one undone entry, the named unavailable sentence when the build is absent. */
+function redoAnnotations() {
+  if (!buildsReady()) {
+    if (!buildPending()) status.textContent = REDO_LIBRARY_MISSING;
+    return;
+  }
+  if (!annState || remoteOwns(activeViewport())) return;
+  applyHistory(coreModule.redoAnnotation(annState));
+}
+
+/**
+ * The buttons sit disabled while their stack is empty, lead ruling 4. When
+ * the build is absent a click is still possible, so the control can report
+ * its named unavailable sentence and change nothing.
+ */
+function syncHistoryButtons() {
+  const undoButton = document.getElementById("undo-button");
+  const redoButton = document.getElementById("redo-button");
+  if (!undoButton || !redoButton) return;
+  if (!annState) {
+    // F-284 review pass 1, D5. Before the modules settle the stack is empty
+    // and the build is not known to be absent, so both buttons sit
+    // disabled. Once both have settled without a build, a click stays
+    // possible, so the control can report its named unavailable sentence,
+    // AC8.
+    const absent = !buildPending() && !buildsReady();
+    undoButton.disabled = !absent;
+    redoButton.disabled = !absent;
+    return;
+  }
+  undoButton.disabled = annState.undo.length === 0;
+  redoButton.disabled = annState.redo.length === 0;
+}
+
 function addNote(note, key, image) {
   if (!key) return null;
   const vp = activeViewport();
@@ -11587,15 +12874,20 @@ function addNote(note, key, image) {
   list.push(note);
   notes.set(key, list);
   const source = image || displayedImage(vp);
-  if (source && noteKey(source) === key) remeasure(note, key, source);
+  // The put rebuilds the view and re-measures the rebuilt mark through
+  // `remeasure`. Without the library build the commit is skipped and the
+  // mark draws and measures through today's path, so the commit is not in
+  // history.
+  const live = commitMarks(key, note.tracking) || note;
+  if (!historyReady() && source && noteKey(source) === key) remeasure(note, key, source);
   if (key !== noteKey(displayedImage(vp))) {
     renderInkAll();
-    return note;
+    return live;
   }
-  selected = note.id;
+  selected = live.id;
   renderInkAll();
   paintMarks();
-  return note;
+  return live;
 }
 
 // A measured mark asks the local process once per placement or edit. Each
@@ -11616,7 +12908,10 @@ function cancelVideoMeasurement(note) {
 
 function remeasure(note, key, image) {
   if (!measured(note) || !image) return;
-  note.revision = (note.revision || 0) + 1;
+  // Every revision on the page comes from the one page-wide counter that
+  // never resets, so a rebuilt note can never match a reply addressed to
+  // an earlier shape.
+  note.revision = ++revisionCounter;
   note.pending = true;
   note.result = null;
   note.error = "";
@@ -12042,6 +13337,25 @@ function bindShape(vp, node, note) {
       splineGesture(vp, event);
       return;
     }
+    // The eraser and the sculptor route through the mark's own hit band
+    // here, before the select-and-move the press would otherwise start.
+    // The band covers six screen pixels around the drawn geometry, so the
+    // eraser's presses within 10 pixels and the sculptor's presses inside
+    // the cursor circle reach the erase and the push through this route
+    // when they land on the band, and through the off-mark route in
+    // onPointerDown when they do not.
+    if (tool === "eraser") {
+      event.stopPropagation();
+      event.preventDefault();
+      eraseNear(vp, event);
+      return;
+    }
+    if (tool === "sculpt") {
+      event.stopPropagation();
+      event.preventDefault();
+      sculptBegin(vp, event);
+      return;
+    }
     if (event.ctrlKey) return;
     event.stopPropagation();
     event.preventDefault();
@@ -12118,6 +13432,11 @@ function beginGrip(vp, event, note, index) {
   if (vp.signalDisplayed && !remoteOwns(vp)) { status.textContent = "Not available on a waveform."; return; }
   if (!remoteLocalAction(vp)) return;
   if (event.button !== 0 || vp.tileMode || vp.cell !== activeCell) return;
+  // The lead ruling after review pass 8, D1: a held sculpt owns the
+  // pointer, so a press on a selection handle refuses here, before the
+  // stopPropagation below hands it past onPointerDown's own refusal, and
+  // one sculpt gesture stays one history entry.
+  if (sculpt) return;
   // A chord press on a spline's control point belongs to the control
   // point gesture, P1-AC13, N10, not to the grip drag. The selection grip
   // sits exactly on a control point, which is a ring vertex inside the
@@ -12250,6 +13569,8 @@ function deleteSelected() {
   for (const note of list) if (note.id === selected) cancelVideoMeasurement(note);
   notes.set(key, list.filter((note) => note.id !== selected));
   selected = null;
+  // One history entry, the record removed when the image's last mark went.
+  commitMarks(key);
   renderInkAll();
   paintMarks();
 }
@@ -12352,7 +13673,10 @@ function chooseColor(color) {
   const note = findNote(selected);
   if (note) note.color = color;
   syncSwatches();
-  if (note) renderInkAll();
+  if (note) {
+    commitMarks(noteKey(displayedImage(activeViewport())), note.tracking);
+    renderInkAll();
+  }
 }
 
 function chooseSize(size) {
@@ -12362,6 +13686,7 @@ function chooseSize(size) {
   const note = findNote(selected);
   if (note && note.type === "text") {
     note.size = size;
+    commitMarks(noteKey(displayedImage(activeViewport())), note.tracking);
     renderInkAll();
   }
   syncSizes();
@@ -12429,6 +13754,7 @@ function commitNote() {
     if (edited && edited.type === "arrow") {
       edited.text = text;
       markStudyChanged(key);
+      commitMarks(key, edited.tracking);
       renderInkAll();
       paintMarks();
       return;
@@ -12443,6 +13769,7 @@ function commitNote() {
       markStudyChanged(key);
       note.color = note.color || currentColor;
       note.size = note.size || currentSize;
+      commitMarks(key, note.tracking);
     }
     renderInkAll();
     paintMarks();
@@ -12463,6 +13790,8 @@ function cancelNote() {
 function toggleKey() {
   if (activeViewport()?.signalDisplayed && !remoteOwns(activeViewport())) { status.textContent = "Not available on a waveform."; return; }
   if (!remoteLocalAction(activeViewport())) return;
+  // A key image marks an acquired frame, which an MPR cell does not show.
+  if (mprCell(activeViewport())) { status.textContent = "Key images are not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   const image = displayedImage(activeViewport());
   if (!image) return;
   const key = noteKey(image);
@@ -12494,13 +13823,20 @@ function newUid() {
 }
 
 function loadMarksModule() {
-  if (!marksModule) {
-    marksModule = import("/mark-documents.mjs").then(
-      (module) => (module && typeof module.buildDocuments === "function" ? module : null),
-      () => null
+  if (!marksModuleLoad) {
+    marksModuleLoad = import("/mark-documents.mjs").then(
+      (module) => {
+        marksSettled = true;
+        if (module && typeof module.buildDocuments === "function") marksModule = module;
+        return marksModule;
+      },
+      () => {
+        marksSettled = true;
+        return null;
+      }
     );
   }
-  return marksModule;
+  return marksModuleLoad;
 }
 
 function allImages() {
@@ -12558,11 +13894,14 @@ async function saveMarks() {
     status.textContent = "There are no marks or key images to save.";
     return;
   }
-  const generation = currentGeneration;
   const module = await loadMarksModule();
-  if (generation !== currentGeneration) return;
-  // Take one synchronous snapshot after loading, so edits made while the
-  // import was pending are included and another folder is never changed.
+  // Take one synchronous snapshot. The folder open awaits the same marks
+  // module before any image displays, so by the time a mark exists the
+  // import has settled and this snapshot is synchronous with the click:
+  // no edit can land between the press and the write, and the generation
+  // guard the pending-saves observation watched had no window left. The
+  // lead ruling after review pass 2 retired that observation for this
+  // reason and the guard with it.
   const entries = [];
   const saving = [];
   for (const image of allImages()) {
@@ -12574,7 +13913,7 @@ async function saveMarks() {
       marks: list.map((note) => ({ type: note.type, points: note.points, text: note.text, tracking: note.tracking, result: note.result })),
       key: keyImages.has(key)
     });
-    saving.push({ list, study: (image.info || {}).studyUid });
+    saving.push({ list, study: (image.info || {}).studyUid, key, image });
   }
   // One image of each study in the folder, for a study whose every mark was
   // deleted since an earlier report, which is saved as a report of no marks.
@@ -12644,15 +13983,37 @@ async function saveMarks() {
     else sessionKeyStudies.add(written.study);
     changedStudies.delete(written.study);
   }
-  // Graphic Data is FL, so the page keeps the value it wrote and a second
-  // save writes the same numbers.
-  for (const { list, study } of saving) {
+  // F-284 slice B. The saved mark's record gains the saved document's SOP
+  // Instance UID through a refresh that touches no history entry, and the
+  // view's saved notes take the saved report. The save no longer writes
+  // `fround` points into the notes: `fround` is idempotent, so the
+  // records' full doubles keep saving the same numbers and the view and
+  // the store agree on the drawn points.
+  const refreshed = [];
+  for (const { list, study, key, image } of saving) {
     const report = built.documents.find((written) => written.kind === "sr" && written.study === study);
     if (!report) continue;
+    const marks = [];
     for (const note of list) {
-      if (!module.SAVED_KINDS.includes(note.type)) continue;
-      note.points = module.froundPoints(note).points;
-      note.report = report.reference.sopInstance;
+      // Review pass 1, D2. The refresh rebuilds the record from every kind
+      // the store holds, so a kind the save does not write survives the
+      // next rebuild. Only the saved kinds take the saved report, because
+      // nothing was written for the others.
+      if (module.SAVED_KINDS.includes(note.type)) note.report = report.reference.sopInstance;
+      marks.push(note);
+    }
+    if (!marks.length) continue;
+    const tree = module.marksToRecord(marks, markImage(image));
+    if (!tree) continue;
+    refreshed.push({ id: key, frameOfReference: (image.info || {}).frameOfReferenceUid || key, tree });
+  }
+  if (refreshed.length && historyReady()) {
+    const next = coreModule.refreshAnnotations(annState, refreshed);
+    if (next) {
+      annState = next;
+      // The refresh moves the view's baseline record list with them, so a
+      // put after a save does not re-measure the saved marks.
+      notesBaseline = annState.records;
     }
   }
   if (built.cleared) remarks.push(plural(built.cleared, "study has", "studies have") + " no marks left, so its file holds no marks and replaces the earlier one.");
@@ -12706,14 +14067,19 @@ async function readDocuments(files, generation, before) {
   const byKey = new Map(images.map((image) => [noteKey(image), image]));
   // A later report replaces its predecessor's loaded marks before the
   // tracking-identifier deduplication. Unrelated drawings have no report.
+  // Every image this filter changed, emptied or partly emptied, is the
+  // batch put's touched set, so no replaced group stays in the store for
+  // the next rebuild to resurrect, and no empty record is ever put.
   const replaced = new Set(sessionReplaced);
   for (const document of documents) {
     if (document.kind === "sr") for (const uid of document.predecessors) replaced.add(uid);
   }
+  const filtered = [];
   for (const [key, list] of notes) {
     const kept = list.filter((note) => !note.report || !replaced.has(note.report));
     for (const note of list) if (!kept.includes(note)) cancelVideoMeasurement(note);
     if (list.some((note) => note.id === selected && !kept.includes(note))) selected = null;
+    if (kept.length !== list.length) filtered.push(key);
     notes.set(key, kept);
   }
   const shown = new Set();
@@ -12747,7 +14113,36 @@ async function readDocuments(files, generation, before) {
     }
     list.push(note);
     notes.set(key, list);
-    if (image) remeasure(note, key, image);
+    if (!historyReady() && image) remeasure(note, key, image);
+  }
+  // F-284 slice B. The whole load is one history entry: every touched
+  // image's record put, and the removals of the images the replacement
+  // filter emptied, committed together through the batch put. The rebuild
+  // re-measures the placed marks through the existing `remeasure`.
+  if (historyReady()) {
+    const touched = new Set(filtered);
+    for (const { key } of placed.marks) touched.add(key);
+    const puts = [];
+    const removedIds = [];
+    for (const key of touched) {
+      const image = byKey.get(key);
+      if (!image) continue;
+      const list = notes.get(key) || [];
+      if (!list.length) {
+        if (annState.records.some((record) => record.id === key)) removedIds.push(key);
+        continue;
+      }
+      const tree = module.marksToRecord(list, markImage(image));
+      if (!tree) continue;
+      puts.push({ id: key, frameOfReference: (image.info || {}).frameOfReferenceUid || key, tree });
+    }
+    if (puts.length || removedIds.length) {
+      const next = coreModule.putAnnotations(annState, puts, removedIds);
+      if (next) {
+        annState = next;
+        rebuildNotes();
+      }
+    }
   }
   for (const key of placed.keys) keyImages.add(key);
   for (const { study, reference, empty } of placed.predecessors) {
@@ -12830,8 +14225,39 @@ function onKey(event) {
   }
   if (!modal.hidden || draft || !noteInput.hidden) return;
   if (typingTarget(event)) return;
+  // F-284 slice B. The undo and redo chord, per the page's platform rule
+  // for the modifier, Ctrl on Windows and Linux and Cmd on macOS. The
+  // branch sits after the modal and typingTarget guards and before the
+  // modifier guard, and does nothing while an in-flight handle move, grip
+  // or drag is open.
+  const historyChord = MAC_PLATFORM ? event.metaKey : event.ctrlKey;
+  if (historyChord && !event.altKey && (event.key === "z" || event.key === "Z")) {
+    event.preventDefault();
+    const vp = activeViewport();
+    if (remoteOwns(vp)) {
+      remoteState(event.shiftKey
+        ? "Redo is unavailable on the remote frame."
+        : "Undo is unavailable on the remote frame.");
+      return;
+    }
+    if (move || grip || drag || sculpt) return;
+    if (event.shiftKey) redoAnnotations();
+    else undoAnnotations();
+    return;
+  }
   if (event.metaKey || event.ctrlKey || event.altKey) return;
   const vp = activeViewport();
+  // F-284 review pass 5, D1, the lead ruling: a held sculpt holds the
+  // view and the image for every input, not only the wheel. One guard
+  // refuses every key below, the slice step, Space, zoom, fit, reset,
+  // rotation, flips, the layout and panel keys among them, until the
+  // drag ends, so the extent captured at the press stays the image's
+  // extent for the whole drag and a slice step never reshapes a mark on
+  // an image no longer shown.
+  if (sculpt) {
+    event.preventDefault();
+    return;
+  }
   if (event.key === "ArrowRight" || event.key === "ArrowDown") {
     event.preventDefault();
     if (remoteOwns(vp)) remoteStepFrame(vp, 1);
@@ -12845,6 +14271,14 @@ function onKey(event) {
     togglePlay();
   } else if (event.key === "Delete" || event.key === "Backspace") {
     if (selected != null) {
+      // N2, the lead ruling after slice D review pass 7: an MPR cell draws
+      // no marks, the pointer down refuses every mark tool there by name,
+      // so the delete refuses there too and the selected mark the stack
+      // image keeps is not deleted from a cell that does not draw it.
+      if (mprCell(vp)) {
+        status.textContent = "The selected mark is not deleted in an MPR mode, because the volume worker draws the cell's plane.";
+        return;
+      }
       event.preventDefault();
       deleteSelected();
     }
@@ -12904,7 +14338,12 @@ function typingTarget(event) {
   if (node.tagName === "TEXTAREA" || node.tagName === "SELECT") return true;
   if (node.tagName !== "INPUT") return false;
   const type = String(node.type || "text").toLowerCase();
-  return type === "text" || type === "search";
+  // D1, the lead ruling after slice D review pass 6: the oblique angle
+  // inputs are type="number", so without number here every key typed into
+  // one fell through to the shortcuts: the digits chose window rows, an
+  // arrow stepped the still index, "-" zoomed and Backspace deleted a
+  // selected mark while the reader edited the angle.
+  return type === "text" || type === "search" || type === "number";
 }
 
 function togglePlay() {
@@ -13861,6 +15300,8 @@ function histogramTarget() {
   const vp = activeViewport();
   if (!vp) return null;
   if (vp.remoteDisplayed) return { remote: true };
+  // An MPR cell shows no acquired frame, so there is no histogram to walk.
+  if (vp.mprMode) return { mpr: true };
   const image = currentImage(vp);
   if (!image) return null;
   // S48 whole-sprint review, D1. A local waveform commits no grey, so the
@@ -14047,6 +15488,17 @@ function histogramRefuseRemote() {
   histogramNote(HISTOGRAM_REMOTE);
 }
 
+// The MPR clear-and-refuse, the remote route's own shape. An MPR cell
+// commits no grey, so the drawn gate never opens for it and a bare return
+// would leave the previous image's bars standing beside the plane.
+function histogramRefuseMpr() {
+  histogram.generation += 1;
+  clearTimeout(histogram.timer);
+  histogram.timer = 0;
+  histogramClear();
+  histogramNote(HISTOGRAM_MPR);
+}
+
 // The waveform clear-and-refuse, the local route's own step beside the
 // remote one. It is not a bare return: a waveform commits no grey, so the
 // drawn gate never opens for it and a bare return would leave the previous
@@ -14086,6 +15538,10 @@ function scheduleHistogram() {
   const target = histogramTarget();
   if (target && target.remote) {
     histogramRefuseRemote();
+    return;
+  }
+  if (target && target.mpr) {
+    histogramRefuseMpr();
     return;
   }
   if (target && target.waveform) {
@@ -14294,16 +15750,15 @@ async function pumpChecks() {
       if (!openFiles.has(file)) break;
       const generation = currentGeneration;
       const entry = await fetchChecks(file);
-      // A null entry from an attempt the page has left must not end the
-      // loop, or the new open's due waits with no timer to restart it. A
-      // null entry for this generation still ends the attempt.
-      if (!entry) {
-        if (generation !== currentGeneration) continue;
-        break;
-      }
       // A reply for an open the page has left is dropped, and the loop reads
       // `due` again, because the new open's request may have come due while
-      // this one was out and found the loop busy.
+      // this one was out and found the loop busy. The continue also carries
+      // the pump's reliance on a null entry arriving only with a left
+      // generation: fetchChecks returns null only on an AbortError, raised
+      // only by ensureFile and postFile when openFiles or openIds were
+      // replaced, and both replacements bump currentGeneration, so a null
+      // entry never reaches the report store with the generation still
+      // current.
       if (generation !== currentGeneration) continue;
       // A report is a function of the file's bytes alone, so one that arrives
       // after its file stopped being shown is kept for when it is shown again.
@@ -14469,6 +15924,15 @@ function knownFunction(text) {
 }
 
 function dragWindow(vp) {
+  // An MPR cell's drag starts from the window the worker actually drew,
+  // D9: the facts reply's applied window, or the reader's own commit,
+  // never the acquired frame's shown window.
+  if (mprCell(vp)) {
+    if (vp.draftWindow) return { center: vp.draftWindow.center, width: vp.draftWindow.width, fn: vp.draftWindow.fn };
+    if (vp.mprWindow) return { center: vp.mprWindow.center, width: vp.mprWindow.width, fn: vp.mprWindow.fn };
+    if (vp.overrideWindow) return { center: vp.overrideWindow.center, width: vp.overrideWindow.width, fn: vp.overrideWindow.fn };
+    return null;
+  }
   if (vp.draftWindow) return { center: vp.draftWindow.center, width: vp.draftWindow.width, fn: vp.draftWindow.fn };
   if (vp.shownWindow) return { center: vp.shownWindow.center, width: vp.shownWindow.width, fn: vp.shownWindow.fn };
   if (vp.overrideWindow) return { center: vp.overrideWindow.center, width: vp.overrideWindow.width, fn: vp.overrideWindow.fn };
@@ -14521,6 +15985,11 @@ function ensureViewport(cell) {
       empty: node.querySelector(".cell-empty"),
       fault: node.querySelector(".fault"),
       remoteWrap: node.querySelector(".remote-wrap"),
+      mprWrap: node.querySelector(".mpr-wrap"),
+      mprBar: node.querySelector(".mpr-bar"),
+      mprSelect: node.querySelector(".mpr-select"),
+      mprAngleX: node.querySelector(".mpr-angle-x"),
+      mprAngleY: node.querySelector(".mpr-angle-y"),
       corners: {
         tl: node.querySelector(".overlay.tl"),
         tr: node.querySelector(".overlay.tr"),
@@ -14549,6 +16018,26 @@ function ensureViewport(cell) {
       vp.dom.interpSelect.value = String(vp.interpolation);
       if (mode === 0 || mode === 1) chooseInterpolation(vp, mode);
     });
+    // F-203. The per-cell orientation controls. A mode change goes through
+    // the one entry point, and an oblique cell's two angles resend the
+    // plane with the angles the inputs name.
+    vp.dom.mprSelect.addEventListener("change", () => volumeSetMode(vp, vp.dom.mprSelect.value));
+    const readAngle = (input, field) => {
+      input.addEventListener("change", () => {
+        vp[field] = Number(input.value) || 0;
+        if (!mprCell(vp)) return;
+        vp.mprPlaneDirty = true;
+        volumeSchedule();
+      });
+      // N1, the lead ruling after slice D review pass 7: Enter commits the
+      // angle and leaves the field, so the arrows step slices again after
+      // the commit instead of stepping the committed angle.
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") input.blur();
+      });
+    };
+    readAngle(vp.dom.mprAngleX, "mprHorizontal");
+    readAngle(vp.dom.mprAngleY, "mprVertical");
     node.addEventListener("dragover", (event) => onCellDragOver(vp, event));
     node.addEventListener("dragleave", (event) => {
       if (!node.contains(event.relatedTarget)) node.classList.remove("drop-target");
@@ -14690,9 +16179,11 @@ function closeLayoutPicker() {
 
 // A press in another cell makes it active. Play stops, a draft and a W/L
 // drag are cancelled, and every control is read again from that viewport.
+// A held sculpt owns the pointer, the lead ruling after review pass 6,
+// D1: a second pointer pressing another cell mid-drag changes nothing.
 function activateUnder(event) {
   if (event.target === noteInput) return;
-  if (drag || move || grip) return;
+  if (drag || move || grip || sculpt) return;
   const vp = viewportAt(event.clientX, event.clientY);
   if (vp && vp.cell !== activeCell) setActive(vp.cell);
 }
@@ -14833,7 +16324,7 @@ function setSliceInter(on) {
   if (!vp) return;
   if (remoteOwns(vp)) { remoteState("Slice intersection is not available on the remote frame."); return; }
   if (vp.signalDisplayed) { status.textContent = "Not available on a waveform."; return; }
-  if (mprCell(vp)) { status.textContent = "Slice intersection is not available in an MPR mode, because the volume worker draws its plane."; return; }
+  if (mprCell(vp)) { status.textContent = "Slice intersection is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   vp.sliceInter = Boolean(on);
   if (vp.sliceInter) {
     scheduleLink();
@@ -14869,7 +16360,7 @@ function setOverlayGrid(on) {
   if (!vp) return;
   if (remoteOwns(vp)) { remoteState("The overlay grid is not available on the remote frame."); return; }
   if (vp.signalDisplayed) { status.textContent = "Not available on a waveform."; return; }
-  if (mprCell(vp)) { status.textContent = "The overlay grid is not available in an MPR mode, because the volume worker draws its plane."; return; }
+  if (mprCell(vp)) { status.textContent = "The overlay grid is not available in an MPR mode, because the volume worker draws the cell's plane."; return; }
   vp.overlayGrid = Boolean(on);
   if (vp.overlayGrid) {
     scheduleLink();
@@ -15028,6 +16519,15 @@ function linkRequest(record) {
     "source " + source.cell + " " + source.purpose + " " + frameUid(source.image) + " " + planeToken(source.image));
   for (const vp of shownViewports()) {
     if (remoteOwns(vp)) continue;
+    // D7: an MPR cell is neither a link source nor a link target, the
+    // plan's rule that F-209's link refuses when either cell is in MPR
+    // mode. A reference line from its stale acquired image, or a linked
+    // scroll moving its plane, would treat the plane as a frame.
+    if (mprCell(vp)) {
+      dropped.push({ cell: vp.cell, reason: "mpr" });
+      clearLine(vp);
+      continue;
+    }
     // The outlined cell is a target only for its own toggles: a cut or grid
     // entry draws there, and its ref pair is the self pair the process
     // skips. Without a toggle the request is today's.
@@ -15105,9 +16605,7 @@ function countLinkSources(sources) {
 
 // An F-203 MPR cell draws its plane in the volume worker, which received
 // the cell's canvas on its first entry to an MPR mode, so no local link
-// geometry is computed from it and the toggles refuse it. The mode is not
-// on this branch, so the predicate reads the state that mode will set and
-// is false today.
+// geometry is computed from it and the toggles refuse it.
 function mprCell(vp) {
   return Boolean(vp && vp.mprMode);
 }
@@ -15620,6 +17118,1038 @@ function copyZoom(source) {
     }
   }
 }
+
+// The history buttons sit disabled until a folder opens: before the two
+// modules settle the stack is empty and the build is not known to be
+// absent, so a press says nothing false, and once the store exists a
+// disabled button means its own stack is empty.
+syncHistoryButtons();
+
+// ---------------------------------------------------------------------------
+// F-203 slice D, the volume route's page half. The per-cell orientation
+// controls, the MPR preset, the lazy volume worker, the batched plane
+// requests and the generation discipline. The wire contract is the volume
+// worker's own header: the plane modes 0 acquired, 1 axial, 2 sagittal, 3
+// coronal, 4 oblique and the window function codes 0 LINEAR, 1
+// LINEAR_EXACT, 2 SIGMOID. No pixel ever crosses the boundary in either
+// direction: the worker draws into the cell's dedicated canvas and the
+// page learns of the draw through the facts reply and the ring's presented
+// event.
+
+// The cell's MPR mode token to the worker's plane mode wire code. Stack
+// mode is no volume mode: the cell returns to the page's stack route and
+// the wire answer is null.
+function volumeModeWire(mode) {
+  switch (mode) {
+    case "acquired": return 0;
+    case "axial": return 1;
+    case "sagittal": return 2;
+    case "coronal": return 3;
+    case "oblique": return 4;
+    default: return null;
+  }
+}
+
+// The page's window function token to the wire code, defaulting LINEAR.
+function volumeWindowFnWire(fn) {
+  if (fn === "LINEAR_EXACT") return 1;
+  if (fn === "SIGMOID") return 2;
+  return 0;
+}
+
+// The plane's display aspect from the facts' millimetre steps: the ratio
+// the cell's canvas box keeps, square when the steps are missing or not
+// both positive. SQUARE_ASPECT is the page's own square fallback.
+function volumeAspect(facts) {
+  if (!facts || !Number.isFinite(facts.columnMm) || !Number.isFinite(facts.rowMm)
+    || facts.columnMm <= 0 || facts.rowMm <= 0) return SQUARE_ASPECT;
+  return { x: facts.columnMm / facts.rowMm, y: 1 };
+}
+
+// The staged slice plan: one entry per drawable image at its dense
+// position over the staged images, N1's ruling: an image the volume route
+// cannot stage, a video entry, is left out before the positions are
+// numbered, so the positions are exactly 0..staged-1 and construct never
+// sees a gap. `instance` is the image's index in the sorted list and
+// `stack` its staged position, the two the same only when nothing is
+// left out.
+function volumeStagePlan(record) {
+  const images = record && record.images || [];
+  const plan = [];
+  images.forEach((image, index) => {
+    if (image && image.video) return;
+    plan.push({ instance: index, stack: plan.length });
+  });
+  return plan;
+}
+
+// One image's dense staged position, the ranking the page staged with,
+// N1. An image the volume route cannot stage has no position of its own:
+// the nearest staged image at or before it stands in, or the first staged
+// one, so the acquired plane always opens on a slice the volume holds.
+function volumeStagedPosition(series, instance) {
+  const plan = volumeStagePlan(series);
+  if (!plan.length) return null;
+  const exact = plan.find((item) => item.instance === instance);
+  if (exact) return exact.stack;
+  let before = null;
+  for (const item of plan) {
+    if (item.instance < instance) before = item;
+    else break;
+  }
+  return before ? before.stack : plan[0].stack;
+}
+
+// A named plane's still axis extent, D8's ruling: a named plane's still
+// index runs over that plane's own axis, sagittal over the volume's
+// columns, coronal over its rows, axial and acquired over its slices, and
+// the page learns each axis's extent from the construct reply, never by
+// computing it. Oblique carries no still axis, so it wraps nothing.
+function volumeAxisExtent(mode, extents) {
+  if (!Array.isArray(extents) || extents.length !== 3) return null;
+  if (mode === "sagittal") return extents[0];
+  if (mode === "coronal") return extents[1];
+  if (mode === "axial" || mode === "acquired") return extents[2];
+  return null;
+}
+
+// The wire code's window function token, D9's reply the page adopts as the
+// cell's shown window: 0 LINEAR, 1 LINEAR_EXACT, 2 SIGMOID.
+function volumeWindowFnName(code) {
+  if (code === 1) return "LINEAR_EXACT";
+  if (code === 2) return "SIGMOID";
+  return "LINEAR";
+}
+
+// The pointer's client position on one pixel of the plane's grid, read
+// through the canvas box the page laid out and the facts reply's grid
+// extent, clamped into the plane. No facts or no box, no pixel.
+function volumeProbePixel(facts, rect, clientX, clientY) {
+  if (!facts || !rect || !facts.width || !facts.height || !rect.width || !rect.height) return null;
+  const column = Math.floor((clientX - rect.left) / rect.width * facts.width);
+  const row = Math.floor((clientY - rect.top) / rect.height * facts.height);
+  return {
+    column: Math.min(facts.width - 1, Math.max(0, column)),
+    row: Math.min(facts.height - 1, Math.max(0, row)),
+  };
+}
+
+// The named refusal of an MPR entry, or null when the cell may enter. A
+// series a DICOMweb frame owns stages no local bytes, and an empty cell
+// holds no series to construct a volume from.
+function volumeEntryRefusal(vp) {
+  if (vp && vp.remoteDisplayed) return "MPR is not available for a DICOMweb series yet.";
+  if (!vp || !vp.seriesKey) return "Open a series in the cell before entering an MPR mode.";
+  return null;
+}
+
+// The window message's own fields from the viewport's invert and the
+// window the reader set. The centre and width travel as the numbers the
+// wire contract names.
+function volumeWindowMessage(vp, win) {
+  return {
+    centre: Number(win && win.center),
+    width: Number(win && win.width),
+    invert: vp && vp.invert ? 1 : 0,
+    function: volumeWindowFnWire(win && win.fn),
+  };
+}
+
+// The plane message's own fields from the cell's mode and still position.
+// All three numbers travel on every message; the modes that do not use an
+// angle read zero. No MPR mode, no plane message.
+function volumePlaneFields(vp) {
+  const mode = volumeModeWire(vp && vp.mprMode);
+  if (mode === null) return null;
+  return {
+    mode,
+    index: Number(vp.mprIndex) || 0,
+    horizontal: Number(vp.mprHorizontal) || 0,
+    vertical: Number(vp.mprVertical) || 0,
+  };
+}
+
+// The volume worker cohort. Null until the first cell enters an MPR mode:
+// no volume-module byte is fetched at page open, because the worker loads
+// the wasm module on its first bind and the page spawns the worker on the
+// first MPR entry. A trap poisons the worker, the page terminates it and
+// the next prepare respawns it, re-stages and bumps every generation.
+let volumeWorker = null;
+let volumeSpawn = 0;
+let volumeNextId = 1;
+let volumeRaf = 0;
+// The page's numeric series keys, one staged set per key, per spawn.
+const volumeSeriesIds = new Map();
+// The staged record, S1 and D1: a key is "staging" while its bytes are in
+// flight, so three preset cells over one series post the bytes once, and
+// "resident" once a construct took them. The worker drops a series' staged
+// bytes on its construct and the residency on the last release, so the
+// record is only a plan: a construct that answers not-staged re-stages.
+const volumeStagedKeys = new Map();
+// The cells waiting for one key's staging to finish, with the generations
+// they captured, S1's shared staging.
+const volumeStageWaiters = new Map();
+// The correlation id to the reply's own continuation.
+const volumePending = new Map();
+
+// The staged set's numeric key, an arbitrary correlation in the way the
+// decode route's id is, never a DICOM UID and never a native SeriesId.
+function volumeSeriesId(key) {
+  let id = volumeSeriesIds.get(key);
+  if (id === undefined) {
+    id = volumeSeriesIds.size + 1;
+    if (id > 0xFFFFFFFF) return 0;
+    volumeSeriesIds.set(key, id);
+  }
+  return id;
+}
+
+// One message to the worker, with its reply's continuation. A post that
+// fails before the worker can answer poisons the cohort the way a trap
+// does, because the transferred canvas or body it carried cannot be asked
+// for again.
+function volumeSend(message, transfer, onReply) {
+  const worker = volumeWorker;
+  if (!worker) return false;
+  if (onReply) volumePending.set(message.id, onReply);
+  try {
+    worker.postMessage(message, transfer || []);
+    return true;
+  } catch {
+    volumePending.delete(message.id);
+    volumeTrap();
+    return false;
+  }
+}
+
+function volumeReply(message, source) {
+  if (!message || typeof message !== "object") return;
+  // N3, defence in depth: a reply or a trap from a worker this page has
+  // already terminated carries the old spawn, so it is dropped and a late
+  // trap cannot kill the respawn.
+  if (source && source.__ocelliSpawn !== volumeSpawn) return;
+  if (message.kind === "trap") { volumeTrap(); return; }
+  if (message.kind === "events") { volumeEvents(message.events); return; }
+  const resume = Number.isSafeInteger(message.id) ? volumePending.get(message.id) : null;
+  if (resume) {
+    volumePending.delete(message.id);
+    resume(message);
+  }
+}
+
+// The drained ring's events. The presented event tells the page the worker
+// drew into the cell's canvas: the readout under the pointer is re-asked,
+// one batched request per frame, so it names the plane the cell now shows.
+function volumeEvents(events) {
+  if (!Array.isArray(events)) return;
+  for (const event of events) {
+    if (!event || event.kind !== "presented" || !Number.isInteger(event.viewport)) continue;
+    const vp = viewports[event.viewport];
+    if (!vp || !mprCell(vp) || event.residency !== vp.mprResidency) continue;
+    if (valueState.cell === vp.cell && valueState.column >= 0) {
+      volumeRequestProbe(vp, valueState.column, valueState.row);
+    }
+  }
+}
+
+// The one batched request per animation frame, the preview's own
+// discipline: every dirty cell sends at most one plane request, one window
+// message, one resize message and one probe request per frame.
+function volumeSchedule() {
+  if (volumeRaf) return;
+  volumeRaf = requestAnimationFrame(() => {
+    volumeRaf = 0;
+    volumeFlush();
+  });
+}
+
+function volumeFlush() {
+  for (const vp of shownViewports()) {
+    if (!mprCell(vp) || !vp.mprResidency) continue;
+    if (vp.mprResizeDirty) {
+      vp.mprResizeDirty = false;
+      volumeSendResize(vp);
+    }
+    if (vp.mprWindowDirty) {
+      vp.mprWindowDirty = false;
+      volumeSendWindow(vp);
+    }
+    if (vp.mprPlaneDirty) {
+      vp.mprPlaneDirty = false;
+      volumeSendPlane(vp);
+    }
+    if (vp.mprProbeDirty) {
+      vp.mprProbeDirty = false;
+      volumeSendProbe(vp);
+    }
+  }
+  // S3: the ring's one drain per animation frame rides the same callback
+  // that flushed the batched requests, the `status` message the contract
+  // reserves for it. No message drains as a side effect and no timer runs.
+  if (volumeWorker) volumeSend({ kind: "status", id: volumeNextId++ }, null, null);
+}
+
+// The orientation mode's one entry point, the per-cell select and the MPR
+// preset both land here. Stack returns the cell to the acquired-frame
+// stack view, where the per-frame tools work again; a pending plane reply
+// at the moment of the switch is discarded by generation.
+function volumeSetMode(vp, mode) {
+  if (!vp || !vp.dom) return;
+  if (mode === "stack" || mode == null) { volumeLeaveCell(vp); return; }
+  if (mprCell(vp)) {
+    if (vp.mprMode === mode) return;
+    vp.mprMode = mode;
+    // D2: the mode change marks the plane dirty and clears the previous
+    // plane's facts, so the batched flush sends the new plane and no old
+    // facts stand beside the new label.
+    vp.mprPlaneDirty = true;
+    vp.mprFacts = null;
+    // S1, review pass 2: a plane change inside an MPR mode starts the new
+    // plane unturned, the way entering one does. A turn picked for one
+    // plane's shape has no meaning on another plane's, and the stack's own
+    // rotation stays saved in mprStackRotation for the return. The layout
+    // re-runs now, before the new facts reply, so the wrap's turn and the
+    // fitted box follow the reset at once.
+    vp.rotation = 0;
+    volumeLayout(vp);
+    // The entry still index, D8's ruling: a named plane starts at the
+    // centre of its own axis, the acquired plane at the slice holding the
+    // image the cell left the stack with.
+    if (mode === "acquired") {
+      vp.viewIndex = Number.isInteger(vp.mprStackIndex) ? vp.mprStackIndex : vp.viewIndex;
+      const staged = volumeStagedPosition(seriesOf(vp), vp.viewIndex);
+      if (staged !== null) vp.mprIndex = staged;
+      vp.mprPendingStart = false;
+    } else {
+      const extent = volumeAxisExtent(mode, vp.mprExtents);
+      if (extent) {
+        vp.mprIndex = Math.floor(extent / 2);
+        vp.viewIndex = vp.mprIndex;
+        vp.mprPendingStart = false;
+      } else {
+        vp.mprPendingStart = true;
+      }
+    }
+    syncStage(vp);
+    // D3: the mode change repaints the letters, the corners and the scale
+    // from the cell's state, so the previous plane's letters never stand
+    // beside the new mode's label.
+    paintEdges(vp);
+    paintOverlays(vp);
+    // D8's ruling: any MPR action after a trap respawns the worker, a
+    // plane change included. A mode change on a cell the trap left with no
+    // residency prepares it through the entry chain, and a cell whose own
+    // stage chain is already in flight, or whose canvas this spawn still
+    // holds, waits for that chain instead of restarting it.
+    if (!vp.mprResidency && (vp.mprSpawn !== volumeSpawn || !vp.mprTransferred)) {
+      volumePrepareCell(vp);
+    }
+    scheduleLink();
+    scheduleHistogram();
+    volumeSchedule();
+    return;
+  }
+  volumeEnterCell(vp, mode);
+}
+
+function volumeEnterCell(vp, mode) {
+  const refusal = volumeEntryRefusal(vp);
+  if (refusal) {
+    status.textContent = refusal;
+    return;
+  }
+  if (vp.tileMode) setTileMode(vp, false, true);
+  // F-283 AC15: the two link toggles do not follow the cell into an MPR
+  // mode, because the volume worker draws the cell's plane. The held
+  // toggles clear here with their lines and the notice, and the status
+  // names the clearing the way the tile-mode lens removal names its own.
+  if (vp.sliceInter || vp.overlayGrid) {
+    const both = vp.sliceInter && vp.overlayGrid;
+    const held = both ? "slice intersection and the overlay grid"
+      : vp.sliceInter ? "slice intersection" : "overlay grid";
+    vp.sliceInter = false;
+    vp.overlayGrid = false;
+    clearCutLines(vp);
+    clearGridLines(vp);
+    showLinkNote(vp, "");
+    syncToolButtons();
+    status.textContent = `The ${held} ${both ? "are" : "is"} not available in an MPR mode, because the volume worker draws the cell's plane.`;
+  }
+  vp.mprMode = mode;
+  vp.mprStackIndex = vp.viewIndex;
+  // S1, review pass 1: the plane starts unturned, the way the flips stay
+  // with the stack view, and the stack's own rotation comes back on the
+  // return, so no stack turn reaches the plane unchosen.
+  vp.mprStackRotation = vp.rotation;
+  vp.rotation = 0;
+  vp.mprPendingStart = true;
+  // D9's ruling: the worker's applied window rules the plane at entry, so
+  // the stack view's reader override does not follow the cell into an MPR
+  // mode, and the next facts reply's window becomes the shown one.
+  vp.overrideWindow = null;
+  vp.draftWindow = null;
+  vp.activePreset = null;
+  hideFault(vp);
+  syncStage(vp);
+  // D3: the stack view's letters, corners and scale leave with the stack
+  // view, so the cell paints the MPR state at entry, before the first
+  // facts reply answers.
+  paintEdges(vp);
+  paintOverlays(vp);
+  // The cell entered an MPR mode, so the reference-line link redraws from
+  // the state the mode set, and the histogram refuses by name, D6: the
+  // previous frame's bars must not stand beside the plane.
+  scheduleLink();
+  scheduleHistogram();
+  volumePrepareCell(vp);
+}
+
+// Stack return. The release rides the cell's current generation, so the
+// worker accepts it, and the bump after it discards every pending reply.
+// The dedicated canvas element is kept hidden for the cell's next entry,
+// because a transferred element cannot get a 2D context again.
+function volumeLeaveCell(vp) {
+  if (!mprCell(vp)) return;
+  const named = vp.mprMode !== "acquired";
+  if (vp.mprResidency) {
+    volumeSend({
+      kind: "release", id: volumeNextId++, generation: vp.mprGeneration,
+      series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
+    }, null, null);
+  }
+  vp.mprMode = null;
+  vp.mprGeneration += 1;
+  vp.mprResidency = 0;
+  vp.mprFacts = null;
+  vp.mprWindow = null;
+  vp.mprEntryWindow = null;
+  vp.mprExtents = null;
+  // The plane's window state dies with the mode: the stack view shows the
+  // stack's own window, D9.
+  vp.overrideWindow = null;
+  vp.draftWindow = null;
+  vp.activePreset = null;
+  vp.mprPendingStart = false;
+  vp.mprPlaneDirty = false;
+  vp.mprWindowDirty = false;
+  vp.mprResizeDirty = false;
+  vp.mprProbeDirty = false;
+  // A named plane's still index lived in viewIndex, D8: the stack image
+  // the cell left with comes back, so the stack view and the series'
+  // remembered position are the reader's own.
+  if (named && Number.isInteger(vp.mprStackIndex) && vp.mprStackIndex >= 0) {
+    vp.viewIndex = vp.mprStackIndex;
+    const series = seriesOf(vp);
+    if (series) positions.set(series.key, vp.viewIndex);
+  }
+  // S1, review pass 1: the stack view's own rotation comes back with it.
+  if (Number.isInteger(vp.mprStackRotation)) vp.rotation = vp.mprStackRotation;
+  vp.mprStackRotation = null;
+  if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
+  syncStage(vp);
+  // D3: the stack view's letters, corners and scale come back with it.
+  paintEdges(vp);
+  paintOverlays(vp);
+  scheduleLink();
+  scheduleHistogram();
+  volumeSchedule();
+  if (currentImage(vp)) showIndex(vp, vp.viewIndex);
+}
+
+// The cell's stage chain: bind or replace the canvas, stage the series'
+// bytes, construct, then let the batched flush send the first plane. A
+// series replace rides the same chain, because the entry refuses only on
+// the record's own refusal and the staged set is keyed per series.
+function volumePrepareCell(vp) {
+  const refusal = volumeEntryRefusal(vp);
+  if (refusal) { volumeSentence(refusal); return; }
+  if (!volumeEnsure()) return;
+  // D8's ruling: the trap's fault text clears once a prepare starts, so a
+  // cell whose plane is drawn again never keeps the dead cell's sentence
+  // over the live plane.
+  hideFault(vp);
+  // A series replace releases this cell's hold on the old residency under
+  // the generation it was constructed with, before the new stage bumps
+  // it. The old volume stays resident for the other cells still holding
+  // it and drops when the last hold releases.
+  if (vp.mprResidency && vp.mprSeriesKey) {
+    volumeSend({
+      kind: "release", id: volumeNextId++, generation: vp.mprGeneration,
+      series: volumeSeriesId(vp.mprSeriesKey), viewport: vp.cell,
+    }, null, null);
+  }
+  const canvas = volumeCellCanvas(vp);
+  if (!canvas) return;
+  const generation = ++vp.mprGeneration;
+  vp.mprResidency = 0;
+  vp.mprFacts = null;
+  vp.mprSeriesKey = "";
+  // D9: the plane box follows the cell, not the hidden stack image's
+  // frame, whose fitted box freezes the moment the stack stage hides.
+  const frameBox = vp.dom.cell.getBoundingClientRect();
+  // D3: the bind and the resize exports take CSS width, CSS height and the
+  // device scale separately, and derive the device extent themselves, so
+  // the page sends the CSS box and the ratio, never the box multiplied by
+  // the ratio again.
+  const dpr = window.devicePixelRatio || 1;
+  const width = Math.max(1, Math.round(frameBox.width));
+  const height = Math.max(1, Math.round(frameBox.height));
+  vp.mprSentWidth = width;
+  vp.mprSentHeight = height;
+  vp.mprSentDpr = dpr;
+  if (vp.mprTransferred) {
+    // The replacement marker: the page's new generation for the cell and
+    // nothing else changes.
+    volumeSend({
+      kind: "stage", id: volumeNextId++, viewport: vp.cell, generation,
+    }, null, (reply) => volumeStageContinues(vp, generation, reply));
+    return;
+  }
+  let offscreen = null;
+  try {
+    offscreen = canvas.transferControlToOffscreen();
+  } catch {
+    volumeSentence("The cell's plane canvas could not be prepared, so its MPR mode shows nothing.");
+    return;
+  }
+  vp.mprTransferred = true;
+  // The test-only arming point of D8, the decode pair's shape: the armed
+  // page's one-shot volume flag states its decision on the bind, the
+  // flag's first use sends true, and after it is consumed every later
+  // bind of the respawned spawn sends false, which is what lets the
+  // recovery run the same served module without trapping. The unarmed
+  // page omits the field, so the served message is byte-identical.
+  const trapArm = remoteTestTrapArm("ocelli-test-trap-volume");
+  const bind = {
+    kind: "stage", id: volumeNextId++, viewport: vp.cell, generation,
+    canvas: offscreen, width, height, dpr,
+  };
+  if (trapArm !== undefined) bind.testTrap = trapArm;
+  volumeSend(bind, [offscreen], (reply) => volumeStageContinues(vp, generation, reply));
+}
+
+function volumeStageContinues(vp, generation, reply) {
+  if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+  if (!reply || reply.ok !== true) { volumeRefuseSentence(reply); return; }
+  volumeStageSeries(vp, generation);
+}
+
+// The series' bytes, each at its dense staged position, N1, and each once
+// per residency, S1: a key that is staging holds its waiters, and a key
+// whose construct took the bytes is resident until a not-staged answer
+// says the worker dropped them, D1.
+function volumeStageSeries(vp, generation) {
+  const series = seriesOf(vp);
+  const key = vp.seriesKey;
+  if (!series || !series.images.length || !key) {
+    volumeSentence("The series holds no drawable slice, so there is no volume to construct.");
+    return;
+  }
+  const state = volumeStagedKeys.get(key);
+  if (state === "staging") {
+    volumeStageWaiters.get(key).push({ vp, generation });
+    return;
+  }
+  if (state === "resident") { volumeConstructCell(vp, generation); return; }
+  const plan = volumeStagePlan(series);
+  if (!plan.length) {
+    volumeSentence("The series holds no drawable slice, so there is no volume to construct.");
+    return;
+  }
+  const seriesId = volumeSeriesId(key);
+  if (!seriesId) {
+    volumeSentence("The page's series keys are past the volume route's count, so the volume is not constructed.");
+    return;
+  }
+  volumeStagedKeys.set(key, "staging");
+  volumeStageWaiters.set(key, []);
+  let remaining = plan.length;
+  let stopped = false;
+  const abandon = () => {
+    // The staging died or its cell left: the record resets, so a later
+    // entry stages the series again, and the waiters' own next use
+    // re-prepares them.
+    if (volumeStagedKeys.get(key) === "staging") volumeStagedKeys.delete(key);
+    volumeStageWaiters.delete(key);
+  };
+  const fail = () => {
+    if (stopped) return;
+    stopped = true;
+    abandon();
+    volumeSentence("The series' slices could not be staged, so the volume is not constructed.");
+  };
+  for (const entry of plan) {
+    const image = series.images[entry.instance];
+    if (!image || !image.file) { fail(); return; }
+    image.file.arrayBuffer().then((body) => {
+      // A cell the page has left stages nothing: its generation moved on
+      // and its own entry chain is dead.
+      if (stopped) return;
+      if (generation !== vp.mprGeneration || !mprCell(vp)) {
+        abandon();
+        return;
+      }
+      volumeSend({
+        kind: "bytes", id: volumeNextId++, generation,
+        series: seriesId, viewport: vp.cell,
+        index: entry.stack, responseKind: 0, buffer: body,
+      }, [body], (reply) => {
+        if (stopped || generation !== vp.mprGeneration) return;
+        if (!reply || reply.ok !== true) { fail(); return; }
+        remaining -= 1;
+        if (remaining === 0) {
+          volumeStagedKeys.set(key, "resident");
+          const waiting = volumeStageWaiters.get(key) || [];
+          volumeStageWaiters.delete(key);
+          volumeConstructCell(vp, generation);
+          for (const waiter of waiting) volumeConstructCell(waiter.vp, waiter.generation);
+        }
+      });
+    }, fail);
+  }
+}
+
+// The entry still index, the ruling on D8: a named plane starts at the
+// centre of its own axis, floor(extent / 2), and the acquired plane at
+// the slice holding the cell's current image, found through the staged
+// stack positions. The extents are the construct reply's, never a page
+// computation.
+function volumeStartIndex(vp) {
+  vp.mprPendingStart = false;
+  if (vp.mprMode === "acquired") {
+    const staged = volumeStagedPosition(seriesOf(vp), vp.mprStackIndex);
+    if (staged === null) return;
+    vp.mprIndex = staged;
+    vp.viewIndex = vp.mprStackIndex;
+    const series = seriesOf(vp);
+    if (series) positions.set(series.key, vp.viewIndex);
+    return;
+  }
+  const extent = volumeAxisExtent(vp.mprMode, vp.mprExtents);
+  if (!extent) return;
+  vp.mprIndex = Math.floor(extent / 2);
+  vp.viewIndex = vp.mprIndex;
+}
+
+function volumeConstructCell(vp, generation) {
+  volumeSend({
+    kind: "construct", id: volumeNextId++, generation,
+    series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
+  }, null, (reply) => {
+    if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+    if (!reply || reply.ok !== true || !Number.isSafeInteger(reply.residencyId) || reply.residencyId <= 0) {
+      // D1: the worker drops a series' staged bytes on its construct and
+      // the residency on its last release, and the page cannot know when,
+      // so a construct that answers not-staged re-stages. The re-staged
+      // set builds and constructs once, so the answer cannot loop.
+      if (reply && reply.name === "not-staged") {
+        const key = vp.seriesKey;
+        if (volumeStagedKeys.get(key) === "resident") volumeStagedKeys.delete(key);
+        volumeStageSeries(vp, generation);
+        return;
+      }
+      volumeRefuseSentence(reply);
+      return;
+    }
+    vp.mprResidency = reply.residencyId;
+    vp.mprExtents = Array.isArray(reply.extents) && reply.extents.length === 3
+      ? reply.extents
+      : null;
+    vp.mprSeriesKey = vp.seriesKey;
+    vp.mprEntryWindow = null;
+    if (vp.mprPendingStart) volumeStartIndex(vp);
+    vp.mprPlaneDirty = true;
+    volumeSchedule();
+  });
+}
+
+// The cell's dedicated canvas element, created on the cell's first entry
+// to an MPR mode and kept hidden while the cell is in stack mode. A
+// transferred element cannot transfer again, so each worker spawn gives
+// every MPR cell a fresh element.
+function volumeCellCanvas(vp) {
+  const wrap = vp.dom.mprWrap;
+  if (!wrap) return null;
+  if (vp.mprCanvas && vp.mprSpawn === volumeSpawn) return vp.mprCanvas;
+  wrap.replaceChildren();
+  const canvas = document.createElement("canvas");
+  canvas.className = "mpr-plane";
+  wrap.append(canvas);
+  wrap.hidden = false;
+  vp.mprCanvas = canvas;
+  vp.mprSpawn = volumeSpawn;
+  vp.mprTransferred = false;
+  volumeLayout(vp);
+  return canvas;
+}
+
+// The plane canvas box, sized from the facts reply's aspect the way the
+// stack route sizes its own canvas, and the resize message when the
+// device extent the worker holds no longer matches. No facts yet, the box
+// fills the frame, which is the extent the bind carries.
+function volumeLayout(vp) {
+  const canvas = vp.mprCanvas;
+  if (!canvas) return;
+  // D9: the plane box follows the cell's own box. The stack image's frame
+  // is hidden while the cell is in an MPR mode and nothing re-lays it, so
+  // a layout change or a window resize would leave the plane at its old
+  // size beside a cell of another shape.
+  const frameBox = vp.dom.cell.getBoundingClientRect();
+  if (!frameBox.width || !frameBox.height) return;
+  const facts = vp.mprFacts;
+  let boxWidth = frameBox.width;
+  let boxHeight = frameBox.height;
+  if (facts && facts.width && facts.height) {
+    const aspect = volumeAspect(facts);
+    const gridWidth = facts.width * aspect.x;
+    const gridHeight = facts.height * aspect.y;
+    // D1, review pass 2: the fit goes through the turned extents, the way
+    // the stack route's fitScale fits its own turned picture, so a quarter
+    // turn of a non-square plane stays whole in its cell. At 0 degrees
+    // rotatedExtents answers the sizes unchanged, so the unturned box is
+    // the box this fit gave before.
+    const extents = rotatedExtents(gridWidth, gridHeight, vp.rotation);
+    const fit = Math.min(frameBox.width / extents.width, frameBox.height / extents.height);
+    boxWidth = Math.max(1, Math.floor(gridWidth * fit));
+    boxHeight = Math.max(1, Math.floor(gridHeight * fit));
+  }
+  const left = Math.floor((frameBox.width - boxWidth) / 2);
+  const top = Math.floor((frameBox.height - boxHeight) / 2);
+  if (canvas.style.width !== boxWidth + "px") {
+    canvas.style.width = boxWidth + "px";
+    canvas.style.height = boxHeight + "px";
+    canvas.style.left = left + "px";
+    canvas.style.top = top + "px";
+    leavePointerFor(vp);
+  }
+  // AC14. The planar rotate acts on the cell's drawn plane through the
+  // wrap's stage transform: the worker's canvas is turned in display, the
+  // same rotate the stack route writes on its stage, and no re-reslice and
+  // no pixel arithmetic in the page.
+  const wrap = vp.dom.mprWrap;
+  if (wrap) {
+    const turn = vp.rotation % 360 !== 0 ? "rotate(" + vp.rotation + "deg)" : "none";
+    if (wrap.style.transform !== turn) {
+      wrap.style.transform = turn;
+      // D1, review pass 1: a turn moves the drawn plane under a standing
+      // readout, so the readout goes, the way the stack layout's stamp
+      // clears it when the rotation changes.
+      leavePointerFor(vp);
+    }
+    if (wrap.style.transformOrigin !== "center center") wrap.style.transformOrigin = "center center";
+  }
+  const dpr = window.devicePixelRatio || 1;
+  // D3: the sent extent is the CSS box and the ratio separately, and the
+  // comparison keeps those units, never the device extent twice squared.
+  const width = Math.max(1, Math.round(boxWidth));
+  const height = Math.max(1, Math.round(boxHeight));
+  if (!facts || (width === vp.mprSentWidth && height === vp.mprSentHeight && dpr === vp.mprSentDpr)) return;
+  vp.mprSentWidth = width;
+  vp.mprSentHeight = height;
+  vp.mprSentDpr = dpr;
+  vp.mprResizeDirty = true;
+  volumeSchedule();
+}
+
+function volumeSendPlane(vp) {
+  const fields = volumePlaneFields(vp);
+  if (!fields) return;
+  const generation = vp.mprGeneration;
+  volumeSend({
+    kind: "plane", id: volumeNextId++, generation,
+    series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
+    mode: fields.mode, index: fields.index,
+    horizontal: fields.horizontal, vertical: fields.vertical,
+  }, null, (reply) => volumePlaneReply(vp, generation, reply));
+}
+
+// A reply from a generation the page has left, or whose residency no
+// longer names the cell's resident volume, is discarded before use. An
+// accepted reply's facts are the plane's grid, and the canvas box is
+// re-laid from them. D9: the reply's applied window becomes the cell's
+// shown window, so the corner text, the highlighted window-list row and
+// the start of a W/L drag all read the window actually drawn, and the
+// residency's first applied window is the list's auto row's restore.
+function volumePlaneReply(vp, generation, reply) {
+  if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+  if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
+    volumeRefuseSentence(reply);
+    return;
+  }
+  vp.mprFacts = {
+    width: reply.width, height: reply.height,
+    columnMm: reply.columnMm, rowMm: reply.rowMm,
+    absent: reply.absent, letters: reply.letters,
+  };
+  vp.mprWindow = {
+    center: reply.windowCentre,
+    width: reply.windowWidth,
+    fn: volumeWindowFnName(reply.windowFunction),
+  };
+  if (!vp.mprEntryWindow) vp.mprEntryWindow = { ...vp.mprWindow };
+  volumeLayout(vp);
+  // D3: each accepted facts reply repaints the letters, the corners and
+  // the scale from the plane's own facts, the reply's applied window
+  // included, D4.
+  paintEdges(vp);
+  paintOverlays(vp);
+}
+
+// The window sender. A window the reader set on the cell, or one a linked
+// copy delivered, goes out without a re-reslice; the draft during a drag
+// rides the batched flush through scheduleLive. The commit itself lives in
+// chooseWindow, the window fields' one entry point.
+function volumeSendWindow(vp) {
+  if (!vp.mprResidency) return;
+  const win = vp.draftWindow || vp.overrideWindow;
+  if (!win) return;
+  volumeSend({
+    kind: "window", id: volumeNextId++, generation: vp.mprGeneration,
+    series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
+    ...volumeWindowMessage(vp, win),
+  }, null, null);
+  // The commit and the drag preview repaint the corners from the state
+  // the reader set, D4: the window reply carries no numbers, so the shown
+  // window is the commit's own until the next facts reply confirms it.
+  paintOverlays(vp);
+}
+
+// The MPR cell's own window choice commits in chooseWindow, the window
+// fields' one entry point, and lands here through volumeSendWindow.
+function volumeSendResize(vp) {
+  const generation = vp.mprGeneration;
+  volumeSend({
+    kind: "resize", id: volumeNextId++, generation, viewport: vp.cell,
+    width: vp.mprSentWidth, height: vp.mprSentHeight, dpr: vp.mprSentDpr,
+  }, null, (reply) => {
+    // A resize whose generation the page has left answers nothing; the
+    // new state's own resize message is already on the wire.
+    if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+    if (!reply || reply.ok !== true) volumeRefuseSentence(reply);
+  });
+}
+
+// The probe sender. One value request per batched move, the valueState
+// discipline the stack route keeps: a reply is shown only for the cell and
+// the grid position it was asked for.
+function volumeRequestProbe(vp, column, row) {
+  if (!vp.mprResidency) return;
+  vp.mprProbeColumn = column;
+  vp.mprProbeRow = row;
+  vp.mprProbeDirty = true;
+  volumeSchedule();
+}
+
+function volumeSendProbe(vp) {
+  const generation = vp.mprGeneration;
+  const column = vp.mprProbeColumn;
+  const row = vp.mprProbeRow;
+  volumeSend({
+    kind: "probe", id: volumeNextId++, generation,
+    series: volumeSeriesId(vp.seriesKey),
+    viewport: vp.cell, column, row,
+  }, null, (reply) => volumeProbeReply(vp, generation, column, row, reply));
+}
+
+function volumeProbeReply(vp, generation, column, row, reply) {
+  if (generation !== vp.mprGeneration || !mprCell(vp) || !reply) return;
+  if (reply.ok !== true) {
+    // A refused probe names the refusal in its own reply and lands no ring
+    // event. The readout shows the refusal's name and keeps the position.
+    if (valueState.cell === vp.cell && valueState.column === column && valueState.row === row) {
+      valueState.shown = reply.refusal && reply.refusal.name ? reply.refusal.name : "";
+      valueState.shownColumn = column;
+      valueState.shownRow = row;
+      paintValue();
+    }
+    return;
+  }
+  if (reply.residencyId !== vp.mprResidency) return;
+  if (valueState.cell !== vp.cell || valueState.column !== column || valueState.row !== row) return;
+  valueState.shown = volumeProbeWords(reply);
+  valueState.shownColumn = column;
+  valueState.shownRow = row;
+  paintValue();
+}
+
+// The probe's one value and patient point, printed as the worker reported
+// them. The page does no arithmetic on the value and rounds the patient
+// point's display only.
+function volumeProbeWords(reply) {
+  if (!Number.isFinite(reply.value)) return "";
+  const patient = [reply.patientX, reply.patientY, reply.patientZ].every(Number.isFinite)
+    ? "  (" + [reply.patientX, reply.patientY, reply.patientZ]
+      .map((word) => Number(word).toFixed(2)).join(", ") + ")"
+    : "";
+  return String(reply.value) + patient;
+}
+
+// The pointer's position on the plane's grid, through the mapping the
+// test owns, shaped like the stack route's own point so the cross and the
+// readout block read it unchanged. D1, review pass 1: the wrap's rotate is
+// a display turn, so the pointer is taken back through the same rotate
+// step clientToImage uses, then mapped through the canvas's unturned box,
+// whose offset pair inside the wrap no transform moves.
+function volumePoint(vp, event) {
+  const canvas = vp.mprCanvas;
+  if (!canvas || !vp.mprFacts) return null;
+  const cellBox = vp.dom.cell.getBoundingClientRect();
+  if (!cellBox.width || !cellBox.height || !canvas.offsetWidth || !canvas.offsetHeight) return null;
+  const rad = -vp.rotation * Math.PI / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const x = event.clientX - (cellBox.left + cellBox.width / 2);
+  const y = event.clientY - (cellBox.top + cellBox.height / 2);
+  const unturned = {
+    left: cellBox.left + canvas.offsetLeft,
+    top: cellBox.top + canvas.offsetTop,
+    width: canvas.offsetWidth,
+    height: canvas.offsetHeight,
+  };
+  const pixel = volumeProbePixel(vp.mprFacts, unturned,
+    cellBox.left + cellBox.width / 2 + x * cos - y * sin,
+    cellBox.top + cellBox.height / 2 + x * sin + y * cos);
+  if (!pixel) return null;
+  return { x: pixel.column + 0.5, y: pixel.row + 0.5, width: vp.mprFacts.width, height: vp.mprFacts.height };
+}
+
+// The per-cell orientation bar, shown while the cell holds a local series
+// and read from the cell's own state.
+function syncVolumeBar(vp) {
+  const dom = vp && vp.dom;
+  if (!dom || !dom.mprBar) return;
+  const shown = cellShown(vp) && Boolean(vp.seriesKey) && seriesByKey.has(vp.seriesKey)
+    && !vp.remoteDisplayed && !vp.signalDisplayed && !vp.signal && !vp.signalRequest;
+  if (dom.mprBar.hidden !== !shown) dom.mprBar.hidden = !shown;
+  if (!shown) return;
+  const mode = vp.mprMode || "stack";
+  if (dom.mprSelect.value !== mode) dom.mprSelect.value = mode;
+  const oblique = vp.mprMode === "oblique";
+  // D2, review pass 5: the label carries the hidden attribute the input
+  // sits in, so an oblique cell shows the whole label and a non-oblique
+  // cell hides it. Toggling the inputs alone left the labels hidden and
+  // the angle inputs unreachable, checkVisibility false and a zero box.
+  const angleXLabel = dom.mprAngleX.closest("label");
+  const angleYLabel = dom.mprAngleY.closest("label");
+  if (angleXLabel && angleXLabel.hidden !== !oblique) angleXLabel.hidden = !oblique;
+  if (angleYLabel && angleYLabel.hidden !== !oblique) angleYLabel.hidden = !oblique;
+  if (dom.mprAngleX.hidden !== !oblique) dom.mprAngleX.hidden = !oblique;
+  if (dom.mprAngleY.hidden !== !oblique) dom.mprAngleY.hidden = !oblique;
+  if (dom.mprAngleX.value !== String(vp.mprHorizontal)) dom.mprAngleX.value = String(vp.mprHorizontal);
+  if (dom.mprAngleY.value !== String(vp.mprVertical)) dom.mprAngleY.value = String(vp.mprVertical);
+}
+
+// The spawn, or the respawn after a trap. The cohort's per-spawn state
+// dies with the worker: the series keys, the staged set record and every
+// pending reply. Every bound cell's canvas died with it too, so each MPR
+// cell's record is reset and its fresh element is prepared by the caller.
+function volumeEnsure() {
+  if (volumeWorker) return volumeWorker;
+  volumeSpawn += 1;
+  volumeSeriesIds.clear();
+  volumeStagedKeys.clear();
+  volumeStageWaiters.clear();
+  volumePending.clear();
+  try {
+    volumeWorker = new Worker("/volume-worker.js", { type: "module" });
+  } catch {
+    volumeWorker = null;
+    volumeSentence("The volume worker could not start, so the MPR modes show nothing.");
+    return null;
+  }
+  volumeWorker.__ocelliSpawn = volumeSpawn;
+  volumeWorker.onmessage = (event) => volumeReply(event && event.data, event && event.target);
+  volumeWorker.onerror = () => volumeTrap();
+  return volumeWorker;
+}
+
+// The trap's owner recovery, S4: the worker is terminated and the cohort's
+// state dies, every MPR cell, hidden or shown, learns of the trap and
+// shows its named refusal, and the respawn waits for the next user action
+// that needs the worker, the remote pair's precedent, never immediate and
+// never in a loop: a deterministic trap would otherwise respawn, re-read
+// every file, re-stage and trap again without end. The next entry, mode
+// change or scroll on a cell respawns through volumeEnsure.
+function volumeTrap() {
+  const worker = volumeWorker;
+  volumeWorker = null;
+  if (worker) { try { worker.terminate(); } catch { /* already gone */ } }
+  volumePending.clear();
+  volumeStagedKeys.clear();
+  volumeStageWaiters.clear();
+  volumeSeriesIds.clear();
+  for (const vp of viewports) {
+    if (!mprCell(vp) || !vp.dom) continue;
+    vp.mprGeneration += 1;
+    vp.mprResidency = 0;
+    vp.mprFacts = null;
+    vp.mprWindow = null;
+    vp.mprEntryWindow = null;
+    vp.mprExtents = null;
+    vp.overrideWindow = null;
+    vp.draftWindow = null;
+    vp.activePreset = null;
+    vp.mprPendingStart = false;
+    vp.mprSeriesKey = "";
+    vp.mprSpawn = -1;
+    vp.mprTransferred = false;
+    vp.mprPlaneDirty = false;
+    vp.mprWindowDirty = false;
+    vp.mprResizeDirty = false;
+    vp.mprProbeDirty = false;
+    if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
+    vp.dom.fault.hidden = false;
+    vp.dom.fault.textContent = "The volume worker hit a trap, so this cell's plane stopped. Use the cell again to restart the volume route.";
+  }
+  volumeSentence("The volume worker hit a trap, so the volume route restarts on the next use.");
+}
+
+function volumeSentence(text) {
+  status.textContent = text;
+}
+
+// A refused reply answers by name and keeps the last drawn plane. The
+// name is the volume vocabulary's own word for what refused.
+function volumeRefuseSentence(reply) {
+  const name = reply && reply.name ? reply.name : "";
+  volumeSentence(name ? "The volume route refused: " + name + "." : "The volume route refused the request.");
+}
+
+// Page exit. The cohort dies with the page, the same rule the remote pair
+// keeps, and a persisted pageshow's fresh open rebuilds every cell's
+// record through resetViewports.
+function volumeDispose() {
+  if (volumeRaf) {
+    cancelAnimationFrame(volumeRaf);
+    volumeRaf = 0;
+  }
+  const worker = volumeWorker;
+  volumeWorker = null;
+  if (worker) { try { worker.terminate(); } catch { /* already gone */ } }
+  volumePending.clear();
+  volumeStagedKeys.clear();
+  volumeSeriesIds.clear();
+}
+
+// The MPR preset: the outlined cell's series in the three by one layout,
+// the three orthogonal planes over one volume resident in the worker. The
+// outlined cell's series is loaded into every shown cell that does not
+// already hold it, then each cell takes its orthogonal mode.
+document.getElementById("mpr-preset").addEventListener("click", () => {
+  const source = activeViewport();
+  if (!source) return;
+  const refusal = volumeEntryRefusal(source);
+  if (refusal) { status.textContent = refusal; return; }
+  const key = source.seriesKey;
+  setLayout(3, 1);
+  const modes = ["axial", "sagittal", "coronal"];
+  for (let cell = 0; cell < modes.length; cell += 1) {
+    const vp = viewports[cell];
+    if (!vp || vp.remoteDisplayed) continue;
+    if (vp.seriesKey !== key) loadSeries(vp, key);
+    volumeSetMode(vp, modes[cell]);
+  }
+});
 </script>
 </body>
 </html>

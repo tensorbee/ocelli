@@ -29,7 +29,7 @@ const FACTS = {
 
 // The lifecycle functions plus the painters showRemoteFrame and
 // remoteRelease reach for, all extracted as the page's actual source.
-const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWaveform", "remoteSendWaveformResize", "remoteCanvasFault", "remoteWaveformRefusalCode", "remoteWaveformInput", "remoteWaveformPoint", "remoteClearWaveformPoints", "remoteClearWaveformInput", "remoteQueueWaveform", "remoteWaveformResult", "remoteWaveformText", "remoteWaveformScale", "remoteWaveformWheel", "remoteWaveformReadout", "remoteWaveformDown", "remoteWaveformMove", "remoteWaveformUp","pixelDelta","remoteWaveformKeys", "remoteWaveformMetadata", "remoteWaveformRelay", "remoteWaveformRefused", "remoteSendWaveformView","positionRemotePanel", "remoteOwns", "remoteLocalAction", "remotePrepareActivation", "remoteSyncViewportChrome", "remoteDeferred", "remoteNextRpcId", "remoteSyncActions",
+const LIFECYCLE = ["remoteTestTrapArm", "remoteWaveformView", "remoteLayoutWaveform", "remoteSendWaveformResize", "remoteCanvasFault", "remoteWaveformRefusalCode", "remoteImageRefusalCode", "remoteWaveformInput", "remoteWaveformPoint", "remoteClearWaveformPoints", "remoteClearWaveformInput", "remoteQueueWaveform", "remoteWaveformResult", "remoteWaveformText", "remoteWaveformScale", "remoteWaveformWheel", "remoteWaveformReadout", "remoteWaveformDown", "remoteWaveformMove", "remoteWaveformUp","pixelDelta","remoteWaveformKeys", "remoteWaveformMetadata", "remoteWaveformRelay", "remoteWaveformRefused", "remoteSendWaveformView","positionRemotePanel", "remoteOwns", "remoteLocalAction", "remotePrepareActivation", "remoteSyncViewportChrome", "remoteDeferred", "remoteNextRpcId", "remoteSyncActions",
   "remotePairEnsure", "remotePost", "remotePairWire", "remoteStillOwner", "remoteFailOwner", "remoteDisplay",
   "remoteParsePresets", "remoteCatalogue", "remoteSyncPresets", "remoteChoosePreset", "remoteNormalizeWindow", "remoteWindowCandidate", "chooseRow", "typingTarget", "oneToOneView", "togglePlay", "remoteStageReply", "remoteStageRender", "remoteRenderStageReply", "remoteSelectFrame", "remoteStepFrame", "remoteScheduleBatch", "remoteFrameCurrent", "remoteRecoverIntent", "remoteShowFrame", "remoteShowReply",
   "remoteDecodeRefusal", "remoteFactsRelay", "remoteWindowFromFacts", "requestWindowChoice", "remoteRequestWindow", "remoteIccNotice", "remoteIccKindName", "remoteInitialPresentation", "remoteReplayView", "remoteViewAction", "remoteViewReady",
@@ -250,7 +250,8 @@ function page(names: string[], globals: Record<string, unknown> = {}): Harness {
     // remoteStageRender reads (review pass 2, D1).
     showPresentationMask: true,
     viewports: [],
-    draft: null, move: null, grip: null, drag: null,
+    draft: null, move: null, grip: null, drag: null, sculpt: null, sculptEnd: () => {},
+    MAC_PLATFORM: false,
     wheelCell: null, wheelFrame: 0, wheelAcc: 0, wheelSign: 0, wheelIdle: 0, pendingDelta: 0,
     playing: false, selected: null, noteInput: fakeNode(),
     wrap: {
@@ -820,7 +821,7 @@ describe("local writer isolation while a remote frame owns the cell", () => {
   });
 
   it("clears the corner, scale and edge writers over the remote canvas", () => {
-    const { h, vp } = ownedHarness(["assignText", "assignEdge", "remoteOwns", "paintOverlays", "paintScale", "paintEdges", "remotePresentationNotice"]);
+    const { h, vp } = ownedHarness(["assignText", "assignEdge", "remoteOwns", "mprCell", "paintOverlays", "paintScale", "paintEdges", "remotePresentationNotice"]);
     h.call("paintOverlays", vp);
     const dom = domOf(vp);
     expect(dom.corners.tl.textContent).toBe("");

@@ -7,6 +7,7 @@
 use ocelli_folder_viewer::{
     AutoSource, FrameRequest, preview_first_frame, preview_frame, window_preset_from_token,
 };
+use ocelli_viewport::boundary::{VOI_FUNCTION_LINEAR, VOI_FUNCTION_LINEAR_EXACT};
 use ocelli_wasm::remote::{AUTO_WINDOW_INDEX, REFUSED_AUTO_WINDOW_SOURCE, StagedDecode};
 
 const STUDY: &str = "2.25.202001";
@@ -1286,6 +1287,122 @@ fn the_icc_kind_codes_are_one_to_fifteen_in_the_local_classification_s_order() {
     }
 }
 
+/// The stage refusal vocabulary, three copies read from their sources and
+/// pinned code by code against the canonical order restated here from
+/// `RemoteError::code` in crates/ocelli-wasm/src/remote.rs: the page's
+/// `remoteImageRefusalCode` closed list in examples/folder-viewer/src/page.html
+/// and the decode worker's `REMOTE_ERROR_CODES` set in
+/// examples/folder-viewer/src/decode-worker.js. The page names the code the
+/// decode route refused in its stage sentence, so a copy that drops or
+/// renames a code silently drops it from the sentence a user reads, and a
+/// worker set that admits a foreign string forwards it. The waveform arms
+/// are not part of this table: `Waveform(code)` forwards its own code and
+/// `waveform-none` travels with the waveform vocabulary the page and the
+/// worker keep beside this list. Slice V4, N1, on the ICC kind pin's
+/// pattern.
+#[test]
+fn the_page_refusal_codes_name_the_rust_table_and_the_worker_set() {
+    /// The canonical order restated from `RemoteError::code`'s image arms,
+    /// PS3.3 C.11 refusals and the route's own disposition codes.
+    const CANONICAL: [&str; 12] = [
+        "wrong-uid",
+        "not-part10",
+        "unsupported-syntax",
+        "too-large",
+        "decode",
+        "frame",
+        "voi-lut",
+        "modality-lut",
+        "attribute",
+        "staged",
+        "not-staged",
+        "not-image",
+    ];
+
+    let remote = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/ocelli-wasm/src/remote.rs"),
+    )
+    .unwrap_or_else(|error| unreachable!("remote.rs is readable: {error:?}"));
+    let from = remote
+        .find("pub const fn code(self) -> &'static str {")
+        .unwrap_or_else(|| unreachable!("RemoteError::code is in remote.rs"));
+    let to = remote[from..]
+        .find("impl From<FramePresentationError> for RemoteError {")
+        .map(|at| from + at)
+        .unwrap_or_else(|| unreachable!("RemoteError::code's impl closes"));
+    let native: Vec<&str> = remote[from..to]
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let rest = line.strip_prefix("Self::")?;
+            if rest.starts_with("Waveform") {
+                return None;
+            }
+            let at = rest.find("=> \"")?;
+            let code = &rest[at + 4..];
+            let end = code.find('"')?;
+            Some(&code[..end])
+        })
+        .collect();
+    assert_eq!(native.len(), 12, "twelve image arms in RemoteError::code");
+    for (index, code) in native.iter().enumerate() {
+        assert_eq!(
+            *code,
+            CANONICAL
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| unreachable!("twelve canonical codes")),
+            "RemoteError::code's arm at position {}",
+            index + 1
+        );
+    }
+
+    let worker = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/decode-worker.js"),
+    )
+    .unwrap_or_else(|error| unreachable!("decode-worker.js is readable: {error:?}"));
+    let from = worker
+        .find("const REMOTE_ERROR_CODES = new Set([")
+        .unwrap_or_else(|| unreachable!("REMOTE_ERROR_CODES is in decode-worker.js"));
+    let to = worker[from..]
+        .find("]);")
+        .map(|at| from + at)
+        .unwrap_or_else(|| unreachable!("REMOTE_ERROR_CODES closes"));
+    let worker_codes = quoted_strings(&worker[from..to]);
+    assert_eq!(worker_codes, native, "the worker set is the native table");
+
+    let page = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/page.html"),
+    )
+    .unwrap_or_else(|error| unreachable!("page.html is readable: {error:?}"));
+    let from = page
+        .find("function remoteImageRefusalCode(value) {")
+        .unwrap_or_else(|| unreachable!("remoteImageRefusalCode is in page.html"));
+    let to = page[from..]
+        .find("];")
+        .map(|at| from + at)
+        .unwrap_or_else(|| unreachable!("remoteImageRefusalCode's list closes"));
+    let page_codes = quoted_strings(&page[from..to]);
+    assert_eq!(page_codes, native, "the page's list is the native table");
+}
+
+/// Every double-quoted span in the slice, in order, so a list written one
+/// value per line or several per line reads the same way.
+fn quoted_strings(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('"') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        out.push(&rest[..end]);
+        rest = &rest[end + 1..];
+    }
+    out
+}
+
 /// The classification the codes name, driven. The kind code the decode
 /// record carries for a present and refused profile comes from
 /// `icc_kind_of`'s match over the parse error and the profile bytes, the
@@ -1485,4 +1602,569 @@ fn a_refused_profile_carries_the_kind_its_classification_arm_names() {
         .unwrap_or_default()
         .copy_from_slice(&size.to_be_bytes());
     assert_eq!(refused_kind(&profile), 15, "oversized profile");
+}
+
+// ---------------------------------------------------------------------------
+// F-202 slice V1. The drawn-byte halves of AC1, AC2, AC18 and AC20. The
+// decode route's transferred samples are committed into a host-side render
+// session and drawn through the session's real committed mono draw, the
+// pattern of the colour and mask cross-route cases above. The record halves
+// of AC1, AC2, AC17 and AC20 and the D1 refusal pins live in
+// crates/ocelli-wasm/tests/remote_independent.rs.
+// ---------------------------------------------------------------------------
+
+/// One packed command envelope: kind, the viewport id, the payload length,
+/// the payload.
+fn command(kind: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&7_u16.to_le_bytes());
+    let len = u32::try_from(payload.len()).unwrap_or_else(|_| unreachable!("tiny payload"));
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// The decode route's transferred f32 samples, drawn once through the
+/// session's stage 2: the Grey colormap, one window command carrying the
+/// record's pair and function byte, and an optional invert command, then
+/// the real committed mono draw over a device grid equal to the source
+/// extent. The returned session keeps its viewport, so a caller can read
+/// the presentation and camera the draw ran through.
+fn committed_mono_session(
+    samples: &[u8],
+    columns: u32,
+    rows: u32,
+    window: (f64, f64, u8),
+    invert: Option<bool>,
+) -> ocelli_wasm::Session {
+    use ocelli_viewport::boundary::{
+        COLORMAP_GREY, KIND_SET_COLORMAP, KIND_SET_INVERT, KIND_SET_WINDOW,
+    };
+    use ocelli_viewport::commands::StackViewport;
+    use ocelli_wasm::{FrameMeta, Session};
+
+    fn fill(session: &mut Session, bytes: &[u8]) -> u32 {
+        let len = u32::try_from(bytes.len()).unwrap_or_else(|_| unreachable!("tiny bytes"));
+        let address = session.alloc(len);
+        assert_ne!(address, 0, "the slot admits the bytes");
+        let ticket = session.bulk_ticket();
+        session
+            .bulk_mut(address)
+            .unwrap_or_else(|| unreachable!("the admitted slot"))
+            .copy_from_slice(bytes);
+        ticket
+    }
+
+    let mut session = Session::new(
+        StackViewport::try_identity(7)
+            .unwrap_or_else(|error| unreachable!("the fixture viewport: {error:?}")),
+    );
+    assert_eq!(
+        session
+            .bind_cpu(f64::from(columns), f64::from(rows), 1.0)
+            .unwrap_or_else(|error| unreachable!("the grid binds: {error:?}")),
+        [columns, rows],
+        "device extent equals source extent"
+    );
+    let colormap = command(KIND_SET_COLORMAP, &[COLORMAP_GREY]);
+    let colormap_ticket = fill(&mut session, &colormap);
+    assert_ne!(
+        session.apply_commands(
+            colormap_ticket,
+            u32::try_from(colormap.len()).unwrap_or_else(|_| unreachable!("tiny command")),
+        ),
+        0
+    );
+    // The window command, kind 7, payload 17: centre f64, width f64, the
+    // function byte.
+    let mut window_payload = Vec::new();
+    window_payload.extend_from_slice(&window.0.to_le_bytes());
+    window_payload.extend_from_slice(&window.1.to_le_bytes());
+    window_payload.push(window.2);
+    let window_command = command(KIND_SET_WINDOW, &window_payload);
+    let window_ticket = fill(&mut session, &window_command);
+    assert_ne!(
+        session.apply_commands(
+            window_ticket,
+            u32::try_from(window_command.len()).unwrap_or_else(|_| unreachable!("tiny command")),
+        ),
+        0
+    );
+    if let Some(inverted) = invert {
+        let invert_command = command(KIND_SET_INVERT, &[u8::from(inverted)]);
+        let invert_ticket = fill(&mut session, &invert_command);
+        assert_ne!(
+            session.apply_commands(
+                invert_ticket,
+                u32::try_from(invert_command.len())
+                    .unwrap_or_else(|_| unreachable!("tiny command")),
+            ),
+            0
+        );
+    }
+    let len = u32::try_from(samples.len()).unwrap_or_else(|_| unreachable!("tiny samples"));
+    let samples_ticket = fill(&mut session, samples);
+    session
+        .commit_frame(
+            samples_ticket,
+            len,
+            FrameMeta {
+                viewport: 7,
+                columns,
+                rows,
+                generation: 3,
+            },
+        )
+        .unwrap_or_else(|error| unreachable!("the mono commit: {error:?}"));
+    let drawn = session
+        .draw_committed_mono()
+        .unwrap_or_else(|error| unreachable!("the decode route's real draw: {error:?}"));
+    assert!(drawn.wrote, "the draw wrote the frame");
+    assert_eq!(drawn.extent, [columns, rows], "the full grid drew");
+    let frame = session.presented_frame();
+    assert_eq!(
+        frame.len(),
+        usize::try_from(columns * rows).unwrap_or_else(|_| unreachable!("tiny grid")) * 4,
+        "one RGBA device pixel per grid cell"
+    );
+    session
+}
+
+/// The first byte of each RGBA device pixel the session drew, one per grid
+/// cell.
+fn committed_mono_bytes(
+    samples: &[u8],
+    columns: u32,
+    rows: u32,
+    window: (f64, f64, u8),
+    invert: Option<bool>,
+) -> Vec<u8> {
+    let session = committed_mono_session(samples, columns, rows, window, invert);
+    session
+        .presented_frame()
+        .chunks_exact(4)
+        .map(|pixel| {
+            *pixel
+                .first()
+                .unwrap_or_else(|| unreachable!("an RGBA pixel"))
+        })
+        .collect()
+}
+
+/// The 4 by 1 signed monochrome body the AC1 and AC20 rows share, HLD 18.2
+/// and 18.3, PS3.3 C.11.1 and C.11.2.1.2, the same shape the record-side
+/// fixture in remote_independent.rs builds. `photometric` picks
+/// MONOCHROME2 for AC1 and MONOCHROME1 for AC20, and `function` names the
+/// VOI LUT Function element when the fixture carries one.
+fn windowed_monochrome_instance(photometric: &str, function: Option<&str>) -> Vec<u8> {
+    let stored = [-160_i16, -60, 40, 240]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    let mut dataset = vec![
+        text(8, 0x16, "UI", SOP),
+        text(8, 0x18, "UI", INSTANCE),
+        text(0x20, 0x0d, "UI", STUDY),
+        text(0x20, 0x0e, "UI", SERIES),
+        us(2, 1),
+        text(0x28, 4, "CS", photometric),
+        text(0x28, 8, "IS", "1"),
+        us(0x10, 1),
+        us(0x11, 4),
+        us(0x100, 16),
+        us(0x101, 16),
+        us(0x102, 15),
+        us(0x103, 1),
+        text(0x28, 0x1050, "DS", "40"),
+        text(0x28, 0x1051, "DS", "400"),
+        text(0x28, 0x1052, "DS", "0"),
+        text(0x28, 0x1053, "DS", "1"),
+    ];
+    if let Some(function) = function {
+        dataset.push(text(0x28, 0x1056, "CS", function));
+    }
+    dataset.push(el(0x7fe0, 0x10, "OW", stored));
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny meta"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    file.extend(dataset.concat());
+    file
+}
+
+/// The record's `window_fn` code as the boundary's function byte, the
+/// conversion the page's settle batch performs when it sends the record's
+/// window.
+fn function_byte(record: &[u8]) -> u8 {
+    match u32_at(record, 28) {
+        1 => VOI_FUNCTION_LINEAR_EXACT,
+        _ => VOI_FUNCTION_LINEAR,
+    }
+}
+
+/// AC1's drawn half. The decode route's four transferred modality samples
+/// over HLD 18.3's rows, drawn once through the session's stage 2 at the
+/// record's own window, read 0, 64, 128, 255, PS3.3 C.11.2.1.2.1. The
+/// hand derivation is in the record-side test's comment: displays 0.000,
+/// 63.910, 127.819, 255.000, and the 1024-wide ramp bins 63.9098 at
+/// floor(0.25062657 * 1024) = 256, so 256 / 1023 * 255 = 63.812 rounds to
+/// 64, and 127.8196 at floor(0.50125313 * 1024) = 513, so 513 / 1023 *
+/// 255 = 127.874 rounds to 128. A window drawn without the record's
+/// function byte, or a second window application beside the session's,
+/// lands elsewhere at these positions.
+#[test]
+fn a_stored_linear_window_draws_the_four_linear_rows() {
+    let file = windowed_monochrome_instance("MONOCHROME2", None);
+    let route = decoded_remote_of(&file, 16);
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR");
+    assert_eq!(u32_at(facts, 36), 0, "window_source file pair");
+    assert_eq!(u32_at(facts, 32), 0, "MONOCHROME2 is not inverted");
+    assert_eq!(route.parse_count(), 1);
+    let drawn = committed_mono_bytes(
+        route.samples(),
+        4,
+        1,
+        (40.0, 400.0, function_byte(facts)),
+        None,
+    );
+    assert_eq!(drawn, [0, 64, 128, 255], "the four LINEAR rows");
+}
+
+/// AC2's drawn half. The decode route's two transferred modality samples,
+/// 40 and 80 through the slope 2 rescale, drawn once through the session's
+/// stage 2 at centre 40, width 400, LINEAR, read 128 and 153, PS3.3
+/// C.11.1 and C.11.2.1.2.1. Hand-computed: ((80 - 39.5) / 399 + 0.5)
+/// times 255 = 153.383, binned at floor(0.60150376 times 1024) = 615, so
+/// 615 / 1023 times 255 = 153.299 rounds to 153, and ((40 - 39.5) / 399 +
+/// 0.5) times 255 = 127.819 draws 128. Skipping the rescale draws 115 and
+/// 128, a slope of 0.5 draws 109 and 115, and an inverted slope draws 77
+/// and 51, each distinct at the same positions, and each already rejected
+/// by the record-side sample assertion in remote_independent.rs.
+#[test]
+fn a_slope_of_two_draws_128_and_153() {
+    let stored = [20_u16, 40]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny meta"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    file.extend(
+        [
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 1),
+            us(0x11, 2),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 0),
+            text(0x28, 0x1050, "DS", "40"),
+            text(0x28, 0x1051, "DS", "400"),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "2"),
+            el(0x7fe0, 0x10, "OW", stored),
+        ]
+        .concat(),
+    );
+    let route = decoded_remote_of(&file, 8);
+    let facts = route.facts();
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR");
+    assert_eq!(route.parse_count(), 1);
+    let drawn = committed_mono_bytes(
+        route.samples(),
+        2,
+        1,
+        (40.0, 400.0, function_byte(facts)),
+        None,
+    );
+    assert_eq!(drawn, [128, 153], "the slope-2 pair");
+}
+
+/// AC18. A file window naming VOI LUT Function LINEAR_EXACT draws through
+/// the session's stage 2 with that function, PS3.3 C.11.2.1.2.1 and
+/// C.11.2.1.3.2. The inputs are HLD 18.3's four rows plus 140, and the
+/// drawn bytes are 0, 64, 128, 255, 191. LINEAR_EXACT at centre 40, width
+/// 400 spans c - w/2 = -160 to c + w/2 = 240, hand-computed: y = ((x +
+/// 160) / 400) * 255 gives 0.000, 63.750, 127.500, 255.000 and 191.250.
+/// The ramp bins 63.75 at 256, so 64, 127.5 at 512, so 512 / 1023 * 255 =
+/// 127.625 rounds to 128, and 191.25 at floor(0.75 * 1024) = 768, so 768
+/// / 1023 * 255 = 191.437 rounds to 191. The input 140 separates the two
+/// linear functions through the ramp: 18.2's LINEAR displays
+/// ((140 - 39.5) / 399 + 0.5) * 255 = 191.729 and draws 192, LINEAR_EXACT
+/// displays 191.250 and draws 191. A window sent without the function
+/// byte draws the LINEAR bytes, 192 at input 140.
+///
+/// The display values are read through the session's own presentation,
+/// the one the drawn bytes came from: the record's function byte names
+/// the session's VoiFunction through the page's settle batch, so the
+/// chain the bytes were drawn with is the chain these assertions read.
+/// LINEAR_EXACT displays exactly 127.500 at the centre, against LINEAR's
+/// 127.819, and exactly 191.250 at the input 140 row, the value the
+/// drawn byte alone cannot separate from a near-miss shape. A second
+/// application of the function decode side would leave the samples as
+/// display values and both of these and the record-side sample assertion
+/// would read them. The samples stay the decode route's transferred
+/// values, so the display value is the session's shape over the route's
+/// samples. The LINEAR number at the end is the decoy's own shape, built
+/// for the comparison: it is what a window sent without the function
+/// byte would leave the session at, not this session's state.
+#[test]
+fn a_linear_exact_window_draws_191_at_140_and_displays_127_500_at_the_centre() {
+    use ocelli_core::Stored;
+    use ocelli_pixel::{
+        LutChain, ModalityTransform, PhotometricInterpretation, PresentationLutEvidence,
+        VoiFunction, VoiTransform,
+    };
+    use ocelli_render::CpuRaster;
+    use ocelli_viewport::presentation::{Colormap, Presentation};
+
+    let stored = [-160_i16, -60, 40, 240, 140]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    let meta = [
+        el(2, 1, "OB", vec![0, 1]),
+        text(2, 2, "UI", SOP),
+        text(2, 3, "UI", INSTANCE),
+        text(2, 0x10, "UI", "1.2.840.10008.1.2.1"),
+        text(2, 0x12, "UI", "2.25.202099"),
+    ]
+    .concat();
+    let mut file = vec![0; 128];
+    file.extend(b"DICM");
+    file.extend(el(
+        2,
+        0,
+        "UL",
+        u32::try_from(meta.len())
+            .unwrap_or_else(|_| unreachable!("tiny meta"))
+            .to_le_bytes()
+            .to_vec(),
+    ));
+    file.extend(meta);
+    file.extend(
+        [
+            text(8, 0x16, "UI", SOP),
+            text(8, 0x18, "UI", INSTANCE),
+            text(0x20, 0x0d, "UI", STUDY),
+            text(0x20, 0x0e, "UI", SERIES),
+            us(2, 1),
+            text(0x28, 4, "CS", "MONOCHROME2"),
+            text(0x28, 8, "IS", "1"),
+            us(0x10, 1),
+            us(0x11, 5),
+            us(0x100, 16),
+            us(0x101, 16),
+            us(0x102, 15),
+            us(0x103, 1),
+            text(0x28, 0x1050, "DS", "40"),
+            text(0x28, 0x1051, "DS", "400"),
+            text(0x28, 0x1052, "DS", "0"),
+            text(0x28, 0x1053, "DS", "1"),
+            text(0x28, 0x1056, "CS", "LINEAR_EXACT"),
+            el(0x7fe0, 0x10, "OW", stored),
+        ]
+        .concat(),
+    );
+    let route = decoded_remote_of(&file, 20);
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 28), 1, "window_fn LINEAR_EXACT");
+    assert_eq!(u32_at(facts, 36), 0, "window_source file pair");
+    assert_eq!(route.parse_count(), 1);
+    // The session's stage 2 draw with the record's own function byte, the
+    // session kept so the display half reads the presentation it drew
+    // through.
+    let session = committed_mono_session(
+        route.samples(),
+        5,
+        1,
+        (40.0, 400.0, function_byte(facts)),
+        None,
+    );
+    let drawn: Vec<u8> = session
+        .presented_frame()
+        .chunks_exact(4)
+        .map(|pixel| {
+            *pixel
+                .first()
+                .unwrap_or_else(|| unreachable!("an RGBA pixel"))
+        })
+        .collect();
+    assert_eq!(drawn, [0, 64, 128, 255, 191], "the LINEAR_EXACT rows");
+    // The display value at the centre, through the raster's display_at
+    // route over the session's own presentation and camera. The samples
+    // are the decode route's transferred modality values, so a second
+    // application decode side is already excluded.
+    let samples: Vec<Stored> = route
+        .samples()
+        .chunks_exact(4)
+        .map(|slot| {
+            let mut bytes = [0_u8; 4];
+            bytes.copy_from_slice(slot);
+            Stored(f32::from_le_bytes(bytes))
+        })
+        .collect();
+    let raster = CpuRaster::open(5.0, 1.0, 1.0)
+        .unwrap_or_else(|error| unreachable!("the raster opens: {error:?}"));
+    // The session's own chain is read below, never a second chain built in
+    // the test. The record's function code is pinned once, above.
+    let session_presentation = session.viewport().presentation();
+    let session_view = session.viewport().view();
+    // LINEAR_EXACT at the centre displays exactly 127.500.
+    let exact = raster
+        .display_at(
+            session_view,
+            session_presentation,
+            &samples,
+            [5, 1],
+            [5, 1],
+            [2, 0],
+        )
+        .unwrap_or_else(|error| unreachable!("display_at was asserted ok: {error:?}"));
+    assert_eq!(
+        exact.map(f32::to_bits),
+        Some(127.5_f32.to_bits()),
+        "LINEAR_EXACT displays 127.500 at the centre"
+    );
+    // And at the input 140 row it displays exactly 191.250, the value the
+    // 1024-wide ramp bins to 191 while LINEAR's 191.729 bins to 192. The
+    // exact bits pin the function's own half, which the drawn bytes alone
+    // cannot at these inputs.
+    let at_140 = raster
+        .display_at(
+            session_view,
+            session_presentation,
+            &samples,
+            [5, 1],
+            [5, 1],
+            [4, 0],
+        )
+        .unwrap_or_else(|error| unreachable!("display_at was asserted ok: {error:?}"));
+    assert_eq!(
+        at_140.map(f32::to_bits),
+        Some(191.25_f32.to_bits()),
+        "LINEAR_EXACT displays 191.250 at the input 140 row"
+    );
+    // LINEAR at the same sample displays 127.819, the number a window
+    // sent without the function byte would leave the session at. This is
+    // the decoy's own shape, built for the comparison.
+    let voi = |function| {
+        VoiTransform::new(None, &[40.0], &[400.0], 0, function, 0.0, 255.0)
+            .unwrap_or_else(|error| unreachable!("the window is in domain: {error:?}"))
+    };
+    let linear_presentation = Presentation::new(
+        LutChain::new(
+            ModalityTransform::new(None, Some(1.0), Some(0.0))
+                .unwrap_or_else(|error| unreachable!("the rescale: {error:?}")),
+            voi(VoiFunction::Linear),
+            PhotometricInterpretation::Monochrome2,
+            PresentationLutEvidence::Absent,
+        )
+        .unwrap_or_else(|error| unreachable!("the chain composes: {error:?}")),
+        PhotometricInterpretation::Monochrome2,
+        PresentationLutEvidence::Absent,
+        Colormap::Grey,
+    );
+    let linear = raster
+        .display_at(
+            session_view,
+            &linear_presentation,
+            &samples,
+            [5, 1],
+            [5, 1],
+            [2, 0],
+        )
+        .unwrap_or_else(|error| unreachable!("display_at was asserted ok: {error:?}"));
+    match linear {
+        Some(value) => assert!(
+            (value - 127.819_55).abs() < 0.001,
+            "LINEAR displays 127.819 at the centre, got {value}"
+        ),
+        None => unreachable!("the sample is inside the image"),
+    }
+}
+
+/// AC20's drawn half. The record's `invert` is 1 and the toggle states
+/// resolve through the session's own SetInvert resolution: toggle-on
+/// draws 255, 191, 127, 0 at AC1's inputs and toggle-off draws 0, 64,
+/// 128, 255, one inverse in the chain each time, PS3.3 C.11.6 and
+/// C.7.6.3.1.2. The hand derivation is in the record-side test's comment:
+/// the inverse of the LINEAR displays is 255.000, 191.090, 127.181,
+/// 0.000, and the ramp's inverted reading of 191.090 bins
+/// floor(0.25062657 * 1024) = 256 with the sample 1 - 256 / 1023, so
+/// 767 / 1023 * 255 = 191.188 rounds to 191, and of 127.181 bins 513 with
+/// the sample 1 - 513 / 1023, so 510 / 1023 * 255 = 127.126 rounds to
+/// 127. A decode-side manual inversion beside the chain's stage would
+/// double-invert on toggle and leave both states the same shape.
+#[test]
+fn a_monochrome1_record_inverts_and_the_toggle_draws_both_shapes() {
+    let file = windowed_monochrome_instance("MONOCHROME1", None);
+    let route = decoded_remote_of(&file, 16);
+    let facts = route.facts();
+    assert_eq!(facts.len(), 76);
+    assert_eq!(u32_at(facts, 28), 0, "window_fn LINEAR");
+    assert_eq!(u32_at(facts, 32), 1, "MONOCHROME1 inverts");
+    assert_eq!(u32_at(facts, 36), 0, "window_source file pair");
+    assert_eq!(route.parse_count(), 1);
+    // Toggle-on, the file's own shape, the initial draw's bytes.
+    let inverted = committed_mono_bytes(
+        route.samples(),
+        4,
+        1,
+        (40.0, 400.0, VOI_FUNCTION_LINEAR),
+        Some(true),
+    );
+    assert_eq!(inverted, [255, 191, 127, 0], "toggle-on");
+    // Toggle-off, the user's explicit identity, one inverse fewer.
+    let identity = committed_mono_bytes(
+        route.samples(),
+        4,
+        1,
+        (40.0, 400.0, VOI_FUNCTION_LINEAR),
+        Some(false),
+    );
+    assert_eq!(identity, [0, 64, 128, 255], "toggle-off");
 }

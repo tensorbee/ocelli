@@ -206,7 +206,7 @@ import { startSyntheticDicomweb } from "./dicomweb.mjs";
 // which run in the page and not in Node. The browser block of
 // eslint.config.js already grants activeViewport, currentImage, filePosts
 // and viewports.
-/* global addNote, currentColor, displayedImage, findNote, histogram, noteKey, remoteDisplayBusy, remoteOwner, remotePairs, remeasure, resetViewports, scheduleHistogram, selected, setActive, setLayout */
+/* global addNote, currentColor, displayedImage, findNote, histogram, noteKey, remoteDisplayBusy, remoteOwner, remotePairs, remeasure, resetViewports, scheduleHistogram, setActive, setLayout */
 
 const started = [];
 

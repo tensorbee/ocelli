@@ -2,6 +2,10 @@
 
 The gate arm runs this file beside `test_pin_and_size_check.py` in the
 `wasm` gate, the same pattern that gate's own unit suite travels with.
+
+F-203 adds the volume-worker feature beside it: the same exact-set
+refusal, and the volume graph check that pins what the fifth module
+links.
 """
 
 import sys
@@ -40,6 +44,185 @@ class Mpeg2WorkerFeatureSet(unittest.TestCase):
         problems = d.check_features(manifest)
         self.assertTrue(
             any("mpeg2-worker is not a feature" in problem
+                for problem in problems),
+            problems)
+
+
+class VolumeWorkerFeatureSet(unittest.TestCase):
+    """F-203's volume-worker feature: the exact set in the decode-worker's
+    pattern, and the manifest loop's acceptance beside the two video
+    route names."""
+
+    def manifest(self) -> dict:
+        return d.load(d.WASM_CRATE)
+
+    def test_the_declared_set_is_accepted(self):
+        manifest = self.manifest()
+        manifest["features"]["volume-worker"] = sorted(d.VOLUME_FEATURES)
+        self.assertEqual(d.check_features(manifest), [])
+
+    def test_the_tree_declares_the_exact_set(self):
+        # The manifest itself, not a patched copy: the feature must exist
+        # in the tree with exactly the F-203 edges.
+        manifest = self.manifest()
+        self.assertEqual(
+            set(manifest["features"]["volume-worker"] or []),
+            d.VOLUME_FEATURES)
+
+    def test_volume_worker_enabling_an_extra_dependency_is_refused(self):
+        manifest = self.manifest()
+        manifest["features"]["volume-worker"] = sorted(
+            d.VOLUME_FEATURES | {"dep:wgpu"})
+        problems = d.check_features(manifest)
+        self.assertTrue(
+            any("volume-worker must enable" in problem
+                for problem in problems),
+            problems)
+
+    def test_an_absent_volume_worker_feature_is_refused_by_name(self):
+        manifest = self.manifest()
+        del manifest["features"]["volume-worker"]
+        problems = d.check_features(manifest)
+        self.assertTrue(
+            any("volume-worker is not a feature" in problem
+                for problem in problems),
+            problems)
+
+
+class ForeignWorkerNameRefusals(unittest.TestCase):
+    """Slice C1 review pass 1, S1. The manifest loop refuses any other
+    feature that names a worker feature, because naming one re-links that
+    worker's codec and parser edges from outside its route. The volume and
+    mpeg2 worker names carry those edges too, so they join the decode and
+    video ones in the refused tuple."""
+
+    def manifest_with_extras(self, name: str) -> dict:
+        manifest = d.load(d.WASM_CRATE)
+        manifest["features"]["extras"] = [name]
+        return manifest
+
+    def test_a_feature_naming_volume_worker_is_refused(self):
+        problems = d.check_features(self.manifest_with_extras("volume-worker"))
+        self.assertTrue(
+            any("feature extras enables volume-worker from outside its route"
+                in problem for problem in problems),
+            problems)
+
+    def test_a_feature_naming_mpeg2_worker_is_refused(self):
+        problems = d.check_features(self.manifest_with_extras("mpeg2-worker"))
+        self.assertTrue(
+            any("feature extras enables mpeg2-worker from outside its route"
+                in problem for problem in problems),
+            problems)
+
+
+class VolumeGraph(unittest.TestCase):
+    """F-203's volume graph check, in the classify_video_graph pattern:
+    the volume build resolves, links the renderer, the parser and the
+    volume crate, and names nothing outside the reviewed route. Slice C1
+    review pass 1, S2: because `ocelli-volume` is already in the render
+    graph through `ocelli-render` and `ocelli-viewport`, the package-set
+    subtraction cannot see the route's edge, so the checker also takes a
+    depth-1 walk of the volume build and refuses a volume crate that is
+    not a direct dependency of `ocelli-wasm`."""
+
+    @staticmethod
+    def tree(packages: list[str]) -> str:
+        return "\n".join(f"{name} v0.1.0" for name in packages) + "\n"
+
+    def render(self) -> str:
+        return self.tree(["ocelli-wasm", "wgpu", "naga", "ocelli-render",
+                          "ocelli-viewport", "ocelli-cache", "ocelli-core"])
+
+    def direct(self) -> str:
+        """The depth-1 walk of the volume build: the root and its own
+        dependency list, with the volume crate among them."""
+        return self.tree(["ocelli-wasm", "wgpu", "ocelli-cache",
+                          "ocelli-core", "ocelli-render", "ocelli-viewport",
+                          "ocelli-volume", "ocelli-dicom", "ocelli-codec",
+                          "ocelli-pixel", "wasm-bindgen", "web-sys"])
+
+    def classify(self, volume: str, render: str | None = None,
+                 direct: str | None = None,
+                 direct_code: int = 0) -> list[str]:
+        return d.classify_volume_graph(0, volume, 0, render or self.render(),
+                                       direct_code,
+                                       self.direct() if direct is None
+                                       else direct)
+
+    def test_the_clean_volume_graph_is_accepted(self):
+        # The render set plus the decode route's pinned packages plus the
+        # volume crate itself, and nothing else, with the volume crate a
+        # direct dependency of the root.
+        volume = self.tree(["ocelli-wasm", "wgpu", "naga", "ocelli-render",
+                            "ocelli-viewport", "ocelli-cache", "ocelli-core",
+                            "ocelli-volume", "ocelli-dicom", "ocelli-codec",
+                            "ocelli-pixel", "dicom-core", "jpeg-decoder"])
+        self.assertEqual(self.classify(volume), [])
+
+    def test_an_unresolved_volume_graph_is_refused(self):
+        problems = d.classify_volume_graph(1, "", 0, self.render(), 0, "")
+        self.assertTrue(
+            any("volume-worker graph did not resolve" in problem
+                for problem in problems),
+            problems)
+
+    def test_a_volume_graph_without_the_volume_crate_is_refused(self):
+        volume = self.tree(["ocelli-wasm", "wgpu", "ocelli-render",
+                            "ocelli-dicom", "ocelli-codec", "ocelli-pixel"])
+        problems = self.classify(volume)
+        self.assertTrue(
+            any("does not link ocelli-volume" in problem
+                for problem in problems),
+            problems)
+
+    def test_an_indirect_volume_crate_is_refused_by_the_depth_one_walk(self):
+        # S2. The full tree still names ocelli-volume because the render
+        # graph links it through ocelli-render and ocelli-viewport, so
+        # only the depth-1 walk sees the dropped `dep:ocelli-volume`.
+        # The direct edge is what the volume-worker feature adds, and a
+        # feature without it fails the graph half of the check too.
+        volume = self.tree(["ocelli-wasm", "wgpu", "naga", "ocelli-render",
+                            "ocelli-viewport", "ocelli-cache", "ocelli-core",
+                            "ocelli-volume", "ocelli-dicom", "ocelli-codec",
+                            "ocelli-pixel"])
+        direct = self.tree(["ocelli-wasm", "wgpu", "ocelli-cache",
+                            "ocelli-core", "ocelli-render",
+                            "ocelli-viewport"])
+        problems = self.classify(volume, direct=direct)
+        self.assertTrue(
+            any("does not name ocelli-volume as a direct dependency"
+                in problem for problem in problems),
+            problems)
+
+    def test_an_unresolved_depth_one_walk_is_refused(self):
+        volume = self.tree(["ocelli-wasm", "wgpu", "naga", "ocelli-render",
+                            "ocelli-viewport", "ocelli-cache", "ocelli-core",
+                            "ocelli-volume", "ocelli-dicom", "ocelli-codec",
+                            "ocelli-pixel"])
+        problems = self.classify(volume, direct="", direct_code=1)
+        self.assertTrue(
+            any("the volume build's direct walk did not resolve"
+                in problem for problem in problems),
+            problems)
+
+    def test_a_volume_graph_without_the_parser_is_refused(self):
+        volume = self.tree(["ocelli-wasm", "wgpu", "ocelli-render",
+                            "ocelli-volume"])
+        problems = self.classify(volume)
+        self.assertTrue(
+            any("does not link the parser" in problem
+                for problem in problems),
+            problems)
+
+    def test_a_package_outside_the_reviewed_route_is_refused_by_name(self):
+        volume = self.tree(["ocelli-wasm", "wgpu", "naga", "ocelli-render",
+                            "ocelli-viewport", "ocelli-cache", "ocelli-core",
+                            "ocelli-volume", "ocelli-dicom", "ocelli-codec",
+                            "ocelli-pixel", "some-future-decoder"])
+        problems = self.classify(volume)
+        self.assertTrue(
+            any("some-future-decoder" in problem
                 for problem in problems),
             problems)
 

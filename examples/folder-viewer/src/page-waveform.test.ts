@@ -10,6 +10,11 @@ const parsed = ts.createSourceFile("page.js", source, ts.ScriptTarget.Latest, tr
 const functions = new Map(parsed.statements.filter(ts.isFunctionDeclaration).map(node => [node.name!.text, node.getText(parsed)]));
 function page(name: string, globals: Record<string, unknown>) {
   const context = createContext(globals);
+  // mprCell is the page-wide MPR predicate, injected beside the function
+  // under test the way remoteOwns is, so a fixture that reads it reads the
+  // actual page function and reads false for a stack cell.
+  const mprCell = functions.get("mprCell");
+  if (mprCell) runInContext(mprCell, context);
   runInContext(functions.get(name) ?? `throw new Error("missing page function ${name}")`, context);
   return (...args: unknown[]) => {
     context.args = args;
@@ -104,7 +109,7 @@ function signalHarness() {
     showFault: vi.fn((_vp: unknown, text: string) => { dom.fault.textContent = text; }),
     hideFault: vi.fn(() => { dom.fault.textContent = ""; }),
     paintOverlays: vi.fn(), paintEdges: vi.fn(), renderInk: vi.fn(), clearLine: vi.fn(), leavePointerFor: vi.fn(),
-    draft: null, move: null, grip: null, drag: null, cancelDraft: vi.fn(),
+    draft: null, move: null, grip: null, drag: null, sculpt: null, sculptEnd: vi.fn(), cancelDraft: vi.fn(),
     syncWindowList: vi.fn(),
     // F-248. The histogram panel the remote paths invalidate.
     histogram: { generation: 0, timer: 0, issued: null, committed: null, counts: null, span: null },
@@ -123,7 +128,10 @@ function signalHarness() {
     "showLocalWaveform", "queueSignalDraw", "drawSignal", "layoutViewport", "retireSignalImageGestures", "clearSignalInput", "signalInputOwner", "syncSignalControls", "signalClearCaliper", "signalScale", "signalPoint", "signalReadout", "signalWheel", "signalPointerDown", "signalPointerMove", "signalPointerUp",
     // The image-change line clearing the waveform display runs, with its
     // own pair helpers, as the page's actual source.
-    "clearImageLines", "syncRefLayer", "hideLineNodes"];
+    "clearImageLines", "syncRefLayer", "hideLineNodes",
+    // The page-wide MPR predicate, injected as the page's actual function,
+    // false for these stack fixtures.
+    "mprCell"];
   for (const name of names) runInContext(functions.get(name)!, context);
   const vp = runInContext("blankViewport(0)", context) as Record<string, unknown>;
   vp.dom = dom; context.vp = vp;

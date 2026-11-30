@@ -527,6 +527,9 @@ let lastTrapCode = 0;
  */
 let adapterRequests = 0;
 let webglContextAttempts = 0;
+// AC6's counted cache releases. One increment per completed release_series
+// call the worker makes, read in the worker like the adapter counters.
+let cacheReleases = 0;
 
 /** One serialized operation queue. A stage, a show, a settle or a port
  * commit runs to completion before the next message is dispatched, so a
@@ -683,6 +686,7 @@ async function ensureInstance() {
     const applyFrame = Object.hasOwn(glue, "apply_frame_commands_with_aspect")
       && typeof glue.apply_frame_commands_with_aspect === "function"
       ? guarded("apply_frame_commands_with_aspect") : null;
+    const releaseSeries = requireExport("release_series");
     commandSinkAdapter = commandsModule.sessionCommandSink({
       memory: instanceExports.memory,
       alloc,
@@ -700,7 +704,21 @@ async function ensureInstance() {
       set_frame_budget: requireExport("set_frame_budget"),
       frame_resident: requireExport("frame_resident"),
       show_resident: requireExport("show_resident"),
-      release_series: requireExport("release_series"),
+      // AC6's counted release. The ring's own cache.released row reaches
+      // only this worker's drain_events copy, and drainRing reads the
+      // drained bytes' dropped count and discards the rows, so the event
+      // never reaches the page or any state the suites can read (slice V4,
+      // N3). The observation stays this wrapper: one increment per completed
+      // release_series call on the dropped source's cache, read through
+      // Worker.evaluate like the adapter counters (review pass 1, D2), never
+      // a status field. The export resolves once here, so a glue without it
+      // refuses the stage at setup and never reaches a release, and the
+      // count moves only after the call returns (slice V4, S1).
+      release_series: (...args) => {
+        const released = releaseSeries(...args);
+        cacheReleases += 1;
+        return released;
+      },
       request_frame_pressure: requireExport("request_frame_pressure"),
     };
     frameCacheModule.setFrameBudget(cacheAdapter, FRAME_BUDGET_BYTES);
@@ -2176,6 +2194,9 @@ if (
 self.__ocelliWorkerCounters = () => {
   return { adapterRequests, webglContextAttempts };
 };
+
+/** The named release probe (AC6): the counted render session cache releases. */
+self.__ocelliReleaseCount = () => cacheReleases;
 
 // Definitions and leaf modules are ready. Release the queued first messages
 // into the same FIFO used for every later request.

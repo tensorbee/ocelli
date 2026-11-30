@@ -71,7 +71,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from guards import sandbox as sb  # noqa: E402
-from guards.catalogue import (DEFECTS, GUARDS, Probe,  # noqa: E402
+from guards.catalogue import (DEFECTS, GUARDS, Invoke, Probe,  # noqa: E402
                               green_comparison_document)
 from guards.census import (BUDGET, BUDGET_NOTE, ROOT,  # noqa: E402
                            load_budget)
@@ -238,10 +238,16 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
     elif key == "bin/ocelli.sh compare":
         box.write("tools/oracle/out/run.json", "{}\n")
     elif key in ("python3 scripts/pin_and_size_check.py --with-size",
-                 "python3 scripts/pin_and_size_check.py --accept-mpeg2"):
+                 "python3 scripts/pin_and_size_check.py --accept-mpeg2",
+                 "python3 scripts/pin_and_size_check.py --accept-video",
+                 "python3 scripts/pin_and_size_check.py --accept-volume"):
         # F-242. The mpeg2 accept shares this control: the path scan needs
         # every pack the pins name, and the accept overwrites the record
         # the with-size branch plants, so one preparation serves both.
+        # F-203. The volume accept joins them for the same reason, and
+        # slice C1 review D2's video accept joins too: the export checks
+        # run before either write, so the healthy control carries every
+        # pack's emitted bindings as well.
         box.write("crates/ocelli-wasm/pkg/ocelli_wasm_bg.wasm", b"\x00" * 1000)
         for name in ("LICENSE-MIT", "LICENSE-APACHE"):
             box.write(f"crates/ocelli-wasm/pkg/{name}",
@@ -285,6 +291,26 @@ def _prepare_control(box: sb.Sandbox, probe: Probe) -> None:
         box.write("crates/ocelli-wasm/pkg-mpeg2/ocelli_wasm_bg.wasm",
                   b"\x00" * 1000)
         box.write("ci/wasm-mpeg2-size.json",
+                  '{"bytes": 1000, "tolerance": 0.05}\n')
+        # F-203. The volume module is checked by the same run, so a healthy
+        # control carries it too. The tree has no volume record until the
+        # coordinator's first --accept-volume after integration, so the
+        # control writes its own measured record for the planted module,
+        # the way the mpeg2 plant above does. Slice C1 review S3: the
+        # check refuses the render-only previewCpuCanvasResize binding in
+        # the emitted bindings, so the control plants a d.ts and a glue
+        # file that carry none of it. Slice C2b: the exact-set check
+        # refuses any name outside the declared surface, so the control
+        # plants the whole declared surface.
+        volume_bindings = "".join(
+            f"export function {name}(): void;\n" for name in pins.VOLUME_EXPORTS)
+        box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm_bg.wasm",
+                  b"\x00" * 1000)
+        box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.d.ts",
+                  volume_bindings)
+        box.write("crates/ocelli-wasm/pkg-volume/ocelli_wasm.js",
+                  "export function ocelli_version() {\n}\n")
+        box.write("ci/wasm-volume-size.json",
                   '{"bytes": 1000, "tolerance": 0.05}\n')
     elif key == ("python3 scripts/pin_and_size_check.py "
                  "--accept-decode-size --cause a probe cause"):
@@ -388,6 +414,16 @@ def run_probe(box: sb.Sandbox, guard_id: str, probe: Probe,
             f"      {output.strip()[:400]}")
         return "fail"
 
+    if probe.expect_absent and probe.expect_absent in output:
+        problems.append(
+            f"probe {probe.id} ({guard_id}) got the exit status it wanted "
+            f"and the expected refusal, but the output also contains "
+            f"{probe.expect_absent!r}, which the probe declares must be "
+            f"absent: the side effect the probe exists to prevent happened "
+            f"beside the refusal, so the refusal alone proves nothing.\n"
+            f"      {output.strip()[:400]}")
+        return "fail"
+
     if probe.defect:
         problems.append(
             f"probe {probe.id} ({guard_id}) is declared as known defect "
@@ -413,6 +449,7 @@ SELF_TEST_PROPERTIES = (
     "an unknown `--only` id refuses rather than selecting nothing",
     "a run in which zero probes executed refuses",
     "every declared defect is claimed by a probe, and the other way",
+    "a red output carrying a sentence the probe declares absent is a named failure",
 )
 
 
@@ -540,6 +577,35 @@ def self_test() -> int:
     check("defects are claimed", declared == set(DEFECTS),
           f"catalogue probes name {sorted(declared)}, DEFECTS names "
           f"{sorted(DEFECTS)}")
+
+    # 11. The expect_absent refusal is watched by the harness itself.
+    # Slice C1 pass 6 S1: run_probe's expect_absent check is the only thing
+    # standing between an accept probe and a write gate dropped beside its
+    # refusal, and no catalogue probe can watch the harness's own check. A
+    # fake guard exits 1 and prints both the expected refusal and the
+    # sentence the probe declares absent, and run_probe must answer fail.
+    # With the check disabled the same probe answers pass, so deleting the
+    # branch is red here.
+    reached.add(11)
+    with sb.sandbox() as box:
+        watching = Probe(
+            id="self-test.expect-absent",
+            mutate=None,
+            invoke=Invoke(key="self-test expect-absent", run=lambda sandbox: sandbox.run([
+                "python3", "-c",
+                "import sys; print('re-baselined'); "
+                "print('the expected refusal'); sys.exit(1)",
+            ])),
+            expect="the expected refusal",
+            expect_absent="re-baselined",
+        )
+        seen: list[str] = []
+        notes: list[str] = []
+        verdict = run_probe(box, "probe-runner", watching, seen, notes)
+        check("expect_absent is watched", verdict == "fail",
+              f"run_probe returned {verdict!r} for a red output that carries "
+              f"the sentence its probe declares absent, so the harness would "
+              f"miss an accept path that wrote beside its refusal")
 
     absent = [f"{n}. {SELF_TEST_PROPERTIES[n - 1]}"
               for n in range(1, len(SELF_TEST_PROPERTIES) + 1)

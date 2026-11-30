@@ -44,9 +44,13 @@ mod canvas;
 
 // F-265. Pure future-extent preview belongs only to the render module.
 // The separate video/decode modules do not acquire this export or record.
+// F-203. The volume module does not either: `volume-worker` implies
+// `render-worker` and not `video-worker`, so without this arm the cfg
+// would silently acquire the F-265 export into the volume module.
 #[cfg(all(
     feature = "render-worker",
     not(feature = "video-worker"),
+    not(feature = "volume-worker"),
     any(test, target_arch = "wasm32")
 ))]
 mod cpu_resize;
@@ -57,12 +61,33 @@ mod cpu_resize;
 #[cfg(all(feature = "render-worker", any(test, target_arch = "wasm32")))]
 mod tier_label;
 
+// S1, review pass 6, narrowed by pass 7. The canvas table's typed resize
+// rejection. The canvas module compiles only for wasm32 with render-worker
+// and cannot be named from the host, so the type lives in a module of its
+// own under the same gate with a test arm: the volume module's host map
+// test reads the same type the wasm32 canvas module writes, so the host
+// pins the refusal name map only. Which variant each canvas-table site
+// builds compiles for wasm32 alone and is watched by the browser rows. A
+// host test build without volume-worker uses nothing, hence the dead-code
+// arm the type carries.
+#[cfg(all(feature = "render-worker", any(test, target_arch = "wasm32")))]
+mod canvas_rejection;
+
 // F-241. The video source of the video worker, AC21's third module. The
 // pure state machine is testable on the host, the web-sys glue is wasm32
 // only. The render and decode workers compile neither, because the bridge
 // lives in the video worker only.
 #[cfg(all(feature = "video-worker", any(test, target_arch = "wasm32")))]
 mod video;
+
+// F-203 slice C2a. The volume worker's staging, construction and residency.
+// The exports that touch no canvas compile beside the host tests in the
+// video module's pattern, so the native tests drive the exports directly.
+// The canvas accessor, the OffscreenCanvas calls and the recovery driver
+// are the wasm32-only submodule slice C2b adds, as the plan's module split
+// states.
+#[cfg(all(feature = "volume-worker", any(test, target_arch = "wasm32")))]
+mod volume;
 
 pub mod panic;
 
@@ -71,6 +96,20 @@ mod session;
 
 #[cfg(feature = "render-worker")]
 pub use session::{FrameMeta, MAX_BULK_BYTES, Session, SessionError};
+
+// F-203 slice C2a fix round 2, review D2 and S4. The codec helpers both the
+// decode worker's remote route and the volume worker's construct route
+// share, so native and encapsulated Pixel Data are read through the one
+// codec edge and pixel reading exists once. The `decode-worker` build
+// compiles it with `remote`, which uses it unconditionally. The
+// `volume-worker` build compiles it beside `volume`'s own gating, so the
+// host lib build of the volume module, which compiles neither, links no
+// dead helpers.
+#[cfg(any(
+    feature = "decode-worker",
+    all(feature = "volume-worker", any(test, target_arch = "wasm32"))
+))]
+mod decode_support;
 
 // F-202. The staged remote decode route. Pure Rust, host-testable without
 // the wasm exports, exactly like the video module's state machine.

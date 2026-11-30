@@ -61,26 +61,25 @@
 // type is ocelli-pixel's, because the LUT chain exists once, there. This
 // crate names none of the raw dicom-rs value types: the object accessors it
 // already publishes answer the byte and word questions.
+use crate::decode_support::{self, EncodedFrames, PIXEL_DATA, SharedCodecError};
 use crate::remote_waveform::{self, StagedWaveform};
 
 use ocelli_cache::ContentId;
 use ocelli_codec::{
     DecodePhotometricInterpretation, DecodeSampleLayout, FrameDesc, FrameDescInput, PixelDataVr,
-    RawDecoder, Registry, register_htj2k_decoders, register_jpeg_decoders,
-    register_jpeg2000_decoders, register_jpegls_decoders, register_jpegxl_decoders,
-    register_native_and_rle_decoders,
+    Registry,
 };
 use ocelli_core::Stored;
 use ocelli_dicom::{
     DefaultDicomObject, DicomwebSource, DispatchPath, DisplayAspectSource, DisplayAspectStatus,
-    EncapsulatedFrameIndex, ExpectedInstanceIdentity, FrameDisplayAspect, FrameIndexError,
-    FrameMaskOutcome, FramePresentationError, FunctionalGroupSource, MetadataSet, MetadataValue,
-    MultiframeMetadata, OverlayReason, ParsedDicom, PixelDataEdit, PixelValueLengths,
-    RecordedPixel, SourceBatch, SourceError, SourceResponseKind, SourceResponseLimits, Tag, VR,
-    first_usable_window_index, frame_display_aspect, frame_has_modality_lut_sequence,
-    frame_presentation_mask, frame_rescale, frame_voi_function, frame_window_slots, group_has,
-    has_icc_profile, icc_profile, metadata_rows_json_parsed_with_pixel_lengths, palette_color_lut,
-    project_metadata, read_padding, requested_instance_identity,
+    ExpectedInstanceIdentity, FrameDisplayAspect, FrameMaskOutcome, FramePresentationError,
+    FunctionalGroupSource, MetadataSet, MetadataValue, MultiframeMetadata, OverlayReason,
+    ParsedDicom, PixelDataEdit, PixelValueLengths, RecordedPixel, SourceBatch, SourceError,
+    SourceResponseKind, SourceResponseLimits, Tag, VR, first_usable_window_index,
+    frame_display_aspect, frame_has_modality_lut_sequence, frame_presentation_mask, frame_rescale,
+    frame_voi_function, frame_window_slots, group_has, has_icc_profile, icc_profile,
+    metadata_rows_json_parsed_with_pixel_lengths, palette_color_lut, project_metadata,
+    requested_instance_identity,
 };
 use ocelli_pixel::{
     ByteOrder, ColorTransform, DecodedLayout, DecodedPhotometric, DisplayScale, IccError,
@@ -144,14 +143,6 @@ fn mask_wire_max(pixels: usize) -> Option<usize> {
     let planes = plane.checked_mul(2)?;
     MASK_HEADER_BYTES.checked_add(planes)
 }
-
-/// The stored-bit bound the local route applies to a declared padding range,
-/// `EXACT_STORED_BITS` in the folder viewer's value module. Above it the
-/// padding comparison in f32 could be inexact, so the range is refused.
-const EXACT_STORED_BITS: u16 = 24;
-
-/// Pixel Data, the one element the projection keeps out of the metadata.
-const PIXEL_DATA: Tag = Tag(0x7FE0, 0x0010);
 const FRAME_VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x9132);
 const VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3010);
 
@@ -360,12 +351,6 @@ struct FrameMetadataCache {
     per_frame: Vec<CachedFrameMetadata>,
 }
 
-/// Owned encoded bytes and the checked frame spans built once at staging.
-struct EncodedFrames {
-    bytes: Vec<u8>,
-    ranges: Vec<core::ops::Range<usize>>,
-}
-
 fn resolve_frame_metadata(multi: &MultiframeMetadata<'_>, frame: usize) -> CachedFrameMetadata {
     let sequences = (|| {
         if group_has(multi, frame, FRAME_VOI_LUT_SEQUENCE, VOI_LUT_SEQUENCE)? {
@@ -446,35 +431,6 @@ fn cache_frame_metadata(
         common: resolve_frame_metadata(multi, 0),
         per_frame,
     })
-}
-
-fn cache_encoded_frames(
-    parsed: &ParsedDicom,
-    frames: usize,
-) -> Result<Option<EncodedFrames>, RemoteError> {
-    if parsed.transfer_syntax().dispatch_path() != DispatchPath::Encapsulated {
-        return Ok(None);
-    }
-    let index = EncapsulatedFrameIndex::from_parsed(parsed, frames).map_err(map_frame_index)?;
-    let total = encapsulated_total(parsed.object())?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(total)
-        .map_err(|_| RemoteError::TooLarge)?;
-    let mut ranges = Vec::new();
-    // Successful index construction already proved each declared frame has
-    // an encoded span backed by the bounded parsed fragment collection.
-    ranges
-        .try_reserve_exact(frames)
-        .map_err(|_| RemoteError::TooLarge)?;
-    for frame in 0..frames {
-        let start = bytes.len();
-        for fragment in index.frame_fragments(frame).map_err(map_frame_index)? {
-            bytes.extend_from_slice(fragment);
-        }
-        ranges.push(start..bytes.len());
-    }
-    Ok(Some(EncodedFrames { bytes, ranges }))
 }
 
 /// The staged instance: the single parse and the pre-sized buffers.
@@ -764,8 +720,11 @@ impl StagedDecode {
             .is_some_and(|values| matches!(values.as_slice(), [value] if *value == "CT"));
         let prepared = prepare_instance(&metadata, object, path, &uid)?;
         let frame_metadata = cache_frame_metadata(&metadata, &multi)?;
-        let encoded = cache_encoded_frames(&parsed, multi.frame_count());
-        let native_words = cache_native_words(&parsed, prepared.byte_order, prepared.native_words);
+        let encoded = decode_support::cache_encoded_frames(&parsed, multi.frame_count())
+            .map_err(map_codec_support);
+        let native_words =
+            decode_support::cache_native_words(&parsed, prepared.byte_order, prepared.native_words)
+                .map_err(map_codec_support);
         let sample_len = prepared
             .kind
             .sample_bytes(prepared.pixels)
@@ -1565,23 +1524,20 @@ fn prepare_instance(
     }
 
     // The padding range for the automatic window, PS3.3 C.7.5.1.1.2, read
-    // exactly as the local route's `stored_padding` reads it: one US or SS
-    // value and optional limit, refused when declared above 24 stored bits,
-    // where an f32 comparison could be inexact. The Result is carried onto
+    // through the shared reader both decode routes use, exactly as the
+    // local route's `stored_padding` reads it: one US or SS value and
+    // optional limit, refused when declared above 24 stored bits, where
+    // an f32 comparison could be inexact. The Result is carried onto
     // the staged instance, so the refusal reaches only the automatic
     // window, as the record's refused source, and a stored window still
     // applies.
-    let padding = read_padding(
+    let padding = decode_support::padding_stored_range(
         metadata,
         photometric,
         representation == PixelRepresentation::Signed,
+        bits_stored,
     )
-    .map_err(|_| RemoteError::Attribute)
-    .and_then(padding_stored_range);
-    let padding = match padding {
-        Ok(Some(_)) if bits_stored > EXACT_STORED_BITS => Err(RemoteError::Attribute),
-        other => other,
-    };
+    .map_err(|_| RemoteError::Attribute);
 
     let Some(pixel_element) = object.get(PIXEL_DATA) else {
         return Err(RemoteError::Attribute);
@@ -1603,7 +1559,7 @@ fn prepare_instance(
         bits_stored,
         high_bit,
         pixel_representation: codec_representation,
-        photometric_interpretation: photometric_name(photometric).to_owned(),
+        photometric_interpretation: decode_support::photometric_name(photometric).to_owned(),
         pixel_data_vr: pixel_vr,
     })
     .map_err(|_| RemoteError::Attribute)?;
@@ -1617,7 +1573,7 @@ fn prepare_instance(
     // The decoded shape the registry reports, or the preserved native shape.
     let mut registry = None;
     let (decoded_photometric, decoded_layout) = if path == DispatchPath::Encapsulated {
-        let built = build_registry()?;
+        let built = decode_support::build_registry().map_err(map_codec_support)?;
         let decoded_photometric = match built
             .decode_photometric_interpretation(uid, &desc)
             .map_err(|_| RemoteError::UnsupportedSyntax)?
@@ -1694,7 +1650,7 @@ fn prepare_instance(
         stored_count,
         desc,
         description,
-        byte_order: byte_order_for(path),
+        byte_order: decode_support::byte_order_for(path),
         colour,
         icc,
         icc_kind,
@@ -1703,35 +1659,6 @@ fn prepare_instance(
         frame_bytes,
         native_words,
     })
-}
-
-/// The padding range as stored-space `f32` bounds for the automatic window,
-/// the conversion the local route's `stored_range` makes. `read_padding`
-/// gives one US or SS value and limit, so every bound fits 16 bits and is
-/// exact in `f32`.
-fn padding_stored_range(
-    padding: Option<ocelli_dicom::PaddingRange>,
-) -> Result<Option<StoredRange>, RemoteError> {
-    let Some(range) = padding else {
-        return Ok(None);
-    };
-    let bound = |value: i32| -> Result<f32, RemoteError> {
-        if let Ok(narrow) = i16::try_from(value) {
-            return Ok(f32::from(narrow));
-        }
-        u16::try_from(value)
-            .map(f32::from)
-            .map_err(|_| RemoteError::Attribute)
-    };
-    let low = bound(range.value())?;
-    let high = match range.limit() {
-        Some(limit) => bound(limit)?,
-        None => low,
-    };
-    Ok(Some(StoredRange {
-        low: Stored(low),
-        high: Stored(high),
-    }))
 }
 
 /// The route's single bounded parse, counted.
@@ -1760,57 +1687,6 @@ fn parse_bounded(
         },
         _ => Err(RemoteError::NotPart10),
     }
-}
-
-/// Serialize the parsed native value once, not once per frame step: OB bytes
-/// as stored, OW words in the syntax's own word order.
-fn cache_native_words(
-    parsed: &ParsedDicom,
-    order: ByteOrder,
-    limit: usize,
-) -> Result<Vec<u8>, RemoteError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let element = parsed
-        .object()
-        .get(PIXEL_DATA)
-        .ok_or(RemoteError::Attribute)?;
-    if element.vr() == VR::OB {
-        let stored = element
-            .value()
-            .to_bytes()
-            .map_err(|_| RemoteError::Decode)?;
-        if stored.len() > limit {
-            return Err(RemoteError::Decode);
-        }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(stored.len())
-            .map_err(|_| RemoteError::TooLarge)?;
-        bytes.extend_from_slice(&stored);
-        return Ok(bytes);
-    }
-    let words = element
-        .value()
-        .to_multi_int::<u16>()
-        .map_err(|_| RemoteError::Decode)?;
-    let needed = words.len().checked_mul(2).ok_or(RemoteError::Decode)?;
-    if needed > limit {
-        return Err(RemoteError::Decode);
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(needed)
-        .map_err(|_| RemoteError::TooLarge)?;
-    for word in words {
-        let pair = match order {
-            ByteOrder::LittleEndian => word.to_le_bytes(),
-            ByteOrder::BigEndian => word.to_be_bytes(),
-        };
-        bytes.extend_from_slice(&pair);
-    }
-    Ok(bytes)
 }
 
 /// Decode the named frame's bytes into the pre-sized one-frame buffer.
@@ -1848,7 +1724,7 @@ fn decode_frame(
         // them once into the syntax's own word order, and OB bytes as stored.
         // This branch borrows that retained value, with no per-step
         // conversion vector. The kept parse holds the header alone.
-        let decoder = native_decoder(path)?;
+        let decoder = decode_support::native_decoder(path).map_err(map_codec_support)?;
         let Some(element) = parsed.object().get(PIXEL_DATA) else {
             return Err(RemoteError::Attribute);
         };
@@ -1886,33 +1762,6 @@ fn decode_frame(
     }
 }
 
-/// Total encoded bytes across the encapsulated pixel fragments.
-fn encapsulated_total(object: &DefaultDicomObject) -> Result<usize, RemoteError> {
-    let Some(element) = object.get(PIXEL_DATA) else {
-        return Err(RemoteError::Attribute);
-    };
-    let Some(fragments) = element.value().fragments() else {
-        return Err(RemoteError::Attribute);
-    };
-    fragments.iter().try_fold(0_usize, |total, fragment| {
-        total
-            .checked_add(fragment.len())
-            .ok_or(RemoteError::TooLarge)
-    })
-}
-
-/// The registry every image decoder family registers into.
-fn build_registry() -> Result<Registry, RemoteError> {
-    let mut registry = Registry::new();
-    register_native_and_rle_decoders(&mut registry).map_err(|_| RemoteError::Decode)?;
-    register_jpeg_decoders(&mut registry).map_err(|_| RemoteError::Decode)?;
-    register_jpeg2000_decoders(&mut registry).map_err(|_| RemoteError::Decode)?;
-    register_jpegls_decoders(&mut registry).map_err(|_| RemoteError::Decode)?;
-    register_htj2k_decoders(&mut registry).map_err(|_| RemoteError::Decode)?;
-    register_jpegxl_decoders(&mut registry).map_err(|_| RemoteError::Decode)?;
-    Ok(registry)
-}
-
 fn photometric_of(metadata: &MetadataSet) -> Result<PhotometricInterpretation, RemoteError> {
     let Some(element) = metadata.get(Tag(0x0028, 0x0004)) else {
         return Err(RemoteError::Attribute);
@@ -1937,22 +1786,6 @@ fn photometric_of(metadata: &MetadataSet) -> Result<PhotometricInterpretation, R
     }
 }
 
-fn photometric_name(photometric: PhotometricInterpretation) -> &'static str {
-    match photometric {
-        PhotometricInterpretation::Monochrome1 => "MONOCHROME1",
-        PhotometricInterpretation::Monochrome2 => "MONOCHROME2",
-        PhotometricInterpretation::PaletteColor => "PALETTE COLOR",
-        PhotometricInterpretation::Rgb => "RGB",
-        PhotometricInterpretation::YbrFull => "YBR_FULL",
-        PhotometricInterpretation::YbrFull422 => "YBR_FULL_422",
-        PhotometricInterpretation::YbrPartial422 => "YBR_PARTIAL_422",
-        PhotometricInterpretation::YbrIct => "YBR_ICT",
-        PhotometricInterpretation::YbrRct => "YBR_RCT",
-        PhotometricInterpretation::Xyb => "XYB",
-        PhotometricInterpretation::YbrPartial420 => "YBR_PARTIAL_420",
-    }
-}
-
 fn required_u16(metadata: &MetadataSet, tag: Tag) -> Result<u16, RemoteError> {
     let element = metadata.get(tag).ok_or(RemoteError::Attribute)?;
     match element.value() {
@@ -1961,25 +1794,6 @@ fn required_u16(metadata: &MetadataSet, tag: Tag) -> Result<u16, RemoteError> {
             None => Err(RemoteError::Attribute),
         },
         _ => Err(RemoteError::Attribute),
-    }
-}
-
-fn native_decoder(path: DispatchPath) -> Result<RawDecoder, RemoteError> {
-    match path {
-        DispatchPath::ImplicitVrLittleEndian => Ok(RawDecoder::implicit_vr_little_endian()),
-        DispatchPath::ExplicitVrLittleEndian | DispatchPath::DeflatedExplicitVrLittleEndian => {
-            Ok(RawDecoder::explicit_vr_little_endian())
-        }
-        DispatchPath::ExplicitVrBigEndian => Ok(RawDecoder::big_endian()),
-        DispatchPath::Encapsulated => Err(RemoteError::Decode),
-    }
-}
-
-fn byte_order_for(path: DispatchPath) -> ByteOrder {
-    if path == DispatchPath::ExplicitVrBigEndian {
-        ByteOrder::BigEndian
-    } else {
-        ByteOrder::LittleEndian
     }
 }
 
@@ -2058,9 +1872,13 @@ fn map_frame_presentation(error: FramePresentationError) -> RemoteError {
     }
 }
 
-fn map_frame_index(error: FrameIndexError) -> RemoteError {
-    let _ = error;
-    RemoteError::Decode
+/// Map the shared codec helpers' refusals onto the route's vocabulary.
+fn map_codec_support(error: SharedCodecError) -> RemoteError {
+    match error {
+        SharedCodecError::Decode => RemoteError::Decode,
+        SharedCodecError::Attribute => RemoteError::Attribute,
+        SharedCodecError::TooLarge => RemoteError::TooLarge,
+    }
 }
 
 /// The ICC record columns of the staged instance's profile,
@@ -2872,5 +2690,28 @@ mod metadata_tests {
         ] {
             assert!(!body.contains(forbidden), "{forbidden}");
         }
+    }
+
+    /// AC24's positive control. The route's one counted parse helper is
+    /// `parse_bounded`, whose counter is incremented at entry and assigned
+    /// nowhere else. Driving it twice over one body reads 2, so a counter
+    /// that never accumulated, one assigned a fresh 1 at entry, would read
+    /// 1 here and be red. This test calls `parse_bounded` directly, so it
+    /// pins that helper's own counter and nothing about which helpers
+    /// elsewhere call it: the read-1 assertions elsewhere in this file and
+    /// in the fixture file are the ones a second counted helper beside it
+    /// would have to satisfy, and the walk test above is what refuses a
+    /// re-parse on a later request.
+    #[test]
+    fn the_parse_helper_driven_twice_reads_two() {
+        let body = multipart(&native_file(false));
+        let kind = SourceResponseKind::WadoRsInstances {
+            boundary: BOUNDARY.to_owned(),
+        };
+        let mut count = 0_u32;
+        assert!(parse_bounded(&body, &kind, &mut count).is_ok());
+        assert_eq!(count, 1, "one stage, one bounded parse");
+        assert!(parse_bounded(&body, &kind, &mut count).is_ok());
+        assert_eq!(count, 2, "two driven parses, the count of 2");
     }
 }

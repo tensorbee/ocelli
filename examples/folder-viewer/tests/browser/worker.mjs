@@ -55,19 +55,18 @@
 // checks below assert.
 //
 // Browser globals inside page.evaluate callbacks.
-/* global remoteOwner, remotePairs, remoteFlushBatch, MessagePort, self */
+/* global remoteOwner, remotePairs, remoteFlushBatch, MessagePort, self, OffscreenCanvas, requestAnimationFrame, getComputedStyle, remoteNextRpcId, remotePost */
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import http from "node:http";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawnSync } from "node:child_process";
 
 import { longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { ensureTrapProbe } from "./trap-probe.mjs";
 
 const STUDY = "2.25.203001";
 const SERIES = "2.25.203002";
@@ -502,58 +501,6 @@ async function state(page, expected) {
   await page.waitForFunction((value) => document.querySelector("#remote-state")?.textContent === value, expected);
 }
 
-const REPO = fileURLToPath(new URL("../../../../", import.meta.url));
-const TRAP_BUILDS = {
-  decode: {
-    dir: "crates/ocelli-wasm/target/decode-trap-probe",
-    args: ["build", "crates/ocelli-wasm", "--target", "web", "--out-dir", "target/decode-trap-probe",
-      "--", "--no-default-features", "--features", "decode-worker,panic-probe"],
-  },
-  render: {
-    dir: "crates/ocelli-wasm/target/render-trap-probe",
-    args: ["build", "crates/ocelli-wasm", "--target", "web", "--out-dir", "target/render-trap-probe",
-      "--", "--features", "panic-probe"],
-  },
-};
-
-// The newest mtime under the wasm crate's sources and its Cargo.toml. It
-// does not walk the crates ocelli-wasm depends on, so a local run after an
-// edit to one of those alone keeps the older probe. The gate rebuilds both
-// probes before the suites, so the gate path is unaffected.
-function wasmSourcesMtime() {
-  const crate = join(REPO, "crates/ocelli-wasm");
-  let newest = statSync(join(crate, "Cargo.toml")).mtimeMs;
-  const walk = (dir) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) walk(path);
-      else newest = Math.max(newest, statSync(path).mtimeMs);
-    }
-  };
-  walk(join(crate, "src"));
-  return newest;
-}
-
-// Builds one trap probe module when the viewer-browser arm has not, or when
-// the build on disk is older than the wasm crate's sources, and fails by
-// name when it cannot, the way scripts/panic_probe.mjs reports a missing
-// probe module. Both the glue and the binary must exist: a build that left
-// one behind is not a build. The gate path rebuilds both probes before the
-// suites, so this staleness rebuild only guards a local run against
-// trapping on a probe compiled from older sources.
-function ensureTrapProbe(which) {
-  const build = TRAP_BUILDS[which];
-  const wasm = join(REPO, build.dir, "ocelli_wasm_bg.wasm");
-  const glue = join(REPO, build.dir, "ocelli_wasm.js");
-  const stale = !existsSync(wasm) || !existsSync(glue)
-    || statSync(wasm).mtimeMs < wasmSourcesMtime();
-  if (!stale) return null;
-  const built = spawnSync("wasm-pack", build.args, { cwd: REPO, stdio: "inherit" });
-  if (built.status !== 0 || !existsSync(wasm) || !existsSync(glue)) {
-    return `the ${which} trap probe module could not be built: wasm-pack ${build.args.join(" ")}`;
-  }
-  return null;
-}
 
 // The trap reply the page records is the RuntimeError-shape evidence: the
 // worker's export guard reads the panic record and posts the plain trap only
@@ -690,6 +637,19 @@ async function localPixels(page) {
     const values = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]].map(([x, y]) =>
       ctx.getImageData(Math.floor(left + side * x), Math.floor(top + side * y), 1, 1).data[0]);
     return values;
+  });
+}
+
+// The active cell's whole local canvas, every byte of it, for AC6's
+// byte-identical handback claim (review pass 1, S2), which four sample
+// points cannot carry.
+async function localCanvasBytes(page) {
+  return page.evaluate(() => {
+    const canvas = document.querySelector(".cell.active canvas.view");
+    if (!canvas) return null;
+    const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+    const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+    return [...ctx.getImageData(0, 0, canvas.width, canvas.height).data];
   });
 }
 
@@ -874,11 +834,11 @@ async function main() {
     // F-202 AC8. A staged instance whose transfer syntax is JPEG XL JPEG
     // Recompression refuses `unsupported-syntax` by name, the workers stay
     // usable, and a following valid instance displays. The page's
-    // stage-refusal sentence is the one it writes today, the AC36
-    // precedent, and the code itself is read from the reply the page
-    // receives through the wrapped stage reply handler above, so a fixture
-    // refused as anything but `unsupported-syntax` goes red.
-    const refusal = "The remote instance could not be staged.";
+    // stage-refusal sentence names the decode route's own refusal code
+    // (review pass 1, D1), and the code itself is read from the reply the
+    // page receives through the wrapped stage reply handler above, so a
+    // fixture refused as anything but `unsupported-syntax` goes red.
+    const refusal = "The remote instance could not be staged. unsupported-syntax.";
     // After a settled draw. The quadrants frame above is published and
     // settled, so the release and the refusal run after a settled draw.
     await watchStageRefusalCodes(page);
@@ -1470,6 +1430,541 @@ async function main() {
     assert.equal(await corner(), "", "an unmasked frame with a no-notice token shows no notice");
     assert.deepEqual(errors, []);
     console.log("F-247: the masked remote display draws, steps, restores, refuses by name and never reaches the page");
+
+    // ------------------------------------------------------------------
+    // F-202 slice V, the browser half of the open acceptance rows that
+    // name this suite. One fresh context carries its own observation
+    // wraps, so the routing sequence, the stage counts and the release
+    // receipts below are exact and no earlier section's state leaks in.
+    const sliceV = await browser.newContext({ viewport: { width: 1100, height: 800 } });
+    try {
+      await sliceV.addInitScript(() => {
+        window.__f202V = { outbound: [], inbound: [], sequence: [],
+          publishes: 0, decodeFrames: [], decodePosts: [] };
+        const kindOf = (value) => value instanceof ArrayBuffer ? "ArrayBuffer"
+          : value instanceof MessagePort ? "MessagePort"
+          : value instanceof OffscreenCanvas ? "OffscreenCanvas" : typeof value;
+        const OriginalWorker = window.Worker;
+        window.Worker = class extends OriginalWorker {
+          constructor(url, options) {
+            super(url, options);
+            this.__role = new URL(String(url), location.href).pathname === "/decode-worker.js" ? "decode" : "render";
+            this.addEventListener("message", (event) => {
+              const data = event.data;
+              const facts = data && typeof data === "object" ? data.facts : undefined;
+              const entry = { role: this.__role, kind: data?.kind ?? null, via: data?.via ?? null,
+                resident: typeof data?.resident === "boolean" ? data.resident : null,
+                published: typeof data?.published === "number" ? data.published : null,
+                parseCount: typeof facts?.parseCount === "number" ? facts.parseCount : null,
+                frame: typeof data?.frame === "number" ? data.frame : null };
+              window.__f202V.inbound.push(entry);
+              if (entry.kind === "facts") {
+                window.__f202V.sequence.push({ dir: "in", kind: "facts", via: entry.via, frame: entry.frame });
+              }
+              if (entry.kind === "status" && entry.resident !== null) {
+                window.__f202V.sequence.push({ dir: "in", kind: "status", resident: entry.resident, frame: entry.frame });
+              }
+              if (entry.kind === "status" && entry.published !== null) {
+                window.__f202V.publishes += 1;
+                window.__f202V.sequence.push({ dir: "in", kind: "publish" });
+              }
+            });
+          }
+          postMessage(...args) {
+            const message = args[0];
+            const transfer = Array.isArray(args[1]) ? args[1] : [];
+            window.__f202V.outbound.push({ role: this.__role, kind: message?.kind ?? null,
+              transfers: transfer.map(kindOf) });
+            if (this.__role === "decode" && message?.kind === "decode") {
+              window.__f202V.decodeFrames.push(message.frame);
+              window.__f202V.decodePosts.push(Object.keys(message ?? {}).sort());
+            }
+            if (this.__role === "render" && message?.kind === "commands") {
+              window.__f202V.sequence.push({ dir: "out", kind: "commands" });
+            }
+            if (this.__role === "render" && message?.kind === "show") {
+              window.__f202V.sequence.push({ dir: "out", kind: "show" });
+            }
+            return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
+          }
+        };
+      });
+      const vpage = await sliceV.newPage();
+      vpage.setDefaultTimeout(30000);
+      const vErrors = [];
+      vpage.on("pageerror", (error) => { vErrors.push(error.message); console.error("page error", error.message); });
+      const seqSince = async (mark) => vpage.evaluate((mark) => window.__f202V.sequence.slice(mark)
+        .map((e) => e.dir + ":" + e.kind + (e.via ? ":" + e.via : "") + (e.resident === false ? ":miss" : "")), mark);
+      const seqMark = () => vpage.evaluate(() => window.__f202V.sequence.length);
+      const waitPublish = (mark) => vpage.waitForFunction((mark) => window.__f202V.sequence.slice(mark)
+        .some((e) => e.dir === "in" && e.kind === "publish"), mark, { timeout: 30000 });
+      const cornerLast = () => vpage.evaluate(() =>
+        (activeViewport().dom.corners.br.textContent || "").split("\n").pop());
+      // The routing path's shape, read off one step's slice: exactly one
+      // show, the residency answer, the facts record, the settle batch,
+      // then the publish, with nothing published before the settle.
+      const assertRouting = (steps, { miss }) => {
+        assert.equal(steps.filter((step) => step === "out:show").length, 1,
+          `a step posted ${steps.filter((step) => step === "out:show").length} show requests, not one`);
+        const factsToken = miss ? "in:facts:decode" : "in:facts:resident";
+        assert.ok(steps.includes(factsToken), `the step answered through ${factsToken}, got ${JSON.stringify(steps)}`);
+        assert.equal(steps.includes(miss ? "in:facts:resident" : "in:facts:decode"), false,
+          "the step answered through the wrong residency route");
+        const factsAt = steps.indexOf(factsToken);
+        const publishAt = steps.indexOf("in:publish");
+        assert.ok(publishAt > factsAt, "the publish preceded the record");
+        assert.ok(steps.slice(factsAt, publishAt).includes("out:commands"),
+          "no settle batch ran between the record and the publish");
+        assert.equal(steps.slice(0, publishAt).filter((step) => step === "in:publish").length, 0,
+          "something published before the record's settle batch");
+      };
+
+      // AC35's setup: a local image with one key image, and F-204's
+      // one-to-one mode held on it.
+      await vpage.goto(origin);
+      await vpage.click("#source-synthetic");
+      await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+      await vpage.click("#key-image");
+      const localStructure = () => vpage.evaluate(() => ({ seriesKey: activeViewport().seriesKey,
+        viewIndex: activeViewport().viewIndex, scale: activeViewport().scale,
+        panX: activeViewport().panX, panY: activeViewport().panY,
+        rotation: activeViewport().rotation, flipH: activeViewport().flipH, flipV: activeViewport().flipV,
+        keys: keyImages.size }));
+      const structureBefore = await localStructure();
+      assert.equal(structureBefore.keys, 1, "the key image did not mark");
+      await vpage.keyboard.press("\\");
+      assert.equal(await vpage.evaluate(() => activeViewport().zoomMode), "one", "the key did not enter the mode");
+      assert.ok(/^Zoom 1:1( rows)?$/.test(await cornerLast()),
+        `the held mode's corner reads ${JSON.stringify(await cornerLast())}, not a 1:1 label`);
+
+      // AC35: displaying the remote frame drops the held mode to fit, the
+      // key refuses on #remote-state with the panel forced visible and the
+      // corner untouched, Show local releases to the exact held series, and
+      // the key re-enters the mode afterwards.
+      await vpage.click("#source-dicomweb");
+      await vpage.locator("#remote-list button", { hasText: STUDY }).click();
+      await vpage.locator("#remote-list button", { hasText: SERIES }).click();
+      await vpage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+      await state(vpage, FETCHED);
+      // The panel-forced-visible check must not start from a page that
+      // itself opened the panel (review pass 1, S1). The source toggle
+      // closes the section again while nothing is displayed, and the
+      // Display action then runs from the hidden panel through the page's
+      // own button handler, so the activation's own forcing is what the
+      // panelHidden assertion below observes.
+      await vpage.click("#source-dicomweb");
+      assert.equal(await vpage.evaluate(() => document.getElementById("remote").hidden), true,
+        "the panel was not hidden before the display");
+      await vpage.evaluate(() => document.getElementById("remote-display").click());
+      await state(vpage, SHOWN);
+      await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+        && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      const shownState = await vpage.evaluate(() => ({ mode: activeViewport().zoomMode,
+        label: activeViewport().zoomLabel,
+        panelHidden: document.getElementById("remote").hidden }));
+      assert.equal(shownState.mode, "fit", "the held one-to-one mode survived the remote display");
+      assert.ok(/^\d+%$/.test(shownState.label),
+        `the record's label after display is ${JSON.stringify(shownState.label)}, not a fit percent`);
+      assert.equal(shownState.panelHidden, false, "the remote panel is not visible while the frame is shown");
+      assert.equal((await cornerLast()).includes("Zoom 1:1"), false,
+        "the remote canvas carries a Zoom 1:1 corner line");
+      const cornerBefore = await cornerLast();
+      await vpage.keyboard.press("\\");
+      assert.equal(await vpage.evaluate(() => document.getElementById("remote-state").textContent),
+        "1:1 is not available on the remote frame.", "the key's refusal is not on #remote-state");
+      assert.equal(await cornerLast(), cornerBefore, "the refusal wrote to the corner line");
+      assert.equal(await vpage.evaluate(() => activeViewport().zoomMode), "fit", "the refusal entered the mode");
+      await vpage.click("#remote-local");
+      await state(vpage, IDLE);
+      await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+      const releasedState = await vpage.evaluate(() => ({ mode: activeViewport().zoomMode,
+        label: activeViewport().zoomLabel,
+        remoteDisplayed: activeViewport().remoteDisplayed,
+        wrapperHidden: activeViewport().dom.remoteWrap.hidden }));
+      assert.equal(releasedState.remoteDisplayed, false);
+      assert.equal(releasedState.wrapperHidden, true, "the release left the remote wrapper shown");
+      assert.equal(releasedState.mode, "fit", "the release did not return the layout to fit");
+      assert.ok(/^\d+%$/.test(releasedState.label),
+        `the released label is ${JSON.stringify(releasedState.label)}, not a fit percent`);
+      assert.equal((await cornerLast()).includes("Zoom 1:1"), false,
+        "the released corner reads Zoom 1:1");
+      assert.deepEqual(await localStructure(), structureBefore, "the release disturbed the local series");
+      await vpage.keyboard.press("\\");
+      assert.equal(await vpage.evaluate(() => activeViewport().zoomMode), "one", "the key did not re-enter the mode");
+      await vpage.click("#fit");
+      assert.equal(await vpage.evaluate(() => activeViewport().zoomMode), "fit");
+      console.log("AC35: the held one-to-one mode drops to fit, the key refuses, the release restores and re-entry works");
+
+      // AC29 and AC24: the one routing path over a three-frame instance.
+      // Initial display, a decode miss on the step out, a resident hit on
+      // the step back, and the third frame's own record.
+      let mark = await seqMark();
+      const outboundMark = await vpage.evaluate(() => window.__f202V.outbound.length);
+      const decodeMark = await vpage.evaluate(() => window.__f202V.decodeFrames.length);
+      // The release button exists only while a frame is shown, and AC35
+      // released its display, so this display starts from the idle panel.
+      if (await vpage.evaluate(() => remoteOwner !== null && remoteOwner !== undefined)) {
+        await vpage.click("#remote-local");
+      }
+      await state(vpage, IDLE);
+      await vpage.locator("#remote-list button", { hasText: MASKED }).click();
+      await state(vpage, FETCHED);
+      await vpage.click("#remote-display");
+      await state(vpage, SHOWN);
+      await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+        && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      await waitPublish(mark);
+      assertRouting(await seqSince(mark), { miss: true });
+      await vpage.locator("#scrub").focus();
+      mark = await seqMark();
+      await vpage.keyboard.press("ArrowRight");
+      await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 1
+        && remoteOwner?.publishedFacts?.parseCount === 1);
+      await waitPublish(mark);
+      assertRouting(await seqSince(mark), { miss: true });
+      mark = await seqMark();
+      // AC24: the step to the third frame, on the one staged body.
+      await vpage.keyboard.press("ArrowRight");
+      await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 2
+        && remoteOwner?.publishedFacts?.parseCount === 1);
+      await waitPublish(mark);
+      assertRouting(await seqSince(mark), { miss: true });
+      mark = await seqMark();
+      await vpage.keyboard.press("ArrowLeft");
+      await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 1
+        && remoteOwner?.publishedFacts?.parseCount === 1);
+      await waitPublish(mark);
+      assertRouting(await seqSince(mark), { miss: false });
+      const route = await vpage.evaluate(({ outboundMark, decodeMark }) => ({ decodes: window.__f202V.decodeFrames.slice(decodeMark),
+        decodePostKeys: window.__f202V.decodePosts,
+        stages: window.__f202V.outbound.slice(outboundMark)
+          .filter((post) => post.kind === "stage" && post.role === "decode"),
+        bodiesToDecode: window.__f202V.outbound.slice(outboundMark)
+          .filter((post) => post.role === "decode" && post.transfers.includes("ArrayBuffer")).length,
+        parseCounts: window.__f202V.inbound.filter((entry) => entry.kind === "facts")
+          .map((entry) => entry.parseCount) }), { outboundMark, decodeMark });
+      // AC24: the body is staged exactly once, the bounded parse runs once
+      // per frame record, the per-frame messages carry frame indexes and no
+      // second body, and the third frame is the record's own.
+      assert.equal(route.stages.length, 1, `the body was staged ${route.stages.length} times`);
+      assert.deepEqual(route.stages[0].transfers, ["ArrayBuffer"],
+        "the stage did not transfer the body exactly once: the channel's decode end rode this spawn's first stage in AC35");
+      assert.equal(route.bodiesToDecode, 1,
+        `an ArrayBuffer reached the decode worker ${route.bodiesToDecode} times, not once`);
+      assert.deepEqual(route.decodes, [0, 1, 2], `the frame requests were ${JSON.stringify(route.decodes)}`);
+      assert.ok(route.decodePostKeys.every((keys) => !keys.includes("body")),
+        `a frame message carried a body: ${JSON.stringify(route.decodePostKeys)}`);
+      assert.ok(route.parseCounts.length > 0 && route.parseCounts.every((count) => count === 1),
+        `a frame record was parsed twice: ${JSON.stringify(route.parseCounts)}`);
+      assert.deepEqual(await vpage.evaluate(() => remoteOwner.publishedFacts.parseCount), 1);
+      console.log("AC29, AC24: the routing sequence holds and the third frame's record is parsed once on one staged body");
+
+      // AC31: over the drawn remote frame, with the corners toggled off and
+      // on, the cross enabled and the magnifier enabled and hovered, every
+      // local-derived element reads not rendered by computed style. The
+      // frame is the quadrants instance, so the byte read is exact.
+      await vpage.click("#remote-local");
+      await state(vpage, IDLE);
+      await vpage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+      await state(vpage, FETCHED);
+      await vpage.click("#remote-display");
+      await state(vpage, SHOWN);
+      await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+        && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      await vpage.click("#toggle-corners");
+      await vpage.click("#toggle-corners");
+      await vpage.click("#toggle-cross");
+      await vpage.click("#toggle-mag");
+      const remoteBox = await vpage.locator(".cell.active .remote-wrap canvas").boundingBox();
+      await vpage.mouse.move(remoteBox.x + remoteBox.width / 2, remoteBox.y + remoteBox.height / 2);
+      await vpage.evaluate(() => new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const walk = await vpage.evaluate(() => {
+        const cell = activeViewport().dom.cell;
+        const unseen = [];
+        const judge = (name, el, style) => {
+          const display = style.display;
+          if (display !== "none" && style.visibility !== "hidden") unseen.push({ name, display });
+        };
+        for (const el of cell.querySelectorAll(".overlay, .scale, .edge")) {
+          // The bottom-right corner is the remote display's own notice
+          // panel while a remote frame is shown, not a local-derived
+          // element, so it is judged by its text below and not here.
+          if (el.className === "overlay br") continue;
+          judge(el.className, el, getComputedStyle(el));
+        }
+        const refLines = cell.querySelector(".ref-lines");
+        if (refLines) judge(".ref-lines", refLines, refLines.style);
+        const ink = cell.querySelector(".ink");
+        if (ink && ink.childElementCount !== 0) unseen.push({ name: ".ink children", display: ink.childElementCount });
+        for (const id of ["cross-h", "cross-v", "cross-read", "mag"]) {
+          const el = document.getElementById(id);
+          if (!el) { unseen.push({ name: "#" + id, display: "absent" }); continue; }
+          judge("#" + id, el, getComputedStyle(el));
+        }
+        const notice = cell.querySelector(".overlay.br");
+        const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+        return { unseen, notice: notice ? notice.textContent : null,
+          canvasBox: canvas.getBoundingClientRect() };
+      });
+      assert.deepEqual(walk.unseen, [], `local-derived elements rendered over the remote frame: ${JSON.stringify(walk.unseen)}`);
+      // QUADRANTS carries no overlay and no shutter, so the remote notice
+      // corner's exact expected value is the empty notice, not any text
+      // that merely contains "remote" (review pass 1, S3).
+      assert.equal(walk.notice, "",
+        `the remote notice corner carries ${JSON.stringify(walk.notice)}, not the empty notice`);
+      assert.deepEqual(await remotePixels(vpage), [0, 64, 128, 255],
+        "the remote frame's bytes under the toggles");
+      console.log("AC31: the computed-visibility walk over the corners, scale, edges, ref-lines, ink, cross and magnifier is clean");
+
+      // AC34, the wrapper's visible box with the remote frame drawn, in
+      // tile mode and in an empty cell with no local frame loaded. Tile
+      // mode is armed on the local image first, because setTileMode refuses
+      // a remote-owned cell, and the remote frame is then displayed into
+      // that tiled cell.
+      await vpage.click("#remote-local");
+      await state(vpage, IDLE);
+      await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+      await vpage.keyboard.press("Shift+G");
+      await vpage.waitForFunction(() => activeViewport().tileMode, null, { timeout: 10000 });
+      await vpage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+      await state(vpage, FETCHED);
+      await vpage.click("#remote-display");
+      await state(vpage, SHOWN);
+      await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+        && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      const tileWalk = await vpage.evaluate(() => {
+        const cell = activeViewport().dom.cell;
+        const wrap = activeViewport().dom.remoteWrap;
+        const rect = wrap.getBoundingClientRect();
+        const labels = [...cell.querySelectorAll(".tile-label")]
+          .filter((label) => label.getBoundingClientRect().width > 0)
+          .map((label) => label.getBoundingClientRect());
+        // The stacking read, not only box containment: the element on top
+        // at each label's centre is the wrapper or something inside it, so
+        // a wrapper the local layout paints under is caught whatever the
+        // boxes say (review pass 1, D5).
+        const onTop = labels.every((box) => {
+          const at = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+          return at !== null && wrap.contains(at);
+        });
+        return { width: rect.width, height: rect.height, opacity: getComputedStyle(wrap).opacity,
+          labels: labels.length, onTop };
+      });
+      assert.ok(tileWalk.width > 0 && tileWalk.height > 0,
+        `the wrapper's box in tile mode is ${tileWalk.width} by ${tileWalk.height}`);
+      assert.equal(tileWalk.opacity, "1", "the wrapper is not opaque in tile mode");
+      assert.ok(tileWalk.labels > 0 && tileWalk.onTop,
+        "a visible tile-label is on top of the remote wrapper");
+      assert.deepEqual(await remotePixels(vpage), [0, 64, 128, 255],
+        "the remote frame survives tile mode");
+      // The empty cell: the remote frame moves to a cell with no local
+      // frame loaded, and .cell-empty sits beneath the wrapper there.
+      await vpage.click("#remote-local");
+      await state(vpage, IDLE);
+      await vpage.keyboard.press("Shift+G");
+      await vpage.waitForFunction(() => !activeViewport().tileMode, null, { timeout: 10000 });
+      await vpage.locator("#layout").click();
+      await vpage.locator('#layout-picker [data-columns="2"][data-rows="2"]').click();
+      await vpage.waitForFunction(() => viewports.length === 4, null, { timeout: 10000 });
+      await vpage.locator('.cell[data-cell="3"]').click();
+      await vpage.waitForFunction(() => activeViewport() === viewports[3], null, { timeout: 10000 });
+      await vpage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+      await state(vpage, FETCHED);
+      await vpage.click("#remote-display");
+      await state(vpage, SHOWN);
+      await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+        && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      const emptyWalk = await vpage.evaluate(() => {
+        const cell = activeViewport().dom.cell;
+        const wrap = activeViewport().dom.remoteWrap;
+        const rect = wrap.getBoundingClientRect();
+        const empty = cell.querySelector(".cell-empty");
+        const box = empty?.getBoundingClientRect();
+        // The same stacking read as the tile case: the element on top at
+        // the empty state's centre is the wrapper (review pass 1, D5).
+        const at = box ? document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) : null;
+        return { width: rect.width, height: rect.height,
+          emptyShown: empty ? !empty.hidden : false,
+          onTop: at !== null && wrap.contains(at) };
+      });
+      assert.ok(emptyWalk.width > 0 && emptyWalk.height > 0,
+        `the wrapper's box in an empty cell is ${emptyWalk.width} by ${emptyWalk.height}`);
+      assert.equal(emptyWalk.emptyShown, true, "the empty cell did not keep its .cell-empty state shown");
+      assert.equal(emptyWalk.onTop, true, ".cell-empty is on top of the remote wrapper");
+      // The byte read the row declares, not a width: the empty cell's
+      // remote canvas carries the drawn quadrants bytes.
+      assert.deepEqual(await remotePixels(vpage), [0, 64, 128, 255],
+        "the empty cell's remote canvas does not carry the drawn quadrants bytes");
+      console.log("AC34: the wrapper's box is non-zero in tile mode and in an empty cell, over both labels");
+
+      // AC34's after-fault case, the honest route the review names: the
+      // page's own showFault runs from a local preview refused at the
+      // network layer, the pattern colour.mjs and forget.mjs use, and the
+      // remote display then lands in the faulted cell (review pass 1, D6).
+      // The local image is cell 0's, so the fault is armed there.
+      await vpage.click("#remote-local");
+      await state(vpage, IDLE);
+      await vpage.locator('.cell[data-cell="0"]').click();
+      await vpage.waitForFunction(() => activeViewport() === viewports[0], null, { timeout: 10000 });
+      await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+      await vpage.route("**/preview", (route) => route.fulfill({ status: 500, body: "refused" }));
+      try {
+        await vpage.evaluate(() => { dropCache(); showIndex(activeViewport(), activeViewport().viewIndex); });
+        await vpage.waitForFunction(() => !activeViewport().dom.fault.hidden
+          && activeViewport().dom.fault.textContent.length > 0, null, { timeout: 30000 });
+        const faulted = await vpage.evaluate(() => ({ fault: !activeViewport().dom.fault.hidden,
+          text: activeViewport().dom.fault.textContent,
+          painted: activeViewport().paintedImage === null }));
+        assert.equal(faulted.fault, true, "the refused preview did not fault the cell");
+        assert.ok(faulted.text.includes("refused"),
+          `the fault text is ${JSON.stringify(faulted.text)}, not the refusal`);
+        assert.equal(faulted.painted, true, "the fault did not blank the cell's painted image");
+      } finally { await vpage.unroute("**/preview"); }
+      await vpage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+      await state(vpage, FETCHED);
+      await vpage.click("#remote-display");
+      await state(vpage, SHOWN);
+      await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+        && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      const faultWalk = await vpage.evaluate(() => {
+        const cell = activeViewport().dom.cell;
+        const wrap = activeViewport().dom.remoteWrap;
+        const rect = wrap.getBoundingClientRect();
+        const fault = cell.querySelector(".fault");
+        const box = fault?.getBoundingClientRect();
+        const at = box ? document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) : null;
+        return { width: rect.width, height: rect.height,
+          faultShown: fault ? !fault.hidden : false,
+          onTop: at !== null && wrap.contains(at) };
+      });
+      assert.ok(faultWalk.width > 0 && faultWalk.height > 0,
+        `the wrapper's box after a fault is ${faultWalk.width} by ${faultWalk.height}`);
+      assert.equal(faultWalk.faultShown, true, "the faulted cell did not keep its .fault state");
+      assert.equal(faultWalk.onTop, true, ".fault is on top of the remote wrapper");
+      assert.deepEqual(await remotePixels(vpage), [0, 64, 128, 255],
+        "the faulted cell's remote canvas does not carry the drawn quadrants bytes");
+      console.log("AC34: the wrapper's box is non-zero after a fault, over the fault state");
+      // Hand the cell back to AC6 healthy: the local route repaints from a
+      // served preview once the network refusal is gone.
+      await vpage.click("#remote-local");
+      await state(vpage, IDLE);
+      await vpage.evaluate(() => { dropCache(); showIndex(activeViewport(), activeViewport().viewIndex); });
+      await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+
+      // AC6: local A open, display remote B, open local A again. The local
+      // canvas is byte-identical as a whole snapshot, not four points, the
+      // key image survives, cache.released is the render session's own
+      // counted release read in the worker (review pass 1, D2), and the
+      // remote surface is gone from view (review pass 1, S2). The fault
+      // case above already released its display, so the walk starts idle
+      // and activates cell 0 again.
+      await state(vpage, IDLE);
+      await vpage.locator('.cell[data-cell="0"]').click();
+      await vpage.waitForFunction(() => activeViewport() === viewports[0], null, { timeout: 10000 });
+      await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+      const beforeBytes = await localCanvasBytes(vpage);
+      const beforeStructure = await localStructure();
+      assert.equal(beforeStructure.keys, 1, "the key image did not survive the earlier rows");
+      const renderWorker = vpage.workers().find((worker) =>
+        new URL(worker.url()).pathname === "/render-worker.js");
+      assert.ok(renderWorker, "the image route's render worker is observable");
+      const releasesBefore = await renderWorker.evaluate(() => self.__ocelliReleaseCount());
+      await vpage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+      await state(vpage, FETCHED);
+      await vpage.click("#remote-display");
+      await state(vpage, SHOWN);
+      await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+        && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      await vpage.click("#remote-local");
+      await state(vpage, IDLE);
+      await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+      assert.deepEqual(await localCanvasBytes(vpage), beforeBytes,
+        "the handback did not repaint the local image byte-for-byte");
+      assert.deepEqual(await localStructure(), beforeStructure, "the handback disturbed the local model");
+      assert.equal(await vpage.evaluate(() => activeViewport().remoteDisplayed), false);
+      assert.equal(await vpage.evaluate(() => activeViewport().dom.remoteWrap.hidden), true,
+        "the remote surface stayed in view after the handback");
+      const releasesAfter = await renderWorker.evaluate(() => self.__ocelliReleaseCount());
+      assert.equal(releasesAfter, releasesBefore + 1,
+        `the render session's counted cache releases read ${releasesBefore} before and ${releasesAfter} after the handback, not one cache.released`);
+      const labelsBack = await vpage.evaluate(() => {
+        const cell = activeViewport().dom.cell;
+        // The bottom-right corner is the remote panel's own notice, hidden
+        // again after the handback, so the local-derived labels are the
+        // other three corners.
+        return ["tl", "tr", "bl"].every((at) =>
+          getComputedStyle(cell.querySelector(".overlay." + at)).display !== "none");
+      });
+      assert.equal(labelsBack, true, "the local-derived labels did not return after the handback");
+      console.log("AC6: the handback is byte-identical, the key image survives, cache.released is the render session's counted release, and the remote surface is gone");
+
+      // Slice V4, S1. The counted release wrapper counts only a completed
+      // call. This page serves the render glue with the export's body
+      // replaced by a plain refusal, so the stage binds, the display draws,
+      // and the release is refused inside the wrapper itself. A wrapper that
+      // counted before the call answers this walk with one counted release
+      // (audit 2, S1). That the export is resolved once at setup is the
+      // wrapper's code, read in review, not something this row measures. The refused
+      // release is driven through the page's own pending entry, because the
+      // page's release path poisons the pair on a refusal and terminates the
+      // workers before the count could be read.
+      {
+        const releasePage = await sliceV.newPage();
+        releasePage.setDefaultTimeout(30000);
+        const releaseErrors = [];
+        releasePage.on("pageerror", (error) => { releaseErrors.push(error.message); console.error("page error", error.message); });
+        let doctored = 0;
+        await releasePage.route("**/lib/ocelli-wasm/ocelli_wasm.js", async (route) => {
+          const reply = await route.fetch();
+          const source = await reply.text();
+          const start = source.indexOf("export function release_series(series)");
+          assert.ok(start >= 0, "the served render glue carries no release_series export to refuse");
+          const end = source.indexOf("\n}", start);
+          assert.ok(end > start, "the render glue's release_series export has no closing brace");
+          doctored += 1;
+          await route.fulfill({ response: reply, contentType: "text/javascript; charset=utf-8",
+            body: source.slice(0, start) + "export function release_series(series) {\n"
+              + "    throw new Error(\"the suite refused the release\");\n" + source.slice(end) });
+        });
+        await releasePage.goto(origin);
+        await releasePage.click("#source-dicomweb");
+        await releasePage.locator("#remote-list button", { hasText: STUDY }).click();
+        await releasePage.locator("#remote-list button", { hasText: SERIES }).click();
+        await releasePage.locator("#remote-list button", { hasText: QUADRANTS }).click();
+        await state(releasePage, FETCHED);
+        await releasePage.click("#remote-display");
+        await state(releasePage, SHOWN);
+        await releasePage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+          && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+        assert.ok(doctored >= 1, "the doctored render glue was never served, so this row read the real module");
+        const releaseWorker = releasePage.workers().find((worker) =>
+          new URL(worker.url()).pathname === "/render-worker.js");
+        assert.ok(releaseWorker, "the doctored route's render worker is observable");
+        const countBefore = await releaseWorker.evaluate(() => self.__ocelliReleaseCount());
+        assert.equal(countBefore, 0, "the display counted a release before any release ran");
+        await releasePage.evaluate(() => {
+          const pair = remotePairs.get(remoteOwner.spawn);
+          const id = remoteNextRpcId();
+          pair.pending.set(id, { worker: "render", kind: "release", handle: (reply) => {
+            window.__f202RefusedRelease = { ok: reply.ok, code: reply.code ?? null };
+          } });
+          remotePost(pair, "render", { kind: "release", id, generation: remoteOwner.renderGeneration });
+        });
+        await releasePage.waitForFunction(() => window.__f202RefusedRelease !== undefined, null, { timeout: 30000 });
+        const refused = await releasePage.evaluate(() => window.__f202RefusedRelease);
+        assert.equal(refused.ok, false, "the release the doctored glue refuses was answered ok");
+        const countAfter = await releaseWorker.evaluate(() => self.__ocelliReleaseCount());
+        assert.equal(countAfter, 0,
+          `the refused release moved the count to ${countAfter}, so the wrapper counted a release that never returned`);
+        await state(releasePage, SHOWN);
+        assert.deepEqual(releaseErrors, []);
+        await releasePage.close();
+        console.log("S1: a refused release does not count");
+      }
+
+      assert.deepEqual(vErrors, []);
+    } finally { await sliceV.close(); }
   } finally {
     try { if (browser) await browser.close(); }
     finally {

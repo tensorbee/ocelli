@@ -37,7 +37,7 @@ function fixture(monochrome: boolean, colour: boolean) {
   // F-202. The composed page refuses the region on a cell a remote frame
   // owns. The fixture's cell is local unless a case marks it remote.
   const remote = new Set<number>();
-  const p = page(["applyRegion"], {
+  const p = page(["applyRegion", "mprCell"], {
     activeCell: 1,
     remoteOwns: (vp: { cell: number }) => remote.has(vp.cell),
     honourOwedDraw: owed,

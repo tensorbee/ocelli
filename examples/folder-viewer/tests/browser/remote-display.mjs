@@ -1,4 +1,4 @@
-/* global remoteDisplayBusy, remoteOwner, remotePairs, fileSerial, requestAnimationFrame, structuredClone */
+/* global remoteDisplayBusy, remoteOwner, remotePairs, fileSerial, requestAnimationFrame, structuredClone, remoteFlushBatch, self, MessagePort, MessageChannel, OffscreenCanvas, PointerEvent */
 // F-202 normal-worker single and multiframe controls. Synthetic files remain in memory.
 // PS3.3 C.11.2.1.3.2: LINEAR_EXACT centre127.5/width255 maps stored
 // 0,64,128,255 to the same display bytes. Large quadrant interiors avoid
@@ -11,6 +11,7 @@ import http from "node:http";
 import { longEl, shortEl, startViewer, stopViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright } from "./aspect.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
+import { ensureTrapProbe } from "./trap-probe.mjs";
 
 const STUDY = "2.25.202001";
 const SERIES = "2.25.202002";
@@ -22,6 +23,7 @@ const E = "2.25.202007";
 const WF = "2.25.202008";
 const FETCHED = "The remote instance is fetched and validated. Choose Display to show it. The local image is unchanged.";
 const SHOWN = "Showing the remote frame. Local tools are unavailable on it. Show local returns the local image.";
+const IDLE = "The DICOMweb panel is idle.";
 
 function text(value, nul = false) {
   return Buffer.from(value.length % 2 ? value + (nul ? "\0" : " ") : value, "ascii");
@@ -58,6 +60,219 @@ function image(uid, inverse) {
 
 // F-265 AC27, PS3.3 C.10.9.1.4.2/.7. The existing explicit-VR builders
 // write channel-fastest signed16 samples, with no pixel module or fake facts.
+// ---- F-202 slice V fixtures. Each mirrors a hand-computed fixture of
+// crates/ocelli-wasm/tests/remote_independent.rs, carries the same stored
+// values, and is cited by the acceptance row that reads it. All are
+// explicit VR little endian under the Secondary Capture SOP class, the
+// shape image() already stages successfully.
+const SC_SOP = "1.2.840.10008.5.1.4.1.1.7";
+
+function usWords(element, words) {
+  const out = Buffer.alloc(words.length * 2);
+  words.forEach((word, at) => out.writeUInt16LE(word, at * 2));
+  return shortEl(0x28, element, "US", out);
+}
+
+function flatInstance(uid, dataset) {
+  const meta = Buffer.concat([
+    longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", text(SC_SOP, true)),
+    shortEl(2, 3, "UI", text(uid, true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.1", true)),
+    shortEl(2, 0x12, "UI", text("2.25.202099", true))
+  ]);
+  const groupLength = Buffer.alloc(4); groupLength.writeUInt32LE(meta.length);
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta, ...dataset
+  ]);
+}
+
+// The monochrome image pixel head, PS3.3 C.7.6.3, in the element order the
+// Rust fixtures use: window pair, then rescale pair, then VOI LUT Function.
+function monoHead({ uid, photometric, columns, rows, representation, slope, intercept, center, width, fn }) {
+  const parts = [
+    shortEl(8, 0x16, "UI", text(SC_SOP, true)), shortEl(8, 0x18, "UI", text(uid, true)),
+    shortEl(8, 0x60, "CS", text("OT")),
+    shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
+    shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text(photometric)),
+    shortEl(0x28, 8, "IS", text("1")),
+    shortEl(0x28, 0x10, "US", u16(rows)), shortEl(0x28, 0x11, "US", u16(columns)),
+    shortEl(0x28, 0x100, "US", u16(16)), shortEl(0x28, 0x101, "US", u16(16)),
+    shortEl(0x28, 0x102, "US", u16(15)), shortEl(0x28, 0x103, "US", u16(representation))
+  ];
+  if (center !== null) parts.push(shortEl(0x28, 0x1050, "DS", text(center)));
+  if (width !== null) parts.push(shortEl(0x28, 0x1051, "DS", text(width)));
+  parts.push(shortEl(0x28, 0x1052, "DS", text(intercept)), shortEl(0x28, 0x1053, "DS", text(slope)));
+  if (fn !== null) parts.push(shortEl(0x28, 0x1056, "CS", text(fn)));
+  return parts;
+}
+
+// AC20's base frame at AC1's inputs, HLD 18.2 and 18.3, PS3.3 C.11.1 and
+// C.11.2.1.2: columns 4, rows 1, 16-bit words, Pixel Representation 1,
+// stored -160, -60, 40, 240, rescale 1 and 0, window 40/400, no VOI LUT
+// Function, so C.11.2.1.2.2's LINEAR default stands.
+function windowedMonoInstance(uid, photometric) {
+  const stored = Buffer.alloc(8);
+  [-160, -60, 40, 240].forEach((value, at) => stored.writeInt16LE(value, at * 2));
+  return flatInstance(uid, [
+    ...monoHead({ uid, photometric, columns: 4, rows: 1, representation: 1, slope: "1", intercept: "0", center: "40", width: "400", fn: null }),
+    longEl(0x7fe0, 0x10, "OW", stored)
+  ]);
+}
+
+// AC2, PS3.3 C.11.1 and C.11.2.1.2. A 2 by 1 unsigned instance stores 20
+// and 40, rescale slope 2 and intercept 0, so the modality values are 40
+// and 80, both exact in f32, and the same centre 40, width 400 LINEAR pair
+// draws them, hand-computed through C.11.2.1.2.1 as AC1's row:
+// ((80 - 39.5) / 399 + 0.5) * 255 = 153.383, drawn 153, and
+// ((40 - 39.5) / 399 + 0.5) * 255 = 127.819, drawn 128. Skipping the
+// rescale draws 115 and 128, a slope of 0.5 draws 109 and 115 and an
+// inverted slope draws 77 and 51, each distinct at the same positions.
+function slopeTwoInstance(uid) {
+  const stored = Buffer.alloc(4);
+  [20, 40].forEach((value, at) => stored.writeUInt16LE(value, at * 2));
+  return flatInstance(uid, [
+    ...monoHead({ uid, photometric: "MONOCHROME2", columns: 2, rows: 1, representation: 0, slope: "2", intercept: "0", center: "40", width: "400", fn: null }),
+    longEl(0x7fe0, 0x10, "OW", stored)
+  ]);
+}
+
+// AC3's invalid codestream, PS3.5 Annex A's 1.2.840.10008.1.2.5 and G.5.
+// A 1 by 2 8-bit MONOCHROME2 instance under RLE Lossless whose one
+// fragment is 28 bytes, shorter than the 64-byte RLE header, so the
+// bounded parse and the stage's registry lookup accept the body
+// and only the frame decode reads the codestream. The armed wrong-uid case
+// stages it: the identity triple check refuses `wrong-uid` before any
+// decode, and an implementation that decoded first would answer `decode`,
+// never `wrong-uid`. Mirrors the broken RLE fixture of
+// crates/ocelli-wasm/tests/remote_independent.rs.
+function brokenRleInstance(uid) {
+  const meta = Buffer.concat([
+    longEl(2, 1, "OB", Buffer.from([0, 1])),
+    shortEl(2, 2, "UI", text(SC_SOP, true)),
+    shortEl(2, 3, "UI", text(uid, true)),
+    shortEl(2, 0x10, "UI", text("1.2.840.10008.1.2.5", true)),
+    shortEl(2, 0x12, "UI", text("2.25.202099", true))
+  ]);
+  const groupLength = Buffer.alloc(4); groupLength.writeUInt32LE(meta.length);
+  const item = (bytes) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt16LE(0xfffe, 0); header.writeUInt16LE(0xe000, 2);
+    header.writeUInt32LE(bytes.length, 4);
+    return Buffer.concat([header, bytes]);
+  };
+  const fragment = Buffer.alloc(28); fragment.writeUInt32LE(7);
+  const pixel = Buffer.concat([
+    Buffer.from([0xe0, 0x7f, 0x10, 0x00]), Buffer.from("OB"), Buffer.from([0, 0]),
+    Buffer.from([0xff, 0xff, 0xff, 0xff]),
+    item(Buffer.alloc(0)), item(fragment),
+    Buffer.from([0xfe, 0xff, 0xdd, 0xe0, 0, 0, 0, 0])
+  ]);
+  return Buffer.concat([
+    Buffer.alloc(128), Buffer.from("DICM"), shortEl(2, 0, "UL", groupLength), meta,
+    shortEl(8, 0x16, "UI", text(SC_SOP, true)), shortEl(8, 0x18, "UI", text(uid, true)),
+    shortEl(8, 0x60, "CS", text("OT")),
+    shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
+    shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("MONOCHROME2")),
+    shortEl(0x28, 8, "IS", text("1")),
+    shortEl(0x28, 0x10, "US", u16(1)), shortEl(0x28, 0x11, "US", u16(2)),
+    shortEl(0x28, 0x100, "US", u16(8)), shortEl(0x28, 0x101, "US", u16(8)),
+    shortEl(0x28, 0x102, "US", u16(7)), shortEl(0x28, 0x103, "US", u16(0)),
+    shortEl(0x28, 0x1050, "DS", text("10")), shortEl(0x28, 0x1051, "DS", text("20")),
+    shortEl(0x28, 0x1052, "DS", text("0")), shortEl(0x28, 0x1053, "DS", text("1")),
+    shortEl(0x28, 0x1056, "CS", text("LINEAR_EXACT")),
+    pixel
+  ]);
+}
+
+// AC18, PS3.3 C.11.2.1.2.1 and C.11.2.1.3.2: AC1's four inputs plus 140,
+// the input that separates the two linear functions through the 1024-wide
+// ramp, LINEAR displaying 191.729 and drawing 192, LINEAR_EXACT displaying
+// 191.250 and drawing 191.
+function linearExactInstance(uid) {
+  const stored = Buffer.alloc(10);
+  [-160, -60, 40, 240, 140].forEach((value, at) => stored.writeInt16LE(value, at * 2));
+  return flatInstance(uid, [
+    ...monoHead({ uid, photometric: "MONOCHROME2", columns: 5, rows: 1, representation: 1, slope: "1", intercept: "0", center: "40", width: "400", fn: "LINEAR_EXACT" }),
+    longEl(0x7fe0, 0x10, "OW", stored)
+  ]);
+}
+
+// AC19, PS3.3 C.11.2.1.3.1: the 18.3 inputs over 2 by 2 pixels, row major
+// -160, 40, -60, 240, window 40/400, VOI LUT Function SIGMOID, drawn
+// 30, 128, 225, 69 through display_index's largest-code-not-past-half rule.
+function sigmoidInstance(uid) {
+  const stored = Buffer.alloc(8);
+  [-160, 40, -60, 240].forEach((value, at) => stored.writeInt16LE(value, at * 2));
+  return flatInstance(uid, [
+    ...monoHead({ uid, photometric: "MONOCHROME2", columns: 2, rows: 2, representation: 1, slope: "1", intercept: "0", center: "40", width: "400", fn: "SIGMOID" }),
+    longEl(0x7fe0, 0x10, "OW", stored)
+  ]);
+}
+
+// AC16, PS3.3 C.11.2.1.3.2: stored 0 to 99 over 10 by 10 unsigned, no
+// Window Center, no Window Width, no VOI LUT Sequence, rescale 1 and 0, so
+// the decode carries the automatic window over the 99 counted values and
+// the drawn bytes at stored 0, 16, 49, 82 and 98 are 0, 39, 125, 211, 253.
+function autoWindowInstance(uid) {
+  const stored = Buffer.alloc(200);
+  for (let value = 0; value < 100; value++) stored.writeUInt16LE(value, value * 2);
+  return flatInstance(uid, [
+    ...monoHead({ uid, photometric: "MONOCHROME2", columns: 10, rows: 10, representation: 0, slope: "1", intercept: "0", center: null, width: null, fn: null }),
+    longEl(0x7fe0, 0x10, "OW", stored)
+  ]);
+}
+
+// AC21, PS3.3 C.7.6.3.1.5's descriptor rule: 8-bit palette indices 2 and 5
+// over 1 by 2, twelve 8-bit entries, first mapped input 0, entry 2
+// (200, 100, 0) and entry 5 (0, 50, 250), every other entry black,
+// including the decoy entries 4 and 10 that a modality index would read
+// through the fixture's rescale slope 2.
+function paletteInstance(uid) {
+  const red = [0, 0, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const green = [0, 0, 100, 0, 0, 50, 0, 0, 0, 0, 0, 0];
+  const blue = [0, 0, 0, 0, 0, 250, 0, 0, 0, 0, 0, 0];
+  return flatInstance(uid, [
+    shortEl(8, 0x16, "UI", text(SC_SOP, true)), shortEl(8, 0x18, "UI", text(uid, true)),
+    shortEl(8, 0x60, "CS", text("OT")),
+    shortEl(0x20, 0xd, "UI", text(STUDY, true)), shortEl(0x20, 0xe, "UI", text(SERIES, true)),
+    shortEl(0x28, 2, "US", u16(1)), shortEl(0x28, 4, "CS", text("PALETTE COLOR")),
+    shortEl(0x28, 8, "IS", text("1")),
+    shortEl(0x28, 0x10, "US", u16(2)), shortEl(0x28, 0x11, "US", u16(1)),
+    shortEl(0x28, 0x100, "US", u16(8)), shortEl(0x28, 0x101, "US", u16(8)),
+    shortEl(0x28, 0x102, "US", u16(7)), shortEl(0x28, 0x103, "US", u16(0)),
+    shortEl(0x28, 0x1052, "DS", text("0")), shortEl(0x28, 0x1053, "DS", text("2")),
+    usWords(0x1101, [12, 0, 8]),
+    usWords(0x1102, [12, 0, 8]),
+    usWords(0x1103, [12, 0, 8]),
+    longEl(0x28, 0x1201, "OW", Buffer.from(red)),
+    longEl(0x28, 0x1202, "OW", Buffer.from(green)),
+    longEl(0x28, 0x1203, "OW", Buffer.from(blue)),
+    longEl(0x7fe0, 0x10, "OB", Buffer.from([2, 5]))
+  ]);
+}
+
+// AC17, PS3.3 C.11.2.1.2.2 and C.7.6.16.2.10: Window Center "10\40" and
+// Window Width "\400", so slot 0 holds a centre and no width and the first
+// usable slot is index 1, which the record's window_index names.
+function multiValuedWindowInstance(uid) {
+  const stored = Buffer.alloc(2); stored.writeUInt16LE(0);
+  return flatInstance(uid, [
+    ...monoHead({ uid, photometric: "MONOCHROME2", columns: 1, rows: 1, representation: 0, slope: "1", intercept: "0", center: "10\\40", width: "\\400", fn: null }),
+    longEl(0x7fe0, 0x10, "OW", stored)
+  ]);
+}
+
+const AUTOWIN = "2.25.202101";
+const MULTIVAL = "2.25.202102";
+const LEXACT = "2.25.202103";
+const SIGMOID = "2.25.202104";
+const MONO1 = "2.25.202105";
+const PALETTE = "2.25.202106";
+const MONO2 = "2.25.202107";
+const SLOPE2 = "2.25.202108";
+const BROKEN_RLE = "2.25.202109";
+
 function waveformImage(uid) {
   const sop = "1.2.840.10008.5.1.4.1.1.9.1.2";
   const sequence = (group, element, items) => longEl(group, element, "SQ", Buffer.concat(items.map(bytes => {
@@ -398,8 +613,16 @@ async function main() {
   const binary = process.env.F202_VIEWER_BINARY;
   if (!binary) throw new Error("F202_VIEWER_BINARY must name the separately built normal viewer");
   const port = await freePort(), origin = `http://127.0.0.1:${port}`;
-  const upstream = await startSyntheticDicomweb({ origin, study: STUDY, series: SERIES,
-    instances: [{ uid: A, part10: image(A, true) }, { uid: B, part10: image(B, false) }, { uid: C, part10: enhancedImage() }, { uid: D, part10: enhancedImage(D, true) }, { uid: E, part10: colourImage(E) }, { uid: WF, part10: waveformImage(WF) }] });
+  // The armed page origin is allocated before the upstream, whose CORS
+  // answers both relay origins.
+  const armedRelayPort = await freePort(), armedOrigin = `http://127.0.0.1:${armedRelayPort}`;
+  const upstream = await startSyntheticDicomweb({ origin, origins: [origin, armedOrigin], study: STUDY, series: SERIES,
+    instances: [{ uid: A, part10: image(A, true) }, { uid: B, part10: image(B, false) }, { uid: C, part10: enhancedImage() }, { uid: D, part10: enhancedImage(D, true) }, { uid: E, part10: colourImage(E) }, { uid: WF, part10: waveformImage(WF) },
+      { uid: AUTOWIN, part10: autoWindowInstance(AUTOWIN) }, { uid: MULTIVAL, part10: multiValuedWindowInstance(MULTIVAL) },
+      { uid: LEXACT, part10: linearExactInstance(LEXACT) }, { uid: SIGMOID, part10: sigmoidInstance(SIGMOID) },
+      { uid: MONO1, part10: windowedMonoInstance(MONO1, "MONOCHROME1") }, { uid: PALETTE, part10: paletteInstance(PALETTE) },
+      { uid: MONO2, part10: windowedMonoInstance(MONO2, "MONOCHROME2") }, { uid: SLOPE2, part10: slopeTwoInstance(SLOPE2) },
+      { uid: BROKEN_RLE, part10: brokenRleInstance(BROKEN_RLE) }] });
   const nativePort = await freePort();
   let viewer, browser, proxy;
   const observations = [];
@@ -891,6 +1114,733 @@ async function main() {
       await restoreLocal();assert.deepEqual(errors,[]);
       observations.push({case:"AC27-image-waveform-same-image-handback",bands,imageBefore,waveform,imageReturned,localRestored:true});
     } finally { await aspectContext.close(); }
+    // ------------------------------------------------------------------
+    // F-202 slice V, the browser half of the open acceptance rows. One
+    // fresh context carries its own observation wraps, so every count
+    // below is exact and no earlier section's state leaks in. Pixels are
+    // read only from the real transferred canvas through a scratch copy,
+    // the pattern the sections above use, and the expected bytes are the
+    // rows' hand values and the V1 Rust fixtures' hand values, never a
+    // reading of the draw.
+    const sliceV = await browser.newContext({ viewport: { width: 1100, height: 800 } });
+    try {
+      await sliceV.addInitScript(() => {
+        window.__f202V = { outbound: [], inbound: [], sequence: [], releases: [],
+          publishes: 0, decodeFrames: [], portPosts: [], portWrapLive: false };
+        const kindOf = (value) => value instanceof ArrayBuffer ? "ArrayBuffer"
+          : value instanceof MessagePort ? "MessagePort"
+          : value instanceof OffscreenCanvas ? "OffscreenCanvas" : typeof value;
+        const hasArrayBuffer = (value, depth) => {
+          if (depth > 8 || value === null || typeof value !== "object") return false;
+          if (value instanceof ArrayBuffer) return true;
+          // A typed array or a DataView is a view of its buffer, so a pixel
+          // export riding a message as a Uint8Array is caught here and not
+          // only as its numeric elements (review pass 1, D3).
+          if (ArrayBuffer.isView(value)) return true;
+          if (Array.isArray(value)) return value.some((entry) => hasArrayBuffer(entry, depth + 1));
+          return Object.values(value).some((entry) => hasArrayBuffer(entry, depth + 1));
+        };
+        const OriginalWorker = window.Worker;
+        window.Worker = class extends OriginalWorker {
+          constructor(url, options) {
+            super(url, options);
+            this.__role = new URL(String(url), location.href).pathname === "/decode-worker.js" ? "decode" : "render";
+            this.addEventListener("message", (event) => {
+              const data = event.data;
+              const facts = data && typeof data === "object" ? data.facts : undefined;
+              const entry = { role: this.__role, kind: data?.kind ?? null, via: data?.via ?? null,
+                resident: typeof data?.resident === "boolean" ? data.resident : null,
+                published: typeof data?.published === "number" ? data.published : null,
+                released: typeof data?.released === "boolean" ? data.released : null,
+                buffer: hasArrayBuffer(data, 0),
+                windowIndex: typeof facts?.windowIndex === "number" ? facts.windowIndex : null,
+                windowSource: typeof facts?.windowSource === "number" ? facts.windowSource : null,
+                parseCount: typeof facts?.parseCount === "number" ? facts.parseCount : null,
+                frame: typeof data?.frame === "number" ? data.frame : null };
+              window.__f202V.inbound.push(entry);
+              if (entry.kind === "facts") {
+                window.__f202V.sequence.push({ dir: "in", kind: "facts", via: entry.via, frame: entry.frame });
+              }
+              if (entry.kind === "status" && entry.resident !== null) {
+                window.__f202V.sequence.push({ dir: "in", kind: "status", resident: entry.resident, frame: entry.frame });
+              }
+              if (entry.kind === "status" && entry.published !== null) {
+                window.__f202V.publishes += 1;
+                window.__f202V.sequence.push({ dir: "in", kind: "publish" });
+              }
+              if (entry.kind === "status" && entry.released !== null && this.__role === "decode") {
+                window.__f202V.releases.push({ released: entry.released });
+              }
+            });
+          }
+          postMessage(...args) {
+            const message = args[0];
+            const transfer = Array.isArray(args[1]) ? args[1] : [];
+            window.__f202V.outbound.push({ role: this.__role, kind: message?.kind ?? null,
+              transfers: transfer.map(kindOf) });
+            if (this.__role === "decode" && message?.kind === "decode") {
+              window.__f202V.decodeFrames.push(message.frame);
+            }
+            if (this.__role === "render" && message?.kind === "commands") {
+              window.__f202V.sequence.push({ dir: "out", kind: "commands" });
+            }
+            if (this.__role === "render" && message?.kind === "show") {
+              window.__f202V.sequence.push({ dir: "out", kind: "show" });
+            }
+            return Reflect.apply(OriginalWorker.prototype.postMessage, this, args);
+          }
+        };
+        // AC12's port half. The row's init script wraps MessagePort too, so
+        // a page-relayed frame over a channel port is observed and not only
+        // the Worker posts (review pass 1, D3). The probe message proves
+        // the wrap is live on this page, so an empty record reads as an
+        // observed empty record and never as a dead wrap.
+        const OriginalPortPost = MessagePort.prototype.postMessage;
+        MessagePort.prototype.postMessage = function (...args) {
+          const transfer = Array.isArray(args[1]) ? args[1] : [];
+          window.__f202V.portPosts.push({ kind: args[0]?.kind ?? null, transfers: transfer.map(kindOf) });
+          return Reflect.apply(OriginalPortPost, this, args);
+        };
+        const probeChannel = new MessageChannel();
+        // The onmessage assignment is what enables a MessagePort's queue,
+        // so the probe's own reply proves both halves of the wrap.
+        probeChannel.port2.onmessage = () => { window.__f202V.portWrapLive = true; };
+        probeChannel.port1.postMessage({ kind: "wrap-probe" });
+      });
+      const vpage = await sliceV.newPage();
+      vpage.setDefaultTimeout(30000);
+      const vErrors = [];
+      vpage.on("pageerror", (error) => { vErrors.push(error.message); console.error("page error", error.message); });
+      // AC30's network log: every /lib/ocelli-wasm-decode request this
+      // context issues, in order.
+      const decodeRequests = [];
+      vpage.on("request", (request) => {
+        const path = new URL(request.url()).pathname;
+        if (path.startsWith("/lib/ocelli-wasm-decode")) decodeRequests.push(path);
+      });
+      await vpage.goto(origin);
+      // AC30, first clause: no decode module request before the first
+      // Display, neither at load nor on the local route.
+      assert.equal(decodeRequests.length, 0, "the decode module loaded before the first Display");
+      await vpage.click("#source-synthetic");
+      await vpage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+      assert.equal(decodeRequests.length, 0, "the decode module loaded on the local route");
+      const show = async (uid) => {
+        // The release button exists only while a remote frame is shown, so
+        // the first display of this context starts from the idle panel.
+        if (await vpage.evaluate(() => remoteOwner !== null && remoteOwner !== undefined)) {
+          await vpage.click("#remote-local");
+        }
+        await state(vpage, IDLE);
+        const button = vpage.locator("#remote-list button", { hasText: uid });
+        if (await button.count() === 0) {
+          await vpage.locator("#remote-list button", { hasText: STUDY }).click();
+          await vpage.locator("#remote-list button", { hasText: SERIES }).click();
+        }
+        await button.click();
+        await state(vpage, FETCHED);
+        await vpage.click("#remote-display");
+        await state(vpage, SHOWN);
+        await vpage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+          && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      };
+      // The drawn bytes of a non-square frame at named source pixels, read
+      // through a scratch canvas over the real transferred canvas. The
+      // drawn extent is the fit of the frame's columns and rows, centred.
+      const readGrid = (columns, rows, points) => vpage.evaluate(([columns, rows, marks]) => {
+        const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+        const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+        const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+        const scale = Math.min(canvas.width / columns, canvas.height / rows);
+        const width = columns * scale, height = rows * scale;
+        const left = (canvas.width - width) / 2, top = (canvas.height - height) / 2;
+        return marks.map(([x, y]) => [...ctx.getImageData(
+          Math.floor(left + (x + 0.5) * scale), Math.floor(top + (y + 0.5) * scale), 1, 1).data]);
+      }, [columns, rows, points]);
+      const waitByte = (columns, rows, point, expected) => vpage.waitForFunction(
+        ([columns, rows, point, expected]) => {
+          const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+          const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+          const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+          const scale = Math.min(canvas.width / columns, canvas.height / rows);
+          const width = columns * scale, height = rows * scale;
+          const left = (canvas.width - width) / 2, top = (canvas.height - height) / 2;
+          return ctx.getImageData(Math.floor(left + (point[0] + 0.5) * scale),
+            Math.floor(top + (point[1] + 0.5) * scale), 1, 1).data[0] === expected;
+        }, [columns, rows, point, expected], { timeout: 30000 });
+      // The same grid read against the pair's own canvas object, which
+      // exists from the bind onward, before the activation puts it in the
+      // wrapper. The bytes are the real transferred canvas's, never a stub.
+      const readPairGrid = (columns, rows, points) => vpage.evaluate(([columns, rows, marks]) => {
+        const canvas = remotePairs.get(remoteOwner.spawn).canvas;
+        const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+        const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+        const scale = Math.min(canvas.width / columns, canvas.height / rows);
+        const width = columns * scale, height = rows * scale;
+        const left = (canvas.width - width) / 2, top = (canvas.height - height) / 2;
+        return marks.map(([x, y]) => [...ctx.getImageData(
+          Math.floor(left + (x + 0.5) * scale), Math.floor(top + (y + 0.5) * scale), 1, 1).data]);
+      }, [columns, rows, points]);
+      // AC16 and AC20's settle hold, the way AC5 holds the flush. Only a
+      // flush that carries a prepared batch is held: the queued-frame flush
+      // that dispatches the show request passes through, so the display
+      // proceeds and the settle batch it schedules is the batch captured.
+      const holdSettle = () => vpage.evaluate(() => {
+        window.__f202VHold = { holding: true, held: false, pair: null };
+        if (!window.__f202VOriginalFlush) window.__f202VOriginalFlush = remoteFlushBatch;
+        window.remoteFlushBatch = (pair) => {
+          if (window.__f202VHold.holding && pair && pair.batch) {
+            window.__f202VHold.held = true;
+            window.__f202VHold.pair = pair;
+            return undefined;
+          }
+          return window.__f202VOriginalFlush(pair);
+        };
+      });
+      const releaseSettle = () => vpage.evaluate(() => {
+        window.__f202VHold.holding = false;
+        const heldPair = window.__f202VHold.pair;
+        window.remoteFlushBatch = window.__f202VOriginalFlush;
+        if (heldPair) remoteFlushBatch(heldPair);
+      });
+
+      // AC16, PS3.3 C.11.2.1.3.2. The windowless frame's first publish
+      // already carries the automatic window: the record's window_source is
+      // 1 and the settle batch precedes the first publish, so no
+      // unwindowed frame is ever drawn. The settle batch is held the way
+      // AC5 holds the flush, and the real canvas is read while it is held,
+      // so the observation is the publish itself and not the status
+      // sequence (review pass 1, D4). The drawn bytes at stored 0, 16,
+      // 49, 82 and 98 are the hand values 0, 39, 125, 211, 253 through the
+      // 1024-wide ramp.
+      {
+        await vpage.click("#source-dicomweb");
+        await vpage.locator("#remote-list button", { hasText: STUDY }).click();
+        await vpage.locator("#remote-list button", { hasText: SERIES }).click();
+        await vpage.locator("#remote-list button", { hasText: AUTOWIN }).click();
+        await state(vpage, FETCHED);
+        const seqMark = await vpage.evaluate(() => window.__f202V.sequence.length);
+        await holdSettle();
+        await vpage.click("#remote-display");
+        // The record's arrival means the commit ran. The settle batch it
+        // scheduled is still held on the page, so no settle can have
+        // published.
+        await vpage.waitForFunction((mark) => window.__f202V.sequence.slice(mark)
+          .some((e) => e.dir === "in" && e.kind === "facts"), seqMark, { timeout: 30000 });
+        await vpage.waitForFunction(() => window.__f202VHold.held && window.__f202VHold.pair !== null,
+          null, { timeout: 8000 });
+        const untouched = await readPairGrid(10, 10, [[0, 0], [6, 1], [9, 4], [2, 8], [8, 9]]);
+        assert.ok(untouched.every((rgba) => rgba[3] === 0),
+          `a frame was drawn before the settle batch left the page: ${JSON.stringify(untouched)}`);
+        await releaseSettle();
+        // The canvas publish rides the settle batch's reply, so the slice
+        // below is read only once that reply has landed.
+        await vpage.waitForFunction((mark) => window.__f202V.sequence.slice(mark)
+          .some((e) => e.dir === "in" && e.kind === "publish"), seqMark, { timeout: 30000 });
+        const windowed = await vpage.evaluate(() => ({ source: remoteOwner.publishedFacts.windowSource,
+          center: remoteOwner.remoteWindow?.center, width: remoteOwner.remoteWindow?.width }));
+        assert.equal(windowed.source, 1, "the first publish's record carries the automatic window source");
+        assert.equal(windowed.center, 49.99993896484375, "the automatic window's centre is not the counted-zero centre");
+        assert.equal(windowed.width, 97.9998779296875, "the automatic window's width is the margined percentile span");
+        const steps = await vpage.evaluate((mark) => window.__f202V.sequence.slice(mark)
+          .map((e) => e.dir + ":" + e.kind + (e.via ? ":" + e.via : "")), seqMark);
+        try {
+          const factsAt = steps.indexOf("in:facts:decode");
+          const publishAt = steps.indexOf("in:publish");
+          assert.ok(factsAt >= 0, `the first frame's record arrived through the decode route, steps ${JSON.stringify(steps)}`);
+          assert.ok(publishAt > factsAt, `the first publish preceded the record, steps ${JSON.stringify(steps)}`);
+          assert.ok(steps.slice(factsAt, publishAt).includes("out:commands"),
+            `no settle batch ran between the record and the first publish, steps ${JSON.stringify(steps)}`);
+          assert.equal(steps.slice(0, publishAt).filter((step) => step === "in:publish").length, 0,
+            "a windowless frame was drawn unwindowed before the window command");
+        } catch (error) { console.error("AC16 steps", JSON.stringify(steps)); throw error; }
+        const bytes = await readGrid(10, 10, [[0, 0], [6, 1], [9, 4], [2, 8], [8, 9]]);
+        assert.deepEqual(bytes, [0, 39, 125, 211, 253].map((v) => [v, v, v, 255]),
+          "the automatic window's drawn bytes at stored 0, 16, 49, 82, 98");
+        console.log("AC16: the windowless frame's first publish carries the automatic window, 0, 39, 125, 211, 253");
+      }
+
+      // AC1 and AC2, HLD 18.2 and 18.3, PS3.3 C.11, C.11.1 and
+      // C.11.2.1.2, on their own page so the six-display counts the rows
+      // below assert for this context stay six. The same scratch-canvas
+      // read over the real transferred canvas, the pattern of readGrid.
+      {
+        const wpage = await sliceV.newPage();
+        wpage.setDefaultTimeout(30000);
+        const showOn = async (page, uid) => {
+          if (await page.evaluate(() => remoteOwner !== null && remoteOwner !== undefined)) {
+            await page.click("#remote-local");
+            await state(page, IDLE);
+          }
+          const button = page.locator("#remote-list button", { hasText: uid });
+          if (await button.count() === 0) {
+            await page.locator("#remote-list button", { hasText: STUDY }).click();
+            await page.locator("#remote-list button", { hasText: SERIES }).click();
+          }
+          await button.click();
+          await state(page, FETCHED);
+          await page.click("#remote-display");
+          await state(page, SHOWN);
+          await page.waitForFunction(() => remoteOwner?.publishedFrame === 0
+            && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+        };
+        const gridOn = (page, columns, rows, points) => page.evaluate(([columns, rows, marks]) => {
+          const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+          const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+          const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+          const scale = Math.min(canvas.width / columns, canvas.height / rows);
+          const width = columns * scale, height = rows * scale;
+          const left = (canvas.width - width) / 2, top = (canvas.height - height) / 2;
+          return marks.map(([x, y]) => [...ctx.getImageData(
+            Math.floor(left + (x + 0.5) * scale), Math.floor(top + (y + 0.5) * scale), 1, 1).data]);
+        }, [columns, rows, points]);
+        await wpage.goto(origin);
+        await wpage.click("#source-dicomweb");
+        // AC1: the MONOCHROME2 4 by 1 instance at the stored values -160,
+        // -60, 40, 240, rescale 1 and 0, window 40/400 LINEAR draws the
+        // four LINEAR rows of HLD 18.3 through the 1024-wide ramp: the
+        // hand values 0, 64, 128, 255 of V1's Rust fixture, read in the
+        // browser off the real transferred canvas. A decode route that
+        // also applied the file window would draw 102, 143, 184, 255 at
+        // the same positions.
+        await showOn(wpage, MONO2);
+        const mono = await gridOn(wpage, 4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]]);
+        assert.deepEqual(mono.map((rgba) => rgba[0]), [0, 64, 128, 255],
+          "the MONOCHROME2 LINEAR bytes at -160, -60, 40, 240");
+        console.log("AC1: the MONOCHROME2 instance draws the hand LINEAR bytes 0, 64, 128, 255, read in the browser");
+        // AC2: the slope 2 instance's stored values 20 and 40 reach the
+        // modality values 40 and 80 through the rescale and draw 128 and
+        // 153 through the same window pair, the hand values of V1's Rust
+        // fixture, read in the browser. Skipping the rescale draws 115
+        // and 128 at the same positions.
+        await showOn(wpage, SLOPE2);
+        const slope = await gridOn(wpage, 2, 1, [[0, 0], [1, 0]]);
+        assert.deepEqual(slope.map((rgba) => rgba[0]), [128, 153],
+          "the slope 2 modality values 40 and 80 draw 128 and 153");
+        console.log("AC2: the slope 2 instance draws 128 and 153 through the rescale, read in the browser");
+        await wpage.close();
+      }
+
+      // AC17, PS3.3 C.11.2.1.2.2 and C.7.6.16.2.10. The multi-valued window
+      // with an empty first width slot applies slot 1, and the decode
+      // route's record names it: the browser reads window_index 1 off the
+      // relayed facts.
+      {
+        const inboundMark = await vpage.evaluate(() => window.__f202V.inbound.length);
+        await show(MULTIVAL);
+        const read = await vpage.evaluate(() => ({ index: remoteOwner.publishedFacts.windowIndex,
+          center: remoteOwner.remoteWindow?.center, width: remoteOwner.remoteWindow?.width }));
+        assert.equal(read.index, 1, "the record's window_index is not the first slot");
+        assert.equal(read.center, 40, "the applied centre is the second slot's");
+        assert.equal(read.width, 400, "the applied width is the second slot's");
+        const indexes = (await vpage.evaluate((mark) => window.__f202V.inbound.slice(mark), inboundMark))
+          .filter((entry) => entry.kind === "facts" && entry.windowIndex !== null)
+          .map((entry) => entry.windowIndex);
+        assert.ok(indexes.length > 0 && indexes.every((index) => index === 1),
+          `every relayed record names window_index 1, got ${JSON.stringify(indexes)}`);
+        console.log("AC17: the decode route's window_index names the first usable slot, read in the browser");
+      }
+
+      // AC18, PS3.3 C.11.2.1.2.1 and C.11.2.1.3.2. LINEAR_EXACT draws
+      // 0, 64, 128, 255, 191 at the 18.3 rows plus 140, where LINEAR would
+      // draw 192 at input 140 through the same ramp.
+      {
+        await show(LEXACT);
+        const bytes = await readGrid(5, 1, [[0, 0], [1, 0], [2, 0], [3, 0], [4, 0]]);
+        assert.deepEqual(bytes.map((rgba) => rgba[0]), [0, 64, 128, 255, 191],
+          "LINEAR_EXACT's drawn bytes at -160, -60, 40, 240, 140");
+        assert.deepEqual(await vpage.evaluate(() => remoteOwner.remoteWindow?.fn), "linear_exact",
+          "the session's window function is LINEAR_EXACT");
+        console.log("AC18: LINEAR_EXACT draws 191 at input 140, read in the browser");
+      }
+
+      // AC19, PS3.3 C.11.2.1.3.1. SIGMOID is not the ramp: the bytes are
+      // 30, 128, 225, 69 at the row-major inputs -160, 40, -60, 240,
+      // distinct from the LINEAR bytes 0, 64, 128, 255.
+      {
+        await show(SIGMOID);
+        const bytes = await readGrid(2, 2, [[0, 0], [1, 0], [0, 1], [1, 1]]);
+        assert.deepEqual(bytes.map((rgba) => rgba[0]), [30, 128, 69, 225],
+          "SIGMOID's drawn bytes at the row-major pixels -160, 40, -60, 240");
+        assert.deepEqual(await vpage.evaluate(() => remoteOwner.remoteWindow?.fn), "sigmoid",
+          "the session's window function is SIGMOID");
+        console.log("AC19: SIGMOID draws 30, 128, 225, 69, read in the browser");
+      }
+
+      // AC20, PS3.3 C.11.6 and C.7.6.3.1.2. The MONOCHROME1 frame at AC1's
+      // inputs draws inverted first, 255, 191, 127, 0, and the user's
+      // invert toggle replaces the explicit shape: toggle-off draws the
+      // LINEAR bytes 0, 64, 128, 255 and toggle-on restores 255, 191, 127,
+      // 0, one inverse in the chain each time. The settle hold reads the
+      // canvas before the first settle batch leaves, so a publish before
+      // the batch that carries KIND_SET_INVERT(true) is caught on the
+      // canvas itself (review pass 1, D4).
+      {
+        // The pair canvas still carries the previous display's published
+        // bytes here, which is exactly the baseline the hold compares
+        // against. Both reads target the pair's own canvas, because the
+        // release empties the wrapper and the activation repopulates it
+        // only at the settle reply.
+        const before = await readPairGrid(4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]]);
+        if (await vpage.evaluate(() => remoteOwner !== null && remoteOwner !== undefined)) {
+          await vpage.click("#remote-local");
+        }
+        await state(vpage, IDLE);
+        await vpage.locator("#remote-list button", { hasText: MONO1 }).click();
+        await state(vpage, FETCHED);
+        const seqMark = await vpage.evaluate(() => window.__f202V.sequence.length);
+        await holdSettle();
+        await vpage.click("#remote-display");
+        await vpage.waitForFunction((mark) => window.__f202V.sequence.slice(mark)
+          .some((e) => e.dir === "in" && e.kind === "facts"), seqMark, { timeout: 30000 });
+        await vpage.waitForFunction(() => window.__f202VHold.held && window.__f202VHold.pair !== null,
+          null, { timeout: 8000 });
+        const during = await readPairGrid(4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]]);
+        assert.deepEqual(during, before,
+          "a frame was published before the settle batch that carries KIND_SET_INVERT(true)");
+        await releaseSettle();
+        await vpage.waitForFunction((mark) => window.__f202V.sequence.slice(mark)
+          .some((e) => e.dir === "in" && e.kind === "publish"), seqMark, { timeout: 30000 });
+        assert.equal(await vpage.evaluate(() => remoteOwner.remoteInvert), true,
+          "the record's inversion opened the remote session inverted");
+        assert.deepEqual((await readGrid(4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]])).map((rgba) => rgba[0]),
+          [255, 191, 127, 0], "the initial draw is inverted");
+        await vpage.click("#invert");
+        await waitByte(4, 1, [0, 0], 0);
+        assert.equal(await vpage.evaluate(() => remoteOwner.remoteInvert), false);
+        assert.deepEqual((await readGrid(4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]])).map((rgba) => rgba[0]),
+          [0, 64, 128, 255], "toggle-off draws the LINEAR bytes");
+        await vpage.click("#invert");
+        await waitByte(4, 1, [0, 0], 255);
+        assert.equal(await vpage.evaluate(() => remoteOwner.remoteInvert), true);
+        assert.deepEqual((await readGrid(4, 1, [[0, 0], [1, 0], [2, 0], [3, 0]])).map((rgba) => rgba[0]),
+          [255, 191, 127, 0], "toggle-on restores the inverse bytes");
+        console.log("AC20: MONOCHROME1 opens inverted and the toggle replaces the explicit shape both ways");
+      }
+
+      // AC21, PS3.3 C.7.6.3.1.5. The STORED index maps through the palette
+      // decode side: entries (200, 100, 0) and (0, 50, 250) at indices 2
+      // and 5, while the rescale slope 2 would send a modality index to the
+      // black entries 4 and 10.
+      {
+        await show(PALETTE);
+        const bytes = await readGrid(1, 2, [[0, 0], [0, 1]]);
+        assert.deepEqual(bytes, [[200, 100, 0, 255], [0, 50, 250, 255]],
+          "the palette entries at the stored indices 2 and 5");
+        console.log("AC21: the palette maps the stored index, (200, 100, 0) and (0, 50, 250)");
+      }
+
+      // AC14, the image route's zero counters, read directly in the render
+      // worker through its named probe while the drawn bytes are on screen.
+      {
+        const renderWorker = vpage.workers().find((worker) =>
+          new URL(worker.url()).pathname === "/render-worker.js");
+        assert.ok(renderWorker, "the image route's render worker is observable");
+        const counters = await renderWorker.evaluate(() => self.__ocelliWorkerCounters());
+        assert.deepEqual(counters, { adapterRequests: 0, webglContextAttempts: 0 },
+          "the image route's render worker requests no adapter and attempts no WebGL2 context");
+        // AC14, the declared source check: the worker script names
+        // requestAdapter only inside the counted wrapper, once in its
+        // comment and once as the counted call inside countedRequestAdapter.
+        {
+          const { readFileSync } = await import("node:fs");
+          const lines = readFileSync(new URL("../../src/render-worker.js", import.meta.url), "utf8").split("\n");
+          const sites = lines.map((line, at) => [at + 1, line])
+            .filter(([, line]) => line.includes("requestAdapter"));
+          assert.equal(sites.length, 2,
+            `requestAdapter is named ${sites.length} times, not in one counted wrapper and its comment`);
+          const wrapper = lines.findIndex((line) => line.includes("function countedRequestAdapter"));
+          const counted = sites.find(([, line]) => line.includes("return navigator.gpu.requestAdapter"));
+          assert.ok(wrapper >= 0 && counted && counted[0] > wrapper && counted[0] - wrapper <= 4,
+            "the requestAdapter call site sits outside the counted wrapper");
+        }
+        console.log("AC14: the image route's render worker counters read zero in the worker");
+      }
+
+      // AC12's driver pin: five pointer events in one task join one batch,
+      // and the batch leaves the page as one packed buffer, one commands
+      // post, never one post per event.
+      {
+        await vpage.keyboard.press("w");
+        const commandsBefore = await vpage.evaluate(() =>
+          window.__f202V.outbound.filter((post) => post.kind === "commands").length);
+        await vpage.evaluate(() => {
+          const canvas = activeViewport().dom.remoteWrap.querySelector("canvas");
+          const box = canvas.getBoundingClientRect();
+          const x = box.left + box.width / 2, y = box.top + box.height / 2;
+          const event = (type, dx, dy) => canvas.dispatchEvent(new PointerEvent(type, {
+            bubbles: true, cancelable: true, pointerId: 1, isPrimary: true,
+            clientX: x + dx, clientY: y + dy, buttons: type === "pointerup" ? 0 : 1 }));
+          event("pointerdown", 0, 0);
+          event("pointermove", 10, 0);
+          event("pointermove", 20, 0);
+          event("pointermove", 30, 0);
+          event("pointerup", 30, 0);
+        });
+        await vpage.waitForFunction((before) =>
+          window.__f202V.outbound.filter((post) => post.kind === "commands").length > before,
+        commandsBefore, { timeout: 30000 });
+        const commands = await vpage.evaluate((before) =>
+          window.__f202V.outbound.filter((post) => post.kind === "commands").slice(before), commandsBefore);
+        assert.equal(commands.length, 1,
+          `five pointer events produced ${commands.length} command batches, not one`);
+        assert.deepEqual(commands[0].transfers, ["ArrayBuffer"],
+          "the batch left the page as one packed buffer, not a copy");
+        console.log("AC12: five pointer events left the page as one packed command buffer");
+      }
+
+      // AC5: a command batch prepared before a close is not posted after
+      // it. The page's own flush is held while a window batch is queued,
+      // the display is closed, and the held batch is then offered to the
+      // flush: no commands post and no publish may follow the close.
+      {
+        const commandsBefore = await vpage.evaluate(() =>
+          window.__f202V.outbound.filter((post) => post.kind === "commands").length);
+        await vpage.evaluate(() => {
+          window.__f202V5 = { holding: false, pending: false, pair: null };
+          const actual = remoteFlushBatch;
+          window.remoteFlushBatch = (pair) => {
+            if (!window.__f202V5.holding) return actual(pair);
+            window.__f202V5.pending = true;
+            if (pair.batch) window.__f202V5.pair = pair;
+            return undefined;
+          };
+          window.__f202V5.holding = true;
+        });
+        const at = await vpage.locator(".cell.active .remote-wrap canvas").boundingBox();
+        assert.ok(at, "the remote cell has a canvas to drag");
+        await vpage.mouse.move(at.x + at.width / 2, at.y + at.height / 2);
+        await vpage.mouse.down();
+        await vpage.mouse.move(at.x + at.width / 2 + 40, at.y + at.height / 2 - 30, { steps: 4 });
+        await vpage.mouse.up();
+        await vpage.waitForFunction(() => window.__f202V5.pair !== null, null, { timeout: 8000 });
+        const publishesBefore = await vpage.evaluate(() => window.__f202V.publishes);
+        await vpage.click("#remote-local");
+        await state(vpage, IDLE);
+        await vpage.evaluate(() => { window.__f202V5.holding = false; });
+        await vpage.evaluate(() => {
+          if (window.__f202V5.pair) remoteFlushBatch(window.__f202V5.pair);
+        });
+        await vpage.evaluate(() => new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const after = await vpage.evaluate(() => ({
+          publishes: window.__f202V.publishes,
+          commands: window.__f202V.outbound.filter((post) => post.kind === "commands").length,
+          owner: remoteOwner === null || remoteOwner === undefined ? null : remoteOwner.spawn
+        }));
+        assert.equal(after.commands, commandsBefore, "a held batch was posted after the close");
+        assert.equal(after.publishes, publishesBefore, "a held batch published after the close");
+        assert.equal(after.owner, null, "the close left an owner behind");
+        console.log("AC5: the batch held across the close was neither posted nor published");
+      }
+
+      // AC30, later clauses: the lazy load happens at the first Display
+      // only, as the glue script and the module it fetches, and no display
+      // re-fetches either one.
+      assert.equal(decodeRequests.length, 2,
+        `the decode module was requested ${decodeRequests.length} times over six displays, not exactly the lazy glue and module pair`);
+      assert.deepEqual([...new Set(decodeRequests)].sort(),
+        ["/lib/ocelli-wasm-decode/ocelli_wasm.js", "/lib/ocelli-wasm-decode/ocelli_wasm_bg.wasm"],
+        `the lazy load fetched ${JSON.stringify(decodeRequests)}`);
+      assert.deepEqual(await vpage.evaluate(() => [...window.__f202V.decodeFrames]),
+        [0, 0, 0, 0, 0, 0], "each display decoded its own first frame");
+
+      // AC12, the exact outbound transfer set over the whole image route.
+      {
+        const outbound = await vpage.evaluate(() => window.__f202V.outbound);
+        const decodeStages = outbound.filter((post) => post.role === "decode" && post.kind === "stage");
+        const renderStages = outbound.filter((post) => post.role === "render" && post.kind === "stage");
+        const commands = outbound.filter((post) => post.kind === "commands");
+        assert.equal(decodeStages.length, 6, "one body stage per display");
+        decodeStages.forEach((post, at) => {
+          assert.deepEqual(post.transfers, at === 0 ? ["ArrayBuffer", "MessagePort"] : ["ArrayBuffer"],
+            `decode stage ${at} transfers ${JSON.stringify(post.transfers)}`);
+        });
+        assert.equal(renderStages.length, 6, "one render stage per display");
+        renderStages.forEach((post, at) => {
+          assert.deepEqual(post.transfers, at === 0 ? ["OffscreenCanvas", "MessagePort"] : [],
+            `render stage ${at} transfers ${JSON.stringify(post.transfers)}`);
+        });
+        assert.equal(outbound.filter((post) => post.transfers.includes("MessagePort")).length, 2,
+          "exactly one MessagePort per worker end left the page");
+        assert.equal(outbound.filter((post) => post.transfers.includes("OffscreenCanvas")).length, 1,
+          "exactly one OffscreenCanvas left the page");
+        assert.ok(commands.length > 0, "the route posted command batches");
+        commands.forEach((post) => {
+          assert.deepEqual(post.transfers, ["ArrayBuffer"],
+            `a command batch transferred ${JSON.stringify(post.transfers)}`);
+        });
+        const other = outbound.filter((post) => post.kind !== "stage" && post.kind !== "commands"
+          && post.transfers.length > 0);
+        assert.deepEqual(other, [], "no other outbound post carried a transfer");
+        const inboundBuffers = (await vpage.evaluate(() => window.__f202V.inbound))
+          .filter((entry) => entry.buffer);
+        assert.deepEqual(inboundBuffers, [], "an inbound message carried an ArrayBuffer or a view of one");
+        // The port wrap's own half: the wrap is live, and no page-side port
+        // post carried a transfer, so a frame relayed over a channel port
+        // is impossible to miss here.
+        const ports = await vpage.evaluate(() => ({ live: window.__f202V.portWrapLive,
+          posts: window.__f202V.portPosts }));
+        assert.equal(ports.live, true, "the MessagePort postMessage wrap never ran on this page");
+        assert.ok(ports.posts.length >= 1 && ports.posts.every((post) => post.transfers.length === 0),
+          `a page-side port post carried a transfer: ${JSON.stringify(ports.posts)}`);
+        console.log(`AC12: the image route's outbound set is exact over ${decodeStages.length} stages and ${commands.length} batches`);
+      }
+
+      assert.deepEqual(vErrors, []);
+      console.log("AC30: /lib/ocelli-wasm-decode loaded lazily, exactly once, with no re-fetch");
+    } finally { await sliceV.close(); }
+
+    // The unarmed page ignores the wrong-uid query flag: no arming
+    // bootstrap, no flag list, so the query string arms nothing. The same
+    // holds for the probe-adapter flag (review pass 1, N2): the unarmed
+    // page displays a frame and the render worker's own counters still
+    // read zero, so the flag armed no counted attempt.
+    {
+      const unarmedFlag = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+      try {
+        await unarmedFlag.goto(origin + "/?ocelli-test-wrong-uid");
+        assert.equal(await unarmedFlag.evaluate(() =>
+          window.__ocelliTestArming === undefined && window.__ocelliTestFlags === undefined), true,
+          "the unarmed page armed from the wrong-uid query flag");
+      } finally { await unarmedFlag.close(); }
+      const unarmedProbe = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+      try {
+        await unarmedProbe.goto(origin + "/?ocelli-test-probe-adapter");
+        assert.equal(await unarmedProbe.evaluate(() =>
+          window.__ocelliTestArming === undefined && window.__ocelliTestFlags === undefined), true,
+          "the unarmed page armed from the probe-adapter query flag");
+        await unarmedProbe.click("#source-synthetic");
+        await unarmedProbe.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+        await unarmedProbe.click("#source-dicomweb");
+        await unarmedProbe.locator("#remote-list button", { hasText: STUDY }).click();
+        await unarmedProbe.locator("#remote-list button", { hasText: SERIES }).click();
+        await unarmedProbe.locator("#remote-list button", { hasText: A }).click();
+        await state(unarmedProbe, FETCHED);
+        await unarmedProbe.click("#remote-display");
+        await state(unarmedProbe, SHOWN);
+        await unarmedProbe.waitForFunction(() => remoteOwner?.publishedFrame === 0
+          && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+        const probeWorker = unarmedProbe.workers().find((worker) =>
+          new URL(worker.url()).pathname === "/render-worker.js");
+        assert.ok(probeWorker, "the unarmed probe page's render worker is observable");
+        const counters = await probeWorker.evaluate(() => self.__ocelliWorkerCounters());
+        assert.deepEqual(counters, { adapterRequests: 0, webglContextAttempts: 0 },
+          `the unarmed probe page's counters read ${JSON.stringify(counters)}, not zero`);
+      } finally { await unarmedProbe.close(); }
+    }
+
+    // AC3 and AC14's positive controls, over the same release binary with
+    // the arming setting on its own relay, the way worker.mjs's trap cases
+    // arm their page.
+    // The armed server serves the trap-probe builds, not pkg-decode, so a
+    // stale probe would judge older wasm: rebuild it the way worker.mjs does.
+    for (const which of ["decode", "render"]) {
+      const problem = ensureTrapProbe(which);
+      if (problem) throw new Error(problem);
+    }
+    const armedNativePort = await freePort();
+    const armedViewer = await startViewer(binary, { OCELLI_PORT: String(armedNativePort),
+      OCELLI_TEST_ARMING: "1",
+      OCELLI_VIEWER_STUDIES_SERVICE_URL: upstream.url, OCELLI_VIEWER_WADO_URI_URL: upstream.url + "/wado" });
+    const armedProxy = await relay(armedRelayPort, armedNativePort);
+    let armedBrowser;
+    try {
+      const { chromium } = await loadPlaywright();
+      armedBrowser = await chromium.launch();
+      // AC3. The one-shot wrong-uid flag replaces the expected instance UID
+      // in the stage arguments only, so the provider's receipt and the
+      // native validation pass, and the decode route's triple check refuses
+      // wrong-uid before decode. The staged body is the broken RLE
+      // instance, whose codestream cannot decode, so an implementation that
+      // decoded first would answer `decode`, never `wrong-uid`: the stage
+      // sentence below pins the refusal before decode and the body that
+      // fails decode is not what answers. The status names the code and the
+      // previously drawn local frame is retained byte-identically. The flag
+      // is one shot: the next Display stages the valid pair and shows it.
+      const wrongPage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+      wrongPage.setDefaultTimeout(30000);
+      const wrongErrors = [];
+      wrongPage.on("pageerror", (error) => { wrongErrors.push(error.message); console.error("page error", error.message); });
+      await wrongPage.goto(armedOrigin + "/?ocelli-test-wrong-uid");
+      assert.equal(await wrongPage.evaluate(() => window.__ocelliTestArming === true
+        && Array.isArray(window.__ocelliTestFlags)
+        && window.__ocelliTestFlags.includes("ocelli-test-wrong-uid")), true,
+        "the armed page did not take the wrong-uid flag");
+      await wrongPage.click("#source-synthetic");
+      await wrongPage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+      const localSnapshot = () => wrongPage.evaluate(() => {
+        const canvas = document.querySelector(".cell.active canvas.view");
+        const copy = document.createElement("canvas"); copy.width = canvas.width; copy.height = canvas.height;
+        const ctx = copy.getContext("2d"); ctx.drawImage(canvas, 0, 0);
+        return [...ctx.getImageData(0, 0, canvas.width, canvas.height).data];
+      });
+      const localBefore = await localSnapshot();
+      await wrongPage.click("#source-dicomweb");
+      await wrongPage.locator("#remote-list button", { hasText: STUDY }).click();
+      await wrongPage.locator("#remote-list button", { hasText: SERIES }).click();
+      await wrongPage.locator("#remote-list button", { hasText: BROKEN_RLE }).click();
+      await state(wrongPage, FETCHED);
+      await wrongPage.click("#remote-display");
+      // The stage refusal is the stage sentence, not the decode sentence:
+      // an implementation that decoded first would answer through
+      // "The remote frame could not be decoded. Code ...", so the stage
+      // sentence is what pins the refusal before decode. The sentence now
+      // names the decode route's own refusal code (review pass 1, D1), so
+      // the case asserts `wrong-uid` by name and a malformed UID the
+      // worker refuses under another name cannot pass for it.
+      await state(wrongPage, "The remote instance could not be staged. wrong-uid.");
+      assert.equal(await wrongPage.evaluate(() => activeViewport().remoteDisplayed), false,
+        "the wrong-uid refusal left the cell remote");
+      assert.deepEqual(await localSnapshot(), localBefore,
+        "the wrong-uid refusal did not retain the previously drawn frame");
+      // One shot: the flag is consumed, so the retry stages the real UID.
+      await wrongPage.locator("#remote-list button", { hasText: B }).click();
+      await state(wrongPage, FETCHED);
+      await wrongPage.click("#remote-display");
+      await state(wrongPage, SHOWN);
+      assert.deepEqual(await wrongPage.evaluate(() => remoteOwner.publishedFacts.parseCount), 1);
+      assert.deepEqual(wrongErrors, []);
+      await wrongPage.close();
+      console.log("AC3: the armed wrong-uid flag is refused at the stage, before decode, and retains the drawn frame");
+
+      // AC14's positive control. The armed page sends probeAdapter once on
+      // the render stage, the counted wrapper makes one real attempt, and
+      // the worker's own counters read 1 and 0. The control does not need
+      // an adapter to resolve.
+      const probePage = await armedBrowser.newPage({ viewport: { width: 1100, height: 800 } });
+      probePage.setDefaultTimeout(30000);
+      await probePage.goto(armedOrigin + "/?ocelli-test-probe-adapter");
+      assert.equal(await probePage.evaluate(() => window.__ocelliTestArming === true
+        && Array.isArray(window.__ocelliTestFlags)
+        && window.__ocelliTestFlags.includes("ocelli-test-probe-adapter")), true,
+        "the armed page did not take the probe-adapter flag");
+      await probePage.click("#source-synthetic");
+      await probePage.waitForFunction(() => activeViewport()?.paintedImage && !activeViewport().liveBusy);
+      await probePage.click("#source-dicomweb");
+      await probePage.locator("#remote-list button", { hasText: STUDY }).click();
+      await probePage.locator("#remote-list button", { hasText: SERIES }).click();
+      await probePage.locator("#remote-list button", { hasText: A }).click();
+      await state(probePage, FETCHED);
+      await probePage.click("#remote-display");
+      await state(probePage, SHOWN);
+      await probePage.waitForFunction(() => remoteOwner?.publishedFrame === 0
+        && remoteOwner?.publishedFacts !== null && remoteOwner?.publishedFacts !== undefined);
+      const probeWorker = probePage.workers().find((worker) =>
+        new URL(worker.url()).pathname === "/render-worker.js");
+      assert.ok(probeWorker, "the armed route's render worker is observable");
+      const counters = await probeWorker.evaluate(() => self.__ocelliWorkerCounters());
+      assert.deepEqual(counters, { adapterRequests: 1, webglContextAttempts: 0 },
+        `the armed probe's counters read ${JSON.stringify(counters)}, not one counted adapter attempt`);
+      await probePage.close();
+      console.log("AC14: the armed adapter probe moved one counted requestAdapter attempt");
+    } finally {
+      try { if (armedBrowser) await armedBrowser.close(); }
+      finally {
+        try { await armedProxy.close(); }
+        finally { await stopViewer(armedViewer.child); }
+      }
+    }
     console.log(JSON.stringify({ scope: "actual normal workers and WASM, CPU canvas single and multiframe controls", observations }));
   } finally {
     try { if (browser) await browser.close(); }

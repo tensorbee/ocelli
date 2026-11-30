@@ -57,7 +57,7 @@ USAGE
 GATES=(
   "fmt|no|cargo fmt --all --check"
   "clippy|no|cargo clippy --workspace --all-targets -- -D warnings"
-  "test|no|cargo test --workspace, beside it the video-worker and mpeg2-worker suites of ocelli-wasm (F-242)"
+  "test|no|cargo test --workspace, beside it the video-worker, mpeg2-worker and volume-worker suites and the volume-worker host lint of ocelli-wasm (F-242, F-203)"
   "vendor-tests|no|both vendored crates' library tests, offline and locked (F-239, D-31)"
   "bindgen|no|wasm-bindgen confined to ocelli-wasm (HLD 15.3, decision D2)"
   "unsafe|no|no unsafe outside the two permitted files (HLD 27.2 R5)"
@@ -67,7 +67,7 @@ GATES=(
   "errors|no|error codes agree across Rust, TypeScript and the registry (HLD 23)"
   "panic|no|the wasm panic record survives the trap and needs no export (HLD 23)"
   "bench|no|the benchmark harness's registry, refusals and pins (E1.6, HLD 26)"
-  "viewer-browser|no|the folder viewer in headless Chromium: aspect.mjs, readout.mjs, link.mjs, view-tools.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, marks-tools.mjs, conformance.mjs, colour.mjs, overlays.mjs, auto.mjs, histogram.mjs, dicomweb.mjs, one-to-one.mjs, preferences.mjs, window-link.mjs, waveform.mjs, waveform-refusals.mjs, waveform-readouts.mjs, waveform-decimation.mjs, remote-display.mjs, worker.mjs, interpolation.mjs, remote-waveform.mjs at DPR1/2, waveform-boundary.mjs, waveform-geometry.mjs, waveform-painters.mjs, waveform-lifecycle.mjs, metadata.mjs, compare.mjs and launcher.mjs (F-208, F-209, F-283, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205, F-202, F-265, F-248, F-263, F-247, F-280, F-249, F-250, F-246)"
+  "viewer-browser|no|the folder viewer in headless Chromium: aspect.mjs, readout.mjs, link.mjs, view-tools.mjs, forget.mjs, window.mjs, corners.mjs, changed.mjs, marks.mjs, marks-tools.mjs, marks-history.mjs, conformance.mjs, colour.mjs, overlays.mjs, auto.mjs, histogram.mjs, dicomweb.mjs, one-to-one.mjs, preferences.mjs, window-link.mjs, waveform.mjs, waveform-refusals.mjs, waveform-readouts.mjs, waveform-decimation.mjs, remote-display.mjs, worker.mjs, interpolation.mjs, remote-waveform.mjs at DPR1/2, waveform-boundary.mjs, waveform-geometry.mjs, waveform-painters.mjs, waveform-lifecycle.mjs, metadata.mjs, compare.mjs, mpr.mjs and launcher.mjs (F-208, F-209, F-283, F-226, F-213, F-267, F-224, F-215, F-225, F-239, F-227, F-245, F-204, F-205, F-202, F-265, F-248, F-263, F-247, F-280, F-249, F-250, F-284, F-203, F-246)"
   "provenance|no|source-provenance policy, read-blocked projects (HLD C.2.1)"
   "licences|no|one allowlist over Rust, npm and Python manifests"
   "licences-wheels|no|installed Python wheels and the libraries they bundle"
@@ -78,7 +78,7 @@ GATES=(
   "skills|no|Codex and OpenCode adapters match canonical sources and marked examples run"
   "lint|no|eslint, including the cached-wasm-view ban (HLD 17.2)"
   "types|no|tsc --build across the TypeScript workspaces"
-  "wasm|no|wasm-pack build, the decode split, the video and mpeg2 modules and their wasm32 lints, and the size budget (E1.2, F-110, F-241, F-242)"
+  "wasm|no|wasm-pack build, the decode split, the video, mpeg2 and volume modules and their wasm32 lints, and the size budget (E1.2, F-110, F-241, F-242, F-203)"
   "native|no|the cross-target build proof and per-target features (E1.7, HLD 4)"
   "device|no|only ocelli-render creates a GPU device (E1.8, HLD 31)"
   "packages|no|npm tarball contents, exports, a consumer install (E1.3), and the viewer build with the wasm pkg absent and with a stand-in pkg"
@@ -90,7 +90,7 @@ GATES=(
   "quirk-mutations|no|checker-owned quirk mutations fail at their fixed boundaries"
   "corpus-tests|no|the corpus generator and coverage suites, a skip fails it"
   "corpus|no|corpus coverage over the codec registry, then presence and digests"
-  "gpu|YES|native renderer ignored tests and tier A oracle candidate proof (D-04)"
+  "gpu|YES|native renderer ignored tests, tier A oracle candidate proof (D-04) and the volume worker GPU rows"
   "oracle|YES|the differential corpus against cornerstone3D (HLD 11, D7)"
 )
 
@@ -184,6 +184,11 @@ run_gate() {
                  # and the shell UID list tests declare.
                  cargo test -p ocelli-wasm --no-default-features --features video-worker &&
                  cargo test -p ocelli-wasm --no-default-features --features mpeg2-worker &&
+                 # F-203. The volume worker's module compiles under no
+                 # default run, so its own suite and its host lint run
+                 # here beside the video-worker and mpeg2-worker lines.
+                 cargo test -p ocelli-wasm --no-default-features --features volume-worker &&
+                 cargo clippy -p ocelli-wasm --no-default-features --features volume-worker --all-targets -- -D warnings &&
                  cargo clippy -p ocelli-pixel --features icc-instrument --all-targets -- -D warnings &&
                  cargo test -p ocelli-pixel --features icc-instrument &&
                  cargo test -p ocelli-pixel --features icc-instrument --example verify_icc_inverse ;;
@@ -326,10 +331,12 @@ run_gate() {
                    return 1
                  fi
                  # These normal-worker consumers use the current tree's Core
-                 # leaf modules and both release WASM builds. A missing asset
-                 # is an error, never an optional browser skip.
+                 # leaf modules and the release WASM builds, the render and
+                 # volume packs included. A missing asset is an error,
+                 # never an optional browser skip.
                  "$0" wasm &&
                  "$0" wasm-decode &&
+                 "$0" wasm-volume &&
                  npm run build --workspace @ocelli/core &&
                  # F-202 AC25 and AC26 (S2). The two panic-probe trap builds
                  # are built before the suites run, on the panic arm's
@@ -348,6 +355,13 @@ run_gate() {
                  wasm-pack build crates/ocelli-wasm --target web \
                    --out-dir target/render-trap-probe -- --features panic-probe \
                    --config "$WASM_REMAP" &&
+                 # F-203 slice D, D8's ruling. The volume worker's trap
+                 # build joins the two, the same armed-only shape, so the
+                 # D8 row arms a real wasm trap in the volume worker.
+                 wasm-pack build crates/ocelli-wasm --target web \
+                   --out-dir target/volume-trap-probe -- \
+                   --no-default-features --features volume-worker,panic-probe \
+                   --config "$WASM_REMAP" &&
                  node examples/folder-viewer/tests/browser/aspect.mjs &&
                  node examples/folder-viewer/tests/browser/readout.mjs &&
                  node examples/folder-viewer/tests/browser/link.mjs &&
@@ -358,6 +372,7 @@ run_gate() {
                  node examples/folder-viewer/tests/browser/changed.mjs &&
                  node examples/folder-viewer/tests/browser/marks.mjs &&
                  node examples/folder-viewer/tests/browser/marks-tools.mjs &&
+                 node examples/folder-viewer/tests/browser/marks-history.mjs &&
                  node examples/folder-viewer/tests/browser/conformance.mjs &&
                  node examples/folder-viewer/tests/browser/colour.mjs &&
                  node examples/folder-viewer/tests/browser/overlays.mjs &&
@@ -379,6 +394,7 @@ run_gate() {
                  F202_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/remote-display.mjs &&
                  F202_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/worker.mjs &&
                  F246_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/interpolation.mjs &&
+                 node examples/folder-viewer/tests/browser/mpr.mjs &&
                  F265_VIEWER_BINARY="$viewer_browser_binary" F265_DPR=1 node examples/folder-viewer/tests/browser/remote-waveform.mjs &&
                  F265_VIEWER_BINARY="$viewer_browser_binary" F265_DPR=2 node examples/folder-viewer/tests/browser/remote-waveform.mjs &&
                  F265_VIEWER_BINARY="$viewer_browser_binary" node examples/folder-viewer/tests/browser/waveform-boundary.mjs &&
@@ -406,6 +422,7 @@ run_gate() {
                    tools/bench/tests/folder_viewer_dev_test.mjs \
                    tools/bench/tests/tier_startup_test.mjs \
                    tools/bench/tests/viewer_work_test.mjs \
+                   tools/bench/tests/viewer_mpr_work_test.mjs \
                    tools/bench/tests/viewer_colour_frame_test.mjs \
                    tools/bench/tests/viewer_auto_window_peak_test.mjs \
                    tools/bench/tests/viewer_icc_frame_guard_test.mjs \
@@ -469,6 +486,7 @@ run_gate() {
                  "$0" wasm-decode &&
                  "$0" wasm-video &&
                  "$0" wasm-mpeg2 &&
+                 "$0" wasm-volume &&
                  CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg web_sys_unstable_apis" \
                    cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
                    --no-default-features --features video-worker --no-deps \
@@ -476,6 +494,12 @@ run_gate() {
                  CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg web_sys_unstable_apis" \
                    cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
                    --no-default-features --features mpeg2-worker --no-deps \
+                   -- -D warnings &&
+                 # F-203. The volume module ships its own build, so the
+                 # gate lints it the same way. No unstable-apis cfg rides
+                 # volume-worker: the feature names no web-sys binding.
+                 cargo clippy -p ocelli-wasm --target wasm32-unknown-unknown \
+                   --no-default-features --features volume-worker --no-deps \
                    -- -D warnings &&
                  python3 scripts/pin_and_size_check.py --with-size &&
                  python3 -B -m unittest discover -s scripts/tests \
@@ -670,7 +694,15 @@ run_gate() {
     # therefore doing inside itself what the wave plan forbids between workers.
     gpu)         cargo test -p ocelli-render -- --ignored --test-threads=1 &&
                  cargo test -p ocelli-oracle --lib gpu_candidate -- \
-                   --ignored --test-threads=1 ;;
+                   --ignored --test-threads=1 &&
+                 # F-203, S1's ruling after slice C2b review pass 3: the
+                 # volume module's three ignored GPU rows run here beside
+                 # ocelli-render's, with the same --ignored --test-threads=1
+                 # shape. The adapter is the same exclusive resource, so the
+                 # serial threads rule is the same one. --lib because the
+                 # rows are unit tests of the volume module's own GPU path.
+                 cargo test -p ocelli-wasm --no-default-features --features volume-worker \
+                   --lib -- --ignored --test-threads=1 ;;
     oracle)      "$0" oracle &&
                  python3 scripts/event_catalogue_check.py --require-cornerstone &&
                  "$0" compare ;;
@@ -901,6 +933,30 @@ case "$command" in
     CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg web_sys_unstable_apis" \
       wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-mpeg2 -- \
       --no-default-features --features mpeg2-worker --config "$WASM_REMAP"
+    ;;
+
+  wasm-volume)
+    command -v wasm-pack >/dev/null || {
+      echo "wasm-pack is not installed. See docs/DEVELOPER_SETUP.md" >&2
+      exit 1
+    }
+    # F-203. The volume worker is the fifth module, loaded only when a
+    # cell enters an MPR mode. The feature implies render-worker, so the
+    # module is the render surface beside the volume assembly, and its
+    # edges are the decode-worker set plus ocelli-volume: the shared
+    # ocelli-codec declaration's `video` feature carries the demuxer
+    # into this build too, and the size budget records that cost. Its
+    # size budget is the recorded measurement in
+    # ci/wasm-volume-size.json, re-baselined only by --accept-volume.
+    # Release, same profile.
+    #
+    # No WebCodecs binding rides this feature, so unlike the video and
+    # mpeg2 callers no unstable-apis cfg is set here: the same shared
+    # remap composition the render and decode callers use, and nothing
+    # else.
+    wasm_remap_config || exit 1
+    wasm-pack build crates/ocelli-wasm --target web --out-dir pkg-volume -- \
+      --no-default-features --features volume-worker --config "$WASM_REMAP"
     ;;
 
   native)

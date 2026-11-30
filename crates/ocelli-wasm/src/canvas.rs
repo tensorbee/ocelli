@@ -10,9 +10,19 @@ use std::cell::RefCell;
 use js_sys::Reflect;
 use js_sys::Uint8ClampedArray;
 use ocelli_render::{
-    BlendMode, GpuContext, Pass, RasterResult, RenderGraph, ResolvedAdapter, StackPass,
-    StoredRoute, TierRequest, ViewportId, VoiParams, device_extent, resolve, resolve_adapter,
+    GpuContext, RasterResult, RenderGraph, ResolvedAdapter, TierRequest, ViewportId, device_extent,
+    resolve_adapter,
 };
+// D1, the lead ruling after slice C2b review pass 3: these two name the
+// recovery accessors' types, which compile only beside the volume module.
+// The default, video and mpeg2 builds compile this module without them, so
+// an unguarded import is an unused-import warning there.
+#[cfg(feature = "volume-worker")]
+use ocelli_render::{DeviceState, Recovered};
+// D1: the render worker's own stack path registers through this pass and
+// these placeholder views, exactly as it did before the stored ruling.
+#[cfg(not(feature = "volume-worker"))]
+use ocelli_render::{BlendMode, Pass, StackPass, StoredRoute, VoiParams};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -20,6 +30,7 @@ use web_sys::ImageData;
 use web_sys::OffscreenCanvas;
 use web_sys::OffscreenCanvasRenderingContext2d;
 
+use crate::canvas_rejection::ResizeRejection;
 use crate::session::bind::with_session;
 
 /// Viewports one worker may attach. One context, not a pool.
@@ -80,8 +91,8 @@ pub async fn attach_offscreen_canvas(
     css_height: f64,
     dpr: f64,
 ) -> Result<(), String> {
-    let extent = sized(&canvas, css_width, css_height, dpr)?;
-    let index = row_index(viewport)?;
+    let extent = sized(&canvas, css_width, css_height, dpr).map_err(|error| error.to_string())?;
+    let index = row_index(viewport).map_err(|error| error.to_string())?;
     ensure_device().await?;
     TABLE.with(|table| {
         let Ok(mut table) = table.try_borrow_mut() else {
@@ -94,7 +105,10 @@ pub async fn attach_offscreen_canvas(
 /// Resize a viewport that was attached, using the same four numbers.
 ///
 /// The bitmap is updated even when no surface is bound. A bound surface is
-/// reconfigured. Stored-sample uploads are not counted again.
+/// reconfigured. Stored-sample uploads are not counted again. The typed
+/// rejection is [`crate::canvas_rejection::ResizeRejection`], named beside
+/// this module in name only so the volume module's host map test pins the
+/// same type the glue maps.
 #[wasm_bindgen(js_name = resizeOffscreenCanvas)]
 pub fn resize_offscreen_canvas(
     viewport: u32,
@@ -103,23 +117,41 @@ pub fn resize_offscreen_canvas(
     css_height: f64,
     dpr: f64,
 ) -> Result<(), String> {
-    let extent = sized(&canvas, css_width, css_height, dpr)?;
+    resize_offscreen_canvas_checked(viewport, &canvas, css_width, css_height, dpr)
+        .map_err(|error| error.to_string())
+}
+
+/// The typed resize path the export and the volume route's glue share, one
+/// implementation and two mappers, so the page's text and the worker's
+/// refusal name cannot disagree about what happened.
+pub(crate) fn resize_offscreen_canvas_checked(
+    viewport: u32,
+    canvas: &OffscreenCanvas,
+    css_width: f64,
+    css_height: f64,
+    dpr: f64,
+) -> Result<(), ResizeRejection> {
+    let extent = sized(canvas, css_width, css_height, dpr)?;
     let index = row_index(viewport)?;
     TABLE.with(|table| {
         let Ok(mut table) = table.try_borrow_mut() else {
-            return Err("viewport table is busy".to_owned());
+            return Err(ResizeRejection::TableBusy);
         };
         resize_bound(&mut table, index, extent)
     })
 }
 
-fn resize_bound(table: &mut Table, index: usize, extent: (u32, u32)) -> Result<(), String> {
+fn resize_bound(
+    table: &mut Table,
+    index: usize,
+    extent: (u32, u32),
+) -> Result<(), ResizeRejection> {
     if table.unavailable || table.context.is_none() {
-        return Err("tier C opens no device, so no surface was attached".to_owned());
+        return Err(ResizeRejection::TierCNoDevice);
     }
     let id = match table.rows.get(index).and_then(Option::as_ref) {
         Some(row) => row.id,
-        None => return Err("this viewport has no surface".to_owned()),
+        None => return Err(ResizeRejection::NoSurface),
     };
     let Table {
         context,
@@ -130,11 +162,11 @@ fn resize_bound(table: &mut Table, index: usize, extent: (u32, u32)) -> Result<(
     let (Some(context), Some(adapter), Some(graph)) =
         (context.as_ref(), adapter.as_ref(), graph.as_mut())
     else {
-        return Err("tier C opens no device, so no surface was attached".to_owned());
+        return Err(ResizeRejection::TierCNoDevice);
     };
     graph
         .reconfigure_surface(context, adapter, id, extent)
-        .map_err(|error| error.to_string())
+        .map_err(ResizeRejection::Surface)
 }
 
 fn sized(
@@ -142,20 +174,272 @@ fn sized(
     css_width: f64,
     css_height: f64,
     dpr: f64,
-) -> Result<(u32, u32), String> {
-    let extent = device_extent(css_width, css_height, dpr).map_err(|error| error.to_string())?;
+) -> Result<(u32, u32), ResizeRejection> {
+    let extent = device_extent(css_width, css_height, dpr).map_err(ResizeRejection::Extent)?;
     canvas.set_width(extent.0);
     canvas.set_height(extent.1);
     Ok(extent)
 }
 
-fn row_index(viewport: u32) -> Result<usize, String> {
+fn row_index(viewport: u32) -> Result<usize, ResizeRejection> {
     let index = usize::try_from(viewport).unwrap_or(usize::MAX);
     if index >= CAPACITY {
-        Err("viewport index is outside the table".to_owned())
+        Err(ResizeRejection::ViewportRange)
     } else {
         Ok(index)
     }
+}
+
+// F-203 slice C2b. The volume module's plane draw and recovery driver read
+// the private table through these accessors and nothing else. They
+// compile only beside the volume module, so the render module gains no
+// unused surface and the canvas table stays private to its own worker.
+
+/// The device state the volume worker's recovery decision reads, AC22. A
+/// table with no device is live, because a device that was never opened
+/// has lost nothing.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_device_state() -> DeviceState {
+    TABLE.with(|table| {
+        table
+            .try_borrow()
+            .ok()
+            .and_then(|table| table.context.as_ref().map(|context| context.state()))
+            .unwrap_or(DeviceState::Live)
+    })
+}
+
+/// Run `body` with the graph, the context, the adapter and the viewport id
+/// of one bound row, the volume draw path's one accessor on the private
+/// table.
+///
+/// The body answers in the volume module's own refusal vocabulary, review
+/// D4: a named ortho refusal keeps its own code on the ring instead of
+/// flattening to `Graph`, so the closure's error is the volume module's
+/// [`VolumeRefusal`] and the table's own errors become `Graph` with their
+/// text, the flattening they always were.
+///
+/// # Errors
+///
+/// The table is busy, no device is open, or the viewport has no row, each
+/// a [`VolumeRefusal::Graph`], or the body's own refusal.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn with_volume_graph<R>(
+    viewport: u32,
+    body: impl FnOnce(
+        &mut RenderGraph,
+        &GpuContext,
+        &ResolvedAdapter,
+        ViewportId,
+    ) -> Result<R, crate::volume::VolumeRefusal>,
+) -> Result<R, crate::volume::VolumeRefusal> {
+    TABLE.with(|table| {
+        let Ok(mut table) = table.try_borrow_mut() else {
+            return Err(crate::volume::VolumeRefusal::Graph(
+                "viewport table is busy".to_owned(),
+            ));
+        };
+        let index = row_index(viewport)
+            .map_err(|error| crate::volume::VolumeRefusal::Graph(error.to_string()))?;
+        let Table {
+            context,
+            adapter,
+            graph,
+            rows,
+            ..
+        } = &mut *table;
+        let id = rows
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|row| row.id)
+            .ok_or_else(|| {
+                crate::volume::VolumeRefusal::Graph("this viewport has no surface".to_owned())
+            })?;
+        let (Some(context), Some(adapter), Some(graph)) =
+            (context.as_ref(), adapter.as_ref(), graph.as_mut())
+        else {
+            return Err(crate::volume::VolumeRefusal::Graph(
+                "no device is open".to_owned(),
+            ));
+        };
+        body(graph, context, adapter, id)
+    })
+}
+
+/// Rebuild the device on the retained adapter, the volume recovery
+/// driver's entry, AC22. The context and the adapter are taken out of the
+/// table for the await and put back after, whichever way the rebuild ends,
+/// so no table borrow is held across it. On a rebuild the answer carries
+/// the rebuilt device's [`Recovered`], whose pipelines the driver
+/// reinstalls through [`volume_install_recovered`] before any re-show
+/// draw, `gpu.rs recover`'s contract line that the caller reinstalls the
+/// pipelines, review D3.
+///
+/// # Errors
+///
+/// The table is busy, no device is open, or `GpuContext::recover` refused.
+#[cfg(feature = "volume-worker")]
+pub(crate) async fn volume_recover_device() -> Result<Recovered, String> {
+    let taken = TABLE.with(|table| {
+        let Ok(mut table) = table.try_borrow_mut() else {
+            return Err("viewport table is busy".to_owned());
+        };
+        if table.context.is_none() || table.adapter.is_none() {
+            return Err("no device is open".to_owned());
+        }
+        match (table.context.take(), table.adapter.take()) {
+            (Some(context), Some(adapter)) => Ok((context, adapter)),
+            (context, adapter) => {
+                table.context = context;
+                table.adapter = adapter;
+                Err("no device is open".to_owned())
+            }
+        }
+    });
+    let (mut context, adapter) = match taken {
+        Ok(taken) => taken,
+        Err(message) => return Err(message),
+    };
+    let rebuilt = context.recover(&adapter).await;
+    // Either way the context and the adapter go back: the table is the
+    // one owner of the device, and a caller that retries after a refusal
+    // must see the same loss it started from. Review N6: the put-back
+    // borrow cannot fail on one thread with no borrow held across the
+    // await, so a failure here is a named error rather than a silent
+    // drop of the device for the session.
+    let outcome = TABLE.with(|table| {
+        let Ok(mut table) = table.try_borrow_mut() else {
+            return Err("the viewport table stayed busy, so the rebuilt device is \
+                 lost for the session"
+                .to_owned());
+        };
+        table.context = Some(context);
+        table.adapter = Some(adapter);
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => {}
+        Err(message) => return Err(message),
+    }
+    rebuilt.map_err(|error| error.to_string())
+}
+
+/// Reinstall the resources a recovery rebuilt, the driver's call after
+/// `volume_recover_device` answers, review D3. `RenderGraph::
+/// install_recovered` recompiles the pipelines on the rebuilt device and
+/// drops every per-viewport object the dead device owned, the surfaces
+/// included, so the driver re-attaches each GPU cell's canvas through
+/// [`volume_rebind_surface`] before any re-show draw.
+///
+/// # Errors
+///
+/// The table is busy, no device is open, or the graph is gone.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_install_recovered(recovered: &Recovered) -> Result<(), String> {
+    TABLE.with(|table| {
+        let Ok(mut table) = table.try_borrow_mut() else {
+            return Err("viewport table is busy".to_owned());
+        };
+        let Table { context, graph, .. } = &mut *table;
+        let (Some(context), Some(graph)) = (context.as_ref(), graph.as_mut()) else {
+            return Err("no device is open".to_owned());
+        };
+        graph.install_recovered(context, recovered);
+        Ok(())
+    })
+}
+
+/// Re-attach one GPU cell's canvas after a recovery, the driver's call per
+/// GPU cell before its re-show, review D3. The surface is created from the
+/// cell's own retained canvas, then configured at the cell's extent before
+/// the graph binds it, `bind_surface`'s documented contract, D2's ruling,
+/// because the first re-show's tick acquires from every re-attached
+/// surface, the GPU cell that holds no plane included. The viewport's GPU
+/// slot is recreated through `rebind_stored`, D1's ruling, because
+/// `install_recovered` dropped it and a later `show_ortho` would refuse
+/// `NotRebound` against it.
+///
+/// # Errors
+///
+/// The table is busy, no device is open, the viewport has no row, or the
+/// surface, configure, bind or rebind refused.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_rebind_surface(
+    viewport: u32,
+    canvas: &OffscreenCanvas,
+    extent: (u32, u32),
+) -> Result<(), String> {
+    TABLE.with(|table| {
+        let Ok(mut table) = table.try_borrow_mut() else {
+            return Err("viewport table is busy".to_owned());
+        };
+        let Table {
+            context,
+            adapter,
+            graph,
+            rows,
+            ..
+        } = &mut *table;
+        let index = row_index(viewport).map_err(|error| error.to_string())?;
+        let (Some(context), Some(adapter), Some(graph)) =
+            (context.as_ref(), adapter.as_ref(), graph.as_mut())
+        else {
+            return Err("no device is open".to_owned());
+        };
+        let id = rows
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|row| row.id)
+            .ok_or_else(|| "this viewport has no surface".to_owned())?;
+        let surface = context
+            .attach_target(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
+            .map_err(|error| error.to_string())?;
+        // D2, the lead ruling after slice C2b review pass 2, consumed
+        // through N3's seam after slice C2b review pass 3: the driver runs
+        // exactly `rebind_steps`' steps in their order, the surface
+        // configures before the graph binds it, `bind_surface`'s
+        // documented contract, on every path that binds one, this one
+        // included, and the stored slot is recreated last. The first
+        // re-show's tick acquires from every re-attached surface, so a GPU
+        // cell that holds no plane, which no re-show reconfigures, is
+        // configured here or never. The surface is handed to the loop in
+        // an owned slot because `bind_surface` consumes it, and the
+        // rebind, the seam's last step, returns before the loop would.
+        let mut surface = Some(surface);
+        for step in crate::volume::rebind_steps() {
+            match step {
+                crate::volume::RebindStep::Configure => {
+                    let held = surface.as_ref().unwrap_or_else(|| {
+                        unreachable!("the surface is bound once, at the seam's bind step")
+                    });
+                    let format = context
+                        .configure_viewport(held, adapter, extent)
+                        .map_err(|error| error.to_string())?;
+                    if format != graph.color_format() {
+                        return Err(
+                            "the surface format is not the format the graph was compiled for"
+                                .to_owned(),
+                        );
+                    }
+                }
+                crate::volume::RebindStep::Bind => {
+                    let held = surface.take().unwrap_or_else(|| {
+                        unreachable!("the surface is bound once, at the seam's bind step")
+                    });
+                    graph
+                        .bind_surface(id, held, extent)
+                        .map_err(|error| error.to_string())?;
+                }
+                // D1's ruling: the row owns a stored extent, so the rebind
+                // goes through `rebind_stored`, and the caller uploads
+                // again through `reshow_gpu`'s `show_ortho`.
+                crate::volume::RebindStep::RebindStored => {
+                    return crate::volume::rebind_volume_row(graph, context, adapter, id);
+                }
+            }
+        }
+        unreachable!("rebind_steps ends with the rebind step, which returns")
+    })
 }
 
 async fn ensure_device() -> Result<(), String> {
@@ -207,11 +491,41 @@ async fn ensure_device() -> Result<(), String> {
 }
 
 async fn open_session() -> Result<Option<(ResolvedAdapter, GpuContext)>, String> {
-    let mut clock = browser_clock();
-    let Some(adapter) = resolve_adapter(TierRequest::Auto, &mut clock).await else {
-        return Ok(None);
+    // One detection per worker, the lead ruling after slice D review pass 3:
+    // the adapter `resolved_tier` kept opens the session, and only an
+    // unbound table resolves. The adapter is taken out so the borrow never
+    // crosses the await, and returns on a refusal, because on wasm32
+    // `ResolvedAdapter::open` asks for a fresh adapter, so a probe-consumed
+    // one is not a dead one.
+    let retained = TABLE.with(|table| {
+        table
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut table| table.adapter.take())
+    });
+    let adapter = match retained {
+        Some(adapter) => adapter,
+        None => {
+            let mut clock = browser_clock();
+            match resolve_adapter(TierRequest::Auto, &mut clock).await {
+                Some(adapter) => adapter,
+                None => return Ok(None),
+            }
+        }
     };
-    let context = adapter.open().await.map_err(|error| error.to_string())?;
+    let context = match adapter.open().await {
+        Ok(context) => context,
+        Err(error) => {
+            TABLE.with(|table| {
+                if let Ok(mut table) = table.try_borrow_mut()
+                    && table.adapter.is_none()
+                {
+                    table.adapter = Some(adapter);
+                }
+            });
+            return Err(error.to_string());
+        }
+    };
     Ok(Some((adapter, context)))
 }
 
@@ -270,20 +584,41 @@ fn attach_with_context(
     let id = if let Some(id) = existing {
         id
     } else {
-        let (target, source) = placeholder_views(context.device(), format);
-        let Some(graph) = table.graph.as_mut() else {
-            return Err("the render graph was not created".to_owned());
+        // D1, the lead ruling after slice C2b review pass 3: the volume
+        // build registers the row as a stored texture at the cell's extent,
+        // so `show_ortho`'s upload finds a stored extent and the volume
+        // plane draws, and the recovery's `rebind_stored` finds the row it
+        // recreates. Every other build keeps the render worker's own stack
+        // path, a caller-view registration over the placeholder views,
+        // because `mod volume` compiles only beside `volume-worker` and no
+        // stack story asked for a stored row.
+        #[cfg(feature = "volume-worker")]
+        let registered = {
+            let Some(adapter) = table.adapter.as_ref() else {
+                return Err("tier C opens no device, so no surface was attached".to_owned());
+            };
+            let Some(graph) = table.graph.as_mut() else {
+                return Err("the render graph was not created".to_owned());
+            };
+            crate::volume::register_volume_row(graph, context, adapter, extent)?
         };
-        match graph.register(
-            context,
-            target,
-            source,
-            stack_pass(),
-            StoredRoute::PreApplied,
-        ) {
-            Ok(id) => id,
-            Err(error) => return Err(error.to_string()),
-        }
+        #[cfg(not(feature = "volume-worker"))]
+        let registered = {
+            let Some(graph) = table.graph.as_mut() else {
+                return Err("the render graph was not created".to_owned());
+            };
+            let (target, source) = placeholder_views(context.device(), format);
+            graph
+                .register(
+                    context,
+                    target,
+                    source,
+                    stack_pass(),
+                    StoredRoute::PreApplied,
+                )
+                .map_err(|error| error.to_string())?
+        };
+        registered
     };
     let Some(graph) = table.graph.as_mut() else {
         return Err("the render graph was not created".to_owned());
@@ -300,6 +635,11 @@ fn attach_with_context(
     Ok(())
 }
 
+// D1, the lead ruling after slice C2b review pass 3: the render worker's
+// own stack registration, the one the shared attach path ran before the
+// stored ruling. The volume build registers through the volume module's
+// stored path instead, so these compile only where the stack path does.
+#[cfg(not(feature = "volume-worker"))]
 fn placeholder_views(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
@@ -338,6 +678,7 @@ fn placeholder_views(
     )
 }
 
+#[cfg(not(feature = "volume-worker"))]
 fn stack_pass() -> Pass {
     Pass::Stack(StackPass {
         voi: VoiParams {
@@ -782,6 +1123,13 @@ fn stored_tier(table: &Table) -> Option<&'static str> {
 
 /// The tier `resolve` kept for this worker. A retained adapter wins, so the
 /// label is not replaced with the CPU canvas path.
+///
+/// **One detection per worker, the lead ruling after slice D review pass 3.**
+/// The tier resolves through [`resolve_adapter`], and the adapter the
+/// resolution kept is stored for `ensure_device`'s open, so a GPU bind never
+/// runs a second detection: HLD section 7's "resolves once at startup".
+/// `None` is exactly the tier that opens no device, `caps::opens_a_device`,
+/// and it stores the same tier C state `open_session` would have stored.
 #[wasm_bindgen(js_name = resolvedTier)]
 pub async fn resolved_tier() -> String {
     let cached = TABLE.with(|table| {
@@ -794,14 +1142,26 @@ pub async fn resolved_tier() -> String {
         return label.to_owned();
     }
     let mut clock = browser_clock();
-    let resolution = resolve(TierRequest::Auto, &mut clock).await;
-    let label = crate::tier_label::tier_name(resolution.caps.tier);
+    let (label, resolved) = match resolve_adapter(TierRequest::Auto, &mut clock).await {
+        Some(adapter) => (
+            crate::tier_label::tier_name(adapter.resolution().caps.tier),
+            Some(adapter),
+        ),
+        None => ("C", None),
+    };
     TABLE.with(|table| {
         if let Ok(mut table) = table.try_borrow_mut()
             && table.adapter.is_none()
             && table.tier.is_none()
+            && !table.unavailable
         {
-            table.tier = Some(label);
+            match resolved {
+                Some(adapter) => table.adapter = Some(adapter),
+                None => {
+                    table.unavailable = true;
+                    table.tier = Some("C");
+                }
+            }
         }
     });
     let chosen = TABLE.with(|table| {
@@ -821,7 +1181,7 @@ pub fn bind_cpu_canvas(
     css_height: f64,
     dpr: f64,
 ) -> Result<(), String> {
-    let extent = sized(&canvas, css_width, css_height, dpr)?;
+    let extent = sized(&canvas, css_width, css_height, dpr).map_err(|error| error.to_string())?;
     let bound = with_session(|session| session.bind_cpu(css_width, css_height, dpr));
     let device = match bound {
         Some(Ok(device)) => device,

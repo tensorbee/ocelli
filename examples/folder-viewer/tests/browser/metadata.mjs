@@ -96,7 +96,7 @@
 // fails by name when it cannot be built.
 // `bin/ocelli.sh gate viewer-browser` runs it before launcher.mjs.
 
-/* global displayedImage, headerRows, getComputedStyle, Navigator, HTMLCanvasElement, navigator, closeModal, setLayout, loadSeries, setActive, activeCell, headerToken, remoteHeaders, remoteRelease, remotePairs, remoteOwner, remoteEpoch */
+/* global displayedImage, headerRows, getComputedStyle, Navigator, HTMLCanvasElement, navigator, closeModal, setLayout, loadSeries, setActive, headerToken, remoteHeaders, remoteRelease, remotePairs, remoteOwner, remoteEpoch */
 
 import { Buffer } from "node:buffer";
 import { spawnSync } from "node:child_process";
