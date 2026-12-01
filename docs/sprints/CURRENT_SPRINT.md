@@ -68,3 +68,7 @@ A story is done when its last review has no defect or smell, its feature profile
 
 - **F-273**: the operator's real-study hold continues, by operator ruling in the S49 design round on 2026-11-23. The equipped comparison stays unavailable and no S49 work is spent on it.
 - **F-278**: waits behind held F-273, carried with it by the same ruling of 2026-11-23.
+- **F-251**: carried by operator ruling during the S49 run, which started F-252 and F-253 in its place. No F-251 code is in the S49 tree and its approved plan stands.
+- **F-254**: carried by the same operator ruling. Fusion depends on F-203's volume worker, now in the tree, and no F-254 code is in the S49 tree.
+- **F-261**: carried by the same operator ruling. No F-261 code is in the S49 tree.
+- **F-264**: carried by the same operator ruling. It depends on F-251, carried with it, and no F-264 code is in the S49 tree.
