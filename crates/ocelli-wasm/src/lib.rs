@@ -73,6 +73,17 @@ mod tier_label;
 #[cfg(all(feature = "render-worker", any(test, target_arch = "wasm32")))]
 mod canvas_rejection;
 
+// F-253 slice 4, fix round 1. Where a GPU cell's surface sits and what
+// each request does to it, the host-compiled state machine the lead ruling
+// names. The wasm32 canvas module applies its answers, so it compiles
+// beside the canvas module's gate with a test arm, the canvas_rejection
+// pattern. The `any(test, wasm32)` half of the gate keeps the host lib
+// build, which would use none of it, out entirely, so the module needs no
+// dead-code arm: its users are the host rows and the wasm32 glue, and
+// nothing else compiles it.
+#[cfg(all(feature = "render-worker", any(test, target_arch = "wasm32")))]
+mod surface_state;
+
 // F-241. The video source of the video worker, AC21's third module. The
 // pure state machine is testable on the host, the web-sys glue is wasm32
 // only. The render and decode workers compile neither, because the bridge

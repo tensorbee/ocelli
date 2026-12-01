@@ -6581,11 +6581,15 @@ mod glue {
     /// through `move_surface`, then `set_voi` with the cell's chain,
     /// `set_view` with the fitted camera, `show_slab` with the staged
     /// image, and one tick, the plan's order. A refusal at any step after
-    /// the surface move moves the surface back to the plane row, the
-    /// ownership rule, so a refused request never replaces the last usable
-    /// view. The presented event follows a tick that drew this viewport's
-    /// frame, and the draw's record reads the graph's held identity, the
-    /// thickness `held_slab` names, never the request.
+    /// the surface move moves the surface back to the plane row only when
+    /// this request moved it, D3's lead ruling after slice 4 review pass
+    /// 1, the state machine's `refusal_restores`, so a refusal on a cell
+    /// already showing its slab leaves the slab showing, the state
+    /// table's "Refusal keeps the last drawn slab", and the worker, the
+    /// controls and the canvas agree. The presented event follows a tick
+    /// that drew this viewport's frame, and the draw's record reads the
+    /// graph's held identity, the thickness `held_slab` names, never the
+    /// request.
     ///
     /// # Errors
     ///
@@ -6604,9 +6608,11 @@ mod glue {
     ) -> Result<bool, VolumeRefusal> {
         // AC15: the slab row registers at the cell's first slab request
         // and the table reuses it after, the registration refusal
-        // `slab-capacity` keeping the cell's plane.
+        // `slab-capacity` keeping the cell's plane. The answer is the
+        // machine's plan that ran, which the error arm below asks its
+        // `refusal_restores` question.
         crate::canvas::volume_slab_row(viewport)?;
-        crate::canvas::volume_move_surface(viewport, true)?;
+        let plan = crate::canvas::volume_move_surface(viewport, true)?;
         let drawn = crate::canvas::with_volume_slab_row(viewport, |graph, ctx, adapter, id| {
             graph.set_voi(ctx, id, chain).map_err(graph_refusal)?;
             graph
@@ -6632,10 +6638,17 @@ mod glue {
         match drawn {
             Ok(presented) => Ok(presented),
             Err(refusal) => {
-                // A refusal after the surface move and before a successful
-                // upload moves the surface back, so the plane row keeps
-                // the last usable view.
-                let _ = crate::canvas::volume_move_surface(viewport, false);
+                // D3's lead ruling after slice 4 review pass 1: the move
+                // back asks the machine's `refusal_restores`, which names
+                // the plane row only when this request moved the surface.
+                // A refusal on a cell already showing its slab reads
+                // `None` and leaves the surface on the slab row, the
+                // state table's "Refusal keeps the last drawn slab", so
+                // the canvas keeps the drawn slab instead of ticking a
+                // stale plane.
+                if plan.refusal_restores().is_some() {
+                    let _ = crate::canvas::volume_move_surface(viewport, false);
+                }
                 Err(refusal)
             }
         }
