@@ -755,6 +755,10 @@ VOLUME_EXPORTS = (
     "volume_extents",
     "volume_residency",
     "volume_refusal_code",
+    # D1 and S1's lead ruling after slice 3b review pass 6: the last slab
+    # refusal's own maximum, the value the refusal reply carries in its
+    # own field, never written into the cell.
+    "volume_refusal_max",
     # The canvas binds the volume submodule adds: the one canvas bind per
     # cell, resolved per tier, and the recovery driver's entry.
     "attachVolumeCanvas",

@@ -182,6 +182,9 @@ interface GlueFixture {
   /** The code `volume_refusal_code` answers, the record the worker names a
    * construct, plane or window refusal from, S3. */
   setRefusal: (code: number) => void;
+  /** The maximum `volume_refusal_max` answers, the refusal record's own
+   * field, D1 and S1's lead ruling after slice 3b review pass 6. */
+  setRefusalMax: (max?: number) => void;
 }
 
 function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
@@ -191,6 +194,7 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
   let inits = 0;
   const ticket = 77;
   let lastRefusal = 0;
+  let lastRefusalMax: number | undefined = undefined;
   let nextRingBytes: Uint8Array = new Uint8Array(16);
   const glue: Record<string, unknown> = {
     default: async () => {
@@ -283,6 +287,7 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
       return handle === RESIDENCY ? new Uint32Array([4, 3, 3]) : new Uint32Array(0);
     },
     volume_refusal_code: () => lastRefusal,
+    volume_refusal_max: () => lastRefusalMax,
     volume_drain_events: () => {
       calls.push("volume_drain_events");
       const drained = nextRingBytes;
@@ -315,6 +320,9 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
     },
     setRefusal: (code: number) => {
       lastRefusal = code;
+    },
+    setRefusalMax: (max?: number) => {
+      lastRefusalMax = max;
     },
   };
 }
@@ -728,12 +736,12 @@ describe("the volume worker's message contract, F-203 slice D", () => {
   it("refuses a slab by the code the failed call recorded, carrying the requested frame's maximum", async () => {
     const fixture = makeGlue({
       volume_slab: () => 0,
-      // The admission updated the facts record's trailing maximum for the
-      // requested frame before refusing, ruling D2, so the stub record
-      // carries it.
+      // The cell's drawn record, which the reply keeps only when the
+      // refusal field carries none, D1 and S1's lead ruling after slice
+      // 3b review pass 6.
       volume_facts: () => factsRecord(2, 3.2),
       // No held slab on this cell, so the drawn record is empty and the
-      // refusal carries the requested frame's maximum from the facts
+      // refusal carries the requested frame's maximum from the refusal
       // record alone, AC21's shape. The stub logs the call, so the row
       // asserts the worker's own read of the held record, which the
       // worker does ask for on this path.
@@ -743,6 +751,10 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       },
     });
     fixture.setRefusal(65);
+    // The refusal record's own maximum rides the reply in its own field,
+    // ruling D2 and D1 and S1's lead ruling after slice 3b review pass 6,
+    // never read out of the cell.
+    fixture.setRefusalMax(3.2);
     const realm = await bindCell(fixture);
     send(realm, {
       kind: "slab", id: 22, generation: 1, series: SERIES, viewport: 2,
@@ -839,13 +851,17 @@ describe("the volume worker's message contract, F-203 slice D", () => {
   it("keeps the requested maximum beside the drawn record on a refusal, ruling S5", async () => {
     const fixture = makeGlue({
       volume_slab: () => 0,
-      // The requested frame's maximum, which the admission updated before
-      // refusing, ruling D2.
+      // The cell's drawn record, whose own maximum the reply must never
+      // offer for the requested frame.
       volume_facts: () => factsRecord(2, 6.4),
       // A held slab whose own record names a different maximum, 3.2.
       volume_slab_facts: () => slabFactsRecord(2),
     });
     fixture.setRefusal(62);
+    // The refusal record's own maximum, which the reply carries in its
+    // own field, ruling D2 and D1 and S1's lead ruling after slice 3b
+    // review pass 6, never written into the cell.
+    fixture.setRefusalMax(6.4);
     const realm = await bindCell(fixture);
     send(realm, {
       kind: "slab", id: 28, generation: 1, series: SERIES, viewport: 2,
@@ -860,6 +876,31 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(refused.drawn).toMatchObject({
       width: 4, height: 3, maxThicknessMm: 3.2,
       sampleCount: 5, blend: 2, stepMm: 1.6, thicknessMm: 4.8, index: 2,
+    });
+  });
+
+  it("keeps the drawn record's read when the refusal carries no maximum", async () => {
+    // D1 and S1's lead ruling after slice 3b review pass 6: a refusal
+    // whose frame did not resolve carries no maximum, and the reply keeps
+    // the drawn record's read, which the worker computes from the current
+    // state.
+    const fixture = makeGlue({
+      volume_slab: () => 0,
+      volume_facts: () => factsRecord(2, 5.0),
+      volume_slab_facts: () => new Uint8Array(0),
+    });
+    fixture.setRefusal(59);
+    fixture.setRefusalMax(undefined);
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "slab", id: 30, generation: 1, series: SERIES, viewport: 2,
+      mode: 2, index: 9, horizontal: 0, vertical: 0, thicknessMm: 4.8, blend: 0,
+    });
+    const refused = await waitReply(30, "status");
+    expect(refused).toMatchObject({
+      ok: false, code: 59, name: "slab-thickness",
+      residencyId: RESIDENCY, viewport: 2, generation: 1,
+      maxThicknessMm: 5.0,
     });
   });
 

@@ -99,10 +99,14 @@
  * 0 and never `slab`. The thickness's finiteness is the admission's own
  * refusal, `slab-thickness`, so the field asks only for a number and the
  * reply names the slab rule and not the generic invalid value. A refusal
- * reply carries its code and name, the requested frame's maximum from the
- * facts record, and the cell's drawn slab record under `drawn` when one
- * is held, ruling S5, so the drawn record's own maximum never overwrites
- * the requested one.
+ * reply carries its code and name, the requested frame's maximum in its
+ * own field from the refusal record the worker keeps, and the cell's
+ * drawn slab record under `drawn` when one is held, ruling S5, so the
+ * drawn record's own maximum never overwrites the requested one. The
+ * refused maximum is never written into the cell, D1 and S1's lead
+ * ruling after slice 3b review pass 6: the cell's reads compute from the
+ * current state, and a refusal whose frame did not resolve leaves the
+ * maximum out, the reply keeping the drawn record's read.
  *
  * Volume worker to page, always plain data, never an ArrayBuffer and never
  * a transfer list:
@@ -1021,10 +1025,11 @@ function runPlane(request) {
 }
 
 /** Draw one thick slab and answer the flattened slab facts, F-253 slice
- * 3a. A refusal names its code, carries the requested frame's maximum from
- * the facts record when the frame resolved, and carries the cell's drawn
- * slab record under `drawn` when one is held, ruling S5: the merge never
- * overwrites the requested maximum with the drawn record's. */
+ * 3a. A refusal names its code, carries the requested frame's maximum in
+ * its own field from the refusal record when the frame resolved, D1 and
+ * S1's lead ruling after slice 3b review pass 6, and carries the cell's
+ * drawn slab record under `drawn` when one is held, ruling S5: the merge
+ * never overwrites the requested maximum with the drawn record's. */
 function runSlab(request) {
   requireCell(request.viewport);
   checkedGeneration(request.viewport, request.generation);
@@ -1035,26 +1040,33 @@ function runSlab(request) {
     request.thicknessMm, request.blend,
   );
   if (!drawn) {
-    // The requested frame's maximum rides the refusal when the frame
-    // resolved, ruling D2: read from the facts record the refusal answers
-    // with, which the admission updated for the requested frame, never
-    // from the last draw's value. A held slab's own record rides beside
-    // it under `drawn`, ruling S5, AC21's shape.
+    // The requested frame's maximum rides the refusal in its own field,
+    // ruling D2 and D1 and S1's lead ruling after slice 3b review pass 6:
+    // read from the refusal record the worker keeps, never from the cell,
+    // whose reads compute from the current state. A refusal whose frame
+    // did not resolve carries none, and the reply keeps the drawn
+    // record's read. A held slab's own record rides beside it under
+    // `drawn`, ruling S5, AC21's shape.
     const context = {
       residencyId: residency,
       viewport: request.viewport,
       generation: cellGeneration(request.viewport),
     };
     try {
-      const facts = requireExport("volume_facts")(request.viewport);
-      if (facts.byteLength === 64) {
-        context.maxThicknessMm = new DataView(
-          facts.buffer, facts.byteOffset, facts.byteLength,
-        ).getFloat64(56, true);
+      const refusedMax = requireExport("volume_refusal_max")();
+      if (refusedMax !== undefined && refusedMax !== null) {
+        context.maxThicknessMm = refusedMax;
+      } else {
+        const facts = requireExport("volume_facts")(request.viewport);
+        if (facts.byteLength === 64) {
+          context.maxThicknessMm = new DataView(
+            facts.buffer, facts.byteOffset, facts.byteLength,
+          ).getFloat64(56, true);
+        }
       }
     } catch {
-      // A facts record the worker cannot read leaves the maximum out, the
-      // refusal's code and name still stand.
+      // A maximum the worker cannot read leaves it out, the refusal's
+      // code and name still stand.
     }
     try {
       const held = requireExport("volume_slab_facts")(request.viewport);
