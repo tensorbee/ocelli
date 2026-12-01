@@ -1107,3 +1107,10 @@ The shown maximum has drawn findings on four passes because each fix covered one
 - **D2, the property is the test.** Every row that reads a shown maximum drives two requests in that same state: one at the maximum, which admits or short-circuits, and one a step above, which refuses. The rows cover a first draw, a draw from a cell that already holds a slab, a refusal, a re-show at budgets 20,000 and 21,000, and two cells where the other cell's held slab moves the maximum by a step. Each mutation pass 4 lists turns a row red, including dropping other cells' `held` and passing `own_held` as 0.
 - **N2 resolved by D1.** The maximum is never below the held thickness, so the range input never clamps the held value. Slice 4's brief still says a clamped value is never sent as a new request.
 - **N1.** The 21,000 row's doc says what the pre-pass-3 code showed before the loss and after the re-show.
+
+## Lead rulings after slice 3b review pass 5, 2026-12-01
+
+- **D1, option (a).** A refusal's maximum names the requested frame, as slice 3a's refusal record already does: the largest thickness the admission rule admits at that frame in the unchanged state. The clamp at the held thickness applies only when the requested frame bitwise equals the held one, because only then does an equal request short-circuit. The property helper takes the frame it prices, and a row drives a refusal at a frame other than the held one, the review's sagittal 2 then sagittal 0 case, reading 0.0 and admitting or refusing at that frame as the property says. `the_refusal_record_carries_the_requested_frames_maximum` pins the requested frame's value.
+- **S1.** A row re-shows a thin slab, the review's 6.0 at budget 18,624, and goes red under M7.
+- **S2.** A row at budget 17,984 refuses 16.0 after a 6.0 draw and goes red with `own_stamp` 0 in the refusal call. A row reaches `slab_shown_max`'s zero-ceiling return through a cell whose room another cell has used up.
+- **Nitpicks.** The 20,000 row's comment says the next 14.0 request short-circuits. The two clamp inputs that cannot matter are removed or commented as what they are. The admitted fold calls `cell_held_bytes`.
