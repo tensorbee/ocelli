@@ -936,6 +936,22 @@ fn slab_image_bytes(width: u32, height: u32, sample_count: u32) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// The host bytes one slab state's own stamp and retained image keep
+/// alive, the charge ruling N3's review note after slice 3b review pass 5
+/// wants written once: [`cell_held_bytes`] reads it off a cell, and the
+/// admitted fold prices the state the draw leaves with the same function,
+/// the committed stamp and image being the admission's own plane and
+/// count.
+fn slab_state_bytes(stamp: Option<(u32, u32, u32)>, image: Option<(u32, u32, u32)>) -> u64 {
+    let stamp = stamp
+        .map(|(width, height, count)| slab_stamp_bytes(width, height, count))
+        .unwrap_or(0);
+    let image = image
+        .map(|(width, height, count)| slab_image_bytes(width, height, count))
+        .unwrap_or(0);
+    stamp.saturating_add(image)
+}
+
 /// The host bytes one cell's held slab keeps alive, the byte rule's
 /// per-cell `held` term, rulings S2 and S1: the graph's stamp, read from
 /// the cell's `slab_stamp` mirror, [`slab_stamp_bytes`], plus the
@@ -955,15 +971,13 @@ fn slab_image_bytes(width: u32, height: u32, sample_count: u32) -> u64 {
 /// the recovered graph does not hold, so the mirror is the stamp's
 /// source and `slab` the image's.
 fn cell_held_bytes(cell: &Cell) -> u64 {
-    let stamp = cell
-        .slab_stamp
-        .map(|stamp| slab_stamp_bytes(stamp.width, stamp.height, stamp.sample_count))
-        .unwrap_or(0);
-    let image = cell
-        .slab
-        .as_ref()
-        .map(|held| slab_image_bytes(held.image.width, held.image.height, held.image.sample_count));
-    stamp.saturating_add(image.unwrap_or(0))
+    slab_state_bytes(
+        cell.slab_stamp
+            .map(|stamp| (stamp.width, stamp.height, stamp.sample_count)),
+        cell.slab
+            .as_ref()
+            .map(|held| (held.image.width, held.image.height, held.image.sample_count)),
+    )
 }
 
 /// The tier C draw slot of one cell: the pre-sized raster, the output
@@ -3020,14 +3034,23 @@ impl VolumeWorker {
             };
             let own_held = cell_held_bytes(cell);
             // The clamp's input, D1's lead ruling after slice 3b review
-            // pass 4: the thickness the cell holds while the request is
-            // decided, the held slab's own, because a refusal leaves the
-            // state standing and an equal request short-circuits.
-            let held_thickness = cell
-                .slab
-                .as_ref()
-                .map(|held| held.thickness_mm)
-                .unwrap_or(0.0);
+            // pass 5: the thickness the cell holds, but only when the
+            // requested frame bitwise equals the held one, because only
+            // then does an equal request short-circuit and admit, the
+            // blend-change return's own comparison. At any other frame
+            // the input is 0.0 and a refusal names the requested frame's
+            // own maximum, unclamped, as slice 3a's refusal record does.
+            let held_thickness = match cell.slab.as_ref() {
+                Some(held)
+                    if held.mode == mode
+                        && held.index.to_bits() == index.to_bits()
+                        && held.horizontal.to_bits() == horizontal.to_bits()
+                        && held.vertical.to_bits() == vertical.to_bits() =>
+                {
+                    held.thickness_mm
+                }
+                _ => 0.0,
+            };
             (request, own_stamp, own_held, held_thickness)
         };
         let admission = {
@@ -3448,17 +3471,12 @@ impl VolumeWorker {
         let max_thickness_mm = if cpu {
             0.0
         } else {
-            // The clamp's input is the retained slab's thickness: the
-            // recovery dropped the graph's bindings, slice 2b's D3
-            // ruling, but the worker's retained image stays in the
-            // cell's slab state, so a request equal to it short-circuits.
-            let held_thickness = self
-                .cells
-                .get(index)
-                .and_then(Option::as_ref)
-                .and_then(|cell| cell.slab.as_ref())
-                .map(|held| held.thickness_mm)
-                .unwrap_or(0.0);
+            // The clamp's input is 0.0 because it is always inert here,
+            // N2's review note after slice 3b review pass 5: the recovery
+            // sends a plane re-show only for an entry with no slab, and
+            // the slab fallback's refusal arm clears the cell's slab
+            // state before this fallback plane's own re-show runs, so no
+            // request here meets a held thickness.
             slab_shown_max(
                 &residency.volume,
                 entry.base,
@@ -3467,7 +3485,7 @@ impl VolumeWorker {
                 self.slab_held_bytes,
                 0,
                 self.slab_host_budget,
-                held_thickness,
+                0.0,
             )
         };
         let facts = plane_facts(
@@ -3605,11 +3623,13 @@ impl VolumeWorker {
                 // re-show reuses the retained image, so its request
                 // charges the clone and the stamp, never a second image.
                 SLAB_RESHOW_SAMPLE_BYTES,
-                // The clamp's input is the retained slab's thickness: the
-                // re-show re-presents the slab the cell still holds, so
-                // the admitted maximum covers the held one and the
-                // refusal's maximum covers the state it leaves.
-                slab.thickness_mm,
+                // The clamp's input is 0.0 because no value here can
+                // show, N2's review note after slice 3b review pass 5:
+                // the refusal arm clears the cell's slab state and never
+                // reads the refusal's maximum, and the admitted path
+                // clamps at the request's own thickness, which is the
+                // value this argument used to carry.
+                0.0,
             )
         };
         let admission = match admission {
@@ -4107,10 +4127,13 @@ fn admit_slab(
     // D1's lead ruling after slice 3b review pass 4: a refusal leaves the
     // cell's state unchanged, so the maximum the refusal reports is the
     // state's own, `held` and `own_stamp` as they stand, with no fold of
-    // the refused request's own charge, clamped at the thickness the
-    // cell holds, `held_thickness`, because a request equal to the held
-    // one short-circuits and admits, and the shared rule prices it so
-    // the steps, reach and thickness logic exist once.
+    // the refused request's own charge. The clamp's input is the caller's,
+    // D1's lead ruling after slice 3b review pass 5: the thickness the
+    // cell holds when the requested frame bitwise equals the held one,
+    // because only then does an equal request short-circuit and admit,
+    // and 0.0 at any other frame, the refusal naming the requested
+    // frame's own maximum. The shared rule prices it so the steps, reach
+    // and thickness logic exist once.
     let refusal_max = slab_shown_max(
         volume,
         base,
@@ -4145,24 +4168,27 @@ fn admit_slab(
     }
     // The admitted maximum is the state the draw leaves, D1's lead ruling
     // after slice 3b review pass 3: the fold lifts the requesting cell's
-    // own [`cell_held_bytes`] contribution out of `held` and the new stamp
-    // and image join, the post-draw cell's own charge, and the next
-    // request clones the new stamp. The shared rule prices it, D1 and S1's
-    // lead ruling after slice 3b review pass 4, at the first-draw term,
-    // D1's lead ruling after slice 3b review pass 2, never the request's
-    // own, and clamps at the request's own thickness, the thickness the
-    // draw leaves the cell holding, D1's lead ruling after slice 3b
-    // review pass 4.
+    // own [`cell_held_bytes`] contribution out of `held` and the state the
+    // commit leaves joins, the committed cell's own charge through
+    // [`slab_state_bytes`], the one charge arithmetic [`cell_held_bytes`]
+    // reads a cell with, N3's review note after slice 3b review pass 5,
+    // and the next request clones the new stamp. The shared rule prices
+    // it, D1 and S1's lead ruling after slice 3b review pass 4, at the
+    // first-draw term, D1's lead ruling after slice 3b review pass 2,
+    // never the request's own, and clamps at the request's own thickness,
+    // the thickness the draw leaves the cell holding, D1's lead ruling
+    // after slice 3b review pass 4.
     let own_new_stamp = slab_stamp_bytes(plane.width, plane.height, sample_count);
-    let own_new_image = slab_image_bytes(plane.width, plane.height, sample_count);
+    let own_committed = slab_state_bytes(
+        Some((plane.width, plane.height, sample_count)),
+        Some((plane.width, plane.height, sample_count)),
+    );
     let max_thickness_mm = slab_shown_max(
         volume,
         base,
         request,
         max_tex_3d,
-        held.saturating_sub(own_held)
-            .saturating_add(own_new_stamp)
-            .saturating_add(own_new_image),
+        held.saturating_sub(own_held).saturating_add(own_committed),
         own_new_stamp,
         budget,
         thickness_mm,
@@ -4202,13 +4228,15 @@ fn admit_slab(
 /// move back to the plane row, so a slab over this plane clones it, the
 /// same term the admission takes. The term is the stamp `commit_slab`
 /// clones alone, ruling S1: the retained image is `held`'s charge, never
-/// the clone's. `held_thickness` is the thickness the cell holds in that
-/// state, 0.0 when it holds none, and the returned maximum is never below
-/// it, D1's lead ruling after slice 3b review pass 4: a request equal to
-/// the held one short-circuits and admits, `slab_draw`'s blend-change
-/// return, so the largest thickness the state admits covers the held one,
-/// and N2's review note names the consequence the clamp removes, a
-/// control that would clamp a range input below the held value.
+/// the clone's. `held_thickness` is the clamp's input, D1's lead ruling
+/// after slice 3b review pass 5: the thickness the cell holds when the
+/// requested frame bitwise equals the held one, because only then does an
+/// equal request short-circuit and admit, `slab_draw`'s blend-change
+/// return, so the maximum covers the held one there, and 0.0 at any other
+/// frame, a refusal naming the requested frame's own maximum as slice
+/// 3a's refusal record does. N2's review note names the consequence the
+/// clamp removes at the held frame, a control that would clamp a range
+/// input below the held value.
 // The state's own fields plus the clamp's input, the shared rule's
 // declared inputs.
 #[allow(clippy::too_many_arguments)]
@@ -4235,8 +4263,9 @@ fn slab_shown_max(
         budget,
         SLAB_SAMPLE_HOST_BYTES,
     );
-    // The clamp covers the no-room return too: a cell that holds a slab
-    // keeps an admitting request at the held thickness whatever the room.
+    // The clamp covers the no-room return too: at the held frame a cell
+    // that holds a slab keeps an admitting request at the held thickness
+    // whatever the room, the short-circuit admitting it.
     if ceiling == 0 {
         return held_thickness;
     }
@@ -12586,8 +12615,9 @@ mod tests {
                 // sample included, D1's lead ruling after slice 3b review
                 // pass 1.
                 SLAB_SAMPLE_HOST_BYTES,
-                // The clamp's input is 0: the ceilings rows decide against
-                // a cell that holds no slab, so no request short-circuits.
+                // The clamp's input is 0.0: the ceilings rows decide
+                // against a cell that holds no slab, so no request names
+                // a frame the cell's held slab covers.
                 0.0,
             )
         })
@@ -13303,21 +13333,23 @@ mod tests {
 
     #[test]
     fn the_refusal_record_carries_the_requested_frames_maximum() {
-        // Ruling D2. The refusal's reply reads the requested frame's
-        // maximum from the facts record the refusal answers with, never
-        // from the last draw's value. The AC21 fixture, dims [4, 3, 5]
-        // and step 1.6, PS3.3 C.7.6.2.1-1: the slab drawn at sagittal
-        // index 2 leaves the drawn record's maximum at 5.0, the computed
-        // 3.2 raised by the clamp on the shown maximum, D1's lead ruling
-        // after slice 3b review pass 4, to the thickness the cell holds,
-        // because a request equal to the held one short-circuits and
-        // admits. Then a request at index 0, whose reach is 0, refuses
-        // slab-incomplete. The refusal leaves the state unchanged, so its
-        // maximum is the one that state already showed, 5.0, the same
-        // clamp over the requested frame's own 0.0, and the facts
-        // record's trailing field names 5.0 after the refusal. The row
-        // goes red when the refusal stops writing the maximum into the
-        // record.
+        // Ruling D2, and D1's lead ruling after slice 3b review pass 5.
+        // The refusal's reply reads the requested frame's maximum from the
+        // facts record the refusal answers with, never from the last
+        // draw's value. The AC21 fixture, dims [4, 3, 5] and step 1.6,
+        // PS3.3 C.7.6.2.1-1: the slab drawn at sagittal index 2 leaves the
+        // drawn record's maximum at 5.0, the computed 3.2 raised by the
+        // clamp on the shown maximum, D1's lead ruling after slice 3b
+        // review pass 4, to the thickness the cell holds, because a
+        // request equal to the held one short-circuits and admits. Then a
+        // request at index 0, whose reach is 0, refuses slab-incomplete.
+        // The refusal's maximum names the requested frame: at index 0 the
+        // reach folds the steps to 0 and the thickness to 0.0, and the
+        // clamp does not apply, the requested frame differing bitwise
+        // from the held one, so only an equal request would short-circuit
+        // and the record the refusal answers with names 0.0. The row goes
+        // red when the refusal stops writing the maximum into the record
+        // or clamps it at the held frame's thickness.
         reset();
         let handle = slab_residency(97, 5, 1.6);
         with_worker(|worker| worker.set_slab_max_tex_3d(7));
@@ -13343,15 +13375,22 @@ mod tests {
         let record = volume_facts(0);
         assert_eq!(
             maximum(&record).to_bits(),
-            5.0_f64.to_bits(),
-            "the record the refusal answers with names the state's own \
-             maximum, the clamp over the requested frame's 0.0"
+            0.0_f64.to_bits(),
+            "the record the refusal answers with names the requested \
+             frame's own maximum, unclamped at another frame"
         );
         assert_eq!(
             with_worker(|worker| worker.cell_slab_max_mm(0)),
-            Some(Some(5.0)),
-            "the state's own maximum rides the refusal"
+            Some(Some(0.0)),
+            "the requested frame's maximum rides the refusal"
         );
+        // D2's property at the requested frame, through the helper: at
+        // index 0 the maximum is 0.0, no step admits there, so the
+        // request at the maximum, a thickness of 0, refuses
+        // slab-thickness in the admission, and one control step above,
+        // 3.2 at the fixture's 1.6 mm step, counts one step past the 0
+        // reach and refuses slab-incomplete.
+        the_maximum_admits_and_a_step_above_refuses(handle, 2, 0.0, 0.0, 3.2, 65);
     }
 
     #[test]
@@ -13424,7 +13463,8 @@ mod tests {
                 stamp,
                 7 * per_count + row_set + stamp - 1,
                 // The clamp's input is 0: the row decides against a cell
-                // that holds no slab, so no request short-circuits.
+                // that holds no slab, so no request names a frame the
+                // cell's held slab covers.
                 0.0,
             )
         })
@@ -14106,14 +14146,29 @@ mod tests {
     /// D2's lead ruling after slice 3b review pass 4: the property is the
     /// test. Given a state and its shown maximum, this drives two requests
     /// against that same state: one a control step above the maximum,
-    /// which refuses slab-budget, and one at the maximum, which admits or
+    /// which refuses, and one at the maximum, which admits or
     /// short-circuits. The refusal runs first because it leaves the held
     /// state standing, D1's lead ruling, so the at-maximum request meets
     /// the same held state with only the shown maximum and the facts
-    /// record put back, the two fields a refusal writes. The step above
-    /// is + 2.0, one control step at the rows' 1.0 mm slice step, exact
-    /// in f64.
-    fn the_maximum_admits_and_a_step_above_refuses(handle: u32, index: f64, maximum: f64) {
+    /// record put back, the two fields a refusal writes. The helper prices
+    /// the frame the caller names, D1's lead ruling after slice 3b review
+    /// pass 5: the mode and the index are the priced frame's own, the step
+    /// above is the caller's control step at that frame's slice step, and
+    /// the refusal code is the one that step meets there, slab-budget at
+    /// the held frames and slab-incomplete at the reach-0 index the
+    /// refusal-record row prices. At a priced maximum of 0.0 no step
+    /// admits at that frame, so the request at the maximum is a thickness
+    /// of 0 and refuses slab-thickness in the admission, AC14 as ruled,
+    /// and the helper asserts that refusal in place of the admission.
+    /// Every step is exact in f64 at the rows' slice steps.
+    fn the_maximum_admits_and_a_step_above_refuses(
+        handle: u32,
+        mode: u32,
+        index: f64,
+        maximum: f64,
+        step_above: f64,
+        refusal_code: u32,
+    ) {
         let written = with_worker(|worker| {
             let Some(Some(cell)) = worker.cells.get_mut(0) else {
                 unreachable!("the gpu-shaped cell is bound");
@@ -14122,11 +14177,11 @@ mod tests {
         })
         .unwrap_or_else(|| unreachable!("the worker thread local is always present"));
         assert_eq!(
-            volume_slab(handle, 0, 1, index, 0.0, 0.0, maximum + 2.0, 0),
+            volume_slab(handle, 0, mode, index, 0.0, 0.0, step_above, 0),
             0,
             "a request one control step above the shown maximum refuses"
         );
-        assert_eq!(volume_refusal_code(), 62, "slab-budget");
+        assert_eq!(volume_refusal_code(), refusal_code, "the step above's code");
         with_worker(|worker| {
             let Some(Some(cell)) = worker.cells.get_mut(0) else {
                 unreachable!("the gpu-shaped cell is bound");
@@ -14134,11 +14189,16 @@ mod tests {
             cell.slab_max_mm = written.0;
             cell.facts = written.1;
         });
-        assert_eq!(
-            volume_slab(handle, 0, 1, index, 0.0, 0.0, maximum, 0),
-            1,
-            "a request at the shown maximum admits or short-circuits"
-        );
+        let at_maximum = volume_slab(handle, 0, mode, index, 0.0, 0.0, maximum, 0);
+        if maximum.to_bits() == 0.0_f64.to_bits() {
+            assert_eq!(at_maximum, 0, "a maximum of 0.0 admits no thickness");
+            assert_eq!(volume_refusal_code(), 59, "slab-thickness");
+        } else {
+            assert_eq!(
+                at_maximum, 1,
+                "a request at the shown maximum admits or short-circuits"
+            );
+        }
     }
 
     /// D2's lead ruling after slice 3b review pass 4, the draw from a
@@ -14208,7 +14268,7 @@ mod tests {
             "the shown maximum is the next request's rule at the state \
              the draw leaves"
         );
-        the_maximum_admits_and_a_step_above_refuses(handle, 14.0, shown);
+        the_maximum_admits_and_a_step_above_refuses(handle, 1, 14.0, shown, shown + 2.0, 62);
     }
 
     /// D2's lead ruling after slice 3b review pass 4, the two-cell row:
@@ -14275,7 +14335,7 @@ mod tests {
             2.0_f64.to_bits(),
             "the other cell's held slab holds the ceiling at 4 counts"
         );
-        the_maximum_admits_and_a_step_above_refuses(handle, 4.0, shown);
+        the_maximum_admits_and_a_step_above_refuses(handle, 1, 4.0, shown, shown + 2.0, 62);
     }
 
     /// D1's lead ruling after slice 3b review pass 3, option b: the
@@ -14353,10 +14413,20 @@ mod tests {
         // request at the shown maximum admits and draws its own grid, and
         // the request one control step above refuses, both against the
         // first-draw state the helper puts back.
-        the_maximum_admits_and_a_step_above_refuses(handle, 14.0, before.unwrap_or(0.0));
+        the_maximum_admits_and_a_step_above_refuses(
+            handle,
+            1,
+            14.0,
+            before.unwrap_or(0.0),
+            before.unwrap_or(0.0) + 2.0,
+            62,
+        );
         // The re-show half needs the cell to hold the 14.0 mm slab the
-        // maximum named, so the request at the maximum runs once more
-        // after the helper restored the first-draw state.
+        // maximum named. The helper's own at-maximum request has already
+        // admitted 14.0 and moved the cell, so this request at 14.0 is
+        // the bitwise short-circuit, returned unchanged without a grid,
+        // and it is what leaves the 14.0 mm slab the re-show half needs
+        // in the cell, N1's review note after slice 3b review pass 5.
         assert_eq!(
             volume_slab(handle, 0, 1, 14.0, 0.0, 0.0, before.unwrap_or(0.0), 0),
             1,
@@ -14439,7 +14509,14 @@ mod tests {
         // floor((20,000 - 2,880 - 1,440 - 768) / 1,056) = 14 and refuses
         // slab-budget.
         let drawn = with_worker(|worker| worker.slab_sample_calls).unwrap_or(0);
-        the_maximum_admits_and_a_step_above_refuses(handle, 14.0, after.unwrap_or(0.0));
+        the_maximum_admits_and_a_step_above_refuses(
+            handle,
+            1,
+            14.0,
+            after.unwrap_or(0.0),
+            after.unwrap_or(0.0) + 2.0,
+            62,
+        );
         assert_eq!(
             with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
             drawn,
@@ -14596,7 +14673,14 @@ mod tests {
         // request one step above, 18.0 mm, counts 19 above the 14-count
         // ceiling and refuses slab-budget.
         let drawn = with_worker(|worker| worker.slab_sample_calls).unwrap_or(0);
-        the_maximum_admits_and_a_step_above_refuses(handle, 14.0, after.unwrap_or(0.0));
+        the_maximum_admits_and_a_step_above_refuses(
+            handle,
+            1,
+            14.0,
+            after.unwrap_or(0.0),
+            after.unwrap_or(0.0) + 2.0,
+            62,
+        );
         assert_eq!(
             with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
             drawn,
@@ -14666,13 +14750,290 @@ mod tests {
         // blend-change short-circuit never fires and the grid is computed
         // once more, and the request one step above refuses.
         let drawn = with_worker(|worker| worker.slab_sample_calls).unwrap_or(0);
-        the_maximum_admits_and_a_step_above_refuses(handle, 14.0, before);
+        the_maximum_admits_and_a_step_above_refuses(handle, 1, 14.0, before, before + 2.0, 62);
         assert_eq!(
             with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
             drawn + 1,
             "the request at the shown maximum draws its own grid, the \
              step above computing none"
         );
+    }
+
+    #[test]
+    fn the_refusals_maximum_prices_the_own_stamp() {
+        // S2's lead ruling after slice 3b review pass 5: the refusal's
+        // maximum prices the requesting cell's own stamp clone, the term
+        // the next request takes, and a budget where that 672-byte term
+        // moves the refusal's own step goes red when the refusal call
+        // drops it. The fixture and the byte terms are the 20,000 row's,
+        // PS3.3 C.7.6.2.1-1: one count costs 12 * 24 + 768 = 1,056 bytes,
+        // one mask row set is 768, and one count's stamp and retained
+        // image are 96 bytes each. The budget is 17,984 bytes. The 6.0 mm
+        // draw counts 7, requests 8,160 bytes under the ceiling
+        // floor((17,984 - 768) / 1,056) = 16, and admits, the glue 672 +
+        // 672 = 1,344 bytes, and the shown maximum is 12.0: room
+        // 17,984 - 1,344 - 672 = 15,968 bytes, ceiling
+        // floor((15,968 - 768) / 1,056) = 14, S 6, 2 * 6 * 1.0 = 12.0.
+        // The 16.0 mm request counts 17 above that ceiling and refuses
+        // slab-budget, and the refusal's maximum prices the same state
+        // the refusal leaves, the clone charged: 12.0 again, the request
+        // naming the held frame so the clamp's input is the held 6.0 and
+        // stays silent. With the clone dropped from the refusal's call
+        // the room is 17,984 - 1,344 = 16,640 bytes, the ceiling
+        // floor((16,640 - 768) / 1,056) = 15, S 7, and the refusal
+        // reports 14.0, red against the pin. The helper drives the
+        // refusal state's two requests: the request at 12.0 counts 13,
+        // inside the 14-count ceiling, and admits with its own grid, and
+        // the request one step above, 14.0 mm, counts 15 and refuses
+        // slab-budget.
+        reset();
+        let handle = slab_residency(134, 30, 1.0);
+        with_worker(|worker| worker.set_slab_host_budget(17_984));
+        assert_eq!(volume_slab(handle, 0, 1, 14.0, 0.0, 0.0, 6.0, 0), 1);
+        // The glue sums the cell's own [`cell_held_bytes`] after the
+        // draw, slice 4's wiring: 672 + 672 = 1,344.
+        with_worker(|worker| {
+            let held = worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(cell_held_bytes)
+                .unwrap_or(0);
+            assert_eq!(held, 1_344, "the count-7 slab's own held cost");
+            worker.slab_held_bytes = held;
+        });
+        let before = with_worker(|worker| worker.cell_slab_max_mm(0))
+            .unwrap_or(None)
+            .unwrap_or(-1.0);
+        assert_eq!(
+            before.to_bits(),
+            12.0_f64.to_bits(),
+            "the shown maximum after the 6.0 mm draw"
+        );
+        assert_eq!(volume_slab(handle, 0, 1, 14.0, 0.0, 0.0, 16.0, 0), 0);
+        assert_eq!(volume_refusal_code(), 62, "slab-budget");
+        let after = with_worker(|worker| worker.cell_slab_max_mm(0))
+            .unwrap_or(None)
+            .unwrap_or(-1.0);
+        assert_eq!(
+            after.to_bits(),
+            12.0_f64.to_bits(),
+            "the refusal's maximum prices the state's own stamp clone"
+        );
+        // D2's property on the refusal state, through the helper: the
+        // request at the shown maximum admits with its own grid, and the
+        // request one step above refuses.
+        let drawn = with_worker(|worker| worker.slab_sample_calls).unwrap_or(0);
+        the_maximum_admits_and_a_step_above_refuses(handle, 1, 14.0, after, after + 2.0, 62);
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            drawn + 1,
+            "the request at the shown maximum draws its own grid, the \
+             step above computing none"
+        );
+    }
+
+    #[test]
+    fn a_thin_slab_s_reshow_shows_the_next_rule_at_its_own_fold() {
+        // S1's lead ruling after slice 3b review pass 5: the re-show's
+        // admitted fold lifts the cell's own pre-draw charge, the
+        // retained image alone after the loss, out of `held`, and a
+        // re-show of a slab thinner than the shown maximum is where that
+        // lift moves the step, the clamp staying silent. The fixture and
+        // the byte terms are the 20,000 row's, PS3.3 C.7.6.2.1-1: one
+        // count costs 12 * 24 + 768 = 1,056 bytes at the first-draw term
+        // and 12 * 16 + 768 = 960 at the re-show term, one mask row set
+        // is 3 * 256 = 768 bytes, and one count's stamp and retained
+        // image are 12 * 8 = 96 bytes each. The sample count is the
+        // inclusive half window: thickness 6.0 at the 1.0 mm step counts
+        // |t| <= 3.0, 7 samples. The budget is 18,624 bytes, tuned so the
+        // correct post-reshow ceiling sits a full count above the mutated
+        // one. The 6.0 mm draw requests 7 * 1,056 + 768 = 8,160 bytes and
+        // admits, the glue 672 + 672 = 1,344 bytes, and the shown maximum
+        // is 14.0: room 18,624 - 1,344 - 672 = 16,608 bytes, ceiling
+        // floor((16,608 - 768) / 1,056) = 15, S (15 - 1) / 2 = 7,
+        // 2 * 7 * 1.0 = 14.0, above the held 6.0 so the clamp is silent.
+        // After the loss the entries clear the stamp mirror and the glue
+        // is the retained image alone, 96 * 7 = 672 bytes, and the
+        // re-show admits at the re-show term, count 7's request
+        // 7 * 960 + 768 = 7,488 bytes under the ceiling
+        // floor((18,624 - 672 - 768) / 960) = 17. The admitted fold lifts
+        // the 672 bytes of own pre-draw charge out and the committed
+        // state joins: the fold is 672 - 672 + 96 * 7 * 2 = 1,344 bytes,
+        // the room 18,624 - 1,344 - 672 = 16,608, the ceiling 15, S 7,
+        // and the shown maximum 14.0, above the re-shown 6.0 slab so the
+        // clamp is silent again. With the own term left in the fold, the
+        // mutation passing own_held 0, the fold is 672 + 96 * 7 * 2 =
+        // 2,016 bytes, the room 18,624 - 2,016 - 672 = 15,936, the
+        // ceiling floor((15,936 - 768) / 1,056) = 14, S 6, and the shown
+        // maximum 12.0, red against the same pin. The helper drives the
+        // re-show state's two requests: the request one step above,
+        // 16.0 mm, counts 17 above the 15-count ceiling and refuses
+        // slab-budget, and the request at 14.0 counts 15, admits exactly
+        // at the ceiling with its own grid, the re-shown request being
+        // the held 6.0 slab and no short-circuit firing.
+        reset();
+        let handle = slab_residency(133, 30, 1.0);
+        with_worker(|worker| worker.set_slab_host_budget(18_624));
+        assert_eq!(volume_slab(handle, 0, 1, 14.0, 0.0, 0.0, 6.0, 0), 1);
+        // The glue sums the cell's own [`cell_held_bytes`] after the
+        // draw, slice 4's wiring: 672 + 672 = 1,344.
+        with_worker(|worker| {
+            let held = worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(cell_held_bytes)
+                .unwrap_or(0);
+            assert_eq!(held, 1_344, "the count-7 slab's own held cost");
+            worker.slab_held_bytes = held;
+        });
+        let before = with_worker(|worker| worker.cell_slab_max_mm(0))
+            .unwrap_or(None)
+            .unwrap_or(-1.0);
+        assert_eq!(
+            before.to_bits(),
+            14.0_f64.to_bits(),
+            "the shown maximum after the 6.0 mm draw"
+        );
+        held_plane_state(handle, 1, 14.0);
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let entry = require(entries.first().copied(), "the slab cell's entry");
+        let slab = require(entry.slab, "the entry's slab request");
+        // The rebuilt device holds the retained image alone, the stamp
+        // having died with the device: the glue is the cell's own
+        // [`cell_held_bytes`], the mirror cleared, 672 bytes.
+        with_worker(|worker| {
+            let held = worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(cell_held_bytes)
+                .unwrap_or(0);
+            assert_eq!(held, 672, "the retained image alone");
+            worker.slab_held_bytes = held;
+        });
+        let drawn = with_worker(|worker| worker.slab_sample_calls).unwrap_or(0);
+        assert!(
+            with_worker(|worker| worker.reshow_slab(&entry, slab).is_ok()).unwrap_or(false),
+            "the identical rebuilt device readmits the thin slab at the \
+             re-show's own term"
+        );
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            drawn,
+            "the re-show recomputed no grid, the retained image being \
+             its source"
+        );
+        // The admitted re-show re-staged the stamp, so the glue is back
+        // at 1,344 and the shown maximum is the next request's own rule
+        // at that state, the fold's own lift making the count.
+        with_worker(|worker| {
+            let held = worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(cell_held_bytes)
+                .unwrap_or(0);
+            assert_eq!(held, 1_344, "the re-staged stamp beside the image");
+            worker.slab_held_bytes = held;
+        });
+        let after = with_worker(|worker| worker.cell_slab_max_mm(0))
+            .unwrap_or(None)
+            .unwrap_or(-1.0);
+        assert_eq!(
+            after.to_bits(),
+            14.0_f64.to_bits(),
+            "the thin slab's re-show folds its own pre-draw charge out \
+             of held"
+        );
+        // D2's property on the re-show state, through the helper: the
+        // request at the shown maximum admits with its own grid, and the
+        // request one step above refuses.
+        let drawn = with_worker(|worker| worker.slab_sample_calls).unwrap_or(0);
+        the_maximum_admits_and_a_step_above_refuses(handle, 1, 14.0, after, after + 2.0, 62);
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            drawn + 1,
+            "the request at the shown maximum draws its own grid, the \
+             step above computing none"
+        );
+    }
+
+    #[test]
+    fn the_zero_ceiling_return_names_the_held_thickness() {
+        // S2's lead ruling after slice 3b review pass 5: the shared
+        // rule's zero-ceiling return is reachable on the refusal path,
+        // for a cell that holds a slab once another cell's glue leaves
+        // no room for one count, and it must name the held thickness,
+        // the short-circuit still admitting the held request at the held
+        // frame. The fixture is 4 by 3 at the 1.0 mm step with 9 slices,
+        // PS3.3 C.7.6.2.1-1, the slabs at axial index 4 so the named
+        // reach, min(4, 8 - 4) = 4, never caps the step count. One count
+        // costs 12 * 24 + 768 = 1,056 bytes, one mask row set is 768, and
+        // one count's stamp and retained image are 96 bytes each. The
+        // budget is 2,200 bytes. Cell 0 draws thickness 0.5, count 1
+        // (|0| <= 0.25, the centre sample alone), whose request
+        // 1 * 1,056 + 768 = 1,824 bytes admits under the ceiling
+        // floor((2,200 - 768) / 1,056) = 1, and holds 96 + 96 = 192
+        // bytes, its shown maximum 0.5: the fold buys one count, S 0,
+        // the computed 0.0 raised by the clamp to the held 0.5. Cell 1
+        // draws 0.5 too, whose request 1,824 bytes fits beside the 192,
+        // room 2,008, ceiling floor((2,008 - 768) / 1,056) = 1, and
+        // holds 192 more, the glue 384 bytes. A request at cell 0's held
+        // frame, thickness 2.5, counts 3 (|1 * 1.0| = 1.0 <= 1.25, one
+        // step), whose one step is inside the reach, but whose room is
+        // 2,200 - 384 - 96 = 1,720 bytes: the ceiling
+        // floor((1,720 - 768) / 1,056) = 0, no count fits beside the
+        // other cell's glue, so the request refuses slab-budget and the
+        // zero-ceiling return names the held thickness, 0.5, the value
+        // the state already showed. With the return 0.0 the refusal
+        // writes a maximum below the held slab and the row goes red. The
+        // helper drives the refusal state's two requests at the held
+        // frame: the request at 0.5 is the held request returned
+        // unchanged, the short-circuit admitting without a grid, and the
+        // request one step above, 2.5 mm, refuses slab-budget again.
+        reset();
+        let handle = slab_residency(135, 9, 1.0);
+        with_worker(|worker| {
+            assert!(
+                worker.bind_gpu_cell(1, 8.0, 8.0, 1.0).is_ok(),
+                "cell 1 binds"
+            );
+        });
+        assert_ne!(volume_construct(135, 1), 0, "cell 1 links");
+        with_worker(|worker| worker.set_slab_host_budget(2_200));
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 0.5, 0), 1);
+        assert_eq!(volume_slab(handle, 1, 1, 4.0, 0.0, 0.0, 0.5, 0), 1);
+        // The glue sums every cell's own [`cell_held_bytes`], slice 4's
+        // wiring: 192 + 192 = 384.
+        with_worker(|worker| {
+            let held = worker.cells.iter().flatten().map(cell_held_bytes).sum();
+            assert_eq!(held, 384, "the two count-1 slabs' own held cost");
+            worker.slab_held_bytes = held;
+        });
+        let before = with_worker(|worker| worker.cell_slab_max_mm(0))
+            .unwrap_or(None)
+            .unwrap_or(-1.0);
+        assert_eq!(
+            before.to_bits(),
+            0.5_f64.to_bits(),
+            "the clamp raises the one-count state's computed 0.0 to the \
+             held 0.5"
+        );
+        assert_eq!(volume_slab(handle, 0, 1, 4.0, 0.0, 0.0, 2.5, 0), 0);
+        assert_eq!(volume_refusal_code(), 62, "slab-budget");
+        let after = with_worker(|worker| worker.cell_slab_max_mm(0))
+            .unwrap_or(None)
+            .unwrap_or(-1.0);
+        assert_eq!(
+            after.to_bits(),
+            0.5_f64.to_bits(),
+            "the zero-ceiling return names the held thickness"
+        );
+        the_maximum_admits_and_a_step_above_refuses(handle, 1, 4.0, after, after + 2.0, 62);
     }
 
     /// S1's lead ruling after slice 3b review pass 1: the re-show's clone
