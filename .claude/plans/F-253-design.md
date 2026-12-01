@@ -370,8 +370,9 @@ In scope, the local route, over F-203's volume worker:
   - The byte terms, the ruling on review D5. `held` is the host bytes every
     slab binding in the graph still keeps, every cell's, times `Bs`, the
     stamp bytes per sample. `held` is an input of the pure admission
-    function. Only the wasm32 glue reads it from each row's `held_slab`
-    width, height and count, so a host test sets it directly. Each binding keeps a `SlabStamp` with one entry per sample
+    function. The worker sums it from the cells through `cell_held_bytes`,
+    the admission and every maximum read alike, so no host test sets it
+    and the glue has no held sum to keep. Each binding keeps a `SlabStamp` with one entry per sample
     (`graph.rs:1281-1301`, `5498-5505`), stored at `graph.rs:4501` until the
     next staging or a device loss. `request` is the request's own peak,
     width times height times count times `Br`, plus the clone of the same
