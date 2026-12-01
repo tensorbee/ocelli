@@ -345,8 +345,14 @@ function print(record) {
       const comparison = entry.comparison
         ? `  ${entry.comparison.verdict}`
         : "";
+      // A subject that records one figure per value of a dimension, the
+      // cursor subject's series values, carries them as a keyed object, so
+      // the line prints the keys rather than the object's constructor.
+      const shown = entry.value !== null && typeof entry.value === "object"
+        ? Object.entries(entry.value).map(([key, figure]) => `${key}=${figure}`).join(" ")
+        : entry.value;
       process.stdout.write(
-        `  ${name}  ${entry.state}  ${entry.value} ${entry.unit}` +
+        `  ${name}  ${entry.state}  ${shown} ${entry.unit}` +
           `${comparison}\n`,
       );
       continue;

@@ -19203,7 +19203,9 @@ GUARDS: tuple[Guard, ...] = (
              "whose runner follows the F-203 MPR runners' pattern, reusing "
              "their workload maker, budget refusal, tier rule and figure "
              "rule, and measuring the cursor exchange over the plan's two "
-             "configurations. No figure is recorded by this story",
+             "configurations, one figure per configuration through the "
+             "subject's series dimension and no pooled median across the "
+             "two. No figure is recorded by this story",
         refuses="A geometric slice without its stack index or without one "
                 "256 by 256 16-bit pixel block, a page that does not expose "
                 "the cursor route's functions, a workload folder whose "
@@ -19212,8 +19214,10 @@ GUARDS: tuple[Guard, ...] = (
                 "exchange, a page whose recorded exchange samples do not "
                 "match the issued exchanges or carry an invalid sample, an "
                 "early end of an exchange whose cause and counts the pure "
-                "failure builder names, and a run whose two configurations "
-                "do not each take exactly the expected sample count.",
+                "failure builder names, a stack pair page whose painted "
+                "cells draw through no 2d raster to read the stack route's "
+                "own tier from, and a run whose two configurations do not "
+                "each take exactly the expected sample count.",
         claims=(
             "a geometric slice needs its stack index",
             "a geometric slice needs one 256 by 256 16-bit pixel block",
@@ -19227,21 +19231,28 @@ GUARDS: tuple[Guard, ...] = (
             r"the MPR preset's page recorded an invalid exchange sample: \$",
             r"the MPR preset took \$ samples, expected \$",
             r"the stack pair took \$ samples, expected \$",
+            "the stack pair's page draws through no 2d raster to read its "
+            "tier from",
         ),
         covered_by=("tools/bench/tests/viewer_cursor_work_test.mjs",),
-        limit="The figure and the exchange waits need a browser, so the "
-              "unit test drives only the pure half: the workload's series "
-              "and its budget refusal and cleanup, the generator's "
-              "refusals, the exchange sample classifier and early-end "
-              "messages, the recorded detail builder over valid samples, "
-              "and the hook functions and the exchange wait against a "
-              "stand-in window. The runner's self test, which records no "
-              "figure, reaches only the accepting path, and the recorded "
-              "run's browser half is reached by nothing else but the "
-              "end-of-sprint batch, so the refused and dropped branches of "
-              "a live wait are proven by the pure rows and by the "
-              "exchange-wait rows, which pin the ending cause's hand-off to "
-              "the failure builder over a stub page.",
+        limit="The figure's browser half needs a browser, so the unit test "
+              "drives only the pure half: the workload's series and its "
+              "budget refusal and cleanup, the generator's refusals, the "
+              "exchange sample classifier with its refused and dropped "
+              "branches and the movedIndex finiteness check, the exchange "
+              "wait's early ends and drawn-completeness poll over stub "
+              "pages, the hook functions' async exchange recording and "
+              "cursor-layer draw recording against a stand-in window, the "
+              "per-page tier mapping, the per-configuration tier "
+              "classification, the two configurations' sample-count and "
+              "validity refusals and the two per-configuration figures, the "
+              "recorded detail builder, and the subject registry row. The "
+              "runner's self test, which "
+              "records no figure, reaches only the accepting path of the "
+              "browser half, the MPR page's series selection by image "
+              "count, the stack route's own tier read and the hooks' "
+              "behavior on the live page, and that half is reached by "
+              "nothing else but the end-of-sprint batch.",
     ),
     Guard(
         id="bench.auto-window-peak",

@@ -1,10 +1,12 @@
 // Shared work for the F-252 cursor subject, `viewer.cursor_sync`, beside the
 // two F-203 MPR subjects. The runner reuses the F-203 workload module's
 // geometric CT series, its over-budget refusal, its tier rule and its figure
-// rule, and drives the page's own linked cursor: one exchange from the
-// animation-frame slot's send to the last target's answer applied, its move
-// landed and its layer drawn, over two configurations, a 1 by 2 stack pair
-// and the 3 by 1 MPR preset.
+// rule, and drives the page's own linked cursor: one exchange from
+// immediately before the animation-frame slot's send to the cursor layer
+// holding the drawn glyph, its move landed and its answer applied. The two
+// configurations, a 1 by 2 stack pair and the 3 by 1 MPR preset, each record
+// their own figure through the subject's `series` dimension, and no figure
+// pools the two configurations' samples.
 //
 // The workload exists only inside the runner: the F-203 geometric series in
 // its temporary directory, plus one 8-slice sagittal stack series written
@@ -93,7 +95,8 @@ export const CURSOR_PAGES = 5;
  * Image Position (Patient) of slice k is (8k, 0, 127), the centre of the
  * first transmitted voxel, Image Orientation (Patient) `0\1\0\0\0\-1`, the
  * columns running +y from y 0 and the rows running -z from z 127, and
- * Pixel Spacing 0.5 mm row then column, so 256 rows cover z 127 down to 0.
+ * Pixel Spacing 0.5 mm row then column, so the last row's centre sits at
+ * z = 127 - 0.5 * 255 = -0.5.
  */
 export function stackSlicePart10({ index, pixels, sopUid }) {
   if (!Number.isInteger(index) || index < 0) {
@@ -151,21 +154,29 @@ export async function ensureCursorWorkload(options = {}) {
  * declares at global scope, so the runner reads the cursor route's real
  * sends, answers and draws without the page carrying any bench code:
  *
- * - `cursorExchange` records the send, the span's start, only when the slot
- *   returns a flight: a call that sweeps and returns no flight is not an
- *   exchange.
+ * - `cursorExchange` pushes the span's start at its own entry, immediately
+ *   before the send, and keeps the event only when the page's async
+ *   function resolves truthy: a call that resolves null or false, an early
+ *   return's sweep or a dead ticket's, is not an exchange.
  * - `cursorReply` records every stack target's commit-rule inputs at reply
  *   time, the same fields the page's own commit rule reads one line later.
  * - `applyCursorMpr` records every MPR target's stamp through the page's own
  *   `cursorStampHolds`, never a copy of the rule.
- * - `drawCursor` records the draw, the span's end, with its cell.
+ * - `drawCursor` wraps the target cell's cursor layer, so the draw event is
+ *   recorded when the layer's own replaceChildren lands the glyph, the
+ *   span's end. An early return or a callback bail that clears or mutates
+ *   nothing records no draw.
  * - `volumeReply` records the worker's status verdicts, the MPR path's
  *   refusals.
  */
 export function installCursorHooks() {
   const events = [];
   window.__cursorEvents = events;
-  const record = (entry) => events.push({ at: performance.now(), ...entry });
+  const record = (entry) => {
+    const pushed = { at: performance.now(), ...entry };
+    events.push(pushed);
+    return pushed;
+  };
   if (typeof window.cursorExchange !== "function"
     || typeof window.cursorReply !== "function"
     || typeof window.applyCursorMpr !== "function"
@@ -176,8 +187,20 @@ export function installCursorHooks() {
   }
   const exchangeOriginal = window.cursorExchange;
   window.cursorExchange = function hookedCursorExchange(want) {
+    // The span's start is stamped at the hook's own entry, immediately
+    // before the original builds the body and sends the request, and the
+    // event is pushed there so the window opens before the reply's events.
+    // The page's function is async, so the return is a Promise and never
+    // the flight itself: the event stays only when the promise resolves
+    // truthy, and a resolved null or false, an early return's sweep or a
+    // dead ticket's, is not an exchange and is removed.
+    const entry = record({ dir: "out", kind: "exchange" });
     const flight = exchangeOriginal.call(this, want);
-    if (flight) record({ dir: "out", kind: "exchange" });
+    Promise.resolve(flight).then((resolved) => {
+      if (resolved) return;
+      const at = events.indexOf(entry);
+      if (at >= 0) events.splice(at, 1);
+    });
     return flight;
   };
   const replyOriginal = window.cursorReply;
@@ -217,8 +240,24 @@ export function installCursorHooks() {
     return mprOriginal.call(this, reply, mprTargets, ticket);
   };
   const drawOriginal = window.drawCursor;
+  const wrappedLayers = new WeakSet();
   window.drawCursor = function hookedDrawCursor(vp, clientX, clientY, ticket) {
-    record({ dir: "in", kind: "drawn", cell: vp ? vp.cell : -1 });
+    // The span's end is the cell's cursor layer holding the drawn glyph, so
+    // the draw event is recorded by the layer's own replaceChildren and not
+    // at the call: drawCursor returns early on a missing layer or a cleared
+    // toggle, and its loadLibrary callback bails on a moved ticket, a
+    // remote or signal cell, an empty box or no lines, each of which is not
+    // a draw. A clearing call lands no node and records nothing.
+    const layer = vp && vp.dom && vp.dom.cursor;
+    if (layer && !wrappedLayers.has(layer)) {
+      wrappedLayers.add(layer);
+      const replaceOriginal = layer.replaceChildren;
+      layer.replaceChildren = function hookedReplaceChildren(...nodes) {
+        const drawn = replaceOriginal.apply(this, nodes);
+        if (nodes.length > 0) record({ dir: "in", kind: "drawn", cell: vp.cell });
+        return drawn;
+      };
+    }
     return drawOriginal.call(this, vp, clientX, clientY, ticket);
   };
   const volumeReplyOriginal = window.volumeReply;
@@ -266,17 +305,18 @@ function mprTargetVerdict(entry) {
 
 /**
  * The exchange samples from one page's recorded events after `baseline`.
- * Each exchange send opens one window, closed by the draws of every expected
- * cell: the span the subject states, the send to the last target's answer
- * applied, its move landed and its layer drawn. A refused answer, a dropped
- * answer or a worker refusal inside a window invalidates that window's
- * sample, and each is counted wherever it falls. A newer exchange that
- * replaces an open window ends it invalid, and a window that never closed is
- * counted and produces no sample.
+ * Each exchange the hook kept opens one window, closed by the draws of
+ * every expected cell: the span the subject states, from immediately
+ * before the request is sent to the cursor layer holding the drawn glyph.
+ * A refused answer, a dropped answer or a worker refusal inside a window
+ * invalidates that window's sample, and each is counted wherever it falls.
+ * A newer exchange that replaces an open window ends it invalid, and a
+ * window that never closed is counted and produces no sample.
  */
 export function cursorExchangeSamplesOf(events, expectedCells, baseline) {
   const fresh = events.slice(baseline);
-  const wanted = new Set(expectedCells);  const samples = [];
+  const wanted = new Set(expectedCells);
+  const samples = [];
   const counts = { refusedAnswers: 0, droppedAnswers: 0, workerRefusals: 0, unclosedExchanges: 0 };
   let open = null;
   const close = (end) => {
@@ -428,20 +468,62 @@ export async function takeCursorExchange(page, position, expectedCells) {
 }
 
 /**
- * The recorded detail, built from both configurations' classified samples
- * and the workload alone. The figure is the median over the valid samples of
- * both configurations; the detail carries each configuration's own samples,
- * median and audited counts beside it, so a reader never reads one
- * configuration out of the pooled figure alone.
+ * The per-page tier mapped over one run's samples, the plane step's own
+ * rule: page i's samples carry page i's tier, so a page whose worker or
+ * route resolved another tier marks only its own samples. Each page
+ * contributes exactly `perPage` samples, which both exchange loops refuse
+ * otherwise, so the sample's page is its position over `perPage`.
  */
-export function cursorSyncDetailOf({ reported, pages, exchangesPerPage, mpr, stack, tier, workload }) {
-  const mediansOf = (config) => median(config.samples.map((sample) => sample.ms));
+export function tiersPerSampleOf(samples, tiers, perPage) {
+  return samples.map((_, index) => tiers[Math.floor(index / perPage)]);
+}
+
+/**
+ * The two configurations' classified runs and their figures, the run's
+ * recorded half. Each configuration is classified by the tiers its own
+ * pages read, the MPR preset's from each page's volume worker and the
+ * stack pair's from the stack route's own draw path, so one configuration
+ * never borrows the other's tier and a mismatch within a configuration
+ * marks its samples invalid. Each configuration's figure is the median
+ * over exactly its own expected sample count, every one of them valid,
+ * the shared figure rule's refusal naming the configuration that fell
+ * short, recorded through the subject's `series` dimension under the
+ * configuration's name. No figure pools the two configurations' samples.
+ */
+export function cursorSyncRunsOf({ mpr, stack, pages, exchangesPerPage }) {
+  const mprRun = samplesOfRunTier(
+    mpr.samples,
+    tiersPerSampleOf(mpr.samples, mpr.tiers, exchangesPerPage),
+  );
+  const stackRun = samplesOfRunTier(
+    stack.samples,
+    tiersPerSampleOf(stack.samples, stack.tiers, exchangesPerPage),
+  );
+  const expected = pages * exchangesPerPage;
+  return {
+    mpr: mprRun,
+    stack: stackRun,
+    figures: {
+      "mpr-preset": figureFromSamples(mprRun.samples, expected, "the MPR preset"),
+      "stack-pair": figureFromSamples(stackRun.samples, expected, "the stack pair"),
+    },
+  };
+}
+
+/**
+ * The recorded detail, built from the two configurations' classified runs
+ * and the workload alone. Each configuration carries the tier of the path
+ * that served it, its own samples, median and audited counts, so a reader
+ * never reads one configuration through the other.
+ */
+export function cursorSyncDetailOf({ reported, pages, exchangesPerPage, mpr, stack, workload }) {
+  const mediansOf = (run) => median(run.samples.map((sample) => sample.ms));
   return {
     profile: reported,
     pages,
     exchanges_per_page: exchangesPerPage,
-    tier,
     mpr: {
+      tier: mpr.tier,
       samples_ms: mpr.samples.map((sample) => sample.ms),
       median_ms: mediansOf(mpr),
       refused_answers: mpr.counts.refusedAnswers,
@@ -450,6 +532,7 @@ export function cursorSyncDetailOf({ reported, pages, exchangesPerPage, mpr, sta
       unclosed_exchanges: mpr.counts.unclosedExchanges,
     },
     stack: {
+      tier: stack.tier,
       samples_ms: stack.samples.map((sample) => sample.ms),
       median_ms: mediansOf(stack),
       refused_answers: stack.counts.refusedAnswers,
@@ -555,7 +638,7 @@ async function takeStackExchanges(page, positions) {
 }
 
 /** The MPR preset's exchanges over one open page, the stack pair's shape
- * over the two named planes, with the tier each page's own worker resolved. */
+ * over the two named planes. */
 async function takeMprExchanges(page, planes) {
   for (const [planeX, planeY] of planes) {
     const client = await page.evaluate(([cell, px, py]) => {
@@ -580,31 +663,61 @@ async function takeMprExchanges(page, planes) {
   return audited;
 }
 
+/**
+ * The stack pair's tier, read from the stack route's own draw path. The
+ * stack pair's page holds no MPR cell and spawns no volume worker, so the
+ * volume worker's tier is not the stack samples' tier and is never
+ * borrowed: the route draws through the page's own 2d canvas raster, the
+ * CPU tier D-07 declares for that path, and the read refuses a page whose
+ * painted cells draw any other way.
+ */
+async function observeStackTier(page) {
+  const tier = await page.evaluate(() => {
+    const painted = viewports.filter((vp) => vp && vp.paintedImage);
+    if (painted.length === 0) return null;
+    for (const vp of painted) {
+      if (vp.mprFacts || vp.mprMode) return null;
+      if (!vp.viewContext) return null;
+    }
+    return "C";
+  });
+  if (tier !== "C") {
+    throw new Error("the stack pair's page draws through no 2d raster to read its tier from");
+  }
+  return tier;
+}
+
 async function runStackPair(browser, server, workload) {
   const samples = [];
   const counts = zeroCounts();
+  const tiers = [];
   for (let index = 0; index < CURSOR_PAGES; index += 1) {
     const page = await openStackPairPage(browser, server, workload);
     try {
       const audited = await takeStackExchanges(page, STACK_POSITIONS);
       samples.push(...audited.samples);
       addCounts(counts, audited);
+      // Each page's stack route is read for the tier the path that served
+      // its samples draws through, never borrowed from another
+      // configuration's worker.
+      tiers.push(await observeStackTier(page));
     } finally {
       await page.close();
     }
   }
-  return { samples, counts };
+  return { samples, counts, tiers };
 }
 
 /**
- * The MPR preset's page: the outlined cell 0 holds the 128-slice axial
- * series from the folder open, the preset builds its three orthogonal planes,
- * and the pointer over the axial cell makes the sagittal and coronal targets
- * the exchange's two named planes. The pointer's plane page pixels are
- * chosen from the volume's own geometry, PS3.3 C.7.6.2.1.1: the axial plane
- * at its centre index names the patient point (0.5 * (px - 0.5),
- * 0.5 * (py - 0.5), 64), so page pixel px = j + 0.5 names the sagittal
- * plane index j exactly, 0 mm away, and py = i + 0.5 the coronal index i.
+ * The MPR preset's page: the outlined cell 0 selects the 128-slice axial
+ * series through the list by its image count, the preset builds its three
+ * orthogonal planes, and the pointer over the axial cell makes the sagittal
+ * and coronal targets the exchange's two named planes. The pointer's plane
+ * page pixels are chosen from the volume's own geometry, PS3.3
+ * C.7.6.2.1.1: the axial plane at its centre index names the patient point
+ * (0.5 * (px - 0.5), 0.5 * (py - 0.5), 64), so page pixel px = j + 0.5
+ * names the sagittal plane index j exactly, 0 mm away, and py = i + 0.5
+ * the coronal index i.
  */
 const MPR_PLANES = [
   [60, 100], [90, 60], [120, 140], [70, 90],
@@ -614,7 +727,17 @@ const MPR_PLANES = [
 async function openMprPage(browser, server, workload) {
   const page = await openPage(browser, server.url);
   await openFolder(page, workload.dir);
+  // The preset builds over the active cell's series, so the page selects
+  // the 128-slice axial series through the list by its image count, the
+  // stack pair page's own rule, and the list's order is never assumed.
+  const volumeKey = await seriesKeyOf(page, MPR_COUNT);
   await page.locator('.cell[data-cell="0"]').click();
+  await page.locator(`#series-list button[data-key="${volumeKey}"]`).click();
+  await page.waitForFunction(
+    () => Boolean(viewports[0] && viewports[0].paintedImage),
+    null,
+    { timeout: 30000 },
+  );
   await page.locator("#mpr-preset").click();
   await page.waitForFunction(
     () => [0, 1, 2].every((cell) => viewports[cell].mprFacts && viewports[cell].mprResidency > 0),
@@ -637,63 +760,46 @@ async function runMprPreset(browser, server, workload) {
       samples.push(...audited.samples);
       addCounts(counts, audited);
       // Each page spawns its own volume worker and resolves its own tier,
-      // so every page is asked, the F-203 rule. A page whose tier differs
-      // from the run's first sample is invalid and counted, never kept.
+      // so every page is asked, the F-203 rule.
       tiers.push(await observeTier(page));
     } finally {
       await page.close();
     }
   }
-  const perSampleTiers = samples.map((_, index) => tiers[Math.floor(index / CURSOR_EXCHANGES_PER_PAGE)]);
-  const run = samplesOfRunTier(samples, perSampleTiers);
-  return { run, counts };
+  return { samples, counts, tiers };
 }
 
 async function runCursorSync(options) {
   return withRun(options, async ({ workload, server, chromium, reported }) => {
-    // The MPR preset runs first, so the run's tier is the tier the worker
-    // resolved on this host, the observable the browser rows record, and the
-    // stack pair's samples claim that tier, never another.
     const mpr = await runMprPreset(browserState.browser, server, workload);
     const stack = await runStackPair(browserState.browser, server, workload);
-    const stackRun = samplesOfRunTier(
-      stack.samples,
-      stack.samples.map(() => mpr.run.tier),
-    );
-    const expected = CURSOR_PAGES * CURSOR_EXCHANGES_PER_PAGE;
-    if (mpr.run.samples.length !== expected) {
-      throw new Error(`the MPR preset took ${mpr.run.samples.length} samples, expected ${expected}`);
-    }
-    if (stackRun.samples.length !== expected) {
-      throw new Error(`the stack pair took ${stackRun.samples.length} samples, expected ${expected}`);
-    }
-    const figure = figureFromSamples(
-      [...mpr.run.samples, ...stackRun.samples],
-      expected * 2,
-      "the cursor exchange",
-    );
+    const runs = cursorSyncRunsOf({
+      mpr,
+      stack,
+      pages: CURSOR_PAGES,
+      exchangesPerPage: CURSOR_EXCHANGES_PER_PAGE,
+    });
     return {
-      value: figure,
+      value: runs.figures,
       detail: cursorSyncDetailOf({
         reported,
         pages: CURSOR_PAGES,
         exchangesPerPage: CURSOR_EXCHANGES_PER_PAGE,
-        mpr: { samples: mpr.run.samples, counts: mpr.counts },
-        stack: { samples: stackRun.samples, counts: stack.counts },
-        tier: mpr.run.tier,
+        mpr: { tier: runs.mpr.tier, samples: runs.mpr.samples, counts: mpr.counts },
+        stack: { tier: runs.stack.tier, samples: runs.stack.samples, counts: stack.counts },
         workload,
       }),
-      instrument: { chromium, tier: mpr.run.tier },
+      instrument: { chromium, tier: runs.mpr.tier },
     };
   });
 }
 
 /**
- * The subject, `viewer.cursor_sync`. The figure is the median over the
- * exchange samples of both configurations, 8 exchanges per page over 5 fresh
- * pages each. `selfTest` runs one page per configuration with 3 exchanges
- * and reports no figure, only the proof that the exchanges complete and
- * their samples classify valid.
+ * The subject, `viewer.cursor_sync`. One figure per configuration, the
+ * stack pair and the MPR preset, each the median of its own samples,
+ * recorded through the subject's `series` dimension. `selfTest` runs one
+ * page per configuration with 3 exchanges and reports no figure, only the
+ * proof that the exchanges complete and their samples classify valid.
  */
 export async function measureCursorSync(options = {}) {
   if (options.selfTest === true) {

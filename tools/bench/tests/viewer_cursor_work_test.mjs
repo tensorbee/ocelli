@@ -12,6 +12,7 @@ import {
   cursorExchangeSamplesOf,
   cursorFailureOf,
   cursorSyncDetailOf,
+  cursorSyncRunsOf,
   CURSOR_EXCHANGES_PER_PAGE,
   CURSOR_PAGES,
   CURSOR_STACK_COUNT,
@@ -20,12 +21,23 @@ import {
   installCursorHooks,
   stackSlicePart10,
   takeCursorExchange,
+  tiersPerSampleOf,
 } from "../src/viewer_cursor_work.mjs";
 import { MPR_COUNT, MPR_SERIES_UID, MPR_VOLUME_BYTES } from "../src/viewer_mpr_work.mjs";
 import { VOLUME_RESIDENCY_BYTES } from "../src/viewer_mpr_work.mjs";
 
 function refuses(fn, text) {
   assert.throws(fn, (error) => error instanceof Error && String(error.message).includes(text));
+}
+
+/** Valid samples at the hand-chosen millisecond values. */
+function samplesOf(values) {
+  return values.map((ms) => ({ valid: true, ms }));
+}
+
+/** The audited counts at zero, the shape both exchange loops return. */
+function zeroCounts() {
+  return { refusedAnswers: 0, droppedAnswers: 0, workerRefusals: 0, unclosedExchanges: 0 };
 }
 
 /** The offset of the first element `(group,element)` in `bytes`, or -1. */
@@ -229,17 +241,32 @@ test("installCursorHooks wraps the page's own exchange, reply, apply, draw and v
     "the mpr hook reads the stamp through the page's own rule, never a copy");
 });
 
-test("installCursorHooks records an exchange only when the slot's flight exists", () => {
-  // The span starts when the animation-frame slot sends an exchange, so a
-  // call that sweeps and returns no flight records nothing: it is not an
-  // exchange and opening a window for it would pair nothing.
-  const page = stubWindow();
+test("installCursorHooks records an exchange only when the page's async flight resolves truthy", async () => {
+  // The page's cursorExchange is async, so its return is a Promise and
+  // never the flight itself, page.html's cursorExchange: a call that
+  // resolves null, an early return's sweep, or false, a dead ticket's, is
+  // not an exchange and records nothing. The stub is async the way the
+  // page's function is, so a hook that checks the unresolved value
+  // records both calls and this row goes red. The span's start is stamped
+  // at the hook's entry, immediately before the send, so the kept event's
+  // stamp sits at or before the stub's own send stamp.
+  const sentAt = [];
+  const page = stubWindow({
+    cursorExchange: async (want) => {
+      sentAt.push(performance.now());
+      return want.flight ?? null;
+    },
+  });
   driveHooks(page, () => {
     page.cursorExchange({ cell: 0 });
     page.cursorExchange({ cell: 0, flight: true });
   });
-  const kinds = page.__cursorEvents.map((event) => `${event.dir}:${event.kind}`);
-  assert.deepEqual(kinds, ["out:exchange"]);
+  await new Promise((resolve) => setImmediate(resolve));
+  const exchanges = page.__cursorEvents.filter((event) => event.kind === "exchange");
+  assert.equal(exchanges.length, 1, "a resolved null is not an exchange");
+  assert.equal(exchanges[0].dir, "out");
+  assert.ok(exchanges[0].at <= sentAt[1],
+    "the span starts immediately before the request is sent");
 });
 
 test("installCursorHooks records a stack reply's kept, refused and dropped targets", () => {
@@ -300,18 +327,58 @@ test("installCursorHooks reads the mpr stamp through the page's own cursorStampH
   );
 });
 
-test("installCursorHooks records a drawn cursor with its cell and a worker refusal with its verdict", () => {
+test("installCursorHooks records a worker refusal with its verdict and not a facts reply", () => {
   const page = stubWindow();
   driveHooks(page, () => {
-    page.drawCursor({ cell: 2 }, 10, 20, 13);
     page.volumeReply({ kind: "status", id: 9, ok: false });
     page.volumeReply({ kind: "facts", id: 8, ok: true });
   });
-  const drawn = page.__cursorEvents.find((candidate) => candidate.kind === "drawn");
-  assert.equal(drawn.cell, 2);
   const status = page.__cursorEvents.filter((candidate) => candidate.kind === "workerStatus");
   assert.equal(status.length, 1, "a facts reply is not a status");
   assert.equal(status[0].ok, false);
+});
+
+test("installCursorHooks records the draw when the cell's cursor layer holds the glyph", () => {
+  // The span's end is the layer holding the drawn glyph, so the draw event
+  // is recorded by the layer's own replaceChildren landing nodes, not at
+  // the drawCursor call. The stub's drawCursor stands in for the page's
+  // loadLibrary callback, which lands the two full-span lines and the
+  // point through the layer's own replaceChildren, page.html's drawCursor.
+  const layer = { replaceChildren(...nodes) { this.nodes = nodes; } };
+  const vp = { cell: 2, dom: { cursor: layer } };
+  const page = stubWindow({
+    drawCursor: (target) => { target.dom.cursor.replaceChildren({}); },
+  });
+  driveHooks(page, () => {
+    page.drawCursor(vp, 10, 20, 13);
+  });
+  const drawn = page.__cursorEvents.filter((event) => event.kind === "drawn");
+  assert.equal(drawn.length, 1);
+  assert.equal(drawn[0].cell, 2);
+  assert.equal(layer.nodes.length, 1, "the glyph the event names is in the layer");
+});
+
+test("installCursorHooks records no draw when the callback clears or returns before the layer holds a glyph", () => {
+  // drawCursor returns early on a missing layer or a cleared toggle, and
+  // its loadLibrary callback bails on a moved ticket, a remote or signal
+  // cell, an empty box or no lines, clearing the layer through
+  // replaceChildren with no node. Neither is a draw, so neither records,
+  // and the sample waits or is invalid with a named cause.
+  const cleared = { cell: 1, dom: { cursor: { replaceChildren(...nodes) { this.nodes = nodes; } } } };
+  const untouched = { cell: 2, dom: { cursor: { replaceChildren(...nodes) { this.nodes = nodes; } } } };
+  const page = stubWindow({
+    drawCursor: (target) => {
+      if (target.cell === 1) target.dom.cursor.replaceChildren();
+    },
+  });
+  driveHooks(page, () => {
+    page.drawCursor(cleared, 1, 2, 13);
+    page.drawCursor(untouched, 1, 2, 14);
+  });
+  assert.equal(page.__cursorEvents.filter((event) => event.kind === "drawn").length, 0,
+    "an early return or a callback bail is not a draw");
+  assert.equal(cleared.dom.cursor.nodes.length, 0);
+  assert.equal(untouched.dom.cursor.nodes, undefined);
 });
 
 test("cursorExchangeSamplesOf pairs each exchange with the draws of all its expected cells", () => {
@@ -428,6 +495,61 @@ test("an mpr record without its stamp or its residency is dropped", () => {
   const noRecord = cursorExchangeSamplesOf(build(
     { cell: 1, stampHeld: true, residencyHeld: true, record: null }), [1], 0);
   assert.equal(noRecord.counts.droppedAnswers, 1);
+});
+
+test("a stack target whose view index moved since the request is dropped", () => {
+  // The stack commit rule reads both holds at reply time, page.html's
+  // cursorReply: a target whose view index moved since the request is
+  // stale even when its answer is otherwise keepable, so the load-token
+  // hold alone does not keep it.
+  const events = [
+    { at: 10, dir: "out", kind: "exchange" },
+    { at: 12, dir: "in", kind: "stack", ticket: 1, targets: [
+      { cell: 1, loadTokenHeld: true, viewIndexHeld: false,
+        answer: { cell: 1, shown: 5, x: 1, y: 2 } },
+    ] },
+    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+  ];
+  const result = cursorExchangeSamplesOf(events, [1], 0);
+  assert.equal(result.samples[0].valid, false);
+  assert.match(result.samples[0].reason, /dropped as stale/);
+  assert.equal(result.counts.droppedAnswers, 1);
+});
+
+test("an mpr record the extent marks outside refuses the draw", () => {
+  // The mpr commit rule refuses on the threshold flag or the outside flag,
+  // the plan's refused answer: the extent answer names outside and draws
+  // nothing, so the sample is invalid with the refused reason and counted.
+  const events = [
+    { at: 10, dir: "out", kind: "exchange" },
+    { at: 12, dir: "in", kind: "mpr", ticket: 1, targets: [
+      { cell: 1, stampHeld: true, residencyHeld: true,
+        record: { cell: 1, status: "kept", outside: true, pageX: 1, pageY: 2 } },
+    ] },
+    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+  ];
+  const result = cursorExchangeSamplesOf(events, [1], 0);
+  assert.equal(result.samples[0].valid, false);
+  assert.match(result.samples[0].reason, /refused/);
+  assert.equal(result.counts.refusedAnswers, 1);
+});
+
+test("an mpr moved record without a finite moved index is dropped", () => {
+  // The moved answer's commit moves the plane to movedIndex, so a moved
+  // record whose moved index is not finite cannot commit and is stale, the
+  // page's own finiteness check beside the move.
+  const events = [
+    { at: 10, dir: "out", kind: "exchange" },
+    { at: 12, dir: "in", kind: "mpr", ticket: 1, targets: [
+      { cell: 1, stampHeld: true, residencyHeld: true,
+        record: { cell: 1, status: "moved", movedIndex: "10" } },
+    ] },
+    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+  ];
+  const result = cursorExchangeSamplesOf(events, [1], 0);
+  assert.equal(result.samples[0].valid, false);
+  assert.match(result.samples[0].reason, /dropped as stale/);
+  assert.equal(result.counts.droppedAnswers, 1);
 });
 
 test("a worker refusal inside the window invalidates the sample and one outside is counted", () => {
@@ -597,14 +719,235 @@ test("takeCursorExchange returns the closed sample's span", async () => {
   }
 });
 
+test("takeCursorExchange ends the wait on an mpr answer the extent marks outside", async () => {
+  // The wait ends at once on the same refused answer the classifier
+  // counts, so a silent page cannot turn the named cause into a timeout.
+  // The record keeps its stamp, residency and finite point, so the outside
+  // flag is the only end the wait can name.
+  const page = {
+    __cursorEvents: [],
+    evaluate(fn) {
+      globalThis.window = page;
+      return fn();
+    },
+    mouse: {
+      move: () => page.__cursorEvents.push(
+        { at: 10, dir: "out", kind: "exchange" },
+        { at: 12, dir: "in", kind: "mpr", ticket: 1, targets: [
+          { cell: 1, stampHeld: true, residencyHeld: true,
+            record: { cell: 1, status: "kept", outside: true, pageX: 1, pageY: 2 } },
+        ] }),
+    },
+    waitForFunction(fn, arg) {
+      globalThis.window = page;
+      return Promise.resolve({ jsonValue: async () => fn(arg) });
+    },
+  };
+  try {
+    await assert.rejects(takeCursorExchange(page, { x: 1, y: 2 }, [1]),
+      (error) => error.message.includes("the exchange wait ended on a refused answer"));
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("takeCursorExchange ends the wait on an mpr answer whose residency moved", async () => {
+  // The residency hold is the wait's own stale input beside the stamp, the
+  // page's commit rule, so an answer whose residency moved ends the wait
+  // as a dropped answer rather than leaving it to time out.
+  const page = {
+    __cursorEvents: [],
+    evaluate(fn) {
+      globalThis.window = page;
+      return fn();
+    },
+    mouse: {
+      move: () => page.__cursorEvents.push(
+        { at: 10, dir: "out", kind: "exchange" },
+        { at: 12, dir: "in", kind: "mpr", ticket: 1, targets: [
+          { cell: 1, stampHeld: true, residencyHeld: false,
+            record: { cell: 1, status: "kept", pageX: 1, pageY: 2 } },
+        ] }),
+    },
+    waitForFunction(fn, arg) {
+      globalThis.window = page;
+      return Promise.resolve({ jsonValue: async () => fn(arg) });
+    },
+  };
+  try {
+    await assert.rejects(takeCursorExchange(page, { x: 1, y: 2 }, [1]),
+      (error) => error.message.includes("the exchange wait ended on a dropped answer"));
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("takeCursorExchange ends the wait on a stack answer whose view index moved", async () => {
+  // The view-index hold is the wait's stale input beside the load token,
+  // and the answer itself is keepable, so only the wait's own check ends
+  // the exchange with the dropped cause.
+  const page = {
+    __cursorEvents: [],
+    evaluate(fn) {
+      globalThis.window = page;
+      return fn();
+    },
+    mouse: {
+      move: () => page.__cursorEvents.push(
+        { at: 10, dir: "out", kind: "exchange" },
+        { at: 12, dir: "in", kind: "stack", ticket: 1, targets: [
+          { cell: 1, loadTokenHeld: true, viewIndexHeld: false,
+            answer: { cell: 1, shown: 5, x: 1, y: 2 } },
+        ] }),
+    },
+    waitForFunction(fn, arg) {
+      globalThis.window = page;
+      return Promise.resolve({ jsonValue: async () => fn(arg) });
+    },
+  };
+  try {
+    await assert.rejects(takeCursorExchange(page, { x: 1, y: 2 }, [1]),
+      (error) => error.message.includes("the exchange wait ended on a dropped answer"));
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("takeCursorExchange waits for every expected cell's draw", async () => {
+  // The wait succeeds when every expected cell has drawn since the
+  // baseline, not the first one. The stub's wait polls, the first poll
+  // sees only cell 1's draw, and cell 2's draw lands before the next
+  // poll. The sample's span is hand-computed from the stamps: the send at
+  // 10, cell 1's draw at 30 and cell 2's at 50, so the sample is 40 ms.
+  const page = {
+    __cursorEvents: [],
+    evaluate(fn) {
+      globalThis.window = page;
+      return fn();
+    },
+    mouse: {
+      move: () => page.__cursorEvents.push(
+        { at: 10, dir: "out", kind: "exchange" },
+        { at: 30, dir: "in", kind: "drawn", cell: 1 }),
+    },
+    waitForFunction(fn, arg) {
+      globalThis.window = page;
+      return (async () => {
+        for (;;) {
+          const outcome = fn(arg);
+          if (outcome) return { jsonValue: async () => outcome };
+          if (page.__cursorEvents.some((event) => event.kind === "drawn" && event.cell === 2)) {
+            throw new Error("the wait never succeeded against the stub's events");
+          }
+          page.__cursorEvents.push({ at: 50, dir: "in", kind: "drawn", cell: 2 });
+        }
+      })();
+    },
+  };
+  try {
+    const sample = await takeCursorExchange(page, { x: 1, y: 2 }, [1, 2]);
+    assert.equal(sample.valid, true);
+    assert.equal(sample.start, 10);
+    assert.equal(sample.end, 50);
+    assert.equal(sample.ms, 40);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("tiersPerSampleOf maps each page's tier over its own samples", () => {
+  // Hand-computed: five samples at two samples a page, and the pages read
+  // tiers C, C and A, so samples 0 to 3 carry C, page 0's and page 1's,
+  // and sample 4 carries A, page 2's. A mapping that pins every sample to
+  // the first page's tier reads C for sample 4 and goes red here.
+  const tiers = tiersPerSampleOf(
+    [10, 20, 30, 40, 50].map((ms) => ({ valid: true, ms })),
+    ["C", "C", "A"],
+    2,
+  );
+  assert.deepEqual(tiers, ["C", "C", "C", "C", "A"]);
+});
+
+test("cursorSyncRunsOf records one figure per configuration and never a pooled median", () => {
+  // Two configurations of different spans read two figures, each the
+  // median of its own samples, recorded through the subject's series
+  // dimension. The mpr samples 48, 50, 52, 46 sort to 46, 48, 50, 52 and
+  // their median is (48 + 50) / 2 = 49. The stack samples 2.5, 3.5, 3, 4
+  // sort to 2.5, 3, 3.5, 4 and their median is (3 + 3.5) / 2 = 3.25. The
+  // pooled eight samples sort to 2.5, 3, 3.5, 4, 46, 48, 50, 52, whose
+  // median is (4 + 46) / 2 = 25, a value neither configuration ever takes,
+  // so the figures carry exactly the two keys and neither is 25.
+  const runs = cursorSyncRunsOf({
+    mpr: { samples: samplesOf([48, 50, 52, 46]), tiers: ["C", "C"], counts: zeroCounts() },
+    stack: { samples: samplesOf([2.5, 3.5, 3, 4]), tiers: ["C", "C"], counts: zeroCounts() },
+    pages: 2,
+    exchangesPerPage: 2,
+  });
+  assert.deepEqual(runs.figures, { "mpr-preset": 49, "stack-pair": 3.25 });
+  assert.deepEqual(Object.keys(runs.figures).sort(), ["mpr-preset", "stack-pair"]);
+  assert.equal(Object.values(runs.figures).includes(25), false,
+    "no figure pools the two configurations' samples");
+});
+
+test("cursorSyncRunsOf classifies each configuration by the tiers its own path read", () => {
+  // The stack pair's tier comes from the stack route's own reads, never
+  // from the MPR preset's worker: with the worker resolving tier A on a
+  // GPU host and the stack route reading its 2d raster, the stack run
+  // keeps tier C with every sample valid, and the mpr run keeps tier A.
+  const runs = cursorSyncRunsOf({
+    mpr: { samples: samplesOf([50, 52]), tiers: ["A", "A"], counts: zeroCounts() },
+    stack: { samples: samplesOf([3, 4]), tiers: ["C", "C"], counts: zeroCounts() },
+    pages: 1,
+    exchangesPerPage: 2,
+  });
+  assert.equal(runs.mpr.tier, "A");
+  assert.equal(runs.stack.tier, "C");
+  assert.equal(runs.stack.samples.every((sample) => sample.valid), true);
+});
+
+test("a stack page whose route read another tier marks its own samples invalid", () => {
+  // The tier rule inside the cursor run is the MPR module's own: the
+  // second stack page read tier A against the configuration's first
+  // sample C, so page 2's samples are invalid with the tier reason and
+  // the stack figure refuses rather than mixing tiers. Four samples at
+  // two a page, so samples 2 and 3 are page 2's, and the refusal names
+  // both their count and the first one's reason.
+  const build = () => cursorSyncRunsOf({
+    mpr: { samples: samplesOf([50, 52, 51, 53]), tiers: ["C", "C"], counts: zeroCounts() },
+    stack: { samples: samplesOf([3, 4, 5, 6]), tiers: ["C", "A"], counts: zeroCounts() },
+    pages: 2,
+    exchangesPerPage: 2,
+  });
+  refuses(build, "the stack pair has 2 invalid samples");
+  refuses(build, "the page resolved tier A against the run's tier C");
+});
+
+test("cursorSyncRunsOf refuses a configuration that took fewer samples than the run issued", () => {
+  // The figure rule's count refusal names the configuration that fell
+  // short, so a silent page cannot become a shorter median.
+  refuses(() => cursorSyncRunsOf({
+    mpr: { samples: samplesOf([50, 52]), tiers: ["C", "C"], counts: zeroCounts() },
+    stack: { samples: samplesOf([3]), tiers: ["C"], counts: zeroCounts() },
+    pages: 1,
+    exchangesPerPage: 2,
+  }), "the stack pair took 1 samples, expected 2");
+  refuses(() => cursorSyncRunsOf({
+    mpr: { samples: samplesOf([50]), tiers: ["C"], counts: zeroCounts() },
+    stack: { samples: samplesOf([3, 4]), tiers: ["C", "C"], counts: zeroCounts() },
+    pages: 1,
+    exchangesPerPage: 2,
+  }), "the MPR preset took 1 samples, expected 2");
+});
+
 test("cursorSyncDetailOf builds the recorded detail from both configurations", () => {
-  // The figure is the median over the valid samples of both configurations,
-  // the mpr preset's and the stack pair's. The detail carries each
-  // configuration's own samples, median and audited counts beside it. The
-  // medians here are hand-computed: the mpr samples 10, 30, 20, 40 median
-  // to 25, the stack samples 12 and 18 to 15, and the pooled 10, 30, 20, 40,
-  // 12, 18 sort to 10, 12, 18, 20, 30, 40, whose median is 19.
+  // Each configuration carries the tier of the path that served it, its
+  // own samples, median and audited counts. The medians here are
+  // hand-computed: the mpr samples 10, 30, 20, 40 median to 25, the stack
+  // samples 12 and 18 to 15, and the pooled 10, 30, 20, 40, 12, 18 sort
+  // to 10, 12, 18, 20, 30, 40, whose median is 19 and is recorded
+  // nowhere.
   const mpr = {
+    tier: "C",
     samples: [
       { valid: true, ms: 10 }, { valid: true, ms: 30 },
       { valid: true, ms: 20 }, { valid: true, ms: 40 },
@@ -612,6 +955,7 @@ test("cursorSyncDetailOf builds the recorded detail from both configurations", (
     counts: { refusedAnswers: 0, droppedAnswers: 0, workerRefusals: 0, unclosedExchanges: 0 },
   };
   const stack = {
+    tier: "C",
     samples: [{ valid: true, ms: 12 }, { valid: true, ms: 18 }],
     counts: { refusedAnswers: 1, droppedAnswers: 0, workerRefusals: 0, unclosedExchanges: 0 },
   };
@@ -621,7 +965,6 @@ test("cursorSyncDetailOf builds the recorded detail from both configurations", (
     exchangesPerPage: CURSOR_EXCHANGES_PER_PAGE,
     mpr,
     stack,
-    tier: "C",
     workload: {
       count: MPR_COUNT, rows: 256, columns: 256, volumeBytes: MPR_VOLUME_BYTES,
       stackCount: CURSOR_STACK_COUNT,
@@ -631,8 +974,8 @@ test("cursorSyncDetailOf builds the recorded detail from both configurations", (
     profile: "release",
     pages: 5,
     exchanges_per_page: 8,
-    tier: "C",
     mpr: {
+      tier: "C",
       samples_ms: [10, 30, 20, 40],
       median_ms: 25,
       refused_answers: 0,
@@ -641,6 +984,7 @@ test("cursorSyncDetailOf builds the recorded detail from both configurations", (
       unclosed_exchanges: 0,
     },
     stack: {
+      tier: "C",
       samples_ms: [12, 18],
       median_ms: 15,
       refused_answers: 1,
@@ -670,28 +1014,39 @@ test("the tracked subject row carries the cursor_sync instrument beside the MPR 
   assert.deepEqual(row.dimensions, ["host", "profile", "series", "tier"]);
   assert.deepEqual(row.tiers, ["A", "B", "C"]);
   assert.equal(row.unit, "ms");
-  // The definition states the span the plan names: the animation-frame
-  // slot's send to the last target's applied answer, its move landed and
-  // its layer drawn, over the two configurations.
-  assert.match(row.definition, /animation-frame slot sends an exchange/);
-  assert.match(row.definition, /the last target's answer is applied, its move landed and its layer drawn/);
+  // The definition states the span the plan names: immediately before the
+  // animation-frame slot's send to the cursor layer holding the drawn
+  // glyph, its move landed and its answer applied, over the two
+  // configurations.
+  assert.match(row.definition, /immediately before the cursor's animation-frame slot sends an exchange/);
+  assert.match(row.definition, /cursor layer holds the drawn glyph/);
   assert.match(row.definition, /1 by 2 stack pair/);
   assert.match(row.definition, /3 by 1 MPR preset/);
   assert.match(row.definition, /performance\.now\(\)/);
   assert.match(row.definition, /release/);
-  // The invalidity causes the plan states, beside the tier rule.
+  // D2: one figure per configuration through the series dimension, never a
+  // pooled median.
+  assert.match(row.definition, /One figure is recorded per configuration through the series dimension/);
+  assert.match(row.definition, /each the median of its own configuration's samples/);
+  assert.match(row.definition, /no figure pools the two configurations' samples/);
+  // The invalidity causes the plan states, and the tier rule per
+  // configuration, each sample's tier read from the path that served it.
   assert.match(row.definition, /dropped as stale or refused/);
-  assert.match(row.definition, /the tier of the run's first sample/);
-  assert.match(row.definition, /resolves tier C and fills only that tier's row/);
+  assert.match(row.definition, /the tier of the path that served them, read from that path/);
+  assert.match(row.definition, /the MPR preset's from each page's volume worker/);
+  assert.match(row.definition, /the stack pair's from the stack route's own draw path/);
+  assert.match(row.definition, /resolves tier C on the MPR configuration and fills only that tier's row/);
   assert.match(row.definition, /No threshold/);
   // OQ3: the per-request body size, which re-sends each stack target's
   // plane list, is part of what this subject measures.
   assert.match(row.definition, /plane list/);
-  // The note names the workload, the temporary directory and the batch, and
-  // never claims a figure.
+  // The note names the workload, the temporary directory, the batch and
+  // the recorded shape, and never claims a figure.
   assert.match(row.note, /geometricCtPart10/);
   assert.match(row.note, /temporary directory/);
   assert.match(row.note, /end-of-sprint idle-host batch/);
+  assert.match(row.note, /one figure per configuration through the series dimension/);
+  assert.match(row.note, /PS3\.3 C\.7\.4\.1\.1\.1 names/);
   assert.equal(row.note.includes("ms"), false,
     "the row records no measured figure");
 });

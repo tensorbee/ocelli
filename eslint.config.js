@@ -576,6 +576,18 @@ const config = tseslint.config(
     } },
   },
   {
+    // F-252's cursor work test drains the hook's promise resolution on the
+    // node macrotask queue and reads the same performance clock the page's
+    // hooks record with, so those two node globals are named here and
+    // `no-undef` still catches a typo. Its Buffer is imported from
+    // node:buffer like every other bench test's.
+    files: ["tools/bench/tests/viewer_cursor_work_test.mjs"],
+    languageOptions: { globals: {
+      performance: "readonly",
+      setImmediate: "readonly",
+    } },
+  },
+  {
     // F-223 is a Node controller with callbacks serialized into the two real
     // browser pages. These names describe those execution contexts only.
     // No rule or wasm-memory allowance is changed.
