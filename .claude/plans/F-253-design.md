@@ -1114,3 +1114,9 @@ The shown maximum has drawn findings on four passes because each fix covered one
 - **S1.** A row re-shows a thin slab, the review's 6.0 at budget 18,624, and goes red under M7.
 - **S2.** A row at budget 17,984 refuses 16.0 after a 6.0 draw and goes red with `own_stamp` 0 in the refusal call. A row reaches `slab_shown_max`'s zero-ceiling return through a cell whose room another cell has used up.
 - **Nitpicks.** The 20,000 row's comment says the next 14.0 request short-circuits. The two clamp inputs that cannot matter are removed or commented as what they are. The admitted fold calls `cell_held_bytes`.
+
+## Lead rulings after slice 3b review pass 6, 2026-12-01
+
+- **D1 and S1, the maximum is read, never stored.** A cell's shown maximum is computed from the current state each time it is read, by `slab_facts`, the `facts` record and every reply that carries one, through the one function. No cell field caches it, so a refusal at another frame cannot leave a value behind and another cell's draw cannot leave one stale. A refusal reply carries the requested frame's maximum in its own field, the value slice 3a's refusal record names, and that value is never written into the cell. Rows: after a refusal at another frame, `slab_facts` reads the held frame's clamped maximum, with the property holding there. After another cell draws, the first cell's next read reflects it, with the property holding. Slice 5 owns the page re-reading a cell's maximum when any cell's held slab changes, and its brief names this.
+- **S2.** Rows for a mode-only, a horizontal-only and a vertical-only difference from the held frame, each red with its comparison dropped from the frame test.
+- **Nitpicks.** The `admit_slab` and `slab_shown_max` docs state the current rule. When the maximum is 0.0 the helper's at-maximum request uses a count-one thickness. `volume_slab`'s doc says what thickness 0 does. An existing row asserts the fold's input tuple equals the committed cell's.
