@@ -15147,6 +15147,122 @@ mod tests {
         );
     }
 
+    /// The re-show admission's `held` against a non-zero sum, the
+    /// coverage gap fix round 7 reported: setting the re-show admission's
+    /// `held` to 0 left every row green, because no row pinned the
+    /// re-show against another cell's held bytes. The fixture is the
+    /// 4 by 3, step 1.0 volume with 30 slices, PS3.3 C.7.6.2.1-1, the
+    /// slabs at axial index 14 so the named reach, min(14, 29 - 14) = 14,
+    /// never caps the step count. One count costs 12 * 24 + 768 = 1,056
+    /// bytes at the first-draw term and 12 * 16 + 768 = 960 at the
+    /// re-show term, one mask row set is 3 * 256 = 768 bytes, and one
+    /// count's stamp and retained image are 12 * 8 = 96 bytes each. The
+    /// budget is 12,384 bytes. Cell 0 draws 10.0 mm, count 11
+    /// (|t| <= 5.0), whose request 11 * 1,056 + 768 = 12,384 bytes
+    /// admits exactly at the ceiling floor((12,384 - 768) / 1,056) = 11,
+    /// and holds 96 * 11 * 2 = 2,112 bytes. Cell 1 draws 6.0 mm, count 7,
+    /// whose request 7 * 1,056 + 768 = 8,160 bytes fits beside the 2,112
+    /// under the ceiling floor((12,384 - 2,112 - 768) / 1,056) = 9, and
+    /// holds 96 * 7 * 2 = 1,344 more, the glue 2,112 + 1,344 = 3,456.
+    /// After the loss both stamp mirrors are cleared and the glue is the
+    /// retained images alone, 1,056 + 672 = 1,728 bytes. The re-show of
+    /// cell 0's count-11 slab charges the re-show term beside the sum:
+    /// the ceiling floor((12,384 - 1,728 - 768) / 960) = 10 counts, one
+    /// short of the 11 the request names, so the re-show refuses
+    /// slab-budget and the fallback clears the cell's slab state. With
+    /// the admission's `held` 0 the ceiling
+    /// floor((12,384 - 0 - 768) / 960) = 12 covers the count, so the
+    /// re-show admits and the row goes red. The other cell's 672 held
+    /// bytes are the whole margin.
+    #[test]
+    fn the_reshow_s_held_sum_prices_the_other_cell_s_slab() {
+        reset();
+        let handle = slab_residency(139, 30, 1.0);
+        with_worker(|worker| {
+            assert!(
+                worker.bind_gpu_cell(1, 8.0, 8.0, 1.0).is_ok(),
+                "cell 1 binds"
+            );
+        });
+        assert_ne!(volume_construct(139, 1), 0, "cell 1 links");
+        with_worker(|worker| worker.set_slab_host_budget(12_384));
+        assert_eq!(volume_slab(handle, 0, 1, 14.0, 0.0, 0.0, 10.0, 0), 1);
+        with_worker(|worker| {
+            let held = worker
+                .cells
+                .iter()
+                .flatten()
+                .map(cell_held_bytes)
+                .sum::<u64>();
+            assert_eq!(held, 2_112, "the count-11 slab's own held cost");
+        });
+        assert_eq!(volume_slab(handle, 1, 1, 14.0, 0.0, 0.0, 6.0, 0), 1);
+        with_worker(|worker| {
+            let held = worker
+                .cells
+                .iter()
+                .flatten()
+                .map(cell_held_bytes)
+                .sum::<u64>();
+            assert_eq!(held, 3_456, "the other cell's 1,344 beside the 2,112");
+        });
+        held_plane_state(handle, 1, 14.0);
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let entry = require(
+            entries.iter().copied().find(|entry| entry.viewport == 0),
+            "the first cell's entry",
+        );
+        let slab = require(entry.slab, "the entry's slab request");
+        // The rebuilt device holds the retained images alone, the stamps
+        // having died with it: 1,056 + 672 = 1,728 bytes.
+        with_worker(|worker| {
+            let held = worker
+                .cells
+                .iter()
+                .flatten()
+                .map(cell_held_bytes)
+                .sum::<u64>();
+            assert_eq!(held, 1_728, "the retained images alone");
+        });
+        drained_events();
+        assert!(
+            with_worker(|worker| worker.reshow_slab(&entry, slab).is_err()).unwrap_or(true),
+            "the other cell's 672 held bytes push the count-11 re-show \
+             one count over the budget"
+        );
+        let events = drained_events();
+        assert_eq!(events.len(), 1, "the refused re-show names its refusal");
+        assert_eq!(event(&events, 0).1, 0, "the refusal names its viewport");
+        assert_eq!(
+            payload_bytes::<8>(&event(&events, 0).2, 0),
+            u64::from(handle).to_le_bytes(),
+            "the refusal names the residency the entry drew from"
+        );
+        assert_eq!(refusal_code(&events, 0), 62, "slab-budget's code");
+        // The fallback state: the cell shows the plane, so the slab state
+        // clears, the mirror with it.
+        let (slab_gone, stamp_gone) = with_worker(|worker| {
+            let cell = worker.cells.first().and_then(Option::as_ref);
+            (
+                cell.map(|cell| cell.slab.is_none()),
+                cell.map(|cell| cell.slab_stamp.is_none()),
+            )
+        })
+        .unwrap_or((None, None));
+        assert_eq!(
+            slab_gone,
+            Some(true),
+            "the refused re-show falls back to the plane"
+        );
+        assert_eq!(
+            stamp_gone,
+            Some(true),
+            "the staged stamp clears with the graph's dropped binding"
+        );
+    }
+
     #[test]
     fn the_zero_ceiling_return_names_the_held_thickness() {
         // S2's lead ruling after slice 3b review pass 5: the shared
