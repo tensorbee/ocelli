@@ -661,7 +661,22 @@ function deadline(label, milliseconds = 8000) {
 
 /** Own actual Request identities and their terminal events before any newer intent. */
 export async function holdRequests(page, tuple, delayMs = null) {
-  const admission = deadline("exact held request admission");
+  // Every request the route handler sees on tuple.path, recorded before the
+  // match test, so an admission timeout can name what arrived instead.
+  const saw = [];
+  let admissionResolve, admissionReject;
+  const admissionPromise = new Promise((yes, no) => { admissionResolve = yes; admissionReject = no; });
+  // Prevent an early unhandled rejection. Owners still await this same promise.
+  void admissionPromise.catch(() => {});
+  let admissionTimer = null;
+  const admit = value => {
+    if (admissionTimer !== null) clearTimeout(admissionTimer);
+    admissionResolve(value);
+  };
+  const cancelAdmission = () => {
+    if (admissionTimer !== null) clearTimeout(admissionTimer);
+    admissionReject(new Error("exact held request admission disposed"));
+  };
   const entries = [];
   let released = false;
   const gate = {};
@@ -684,6 +699,14 @@ export async function holdRequests(page, tuple, delayMs = null) {
   page.on("requestfailed", failed);
   const handler = async route => {
     const request = route.request();
+    if (new URL(request.url()).pathname === tuple.path) {
+      const headers = request.headers();
+      const record = { method: request.method() };
+      for (const key of Object.keys(headers)) {
+        if (key.startsWith("x-ocelli-")) record[key] = headers[key];
+      }
+      saw.push(record);
+    }
     if (!heldRequestMatches(request, tuple) || released) { await route.continue(); return; }
     const terminal = deadline("exact held request terminal");
     const entry = { request, headers: { ...request.headers() }, terminal, diagnostic: null, action: null };
@@ -700,15 +723,20 @@ export async function holdRequests(page, tuple, delayMs = null) {
     })();
     // Retain the original action for receipts/disposal, including rejection.
     void entry.action.catch(() => {});
-    admission.resolve(entry);
+    admit(entry);
     await entry.action;
   };
   const pattern = `**${tuple.path}`;
   try { await page.route(pattern, handler); }
-  catch (error) { page.off("requestfinished", finished); page.off("requestfailed", failed); admission.cancel(); throw error; }
+  catch (error) { page.off("requestfinished", finished); page.off("requestfailed", failed); cancelAdmission(); throw error; }
+  // Registration time is not charged to the request: the admission deadline
+  // starts here, after the route is in place, with the same 8000 ms value.
+  if (entries.length === 0) {
+    admissionTimer = setTimeout(() => admissionReject(new Error(`exact held request admission timed out for ${JSON.stringify(tuple)}, saw ${JSON.stringify(saw)}`)), 8000);
+  }
   const release = () => { released = true; gate.release(); };
   return {
-    admitted: admission.promise,
+    admitted: admissionPromise,
     entries,
     release,
     async receipts() {
@@ -722,7 +750,7 @@ export async function holdRequests(page, tuple, delayMs = null) {
       return receipts;
     },
     async dispose() {
-      release(); admission.cancel();
+      release(); cancelAdmission();
       try { await heldCleanup(entries.map(entry => async () => { try { await entry.action; } finally { entry.terminal.cancel(); } })); }
       finally { try { await page.unroute(pattern, handler); } finally { page.off("requestfinished", finished); page.off("requestfailed", failed); } }
     },
@@ -2597,11 +2625,15 @@ async function main() {
   const undrawable = mkdtempSync(join(tmpdir(), "ocelli-f279-undrawable-"));
   const kindFolder = mkdtempSync(join(tmpdir(), "ocelli-f280-kinds-"));
   // Each observation has its own viewer process, so `GET /held` counts that
-  // observation's file alone.
-  const alone = async (observe) => {
+  // observation's file alone. An error thrown by the observation is prefixed
+  // with the case name, so a failure names its case even when the message
+  // itself does not.
+  const alone = async (name, observe) => {
     const server = await startViewer(binary);
     try {
       return await observe(server.url);
+    } catch (error) {
+      throw new Error(`${name}: ${error.message}`, { cause: error });
     } finally {
       await stopByPid(server.pid);
     }
@@ -2628,35 +2660,35 @@ async function main() {
     writeLate(late);
     writeUndrawableFolder(undrawable);
     writeKindFolder(kindFolder);
-    linkedRegion = await alone(url => observeLinkedRegionDropsLabel(url, chromium, folder));
-    undrawableRegion = await alone(url => observeUndrawableRegion(url, chromium, undrawable));
-    pendingRegion = await alone(url => observeRegionGestureOwnership(url, chromium, folder));
-    publishingRegion = await alone(url => observeRegionGestureOwnership(url, chromium, folder, true));
-    seen = await alone((url) => observeWindows(url, chromium, folder));
-    heldPreset = await alone((url) => observeOutOfOrderPresets(url, chromium, folder));
-    heldPresetThenReset = await alone((url) => observeHeldPresetThenReset(url, chromium, folder));
-    heldRegion = await alone((url) => observeHeldRegionThenPreset(url, chromium, folder));
-    heldDrag = await alone((url) => observeHeldPresetDuringDrag(url, chromium, folder));
-    heldLoad = await alone((url) => observeHeldLoad(url, chromium, folder));
-    frames = await alone((url) => observeMultiframe(url, chromium, multi));
-    tiles = await alone((url) => observeTiles(url, chromium, tiled));
-    delayed = await alone((url) => observeTiles(url, chromium, tiled, 2500));
-    lateFrames = await alone((url) => observeMultiframe(url, chromium, late, LATE));
-    profiles = await alone((url) => observeProfileKeys(url, chromium));
-    heldDragPreset = await alone((url) => observeHeldDragThenPreset(url, chromium, folder));
-    heldResetPreset = await alone((url) => observeHeldResetThenPreset(url, chromium, folder));
-    linkTarget = await alone((url) => observeHeldLinkTargetThenNewer(url, chromium, folder));
-    finalLive = await alone((url) => observeFinalLivePaint(url, chromium, folder));
-    refusedDrag = await alone((url) => observeRefusedDragCommit(url, chromium, folder));
-    invertTrial = await alone((url) => observeInvertDuringHeldTrial(url, chromium, folder));
-    owedStep = await alone((url) => observeOwedDrawAfterRefusedPreset(url, chromium, folder));
-    owedInvert = await alone((url) => observeOwedDrawAfterRefusedChoiceOnInvert(url, chromium, folder));
-    owedHeldTrial = await alone((url) => observeOwedDrawAfterRefusalWithTrialHeld(url, chromium, folder));
-    choiceAcrossSlice = await alone((url) => observeHeldChoiceAcrossSlice(url, chromium, folder));
-    copyInvert = await alone((url) => observeCopyKeepsTargetInvert(url, chromium, folder));
-    copyFocus = await alone((url) => observeCopySurvivesFocusChange(url, chromium, folder));
-    kindArms = await alone((url) => observeKindTransitions(url, chromium, kindFolder));
-    kindTiles = await alone((url) => observeKindTilesAcrossFault(url, chromium, kindFolder));
+    linkedRegion = await alone("linkedRegion", url => observeLinkedRegionDropsLabel(url, chromium, folder));
+    undrawableRegion = await alone("undrawableRegion", url => observeUndrawableRegion(url, chromium, undrawable));
+    pendingRegion = await alone("pendingRegion", url => observeRegionGestureOwnership(url, chromium, folder));
+    publishingRegion = await alone("publishingRegion", url => observeRegionGestureOwnership(url, chromium, folder, true));
+    seen = await alone("seen", (url) => observeWindows(url, chromium, folder));
+    heldPreset = await alone("heldPreset", (url) => observeOutOfOrderPresets(url, chromium, folder));
+    heldPresetThenReset = await alone("heldPresetThenReset", (url) => observeHeldPresetThenReset(url, chromium, folder));
+    heldRegion = await alone("heldRegion", (url) => observeHeldRegionThenPreset(url, chromium, folder));
+    heldDrag = await alone("heldDrag", (url) => observeHeldPresetDuringDrag(url, chromium, folder));
+    heldLoad = await alone("heldLoad", (url) => observeHeldLoad(url, chromium, folder));
+    frames = await alone("frames", (url) => observeMultiframe(url, chromium, multi));
+    tiles = await alone("tiles", (url) => observeTiles(url, chromium, tiled));
+    delayed = await alone("delayed", (url) => observeTiles(url, chromium, tiled, 2500));
+    lateFrames = await alone("lateFrames", (url) => observeMultiframe(url, chromium, late, LATE));
+    profiles = await alone("profiles", (url) => observeProfileKeys(url, chromium));
+    heldDragPreset = await alone("heldDragPreset", (url) => observeHeldDragThenPreset(url, chromium, folder));
+    heldResetPreset = await alone("heldResetPreset", (url) => observeHeldResetThenPreset(url, chromium, folder));
+    linkTarget = await alone("linkTarget", (url) => observeHeldLinkTargetThenNewer(url, chromium, folder));
+    finalLive = await alone("finalLive", (url) => observeFinalLivePaint(url, chromium, folder));
+    refusedDrag = await alone("refusedDrag", (url) => observeRefusedDragCommit(url, chromium, folder));
+    invertTrial = await alone("invertTrial", (url) => observeInvertDuringHeldTrial(url, chromium, folder));
+    owedStep = await alone("owedStep", (url) => observeOwedDrawAfterRefusedPreset(url, chromium, folder));
+    owedInvert = await alone("owedInvert", (url) => observeOwedDrawAfterRefusedChoiceOnInvert(url, chromium, folder));
+    owedHeldTrial = await alone("owedHeldTrial", (url) => observeOwedDrawAfterRefusalWithTrialHeld(url, chromium, folder));
+    choiceAcrossSlice = await alone("choiceAcrossSlice", (url) => observeHeldChoiceAcrossSlice(url, chromium, folder));
+    copyInvert = await alone("copyInvert", (url) => observeCopyKeepsTargetInvert(url, chromium, folder));
+    copyFocus = await alone("copyFocus", (url) => observeCopySurvivesFocusChange(url, chromium, folder));
+    kindArms = await alone("kindArms", (url) => observeKindTransitions(url, chromium, kindFolder));
+    kindTiles = await alone("kindTiles", (url) => observeKindTilesAcrossFault(url, chromium, kindFolder));
   } finally {
     rmSync(folder, { recursive: true, force: true });
     rmSync(multi, { recursive: true, force: true });
