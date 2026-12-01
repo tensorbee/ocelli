@@ -948,9 +948,16 @@ fn slab_image_bytes(width: u32, height: u32, sample_count: u32) -> u64 {
 /// covers every cell's held slab, the requesting cell included, so a
 /// re-request's peak charges the old image here and nowhere else: the
 /// clone term is the stamp [`commit_slab`] clones alone, because the new
-/// image replaces the old one rather than living beside a copy. The
-/// wasm32 glue sums this term over the graph's held slab rows into
-/// `slab_held_bytes`, slice 4's wiring.
+/// image replaces the old one rather than living beside a copy. A cell's
+/// held cost is its stamp, read from the cell's `slab_stamp` mirror,
+/// plus its image, read from the cell's `slab`, S2's lead ruling after
+/// slice 3b review pass 2: the wasm32 glue sums this term per worker
+/// cell over those two fields into `slab_held_bytes`, slice 4's wiring.
+/// A sum over the graph's held slab rows would charge a cell not yet
+/// re-shown nothing and drop its retained image, and a sum of this
+/// function over `cell.slab` alone would charge a stamp the recovered
+/// graph does not hold, so the mirror is the stamp's source and `slab`
+/// the image's.
 #[allow(
     dead_code,
     reason = "read by the wasm32 glue's held-slab sum, slice 4's wiring"
@@ -1128,7 +1135,10 @@ pub(crate) fn recovery_steps(
 
 /// One step of the slab re-show's order, F-253 slice 3b, AC18, D2's lead
 /// ruling after this slice's review pass 1, host-testable because none of
-/// it touches the canvas table.
+/// it touches the canvas table. The list `slab_reshow_steps` returns
+/// starts at what follows the admission's answer, which the caller
+/// already holds, S3's lead ruling after slice 3b review pass 2, so the
+/// admission itself is the caller's step and no list member.
 #[allow(
     dead_code,
     reason = "consumed by the wasm32 driver's slab re-show, slice 4's wiring"
@@ -1136,7 +1146,8 @@ pub(crate) fn recovery_steps(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SlabReshowStep {
     /// The admission runs against the rebuilt device's ceilings, D1's
-    /// byte rule charging no second image.
+    /// byte rule charging no second image. The caller's own step: it
+    /// holds the answer the list follows, so no returned list carries it.
     Admit,
     /// The cell's one surface moves to the slab row through
     /// `move_surface`, ruling OQ1, only after the admission answered Ok,
@@ -1150,25 +1161,25 @@ pub(crate) enum SlabReshowStep {
 
 /// The slab re-show's order, D2's lead ruling after slice 3b review pass
 /// 1: the surface moves to the slab row only once the admission succeeds.
-/// A refused re-show's list is the admission alone: no surface move and
-/// no slab draw, the fallback plane drawing with the surface still on the
-/// plane row, the plan's ownership rule's "a refusal after the surface
-/// move and before a successful upload moves the surface back" never
-/// reaching a move at all. The wasm32 driver consumes these steps beside
-/// the admission's answer, slice 4's wiring.
+/// The caller already holds the admission's answer, so the list starts at
+/// what follows it, S3's lead ruling after slice 3b review pass 2: an
+/// admitted re-show's list is the surface move and the slab draw, and a
+/// refused re-show's list is empty, no surface move and no slab draw, the
+/// fallback plane drawing with the surface still on the plane row, the
+/// plan's ownership rule's "a refusal after the surface move and before a
+/// successful upload moves the surface back" never reaching a move at
+/// all. A driver that iterates the list admits once, the caller's own
+/// admission, never twice and never by skipping a first step by
+/// convention. The wasm32 driver consumes these steps, slice 4's wiring.
 #[allow(
     dead_code,
     reason = "consumed by the wasm32 driver's slab re-show, slice 4's wiring"
 )]
 pub(crate) fn slab_reshow_steps(admitted: bool) -> Vec<SlabReshowStep> {
     if admitted {
-        vec![
-            SlabReshowStep::Admit,
-            SlabReshowStep::MoveToSlab,
-            SlabReshowStep::ShowSlab,
-        ]
+        vec![SlabReshowStep::MoveToSlab, SlabReshowStep::ShowSlab]
     } else {
-        vec![SlabReshowStep::Admit]
+        Vec::new()
     }
 }
 
@@ -3025,6 +3036,9 @@ impl VolumeWorker {
                 own_stamp,
                 self.slab_host_budget,
                 SLAB_SAMPLE_HOST_BYTES,
+                // A first draw's maximum folds the same term its request
+                // charges, D1's lead ruling after slice 3b review pass 2.
+                SLAB_SAMPLE_HOST_BYTES,
             )
         };
         let admission = match admission {
@@ -3496,9 +3510,10 @@ impl VolumeWorker {
     /// pin. The byte rule charges what the rebuilt device allocates, D1's
     /// lead ruling after slice 3b review pass 1: the per-sample term is
     /// [`SLAB_RESHOW_SAMPLE_BYTES`], the retained [`SlabImage`] never
-    /// charged twice, because `held` holds every surviving held slab's
-    /// stamp plus retained image, the re-showing cell's own image
-    /// included, pass 3's S1 ruling, and the re-show reuses that image
+    /// charged twice, because `held` covers the surviving cells, each its
+    /// re-staged stamp plus retained image, and the re-showing cell's
+    /// retained image alone, its stamp having died with the device, pass
+    /// 3's S1 ruling, and the re-show reuses that image
     /// rather than allocating a second one.
     ///
     /// # Errors
@@ -3560,6 +3575,12 @@ impl VolumeWorker {
                 // re-show reuses the retained image, so its request
                 // charges the clone and the stamp, never a second image.
                 SLAB_RESHOW_SAMPLE_BYTES,
+                // D1's lead ruling after slice 3b review pass 2: the
+                // reported maximum bounds the user's next request, which
+                // allocates a new image, so its ceiling folds the
+                // first-draw term even though the admission above folds
+                // the re-show's own.
+                SLAB_SAMPLE_HOST_BYTES,
             )
         };
         let admission = match admission {
@@ -3964,7 +3985,12 @@ fn resolve_slab(
 /// slice 3b review pass 1: a first draw charges
 /// [`SLAB_SAMPLE_HOST_BYTES`], a recovery re-show charges
 /// [`SLAB_RESHOW_SAMPLE_BYTES`], the retained image never charged twice.
-/// The reported maximum is computed for the requested frame on every refusal
+/// The reported maximum's per-sample term is the caller's too, D1's lead
+/// ruling after slice 3b review pass 2, and it is always the first-draw
+/// term: the maximum bounds the user's next request, which computes a
+/// new grid and allocates a new image, so a ceiling at a re-show term
+/// bounds a request nobody can make. The reported maximum is computed
+/// for the requested frame on every refusal
 /// whose frame and step resolved, so the reply carries it beside the
 /// drawn record, ruling S3 and AC21. A thickness of 0 or negative zero
 /// refuses here by name, AC14 as ruled after slice 3a review pass 1, D1:
@@ -3972,7 +3998,7 @@ fn resolve_slab(
 /// tier C cell at thickness 0 answers tier-c-unavailable, and Q1's
 /// thickness-0 rule is the page's, which sends `plane` at 0 and never
 /// `slab`.
-// The request's own fields plus the four ceilings the caller supplies,
+// The request's own fields plus the five ceilings the caller supplies,
 // the admission's declared inputs.
 #[allow(clippy::too_many_arguments)]
 fn admit_slab(
@@ -3986,6 +4012,7 @@ fn admit_slab(
     own_stamp: u64,
     budget: u64,
     request_sample_bytes: u64,
+    max_sample_bytes: u64,
 ) -> Result<SlabAdmission, SlabRefusal> {
     let refused = |refusal: VolumeRefusal, max_thickness_mm: Option<f64>| SlabRefusal {
         refusal,
@@ -4015,7 +4042,10 @@ fn admit_slab(
     // The maximum, computed before the checks that carry it. C is the
     // extent and byte ceiling, S is (C - 1) / 2 folded with the named
     // reach, ruling OQ2, and the maximum is `slab_thickness_for` at S, 0
-    // when C is 0.
+    // when C is 0. The maximum's ceiling folds the first-draw term, D1's
+    // lead ruling after slice 3b review pass 2, never the request's own,
+    // so a re-show's maximum keeps bounding the fresh request a user
+    // sends next.
     let ceiling = slab_ceiling(
         plane.width,
         plane.height,
@@ -4025,7 +4055,16 @@ fn admit_slab(
         budget,
         request_sample_bytes,
     );
-    let steps_pre = ceiling.saturating_sub(1) / 2;
+    let max_ceiling = slab_ceiling(
+        plane.width,
+        plane.height,
+        max_tex_3d,
+        held,
+        own_stamp,
+        budget,
+        max_sample_bytes,
+    );
+    let steps_pre = max_ceiling.saturating_sub(1) / 2;
     let reach = match request {
         PlaneRequest::Named(name, index) => {
             let reach = named_slab_reach(volume, name, index)
@@ -4038,7 +4077,7 @@ fn admit_slab(
         Some(reach) => steps_pre.min(reach),
         None => steps_pre,
     };
-    let max_thickness_mm = if ceiling == 0 {
+    let max_thickness_mm = if max_ceiling == 0 {
         0.0
     } else {
         volume
@@ -10721,30 +10760,34 @@ mod tests {
         // re-show's own plan: an admitted re-show admits, then moves the
         // cell's one surface to the slab row through `move_surface`,
         // ruling OQ1, then shows the retained slab on the row that owns
-        // the canvas, slice 4's wiring. A refused re-show's list is the
-        // admission alone, so the surface never leaves the plane row and
-        // the fallback plane draws on the surfaced row, the plan's
-        // ownership rule "a refusal after the surface move and before a
-        // successful upload moves the surface back" never reaching a move
-        // at all.
+        // the canvas, slice 4's wiring. A refused re-show's list is
+        // empty, so the surface never leaves the plane row and the
+        // fallback plane draws on the surfaced row, the plan's ownership
+        // rule "a refusal after the surface move and before a successful
+        // upload moves the surface back" never reaching a move at all.
+        // The list starts at what follows the admission's answer, which
+        // the caller already holds, S3's lead ruling after slice 3b
+        // review pass 2, so a driver that iterates it admits once and
+        // never skips a first step by convention.
         assert_eq!(
             slab_reshow_steps(true),
-            vec![
-                SlabReshowStep::Admit,
-                SlabReshowStep::MoveToSlab,
-                SlabReshowStep::ShowSlab,
-            ],
-            "the surface moves after the admission answers, and the \
-             retained slab draws on the row the surface moved to"
+            vec![SlabReshowStep::MoveToSlab, SlabReshowStep::ShowSlab],
+            "the list starts after the admission's answer, the surface \
+             moving and the retained slab drawing on the row the surface \
+             moved to"
         );
         assert_eq!(
             slab_reshow_steps(false),
-            vec![SlabReshowStep::Admit],
+            Vec::<SlabReshowStep>::new(),
             "a refused re-show moves no surface, so the fallback plane \
              draws on the plane row the surface never left"
         );
-        // The driven half: the refused re-show leaves the fallback's plane
-        // standing on the plane row. The fixture is the 4 by 3, step 1.0
+        // The driven half: the refused re-show leaves the fallback's
+        // plane standing on the plane row. The host has no canvas table,
+        // so the driven half cannot see a surface: it pins the request,
+        // the held plane and the cleared slab after a refusal, and slice
+        // 4's `gate gpu` rows read the plane drawn on the surfaced row.
+        // The fixture is the 4 by 3, step 1.0
         // volume with 9 slices, PS3.3 C.7.6.2.1-1, the slab at axial index
         // 4. The rebuilt device's 3D texture limit shrank below the
         // plane's 4 columns, so the admission refuses slab-extent before
@@ -12414,7 +12457,7 @@ mod tests {
     /// One admission decision against the fixture residency, the pure
     /// function `slab_draw` runs after the tier check, with the ceilings
     /// the caller supplies so each row pins its own hand-computed inputs.
-    // The request's own fields plus the four ceilings each row pins.
+    // The request's own fields plus the five ceilings each row pins.
     #[allow(clippy::too_many_arguments)]
     fn admit_of(
         handle: u32,
@@ -12455,7 +12498,9 @@ mod tests {
                 budget,
                 // The rows drive a first draw's admission, the image
                 // sample included, D1's lead ruling after slice 3b review
-                // pass 1.
+                // pass 1, and the reported maximum folds the same term,
+                // D1's lead ruling after slice 3b review pass 2.
+                SLAB_SAMPLE_HOST_BYTES,
                 SLAB_SAMPLE_HOST_BYTES,
             )
         })
@@ -13879,8 +13924,9 @@ mod tests {
     /// request drops the image sample its per-sample term, 12 * 16 per
     /// count, so count 7 costs 7 * (12 * 16 + 768) + 768 = 7,488 bytes
     /// and 672 + 7,488 = 8,160 fits exactly. With the second image
-    /// charged the request is 8,160 bytes again, 672 + 8,160 is 144 bytes
-    /// over, and the re-show refuses slab-budget: the identical rebuilt
+    /// charged the request is 8,160 bytes again, and 672 + 8,160 = 8,832
+    /// is 672 bytes over the 8,160 budget, the retained image's own
+    /// bytes, and the re-show refuses slab-budget: the identical rebuilt
     /// device refusing the slab it drew before the loss, AC18's wrong
     /// outcome.
     #[test]
@@ -13903,10 +13949,36 @@ mod tests {
         let entry = require(entries.first().copied(), "the slab cell's entry");
         let slab = require(entry.slab, "the entry's slab request");
         // The rebuilt device is identical, so the ceilings are, and the
-        // graph's stamp died with the old device: the retained image alone
-        // survives in `held`, the retained grid's own bytes.
+        // graph's stamp died with the old device: `held` is the cell's
+        // `slab_stamp` mirror, cleared, plus the image from `cell.slab`,
+        // S2's rule, the retained image's own bytes alone.
         with_worker(|worker| {
-            worker.slab_held_bytes = slab_image_bytes(4, 3, 7);
+            let held = worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(|cell| {
+                    let stamp = cell
+                        .slab_stamp
+                        .map(|stamp| {
+                            slab_stamp_bytes(stamp.width, stamp.height, stamp.sample_count)
+                        })
+                        .unwrap_or(0);
+                    let image = cell
+                        .slab
+                        .as_ref()
+                        .map(|held| {
+                            slab_image_bytes(
+                                held.image.width,
+                                held.image.height,
+                                held.image.sample_count,
+                            )
+                        })
+                        .unwrap_or(0);
+                    stamp.saturating_add(image)
+                })
+                .unwrap_or(0);
+            worker.slab_held_bytes = held;
         });
         assert!(
             with_worker(|worker| worker.reshow_slab(&entry, slab).is_ok()).unwrap_or(false),
@@ -13918,6 +13990,120 @@ mod tests {
             1,
             "the re-show recomputed no grid, the retained image being its \
              source"
+        );
+    }
+
+    /// D1's lead ruling after slice 3b review pass 2: the re-show admits
+    /// with the re-show's term and reports the control's maximum with the
+    /// first-draw term, because the maximum bounds the user's next
+    /// request, which computes a new grid and allocates a new image, so a
+    /// ceiling at the re-show term bounds a request nobody can make and
+    /// an identical rebuilt device advertises a thicker slab than before
+    /// the loss. The fixture is the 4 by 3, step 1.0 volume with 30
+    /// slices, PS3.3 C.7.6.2.1-1, the slab at axial index 14 so the named
+    /// reach, min(14, 29 - 14) = 14, never caps the folded step count.
+    /// The budget is 20,000 bytes. The first draw at 6.0 mm counts 7
+    /// samples, the inclusive half window of PS3.3 C.7.6.2.1-1, and its
+    /// request is 7 * (12 * 24 + 768) + 768 = 8,160 bytes at `held` 0 and
+    /// the clone term 0, so it admits. Its reported maximum's ceiling is
+    /// the byte rule at the first-draw term, floor((20,000 - 768) / 1,056)
+    /// = 18 counts, steps (18 - 1) / 2 = 8, and 8 steps span 2 * 8 * 1.0
+    /// = 16.0 mm, the control's figure before the loss. After
+    /// `reshow_entries` the graph holds nothing and the worker retains
+    /// the image alone, 4 * 3 * 7 * 8 = 672 bytes, so the re-show's
+    /// admission ceiling at the re-show term is floor((20,000 - 672 -
+    /// 768) / 960) = 19 counts and count 7 fits. The reported maximum's
+    /// ceiling keeps the first-draw term, floor((20,000 - 672 - 768) /
+    /// 1,056) = 17 counts, steps (17 - 1) / 2 = 8, the same 16.0 mm the
+    /// device offered before the loss. With the re-show term in the
+    /// maximum the ceiling is those 19 counts, steps 9, 18.0 mm, and the
+    /// row goes red.
+    #[test]
+    fn a_slab_reshows_reported_maximum_equals_the_one_before_the_loss() {
+        reset();
+        let handle = slab_residency(127, 30, 1.0);
+        with_worker(|worker| worker.set_slab_host_budget(20_000));
+        assert_eq!(volume_slab(handle, 0, 1, 14.0, 0.0, 0.0, 6.0, 0), 1);
+        let before = with_worker(|worker| {
+            worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(|cell| cell.slab_max_mm)
+        })
+        .unwrap_or(None);
+        assert_eq!(
+            before.map(f64::to_bits),
+            Some(16.0_f64.to_bits()),
+            "the control's maximum before the loss, hand-computed above"
+        );
+        held_plane_state(handle, 1, 4.0);
+        let entries = with_worker(|worker| Some(worker.reshow_entries()))
+            .unwrap_or(None)
+            .unwrap_or_default();
+        let entry = require(entries.first().copied(), "the slab cell's entry");
+        let slab = require(entry.slab, "the entry's slab request");
+        // The rebuilt device holds the retained image alone, the stamp
+        // having died with the device: `held` is the cell's `slab_stamp`
+        // mirror, cleared, plus the image from `cell.slab`, S2's rule.
+        with_worker(|worker| {
+            let held = worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(|cell| {
+                    let stamp = cell
+                        .slab_stamp
+                        .map(|stamp| {
+                            slab_stamp_bytes(stamp.width, stamp.height, stamp.sample_count)
+                        })
+                        .unwrap_or(0);
+                    let image = cell
+                        .slab
+                        .as_ref()
+                        .map(|held| {
+                            slab_image_bytes(
+                                held.image.width,
+                                held.image.height,
+                                held.image.sample_count,
+                            )
+                        })
+                        .unwrap_or(0);
+                    stamp.saturating_add(image)
+                })
+                .unwrap_or(0);
+            worker.slab_held_bytes = held;
+        });
+        assert!(
+            with_worker(|worker| worker.reshow_slab(&entry, slab).is_ok()).unwrap_or(false),
+            "the identical rebuilt device readmits the slab at the \
+             re-show's own term"
+        );
+        assert_eq!(
+            with_worker(|worker| worker.slab_sample_calls).unwrap_or(0),
+            1,
+            "the re-show recomputed no grid, the retained image being \
+             its source"
+        );
+        let after = with_worker(|worker| {
+            worker.cells.first().and_then(Option::as_ref).map(|cell| {
+                (
+                    cell.slab_max_mm,
+                    cell.facts.as_ref().map(|facts| facts.max_thickness_mm),
+                )
+            })
+        })
+        .unwrap_or(None);
+        assert_eq!(
+            after.map(|(max, _)| max.to_bits()),
+            Some(16.0_f64.to_bits()),
+            "the reported maximum after the re-show equals the one \
+             before the loss, the first-draw term's"
+        );
+        assert_eq!(
+            after.and_then(|(_, facts)| facts).map(f64::to_bits),
+            Some(16.0_f64.to_bits()),
+            "the facts record carries the same maximum"
         );
     }
 
@@ -13951,9 +14137,36 @@ mod tests {
         let entry = require(entries.first().copied(), "the slab cell's entry");
         let slab = require(entry.slab, "the entry's slab request");
         // The rebuilt device holds the retained image alone, the stamp
-        // having died with the old device.
+        // having died with the old device: `held` is the cell's
+        // `slab_stamp` mirror, cleared, plus the image from `cell.slab`,
+        // S2's rule.
         with_worker(|worker| {
-            worker.slab_held_bytes = slab_image_bytes(4, 3, 7);
+            let held = worker
+                .cells
+                .first()
+                .and_then(Option::as_ref)
+                .map(|cell| {
+                    let stamp = cell
+                        .slab_stamp
+                        .map(|stamp| {
+                            slab_stamp_bytes(stamp.width, stamp.height, stamp.sample_count)
+                        })
+                        .unwrap_or(0);
+                    let image = cell
+                        .slab
+                        .as_ref()
+                        .map(|held| {
+                            slab_image_bytes(
+                                held.image.width,
+                                held.image.height,
+                                held.image.sample_count,
+                            )
+                        })
+                        .unwrap_or(0);
+                    stamp.saturating_add(image)
+                })
+                .unwrap_or(0);
+            worker.slab_held_bytes = held;
         });
         assert!(
             with_worker(|worker| worker.reshow_slab(&entry, slab).is_ok()).unwrap_or(false),

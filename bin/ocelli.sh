@@ -694,7 +694,7 @@ run_gate() {
                  cargo test -p ocelli-oracle --lib gpu_candidate -- \
                    --ignored --test-threads=1 &&
                  # F-203, S1's ruling after slice C2b review pass 3: the
-                 # volume module's three ignored GPU rows run here beside
+                 # volume module's nine ignored GPU rows run here beside
                  # ocelli-render's, with the same --ignored --test-threads=1
                  # shape. The adapter is the same exclusive resource, so the
                  # serial threads rule is the same one. --lib because the
