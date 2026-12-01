@@ -21,7 +21,7 @@ import { loadPlaywright, stopByPid } from "./aspect.mjs";
 // The held colour region's wrap runs in the page, where the frame callback
 // is a browser global.
 /* global requestAnimationFrame */
-import { cellTuple, dragImage, heldCleanup, holdRequests, receiptProblems, settled } from "./window.mjs";
+import { armPassthroughRoute, cellTuple, dragImage, heldCleanup, holdRequests, receiptProblems, settled } from "./window.mjs";
 
 function iccSentence(spec) {
   return (spec.icc || spec.profile) && !spec.iccApplied
@@ -551,6 +551,7 @@ export async function observeHeldColourRegionThenReset(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("1 series."));
@@ -602,6 +603,7 @@ export async function observeColour(url, chromium, data) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await armPassthroughRoute(page);
     page.setDefaultTimeout(20000);
     await page.addInitScript(instrument);
     const errors = [];

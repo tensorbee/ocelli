@@ -408,6 +408,7 @@ export async function observeTiles(url, chromium, folder, delay = 0) {
   let inspectHold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     if (delay > 0) inspectHold = await holdRequests(page, { path: "/inspect", all: true }, delay);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
@@ -472,6 +473,7 @@ export async function observeMultiframe(url, chromium, folder, want = MULTIFRAME
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     let drawn = false;
     let posts = 0;
     page.on("request", (request) => {
@@ -594,6 +596,7 @@ export async function observeWindows(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -649,7 +652,10 @@ export function heldRequestMatches(request, tuple) {
       (!tuple.plain || ["x-ocelli-window-center", "x-ocelli-window-width", "x-ocelli-window-function", "x-ocelli-window-preset"].every(key => headers[key] === undefined))));
 }
 
-function deadline(label, milliseconds = 8000) {
+// The single wait budget for held-request terminal and admission deadlines.
+const HOLD_BUDGET_MS = 8000;
+
+function deadline(label, milliseconds = HOLD_BUDGET_MS) {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   const timer = setTimeout(() => reject(new Error(`${label} timed out`)), milliseconds);
@@ -659,17 +665,28 @@ function deadline(label, milliseconds = 8000) {
     cancel: () => { clearTimeout(timer); reject(new Error(`${label} disposed`)); } };
 }
 
+/**
+ * Arm one pass-through route for every URL on a fresh page, before its first
+ * goto. Interception enabled mid-session can miss the first request.
+ */
+export async function armPassthroughRoute(page) {
+  await page.route("**/*", route => route.fallback());
+}
+
 /** Own actual Request identities and their terminal events before any newer intent. */
 export async function holdRequests(page, tuple, delayMs = null) {
   // Every request the route handler sees on tuple.path, recorded before the
   // match test, so an admission timeout can name what arrived instead.
+  // Recording stops once the hold is admitted: only the timeout reads it.
   const saw = [];
+  let sawSealed = false;
   let admissionResolve, admissionReject;
   const admissionPromise = new Promise((yes, no) => { admissionResolve = yes; admissionReject = no; });
   // Prevent an early unhandled rejection. Owners still await this same promise.
   void admissionPromise.catch(() => {});
   let admissionTimer = null;
   const admit = value => {
+    sawSealed = true;
     if (admissionTimer !== null) clearTimeout(admissionTimer);
     admissionResolve(value);
   };
@@ -699,7 +716,7 @@ export async function holdRequests(page, tuple, delayMs = null) {
   page.on("requestfailed", failed);
   const handler = async route => {
     const request = route.request();
-    if (new URL(request.url()).pathname === tuple.path) {
+    if (!sawSealed && new URL(request.url()).pathname === tuple.path) {
       const headers = request.headers();
       const record = { method: request.method() };
       for (const key of Object.keys(headers)) {
@@ -732,7 +749,7 @@ export async function holdRequests(page, tuple, delayMs = null) {
   // Registration time is not charged to the request: the admission deadline
   // starts here, after the route is in place, with the same 8000 ms value.
   if (entries.length === 0) {
-    admissionTimer = setTimeout(() => admissionReject(new Error(`exact held request admission timed out for ${JSON.stringify(tuple)}, saw ${JSON.stringify(saw)}`)), 8000);
+    admissionTimer = setTimeout(() => admissionReject(new Error(`exact held request admission timed out for ${JSON.stringify(tuple)}, saw ${JSON.stringify(saw)}`)), HOLD_BUDGET_MS);
   }
   const release = () => { released = true; gate.release(); };
   return {
@@ -810,6 +827,7 @@ export async function observeOutOfOrderPresets(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -846,6 +864,7 @@ export async function observeHeldPresetThenReset(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -870,6 +889,7 @@ export async function observeHeldPresetDuringDrag(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -933,6 +953,7 @@ export async function observeHeldLoad(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -984,6 +1005,7 @@ export async function observeProfileKeys(url, chromium) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     const read = () => page.evaluate(() => ({
       profile: document.getElementById("mouse-profile").value,
@@ -1051,6 +1073,7 @@ export async function observeHeldRegionThenPreset(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1098,6 +1121,7 @@ export async function observeLinkedRegionDropsLabel(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await settleHeld(page, EXPECTED[3]);
@@ -1159,6 +1183,7 @@ export async function observeRegionGestureOwnership(url, chromium, folder, publi
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await settleHeld(page, EXPECTED[3]);
@@ -1244,6 +1269,7 @@ export async function observeUndrawableRegion(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await settleHeld(page, EXPECTED[3]);
@@ -1459,6 +1485,7 @@ export async function observeHeldDragThenPreset(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1511,6 +1538,7 @@ export async function observeHeldResetThenPreset(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1602,6 +1630,7 @@ export async function observeOwedDrawAfterRefusedPreset(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1679,6 +1708,7 @@ export async function observeOwedDrawAfterRefusedChoiceOnInvert(url, chromium, f
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1752,6 +1782,7 @@ export async function observeOwedDrawAfterRefusalWithTrialHeld(url, chromium, fo
   let releaseTrial = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1853,6 +1884,7 @@ export async function observeHeldLinkTargetThenNewer(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1887,6 +1919,7 @@ export async function observeHeldLinkTargetThenNewer(url, chromium, folder) {
     } finally { if (hold) await hold.dispose(); }
     // The aborted half: a fresh page, the target's copied replies refused.
     const page2 = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await armPassthroughRoute(page2);
     await page2.goto(url);
     await page2.locator("#folder").setInputFiles(folder);
     await page2.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1987,6 +2020,7 @@ export async function observeFinalLivePaint(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.addInitScript(LIVE_PROBE);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
@@ -2028,6 +2062,7 @@ export async function observeRefusedDragCommit(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -2096,6 +2131,7 @@ export async function observeInvertDuringHeldTrial(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -2149,6 +2185,7 @@ export async function observeHeldChoiceAcrossSlice(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -2245,6 +2282,7 @@ export async function observeCopyKeepsTargetInvert(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -2306,6 +2344,7 @@ export async function observeCopySurvivesFocusChange(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -2381,6 +2420,7 @@ export async function observeKindTransitions(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("3 series."));
@@ -2548,6 +2588,7 @@ export async function observeKindTilesAcrossFault(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("3 series."));
@@ -2625,17 +2666,20 @@ async function main() {
   const undrawable = mkdtempSync(join(tmpdir(), "ocelli-f279-undrawable-"));
   const kindFolder = mkdtempSync(join(tmpdir(), "ocelli-f280-kinds-"));
   // Each observation has its own viewer process, so `GET /held` counts that
-  // observation's file alone. An error thrown by the observation is prefixed
-  // with the case name, so a failure names its case even when the message
-  // itself does not.
+  // observation's file alone. Any error on the path is prefixed with the case
+  // name, so a failure names its case even when the message itself does not.
+  // startViewer sits inside the try for the same reason, and the viewer it
+  // did start is stopped whether the observation passed or failed.
   const alone = async (name, observe) => {
-    const server = await startViewer(binary);
+    let server = null;
     try {
+      server = await startViewer(binary);
       return await observe(server.url);
     } catch (error) {
-      throw new Error(`${name}: ${error.message}`, { cause: error });
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`${name}: ${message}`, { cause: error });
     } finally {
-      await stopByPid(server.pid);
+      if (server !== null) await stopByPid(server.pid);
     }
   };
   let seen;
