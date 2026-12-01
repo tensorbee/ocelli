@@ -1474,3 +1474,12 @@ Redesign review passes 1 and 2 against the delivered volume worker route. Pass 2
 - **S4.** The MPR page selects its series by image count, as the stack page does through `seriesKeyOf`.
 - **S5 and nitpicks.** `more.html` says the cursor draws on the cell's cursor layer, placed through the plane's canvas box. `subjects.json` cites PS3.3 C.7.4.1.1.1. The runner's line 279 holds one statement per line. The `stackSlicePart10` comment states the last row centre.
 - **`cursor.mjs` row 16, slice E's.** Its wait uses the same bound and readiness condition as the file's other MPR index waits, and five consecutive runs of `cursor.mjs` under the build chain's load pass. The slice reports the five runs.
+
+## Lead rulings after slice F review pass 2, 2026-12-01
+
+- **D1, two scalar subjects.** The two configurations are two subjects, one for the stack pair and one for the MPR preset, each with a scalar value and its own tier, named in `subjects.json`'s existing convention. The harness gains no keyed value, and the `print` change to `tools/bench/run.mjs` is reverted. AC23 and the subject note name both subjects. A row drives each subject's record through `acceptRecord` and `bench_check.py`'s baseline check.
+- **D2.** `cursor.mjs` waits for the held reply before each `__releaseFactsFor` and fails by name when a release returns false. The file passes with the reviewer's 1.5 s delay on the held reply.
+- **D3, a slice E regression in F-203's instrument.** `installMprHooks` forwards every argument `volumePlaneReply` takes, so a later signature change cannot drop one. Its unit stub takes the page's real arguments, red when the hook forwards three. The `viewer.mpr_plane_step` and `viewer.mpr_first_plane` self-tests pass.
+- **S1.** The guard limit says what the self-test reaches. **S2.** The exchange wait pairs draws with exchanges by flight, not by log position, with the reviewer's splice as a row.
+- **Nitpicks.** `observeStackTier` checks the context is 2d. The MPR page's paint wait is tied to the series it selected.
+- **The page's `sendCursor`.** Its `if (!flight)` cannot be true, so it is either corrected to test what it means or removed, with the stack row it affects still green.
