@@ -772,12 +772,17 @@ const config = tseslint.config(
         // F-252's cursor.mjs reads the page's plane box and its inverse
         // mapping, the pointer read-back through volumePoint, the plane
         // repaint the S6 row drives, and the link state the AC17
-        // independence row asserts is unset.
+        // independence row asserts is unset. The D1 row reads the page's
+        // exchange state, whose busy the dead flight's reply must leave,
+        // and the frame slot beside it, so a settle waits for a scheduled
+        // send as well.
         volumePlaneBox: "readonly",
         volumePlaneClient: "readonly",
         volumePoint: "readonly",
         paintOverlays: "readonly",
         links: "readonly",
+        cursorState: "readonly",
+        cursorFrame: "readonly",
       },
     },
   },

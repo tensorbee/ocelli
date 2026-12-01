@@ -1,20 +1,14 @@
-// F-252 slice E1, the page's stack side of the linked cursor. AC12, AC13
-// and AC14's stack rows.
-//
-//   AC12  at page open the toggle is off and pressed false. With it off,
-//         moving the pointer over a stack cell beside a same-frame stack
-//         scrolls and steps nothing and posts no /cursor and no worker
-//         cursor message. On, the cursor is drawn. Off again, every layer
-//         clears and a reply in flight is dropped under its old ticket.
-//   AC13  stack to stack: a 1 by 2 layout, an axial source series and a
-//         sagittal target series of one-frame images, written by this
-//         script the way link.mjs writes its own. The target draws the
-//         full-span lines and the point at the reply's page point and
-//         scrolls to the named slice.
-//   AC14  lifecycle, stack rows. Pointer frames faster than replies leave
-//         one exchange in flight and a newer pointer state replaces the
-//         want. A target whose shown slice changed mid-flight draws
-//         nothing stale and is not moved.
+// F-252 slice E, the linked cursor's browser rows over one folder of
+// synthetic series. AC12's off state at open and with the toggle off,
+// AC13's stack to stack draw and scroll, AC14's lifecycle over the stack
+// and over the MPR planes, AC15's named planes with the turned cell and
+// the oblique one, AC16's mixed layout stepping both ways, AC17's
+// refusals with no F-209 link set and the notes that survive the cursor,
+// and AC21's tier read from the volume worker's bind reply. The review
+// rows ride the same fixtures: D1's dead MPR flight leaving busy with the
+// live exchange, D2's edge to moved note, D3's sentence surviving a
+// settled link pass, S1's dead follow-up post, S2's stamp taken from the
+// record the plane reply carried and S3's at-once layer read.
 //
 // The fixtures are two synthetic CT series of four 32 by 32 mono16 slices
 // in one Frame of Reference, built in this script with shortEl and longEl
@@ -216,16 +210,21 @@ function sourcePointOf(body) {
 const WORKER_HOOK = `
   window.__cursorWorkerLog = [];
   window.__volumeInLog = [];
+  window.__planeLog = [];
   window.__cursorHold = false;
   window.__cursorHeld = [];
   window.__factsHold = false;
   window.__factsHeld = [];
+  window.__factsReplay = false;
   const OriginalWorker = window.Worker;
   window.Worker = function (...args) {
     const worker = new OriginalWorker(...args);
     const originalPost = worker.postMessage.bind(worker);
     worker.postMessage = (...postArgs) => {
       const body = postArgs[0];
+      if (body && typeof body === "object" && body.kind === "plane") {
+        window.__planeLog.push({ viewport: body.viewport, index: body.index });
+      }
       if (body && typeof body === "object" && body.kind === "cursor") {
         window.__cursorWorkerLog.push(JSON.parse(JSON.stringify(body)));
         if (window.__cursorHold) {
@@ -239,6 +238,7 @@ const WORKER_HOOK = `
       const body = event && event.data;
       if (!(body && typeof body === "object")) return;
       window.__volumeInLog.push(JSON.parse(JSON.stringify(body)));
+      if (window.__factsReplay) return;
       if (window.__factsHold && body.kind === "facts") {
         window.__factsHeld.push({ worker, body });
         event.stopImmediatePropagation();
@@ -258,6 +258,21 @@ const WORKER_HOOK = `
     for (const item of held) {
       item.worker.dispatchEvent(new MessageEvent("message", { data: item.body }));
     }
+  };
+  // S2, review pass 2: one viewport's oldest held facts reply, replayed
+  // past the hold through the replay flag, so the newer replies stay held
+  // while the released one stamps the page.
+  window.__releaseFactsFor = (viewport) => {
+    const at = window.__factsHeld.findIndex((item) => item.body && item.body.viewport === viewport);
+    if (at < 0) return false;
+    const [item] = window.__factsHeld.splice(at, 1);
+    window.__factsReplay = true;
+    try {
+      item.worker.dispatchEvent(new MessageEvent("message", { data: item.body }));
+    } finally {
+      window.__factsReplay = false;
+    }
+    return true;
   };
 `;
 
@@ -563,6 +578,16 @@ async function noteOf(page, cell) {
   }, cell);
 }
 
+/** One cell's cursor note text, or "" while it is hidden. The cursor's
+ * sentences live in their own note element, D3, review pass 2, beside the
+ * link note the F-209 refusals write. */
+async function cursorNoteOf(page, cell) {
+  return page.evaluate((c) => {
+    const note = viewports[c] && viewports[c].dom && viewports[c].dom.cursorNote;
+    return note && !note.hidden ? note.textContent : "";
+  }, cell);
+}
+
 async function observeLifecycle(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true });
   const problems = [];
@@ -854,7 +879,7 @@ async function observeMprPreset(url, chromium, folder) {
       if (!readBack || Math.abs(readBack.x - want.x) > 1e-6 || Math.abs(readBack.y - want.y) > 1e-6) {
         problems.push(`cell ${cell}'s drawn point reads back as ${JSON.stringify(readBack)}, the hand-computed page point is (${want.x}, ${want.y})`);
       }
-      const words = await noteOf(page, cell);
+      const words = await cursorNoteOf(page, cell);
       if (words !== "") problems.push(`cell ${cell}'s answer named words: ${words}`);
     }
     // D3: the same target read back through a 90 degree planar turn. The
@@ -907,7 +932,7 @@ async function observeMprPreset(url, chromium, folder) {
       const layer = document.querySelector('.cell[data-cell="2"] .cursor-layer');
       return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
     }, null, { timeout: 15000 });
-    const obliqueNote = await noteOf(page, 2);
+    const obliqueNote = await cursorNoteOf(page, 2);
     if (obliqueNote !== "This oblique plane does not follow the cursor yet.") {
       problems.push(`the oblique target's note reads ${JSON.stringify(obliqueNote)}, not the plan's sentence`);
     }
@@ -926,21 +951,23 @@ async function observeMprPreset(url, chromium, folder) {
     }
     // AC14, mode change: the drawn layer clears when the cell changes MPR
     // mode, the plan's "the layer is cleared when the cell enters or
-    // leaves an MPR mode". The last exchange left a dot on the coronal
-    // cell, wait, the oblique cell, and the turned sagittal one: the
-    // pointer's last position was the axial source, so cell 1 holds the
-    // sagittal draw from the turned row. The sagittal cell switches to
-    // coronal and its layer is empty at once, before any reply.
+    // leaves an MPR mode". The turned row left the sagittal draw on
+    // cell 1, the pointer's last position having been the axial source,
+    // so the row has a draw to read. The sagittal cell switches to
+    // coronal and the row reads its layer empty at once, before any later
+    // draw can fill it, S3, review pass 2: read after the facts wait, the
+    // moved answer's own pending entry would clear the layer first and
+    // the clear the row is named for would hide.
     const beforeMode = await cursorLayers(page);
     if (!beforeMode[1] || beforeMode[1].hidden || beforeMode[1].children === 0) {
       problems.push("cell 1 holds no drawn cursor before the mode-change row, so the row shows nothing");
     }
     await page.locator('.cell[data-cell="1"] .mpr-select').selectOption("coronal");
-    await page.waitForFunction(() => viewports[1].mprMode === "coronal" && viewports[1].mprFacts, null, { timeout: 30000 });
     const afterMode = await cursorLayers(page);
     if (afterMode[1] && !afterMode[1].hidden && afterMode[1].children > 0) {
       problems.push("the sagittal cell's cursor stayed drawn through the mode change");
     }
+    await page.waitForFunction(() => viewports[1].mprMode === "coronal" && viewports[1].mprFacts, null, { timeout: 30000 });
     // AC14, generation change: the exchange goes out held, the coronal
     // cell returns to the stack and re-enters coronal, so its generation
     // and residency changed mid-flight, and the released message's stale
@@ -1032,9 +1059,15 @@ async function observeMprPreset(url, chromium, folder) {
     // the post, so a newer pointer state waits instead of posting.
     const held = [];
     await page.route("**/cursor", async (route) => {
-      const response = await route.fetch();
-      await new Promise((resolve) => { held.push(resolve); });
-      await route.fulfill({ response });
+      try {
+        const response = await route.fetch();
+        await new Promise((resolve) => { held.push(resolve); });
+        await route.fulfill({ response });
+      } catch {
+        // The route's plumbing can lose the race with the block's own
+        // unroute or the close, and the row reads the page's state, never
+        // the route's, so a lost hold or fulfil is not a row's answer.
+      }
     });
     const s3Posts = seen.requests.length;
     const s3Worker = await page.evaluate(() => window.__cursorWorkerLog.length);
@@ -1053,6 +1086,157 @@ async function observeMprPreset(url, chromium, folder) {
       problems.push(`ten pointer frames over an MPR source queued ${s3WorkerAfter - s3Worker} worker cursor messages, not 1`);
     }
     while (held.length) held.pop()();
+    // The ten frames left a want no row reads, and the released reply would
+    // send it straight into this route's hold, so it goes before the
+    // release and the block ends with the page idle and the route gone.
+    await page.evaluate(() => { cursorState.want = null; });
+    await page.waitForFunction(() => !cursorState.busy && !cursorFrame, null, { timeout: 15000 });
+    // The hold-everything route served its block, so it goes: a later
+    // exchange's post must complete for its flight to end.
+    await page.unroute("**/cursor");
+    // D1, review pass 2: an MPR source's dead exchange leaves busy with the
+    // live one. The worker hook holds the exchange's message, the toggle's
+    // off and on replaces the flight, a second message is held, and
+    // releasing only the dead one must end nothing: the three pointer
+    // frames that follow queue no third worker message, the count the
+    // ruling asks for. The mutation calls cursorFlightDone
+    // unconditionally, the dead reply clears busy, and the next frame
+    // queues a third message.
+    await page.evaluate(() => { window.__cursorHold = true; });
+    const d1First = await planeClientOf(page, 0, 10.7, 20.7);
+    await page.mouse.move(d1First.x, d1First.y);
+    await page.waitForFunction(() => window.__cursorHeld.length > 0, null, { timeout: 15000 });
+    await page.locator("#toggle-cursor").click();
+    await page.locator("#toggle-cursor").click();
+    const d1Second = await planeClientOf(page, 0, 12.7, 20.7);
+    await page.mouse.move(d1Second.x, d1Second.y);
+    await page.waitForFunction(() => window.__cursorHeld.length > 1, null, { timeout: 15000 });
+    const d1Before = await page.evaluate(() => window.__cursorWorkerLog.length);
+    await page.evaluate(() => { const item = window.__cursorHeld.shift(); item.post(item.body); });
+    await page.waitForTimeout(600);
+    const d1Busy = await page.evaluate(() => cursorState.busy);
+    if (!d1Busy) {
+      problems.push("the dead MPR exchange's reply cleared busy while the live one still flew");
+    }
+    for (const x of [14.7, 18.7, 22.7]) {
+      const at = await planeClientOf(page, 0, x, 20.7);
+      await page.mouse.move(at.x, at.y);
+      await page.waitForTimeout(150);
+    }
+    await page.waitForTimeout(600);
+    const d1After = await page.evaluate(() => window.__cursorWorkerLog.length);
+    if (d1After !== d1Before) {
+      problems.push(`the dead exchange's tail queued ${d1After - d1Before} worker cursor messages, not 0`);
+    }
+    await page.evaluate(() => { window.__cursorHold = false; });
+    await page.evaluate(() => window.__cursorReleaseHeld());
+    await page.waitForFunction(() => !cursorState.busy && !cursorFrame, null, { timeout: 15000 });
+    await page.waitForTimeout(400);
+    // D1's post-shaped row, the ruling's own clauses: hold a post, toggle
+    // off and on, hold a second, release the first, and count two worker
+    // messages. The dead post's reply is dropped under its ticket and its
+    // tail must end nothing, or the next pointer frame sends a third
+    // exchange and the count rises to three. The mutation drops the tail's
+    // flight check, the dead tail clears busy, and the third message
+    // queues.
+    const postResolvers = [];
+    await page.route("**/cursor", async (route) => {
+      try {
+        const response = await route.fetch();
+        await new Promise((resolve) => { postResolvers.push(resolve); });
+        await route.fulfill({ response });
+      } catch {
+        // The route's plumbing can lose the race with the block's own
+        // unroute, and the row reads the page's worker count, never the
+        // route's, so a lost hold or fulfil is not a row's answer.
+      }
+    });
+    const d1pWorkerBefore = await page.evaluate(() => window.__cursorWorkerLog.length);
+    const d1p1 = await planeClientOf(page, 0, 10.7, 20.7);
+    await page.mouse.move(d1p1.x, d1p1.y);
+    await waitFor(() => postResolvers.length > 0, "the first held post");
+    await page.locator("#toggle-cursor").click();
+    await page.locator("#toggle-cursor").click();
+    const d1p2 = await planeClientOf(page, 0, 12.7, 20.7);
+    await page.mouse.move(d1p2.x, d1p2.y);
+    await waitFor(() => postResolvers.length > 1, "the second held post");
+    const d1pCount = await page.evaluate(() => window.__cursorWorkerLog.length);
+    if (d1pCount !== d1pWorkerBefore + 2) {
+      problems.push(`the two exchanges queued ${d1pCount - d1pWorkerBefore} worker messages, not 2, so the row shows nothing`);
+    }
+    postResolvers.shift()();
+    await page.waitForTimeout(600);
+    for (const x of [14.7, 18.7, 22.7]) {
+      const at = await planeClientOf(page, 0, x, 20.7);
+      await page.mouse.move(at.x, at.y);
+      await page.waitForTimeout(150);
+    }
+    await page.waitForTimeout(600);
+    const d1pAfter = await page.evaluate(() => window.__cursorWorkerLog.length);
+    if (d1pAfter !== d1pCount) {
+      problems.push(`the dead post's tail queued ${d1pAfter - d1pCount} worker messages past the two, not 0`);
+    }
+    // The three frames left a want no row reads, and the second release
+    // would send it straight into this route's hold, so it goes before the
+    // drain and the block ends with the page idle and the route gone.
+    await page.evaluate(() => { cursorState.want = null; });
+    while (postResolvers.length) postResolvers.shift()();
+    await page.waitForFunction(() => !cursorState.busy && !cursorFrame, null, { timeout: 15000 });
+    await page.unroute("**/cursor");
+    // S2, review pass 2: the stamp is the record the accepted facts reply
+    // carried, never the live field. The coronal plane returns to its
+    // entry centre 16 and the facts land, so the stamp and the worker hold
+    // 16. The probe at plane page (10.7, 10.7) names pixel (10, 10) of the
+    // axial plane at index 2, the patient point (10, 10, 2) by the plane
+    // equation, PS3.3 C.7.6.2.1.1, so the coronal target at 16 is 6 mm
+    // away, past the 5 mm display threshold, and the answer moves it to 10
+    // while the plane message carries 10. The reader then scrolls the
+    // target to 11 while both facts replies are held, so the live field is
+    // 11 under a stamp that still names 16. Releasing the first reply
+    // stamps the move's own 10 and the deferred draw fires at the answered
+    // page point (10.5, 1.5), the column x 10 and the row 3 - 2. The next
+    // probe names patient (11, 11, 2) and the worker, holding the second
+    // plane, answers kept at index 11: the stamp still names 10, so the
+    // answer draws nothing until the second reply lands and stamps 11.
+    await page.evaluate(() => showIndex(viewports[1], 16));
+    await page.waitForFunction(() => viewports[1].mprShownStamp && viewports[1].mprShownStamp.index === 16, null, { timeout: 15000 });
+    await page.evaluate(() => { window.__factsHold = true; });
+    const s2a = await planeClientOf(page, 0, 10.7, 10.7);
+    await page.mouse.move(s2a.x, s2a.y);
+    await page.waitForFunction(() => viewports[1].mprIndex === 10, null, { timeout: 15000 });
+    await page.waitForFunction(() => window.__planeLog.some((m) => m.viewport === 1 && m.index === 10), null, { timeout: 15000 });
+    await page.evaluate(() => showIndex(viewports[1], 11));
+    await page.waitForFunction(() => window.__planeLog.some((m) => m.viewport === 1 && m.index === 11), null, { timeout: 15000 });
+    await page.evaluate(() => window.__releaseFactsFor(1));
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
+      const dot = layer && !layer.hidden ? layer.querySelector("circle") : null;
+      if (!dot) return false;
+      const box = document.querySelector('.cell[data-cell="1"]').getBoundingClientRect();
+      const point = volumePoint(viewports[1], { clientX: box.left + Number(dot.getAttribute("cx")), clientY: box.top + Number(dot.getAttribute("cy")) });
+      return Boolean(point && Math.abs(point.x - 10.5) <= 1e-6 && Math.abs(point.y - 1.5) <= 1e-6);
+    }, null, { timeout: 15000 });
+    const s2b = await planeClientOf(page, 0, 11.7, 11.7);
+    await page.mouse.move(s2b.x, s2b.y);
+    await page.waitForTimeout(800);
+    const s2Index = await page.evaluate(() => viewports[1].mprIndex);
+    if (s2Index !== 11) {
+      problems.push(`the probe over the second plane moved the target to ${s2Index}, the reader's scroll is 11`);
+    }
+    const s2Layers = await cursorLayers(page);
+    if (s2Layers[1] && !s2Layers[1].hidden && s2Layers[1].children > 0) {
+      problems.push("the answer echoing the second index drew while the stamp still named the first reply's index");
+    }
+    await page.evaluate(() => window.__releaseFactsFor(1));
+    await page.waitForFunction(() => viewports[1].mprShownStamp && viewports[1].mprShownStamp.index === 11, null, { timeout: 15000 });
+    const s2c = await planeClientOf(page, 0, 12.7, 11.7);
+    await page.mouse.move(s2c.x, s2c.y);
+    await page.waitForTimeout(600);
+    const s2Drawn = await cursorDotClient(page, 1);
+    if (!s2Drawn) {
+      problems.push("the same answer drew nothing after the second reply landed, so the row shows nothing");
+    }
+    await page.evaluate(() => window.__releaseFacts());
   } finally {
     await browser.close();
   }
@@ -1179,12 +1363,46 @@ async function observeMixed(url, chromium, folder) {
     if (!edgeBack || Math.abs(edgeBack.x - 10.5) > 1e-6 || Math.abs(edgeBack.y - 20.5) > 1e-6) {
       problems.push(`the edge answer drew at ${JSON.stringify(edgeBack)}, the located page point is (10.5, 20.5)`);
     }
-    const edgeNote = await noteOf(page, 1);
+    const edgeNote = await cursorNoteOf(page, 1);
     if (edgeNote !== "The cursor is beyond this volume.") {
       problems.push(`the edge target's note reads ${JSON.stringify(edgeNote)}, not the plan's sentence`);
     }
     const edgeIndex = await page.evaluate(() => viewports[1].mprIndex);
     if (edgeIndex !== 1) problems.push(`the edge answer moved the plane to ${edgeIndex}, an edge answer keeps it at 1`);
+    // D2, review pass 2: the moved answer clears the sentence the edge
+    // answer wrote, so the drawn cursor is never beside a stale sentence.
+    // The stack source goes to slice 0, so the pointer names (11, 20, 0)
+    // by PS3.3 C.7.6.2.1-1's pixel-centre rule, the point lies inside the
+    // two-slice volume, and the axial plane held at 1 moves to 0 at
+    // distance 0: the answer is moved, the plane moves, the cursor draws
+    // at the located page point (11.5, 20.5) and the cell's cursor note is
+    // empty.
+    await page.evaluate(() => showIndex(viewports[3], 0));
+    await page.waitForFunction(() => viewports[3].viewIndex === 0 && viewports[3].paintedImage, null, { timeout: 10000 });
+    const inAt = await page.evaluate(() => imageToClient(viewports[3], { x: 11.5, y: 20.5 }));
+    await page.mouse.move(inAt.x, inAt.y);
+    await page.waitForFunction(() => viewports[1].mprIndex === 0, null, { timeout: 15000 });
+    // The draw the row reads is the moved answer's own: the poll waits for
+    // the dot whose read-back is the hand-computed located point, because a
+    // predecessor exchange's forwarded reply can redraw its own point while
+    // the moved answer's facts reply is still in flight.
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
+      const dot = layer && !layer.hidden ? layer.querySelector("circle") : null;
+      if (!dot) return false;
+      const box = document.querySelector('.cell[data-cell="1"]').getBoundingClientRect();
+      const point = volumePoint(viewports[1], { clientX: box.left + Number(dot.getAttribute("cx")), clientY: box.top + Number(dot.getAttribute("cy")) });
+      return Boolean(point && Math.abs(point.x - 11.5) <= 1e-6 && Math.abs(point.y - 20.5) <= 1e-6);
+    }, null, { timeout: 15000 });
+    const inDot = await cursorDotClient(page, 1);
+    const inBack = inDot ? await volumeReadBack(page, 1, inDot.x, inDot.y) : null;
+    if (!inBack || Math.abs(inBack.x - 11.5) > 1e-6 || Math.abs(inBack.y - 20.5) > 1e-6) {
+      problems.push(`the moved answer drew at ${JSON.stringify(inBack)}, the located page point is (11.5, 20.5)`);
+    }
+    const inNote = await cursorNoteOf(page, 1);
+    if (inNote !== "") {
+      problems.push(`the moved answer left the cursor note ${JSON.stringify(inNote)}, the edge sentence the last answer wrote is stale`);
+    }
     // AC17 and D4: the stack cell holds slice intersection, so its link
     // note names the MPR cells' refusal, an MPR mode drawing its plane in
     // the volume worker, F-209's mpr word. The MPR cells are cursor
@@ -1253,6 +1471,86 @@ async function observeMixed(url, chromium, folder) {
     if (left[3] && !left[3].hidden && left[3].children > 0) {
       problems.push("the MPR cell's cursor stayed drawn through its return to the stack");
     }
+    // D3, review pass 2: the cursor writes its sentences into its own note
+    // element in the cell, beside the link note, so a settled link pass
+    // cannot erase the cursor's sentence while the oblique cursor stays
+    // drawn. The coronal cell switches to oblique, the pointer over the
+    // stack cell draws on it and names the oblique sentence, and one wheel
+    // step on the stack cell, whose reference-line pass settles every
+    // viewport's notice, leaves the sentence and the draw alone.
+    await page.locator('.cell[data-cell="2"] .mpr-select').selectOption("oblique");
+    await page.waitForFunction(() => viewports[2].mprMode === "oblique" && viewports[2].mprFacts, null, { timeout: 30000 });
+    await page.waitForTimeout(300);
+    await page.evaluate(() => showIndex(viewports[3], 0));
+    await page.waitForFunction(() => viewports[3].viewIndex === 0 && viewports[3].paintedImage, null, { timeout: 10000 });
+    const settleAt = await page.evaluate(() => imageToClient(viewports[3], { x: 16.5, y: 16.5 }));
+    await page.mouse.move(settleAt.x, settleAt.y);
+    await page.waitForFunction(() => {
+      const layer = document.querySelector('.cell[data-cell="2"] .cursor-layer');
+      return Boolean(layer && !layer.hidden && layer.childElementCount > 0);
+    }, null, { timeout: 15000 });
+    const settleNote = await cursorNoteOf(page, 2);
+    if (settleNote !== "This oblique plane does not follow the cursor yet.") {
+      problems.push(`the oblique target's cursor note reads ${JSON.stringify(settleNote)}, not the plan's sentence`);
+    }
+    await page.mouse.wheel(0, 100);
+    await page.waitForFunction(() => viewports[3].viewIndex === 1, null, { timeout: 10000 });
+    await page.waitForTimeout(600);
+    const afterSettle = await cursorLayers(page);
+    if (!afterSettle[2] || afterSettle[2].hidden || afterSettle[2].children === 0) {
+      problems.push("the wheel step's link pass swept the oblique cell's drawn cursor");
+    }
+    const keptSentence = await cursorNoteOf(page, 2);
+    if (keptSentence !== "This oblique plane does not follow the cursor yet.") {
+      problems.push(`the wheel step's link pass left the oblique note ${JSON.stringify(keptSentence)}, not the plan's sentence`);
+    }
+    const settledLink = await noteOf(page, 2);
+    if (settledLink !== "") {
+      problems.push(`the oblique cell's link note reads ${JSON.stringify(settledLink)}, the cursor's sentence is not the link note's`);
+    }
+    // S1, review pass 2: the MPR source's follow-up post dies with its
+    // ticket too, and cursorReply's ticket check is the only guard there.
+    // The axial source's post is held, the toggle goes off and on so the
+    // cursor is on while the ticket has moved, and the released reply must
+    // drop whole: the stack target stays on the reader's slice and draws
+    // nothing. The mutation reduces the check to the toggle alone, and the
+    // dead reply scrolls the stack target and draws. The axial plane
+    // returns to index 2 first, so the probe at plane page (6.7, 9.7)
+    // names the patient point (6, 9, 2), pixel (6, 9) of the axial plane
+    // at index 2 by the plane equation, PS3.3 C.7.6.2.1.1, and the stack
+    // target's nearest slice is 2.
+    await page.evaluate(() => showIndex(viewports[0], 2));
+    await page.waitForFunction(() => viewports[0].mprShownStamp && viewports[0].mprShownStamp.index === 2, null, { timeout: 15000 });
+    await page.evaluate(() => showIndex(viewports[3], 3));
+    await page.waitForFunction(() => viewports[3].viewIndex === 3 && viewports[3].paintedImage, null, { timeout: 10000 });
+    let releasePost = null;
+    let heldPost = 0;
+    await page.route("**/cursor", async (route) => {
+      const response = await route.fetch();
+      if (heldPost++ === 0) await new Promise((resolve) => { releasePost = resolve; });
+      await route.fulfill({ response });
+    });
+    const postCount = seen.requests.length;
+    await page.mouse.move(refAt.x, refAt.y);
+    await waitFor(() => seen.requests.length > postCount, "the held post");
+    await page.locator("#toggle-cursor").click();
+    await page.locator("#toggle-cursor").click();
+    releasePost();
+    await page.waitForTimeout(800);
+    const postReply = await seen.responses[seen.responses.length - 1].json();
+    const postAnswer = Array.isArray(postReply.targets) ? postReply.targets[0] : null;
+    if (!postAnswer || postAnswer.shown !== 2) {
+      problems.push(`the held post's reply names ${JSON.stringify(postAnswer)}, not a move of the stack target to slice 2, so the row shows nothing`);
+    }
+    const postShown = await page.evaluate(() => viewports[3].viewIndex);
+    if (postShown !== 3) {
+      problems.push(`the dead post's reply moved the stack target to ${postShown}, the reader's slice is 3`);
+    }
+    const postLayers = await cursorLayers(page);
+    if (postLayers[3] && !postLayers[3].hidden && postLayers[3].children > 0) {
+      problems.push("the dead post's reply drew a cursor on the stack target");
+    }
+    await page.unroute("**/cursor");
   } finally {
     await browser.close();
   }

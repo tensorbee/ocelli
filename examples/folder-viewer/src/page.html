@@ -373,7 +373,8 @@
   .bl-stack .overlay {
     position: static;
   }
-  .link-note {
+  .link-note,
+  .cursor-note {
     max-width: 100%;
     white-space: pre-wrap;
   }
@@ -1054,6 +1055,7 @@
     <div class="overlay tr"></div>
     <div class="bl-stack">
       <p class="overlay link-note" hidden></p>
+      <p class="overlay cursor-note" hidden></p>
       <div class="overlay bl"></div>
     </div>
     <div class="overlay br"></div>
@@ -16042,6 +16044,7 @@ function ensureViewport(cell) {
         br: node.querySelector(".overlay.br")
       },
       linkNote: node.querySelector(".link-note"),
+      cursorNote: node.querySelector(".cursor-note"),
       scale: node.querySelector(".scale"),
       scaleLabel: node.querySelector(".scale-label"),
       scaleLine: node.querySelector(".scale-line"),
@@ -17107,6 +17110,13 @@ function sendCursor() {
   // S2: only the current flight clears busy, so a dropped exchange's tail
   // leaves busy, and the want, to the exchange that replaced it.
   const id = ++cursorFlight;
+  // D1, review pass 2: the queued context carries the flight that owns it,
+  // so the worker reply ends only its own flight's busy, as the stack
+  // path's tail does through this closure. The exchange queued it
+  // synchronously, so the context here is this flight's own.
+  if (volumeCursorQueued && volumeCursorQueued.context.from === "mpr") {
+    volumeCursorQueued.context.flight = id;
+  }
   flight.catch(() => {}).then((kept) => {
     if (id !== cursorFlight || kept === "worker") return;
     cursorFlightDone();
@@ -17284,6 +17294,10 @@ function cursorWorkerReply(queued, reply) {
   // follow-up post, so one /cursor request is in flight with the latest
   // pointer pending, as a stack source's is. The flight ends when the
   // post's reply lands, and a refused or dead answer ends it at once.
+  // D1, review pass 2: the reply carries its flight, and a dead flight's
+  // reply changes nothing, busy included, because the exchange that
+  // replaced it owns busy now.
+  if (context.flight !== cursorFlight) return;
   let posted = null;
   if (cursorState.on && context.ticket === cursorState.ticket) {
     applyCursorMpr(reply, context.mprTargets, context.ticket);
@@ -17297,8 +17311,18 @@ function cursorWorkerReply(queued, reply) {
       for (const target of context.stackTargets) clearCursor(target.vp);
     }
   }
-  if (posted) posted.catch(() => {}).then(() => cursorFlightDone());
-  else cursorFlightDone();
+  if (posted) {
+    // D1, review pass 2: the post's reply is the flight's own tail, and a
+    // dead flight's tail ends nothing, the same rule the worker reply's
+    // early return above applies.
+    const flight = context.flight;
+    posted.catch(() => {}).then(() => {
+      if (flight !== cursorFlight) return;
+      cursorFlightDone();
+    });
+  } else {
+    cursorFlightDone();
+  }
 }
 
 async function cursorPointPost(point, frame, stackTargets, ticket) {
@@ -17388,6 +17412,10 @@ function applyCursorMpr(reply, mprTargets, ticket) {
     if (record.status === "moved" && Number.isFinite(record.movedIndex)) {
       // The entry is recorded before the move, the stack half's own
       // ordering, and a refused move's clearCursor drops it.
+      // D2, review pass 2: the moved answer clears the target's own
+      // sentence, so an edge note an earlier answer wrote dies with the
+      // move it named and the drawn cursor never stands beside it.
+      showCursorNote(vp, "");
       cursorPending.set(vp.cell, {
         kind: "mpr", ticket, residency: vp.mprResidency, mode: record.mode,
         movedIndex: record.movedIndex, pageX: record.pageX, pageY: record.pageY,
@@ -17417,20 +17445,25 @@ function applyCursorMpr(reply, mprTargets, ticket) {
   }
 }
 
-// The cursor's own note rule, D4: the cursor writes only its two refusal
-// sentences and clears only a sentence it wrote, so an F-209 refusal or a
-// slice-intersection note beside it survives a cursor answer, and a
-// cursor answer with no words never touches the note at all.
+// The cursor's own note element, D3, review pass 2: the cursor writes its
+// two refusal sentences into its own note in the cell, beside the link
+// note, and never into the link note. A settled link pass cannot erase the
+// cursor's sentence and the cursor cannot erase a link note, so no guard
+// reads the link note here any more.
 function showCursorNote(vp, words) {
-  const note = vp && vp.dom && vp.dom.linkNote;
+  const note = vp && vp.dom && vp.dom.cursorNote;
   if (!note) return;
-  const held = !note.hidden
-    && (note.textContent === CURSOR_OBLIQUE_WORDS || note.textContent === CURSOR_EDGE_WORDS);
   if (words) {
-    if (held || note.hidden) showLinkNote(vp, words);
+    if (note.hidden || note.textContent !== words) {
+      note.hidden = false;
+      note.textContent = words;
+    }
     return;
   }
-  if (held) showLinkNote(vp, "");
+  if (!note.hidden || note.textContent !== "") {
+    note.hidden = true;
+    note.textContent = "";
+  }
 }
 
 // The commit rule's stamp comparison, the echoed mode and index against
@@ -17585,10 +17618,12 @@ function clearCursor(vp) {
     if (!dom.cursor.hidden) dom.cursor.hidden = true;
   }
   if (vp) cursorPending.delete(vp.cell);
-  const note = dom && dom.linkNote;
-  if (note && !note.hidden
-      && (note.textContent === CURSOR_OBLIQUE_WORDS || note.textContent === CURSOR_EDGE_WORDS)) {
-    showLinkNote(vp, "");
+  // D3, review pass 2: the cursor's own note goes with the layer, and the
+  // link note is never the cursor's to touch, so no guard reads it here.
+  const note = dom && dom.cursorNote;
+  if (note && (!note.hidden || note.textContent !== "")) {
+    note.hidden = true;
+    note.textContent = "";
   }
 }
 
