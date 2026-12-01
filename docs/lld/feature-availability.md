@@ -1,7 +1,7 @@
 # Feature availability
 
-**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-284
-**Last updated:** 2026-11-29
+**F-IDs that contributed:** F-037, F-041, F-X001, F-X003, F-056, F-X004, F-X005, F-063, F-064, F-065, F-066, F-067, F-240, F-245, F-247, F-250, F-263, F-265, F-288, F-202, F-203, F-252, F-284
+**Last updated:** 2026-12-01
 
 The contract every tier-gated feature declares, and the distinction between a
 working primary path, a declared fallback and an unavailable feature. This is
@@ -262,6 +262,23 @@ a remote frame owns refuses MPR by name, and moving that wording to
 available is owned by F-203 phase 2. The two bench subjects
 `viewer.mpr_first_plane` and `viewer.mpr_plane_step` are registered in
 `tools/bench/subjects.json`, and no timing is claimed.
+
+F-252's linked patient-point cursor declares full on all three tiers. The
+cursor's own geometry and drawing are attribute-only: they read no pixel,
+create no device and resolve no adapter, and they draw the full-span lines and
+the point on a DOM layer through `@ocelli/core`, so the answer is identical on
+tier A, tier B and tier C, the reasoning the attribute-only paragraph above
+states. A named MPR target's plane step is F-203's own route and inherits its
+tier row unchanged, refusals included: on tier B a plane over
+`max_texture_dimension_2d` refuses `OrthoError::Upload` by name and keeps the
+last plane, and the cursor is then not drawn on that cell by the commit rule,
+and on tier C the step runs through `present_cpu_plane`. The stack route
+answers in the native process. Into the volume worker go a pixel index, a
+patient point, a UID text and viewport numbers, and out come a patient point,
+a UID text, per-target page positions, refusal names and indexes, so no pixel
+crosses the boundary on any tier. A headless run resolves tier C, and the
+browser rows in `examples/folder-viewer/tests/browser/cursor.mjs` record the
+tier the run resolves and claim no other.
 
 ## What this contract does not build
 

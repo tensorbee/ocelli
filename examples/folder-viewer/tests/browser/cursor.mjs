@@ -710,11 +710,17 @@ async function observeLifecycle(url, chromium, folder) {
     let held4 = 0;
     await page.unroute("**/cursor");
     await page.route("**/cursor", async (route) => {
-      const response = await route.fetch();
-      if (held4++ === 0) {
-        await new Promise((resolve) => { release4 = resolve; });
+      try {
+        const response = await route.fetch();
+        if (held4++ === 0) {
+          await new Promise((resolve) => { release4 = resolve; });
+        }
+        await route.fulfill({ response });
+      } catch {
+        // The route's plumbing can lose the race with the block's own
+        // unroute, and the row reads the page's state, never the route's,
+        // so a lost hold or fulfil is not a row's answer.
       }
-      await route.fulfill({ response });
     });
     await page.locator("#toggle-cursor").click();
     await page.mouse.move(box.x + box.width * 0.7, box.y + box.height * 0.5);

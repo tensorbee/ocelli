@@ -19196,6 +19196,54 @@ GUARDS: tuple[Guard, ...] = (
               "builder over a stub page.",
     ),
     Guard(
+        id="bench.viewer-cursor-work",
+        file="tools/bench/src/viewer_cursor_work.mjs",
+        gate="bench",
+        spec="F-252 slice F, AC23's instrument only: one registered subject "
+             "whose runner follows the F-203 MPR runners' pattern, reusing "
+             "their workload maker, budget refusal, tier rule and figure "
+             "rule, and measuring the cursor exchange over the plan's two "
+             "configurations. No figure is recorded by this story",
+        refuses="A geometric slice without its stack index or without one "
+                "256 by 256 16-bit pixel block, a page that does not expose "
+                "the cursor route's functions, a workload folder whose "
+                "series the page's list cannot name by its image count, a "
+                "source or axial cell that maps no client point for an "
+                "exchange, a page whose recorded exchange samples do not "
+                "match the issued exchanges or carry an invalid sample, an "
+                "early end of an exchange whose cause and counts the pure "
+                "failure builder names, and a run whose two configurations "
+                "do not each take exactly the expected sample count.",
+        claims=(
+            "a geometric slice needs its stack index",
+            "a geometric slice needs one 256 by 256 16-bit pixel block",
+            "the page did not expose the cursor route's functions",
+            r"the workload has no series of \$ images in the page's list",
+            "the source cell mapped no client point for the exchange",
+            r"the stack pair's page recorded \$ exchange samples, took \$",
+            r"the stack pair's page recorded an invalid exchange sample: \$",
+            "the axial cell mapped no client point for the exchange",
+            r"the MPR preset's page recorded \$ exchange samples, took \$",
+            r"the MPR preset's page recorded an invalid exchange sample: \$",
+            r"the MPR preset took \$ samples, expected \$",
+            r"the stack pair took \$ samples, expected \$",
+        ),
+        covered_by=("tools/bench/tests/viewer_cursor_work_test.mjs",),
+        limit="The figure and the exchange waits need a browser, so the "
+              "unit test drives only the pure half: the workload's series "
+              "and its budget refusal and cleanup, the generator's "
+              "refusals, the exchange sample classifier and early-end "
+              "messages, the recorded detail builder over valid samples, "
+              "and the hook functions and the exchange wait against a "
+              "stand-in window. The runner's self test, which records no "
+              "figure, reaches only the accepting path, and the recorded "
+              "run's browser half is reached by nothing else but the "
+              "end-of-sprint batch, so the refused and dropped branches of "
+              "a live wait are proven by the pure rows and by the "
+              "exchange-wait rows, which pin the ending cause's hand-off to "
+              "the failure builder over a stub page.",
+    ),
+    Guard(
         id="bench.auto-window-peak",
         file="tools/bench/src/runners/viewer_auto_window_peak.mjs",
         gate="bench",

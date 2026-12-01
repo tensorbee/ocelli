@@ -643,6 +643,28 @@ const config = tseslint.config(
     },
   },
   {
+    // F-252's cursor workload driver. The file runs under node and takes
+    // the node globals from the bench block above, and its Buffer is
+    // imported from node:buffer like every other bench file's. The
+    // callbacks it hands to Playwright run in Chromium against the folder
+    // viewer, so the browser globals they use, other than the bench block's
+    // timers, are named here: the window and the clock the hooks record
+    // with, the page's series list and viewport records, and the page's own
+    // mapping functions the exchange positions go through.
+    files: ["tools/bench/src/viewer_cursor_work.mjs"],
+    languageOptions: {
+      globals: {
+        window: "readonly",
+        performance: "readonly",
+        seriesList: "readonly",
+        viewports: "readonly",
+        imageToClient: "readonly",
+        volumePlaneBox: "readonly",
+        volumePlaneClient: "readonly",
+      },
+    },
+  },
+  {
     // F-208's browser checks of the folder viewer, the displayed aspect and
     // the pointer readout. They run under node and hand Playwright callbacks
     // that read the page's DOM and call the page's own top-level functions

@@ -122,13 +122,19 @@ function ui(text) {
  * - Frame of Reference UID (0020,0052), PS3.3 C.7.4.1.1.1, one per series.
  * - Pixel Spacing (0028,0030), PS3.3 C.7.6.2.1.1, row then column, 0.5 mm.
  */
-export function geometricCtPart10({ index, pixels, sopUid }) {
+export function geometricCtPart10({ index, pixels, sopUid, seriesUid = MPR_SERIES_UID,
+  position = null, orientation = null }) {
   if (!Number.isInteger(index) || index < 0) {
     throw new Error("a geometric slice needs its stack index");
   }
   if (!Buffer.isBuffer(pixels) || pixels.length !== MPR_EDGE * MPR_EDGE * 2) {
     throw new Error("a geometric slice needs one 256 by 256 16-bit pixel block");
   }
+  // The axial defaults are the F-203 workload's own. A second series in the
+  // same Frame of Reference, PS3.3 C.7.4.1.1.1, overrides the Series
+  // Instance UID, the position and the orientation, nothing else.
+  const slicePosition = position ?? `0\\0\\${index}`;
+  const sliceOrientation = orientation ?? "1\\0\\0\\0\\1\\0";
   const metaBody = Buffer.concat([
     longEl(0x0002, 0x0001, "OB", Buffer.from([0, 1])),
     shortEl(0x0002, 0x0002, "UI", ui(MPR_SOP_CLASS)),
@@ -136,19 +142,17 @@ export function geometricCtPart10({ index, pixels, sopUid }) {
     shortEl(0x0002, 0x0010, "UI", ui("1.2.840.10008.1.2.1")),
     shortEl(0x0002, 0x0012, "UI", ui("2.25.216")),
   ]);
-  const position = `0\\0\\${index}`;
-  const orientation = "1\\0\\0\\0\\1\\0";
   const spacing = "0.5\\0.5";
   const dataset = Buffer.concat([
     shortEl(0x0008, 0x0016, "UI", ui(MPR_SOP_CLASS)),
     shortEl(0x0008, 0x0018, "UI", ui(sopUid)),
     shortEl(0x0008, 0x0060, "CS", textPad(MPR_MODALITY)),
     shortEl(0x0010, 0x0010, "PN", textPad("SYNTHETIC")),
-    shortEl(0x0020, 0x000e, "UI", ui(MPR_SERIES_UID)),
+    shortEl(0x0020, 0x000e, "UI", ui(seriesUid)),
     shortEl(0x0020, 0x0011, "IS", textPad("1")),
     shortEl(0x0020, 0x0013, "IS", textPad(String(index + 1))),
-    shortEl(0x0020, 0x0032, "DS", textPad(position)),
-    shortEl(0x0020, 0x0037, "DS", textPad(orientation)),
+    shortEl(0x0020, 0x0032, "DS", textPad(slicePosition)),
+    shortEl(0x0020, 0x0037, "DS", textPad(sliceOrientation)),
     shortEl(0x0020, 0x0052, "UI", ui(MPR_FRAME_UID)),
     shortEl(0x0028, 0x0002, "US", u16(1)),
     shortEl(0x0028, 0x0004, "CS", textPad("MONOCHROME2")),
@@ -635,8 +639,10 @@ export function planeStepDetailOf({ reported, pages, stepsPerPage, run, pageResu
   };
 }
 
-/** The volume module build the served page fetches must be on disk. */
-async function ensureVolumeGlueBuilt() {
+/** The volume module build the served page fetches must be on disk. The
+ * cursor subject's MPR configuration rides the same worker, so it imports
+ * this check rather than copying it. */
+export async function ensureVolumeGlueBuilt() {
   try {
     await readFile(repoPath("crates", "ocelli-wasm", "pkg-volume", "ocelli_wasm.js"));
   } catch {
