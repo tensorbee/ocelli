@@ -747,7 +747,7 @@ export async function holdRequests(page, tuple, delayMs = null) {
   try { await page.route(pattern, handler); }
   catch (error) { page.off("requestfinished", finished); page.off("requestfailed", failed); cancelAdmission(); throw error; }
   // Registration time is not charged to the request: the admission deadline
-  // starts here, after the route is in place, with the same 8000 ms value.
+  // starts here, after the route is in place, with HOLD_BUDGET_MS, deadline's default.
   if (entries.length === 0) {
     admissionTimer = setTimeout(() => admissionReject(new Error(`exact held request admission timed out for ${JSON.stringify(tuple)}, saw ${JSON.stringify(saw)}`)), HOLD_BUDGET_MS);
   }
