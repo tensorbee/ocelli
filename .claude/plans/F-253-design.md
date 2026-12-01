@@ -445,10 +445,13 @@ In scope, the local route, over F-203's volume worker:
     `slab-probe`. Tier C reuses `tier-c-unavailable` 41, whose doc comment
     (`volume.rs:166-169`) stops saying it is unreachable. `SlabError::Upload`
     stays `graph-refused` 42 with its text.
-  - The two new exports, `volume_slab` and `volume_slab_facts`, join
-    `VOLUME_EXPORTS` (`scripts/pin_and_size_check.py:733`). No other export
-    is added: a blend change rides a repeated `slab` message and the probe
-    refusal rides `volume_probe` (`volume.rs:3825`).
+  - The three slab exports, `volume_slab`, `volume_slab_facts` and
+    `volume_refusal_max`, join `VOLUME_EXPORTS`
+    (`scripts/pin_and_size_check.py:733`). No other export is added: a blend
+    change rides a repeated `slab` message and the probe refusal rides
+    `volume_probe` (`volume.rs:3825`). `volume_refusal_max` reads the
+    requested frame's maximum of the last slab refusal, one number or none,
+    the D1 scope amendment after slice 3b review pass 7.
   - A worker counter `slab_sample_calls`, incremented by each
     `slab_samples` call and read by the host tests of AC11, AC12 and AC16,
     owned by slice 3a.
@@ -688,8 +691,8 @@ Parse and admission as a pure function, the `held + request` byte rule with
 `CellSlab` state, the `slabFacts` record, the `facts` record's trailing
 maximum with every consumer of that record (the Rust encoder and its pin,
 the worker's `parseFactsRecord` and length check, the header contract and
-the vitest fixture), the `slab_sample_calls` counter, and the two exports
-with `VOLUME_EXPORTS`. Host tests for AC11 to AC14, AC16's worker half, AC21's
+the vitest fixture), the `slab_sample_calls` counter, and the three slab
+exports with `VOLUME_EXPORTS`. Host tests for AC11 to AC14, AC16's worker half, AC21's
 refusal and AC23. The GPU draw is a seam the wasm32 glue fills in slice 4.
 
 Checks:
@@ -884,8 +887,10 @@ check.
 
 ## Boundary and tier
 
-- wasm-bindgen: `ocelli-wasm` only, the two new exports in `volume.rs`,
-  `volume_slab` and `volume_slab_facts`.
+- wasm-bindgen: `ocelli-wasm` only, the three slab exports in `volume.rs`,
+  `volume_slab`, `volume_slab_facts` and `volume_refusal_max`, the third
+  reading the last slab refusal's requested-frame maximum, one number or
+  none, the D1 scope amendment after slice 3b review pass 7.
 - Pixels across the boundary: no. Control values go down, the slab facts
   record and ring events come up. The sample grid lives in the worker's
   linear memory and goes to the device.

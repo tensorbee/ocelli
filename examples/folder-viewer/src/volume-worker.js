@@ -106,7 +106,8 @@
  * refused maximum is never written into the cell, D1 and S1's lead
  * ruling after slice 3b review pass 6: the cell's reads compute from the
  * current state, and a refusal whose frame did not resolve leaves the
- * maximum out, the reply keeping the drawn record's read.
+ * maximum out, the field absent, N1's lead ruling after slice 3b review
+ * pass 7, the drawn record riding beside it under `drawn`.
  *
  * Volume worker to page, always plain data, never an ArrayBuffer and never
  * a transfer list:
@@ -1044,9 +1045,9 @@ function runSlab(request) {
     // ruling D2 and D1 and S1's lead ruling after slice 3b review pass 6:
     // read from the refusal record the worker keeps, never from the cell,
     // whose reads compute from the current state. A refusal whose frame
-    // did not resolve carries none, and the reply keeps the drawn
-    // record's read. A held slab's own record rides beside it under
-    // `drawn`, ruling S5, AC21's shape.
+    // did not resolve carries none, and the field is absent, N1's lead
+    // ruling after slice 3b review pass 7. A held slab's own record rides
+    // beside it under `drawn`, ruling S5, AC21's shape.
     const context = {
       residencyId: residency,
       viewport: request.viewport,
@@ -1054,15 +1055,11 @@ function runSlab(request) {
     };
     try {
       const refusedMax = requireExport("volume_refusal_max")();
+      // N1's lead ruling after slice 3b review pass 7: when the refusal
+      // carries no maximum, the field is absent, never the held frame's
+      // value, which the drawn record under `drawn` already carries.
       if (refusedMax !== undefined && refusedMax !== null) {
         context.maxThicknessMm = refusedMax;
-      } else {
-        const facts = requireExport("volume_facts")(request.viewport);
-        if (facts.byteLength === 64) {
-          context.maxThicknessMm = new DataView(
-            facts.buffer, facts.byteOffset, facts.byteLength,
-          ).getFloat64(56, true);
-        }
       }
     } catch {
       // A maximum the worker cannot read leaves it out, the refusal's

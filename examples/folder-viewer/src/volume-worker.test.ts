@@ -879,14 +879,13 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     });
   });
 
-  it("keeps the drawn record's read when the refusal carries no maximum", async () => {
-    // D1 and S1's lead ruling after slice 3b review pass 6: a refusal
-    // whose frame did not resolve carries no maximum, and the reply keeps
-    // the drawn record's read, which the worker computes from the current
-    // state.
+  it("leaves the maximum absent when the refusal carries none, N1", async () => {
+    // N1's lead ruling after slice 3b review pass 7: a refusal whose frame
+    // did not resolve carries no maximum, and the reply's top-level
+    // `maxThicknessMm` is absent, never the held frame's value, which the
+    // drawn record under `drawn` already carries.
     const fixture = makeGlue({
       volume_slab: () => 0,
-      volume_facts: () => factsRecord(2, 5.0),
       volume_slab_facts: () => new Uint8Array(0),
     });
     fixture.setRefusal(59);
@@ -900,8 +899,8 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(refused).toMatchObject({
       ok: false, code: 59, name: "slab-thickness",
       residencyId: RESIDENCY, viewport: 2, generation: 1,
-      maxThicknessMm: 5.0,
     });
+    expect("maxThicknessMm" in refused).toBe(false);
   });
 
   it("refuses a slab message's unknown own key the F-230 way", async () => {
