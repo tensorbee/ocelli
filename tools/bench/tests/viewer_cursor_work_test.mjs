@@ -13,6 +13,7 @@ import test from "node:test";
 import {
   cursorExchangeSamplesOf,
   cursorFailureOf,
+  cursorRunnerOutcome,
   cursorSyncDetailOf,
   cursorSyncRunOf,
   CURSOR_EXCHANGES_PER_PAGE,
@@ -27,7 +28,8 @@ import {
   tiersPerSampleOf,
 } from "../src/viewer_cursor_work.mjs";
 import { acceptRecord } from "../src/record.mjs";
-import { MEASURED } from "../src/state.mjs";
+import { loadRegistry } from "../src/registry.mjs";
+import { MEASURED, subjectState } from "../src/state.mjs";
 import { MPR_COUNT, MPR_SERIES_UID, MPR_VOLUME_BYTES } from "../src/viewer_mpr_work.mjs";
 import { VOLUME_RESIDENCY_BYTES } from "../src/viewer_mpr_work.mjs";
 
@@ -372,6 +374,28 @@ test("installCursorHooks records the draw when the cell's cursor layer holds the
   assert.equal(layer.nodes.length, 1, "the glyph the event names is in the layer");
 });
 
+test("installCursorHooks stamps the draw's ticket on the cursor layer and the draw records it", () => {
+  // S3, review pass 3: the pairing is by flight, so the draw must carry
+  // the ticket the page drew it under. The hook stamps the ticket the
+  // drawCursor call hands it onto the layer before the page's callback
+  // lands the glyph, and the layer's own replaceChildren records the draw
+  // with that stamp. The call carries ticket 13, so the drawn event names
+  // 13 and the layer holds the stamp.
+  const layer = { replaceChildren(...nodes) { this.nodes = nodes; } };
+  const vp = { cell: 2, dom: { cursor: layer } };
+  const page = stubWindow({
+    drawCursor: (target) => { target.dom.cursor.replaceChildren({}); },
+  });
+  driveHooks(page, () => {
+    page.drawCursor(vp, 10, 20, 13);
+  });
+  const drawn = page.__cursorEvents.find((event) => event.kind === "drawn");
+  assert.equal(drawn.ticket, 13,
+    "the draw records the ticket the call drew under");
+  assert.equal(layer.__cursorTicket, 13,
+    "the layer carries the call's ticket stamp");
+});
+
 test("installCursorHooks records no draw when the callback clears or returns before the layer holds a glyph", () => {
   // drawCursor returns early on a missing layer or a cleared toggle, and
   // its loadLibrary callback bails on a moved ticket, a remote or signal
@@ -402,12 +426,12 @@ test("cursorExchangeSamplesOf pairs each exchange with the draws of all its expe
   const events = [
     { at: 10, dir: "out", kind: "exchange" },
     { at: 12, dir: "in", kind: "stack", ticket: 1, targets: [] },
-    { at: 30, dir: "in", kind: "drawn", cell: 1 },
-    { at: 32, dir: "in", kind: "drawn", cell: 2 },
+    { at: 30, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
+    { at: 32, dir: "in", kind: "drawn", cell: 2, ticket: 1 },
     { at: 40, dir: "out", kind: "exchange" },
     { at: 41, dir: "in", kind: "mpr", ticket: 2, targets: [] },
-    { at: 44, dir: "in", kind: "drawn", cell: 1 },
-    { at: 45, dir: "in", kind: "drawn", cell: 2 },
+    { at: 44, dir: "in", kind: "drawn", cell: 1, ticket: 2 },
+    { at: 45, dir: "in", kind: "drawn", cell: 2, ticket: 2 },
   ];
   const result = cursorExchangeSamplesOf(events, [1, 2], 0);
   assert.equal(result.samples.length, 2);
@@ -425,7 +449,8 @@ test("cursorExchangeSamplesOf pairs each exchange with the draws of all its expe
 test("cursorExchangeSamplesOf closes a window on one expected cell alone", () => {
   const events = [
     { at: 10, dir: "out", kind: "exchange" },
-    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+    { at: 12, dir: "in", kind: "stack", ticket: 1, targets: [] },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
   ];
   const result = cursorExchangeSamplesOf(events, [1], 0);
   assert.equal(result.samples.length, 1);
@@ -439,7 +464,7 @@ test("a refused answer or a dropped answer invalidates the exchange's sample", (
     { at: 12, dir: "in", kind: "stack", ticket: 1, targets: [
       { cell: 1, loadTokenHeld: true, viewIndexHeld: true, answer: { cell: 1, shown: 3, refused: "threshold" } },
     ] },
-    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
   ];
   const refusedResult = cursorExchangeSamplesOf(refused, [1], 0);
   assert.equal(refusedResult.samples.length, 1);
@@ -453,7 +478,7 @@ test("a refused answer or a dropped answer invalidates the exchange's sample", (
       { cell: 1, stampHeld: true, residencyHeld: true,
         record: { cell: 1, status: "edge", threshold: true, pageX: 1, pageY: 2 } },
     ] },
-    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
   ];
   const mprResult = cursorExchangeSamplesOf(mprRefused, [1], 0);
   assert.equal(mprResult.samples[0].valid, false);
@@ -464,7 +489,7 @@ test("a refused answer or a dropped answer invalidates the exchange's sample", (
     { at: 12, dir: "in", kind: "stack", ticket: 1, targets: [
       { cell: 1, loadTokenHeld: false, viewIndexHeld: true, answer: { cell: 1, shown: 3, x: 1, y: 2 } },
     ] },
-    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
   ];
   const droppedResult = cursorExchangeSamplesOf(dropped, [1], 0);
   assert.equal(droppedResult.samples[0].valid, false);
@@ -522,7 +547,7 @@ test("a stack target whose view index moved since the request is dropped", () =>
       { cell: 1, loadTokenHeld: true, viewIndexHeld: false,
         answer: { cell: 1, shown: 5, x: 1, y: 2 } },
     ] },
-    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
   ];
   const result = cursorExchangeSamplesOf(events, [1], 0);
   assert.equal(result.samples[0].valid, false);
@@ -540,7 +565,7 @@ test("an mpr record the extent marks outside refuses the draw", () => {
       { cell: 1, stampHeld: true, residencyHeld: true,
         record: { cell: 1, status: "kept", outside: true, pageX: 1, pageY: 2 } },
     ] },
-    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
   ];
   const result = cursorExchangeSamplesOf(events, [1], 0);
   assert.equal(result.samples[0].valid, false);
@@ -558,7 +583,7 @@ test("an mpr moved record without a finite moved index is dropped", () => {
       { cell: 1, stampHeld: true, residencyHeld: true,
         record: { cell: 1, status: "moved", movedIndex: "10" } },
     ] },
-    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
   ];
   const result = cursorExchangeSamplesOf(events, [1], 0);
   assert.equal(result.samples[0].valid, false);
@@ -570,7 +595,8 @@ test("a worker refusal inside the window invalidates the sample and one outside 
   const inside = [
     { at: 10, dir: "out", kind: "exchange" },
     { at: 12, dir: "in", kind: "workerStatus", ok: false },
-    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+    { at: 14, dir: "in", kind: "stack", ticket: 1, targets: [] },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
   ];
   const insideResult = cursorExchangeSamplesOf(inside, [1], 0);
   assert.equal(insideResult.samples[0].valid, false);
@@ -579,7 +605,8 @@ test("a worker refusal inside the window invalidates the sample and one outside 
   const outside = [
     { at: 1, dir: "in", kind: "workerStatus", ok: false },
     { at: 10, dir: "out", kind: "exchange" },
-    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+    { at: 12, dir: "in", kind: "stack", ticket: 1, targets: [] },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
   ];
   const outsideResult = cursorExchangeSamplesOf(outside, [1], 0);
   assert.equal(outsideResult.samples[0].valid, true,
@@ -593,10 +620,12 @@ test("an exchange another exchange replaces never closes and is counted", () => 
   // the replacement ends it invalid.
   const events = [
     { at: 10, dir: "out", kind: "exchange" },
-    { at: 12, dir: "in", kind: "drawn", cell: 1 },
+    { at: 11, dir: "in", kind: "stack", ticket: 1, targets: [] },
+    { at: 12, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
     { at: 14, dir: "out", kind: "exchange" },
-    { at: 20, dir: "in", kind: "drawn", cell: 1 },
-    { at: 22, dir: "in", kind: "drawn", cell: 2 },
+    { at: 15, dir: "in", kind: "stack", ticket: 2, targets: [] },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: 2 },
+    { at: 22, dir: "in", kind: "drawn", cell: 2, ticket: 2 },
   ];
   const result = cursorExchangeSamplesOf(events, [1, 2], 0);
   assert.equal(result.samples.length, 2);
@@ -609,7 +638,8 @@ test("an exchange another exchange replaces never closes and is counted", () => 
 test("an exchange whose window never closed is counted and produces no sample", () => {
   const events = [
     { at: 10, dir: "out", kind: "exchange" },
-    { at: 12, dir: "in", kind: "drawn", cell: 1 },
+    { at: 11, dir: "in", kind: "stack", ticket: 1, targets: [] },
+    { at: 12, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
   ];
   const result = cursorExchangeSamplesOf(events, [1, 2], 0);
   assert.equal(result.samples.length, 0);
@@ -621,7 +651,8 @@ test("the baseline keeps events before it out of the audit", () => {
     { at: 1, dir: "out", kind: "exchange" },
     { at: 2, dir: "in", kind: "drawn", cell: 1 },
     { at: 10, dir: "out", kind: "exchange" },
-    { at: 12, dir: "in", kind: "drawn", cell: 1 },
+    { at: 11, dir: "in", kind: "stack", ticket: 1, targets: [] },
+    { at: 12, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
   ];
   const result = cursorExchangeSamplesOf(events, [1], 2);
   assert.equal(result.samples.length, 1);
@@ -653,7 +684,14 @@ test("a falsy flight's exchange is marked, never spliced, so the baseline keeps 
     // and before the live exchange or the falsy resolution.
     baseline = page.__cursorEvents.length;
     page.cursorExchange({ n: 2 });
-    page.drawCursor({ cell: 1, dom: { cursor: layer } });
+    // The reply the live exchange's window adopts its flight's ticket
+    // from, and the draw under that ticket, S3 review pass 3.
+    page.cursorReply(
+      { targets: [{ cell: 1, shown: 1, x: 5, y: 6 }] },
+      [{ vp: { cell: 1, loadToken: 1, viewIndex: 1 }, loadToken: 1, viewIndex: 1, shown: true }],
+      7,
+    );
+    page.drawCursor({ cell: 1, dom: { cursor: layer } }, 1, 2, 7);
     releaseDead();
   });
   await new Promise((resolve) => setImmediate(resolve));
@@ -678,7 +716,12 @@ test("a falsy flight's exchange is marked, never spliced, so the baseline keeps 
     pageTwo.cursorExchange({ n: 1 });
     releaseSecond();
     pageTwo.cursorExchange({ n: 2 });
-    pageTwo.drawCursor({ cell: 1, dom: { cursor: { replaceChildren() {} } } });
+    pageTwo.cursorReply(
+      { targets: [{ cell: 1, shown: 1, x: 5, y: 6 }] },
+      [{ vp: { cell: 1, loadToken: 1, viewIndex: 1 }, loadToken: 1, viewIndex: 1, shown: true }],
+      7,
+    );
+    pageTwo.drawCursor({ cell: 1, dom: { cursor: { replaceChildren() {} } } }, 1, 2, 7);
   });
   await new Promise((resolve) => setImmediate(resolve));
   const inside = cursorExchangeSamplesOf(pageTwo.__cursorEvents, [1], 0);
@@ -694,9 +737,7 @@ test("cursorExchangeSamplesOf pairs the draw with the open exchange's flight, no
   // it, and a draw the page drew under another flight's ticket cannot
   // close it. Hand-computed from the stamps: the exchange opens at 10, the
   // other flight's draw at 20 closes nothing, its own draw at 30 closes
-  // the window at 20 ms. A window with no reply yet and a draw with no
-  // ticket, the recorded shape before the flight's ticket rode the draw,
-  // pair as they did.
+  // the window at 20 ms.
   const events = [
     { at: 10, dir: "out", kind: "exchange" },
     { at: 12, dir: "in", kind: "stack", ticket: 1, targets: [] },
@@ -709,13 +750,36 @@ test("cursorExchangeSamplesOf pairs the draw with the open exchange's flight, no
   assert.equal(result.samples[0].end, 30);
   assert.equal(result.samples[0].ms, 20);
   assert.equal(result.samples[0].valid, true);
-  const legacy = [
+});
+
+test("cursorExchangeSamplesOf pairs by flight only and a draw with no ticket invalidates by name", () => {
+  // S3, review pass 3: a draw closes a window only when both tickets are
+  // known and equal. A draw recorded with no ticket has no flight to pair
+  // with, so it never pairs by position: the open window is invalid with
+  // that named cause. Hand-computed from the stamps: the exchange opens at
+  // 10, its reply adopts ticket 1 at 12, and the ticket-less draw at 20
+  // invalidates the window instead of closing it at 10 ms.
+  const ticketless = [
     { at: 10, dir: "out", kind: "exchange" },
-    { at: 20, dir: "in", kind: "drawn", cell: 1 },
+    { at: 12, dir: "in", kind: "stack", ticket: 1, targets: [] },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: undefined },
   ];
-  const legacyResult = cursorExchangeSamplesOf(legacy, [1], 0);
-  assert.equal(legacyResult.samples.length, 1);
-  assert.equal(legacyResult.samples[0].ms, 10);
+  const result = cursorExchangeSamplesOf(ticketless, [1], 0);
+  assert.equal(result.samples.length, 1);
+  assert.equal(result.samples[0].valid, false,
+    "a draw with no ticket is never paired by position");
+  assert.match(result.samples[0].reason, /no ticket/);
+  // A draw under a ticket the window has not adopted yet pairs with
+  // nothing either: without the reply there is no flight to match, and
+  // the window stays open rather than closing on the draw's position.
+  const beforeReply = [
+    { at: 10, dir: "out", kind: "exchange" },
+    { at: 20, dir: "in", kind: "drawn", cell: 1, ticket: 1 },
+  ];
+  const open = cursorExchangeSamplesOf(beforeReply, [1], 0);
+  assert.deepEqual(open.samples, []);
+  assert.equal(open.counts.unclosedExchanges, 1,
+    "the draw before the reply closes nothing, the window is unclosed");
 });
 
 test("observeStackTier reads the stack route's tier from 2d raster cells and refuses any other context", async () => {
@@ -848,7 +912,8 @@ test("takeCursorExchange returns the closed sample's span", async () => {
     mouse: {
       move: () => page.__cursorEvents.push(
         { at: 10, dir: "out", kind: "exchange" },
-        { at: 30, dir: "in", kind: "drawn", cell: 1 }),
+        { at: 12, dir: "in", kind: "stack", ticket: 1, targets: [] },
+        { at: 30, dir: "in", kind: "drawn", cell: 1, ticket: 1 }),
     },
     waitForFunction(fn, arg) {
       globalThis.window = page;
@@ -975,7 +1040,8 @@ test("takeCursorExchange waits for every expected cell's draw", async () => {
     mouse: {
       move: () => page.__cursorEvents.push(
         { at: 10, dir: "out", kind: "exchange" },
-        { at: 30, dir: "in", kind: "drawn", cell: 1 }),
+        { at: 12, dir: "in", kind: "stack", ticket: 1, targets: [] },
+        { at: 30, dir: "in", kind: "drawn", cell: 1, ticket: 1 }),
     },
     waitForFunction(fn, arg) {
       globalThis.window = page;
@@ -986,7 +1052,7 @@ test("takeCursorExchange waits for every expected cell's draw", async () => {
           if (page.__cursorEvents.some((event) => event.kind === "drawn" && event.cell === 2)) {
             throw new Error("the wait never succeeded against the stub's events");
           }
-          page.__cursorEvents.push({ at: 50, dir: "in", kind: "drawn", cell: 2 });
+          page.__cursorEvents.push({ at: 50, dir: "in", kind: "drawn", cell: 2, ticket: 1 });
         }
       })();
     },
@@ -1178,55 +1244,109 @@ test("cursorSyncDetailOf builds the recorded detail from its own configuration",
 });
 
 test("each cursor subject's record drives acceptRecord and the baseline check as a scalar", async () => {
-  // D1, review pass 2: each subject's value is one finite number and its
-  // instrument names its own configuration's tier, and the baseline the
-  // accept writes is one scripts/bench_check.py's check_baseline accepts.
-  // The medians are the hand-computed ones from the cursorSyncRunOf row
-  // above: the stack pair's 3.25 and the MPR preset's 49.
+  // S2, review pass 3: the row drives the record run.mjs actually builds,
+  // not a hand-built shape. Each subject's outcome comes from the same
+  // builder its runner returns through, cursorRunnerOutcome, and the row
+  // pins both runCursor functions returning through it, so a runner that
+  // assembles a keyed value beside the builder cannot hide. The record is
+  // assembled the way run.mjs's main assembles it: the resolved registry
+  // rows through subjectState, the record-level instrument of node,
+  // playwright and chromium, which carries no tier, and the runner's own
+  // detail beside the value. The tier is asserted in the detail, the only
+  // place a real record carries it. Both accepted entries go through
+  // check_baseline, and the keyed value a runner of pass 2's shape returns
+  // is refused by name. The medians are the hand-computed ones from the
+  // cursorSyncRunOf row above: the stack pair's 3.25 and the MPR preset's
+  // 49.
+  const resolved = Object.fromEntries(loadRegistry()
+    .filter((row) => row.subject.id === "viewer.cursor_stack_pair"
+      || row.subject.id === "viewer.cursor_mpr_preset")
+    .map((row) => [row.subject.id, row]));
+  const work = readFileSync(
+    new URL("../src/viewer_cursor_work.mjs", import.meta.url), "utf8");
+  assert.equal([...work.matchAll(/return cursorRunnerOutcome\(/g)].length, 2,
+    "each runCursor function returns through the builder the row drives");
   const hostClass = {
     platform: "test", release: "test", arch: "test",
     cpu_model: "test", cpu_count: 1, memory_bytes: 1,
   };
-  const recordOf = (id, value, tier) => ({
-    host_class: hostClass,
-    instrument: { chromium: "test", tier },
-    conditions: { load_average: [1, 1, 1], free_memory_bytes: 8, uptime_seconds: 10 },
-    subjects: [{
-      id,
-      state: MEASURED,
-      value,
-      unit: "ms",
-      detail: { profile: "release", configuration: id === "viewer.cursor_stack_pair"
-        ? "stack-pair" : "mpr-preset", tier },
-    }],
+  const workload = {
+    count: MPR_COUNT, rows: 256, columns: 256,
+    volumeBytes: MPR_VOLUME_BYTES, stackCount: CURSOR_STACK_COUNT,
+  };
+  // The runs are the hand-computed fixtures the cursorSyncRunOf row uses:
+  // the stack samples 2.5, 3.5, 3, 4 sort to 2.5, 3, 3.5, 4 and their
+  // median is (3 + 3.5) / 2 = 3.25 at the stack route's tier C, and the
+  // mpr samples 48, 50, 52, 46 sort to 46, 48, 50, 52 and their median is
+  // (48 + 50) / 2 = 49 at the volume worker's tier A.
+  const stackRun = cursorSyncRunOf({
+    label: "the stack pair",
+    samples: samplesOf([2.5, 3.5, 3, 4]),
+    tiers: ["C", "C"],
+    counts: zeroCounts(),
+    pages: 2,
+    exchangesPerPage: 2,
   });
-  const baselineOf = (id, value, tier) => acceptRecord(
-    { host_classes: {} },
-    recordOf(id, value, tier),
-    {
-      subjectId: id,
-      story: "F-252",
-      why: "the unit row's drive of the subject's own record shape",
-      tolerance: 0.2,
-      toleranceWhy: "the unit row's drive carries a tolerance so the baseline shape is the recorded one",
-      today: "2026-12-01",
-    },
-  );
-  const stackBaseline = baselineOf("viewer.cursor_stack_pair", 3.25, "C");
-  const stackEntry = stackBaseline.host_classes[
-    Object.keys(stackBaseline.host_classes)[0]].subjects["viewer.cursor_stack_pair"];
-  assert.equal(stackEntry.value, 3.25);
-  assert.equal(Number.isFinite(stackEntry.value), true, "the stack pair's value is one finite number");
-  assert.equal(stackEntry.instrument.tier, "C",
-    "the stack pair's record carries the stack route's own tier");
-  const mprBaseline = baselineOf("viewer.cursor_mpr_preset", 49, "A");
-  const mprEntry = mprBaseline.host_classes[
-    Object.keys(mprBaseline.host_classes)[0]].subjects["viewer.cursor_mpr_preset"];
-  assert.equal(mprEntry.value, 49);
-  assert.equal(mprEntry.instrument.tier, "A",
-    "the MPR preset's record carries the volume worker's own tier, not the stack route's");
+  const mprRun = cursorSyncRunOf({
+    label: "the MPR preset",
+    samples: samplesOf([48, 50, 52, 46]),
+    tiers: ["A", "A"],
+    counts: zeroCounts(),
+    pages: 2,
+    exchangesPerPage: 2,
+  });
+  const outcomeOf = (configuration, run) => cursorRunnerOutcome({
+    configuration, run, workload, reported: "release", chromium: "test",
+  });
+  const stackOutcome = outcomeOf("stack-pair", stackRun);
+  const mprOutcome = outcomeOf("mpr-preset", mprRun);
+  assert.equal(stackOutcome.value, 3.25);
+  assert.equal(mprOutcome.value, 49);
+  assert.equal(Number.isFinite(stackOutcome.value) &&
+    Number.isFinite(mprOutcome.value), true,
+    "each runner's value is one finite number, never a keyed object");
+  // The record, assembled the way run.mjs's main assembles it from the
+  // runners' outcomes and the harness's own record-level instrument.
+  const record = {
+    tool: "tools/bench/run.mjs",
+    host_class: hostClass,
+    conditions: { load_average: [1, 1, 1], free_memory_bytes: 8, uptime_seconds: 10 },
+    instrument: { node: "test", playwright: "test", chromium: "test" },
+    subjects: [
+      subjectState(resolved["viewer.cursor_stack_pair"],
+        { hasRunner: true, value: stackOutcome.value, detail: stackOutcome.detail }),
+      subjectState(resolved["viewer.cursor_mpr_preset"],
+        { hasRunner: true, value: mprOutcome.value, detail: mprOutcome.detail }),
+    ],
+  };
+  // No tier reaches a record's instrument, so the tier a real record
+  // carries rides the detail alone. That is a harness property F-203's
+  // subjects share, recorded in the sprint review notes rather than
+  // changed here.
+  assert.equal(record.instrument.tier, undefined);
+  for (const entry of record.subjects) {
+    assert.equal(entry.state, MEASURED);
+    assert.equal(entry.instrument, undefined,
+      "a record entry carries no instrument, the tier rides the detail");
+  }
+  const baseline = acceptRecord({ host_classes: {} }, record, {
+    story: "F-252",
+    why: "the record row's drive of the record run.mjs builds",
+    tolerance: 0.2,
+    toleranceWhy: "the record row's drive carries a tolerance so the baseline shape is the recorded one",
+    today: "2026-12-01",
+  });
+  const key = Object.keys(baseline.host_classes)[0];
+  const accepted = baseline.host_classes[key].subjects;
+  assert.equal(accepted["viewer.cursor_stack_pair"].value, 3.25);
+  assert.equal(accepted["viewer.cursor_mpr_preset"].value, 49);
+  assert.equal(accepted["viewer.cursor_stack_pair"].detail.tier, "C",
+    "the stack pair's detail carries the stack route's own tier");
+  assert.equal(accepted["viewer.cursor_mpr_preset"].detail.tier, "A",
+    "the MPR preset's detail carries the volume worker's own tier, not the stack route's");
   // scripts/bench_check.py's baseline check accepts both accepted entries
-  // and refuses the keyed object the first fix recorded.
+  // and refuses the keyed value a runner returning pass 2's shape
+  // produces, driven through the same accept.
   const root = new URL("../../..", import.meta.url).pathname;
   const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
   const { join } = await import("node:path");
@@ -1240,17 +1360,30 @@ test("each cursor subject's record drives acceptRecord and the baseline check as
     `registry = json.load(open(${JSON.stringify(`${root}tools/bench/subjects.json`)}))`,
     'rows = {subject["id"]: subject for subject in registry["subjects"]}',
     "statuses = module.backlog_statuses(open(module.BACKLOG).read())",
-    `for name in ${JSON.stringify(["stack", "keyed"])}:`,
+    `for name in ${JSON.stringify(["both", "keyed"])}:`,
     `    baseline = json.load(open(${JSON.stringify(dir)} + "/baseline-" + name + ".json"))`,
     "    print(name, json.dumps(module.check_baseline(baseline, rows, statuses)))",
   ].join("\n");
   try {
-    writeFileSync(join(dir, "baseline-stack.json"), JSON.stringify({
-      host_classes: stackBaseline.host_classes,
+    writeFileSync(join(dir, "baseline-both.json"), JSON.stringify({
+      host_classes: baseline.host_classes,
     }));
-    // The keyed shape the first fix recorded, through the same accept, so
-    // the refusal names the shape and not an unrelated field.
-    const keyed = baselineOf("viewer.cursor_mpr_preset", { "mpr-preset": 49, "stack-pair": 3.25 }, "C");
+    // The keyed shape a runner returning pass 2's value would record,
+    // through the same accept, so the refusal names the shape and not an
+    // unrelated field.
+    const keyedRecord = {
+      ...record,
+      subjects: record.subjects.map((entry) => entry.id === "viewer.cursor_mpr_preset"
+        ? { ...entry, value: { "mpr-preset": 49, "stack-pair": 3.25 } }
+        : entry),
+    };
+    const keyed = acceptRecord({ host_classes: {} }, keyedRecord, {
+      story: "F-252",
+      why: "the record row's drive of the keyed runner shape the refusal names",
+      tolerance: 0.2,
+      toleranceWhy: "the record row's drive carries a tolerance so the baseline shape is the recorded one",
+      today: "2026-12-01",
+    });
     writeFileSync(join(dir, "baseline-keyed.json"), JSON.stringify({
       host_classes: keyed.host_classes,
     }));
@@ -1258,12 +1391,12 @@ test("each cursor subject's record drives acceptRecord and the baseline check as
     const driven = spawnSync("python3", [join(dir, "drive.py")], { encoding: "utf8" });
     assert.equal(driven.status, 0, `the python drive ran: ${driven.stderr}`);
     const lines = driven.stdout.trim().split("\n");
-    assert.deepEqual(JSON.parse(lines[0].replace(/^stack /, "")), [],
+    assert.deepEqual(JSON.parse(lines[0].replace(/^both /, "")), [],
       "check_baseline accepts each scalar subject's accepted entry");
     const keyedProblems = JSON.parse(lines[1].replace(/^keyed /, ""));
     assert.equal(keyedProblems.length, 1);
     assert.match(keyedProblems[0], /has value \{/,
-      "the keyed value the first fix recorded is refused by name");
+      "the keyed value a runner of pass 2's shape returns is refused by name");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1296,7 +1429,6 @@ test("the tracked subject rows carry both cursor subjects beside the MPR step", 
     // One scalar figure per subject: no series dimension keys the value, the
     // tier is the only figure-varying dimension left beside host and profile.
     assert.deepEqual(row.dimensions, ["host", "profile", "tier"]);
-    assert.deepEqual(row.tiers, ["A", "B", "C"]);
     assert.equal(row.unit, "ms");
     // The definition states the span the plan names: immediately before the
     // animation-frame slot's send to the cursor layer holding the drawn
@@ -1331,6 +1463,31 @@ test("the tracked subject rows carry both cursor subjects beside the MPR step", 
     /each page's volume worker/);
   assert.match(rows["viewer.cursor_mpr_preset"].definition,
     /the runner-generated series the stack-pair subject shares/);
+  // S1, review pass 3: the stack pair declares tier C only, because its
+  // tier read returns C on every host: the stack route draws through the
+  // page's 2d raster whatever adapter the host resolves, so an A or B row
+  // could never be filled and D-07 makes "does not apply" the answer. The
+  // MPR preset's tier is each page's volume worker's, which varies by host,
+  // so it keeps all three rows.
+  assert.deepEqual(rows["viewer.cursor_stack_pair"].tiers, ["C"],
+    "the stack route is tier C on every host, so the A and B rows cannot be filled");
+  assert.deepEqual(rows["viewer.cursor_mpr_preset"].tiers, ["A", "B", "C"]);
+  assert.match(rows["viewer.cursor_stack_pair"].definition,
+    /tier C on every host/);
+  assert.equal(rows["viewer.cursor_stack_pair"].definition.includes(
+    "the A and B rows are filled only by a run on a host that resolves them"),
+  false, "the stack pair declares no A or B row to wait for");
+  assert.match(rows["viewer.cursor_stack_pair"].note,
+    /tier C on every host/);
+  // N2, review pass 3: the stack route spawns no volume worker, so a
+  // worker status can never refuse its exchange and the definition does
+  // not name one. The MPR preset's route is the pages' volume workers, so
+  // its definition keeps the worker-status refusal.
+  assert.equal(rows["viewer.cursor_stack_pair"].definition.includes(
+    "a worker status refuses the exchange"), false,
+    "the stack route spawns no volume worker, so its definition names no worker-status refusal");
+  assert.match(rows["viewer.cursor_mpr_preset"].definition,
+    /a worker status refuses the exchange/);
   // AC23 names both subjects.
   assert.match(rows["viewer.cursor_stack_pair"].note, /one figure, the median of the stack pair's own samples/);
   assert.match(rows["viewer.cursor_mpr_preset"].note, /one figure, the median of the MPR preset's own samples/);

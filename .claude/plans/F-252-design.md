@@ -236,8 +236,8 @@ by a lead ruling at the end of this plan:
 10. The request body (OQ3 of 2026-11-29). `/cursor` keeps its stateless
    body, re-sending each stack target's plane list per exchange as `/link`
    does per change, throttled by the one-in-flight rule, and
-   `viewer.cursor_sync` measures it in the end-of-sprint batch with no
-   threshold.
+   `viewer.cursor_stack_pair` and `viewer.cursor_mpr_preset` measure it in
+   the end-of-sprint batch with no threshold.
 
 Differences from cornerstone3D 5.8.2's `ReferenceCursors`, each with its
 evidence, as ruling 3 of 2026-11-23 requires:
@@ -1106,8 +1106,9 @@ and AC19, and the full `viewer-browser` arm once before review.
 
 **Slice F, documents and the bench subject.** Depends on E2. `more.html:160`,
 the `use.html:854` paragraph, the README toolbar list (`README.md:429-476`),
-and `viewer.cursor_sync` in `tools/bench/subjects.json` with a runner in the
-pattern of `tools/bench/src/viewer_mpr_work.mjs`. Checks: gate arms
+and `viewer.cursor_stack_pair` and `viewer.cursor_mpr_preset` in
+`tools/bench/subjects.json` with runners in the pattern of
+`tools/bench/src/viewer_mpr_work.mjs`. Checks: gate arms
 `prose` (README), `bench`, `lint` (the runner), `types` and `packages`, and
 the runner's own self-test.
 
@@ -1216,9 +1217,10 @@ prediction.
 Performance. Position sync makes a pointer frame a possible scroll of every
 stack target, a decode and a paint, and a possible plane step of every named
 MPR target, a reslice and an upload (`volume_plane`, `volume.rs:3771-3786`).
-That is hot-path work. One new subject, `viewer.cursor_sync`, is registered in
+That is hot-path work. Two new subjects, `viewer.cursor_stack_pair` and
+`viewer.cursor_mpr_preset`, are registered in
 `tools/bench/subjects.json` beside `viewer.mpr_plane_step`
-(`subjects.json:272`): it starts when the cursor's animation-frame slot sends
+(`subjects.json:272`): each starts when the cursor's animation-frame slot sends
 an exchange and ends when the last target's answer is applied, its move
 landed and its layer drawn, timed with `performance.now()` in the page
 against the release modules, over the runner's own series in two
@@ -1408,7 +1410,7 @@ The review (.claude/reviews/F-252-design-pass-S49-current.md) found the plan wri
 
 - **OQ1.** The default stands. A remote cell is neither a cursor source nor a target, and it says so by name.
 - **OQ2.** The cursor keeps F-088's full-span lines rather than cornerstone's four-arm cross. It is a style difference and not a capability loss, and the More page states it against cornerstone3D 5.8.2.
-- **OQ3.** `/cursor` keeps its stateless body, and `viewer.cursor_sync` measures it in the end-of-sprint batch with no threshold.
+- **OQ3.** `/cursor` keeps its stateless body, and `viewer.cursor_stack_pair` and `viewer.cursor_mpr_preset` measure it in the end-of-sprint batch with no threshold.
 - **Start.** F-203 is integrated on sprint/s49 and only its measurement rows remain, so it is code-complete, and under the operator's code-complete gating F-252's slices may start, in the plan's dependency order.
 
 ## Lead approval, 2026-11-29

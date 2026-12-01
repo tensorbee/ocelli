@@ -333,8 +333,11 @@ function mprTargetVerdict(entry) {
  * resolved falsy after it was recorded, opens no window, so the append-only
  * log's positions stay true and the pairing is the flights' own: the open
  * window adopts its flight's ticket from the reply that answers it, and a
- * draw closes only a window whose ticket is its own, with an unknown ticket
- * on either side pairing as it did.
+ * draw closes only a window whose ticket is its own. S3, review pass 3:
+ * the pairing is by flight only, so a draw recorded with no ticket is
+ * never paired by position: it ends the open window as a sample invalid
+ * with that named cause, and a draw whose ticket the window has not
+ * adopted yet closes nothing.
  */
 export function cursorExchangeSamplesOf(events, expectedCells, baseline) {
   const fresh = events.slice(baseline);
@@ -376,11 +379,22 @@ export function cursorExchangeSamplesOf(events, expectedCells, baseline) {
       continue;
     }
     if (event.kind === "drawn") {
-      if (open !== null && wanted.has(event.cell)
-        && (open.ticket === null || event.ticket == null
-          || event.ticket === open.ticket)) {
-        open.draws.add(event.cell);
-        if (open.draws.size === wanted.size) close(event.at);
+      if (open !== null && wanted.has(event.cell)) {
+        // S3, review pass 3: the pairing is by flight only. A draw with no
+        // ticket has no flight to pair with, so it never pairs by
+        // position: it ends the open window as a sample invalid with that
+        // named cause. A draw under a ticket the window has not adopted
+        // yet closes nothing, and a draw the page drew under another
+        // flight's ticket closes nothing, as before.
+        if (event.ticket == null) {
+          if (open.tainted === null) {
+            open.tainted = "a draw landed with no ticket, so no flight pairs it";
+          }
+          close(event.at);
+        } else if (open.ticket !== null && event.ticket === open.ticket) {
+          open.draws.add(event.cell);
+          if (open.draws.size === wanted.size) close(event.at);
+        }
       }
       continue;
     }
@@ -788,6 +802,30 @@ async function runMprPreset(browser, server, workload) {
   return { samples, counts, tiers };
 }
 
+/**
+ * One cursor subject's recorded outcome, the shape run.mjs's runSubjects
+ * consumes: one scalar value, the recorded detail and the runner's own
+ * instrument. Both runCursor functions return through this builder, and the
+ * record row in viewer_cursor_work_test.mjs drives it, so the row pins the
+ * record the harness records and not a hand-built shape: the value is the
+ * run's one scalar figure, the tier rides the detail, and the runner's
+ * instrument carries only the chromium version beside the tier read.
+ */
+export function cursorRunnerOutcome({ configuration, run, workload, reported, chromium }) {
+  return {
+    value: run.figure,
+    detail: cursorSyncDetailOf({
+      reported,
+      pages: CURSOR_PAGES,
+      exchangesPerPage: CURSOR_EXCHANGES_PER_PAGE,
+      configuration,
+      run,
+      workload,
+    }),
+    instrument: { chromium, tier: run.tier },
+  };
+}
+
 /** The stack pair subject's recorded run: the configuration's samples,
  * its own figure and its own tier, one scalar value. */
 async function runCursorStackPair(options) {
@@ -801,18 +839,9 @@ async function runCursorStackPair(options) {
       pages: CURSOR_PAGES,
       exchangesPerPage: CURSOR_EXCHANGES_PER_PAGE,
     });
-    return {
-      value: run.figure,
-      detail: cursorSyncDetailOf({
-        reported,
-        pages: CURSOR_PAGES,
-        exchangesPerPage: CURSOR_EXCHANGES_PER_PAGE,
-        configuration: "stack-pair",
-        run,
-        workload,
-      }),
-      instrument: { chromium, tier: run.tier },
-    };
+    return cursorRunnerOutcome({
+      configuration: "stack-pair", run, workload, reported, chromium,
+    });
   });
 }
 
@@ -829,18 +858,9 @@ async function runCursorMprPreset(options) {
       pages: CURSOR_PAGES,
       exchangesPerPage: CURSOR_EXCHANGES_PER_PAGE,
     });
-    return {
-      value: run.figure,
-      detail: cursorSyncDetailOf({
-        reported,
-        pages: CURSOR_PAGES,
-        exchangesPerPage: CURSOR_EXCHANGES_PER_PAGE,
-        configuration: "mpr-preset",
-        run,
-        workload,
-      }),
-      instrument: { chromium, tier: run.tier },
-    };
+    return cursorRunnerOutcome({
+      configuration: "mpr-preset", run, workload, reported, chromium,
+    });
   });
 }
 
