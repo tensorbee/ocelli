@@ -1213,7 +1213,18 @@ async function observeMprPreset(url, chromium, folder) {
     await page.waitForFunction(() => window.__planeLog.some((m) => m.viewport === 1 && m.index === 10), null, { timeout: 15000 });
     await page.evaluate(() => showIndex(viewports[1], 11));
     await page.waitForFunction(() => window.__planeLog.some((m) => m.viewport === 1 && m.index === 11), null, { timeout: 15000 });
-    await page.evaluate(() => window.__releaseFactsFor(1));
+    // D2, review pass 2: the release is only honest when the reply it
+    // releases is already held. Under load the worker's reply can land
+    // after the release, the release then returns false, the reply stays
+    // held for good, the deferred draw never fires and the drawn-dot wait
+    // times out, which was this row's flake. Each release waits for its
+    // held reply first and the row fails by name when the release finds
+    // nothing to release.
+    await page.waitForFunction(() => window.__factsHeld.some((item) => item.body && item.body.viewport === 1), null, { timeout: 15000 });
+    const firstReleased = await page.evaluate(() => window.__releaseFactsFor(1));
+    if (!firstReleased) {
+      throw new Error("the first facts release for viewport 1 found no held reply to release");
+    }
     await page.waitForFunction(() => {
       const layer = document.querySelector('.cell[data-cell="1"] .cursor-layer');
       const dot = layer && !layer.hidden ? layer.querySelector("circle") : null;
@@ -1233,7 +1244,11 @@ async function observeMprPreset(url, chromium, folder) {
     if (s2Layers[1] && !s2Layers[1].hidden && s2Layers[1].children > 0) {
       problems.push("the answer echoing the second index drew while the stamp still named the first reply's index");
     }
-    await page.evaluate(() => window.__releaseFactsFor(1));
+    await page.waitForFunction(() => window.__factsHeld.some((item) => item.body && item.body.viewport === 1), null, { timeout: 15000 });
+    const secondReleased = await page.evaluate(() => window.__releaseFactsFor(1));
+    if (!secondReleased) {
+      throw new Error("the second facts release for viewport 1 found no held reply to release");
+    }
     await page.waitForFunction(() => viewports[1].mprShownStamp && viewports[1].mprShownStamp.index === 11, null, { timeout: 15000 });
     const s2c = await planeClientOf(page, 0, 12.7, 11.7);
     await page.mouse.move(s2c.x, s2c.y);

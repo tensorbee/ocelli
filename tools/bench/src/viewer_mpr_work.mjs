@@ -278,9 +278,15 @@ export function installMprHooks() {
     return replyOriginal.call(this, message, source);
   };
   const planeOriginal = window.volumePlaneReply;
-  window.volumePlaneReply = function hookedVolumePlaneReply(vp, generation, reply) {
+  // D3, review pass 2: the hook forwards every argument the page's handler
+  // takes, `volumePlaneReply(vp, generation, mode, index, reply)`, so a
+  // later signature change cannot drop one, and reads the reply from the
+  // position the page's own handler reads it, the fifth.
+  window.volumePlaneReply = function hookedVolumePlaneReply(...args) {
+    const vp = args[0];
+    const reply = args[4];
     const before = vp && vp.mprFacts ? vp.mprFacts : null;
-    planeOriginal.call(this, vp, generation, reply);
+    planeOriginal.apply(this, args);
     record({
       dir: "in",
       kind: "consumed",

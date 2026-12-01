@@ -1,16 +1,16 @@
 import { isEntryPoint } from "../paths.mjs";
-import { measureCursorSync } from "../viewer_cursor_work.mjs";
+import { measureCursorStackPair } from "../viewer_cursor_work.mjs";
 
-export const id = "viewer.cursor_sync";
+export const id = "viewer.cursor_stack_pair";
 
 export async function run(options = {}) {
-  return measureCursorSync(options);
+  return measureCursorStackPair(options);
 }
 
-// The self test proves one page per configuration completes its exchanges
-// and classifies them valid on this host, and records no figure. Run it
-// directly:
-// node src/runners/viewer_cursor_sync.mjs
+// The self test proves one page's stack exchanges complete, classify valid
+// and read the stack route's own tier on this host, and records no figure.
+// Run it directly:
+// node src/runners/viewer_cursor_stack_pair.mjs
 if (isEntryPoint(import.meta.url)) {
   run({ selfTest: true }).then(
     (result) => {

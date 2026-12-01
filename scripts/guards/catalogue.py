@@ -19199,13 +19199,14 @@ GUARDS: tuple[Guard, ...] = (
         id="bench.viewer-cursor-work",
         file="tools/bench/src/viewer_cursor_work.mjs",
         gate="bench",
-        spec="F-252 slice F, AC23's instrument only: one registered subject "
-             "whose runner follows the F-203 MPR runners' pattern, reusing "
-             "their workload maker, budget refusal, tier rule and figure "
-             "rule, and measuring the cursor exchange over the plan's two "
-             "configurations, one figure per configuration through the "
-             "subject's series dimension and no pooled median across the "
-             "two. No figure is recorded by this story",
+        spec="F-252 slice F, AC23's instrument only: two registered "
+             "subjects, one per configuration, whose runners follow the "
+             "F-203 MPR runners' pattern, reusing their workload maker, "
+             "budget refusal, tier rule and figure rule, and measuring the "
+             "cursor exchange once per subject over the plan's two "
+             "configurations, one scalar figure per subject over its own "
+             "samples and no pooled median across the two. No figure is "
+             "recorded by this story",
         refuses="A geometric slice without its stack index or without one "
                 "256 by 256 16-bit pixel block, a page that does not expose "
                 "the cursor route's functions, a workload folder whose "
@@ -19216,8 +19217,8 @@ GUARDS: tuple[Guard, ...] = (
                 "early end of an exchange whose cause and counts the pure "
                 "failure builder names, a stack pair page whose painted "
                 "cells draw through no 2d raster to read the stack route's "
-                "own tier from, and a run whose two configurations do not "
-                "each take exactly the expected sample count.",
+                "own tier from, and a run whose configuration does not "
+                "take exactly the expected sample count.",
         claims=(
             "a geometric slice needs its stack index",
             "a geometric slice needs one 256 by 256 16-bit pixel block",
@@ -19235,24 +19236,35 @@ GUARDS: tuple[Guard, ...] = (
             "tier from",
         ),
         covered_by=("tools/bench/tests/viewer_cursor_work_test.mjs",),
-        limit="The figure's browser half needs a browser, so the unit test "
+        limit="The figures' browser half needs a browser, so the unit test "
               "drives only the pure half: the workload's series and its "
               "budget refusal and cleanup, the generator's refusals, the "
               "exchange sample classifier with its refused and dropped "
-              "branches and the movedIndex finiteness check, the exchange "
-              "wait's early ends and drawn-completeness poll over stub "
-              "pages, the hook functions' async exchange recording and "
-              "cursor-layer draw recording against a stand-in window, the "
-              "per-page tier mapping, the per-configuration tier "
-              "classification, the two configurations' sample-count and "
-              "validity refusals and the two per-configuration figures, the "
-              "recorded detail builder, and the subject registry row. The "
-              "runner's self test, which "
-              "records no figure, reaches only the accepting path of the "
-              "browser half, the MPR page's series selection by image "
-              "count, the stack route's own tier read and the hooks' "
-              "behavior on the live page, and that half is reached by "
-              "nothing else but the end-of-sprint batch.",
+              "branches and the movedIndex finiteness check, the falsy "
+              "flight's kept marking and the classifier's skip of it, the "
+              "wait's flight pairing of draws with the exchange whose "
+              "ticket they answer, the exchange wait's early ends and "
+              "drawn-completeness poll over stub pages, the hook "
+              "functions' async exchange recording and cursor-layer draw "
+              "recording against a stand-in window, the per-page tier "
+              "mapping, each configuration's own tier classification, the "
+              "sample-count and validity refusals and each subject's "
+              "scalar figure, the recorded detail builder, the two "
+              "subjects' registry rows, and the two runners' thin "
+              "wrappers. The record rows drive each subject's record "
+              "through `acceptRecord` and through `scripts/bench_check.py`'s "
+              "baseline check, which accepts the scalar entry and refuses "
+              "the keyed object the one-subject shape recorded, and the "
+              "tier read's row drives `observeStackTier` against a "
+              "stand-in page, which refuses a context that is not the "
+              "page's 2d raster. The two runners' self tests, which record "
+              "no figure, reach only the accepting path of the browser "
+              "half, the MPR page's series selection by image count with "
+              "the paint wait tied to the series it selected, each "
+              "configuration's own tier read on the live page, the stack "
+              "route's 2d context check included, and the hooks' behavior "
+              "on the live page, and that half is reached by nothing else "
+              "but the end-of-sprint batch.",
     ),
     Guard(
         id="bench.auto-window-peak",

@@ -17105,7 +17105,10 @@ function sendCursor() {
   cursorState.want = null;
   if (!want) return;
   const flight = cursorExchange(want);
-  if (!flight) return;
+  // The exchange is async, so flight is always the exchange's Promise and
+  // there is no falsy return to test: a null-resolving exchange is this
+  // flight's own tail, and the .then below hands busy back through
+  // cursorFlightDone either way.
   cursorState.busy = true;
   // S2: only the current flight clears busy, so a dropped exchange's tail
   // leaves busy, and the want, to the exchange that replaced it.

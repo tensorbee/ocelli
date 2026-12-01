@@ -661,8 +661,9 @@ const config = tseslint.config(
     // callbacks it hands to Playwright run in Chromium against the folder
     // viewer, so the browser globals they use, other than the bench block's
     // timers, are named here: the window and the clock the hooks record
-    // with, the page's series list and viewport records, and the page's own
-    // mapping functions the exchange positions go through.
+    // with, the page's series list and viewport records, the page's own
+    // mapping functions the exchange positions go through, and the 2d
+    // raster context class the stack route's tier read checks against.
     files: ["tools/bench/src/viewer_cursor_work.mjs"],
     languageOptions: {
       globals: {
@@ -673,6 +674,7 @@ const config = tseslint.config(
         imageToClient: "readonly",
         volumePlaneBox: "readonly",
         volumePlaneClient: "readonly",
+        CanvasRenderingContext2D: "readonly",
       },
     },
   },
