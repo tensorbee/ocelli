@@ -367,9 +367,10 @@ In scope, the local route, over F-203's volume worker:
     constant the implementer measures, records with its reason beside it and
     pins in a test, the residency constant's pattern
     (`F-203-design.md:1729-1737` ruling 3).
-  - The byte terms, the ruling on review D5. `held` is the host bytes every
-    slab binding in the graph still keeps, every cell's, times `Bs`, the
-    stamp bytes per sample. `held` is an input of the pure admission
+  - The byte terms, the ruling on review D5. `held` is the host bytes
+    every held cell keeps, each cell's held stamp, one `SlabStamp` entry
+    per sample times `Bs`, plus its retained image, per image sample.
+    `held` is an input of the pure admission
     function. The worker sums it from the cells through `cell_held_bytes`,
     the admission and every maximum read alike, so no host test sets it
     and the glue has no held sum to keep. Each binding keeps a `SlabStamp` with one entry per sample

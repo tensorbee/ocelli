@@ -288,11 +288,15 @@ pub(crate) fn with_volume_graph<R>(
     })
 }
 
-/// Run `body` with the graph, the context, the adapter and the id of the
-/// row that holds the cell's one surface, the window change's and the
-/// resize tick's accessor: a slab cell's surface is on its slab row from
-/// the slab draw's move until the plane draw's move back, and the uniform
-/// update and the tick must reach the row the surface shows.
+/// Run `body` with the graph, the context, the adapter, the id of the row
+/// that holds the cell's one surface, and the host state machine's state
+/// for the cell, the window change's and the resize tick's accessor: a
+/// slab cell's surface is on its slab row from the slab draw's move until
+/// the plane draw's move back, and the uniform update and the tick must
+/// reach the row the surface shows. The state rides so a caller that
+/// needs the machine's answer beyond the target row, the window change's
+/// stale mark, D1's lead ruling after slice 4 review pass 1, asks the
+/// machine rather than reading the table twice.
 ///
 /// # Errors
 ///
@@ -306,6 +310,7 @@ pub(crate) fn with_volume_surface_row<R>(
         &GpuContext,
         &ResolvedAdapter,
         ViewportId,
+        crate::surface_state::SurfaceState,
     ) -> Result<R, crate::volume::VolumeRefusal>,
 ) -> Result<R, crate::volume::VolumeRefusal> {
     TABLE.with(|table| {
@@ -345,7 +350,7 @@ pub(crate) fn with_volume_surface_row<R>(
                 "no device is open".to_owned(),
             ));
         };
-        body(graph, context, adapter, id)
+        body(graph, context, adapter, id, state)
     })
 }
 
@@ -523,6 +528,100 @@ pub(crate) fn volume_move_surface(
             row.surface_on_slab = state.after_move(plan).on_slab();
         }
         Ok(plan)
+    })
+}
+
+/// The drawn still index of one cell's staged slab, read from the graph's
+/// held stamp on the cell's slab row, the wasm32 export's seam for the
+/// slab facts record, S3's lead ruling after slice 4 review pass 1. The
+/// record names what the graph staged, never the request a skipped stage
+/// left unanswered. `None` for a busy table, a viewport with no row, a
+/// cell with no slab row, or a row the graph holds no slab stamp for.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_held_slab_index(viewport: u32) -> Option<f64> {
+    TABLE.with(|table| {
+        let Ok(table) = table.try_borrow() else {
+            return None;
+        };
+        let index = row_index(viewport).ok()?;
+        let slab_id = table
+            .rows
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|row| row.slab)?;
+        let graph = table.graph.as_ref()?;
+        graph.held_slab(slab_id).map(|tag| tag.plane().index())
+    })
+}
+
+/// Release one cell's slab row, the canvas half of a series replace, D5's
+/// lead ruling after slice 4 review pass 1: the old series' staged slab
+/// dies with its row, so a later tick can never redraw the old series'
+/// slab and the graph slot returns to the table, AC15's capacity rule.
+/// When the slab row holds the surface the surface moves back to the
+/// plane row first, the machine's own move plan, the same transition a
+/// plane draw runs. A cell with no row or no slab row releases nothing.
+///
+/// # Errors
+///
+/// A [`VolumeRefusal::Graph`] for a busy table, a viewport with no row,
+/// no device, or the move's or the removal's own refusal.
+#[cfg(feature = "volume-worker")]
+pub(crate) fn volume_release_slab_row(viewport: u32) -> Result<(), crate::volume::VolumeRefusal> {
+    TABLE.with(|table| {
+        let Ok(mut table) = table.try_borrow_mut() else {
+            return Err(crate::volume::VolumeRefusal::Graph(
+                "viewport table is busy".to_owned(),
+            ));
+        };
+        let index = row_index(viewport)
+            .map_err(|error| crate::volume::VolumeRefusal::Graph(error.to_string()))?;
+        let Some(slab_id) = table
+            .rows
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|row| row.slab)
+        else {
+            return Ok(());
+        };
+        let Table { graph, rows, .. } = &mut *table;
+        let (plane_id, state) = {
+            let row = rows.get(index).and_then(Option::as_ref).ok_or_else(|| {
+                crate::volume::VolumeRefusal::Graph("this viewport has no surface".to_owned())
+            })?;
+            let state =
+                crate::surface_state::SurfaceState::new(row.surface_on_slab, row.slab.is_some());
+            (row.id, state)
+        };
+        // The surface moves back before the row releases, the machine's
+        // plane plan: a slab-held surface moved back, a plane-held one
+        // staying put, so the removal never strands the surface on a row
+        // the table no longer names.
+        let plan = state.move_plan(false);
+        if plan.moves_surface() {
+            let Some(graph) = graph.as_mut() else {
+                return Err(crate::volume::VolumeRefusal::Graph(
+                    "no device is open".to_owned(),
+                ));
+            };
+            graph
+                .move_surface(slab_id, plane_id)
+                .map_err(|error| crate::volume::VolumeRefusal::Graph(error.to_string()))?;
+        }
+        let surface_on_slab = state.after_move(plan).on_slab();
+        let Some(graph) = graph.as_mut() else {
+            return Err(crate::volume::VolumeRefusal::Graph(
+                "no device is open".to_owned(),
+            ));
+        };
+        graph
+            .remove(slab_id)
+            .map_err(|error| crate::volume::VolumeRefusal::Graph(error.to_string()))?;
+        if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
+            row.slab = None;
+            row.surface_on_slab = surface_on_slab;
+        }
+        Ok(())
     })
 }
 
@@ -988,13 +1087,16 @@ fn attach_with_context(
 // own stack registration, the one the shared attach path ran before the
 // stored ruling. The volume build registers through the volume module's
 // stored path instead, so these compile only where the stack path does.
-#[cfg(not(feature = "volume-worker"))]
-fn placeholder_views(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-) -> (wgpu::TextureView, wgpu::TextureView) {
+
+/// The placeholder source view, one 1 by 1 samplable texture, the
+/// stand-in for the sample source the pass never reads: the stack path's
+/// registration and the volume module's slab row share the one
+/// descriptor, N2's ruling after slice 4 review pass 1. The slab pass's
+/// value and mask textures are its own staging, `stage_slab`'s bind
+/// groups, so the placeholder only satisfies the slot's shape.
+pub(crate) fn placeholder_source_view(device: &wgpu::Device) -> wgpu::TextureView {
     let source = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("ocelli canvas source"),
+        label: Some("ocelli canvas placeholder source"),
         size: wgpu::Extent3d {
             width: 1,
             height: 1,
@@ -1007,6 +1109,15 @@ fn placeholder_views(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
+    source.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+#[cfg(not(feature = "volume-worker"))]
+fn placeholder_views(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+) -> (wgpu::TextureView, wgpu::TextureView) {
+    let source = placeholder_source_view(device);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ocelli canvas placeholder"),
         size: wgpu::Extent3d {

@@ -186,6 +186,18 @@ impl SurfaceState {
             ReattachPlan::KeepSlabRow
         }
     }
+
+    /// Whether a window change marks the plane row's chain stale, D1's
+    /// lead ruling after slice 4 review pass 1. The window change applies
+    /// its chain to the row that holds the surface only, so while the
+    /// slab row holds it the plane row's chain is still the old window's,
+    /// and the mark makes the next plane draw apply the new chain before
+    /// its show, the quietly wrong pixel the review found. While the
+    /// plane row holds the surface the change reached the plane row
+    /// itself, and no mark is needed.
+    pub(crate) fn marks_plane_chain_stale(self) -> bool {
+        self.on_slab
+    }
 }
 
 /// The host rows. Every transition the lead ruling names drives the
@@ -372,6 +384,28 @@ mod rows {
     fn a_window_change_on_a_slab_cell_reaches_the_slab_row() {
         let slab_cell = SurfaceState::new(true, true);
         assert_eq!(slab_cell.holds(), SurfaceRow::Slab);
+    }
+
+    /// D1's lead ruling after slice 4 review pass 1, the stale-mark half:
+    /// a window change while the slab row holds the surface marks the
+    /// plane row's chain stale, so the next plane draw applies the new
+    /// window before its show, and a window change on a plane cell marks
+    /// nothing, the change having reached the plane row itself. The
+    /// ruling's red row is the GPU row that drives the mark end to end
+    /// and reads the plane's pixels under the new window.
+    #[test]
+    fn a_window_change_while_the_slab_holds_the_surface_marks_the_plane_chain_stale() {
+        let slab_cell = SurfaceState::new(true, true);
+        assert!(
+            slab_cell.marks_plane_chain_stale(),
+            "the plane row's chain is the old window's, so the next plane \
+             draw must apply the new chain"
+        );
+        let plane_cell = SurfaceState::new(false, true);
+        assert!(
+            !plane_cell.marks_plane_chain_stale(),
+            "the change reached the plane row, so no mark is needed"
+        );
     }
 
     /// D2's lead ruling after slice 4 review pass 1, the full sequence the
