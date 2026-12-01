@@ -1483,3 +1483,10 @@ Redesign review passes 1 and 2 against the delivered volume worker route. Pass 2
 - **S1.** The guard limit says what the self-test reaches. **S2.** The exchange wait pairs draws with exchanges by flight, not by log position, with the reviewer's splice as a row.
 - **Nitpicks.** `observeStackTier` checks the context is 2d. The MPR page's paint wait is tied to the series it selected.
 - **The page's `sendCursor`.** Its `if (!flight)` cannot be true, so it is either corrected to test what it means or removed, with the stack row it affects still green.
+
+## Lead rulings after slice F review pass 3, 2026-12-01
+
+- **S1.** `viewer.cursor_stack_pair` declares tier C only, as every other 2d raster viewer subject does, because its tier read returns C on every host.
+- **S2.** The record row drives the record `run.mjs` actually builds, for both subjects, through `acceptRecord` and `check_baseline`, and asserts the tier where real records carry it, in `detail`. It goes red when either runner returns a keyed value. The row's comment and the guard limit say what it drives. That no tier reaches a record's instrument is a harness property F-203's subjects share, outside this slice, and it is recorded in the sprint review notes rather than changed here.
+- **S3.** The exchange wait pairs by flight only. A draw that arrives without a ticket is not paired by position: the sample is invalid with a named cause. Rows go red when the hook stops stamping the ticket on the cursor layer and when a draw is recorded without one.
+- **Nitpicks.** The plan body names the two subjects wherever it named `viewer.cursor_sync`, at the lines the review lists. The stack pair's definition drops the worker-status refusal its route cannot meet.
