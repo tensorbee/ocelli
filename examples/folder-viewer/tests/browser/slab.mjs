@@ -1113,23 +1113,40 @@ async function observeReuse(url, chromium, folder) {
       const canvas = viewports[c].mprCanvas;
       return { width: canvas.width, height: canvas.height };
     }, 0);
+    // S1, slice 5 review pass 2: the log clears at the top of every
+    // cycle, so each wait can only be satisfied by that cycle's own
+    // messages, never an earlier cycle's, and the row counts the slab
+    // requests it actually produced against the eleven it means to send,
+    // ten cycles plus the last held slab, over the eight graph slots.
+    let slabRequests = 0;
+    const capacityRefusals = async () => (await log(page)).filter((entry) => entry.dir === "in"
+      && entry.m.ok === false
+      && ((entry.m.kind === "slabFacts" && entry.m.name === "slab-capacity")
+        || (entry.m.kind === "status" && entry.m.name === "slab-capacity")));
     for (let cycle = 0; cycle < 10; cycle += 1) {
+      await clearLog(page);
       await setThickness(page, 0, 10);
       const slabSent = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10, index: STILL });
       await waitReply(page, slabSent.id, true);
       await setThickness(page, 0, 0);
       const planeSent = await waitOutMatch(page, "plane", { viewport: 0 });
       await waitReply(page, planeSent.id, true);
+      const cycleSlabs = await outSlabs(page);
+      assert.equal(cycleSlabs.length, 1,
+        `cycle ${cycle} sent one slab request, got ${cycleSlabs.length}`);
+      slabRequests += cycleSlabs.length;
+      assert.deepEqual(await capacityRefusals(), [],
+        `cycle ${cycle} never refused slab-capacity`);
     }
+    await clearLog(page);
     await setThickness(page, 0, 10);
     const lastSent = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10, index: STILL });
     await waitReply(page, lastSent.id, true);
+    slabRequests += (await outSlabs(page)).length;
     await waitPresented(page, 10);
-    const refusals = (await log(page)).filter((entry) => entry.dir === "in"
-      && entry.m.ok === false
-      && ((entry.m.kind === "slabFacts" && entry.m.name === "slab-capacity")
-        || (entry.m.kind === "status" && entry.m.name === "slab-capacity")));
-    assert.deepEqual(refusals, [],
+    assert.equal(slabRequests, 11,
+      `eleven slab requests left the page over eight graph slots, got ${slabRequests}`);
+    assert.deepEqual(await capacityRefusals(), [],
       "eleven slab requests over eight graph slots never refused slab-capacity, the "
       + "registered row reused on the worker side, AC15 and review S5");
     const bytes = await pollBytes(page, 0, [axialAt(extent, 24, 16), axialAt(extent, 6, 6), axialAt(extent, 42, 26)], COMPOSITE_BYTE);
@@ -1453,10 +1470,10 @@ async function observeOwnership(url, chromium, folder, seriesFolder) {
     assert.equal(left.drawnThickness, 0,
       "the stack return dropped the drawn read state with the mode");
     assert.equal(left.thickness, 25,
-      "the late refusal was discarded before its restore, the held thickness "
+      "the late reply was discarded before any restore, the held thickness "
       + "standing, AC17");
     assert.equal(await statusText(page), statusBefore,
-      "the late refusal named no sentence, discarded before use, AC17");
+      "the late reply named no sentence, discarded before use, AC17");
     const faultHidden = await page.evaluate((c) => viewports[c].dom.fault.hidden, 0);
     assert.equal(faultHidden, true, "the stack return showed no fault");
 
@@ -1776,9 +1793,14 @@ async function observeDrawnRestore(url, chromium, folder) {
  * slab thickness refuses tier-c-unavailable and no drawn record comes
  * back, the cell holding no slab, so the page restores thickness 0 and
  * the shown stamp's index, and a scroll after the refusal sends the plane
- * and draws it, the page's index left on the drawn plane, the review D1
- * tier C case. Red with the restore leaving the thickness at 10, the
- * scroll then sending the slab that refuses and the plane never drawing.
+ * and draws it, the page's index left on the drawn plane. The scroll at a
+ * slab thickness, D1 of slice 5 review pass 2, lands in the same commit
+ * frame as the thickness commit, so the one flush sends the slab at the
+ * scrolled index alone, and the refusal's restore puts the page's index
+ * back on the drawn plane. Red with the restore leaving the thickness at
+ * 10, the scroll then sending the slab that refuses and the plane never
+ * drawing, and with the stamp-index restore removed, the index left at
+ * the refused 7.
  */
 async function observeTierRestore(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true, args: TIER_C_ARGS });
@@ -1825,7 +1847,45 @@ async function observeTierRestore(url, chromium, folder) {
       "the page's index left on the drawn plane");
     assert.notEqual(await fingerprint(page, 0), planeFp,
       "the plane at index 7 drew, the picture changed");
-    console.log("f-253-tier-restore: the no-record restore and the drawn plane's index asserted");
+
+    // D1, slice 5 review pass 2, the scroll at a slab thickness: the
+    // thickness commit and the scroll land in one commit frame, so the
+    // one batched flush sends the slab at the scrolled index 7 alone, the
+    // plane and slab selection being one request per dirty cell per
+    // frame. The request refuses tier-c-unavailable by name with no
+    // drawn record, and the no-record restore puts the thickness back to
+    // 0 and the page's index back on the shown stamp's plane, the index 6
+    // plane the canvas still shows. Red with the stamp-index restore
+    // removed, the index left at the refused 7.
+    await clearLog(page);
+    await page.evaluate(() => showIndex(viewports[0], 6));
+    const backPlane = await waitOutMatch(page, "plane", { viewport: 0, index: 6 });
+    await waitReply(page, backPlane.id, true);
+    await waitPresented(page, 0);
+    assert.equal(await fingerprint(page, 0), planeFp,
+      "the plane at index 6 drew again, the still plane back under the same bytes");
+    await page.evaluate(() => {
+      const vp = viewports[0];
+      vp.dom.mprThickness.value = "10";
+      vp.dom.mprThickness.dispatchEvent(new Event("change"));
+      showIndex(vp, 7);
+    });
+    const both = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10, index: 7 });
+    const bothRefused = await waitReply(page, both.id, false);
+    assert.equal(bothRefused.name, "tier-c-unavailable",
+      "the slab request at the scrolled index refuses by name");
+    assert.ok(!("drawn" in bothRefused),
+      "no drawn record rides the refusal, the cell holding no slab");
+    const scrolled = await state(page, 0);
+    assert.equal(scrolled.index, STILL,
+      "the page's index returned to the drawn plane, red with the stamp-index "
+      + "restore removed, the index left at the refused 7");
+    assert.equal(scrolled.thickness, 0,
+      "the refusal restored thickness 0 after the scrolled slab");
+    assert.equal(await fingerprint(page, 0), planeFp,
+      "the canvas still shows the index 6 plane the restore named");
+    console.log("f-253-tier-restore: the no-record restore, the drawn plane's index and "
+      + "the scroll at a slab thickness asserted");
     await page.close();
   } finally {
     await browser.close();
@@ -1837,7 +1897,11 @@ async function observeTierRestore(url, chromium, folder) {
  * re-presents the held thickness every frame but sends no plane or slab
  * request for the neighbouring MPR cell, the re-read running when the
  * cell's held slab changes, the arrival mark that already completed, not
- * on every presented frame.
+ * on every presented frame. A mode change inside MPR at the equal held
+ * thickness, D2 of slice 5 review pass 2, is a change to the held slab's
+ * charge, the axial stamp 48 by 32 by 3 against the sagittal 32 by 12 by
+ * 11, so the neighbour's maximum is re-read with the thickness unmoved.
+ * Red with the re-read gate keyed on the thickness alone.
  */
 async function observeMaxQuiet(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
@@ -1882,6 +1946,37 @@ async function observeMaxQuiet(url, chromium, folder) {
     assert.deepEqual(toOne.map((entry) => entry.m.kind), [],
       "the window drag on the slab cell sent the neighbouring MPR cell no request, N3");
     console.log("f-253-max-quiet: the drag re-presented the slab and sent the neighbour nothing");
+
+    // D2, slice 5 review pass 2: the axial to sagittal switch at the
+    // equal held thickness re-presents the same 10 mm and still marks the
+    // neighbour's re-read, the charge moving with the mode. The switch's
+    // own slab request in the new mode is answered first, and the re-read
+    // is required after the re-presented 10, the ordering the pass 6 row
+    // requires, so an earlier stray plane cannot stand in for it.
+    await clearLog(page);
+    await mode(page, 0, "sagittal");
+    const sag = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10, mode: 2 });
+    const sagReply = await waitReply(page, sag.id, true);
+    // PS3.3 C.7.6.2 Table C.7-10: the sagittal step is the 1.0 mm column
+    // step, thickness 10 mm counts floor(10 / 1) + 1 = 11 samples, the
+    // charge the mode change moves against the axial 3.
+    assert.equal(sagReply.sampleCount, 11,
+      "the sagittal slab at 10 mm counts 11 samples over the 1.0 mm step, "
+      + "the charge the mode change moves against the axial 3");
+    await waitPresented(page, 10);
+    await page.waitForFunction(() => {
+      const entries = window.__log;
+      const presented = entries.findLastIndex((entry) => entry.dir === "in"
+        && entry.m.kind === "events"
+        && entry.m.events.some((event) => event.kind === "presented"
+          && Number(event.slabThickness) === 10));
+      if (presented < 0) return false;
+      return entries.some((entry, at) => at > presented && entry.dir === "out"
+        && entry.m.kind === "plane" && entry.m.viewport === 1);
+    }, null, { timeout: 20000 });
+    const modeReread = await waitOutMatch(page, "plane", { viewport: 1 });
+    await waitReply(page, modeReread.id, true);
+    console.log("f-253-max-quiet: the equal-thickness mode switch re-read the neighbour");
     await page.close();
   } finally {
     await browser.close();

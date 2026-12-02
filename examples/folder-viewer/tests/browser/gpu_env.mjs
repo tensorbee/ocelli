@@ -13,7 +13,12 @@ export const TIER_C_ARGS = ["--disable-features=WebGPU"];
  * The worker-realm GPU counter, mpr.mjs's own prefix: every
  * `GPU.requestAdapter` and `GPUAdapter.requestDevice` in the volume
  * worker reports one console line, `[gpucount] ...`, so the tier rows key
- * on the counted adapter results, never on the bind reply they test.
+ * on the counted adapter results, never on the bind reply they test. The
+ * prefix's first line names the realm, `installed` when `navigator.gpu`
+ * and `GPU` exist and `absent` when they do not. A realm the prefix never
+ * instrumented prints no line at all, so the rows demand the marker and
+ * an uninstrumented realm is red, rather than reading as a null adapter,
+ * the D1 pass 5 and N1 pass 6 rulings.
  */
 export const GPU_COUNT_WRAP = `
 (() => {

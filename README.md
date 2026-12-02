@@ -512,8 +512,11 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    Stack. A thickness above 0 draws a slab of that thickness through the
    slab pass and 0 draws the plane, the blend switches the held slab
    without recomputing or restaging it, the input's maximum names the
-   largest thickness the cell's next request admits, and a refusal keeps
-   the drawn picture and names its reason. While a slab is drawn the probe
+   largest thickness the cell's next request admits, and a refusal names
+   its reason and restores the whole drawn state: the Thickness input, the
+   Blend select and the still position go back to the drawn slab's values,
+   and to thickness 0 and the shown plane when no slab is held, the drawn
+   picture itself unchanged. While a slab is drawn the probe
    refuses by name and the readout names the refusal, at thickness 0 the
    probe is the plane's, and the linked cursor answers at the plane the
    slab is centred on. In an MPR mode

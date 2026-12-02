@@ -2306,9 +2306,12 @@ function blankViewport(cell) {
     // maximum's re-read another cell's held slab changed, pass 6 of slice
     // 3b, and mprDrawnSlab with mprDrawnThickness record what the
     // presented payload last named, the drawn thickness the readout
-    // shows, bytes 28..32.
+    // shows, bytes 28..32. mprDrawnStamp is that record's identity, the
+    // residency with the mode, the two oblique angles and the thickness,
+    // the charge D2 of slice 5 review pass 2 gates the re-read on.
     mprThicknessMm: 0, mprBlend: 0,
     mprMaxDirty: false, mprDrawnSlab: false, mprDrawnThickness: 0,
+    mprDrawnStamp: null,
     dom: null
   };
 }
@@ -18170,11 +18173,18 @@ function volumeReply(message, source) {
 // The payload's drawn thickness, bytes 28..32, is what the readout shows
 // as the drawn thickness, F-253 slice 3b's payload rule, and a held
 // slab's change marks every other MPR cell's maximum for a re-read, pass
-// 6 of slice 3b, the budget the admission charges being shared. N3, slice
-// 5 review pass 1: the change is the drawn thickness moving between
-// presented frames, the charge following the held thickness, so a window
-// drag, a resize or a blend change on a slab cell re-presents the same
-// thickness and re-reads nothing.
+// 6 of slice 3b, the budget the admission charges being shared. The
+// charge is the stamp's width times height times sample count, and it
+// moves with the series, the mode, the two oblique angles and the
+// thickness, D2 of slice 5 review pass 2, so the re-read's gate compares
+// the drawn slab's identity and not the thickness alone: the residency
+// with the plane fields the payload names ride the stamp, an axial to
+// sagittal switch at an equal thickness re-reads the other cells, while a
+// window drag, a resize, a blend change or a scroll re-presents the same
+// identity and re-reads nothing. An event that names no plane, the window
+// tick's present before any plane drew or a draw whose record does not
+// answer, carries no identity to compare, so it keeps the thickness-only
+// rule and leaves the stored identity standing for the next named event.
 function volumeEvents(events) {
   if (!Array.isArray(events)) return;
   for (const event of events) {
@@ -18184,7 +18194,14 @@ function volumeEvents(events) {
     const drawn = Number(event.slabThickness);
     if (Number.isFinite(drawn)) {
       const slab = drawn > 0;
-      if (drawn !== vp.mprDrawnThickness) {
+      const named = event.mode !== undefined;
+      const stamp = named
+        ? [event.residency, event.mode, event.horizontal, event.vertical, drawn].join("|")
+        : null;
+      const changed = named
+        ? stamp !== vp.mprDrawnStamp && (vp.mprDrawnSlab || slab)
+        : drawn !== vp.mprDrawnThickness && (vp.mprDrawnSlab || slab);
+      if (changed) {
         for (const other of viewports) {
           if (other && other !== vp && mprCell(other) && other.mprResidency) {
             other.mprMaxDirty = true;
@@ -18192,6 +18209,7 @@ function volumeEvents(events) {
         }
         volumeSchedule();
       }
+      if (named) vp.mprDrawnStamp = stamp;
       vp.mprDrawnSlab = slab;
       vp.mprDrawnThickness = drawn;
       syncVolumeBar(vp);
@@ -18417,10 +18435,11 @@ function volumeLeaveCell(vp) {
   vp.mprProbeDirty = false;
   // F-253. The stack return drops the slab read state with the mode: the
   // worker's release dropped the cell's slab, so nothing is drawn and no
-  // re-read is pending.
+  // re-read is pending. The drawn identity dies with the read state.
   vp.mprMaxDirty = false;
   vp.mprDrawnSlab = false;
   vp.mprDrawnThickness = 0;
+  vp.mprDrawnStamp = null;
   // A named plane's still index lived in viewIndex, D8: the stack image
   // the cell left with comes back, so the stack view and the series'
   // remembered position are the reader's own.
@@ -19084,11 +19103,12 @@ function volumeTrap() {
     // re-stage is `slab` when the thickness is above 0.
     vp.mprMaxDirty = false;
     // N2, slice 5 review pass 1: the trap's reset clears the drawn-slab
-    // state the stack return clears, the same two writes the MPR exit
+    // state the stack return clears, the same three writes the MPR exit
     // makes, so the two reset lists agree, the next presented event
     // overwriting them either way.
     vp.mprDrawnSlab = false;
     vp.mprDrawnThickness = 0;
+    vp.mprDrawnStamp = null;
     // F-252. The trap's reset drops the stamp and the layer with the rest.
     vp.mprShownStamp = null;
     clearCursor(vp);

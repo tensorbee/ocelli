@@ -1066,4 +1066,86 @@ describe("F253 slice 5 page halves", () => {
     expect(slabCell.mprDrawnSlab).toBe(false);
     expect(slabCell.mprDrawnThickness).toBe(0);
   });
+
+  it("re-reads the other cells when the held slab's charge changes at an equal thickness, D2 of slice 5 review pass 2", () => {
+    // D2's ruling: the shared admission charge is the held slab's stamp
+    // width times height times sample count, which moves with the series,
+    // the mode, the oblique angles and the thickness, so the re-read's
+    // gate compares that identity, never the thickness alone. An axial to
+    // sagittal switch at the equal 10 mm re-presents the same thickness
+    // and charges 48 x 32 x 3 against 32 x 12 x 11, so the mark runs
+    // with the thickness unmoved, an oblique angle move and a series
+    // replace mark with it, and the same identity presenting again, a
+    // window drag's re-present, or a scroll, whose index is not the
+    // charge, marks nothing.
+    let scheduled = 0;
+    const slabCell = { cell: 0, mprResidency: 9, mprDrawnSlab: false, mprDrawnThickness: 0 };
+    const otherCell = { cell: 1, mprResidency: 9, mprMaxDirty: false };
+    const p = page(["volumeEvents"], {
+      viewports: [slabCell, otherCell] as unknown,
+      mprCell: (vp: { cell: number }) => vp.cell !== 2,
+      volumeSchedule: () => { scheduled += 1; },
+      syncVolumeBar: () => undefined,
+      valueState: { cell: -1, column: -1, row: -1 },
+      volumeRequestProbe: () => undefined,
+    });
+    // The axial slab at 10 mm arrives: the identity the later events vary.
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 9,
+      slabThickness: 10, mode: 1, index: 6, horizontal: 0, vertical: 0 }]);
+    expect(otherCell.mprMaxDirty).toBe(true);
+    expect(scheduled).toBe(1);
+    // The sagittal switch at the equal 10 mm: the mode moved inside MPR,
+    // the charge moved with it, the mark runs.
+    otherCell.mprMaxDirty = false;
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 9,
+      slabThickness: 10, mode: 2, index: 24, horizontal: 0, vertical: 0 }]);
+    expect(otherCell.mprMaxDirty).toBe(true);
+    expect(scheduled).toBe(2);
+    // An oblique angle move at the equal thickness marks too.
+    otherCell.mprMaxDirty = false;
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 9,
+      slabThickness: 10, mode: 2, index: 24, horizontal: 15, vertical: 0 }]);
+    expect(otherCell.mprMaxDirty).toBe(true);
+    expect(scheduled).toBe(3);
+    // A series replace at the equal thickness and mode: the new
+    // residency's slab charges the replaced series' own bytes.
+    otherCell.mprMaxDirty = false;
+    slabCell.mprResidency = 12;
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 12,
+      slabThickness: 10, mode: 2, index: 24, horizontal: 15, vertical: 0 }]);
+    expect(otherCell.mprMaxDirty).toBe(true);
+    expect(scheduled).toBe(4);
+    // The same identity presenting again: a window drag's re-present, no
+    // mark, N3's quiet rule under the wider gate.
+    otherCell.mprMaxDirty = false;
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 12,
+      slabThickness: 10, mode: 2, index: 24, horizontal: 15, vertical: 0 }]);
+    expect(otherCell.mprMaxDirty).toBe(false);
+    expect(scheduled).toBe(4);
+    // A scroll at the held slab: the index is not the charge, no mark.
+    otherCell.mprMaxDirty = false;
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 12,
+      slabThickness: 10, mode: 2, index: 25, horizontal: 15, vertical: 0 }]);
+    expect(otherCell.mprMaxDirty).toBe(false);
+    expect(scheduled).toBe(4);
+    // An event that names no plane at the held thickness: the tick's
+    // present before any plane drew, or a draw whose record does not
+    // answer. It carries no identity to compare, so the thickness-only
+    // rule marks nothing and the stored identity stands for the next
+    // named event, the same identity presenting again marking nothing.
+    otherCell.mprMaxDirty = false;
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 12, slabThickness: 10 }]);
+    expect(otherCell.mprMaxDirty).toBe(false);
+    expect(scheduled).toBe(4);
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 12,
+      slabThickness: 10, mode: 2, index: 24, horizontal: 15, vertical: 0 }]);
+    expect(otherCell.mprMaxDirty).toBe(false);
+    expect(scheduled).toBe(4);
+    // The same unnamed event at thickness 0: the held slab went, the
+    // thickness rule marks.
+    otherCell.mprMaxDirty = false;
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 12, slabThickness: 0 }]);
+    expect(otherCell.mprMaxDirty).toBe(true);
+    expect(scheduled).toBe(5);
+  });
 });
