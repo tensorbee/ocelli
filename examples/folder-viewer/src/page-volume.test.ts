@@ -851,12 +851,12 @@ describe("F203 slice D page halves", () => {
     p.context.volumeStageWaiters = new Map();
     p.context.volumeSeriesIds = new Map();
     const shown = {
-      mprMode: "axial", mprResidency: 7, dom: {
+      mprMode: "axial", mprResidency: 7, mprDrawnSlab: true, mprDrawnThickness: 10, dom: {
         mprWrap: { hidden: false }, fault: { hidden: true, textContent: "" },
       },
     };
     const hidden = {
-      mprMode: "coronal", dom: {
+      mprMode: "coronal", mprDrawnSlab: true, mprDrawnThickness: 10, dom: {
         mprWrap: { hidden: true }, fault: { hidden: true, textContent: "" },
       },
     };
@@ -876,6 +876,13 @@ describe("F203 slice D page halves", () => {
     expect(shown.dom.mprWrap.hidden).toBe(true);
     expect(hidden.dom.fault.hidden).toBe(false);
     expect(stack.dom.fault.textContent).toBe("");
+    // N2, slice 5 review pass 1: the trap's reset clears the drawn-slab
+    // state the stack return clears, the same two writes the MPR exit
+    // makes, on every MPR cell the trap touches.
+    expect(shown.mprDrawnSlab).toBe(false);
+    expect(shown.mprDrawnThickness).toBe(0);
+    expect(hidden.mprDrawnSlab).toBe(false);
+    expect(hidden.mprDrawnThickness).toBe(0);
   });
 
   it("re-asks the readout on every presented event, the unmatched one included, S1", () => {
@@ -945,24 +952,63 @@ describe("F253 slice 5 page halves", () => {
     expect(scheduled).toBe(1);
   });
 
-  it("restores the drawn still index from a refused slab reply's drawn record", () => {
-    // The plan's page sentence: a refused reply restores the drawn still
-    // index from the reply's drawn record. A refusal whose frame did not
-    // resolve carries no drawn record and restores nothing, N1's lead
-    // ruling after slice 3b review pass 7.
+  it("restores the whole drawn state from a refused slab reply, the lead ruling after slice 5 review pass 1", () => {
+    // The lead ruling widens slice 3b's index-only restore, N1's after
+    // slice 3b review pass 7: on any refusal the page restores the still
+    // index, the thickness and the blend from the reply's drawn record,
+    // the held slab's own fields, so the worker, the controls and the
+    // canvas agree again, slice 4 pass 1's D3. A refusal whose reply
+    // carries no drawn record, the cell holding no slab, restores
+    // thickness 0 and the shown stamp's index, so the cell returns to the
+    // plane it shows, the tier C scroll's shape. The thickness and the
+    // blend ride the record only: with no record the select keeps the
+    // reader's pick. Every number here is synthetic.
     const p = page(["volumeSlabRefusalRestore"]);
-    const vp = { mprIndex: 2 };
+    const vp = { mprIndex: 2, mprThicknessMm: 60, mprBlend: 1 };
     p.call("volumeSlabRefusalRestore", vp, {
-      ok: false, name: "slab-incomplete", drawn: { index: 5 },
+      ok: false, name: "slab-incomplete",
+      drawn: { index: 5, thicknessMm: 10, blend: 0 },
     });
     expect(vp.mprIndex).toBe(5);
-    const kept = { mprIndex: 7 };
-    p.call("volumeSlabRefusalRestore", kept, { ok: false, name: "slab-budget" });
-    expect(kept.mprIndex).toBe(7);
-    p.call("volumeSlabRefusalRestore", kept, { ok: false, drawn: {} });
-    expect(kept.mprIndex).toBe(7);
-    p.call("volumeSlabRefusalRestore", kept, null);
-    expect(kept.mprIndex).toBe(7);
+    expect(vp.mprThicknessMm).toBe(10);
+    expect(vp.mprBlend).toBe(0);
+    // A field the record does not carry, the worker's 96-byte record
+    // always sending all three, leaves the held value standing rather
+    // than writing undefined into the state.
+    const partial = { mprIndex: 2, mprThicknessMm: 60, mprBlend: 1 };
+    p.call("volumeSlabRefusalRestore", partial, {
+      ok: false, name: "slab-budget", drawn: { index: 5, blend: 2 },
+    });
+    expect(partial.mprIndex).toBe(5);
+    expect(partial.mprThicknessMm).toBe(60);
+    expect(partial.mprBlend).toBe(2);
+    // A blend code outside the wire's 0..3, composite, MIP, MinIP and
+    // average, leaves the held blend standing.
+    const wild = { mprIndex: 2, mprThicknessMm: 60, mprBlend: 1 };
+    p.call("volumeSlabRefusalRestore", wild, {
+      ok: false, name: "slab-incomplete",
+      drawn: { index: 5, thicknessMm: 10, blend: 9 },
+    });
+    expect(wild.mprBlend).toBe(1);
+    // No drawn record, the cell holding no slab: thickness 0 and the
+    // shown stamp's index, the tier C scroll's shape.
+    const kept = {
+      mprIndex: 7, mprThicknessMm: 60, mprBlend: 1,
+      mprShownStamp: { mode: 1, index: 6 },
+    };
+    p.call("volumeSlabRefusalRestore", kept, { ok: false, name: "tier-c-unavailable" });
+    expect(kept.mprThicknessMm).toBe(0);
+    expect(kept.mprIndex).toBe(6);
+    expect(kept.mprBlend).toBe(1);
+    // No drawn record and no shown stamp: thickness 0, the index kept.
+    const bare = { mprIndex: 7, mprThicknessMm: 60, mprBlend: 1, mprShownStamp: null };
+    p.call("volumeSlabRefusalRestore", bare, { ok: false, drawn: {} });
+    expect(bare.mprThicknessMm).toBe(0);
+    expect(bare.mprIndex).toBe(7);
+    // A lost reply is the no-slab shape too.
+    p.call("volumeSlabRefusalRestore", bare, null);
+    expect(bare.mprThicknessMm).toBe(0);
+    expect(bare.mprIndex).toBe(7);
   });
 
   it("re-reads every other MPR cell's maximum when a cell's held slab changes, pass 6 of slice 3b", () => {
@@ -997,6 +1043,14 @@ describe("F253 slice 5 page halves", () => {
     expect(scheduled).toBe(1);
     expect(slabCell.mprDrawnSlab).toBe(true);
     expect(slabCell.mprDrawnThickness).toBe(10);
+    // N3, slice 5 review pass 1: a presented frame at the held thickness,
+    // a window drag's re-present on a slab cell, marks nothing and
+    // schedules nothing, the shared budget the admission charges being
+    // unchanged by the drag.
+    otherCell.mprMaxDirty = false;
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 9, slabThickness: 10 }]);
+    expect(otherCell.mprMaxDirty).toBe(false);
+    expect(scheduled).toBe(1);
     // Another slab draw at a new thickness: the held bytes changed, so
     // the re-read marks again.
     otherCell.mprMaxDirty = false;

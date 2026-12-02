@@ -78,7 +78,7 @@
 // Browser globals inside page.evaluate callbacks. The names the lint
 // config already grants the browser suites, setLayout, showIndex,
 // chooseWindow, viewports among them, are not repeated here.
-/* global volumeWorker, setLayout, OffscreenCanvas, requestAnimationFrame */
+/* global volumeWorker, setLayout, setTool, volumeThicknessCommit, OffscreenCanvas, requestAnimationFrame */
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -400,6 +400,32 @@ async function waitPresented(page, thickness, timeout = 20000) {
       && Number(event.slabThickness) === t)), thickness, { timeout });
 }
 
+/** Wait for the page to send one message of the kind whose fields contain
+ * the wanted subset, and return it, the request's own id riding the reply
+ * waits. The wait is the observable condition itself, never a sleep,
+ * review S1's rule for the rows slice 5's fix round 1 adds. */
+async function waitOutMatch(page, kind, want, timeout = 20000) {
+  const wanted = Object.entries(want);
+  await page.waitForFunction(([k, fields]) => window.__log.some((entry) => entry.dir === "out"
+    && entry.m.kind === k
+    && fields.every(([name, value]) => entry.m[name] === value)),
+  [kind, wanted], { timeout });
+  const entries = (await log(page)).filter((entry) => entry.dir === "out"
+    && entry.m.kind === kind
+    && wanted.every(([name, value]) => entry.m[name] === value));
+  return entries[entries.length - 1].m;
+}
+
+/** Wait for the reply matched by the request's id, the answer when ok is
+ * true and the refusal when false, returning it, never a sleep. */
+async function waitReply(page, id, ok, timeout = 30000) {
+  await page.waitForFunction(([i, want]) => window.__log.some((entry) => entry.dir === "in"
+    && entry.m.id === i && entry.m.ok === want), [id, ok], { timeout });
+  const replies = (await log(page)).filter((entry) => entry.dir === "in"
+    && entry.m.id === id && entry.m.ok === ok);
+  return replies[replies.length - 1].m;
+}
+
 const outSlabs = async (page) => (await log(page))
   .filter((entry) => entry.dir === "out" && entry.m.kind === "slab")
   .map((entry) => entry.m);
@@ -542,13 +568,20 @@ async function observeTierSlab(url, chromium, folder) {
     assert.ok(slabs.every((m) => m.thicknessMm > 0),
       "no slab message at thickness 0, AC10");
     const readback = await slabWords(page, 0);
-    assert.equal(readback.value, "10", "the control keeps the committed thickness");
+    assert.equal(readback.value, "0",
+      "the refusal restored thickness 0, the cell holding no slab, the lead ruling "
+      + "after slice 5 review pass 1's no-record half");
+    assert.equal((await state(page, 0)).index, STILL,
+      "the page's index returned to the shown stamp's plane, the drawn plane");
     assert.equal(readback.max, "0", "the control's maximum is still the tier C plane's 0");
 
     // Thickness 0 sends the plane and draws F-203's plane byte for byte,
-    // AC10.
+    // AC10. The restore already set the control to 0, so the field's
+    // change event cannot fire again, the commit riding the page's own
+    // thickness commit, the same function the control's change listener
+    // calls.
     await clearLog(page);
-    await setThickness(page, 0, 0);
+    await page.evaluate(() => volumeThicknessCommit(viewports[0], "0"));
     await waitOut(page, "plane");
     assert.equal((await outSlabs(page)).length, 0, "thickness 0 sent no slab message, AC10");
     await waitPresented(page, 0);
@@ -864,14 +897,18 @@ async function observeRefusal(url, chromium, folder) {
       "no clamped value rode any request, obligation 2");
     assert.equal(await fingerprint(page, 0), heldFp,
       "the held slab keeps showing after the over-thickness refusal");
-    assert.equal((await state(page, 0)).thickness, 60,
-      "the control keeps the typed thickness, the worker the arbiter of refusal");
+    assert.equal((await state(page, 0)).thickness, 10,
+      "the refusal restored the held thickness from the drawn record, the lead ruling "
+      + "after slice 5 review pass 1 widening the index-only restore");
 
-    // The valid retry draws: back to the held 10 mm, the equal request
+    // The valid retry draws: the restore already returned the control to
+    // the held 10, so the field's change event cannot fire again, the
+    // commit riding the page's own thickness commit, the same function
+    // the control's change listener calls. The equal request
     // short-circuits, answers slabFacts and leaves the held slab showing,
     // byte for byte, AC14's retry half.
     await clearLog(page);
-    await setThickness(page, 0, 10);
+    await page.evaluate(() => volumeThicknessCommit(viewports[0], "10"));
     await waitOut(page, "slab");
     await waitSlabReply(page, 0);
     await page.waitForTimeout(800);
@@ -1062,6 +1099,204 @@ async function observeTrap(url, chromium, folder) {
   }
 }
 
+/**
+ * f-253-drawn-restore, the lead ruling after slice 5 review pass 1, on
+ * the GPU: a refusal restores the whole drawn state from the reply's
+ * drawn record, the held slab's own still index, thickness and blend, a
+ * scroll after the refusal sends the restored thickness and draws, and a
+ * refused MIP leaves the select on the held blend. Each restore
+ * assertion is red with only the index restored.
+ */
+async function observeDrawnRestore(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "axial");
+    await waitFacts(page, 0, 45000);
+    // The held slab: composite 10 mm at the still index 6.
+    await clearLog(page);
+    await setThickness(page, 0, 10);
+    const held = await waitOutMatch(page, "slab", { viewport: 0, index: STILL, thicknessMm: 10, blend: 0 });
+    await waitReply(page, held.id, true);
+    await waitPresented(page, 10);
+    const heldFp = await fingerprint(page, 0);
+
+    // The 60 mm refusal: the request goes out as typed and refuses
+    // slab-incomplete with the drawn record beside it, and the page
+    // restores the record's index, thickness and blend.
+    await clearLog(page);
+    await setThickness(page, 0, 60);
+    const refused60 = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 60 });
+    const refusal = await waitReply(page, refused60.id, false);
+    assert.equal(refusal.name, "slab-incomplete",
+      `the over-thickness refusal names itself, got ${JSON.stringify(refusal)}`);
+    assert.equal(refusal.drawn.index, STILL, "the refusal carries the held slab's drawn record");
+    assert.equal(refusal.drawn.thicknessMm, 10, "the drawn record names the held thickness");
+    assert.equal(refusal.drawn.blend, 0, "the drawn record names the held blend");
+    const restored = await state(page, 0);
+    assert.equal(restored.index, STILL, "the refusal restored the drawn still index");
+    assert.equal(restored.thickness, 10,
+      "the refusal restored the held thickness from the drawn record, red with only "
+      + "the index restored");
+    assert.equal(restored.blend, 0,
+      "the refusal restored the held blend from the drawn record, red with only "
+      + "the index restored");
+    const words = await slabWords(page, 0);
+    assert.equal(words.value, "10", "the thickness control shows the restored 10");
+    assert.equal(words.blend, "0", "the blend select shows the held Composite");
+    assert.equal(await fingerprint(page, 0), heldFp,
+      "the held slab keeps showing through the refusal, D3's agreement");
+
+    // The scroll after the refusal draws at the restored thickness: the
+    // request carries index 7 and the restored 10, answers slabFacts and
+    // the canvas changes, the cell not wedged at the refused 60.
+    await clearLog(page);
+    await page.evaluate(() => showIndex(viewports[0], 7));
+    const scrolled = await waitOutMatch(page, "slab", { viewport: 0, index: 7, thicknessMm: 10, blend: 0 });
+    await waitReply(page, scrolled.id, true);
+    await waitPresented(page, 10);
+    assert.equal((await state(page, 0)).index, 7, "the scroll left the page's index on 7");
+    assert.notEqual(await fingerprint(page, 0), heldFp,
+      "the scroll drew index 7's slab, the picture changed");
+    const drawnFp = await fingerprint(page, 0);
+
+    // The refused MIP: the reader's MIP pick and an over-thickness 60
+    // land in one commit frame, so one flush sends one slab request
+    // carrying both, it refuses, and the select returns to the held
+    // blend from the drawn record, AC19's rejected shape undone.
+    await clearLog(page);
+    await page.evaluate(() => {
+      const vp = viewports[0];
+      vp.dom.mprBlendSelect.value = "1";
+      vp.dom.mprBlendSelect.dispatchEvent(new Event("change"));
+      vp.dom.mprThickness.value = "60";
+      vp.dom.mprThickness.dispatchEvent(new Event("change"));
+    });
+    const mip = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 60, blend: 1 });
+    const mipRefusal = await waitReply(page, mip.id, false);
+    assert.equal(mipRefusal.name, "slab-incomplete", "the refused MIP names its refusal");
+    assert.equal(mipRefusal.drawn.blend, 0, "the drawn record names the held Composite");
+    const afterMip = await state(page, 0);
+    assert.equal(afterMip.blend, 0,
+      "the refused MIP restored the held blend, red with only the index restored");
+    assert.equal(afterMip.thickness, 10, "the refused MIP restored the held thickness");
+    assert.equal((await slabWords(page, 0)).blend, "0",
+      "the select shows the held Composite, never a blend the canvas is not drawing");
+    assert.equal(await fingerprint(page, 0), drawnFp,
+      "the held slab keeps showing through the refused MIP");
+    console.log("f-253-drawn-restore: the whole drawn state restored on every refusal");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * f-253-tier-restore, the lead ruling's no-record half, on tier C: every
+ * slab thickness refuses tier-c-unavailable and no drawn record comes
+ * back, the cell holding no slab, so the page restores thickness 0 and
+ * the shown stamp's index, and a scroll after the refusal sends the plane
+ * and draws it, the page's index left on the drawn plane, the review D1
+ * tier C case. Red with the restore leaving the thickness at 10, the
+ * scroll then sending the slab that refuses and the plane never drawing.
+ */
+async function observeTierRestore(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: TIER_C_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "axial");
+    await waitFacts(page, 0, 45000);
+    const planeFp = await fingerprint(page, 0);
+    await clearLog(page);
+    await setThickness(page, 0, 10);
+    const slab = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10 });
+    const refusal = await waitReply(page, slab.id, false);
+    assert.equal(refusal.name, "tier-c-unavailable", "the tier C slab request refuses by name");
+    assert.ok(!("drawn" in refusal),
+      "no drawn record rides the tier C refusal, the cell holding no slab");
+    const restored = await state(page, 0);
+    assert.equal(restored.thickness, 0,
+      "the page restored thickness 0, the cell holding no slab, the lead ruling's "
+      + "no-record half");
+    assert.equal(restored.index, STILL,
+      "the page's index returned to the shown stamp's plane, red with the index left "
+      + "at the refused 7");
+    assert.equal((await slabWords(page, 0)).value, "0",
+      "the thickness control shows the restored 0");
+    assert.equal(await fingerprint(page, 0), planeFp, "the plane keeps showing, AC11");
+
+    // The scroll after the refusal: thickness 0 sends the plane at the
+    // scrolled index, answers facts and draws it, the page's index left
+    // on the drawn plane.
+    await clearLog(page);
+    await page.evaluate(() => showIndex(viewports[0], 7));
+    const plane = await waitOutMatch(page, "plane", { viewport: 0, index: 7 });
+    await waitReply(page, plane.id, true);
+    await waitPresented(page, 0);
+    assert.equal((await state(page, 0)).index, 7,
+      "the page's index left on the drawn plane");
+    assert.notEqual(await fingerprint(page, 0), planeFp,
+      "the plane at index 7 drew, the picture changed");
+    console.log("f-253-tier-restore: the no-record restore and the drawn plane's index asserted");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * f-253-max-quiet, review N3, on the GPU: a window drag on a slab cell
+ * re-presents the held thickness every frame but sends no plane or slab
+ * request for the neighbouring MPR cell, the re-read running when the
+ * cell's held slab changes, the arrival mark that already completed, not
+ * on every presented frame.
+ */
+async function observeMaxQuiet(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await page.evaluate(() => setLayout(2, 1));
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "axial");
+    await pickSeries(page, 1, 1);
+    await mode(page, 1, "axial");
+    await waitFacts(page, 0, 45000);
+    await waitFacts(page, 1);
+    await setThickness(page, 0, 10);
+    const slab = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10 });
+    await waitReply(page, slab.id, true);
+    await waitPresented(page, 10);
+    // Cell 1's pass 6 re-read: the held slab's arrival marked it once, the
+    // equal plane request answering with the fresh maximum. The wait for
+    // its reply ends the marked window, so the drag's count starts clean.
+    const reread = await waitOutMatch(page, "plane", { viewport: 1 });
+    await waitReply(page, reread.id, true);
+
+    // The drag drives the flush: window messages for cell 0 and
+    // presented events at the held thickness both land.
+    await clearLog(page);
+    await page.evaluate(() => setTool("wl"));
+    const box = await page.locator('.cell[data-cell="0"]').boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 + 120, box.y + box.height / 2, { steps: 24 });
+    await page.mouse.up();
+    await waitOutMatch(page, "window", { viewport: 0 });
+    await waitPresented(page, 10);
+    const toOne = (await log(page)).filter((entry) => entry.dir === "out"
+      && entry.m.viewport === 1
+      && (entry.m.kind === "plane" || entry.m.kind === "slab"));
+    assert.deepEqual(toOne.map((entry) => entry.m.kind), [],
+      "the window drag on the slab cell sent the neighbouring MPR cell no request, N3");
+    console.log("f-253-max-quiet: the drag re-presented the slab and sent the neighbour nothing");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
 async function main() {
   ensureVolumeModule();
   const { chromium } = await loadPlaywright();
@@ -1073,14 +1308,20 @@ async function main() {
     writeFolder(folder);
     await observeTierSlab(server.url, chromium, folder);
     console.log("the tier C rows: all asserted");
+    await observeTierRestore(server.url, chromium, folder);
+    console.log("f-253-tier-restore: all asserted");
     await observePrimary(server.url, chromium, folder);
     console.log("f-253-primary: all asserted");
     await observeSurface(server.url, chromium, folder);
     console.log("f-253-surface: all asserted");
     await observeRefusal(server.url, chromium, folder);
     console.log("f-253-refusal-retry: all asserted");
+    await observeDrawnRestore(server.url, chromium, folder);
+    console.log("f-253-drawn-restore: all asserted");
     await observeOwnership(server.url, chromium, folder);
     console.log("f-253-ownership: all asserted");
+    await observeMaxQuiet(server.url, chromium, folder);
+    console.log("f-253-max-quiet: all asserted");
     await observeCursorSlab(server.url, chromium, folder);
     console.log("the cursor row: all asserted");
     ensureVolumeTrapProbe();

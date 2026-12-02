@@ -18055,15 +18055,31 @@ function volumeThicknessCommit(vp, value) {
   volumeSchedule();
 }
 
-// The refused slab reply's restore, a pure rule over the reply: the drawn
-// still index comes back from the drawn record's index, the held slab's
-// own, so the page's next request asks for what the canvas shows. A
-// refusal whose frame did not resolve carries no drawn record and
-// restores nothing, N1's lead ruling after slice 3b review pass 7.
+// The refused slab reply's restore, a pure rule over the reply: the whole
+// drawn state comes back from the drawn record, the held slab's own
+// fields, so the worker, the controls and the canvas agree again, slice 4
+// pass 1's D3, the lead ruling after slice 5 review pass 1 widening slice
+// 3b's index-only restore. The still index, the thickness and the blend
+// ride the record's own fields. A refusal whose reply carries no drawn
+// record, the cell holding no slab, restores thickness 0 and the shown
+// stamp's index, so the cell returns to the plane it shows, the tier C
+// scroll's shape: tier C never draws a slab, so every slab request there
+// refuses without one. The thickness and the blend ride the record only,
+// a record field leaving the held value standing, never an undefined
+// write, and a blend code outside the wire's 0..3 doing the same.
 function volumeSlabRefusalRestore(vp, reply) {
   const drawn = reply && reply.drawn;
-  if (!drawn || !Number.isFinite(drawn.index)) return;
-  vp.mprIndex = drawn.index;
+  if (drawn && Number.isFinite(drawn.index)) {
+    vp.mprIndex = drawn.index;
+    if (Number.isFinite(drawn.thicknessMm)) vp.mprThicknessMm = drawn.thicknessMm;
+    if (Number.isInteger(drawn.blend) && drawn.blend >= 0 && drawn.blend <= 3) {
+      vp.mprBlend = drawn.blend;
+    }
+    return;
+  }
+  vp.mprThicknessMm = 0;
+  const stamp = vp.mprShownStamp;
+  if (stamp && Number.isFinite(stamp.index)) vp.mprIndex = stamp.index;
 }
 
 // The slab readout's words: the latest reply record's sample count and
@@ -18152,9 +18168,13 @@ function volumeReply(message, source) {
 // drew into the cell's canvas: the readout under the pointer is re-asked,
 // one batched request per frame, so it names the plane the cell now shows.
 // The payload's drawn thickness, bytes 28..32, is what the readout shows
-// as the drawn thickness, F-253 slice 3b's payload rule, and any held
+// as the drawn thickness, F-253 slice 3b's payload rule, and a held
 // slab's change marks every other MPR cell's maximum for a re-read, pass
-// 6 of slice 3b, the budget the admission charges being shared.
+// 6 of slice 3b, the budget the admission charges being shared. N3, slice
+// 5 review pass 1: the change is the drawn thickness moving between
+// presented frames, the charge following the held thickness, so a window
+// drag, a resize or a blend change on a slab cell re-presents the same
+// thickness and re-reads nothing.
 function volumeEvents(events) {
   if (!Array.isArray(events)) return;
   for (const event of events) {
@@ -18164,7 +18184,7 @@ function volumeEvents(events) {
     const drawn = Number(event.slabThickness);
     if (Number.isFinite(drawn)) {
       const slab = drawn > 0;
-      if (slab || vp.mprDrawnSlab) {
+      if (drawn !== vp.mprDrawnThickness) {
         for (const other of viewports) {
           if (other && other !== vp && mprCell(other) && other.mprResidency) {
             other.mprMaxDirty = true;
@@ -18752,8 +18772,9 @@ function volumeSendPlane(vp) {
 // fields the layout path reads one shape of, with the sample count and
 // the trailing maximum beside them, so the control's max re-reads from
 // the latest record on its next paint. The F-203 generation and residency
-// discard applies unchanged, and a refused reply restores the drawn still
-// index from the reply's drawn record. The control's maximum never comes
+// discard applies unchanged, and a refused reply restores the whole
+// drawn state from the reply's drawn record, the lead ruling after slice
+// 5 review pass 1. The control's maximum never comes
 // from a refused reply: the refusal's own field names the requested
 // frame, pass 6 of slice 3b, so the max waits for the next admitted
 // record.
@@ -19062,6 +19083,12 @@ function volumeTrap() {
     // thickness and blend survive it, so the first request after the
     // re-stage is `slab` when the thickness is above 0.
     vp.mprMaxDirty = false;
+    // N2, slice 5 review pass 1: the trap's reset clears the drawn-slab
+    // state the stack return clears, the same two writes the MPR exit
+    // makes, so the two reset lists agree, the next presented event
+    // overwriting them either way.
+    vp.mprDrawnSlab = false;
+    vp.mprDrawnThickness = 0;
     // F-252. The trap's reset drops the stamp and the layer with the rest.
     vp.mprShownStamp = null;
     clearCursor(vp);
