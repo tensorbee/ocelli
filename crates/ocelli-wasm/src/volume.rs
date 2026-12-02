@@ -11980,16 +11980,23 @@ mod tests {
             // until the bind step's own reset proves otherwise.
             let seen_after_bind = std::cell::Cell::new(true);
             let applied = std::cell::Cell::new(0);
+            // Steps the loop ran after the failing one, which must stay 0.
+            let failed = std::cell::Cell::new(false);
+            let ran_after_failure = std::cell::Cell::new(0);
             let answer = rebind_loop(
                 flag.get(),
                 has_slab,
                 |step| {
+                    if failed.get() {
+                        ran_after_failure.set(ran_after_failure.get() + 1);
+                    }
                     // The stored rebind fails after the bind, the arm
                     // leaving through its own error with the flag
                     // already reset and a slab row's rebind never
                     // reached.
                     if step == RebindStep::RebindStored {
                         seen_after_bind.set(flag.get());
+                        failed.set(true);
                         return Err("the stored rebind is refused".to_owned());
                     }
                     Ok(())
@@ -12017,6 +12024,12 @@ mod tests {
                 !seen_after_bind.get(),
                 "the step after the bind read the flag already false, \
                  the reset sitting at the bind step inside the loop"
+            );
+            assert_eq!(
+                ran_after_failure.get(),
+                0,
+                "no step runs after the failing one, the loop stopping at \
+                 its first error"
             );
         }
     }
@@ -12096,6 +12109,7 @@ mod tests {
         let pushed = std::cell::Cell::new(false);
         let fell_back = std::cell::Cell::new(false);
         let order = std::cell::Cell::new(0);
+        let fallback_saw = std::cell::Cell::new(usize::MAX);
         let answer = pollster::block_on(reshow_failure_arm(
             crate::surface_state::MovePlan::Move {
                 to: crate::surface_state::SurfaceRow::Slab,
@@ -12106,6 +12120,9 @@ mod tests {
                 order.set(order.get() + 1);
             },
             || {
+                // The push has already run when the fallback starts, so a
+                // swapped order reads 0 here and the row goes red.
+                fallback_saw.set(order.get());
                 fell_back.set(true);
                 order.set(order.get() + 1);
                 std::future::ready(Ok::<(), String>(()))
@@ -12119,9 +12136,10 @@ mod tests {
             fell_back.get(),
             "a refused move back still leaves the plane fallback to run"
         );
+        assert_eq!(order.get(), 2, "the push and the fallback each ran once");
         assert_eq!(
-            order.get(),
-            2,
+            fallback_saw.get(),
+            1,
             "the push runs before the fallback, the arm's order"
         );
         assert!(
