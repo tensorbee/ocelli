@@ -6528,7 +6528,8 @@ pub fn volume_probe(handle: u32, viewport: u32, column: u32, row: u32) -> Vec<u8
 }
 
 /// The cursor from an MPR source pixel: the patient point of the cell's
-/// held plane pixel, its residency's Frame of Reference UID, and one
+/// held plane pixel, or on a slab cell the slab's centre plane's pixel,
+/// its residency's Frame of Reference UID, and one
 /// fixed answer per target viewport. The reply is the fixed 88-byte
 /// header plus one fixed 68-byte record per target, and a refused call is
 /// the probe refusal's own 32-byte record. One patient point and one UID,
@@ -11545,10 +11546,12 @@ mod tests {
         assert!(bound, "the gpu-shaped cell bind was refused");
         let handle = volume_construct(90, 0);
         assert_ne!(handle, 0);
-        // The host cannot run a GPU cell's plane draw, the wasm32 glue's
-        // own, so the plane leg stands in the state a drawn axial plane at
-        // k = 2 leaves, `held_named_plane_state`'s contract.
-        held_named_plane_state(handle, 1, 2.0);
+        // The plane leg is the real host path, `prepare_plane_draw` then
+        // `commit_plane_drawn` with `drew` false, what
+        // `draw_and_commit_plane` runs without its GPU half: only the GPU
+        // half, the graph's draw order and its blit, needs a device. The
+        // commit lands the state a drawn axial plane at k = 2 leaves.
+        draw_plane_leg(handle, 1, 2.0);
         assert_eq!(volume_slab(handle, 0, 1, 5.0, 0.0, 0.0, 2.0, 0), 1);
         let record = volume_cursor_cell(handle, 0, 1, 2, &[0]);
         assert_eq!(record.len(), CURSOR_HEADER_BYTES + CURSOR_TARGET_BYTES);
@@ -11586,9 +11589,10 @@ mod tests {
         assert!(bound, "the gpu-shaped cell bind was refused");
         let handle = volume_construct(91, 0);
         assert_ne!(handle, 0);
-        // The plane leg as the row above stands it in: the state a drawn
-        // axial plane at k = 2 leaves.
-        held_named_plane_state(handle, 1, 2.0);
+        // The plane leg as the row above drives it: `prepare_plane_draw`
+        // then `commit_plane_drawn` with `drew` false, the real host path
+        // whose only device half is the graph's draw order and its blit.
+        draw_plane_leg(handle, 1, 2.0);
         assert_eq!(volume_slab(handle, 0, 1, 5.0, 0.0, 0.0, 2.0, 0), 1);
         let record = volume_cursor_cell(handle, 0, 1, 2, &[0]);
         let view = cursor_target(&record, 0);
@@ -11600,6 +11604,52 @@ mod tests {
         assert_exact(point[2], 5.0, "the refused slab moved nothing");
         let view = cursor_target(&record, 0);
         assert_exact(view.index, 5.0, "the stamp stays on the admitted slab");
+    }
+
+    #[test]
+    fn the_cursor_on_a_coronal_slab_answers_inside_a_4_by_9_grid() {
+        // S1 of the cursor slab review, the same fixture and the same
+        // plane leg as the row above: the cell draws the axial plane at
+        // k = 2 through `prepare_plane_draw` and `commit_plane_drawn`,
+        // then an admitted coronal slab at index 1 with thickness 1.0.
+        // PS3.3 C.7.6.2.1.1, Equation C.7.6.2.1-1 with Table C.7-10: the
+        // voxels sit at (1.0 i, 0.5 j, 1.0 k), so the coronal still frame
+        // at index 1 is the plane y = 1 * 0.5 = 0.5, the row spacing's
+        // own step. In LPS the coronal display's right is +x and its down
+        // is -z, so the still frame's grid runs 4 columns of 1.0 mm along
+        // +x and 9 rows of 1.0 mm along -z from the slice at k = 8: a 4
+        // by 9 grid. The source pixel (1, 5) sits at (1 * 1.0, 0.5,
+        // 8 - 5) = (1.0, 0.5, 3.0), and the page point is (1.5, 5.5),
+        // inside the grid. A 4 by 4 axial grid is square, so only this
+        // row pins `cursor_hold`'s width and height apart: the axial rows
+        // above survive the two swapped. The stamp names the slab's still
+        // frame, coronal at 1.
+        reset();
+        stage_cursor_slab_series(93);
+        let bound =
+            with_worker(|worker| worker.bind_gpu_cell(0, 8.0, 8.0, 1.0).is_ok()).unwrap_or(false);
+        assert!(bound, "the gpu-shaped cell bind was refused");
+        let handle = volume_construct(93, 0);
+        assert_ne!(handle, 0);
+        draw_plane_leg(handle, 1, 2.0);
+        assert_eq!(volume_slab(handle, 0, 3, 1.0, 0.0, 0.0, 1.0, 0), 1);
+        let record = volume_cursor_cell(handle, 0, 1, 5, &[0]);
+        assert_eq!(record.len(), CURSOR_HEADER_BYTES + CURSOR_TARGET_BYTES);
+        let (point, frame) = cursor_header(&record);
+        assert_exact(point[0], 1.0, "pixel (1, 5)'s x on the centre plane");
+        assert_exact(point[1], 0.5, "pixel (1, 5)'s y on the centre plane");
+        assert_exact(point[2], 3.0, "pixel (1, 5)'s z on the centre plane");
+        assert_eq!(frame, FRAME_OF_REFERENCE, "the source residency's UID");
+        let view = cursor_target(&record, 0);
+        assert_eq!(view.status, CursorStatus::Kept.code(), "the point is on it");
+        assert_exact(view.moved_index, 0.0, "the follow kept the index");
+        assert_exact(view.distance_mm, 0.0, "the held plane's signed offset");
+        assert_exact(view.page[0], 1.5, "the page column");
+        assert_exact(view.page[1], 5.5, "the page row");
+        assert_eq!(view.mode, 3, "the slab's stamp mode");
+        assert_exact(view.index, 1.0, "the slab's still index");
+        assert_eq!(view.threshold, 0, "the 0 mm offset is inside the threshold");
+        assert_eq!(view.outside, 0, "the page point is inside the slab grid");
     }
 
     #[test]
@@ -16706,6 +16756,35 @@ mod tests {
             // clears, the surface back on the plane row.
             cell.slab = None;
         });
+    }
+
+    /// The cursor rows' plane leg, the real host path the wasm32 glue's
+    /// `show_plane` runs without its GPU half: the draw's own
+    /// `prepare_plane_draw`, then the success arm's own
+    /// `commit_plane_drawn` with `drew` false, because no record exists
+    /// to take and no event lands on the host. Only the GPU half, the
+    /// graph's draw order and its blit, needs a device, D4's lead ruling
+    /// after slice 4 review pass 1. The commit lands the cell state a
+    /// drawn plane leaves, never state built by hand.
+    fn draw_plane_leg(handle: u32, mode: u32, index: f64) {
+        with_worker(|worker| {
+            let prep = worker
+                .prepare_plane_draw(handle, 0, mode, index, 0.0, 0.0)
+                .unwrap_or_else(|r| unreachable!("the named draw prepares: {r:?}"));
+            worker
+                .commit_plane_drawn(
+                    0,
+                    u64::from(handle),
+                    prep.cell_index,
+                    prep.request,
+                    prep.cell_plane,
+                    prep.facts,
+                    false,
+                    0,
+                )
+                .unwrap_or_else(|(r, _)| unreachable!("the drawn plane commits: {r:?}"));
+        })
+        .unwrap_or_else(|| unreachable!("the worker thread local is always present"));
     }
 
     /// The amendment 2 rows' plane draw, the real path the wasm32 glue's
