@@ -1233,3 +1233,7 @@ The snapshot property holds, and pass 5 drove eight per-field mutations red. The
 - **S1.** The max-quiet row waits for the re-read after the presented 10, never the cell's entry plane request.
 
 Implemented by a Claude implementer under the hybrid rule, reviewed by a separate agent.
+
+## Lead rulings after slice 5 review pass 6, 2026-12-02
+
+- **D1, the turn belongs to the snapshot.** The drawn snapshot records the planar turn the shown picture is displayed at. An accepted reply writes it with the reader's turn at that moment (0 after a mode switch). The reader's own rotation of the shown picture (the rotate button, the wheel and drag rotate, a reset) updates it while the cell is on the snapshot's mode. A mode switch's reset to 0 does not, because the picture has not changed. Every refusal of the cell's newest request restores the turn from the snapshot, whatever the modes. `mprDrawnRotation` goes. Rows: switching away and back in one frame with the newest axial refused restores the axial turn. An accepted switch then a refused switch shows the accepted plane at its own turn, not the earlier plane's. The earlier cases stay green. The README and more.html turn sentence states the rule.
