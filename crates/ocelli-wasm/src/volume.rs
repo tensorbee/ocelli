@@ -13334,7 +13334,9 @@ mod tests {
     /// rebind fails after the bind, and reads the flag that step saw
     /// when it ran. Red when the reset moves after the rebind loop, the
     /// failing step then reading the flag still true where the bind
-    /// happened.
+    /// happened, and when a later step runs after the failing one, the
+    /// loop then continuing after a failure that the `rebind_loop` doc's
+    /// "no later step running" promises never happens.
     #[test]
     fn the_rebind_flag_resets_at_the_bind_step_inside_the_loop() {
         for has_slab in [false, true] {
@@ -13466,7 +13468,9 @@ mod tests {
     /// move back still leaves the refusal push and the plane fallback to
     /// run, the arm answering the fallback's result, never the move's
     /// own refusal. Red when the arm returns early on a failed move
-    /// back, the push and the fallback then never running.
+    /// back, the push and the fallback then never running, and when the
+    /// fallback runs before the push, the arm's order then naming the
+    /// fallback first.
     #[test]
     fn the_failure_arm_keeps_going_after_a_refused_move_back() {
         // A refused move back: the push and the fallback still run, the

@@ -908,3 +908,108 @@ describe("F203 slice D page halves", () => {
     expect(probes).toEqual([[vp, 2, 1], [vp, 2, 1]]);
   });
 });
+
+describe("F253 slice 5 page halves", () => {
+  it("sends the plane at thickness 0 and the slab above it, Q1's selection rule", () => {
+    // The plan's binding sentence: the page sends `plane` at thickness 0
+    // and `slab` above 0, a selection rule with no arithmetic. The values
+    // are synthetic.
+    const p = page(["volumeSlabSelection"]);
+    expect(p.call("volumeSlabSelection", 0)).toBe("plane");
+    expect(p.call("volumeSlabSelection", -0)).toBe("plane");
+    expect(p.call("volumeSlabSelection", -1)).toBe("plane");
+    expect(p.call("volumeSlabSelection", Number.NaN)).toBe("plane");
+    expect(p.call("volumeSlabSelection", 4.8)).toBe("slab");
+    expect(p.call("volumeSlabSelection", 0.05)).toBe("slab");
+  });
+
+  it("commits the typed thickness as typed, never clamped to the input's max, N2", () => {
+    // Slice 3b review pass 4's N2: a clamped range value is never sent as
+    // a new request. The input's max names 3.2, the latest reply's
+    // maximum, and the reader commits 6.4 above it: the commit keeps 6.4,
+    // because the worker refuses an over-thickness by name and keeps the
+    // drawn view, so no clamped value rides a request.
+    let scheduled = 0;
+    const vp = { mprThicknessMm: 0, mprPlaneDirty: false, dom: { mprThickness: { max: "3.2" } } };
+    const p = page(["volumeThicknessCommit"], {
+      volumeSchedule: () => { scheduled += 1; },
+    });
+    p.call("volumeThicknessCommit", vp, "6.4");
+    expect(vp.mprThicknessMm).toBe(6.4);
+    expect(vp.mprPlaneDirty).toBe(true);
+    expect(scheduled).toBe(1);
+    // A value the field did not parse leaves the held thickness alone and
+    // sends nothing.
+    p.call("volumeThicknessCommit", vp, "not-a-number");
+    expect(vp.mprThicknessMm).toBe(6.4);
+    expect(scheduled).toBe(1);
+  });
+
+  it("restores the drawn still index from a refused slab reply's drawn record", () => {
+    // The plan's page sentence: a refused reply restores the drawn still
+    // index from the reply's drawn record. A refusal whose frame did not
+    // resolve carries no drawn record and restores nothing, N1's lead
+    // ruling after slice 3b review pass 7.
+    const p = page(["volumeSlabRefusalRestore"]);
+    const vp = { mprIndex: 2 };
+    p.call("volumeSlabRefusalRestore", vp, {
+      ok: false, name: "slab-incomplete", drawn: { index: 5 },
+    });
+    expect(vp.mprIndex).toBe(5);
+    const kept = { mprIndex: 7 };
+    p.call("volumeSlabRefusalRestore", kept, { ok: false, name: "slab-budget" });
+    expect(kept.mprIndex).toBe(7);
+    p.call("volumeSlabRefusalRestore", kept, { ok: false, drawn: {} });
+    expect(kept.mprIndex).toBe(7);
+    p.call("volumeSlabRefusalRestore", kept, null);
+    expect(kept.mprIndex).toBe(7);
+  });
+
+  it("re-reads every other MPR cell's maximum when a cell's held slab changes, pass 6 of slice 3b", () => {
+    // Pass 6's ruling: the shown maximum is computed on read, never
+    // stored, so the page re-reads a cell's maximum whenever any cell's
+    // held slab changes. A presented event naming a slab draw on cell 0
+    // marks the other MPR cell's re-read and adopts the drawn thickness
+    // the payload carries, and a plane draw after a slab marks it again,
+    // the held slab having gone. The stack cell and the drawing cell
+    // itself are not marked, the drawing cell's own reply record already
+    // being fresh.
+    let scheduled = 0;
+    const slabCell = { cell: 0, mprResidency: 9, mprDrawnSlab: false, mprDrawnThickness: 0 };
+    const otherCell = { cell: 1, mprResidency: 9, mprMaxDirty: false };
+    const stackCell = { cell: 2, mprResidency: 0, mprMaxDirty: false };
+    const p = page(["volumeEvents"], {
+      viewports: [slabCell, otherCell, stackCell] as unknown,
+      mprCell: (vp: { cell: number }) => vp.cell !== 2,
+      volumeSchedule: () => { scheduled += 1; },
+      syncVolumeBar: () => undefined,
+      valueState: { cell: -1, column: -1, row: -1 },
+      volumeRequestProbe: () => undefined,
+    });
+    // A plane draw on cell 0: no held slab before or after, no re-read.
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 9, slabThickness: 0 }]);
+    expect(otherCell.mprMaxDirty).toBe(false);
+    expect(scheduled).toBe(0);
+    // The first slab draw: the other MPR cell's maximum is re-read.
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 9, slabThickness: 10 }]);
+    expect(otherCell.mprMaxDirty).toBe(true);
+    expect(stackCell.mprMaxDirty).toBe(false);
+    expect(scheduled).toBe(1);
+    expect(slabCell.mprDrawnSlab).toBe(true);
+    expect(slabCell.mprDrawnThickness).toBe(10);
+    // Another slab draw at a new thickness: the held bytes changed, so
+    // the re-read marks again.
+    otherCell.mprMaxDirty = false;
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 9, slabThickness: 5 }]);
+    expect(otherCell.mprMaxDirty).toBe(true);
+    expect(scheduled).toBe(2);
+    // The plane draw after a slab: the held slab went, the re-read marks.
+    otherCell.mprMaxDirty = false;
+    slabCell.mprDrawnSlab = true;
+    p.call("volumeEvents", [{ kind: "presented", viewport: 0, residency: 9, slabThickness: 0 }]);
+    expect(otherCell.mprMaxDirty).toBe(true);
+    expect(scheduled).toBe(3);
+    expect(slabCell.mprDrawnSlab).toBe(false);
+    expect(slabCell.mprDrawnThickness).toBe(0);
+  });
+});

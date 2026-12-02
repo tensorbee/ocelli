@@ -1081,6 +1081,16 @@
       </label>
       <label class="mpr-angle" hidden>H <input class="mpr-angle-x" type="number" step="1" value="0" aria-label="Oblique horizontal angle"></label>
       <label class="mpr-angle" hidden>V <input class="mpr-angle-y" type="number" step="1" value="0" aria-label="Oblique vertical angle"></label>
+      <label class="mpr-slab-thickness" hidden>Thickness <input class="mpr-thickness" type="number" min="0" step="0.1" value="0" aria-label="Slab thickness in millimetres"></label>
+      <label class="mpr-slab-blend" hidden>Blend
+        <select class="mpr-blend-select" aria-label="Slab blend">
+          <option value="0">Composite</option>
+          <option value="1">MIP</option>
+          <option value="2">MinIP</option>
+          <option value="3">Average</option>
+        </select>
+      </label>
+      <span class="mpr-slab-readout" hidden></span>
     </div>
     <div class="remote-wrap" hidden></div>
   </div>
@@ -2288,6 +2298,17 @@ function blankViewport(cell) {
     // F-252. The mode and index the last accepted facts reply's plane
     // message carried, the commit rule's record of what the cell shows.
     mprShownStamp: null,
+    // F-253. The cell's held slab controls. mprThicknessMm is the
+    // committed thickness in millimetres, 0 a plane, and mprBlend the
+    // blend wire code, 0 composite, 1 MIP, 2 MinIP, 3 average. Both
+    // survive a trap respawn, so the first request after the re-stage is
+    // `slab` when the thickness is above 0. mprMaxDirty marks the shown
+    // maximum's re-read another cell's held slab changed, pass 6 of slice
+    // 3b, and mprDrawnSlab with mprDrawnThickness record what the
+    // presented payload last named, the drawn thickness the readout
+    // shows, bytes 28..32.
+    mprThicknessMm: 0, mprBlend: 0,
+    mprMaxDirty: false, mprDrawnSlab: false, mprDrawnThickness: 0,
     dom: null
   };
 }
@@ -16037,6 +16058,9 @@ function ensureViewport(cell) {
       mprSelect: node.querySelector(".mpr-select"),
       mprAngleX: node.querySelector(".mpr-angle-x"),
       mprAngleY: node.querySelector(".mpr-angle-y"),
+      mprThickness: node.querySelector(".mpr-thickness"),
+      mprBlendSelect: node.querySelector(".mpr-blend-select"),
+      mprSlabReadout: node.querySelector(".mpr-slab-readout"),
       corners: {
         tl: node.querySelector(".overlay.tl"),
         tr: node.querySelector(".overlay.tr"),
@@ -16086,6 +16110,23 @@ function ensureViewport(cell) {
     };
     readAngle(vp.dom.mprAngleX, "mprHorizontal");
     readAngle(vp.dom.mprAngleY, "mprVertical");
+    // F-253. The slab controls commit on change, never on input: a drag's
+    // drafts send nothing. The thickness goes out as typed, the selection
+    // between plane and slab rides the batched flush, and a blend change
+    // rides the repeated slab message the batching already sends, so a
+    // blend change at thickness 0 sends nothing at all.
+    vp.dom.mprThickness.addEventListener("change", () => volumeThicknessCommit(vp, vp.dom.mprThickness.value));
+    vp.dom.mprThickness.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") vp.dom.mprThickness.blur();
+    });
+    vp.dom.mprBlendSelect.addEventListener("change", () => {
+      const blend = Number(vp.dom.mprBlendSelect.value);
+      if (!Number.isInteger(blend) || blend < 0 || blend > 3) return;
+      vp.mprBlend = blend;
+      if (!mprCell(vp) || !(vp.mprThicknessMm > 0)) return;
+      vp.mprPlaneDirty = true;
+      volumeSchedule();
+    });
     node.addEventListener("dragover", (event) => onCellDragOver(vp, event));
     node.addEventListener("dragleave", (event) => {
       if (!node.contains(event.relatedTarget)) node.classList.remove("drop-target");
@@ -17993,6 +18034,52 @@ function volumePlaneFields(vp) {
   };
 }
 
+// F-253's selection rule, Q1's, with no arithmetic: thickness 0 sends
+// F-203's plane, above 0 sends the slab. The worker refuses a `slab`
+// message at 0 by name, so the rule is the page's own and total.
+function volumeSlabSelection(thicknessMm) {
+  return thicknessMm > 0 ? "slab" : "plane";
+}
+
+// The thickness control's commit, on the input's change event and never
+// on input. The committed value goes out as typed: no clamp to the
+// input's max stands between the reader and the request, because the
+// worker refuses an over-thickness by name and keeps the drawn view, so
+// a clamped value is never sent as a new request, slice 3b review pass
+// 4's N2.
+function volumeThicknessCommit(vp, value) {
+  const thickness = Number(value);
+  if (!Number.isFinite(thickness)) return;
+  vp.mprThicknessMm = thickness;
+  vp.mprPlaneDirty = true;
+  volumeSchedule();
+}
+
+// The refused slab reply's restore, a pure rule over the reply: the drawn
+// still index comes back from the drawn record's index, the held slab's
+// own, so the page's next request asks for what the canvas shows. A
+// refusal whose frame did not resolve carries no drawn record and
+// restores nothing, N1's lead ruling after slice 3b review pass 7.
+function volumeSlabRefusalRestore(vp, reply) {
+  const drawn = reply && reply.drawn;
+  if (!drawn || !Number.isFinite(drawn.index)) return;
+  vp.mprIndex = drawn.index;
+}
+
+// The slab readout's words: the latest reply record's sample count and
+// maximum, and the drawn thickness the presented payload named, bytes
+// 28..32. No record, no words.
+function volumeSlabReadout(facts, drawnThicknessMm) {
+  if (!facts || !Number.isFinite(facts.maxThicknessMm)) return "";
+  const count = Number.isFinite(facts.sampleCount)
+    ? facts.sampleCount + " samples, "
+    : "";
+  const drawn = Number.isFinite(drawnThicknessMm)
+    ? ", drawn " + Number(drawnThicknessMm).toFixed(2) + " mm"
+    : "";
+  return count + "max " + Number(facts.maxThicknessMm).toFixed(2) + " mm" + drawn;
+}
+
 // The volume worker cohort. Null until the first cell enters an MPR mode:
 // no volume-module byte is fetched at page open, because the worker loads
 // the wasm module on its first bind and the page spawns the worker on the
@@ -18064,12 +18151,31 @@ function volumeReply(message, source) {
 // The drained ring's events. The presented event tells the page the worker
 // drew into the cell's canvas: the readout under the pointer is re-asked,
 // one batched request per frame, so it names the plane the cell now shows.
+// The payload's drawn thickness, bytes 28..32, is what the readout shows
+// as the drawn thickness, F-253 slice 3b's payload rule, and any held
+// slab's change marks every other MPR cell's maximum for a re-read, pass
+// 6 of slice 3b, the budget the admission charges being shared.
 function volumeEvents(events) {
   if (!Array.isArray(events)) return;
   for (const event of events) {
     if (!event || event.kind !== "presented" || !Number.isInteger(event.viewport)) continue;
     const vp = viewports[event.viewport];
     if (!vp || !mprCell(vp) || event.residency !== vp.mprResidency) continue;
+    const drawn = Number(event.slabThickness);
+    if (Number.isFinite(drawn)) {
+      const slab = drawn > 0;
+      if (slab || vp.mprDrawnSlab) {
+        for (const other of viewports) {
+          if (other && other !== vp && mprCell(other) && other.mprResidency) {
+            other.mprMaxDirty = true;
+          }
+        }
+        volumeSchedule();
+      }
+      vp.mprDrawnSlab = slab;
+      vp.mprDrawnThickness = drawn;
+      syncVolumeBar(vp);
+    }
     if (valueState.cell === vp.cell && valueState.column >= 0) {
       volumeRequestProbe(vp, valueState.column, valueState.row);
     }
@@ -18100,6 +18206,17 @@ function volumeFlush() {
     }
     if (vp.mprPlaneDirty) {
       vp.mprPlaneDirty = false;
+      // The fresh request's own reply re-reads the shown maximum, so a
+      // pending re-read folds into it instead of sending twice.
+      vp.mprMaxDirty = false;
+      volumeSendPlane(vp);
+    } else if (vp.mprMaxDirty) {
+      // Pass 6 of slice 3b: the shown maximum is computed on read, never
+      // stored, so when another cell's held slab changed, the cell's
+      // equal request is sent again and the fresh record re-reads the
+      // maximum. An equal slab request short-circuits and an equal plane
+      // request redraws equal content, neither a re-stage.
+      vp.mprMaxDirty = false;
       volumeSendPlane(vp);
     }
     if (vp.mprProbeDirty) {
@@ -18278,6 +18395,12 @@ function volumeLeaveCell(vp) {
   vp.mprWindowDirty = false;
   vp.mprResizeDirty = false;
   vp.mprProbeDirty = false;
+  // F-253. The stack return drops the slab read state with the mode: the
+  // worker's release dropped the cell's slab, so nothing is drawn and no
+  // re-read is pending.
+  vp.mprMaxDirty = false;
+  vp.mprDrawnSlab = false;
+  vp.mprDrawnThickness = 0;
   // A named plane's still index lived in viewIndex, D8: the stack image
   // the cell left with comes back, so the stack view and the series'
   // remembered position are the reader's own.
@@ -18599,6 +18722,19 @@ function volumeSendPlane(vp) {
   const fields = volumePlaneFields(vp);
   if (!fields) return;
   const generation = vp.mprGeneration;
+  // F-253. The selection between the plane and the slab rides the same
+  // batching and the same generation and residency discard, one request
+  // per dirty cell per frame, Q1's rule through volumeSlabSelection.
+  if (volumeSlabSelection(vp.mprThicknessMm) === "slab") {
+    volumeSend({
+      kind: "slab", id: volumeNextId++, generation,
+      series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
+      mode: fields.mode, index: fields.index,
+      horizontal: fields.horizontal, vertical: fields.vertical,
+      thicknessMm: vp.mprThicknessMm, blend: vp.mprBlend,
+    }, null, (reply) => volumeSlabReply(vp, generation, fields, reply));
+    return;
+  }
   // F-252. The closure records the mode and index its plane message
   // carried, so the accepted facts reply stamps what the cell shows with
   // them and the cursor's commit rule can compare the worker's echo
@@ -18610,6 +18746,49 @@ function volumeSendPlane(vp) {
     mode: fields.mode, index: fields.index,
     horizontal: fields.horizontal, vertical: fields.vertical,
   }, null, (reply) => volumePlaneReply(vp, generation, fields.mode, fields.index, reply));
+}
+
+// The slab reply. An accepted reply's record is the slab's own: the facts
+// fields the layout path reads one shape of, with the sample count and
+// the trailing maximum beside them, so the control's max re-reads from
+// the latest record on its next paint. The F-203 generation and residency
+// discard applies unchanged, and a refused reply restores the drawn still
+// index from the reply's drawn record. The control's maximum never comes
+// from a refused reply: the refusal's own field names the requested
+// frame, pass 6 of slice 3b, so the max waits for the next admitted
+// record.
+function volumeSlabReply(vp, generation, fields, reply) {
+  if (generation !== vp.mprGeneration || !mprCell(vp)) return;
+  if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
+    volumeRefuseSentence(reply);
+    volumeSlabRefusalRestore(vp, reply);
+    syncVolumeBar(vp);
+    return;
+  }
+  // F-252. The accepted reply stamps what the cell shows with the mode
+  // and index its slab message carried, the slab's centre plane the
+  // cursor reads, the sprint merge review's D1 ruling.
+  vp.mprShownStamp = { mode: fields.mode, index: fields.index };
+  vp.mprFacts = {
+    width: reply.width, height: reply.height,
+    columnMm: reply.columnMm, rowMm: reply.rowMm,
+    absent: reply.absent, letters: reply.letters,
+    maxThicknessMm: reply.maxThicknessMm,
+    sampleCount: reply.sampleCount,
+  };
+  vp.mprWindow = {
+    center: reply.windowCentre,
+    width: reply.windowWidth,
+    fn: volumeWindowFnName(reply.windowFunction),
+  };
+  if (!vp.mprEntryWindow) vp.mprEntryWindow = { ...vp.mprWindow };
+  volumeLayout(vp);
+  // D3: each accepted facts reply repaints the letters, the corners and
+  // the scale from the record's own facts, the reply's applied window
+  // included, D4.
+  paintEdges(vp);
+  paintOverlays(vp);
+  syncVolumeBar(vp);
 }
 
 // A reply from a generation the page has left, or whose residency no
@@ -18632,6 +18811,10 @@ function volumePlaneReply(vp, generation, mode, index, reply) {
     width: reply.width, height: reply.height,
     columnMm: reply.columnMm, rowMm: reply.rowMm,
     absent: reply.absent, letters: reply.letters,
+    // F-253. The trailing slab maximum, computed after every plane draw,
+    // so the control shows the maximum before the first slab draw and it
+    // follows the still index, the ruling on review S3.
+    maxThicknessMm: reply.maxThicknessMm,
   };
   vp.mprWindow = {
     center: reply.windowCentre,
@@ -18783,6 +18966,32 @@ function syncVolumeBar(vp) {
   if (dom.mprAngleY.hidden !== !oblique) dom.mprAngleY.hidden = !oblique;
   if (dom.mprAngleX.value !== String(vp.mprHorizontal)) dom.mprAngleX.value = String(vp.mprHorizontal);
   if (dom.mprAngleY.value !== String(vp.mprVertical)) dom.mprAngleY.value = String(vp.mprVertical);
+  // F-253. The thickness and blend controls show in every MPR mode and
+  // hide in stack. The thickness input's max is the latest facts or
+  // slabFacts reply's maximum, re-read on every paint from the cell's own
+  // record, never a stored value of the page's own, pass 6 of slice 3b,
+  // and the readout prints the reply's sample count and maximum with the
+  // presented payload's drawn thickness beside them.
+  const slabShown = Boolean(vp.mprMode);
+  const thicknessLabel = dom.mprThickness.closest("label");
+  const blendLabel = dom.mprBlendSelect.closest("label");
+  if (thicknessLabel && thicknessLabel.hidden !== !slabShown) thicknessLabel.hidden = !slabShown;
+  if (blendLabel && blendLabel.hidden !== !slabShown) blendLabel.hidden = !slabShown;
+  if (thicknessLabel) {
+    const max = vp.mprFacts && Number.isFinite(vp.mprFacts.maxThicknessMm)
+      ? String(vp.mprFacts.maxThicknessMm)
+      : "";
+    if (dom.mprThickness.max !== max) dom.mprThickness.max = max;
+    if (dom.mprThickness.value !== String(vp.mprThicknessMm)) {
+      dom.mprThickness.value = String(vp.mprThicknessMm);
+    }
+  }
+  if (dom.mprBlendSelect.value !== String(vp.mprBlend)) {
+    dom.mprBlendSelect.value = String(vp.mprBlend);
+  }
+  const words = volumeSlabReadout(vp.mprFacts, vp.mprDrawnThickness);
+  if (dom.mprSlabReadout.textContent !== words) dom.mprSlabReadout.textContent = words;
+  if (dom.mprSlabReadout.hidden !== !words) dom.mprSlabReadout.hidden = !words;
 }
 
 // The spawn, or the respawn after a trap. The cohort's per-spawn state
@@ -18849,6 +19058,10 @@ function volumeTrap() {
     vp.mprWindowDirty = false;
     vp.mprResizeDirty = false;
     vp.mprProbeDirty = false;
+    // F-253. The re-read's mark dies with the spawn, while the held
+    // thickness and blend survive it, so the first request after the
+    // re-stage is `slab` when the thickness is above 0.
+    vp.mprMaxDirty = false;
     // F-252. The trap's reset drops the stamp and the layer with the rest.
     vp.mprShownStamp = null;
     clearCursor(vp);
