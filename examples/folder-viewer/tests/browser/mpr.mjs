@@ -105,54 +105,17 @@ import { spawnSync } from "node:child_process";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+// The launch args and the worker-realm adapter counter are the shared
+// module's, review N1 of F-253 slice 5 pass 1, so the two suites' values
+// cannot drift.
+import { GPU_ARGS, GPU_COUNT_WRAP } from "./gpu_env.mjs";
 
 const REPO = fileURLToPath(new URL("../../../../", import.meta.url));
 const STUDY = "2.25.2031100";
 const ASC = "2.25.2031101";
 const REV = "2.25.2031102";
 const SLICES = 20;
-const GPU_ARGS = ["--enable-unsafe-webgpu", "--enable-features=WebGPU", "--use-angle=metal", "--ignore-gpu-blocklist"];
 
-/**
- * The worker-realm GPU counter, the tier row's route prefix: every
- * `GPU.requestAdapter` and `GPUAdapter.requestDevice` in the volume
- * worker reports one console line, `[gpucount] ...`, so the row can assert
- * one detection per worker and that no device request failed. An adapter
- * request's line says whether it resolved, D1's lead ruling after review
- * pass 5: the tier C branch keys on those results, so a worker whose
- * `requestAdapter` resolved can never take it. A realm without WebGPU
- * answers `absent` and a realm with it answers `installed` before anything
- * else, N1's lead ruling after review pass 6: the marker is the
- * instrumentation's own answer, so a realm the prefix never instrumented
- * prints nothing and is red in the row instead of reading as an adapter
- * that answered null.
- */
-const GPU_COUNT_WRAP = `
-(() => {
-  const say = (line) => console.log("[gpucount] " + line);
-  if (!self.navigator.gpu || !self.GPU) { say("absent"); return; }
-  say("installed");
-  let adapters = 0;
-  const GA = self.GPU.prototype.requestAdapter;
-  self.GPU.prototype.requestAdapter = async function (...args) {
-    const adapter = await GA.apply(this, args);
-    adapters += 1;
-    say("adapter " + adapters + (adapter ? " resolved" : " null"));
-    return adapter;
-  };
-  const RD = self.GPUAdapter.prototype.requestDevice;
-  self.GPUAdapter.prototype.requestDevice = async function (descriptor) {
-    try {
-      const device = await RD.call(this, descriptor);
-      say("device ok " + ((descriptor && descriptor.label) || ""));
-      return device;
-    } catch (error) {
-      say("device FAILED " + String(error).slice(0, 80));
-      throw error;
-    }
-  };
-})();
-`;
 const CORONAL_LETTERS = ["R", "L", "H", "F"];
 const SAGITTAL_LETTERS = ["A", "P", "H", "F"];
 const ASPECT = 48 / 32;
