@@ -471,7 +471,9 @@ The display threshold and the page-pixel convention are the same module's
 plain functions and constants, re-exported through `ocelli_viewport::link`
 beside `HeldPlane`, so the rule exists once and no caller restates it:
 `DISPLAY_THRESHOLD_MM`, 5.0 mm, cornerstone3D 5.8.2's `ReferenceCursors`
-`displayThreshold`, with `within_display_threshold` its one comparison,
+`displayThreshold`, with `within_display_threshold` its one comparison, which
+is strict, `distance_mm.abs() < DISPLAY_THRESHOLD_MM`, so a point exactly 5 mm
+from the plane is hidden,
 `PAGE_PIXEL_CENTRE` with `page_from_index` and `index_from_page`, page pixel
 `c` covering `[c, c + 1)` with its centre at `c + 0.5`, and `page_inside`,
 `0 <= x <= width` and `0 <= y <= height`, edges included, a non-finite

@@ -381,7 +381,11 @@ device.
 
 `link` holds the geometry of linked scroll and reference lines over a list of
 planes that need not be uniformly spaced, which `SyncScene`'s `HeldPlane`
-cannot describe. F-209 added it. It is `no_std` with `alloc`, holds no state
+cannot describe, and the stack cursor a patient point drives: its projection
+`point_on_plane` into patient space, its inverse projection `locate_on_plane`
+back onto a plane, and the nearest-slice scan `nearest_slice_to_point` that
+picks the slice the point names. F-209 added the link geometry and F-252
+added the cursor. The module is `no_std` with `alloc`, holds no state
 and creates no device.
 
 The folder viewer copies the source's numeric window pair and resolved VOI
@@ -452,7 +456,9 @@ re-exports, so a caller of this module needs no dependency on `ocelli-volume`
 and no second copy of any rule exists here: `DISPLAY_THRESHOLD_MM`, 5.0 mm,
 `DEAD_ZONE_MM`, 0.5 mm, `PAGE_PIXEL_CENTRE`, `PlaneLocation`,
 `within_display_threshold`, `page_from_index`, `index_from_page` and
-`page_inside`. The rules themselves are described in `docs/lld/volumes.md`
+`page_inside`. `within_display_threshold` is strict, its comparison
+`abs(distance_mm) < DISPLAY_THRESHOLD_MM`, so a point exactly 5 mm from the
+plane is hidden. The rules themselves are described in `docs/lld/volumes.md`
 beside `HeldPlane::index_through_point`.
 
 `COPLANAR_DOT` is cornerstone3D 5.8.2's `areViewportsCoplanar` threshold and
@@ -480,10 +486,11 @@ and filters with `within_display_threshold` and `page_inside`, and computes
 no normal, distance or intersection of its own. Both routes send each plane
 as a token of thirteen numbers written by the local process and rebuild it
 through the `ocelli-pixel` constructors. The page draws the `/link` route's
-returned line in image pixel units, one half pixel from index space, and
-places the `/cursor` route's returned point through the same half-pixel
-convention, `ImagePoint::from_index` over the re-exported
-`PAGE_PIXEL_CENTRE` rule.
+returned line in image pixel units, one half pixel from index space. The
+`/cursor` route converts its answer to page coordinates with
+`ImagePoint::from_index` over the re-exported `PAGE_PIXEL_CENTRE` rule
+inside `cursor.rs` itself, and the page places that point through
+`imageToClient` without shifting it.
 
 The body grew from one `source` line to one or more
 `source <cell> <purpose> <uid> <token>` lines followed by the
