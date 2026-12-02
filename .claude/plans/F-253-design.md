@@ -1209,3 +1209,8 @@ The shown maximum has drawn findings on four passes because each fix covered one
 - **D3.** README, use.html and more.html say that a refusal restores the whole drawn state, thickness, blend and index, and that on tier C the Thickness control returns to 0.
 - **S1.** The reuse row clears its log each cycle and asserts the slab requests it counts.
 - **Nitpicks.** The stack-return assertions describe an ok reply. `gpu_env.mjs` keeps the comment explaining the `installed` and `absent` markers.
+
+## Lead rulings after slice 5 review pass 3, 2026-12-02
+
+- **S1, plane refusals restore too.** The page, the controls and the canvas agree after any refusal, a plane's as well as a slab's. `volumePlaneReply`'s refusal branch restores the cell's drawn index, mode and angles from the shown stamp, through the same restore the slab path uses, so the documents' sentence about a refused plane is true. This corrects a mismatch F-203's plane path carried, and F-253 lands the fix because its documents state the rule. A browser row: the worker refuses a plane at index 7 after a scroll from 6, and the page's index returns to 6, red with the restore removed.
+- **N1.** The unit row also moves the vertical angle, red with `event.vertical` dropped from the stamp.
