@@ -1201,3 +1201,11 @@ The shown maximum has drawn findings on four passes because each fix covered one
 - **S2.** A row pins the slab self test's rethrow: a commit failure that is not the tier C refusal makes the self test fail, red when the rethrow becomes a return.
 - **S3.** Two stubs on `stubFactsPage` drive `waitForFirstFacts`'s refusal and stale branches, each red with its branch removed, and the catalogue limit and the runbook say what each row reaches.
 - **Nitpicks.** The `waitForFirstFacts` comment names the `.fault` nodes it reads. The runner's header says what the self test proves on a tier C host. A row checks the hook's recorded refusal name.
+
+## Lead rulings after slice 5 review pass 2, 2026-12-02
+
+- **D1.** A tier C browser row scrolls at a slab thickness from the still index to another, and the page's index stays on the drawn plane, red with the stamp-index restore removed.
+- **D2.** "When a cell's held slab changes" means any change to what that slab charges: its thickness, its mode, its angle or its series. The other cells' maxima are re-read on each. A row drives an axial to sagittal switch at an equal thickness and reads the neighbour's request, red with the gate keyed on thickness alone.
+- **D3.** README, use.html and more.html say that a refusal restores the whole drawn state, thickness, blend and index, and that on tier C the Thickness control returns to 0.
+- **S1.** The reuse row clears its log each cycle and asserts the slab requests it counts.
+- **Nitpicks.** The stack-return assertions describe an ok reply. `gpu_env.mjs` keeps the comment explaining the `installed` and `absent` markers.
