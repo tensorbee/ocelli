@@ -19214,7 +19214,7 @@ GUARDS: tuple[Guard, ...] = (
               "runs' browser half is reached by nothing else but the "
               "end-of-sprint batch. Each wait's rows prove their own "
               "branches: the first plane's refusal and stale branches are "
-              "its two stub-page rows, each red with its branch removed, "
+              "the two stubs its stub-page row drives, each red with its branch removed, "
               "its trap branch is its stub-page row, and its pure rows "
               "prove only the failure builders those ends throw, the "
               "slab thickness commit's wait carries stub-page rows over "
