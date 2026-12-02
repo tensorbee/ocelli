@@ -1214,3 +1214,11 @@ The shown maximum has drawn findings on four passes because each fix covered one
 
 - **S1, plane refusals restore too.** The page, the controls and the canvas agree after any refusal, a plane's as well as a slab's. `volumePlaneReply`'s refusal branch restores the cell's drawn index, mode and angles from the shown stamp, through the same restore the slab path uses, so the documents' sentence about a refused plane is true. This corrects a mismatch F-203's plane path carried, and F-253 lands the fix because its documents state the rule. A browser row: the worker refuses a plane at index 7 after a scroll from 6, and the page's index returns to 6, red with the restore removed.
 - **N1.** The unit row also moves the vertical angle, red with `event.vertical` dropped from the stamp.
+
+## Lead rulings after slice 5 review pass 4, 2026-12-02
+
+Pass 1 to pass 4 each found a refusal path that restored only part of the cell, so the rule is stated once as a property.
+
+- **D1 to D3, one drawn snapshot.** Each MPR cell keeps one snapshot of what its canvas shows: mode, still index, horizontal and vertical angles, thickness, blend, and whether a slab is held. It is written only when a reply is presented (a plane or slab drawn), never when a request is sent, and a mode change does not clear it. Every refusal, of a plane or a slab, from any control (scroll, thickness, blend, mode, angle), restores the cell's state and every control from that snapshot, never from the refused request or a refusal record. The existing slab and plane restores become this one restore.
+- **The property is the test.** A browser row drives a refusal from each control in turn, the review's three cases among them (a plane refused over a held slab, a refused oblique angle change, a refused plane after a mode switch), and after each asserts that every control value and the cell's state equal the snapshot of what the canvas shows. Each case goes red under its own mutation. A unit row in page-volume.test.ts pins the snapshot's write points.
+- **N1.** The new row's final canvas comparison polls, as `pollFingerprint` does.
