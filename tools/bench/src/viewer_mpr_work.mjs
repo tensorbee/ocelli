@@ -358,9 +358,9 @@ export async function enterMprMode(page, mode) {
  * the sample ends at once and the failure names the cause and its counts
  * instead of the wait running out against a silent page. The construct's
  * reply is a status, so the first consumed facts reply is the first plane's.
- * The trap is read from the page's own DOM: the cell's fault paragraph and
- * the status line carry page.html's volumeTrap sentence, and either means
- * the worker is gone and no reply can ever arrive. */
+ * The trap is read from the page's own DOM: the cell's `.fault` paragraph
+ * carries page.html's volumeTrap sentence, and a shown one means the worker
+ * is gone and no reply can ever arrive. */
 export async function waitForFirstFacts(page) {
   // Playwright's waitForFunction answers with a JSHandle, not the value, so
   // the outcome is unwrapped before its fields are read.
@@ -693,6 +693,19 @@ export function samplesOfRunTier(samples, tiers) {
 }
 
 /**
+ * The per-sample tier list, one entry per sample, each sample named by the
+ * tier its own page resolved. Page i's samples carry page i's tier, and
+ * every caller refuses a page that took fewer or more samples than
+ * `perPage` before the call, so the sample's page is its position over
+ * `perPage` and a figure never pools samples from pages of mixed tiers
+ * without marking them invalid. This is the shared rule of both step runs
+ * here and of the cursor subjects, which import it.
+ */
+export function tiersPerSampleOf(samples, tiers, perPage) {
+  return samples.map((_, index) => tiers[Math.floor(index / perPage)]);
+}
+
+/**
  * The recorded figure: the median over exactly the expected sample count,
  * every one of them valid. A shorter set or an invalid sample is not a
  * measurement and refuses by name, the shape the scroll row states.
@@ -874,9 +887,7 @@ async function runPlaneStep(options) {
       }
     }
     const samples = pageResults.flatMap((result) => result.samples);
-    const tiersPerSample = pageResults.flatMap(
-      (result, index) => result.samples.map(() => tiers[index]),
-    );
+    const tiersPerSample = tiersPerSampleOf(samples, tiers, stepsPerPage);
     const run = samplesOfRunTier(samples, tiersPerSample);
     const figure = figureFromSamples(run.samples, pages * stepsPerPage, "the plane step");
     return {
@@ -1012,9 +1023,7 @@ async function runSlabStep(options) {
       }
     }
     const samples = pageResults.flatMap((result) => result.samples);
-    const tiersPerSample = pageResults.flatMap(
-      (result, index) => result.samples.map(() => tiers[index]),
-    );
+    const tiersPerSample = tiersPerSampleOf(samples, tiers, stepsPerPage);
     const run = samplesOfRunTier(samples, tiersPerSample);
     const figure = figureFromSamples(run.samples, pages * stepsPerPage, "the slab step");
     return {

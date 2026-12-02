@@ -32,6 +32,7 @@ import {
   MPR_STORED,
   observeTier,
   samplesOfRunTier,
+  tiersPerSampleOf,
 } from "./viewer_mpr_work.mjs";
 import {
   ensureViewerBinary,
@@ -508,17 +509,6 @@ export async function takeCursorExchange(page, position, expectedCells) {
   }
   return Promise.reject(new Error(
     cursorFailureOf(events, baseline, expectedCells, outcome.ended).message));
-}
-
-/**
- * The per-page tier mapped over one run's samples, the plane step's own
- * rule: page i's samples carry page i's tier, so a page whose worker or
- * route resolved another tier marks only its own samples. Each page
- * contributes exactly `perPage` samples, which both exchange loops refuse
- * otherwise, so the sample's page is its position over `perPage`.
- */
-export function tiersPerSampleOf(samples, tiers, perPage) {
-  return samples.map((_, index) => tiers[Math.floor(index / perPage)]);
 }
 
 /**

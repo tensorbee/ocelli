@@ -25,12 +25,16 @@ import {
   observeStackTier,
   stackSlicePart10,
   takeCursorExchange,
-  tiersPerSampleOf,
 } from "../src/viewer_cursor_work.mjs";
 import { acceptRecord } from "../src/record.mjs";
 import { loadRegistry } from "../src/registry.mjs";
 import { MEASURED, subjectState } from "../src/state.mjs";
-import { MPR_COUNT, MPR_SERIES_UID, MPR_VOLUME_BYTES } from "../src/viewer_mpr_work.mjs";
+import {
+  MPR_COUNT,
+  MPR_SERIES_UID,
+  MPR_VOLUME_BYTES,
+  tiersPerSampleOf,
+} from "../src/viewer_mpr_work.mjs";
 import { VOLUME_RESIDENCY_BYTES } from "../src/viewer_mpr_work.mjs";
 
 function refuses(fn, text) {

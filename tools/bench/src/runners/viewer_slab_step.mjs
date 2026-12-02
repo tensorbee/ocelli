@@ -7,9 +7,12 @@ export async function run(options = {}) {
   return measureSlabStep(options);
 }
 
-// The self test proves one serial slab step at the held thickness reaches
-// its matching slabFacts reply on this host and records no figure. Run it
-// directly: node src/runners/viewer_slab_step.mjs
+// On a host whose tier draws slabs, the self test proves one serial slab
+// step at the held thickness reaches its matching slabFacts reply and
+// records no figure. On a tier C host, which refuses every slab, it proves
+// the commit is refused tier-c-unavailable and reports the named
+// does-not-apply outcome, also with no figure. Run it directly:
+// node src/runners/viewer_slab_step.mjs
 if (isEntryPoint(import.meta.url)) {
   run({ selfTest: true }).then(
     (result) => {

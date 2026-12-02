@@ -31,6 +31,7 @@ import {
   stepFailureOf,
   stepSamplesOf,
   takeStep,
+  tiersPerSampleOf,
   VOLUME_RESIDENCY_BYTES,
   VOLUME_WORKER_CORE_MODULES,
   waitForFirstFacts,
@@ -760,31 +761,41 @@ test("commitSlabThickness ends early when the cell shows the worker trap", async
   }
 });
 
+/** The stub facts page the first plane wait's rows drive: the wait polls
+ * once and the recorded events answer it, so a stub is its events plus any
+ * shown `.fault` paragraphs. Playwright keeps polling while the wait body
+ * returns false and rejects on its timeout, so the stub rejects on a false
+ * return too: a wait that never ended is a rejection, never an outcome. */
+function stubFactsPage(appended, faults = []) {
+  const page = {
+    __mprEvents: appended,
+    document: {
+      querySelectorAll: (selector) => (selector === ".fault" ? faults : []),
+    },
+    evaluate(fn) {
+      globalThis.window = page;
+      globalThis.document = page.document;
+      return fn();
+    },
+    waitForFunction(fn, start) {
+      globalThis.window = page;
+      globalThis.document = page.document;
+      const value = fn(start);
+      if (value === false) {
+        return Promise.reject(new Error("the wait ran out against the page"));
+      }
+      return Promise.resolve({ jsonValue: async () => value });
+    },
+  };
+  return page;
+}
+
 test("waitForFirstFacts resolves on the first consumed facts reply and ends on the worker trap", async () => {
   // The stub page pattern: the wait polls once and the recorded events
   // answer it. The healthy stub carries the stage post and its consumed
   // facts reply, so the wait resolves. The trapped stub shows the trap
   // fault, and the wait ends at once naming it, the unbuilt-core failure
   // that used to read as a 180 s timeout against a silent page.
-  const stubFactsPage = (appended, faults = []) => {
-    const page = {
-      __mprEvents: appended,
-      document: {
-        querySelectorAll: (selector) => (selector === ".fault" ? faults : []),
-      },
-      evaluate(fn) {
-        globalThis.window = page;
-        globalThis.document = page.document;
-        return fn();
-      },
-      waitForFunction(fn, start) {
-        globalThis.window = page;
-        globalThis.document = page.document;
-        return Promise.resolve({ jsonValue: async () => fn(start) });
-      },
-    };
-    return page;
-  };
   const healthy = [
     { at: 10, dir: "out", kind: "stage", id: 1 },
     { at: 40, dir: "in", kind: "consumed", id: 4, ok: true, consumed: true },
@@ -795,6 +806,39 @@ test("waitForFirstFacts resolves on the first consumed facts reply and ends on t
       (error) => error.message
         === "the first plane never completed: the volume worker trapped"
         + " before any reply, the cell shows the worker trap fault");
+  } finally {
+    deleteStubGlobals();
+  }
+});
+
+test("waitForFirstFacts ends at once on a refusal status and on a stale discard", async () => {
+  // The refusal and stale branches are the two early ends the first plane
+  // wait owns, the ones that keep a refused or a discarded first plane from
+  // reading as the 180 s wait against a silent page. Two stubs on
+  // stubFactsPage drive them, each carrying its ending event beside a fully
+  // consumed reply: with the branch in place the wait rejects naming the
+  // event through the pure builder, and with the branch removed the wait
+  // either runs out against the page or resolves on the consumed reply, so
+  // each stub goes red exactly when its branch is gone.
+  const refusal = [
+    { at: 5, dir: "out", kind: "stage", id: 1 },
+    { at: 10, dir: "in", kind: "status", id: 4, ok: false, name: "tier-c-unavailable" },
+    { at: 40, dir: "in", kind: "consumed", id: 5, ok: true, consumed: true },
+  ];
+  const stale = [
+    { at: 5, dir: "out", kind: "stage", id: 1 },
+    { at: 10, dir: "in", kind: "consumed", id: 4, ok: true, consumed: false },
+    { at: 40, dir: "in", kind: "consumed", id: 5, ok: true, consumed: true },
+  ];
+  try {
+    await assert.rejects(waitForFirstFacts(stubFactsPage(refusal)),
+      (error) => error.message
+        === "the first plane never completed: the span carries a refusal status"
+        + ", 1 refusals and 0 stale replies");
+    await assert.rejects(waitForFirstFacts(stubFactsPage(stale)),
+      (error) => error.message
+        === "the first plane never completed: the span carries a stale reply"
+        + ", 0 refusals and 1 stale replies");
   } finally {
     deleteStubGlobals();
   }
@@ -864,6 +908,11 @@ test("slabSelfTestOutcomeOf names the does-not-apply outcome only on tier C refu
   assert.match(selfTest, /applies: outcome\.applies/);
   assert.equal(selfTest.includes("step_ms"), false,
     "the outcome branch records no figure");
+  // A commit failure that is not the tier C refusal is the failure it was,
+  // so the self test rethrows it. A self test that returns a bare result in
+  // place of the rethrow would exit 0 with no figure and no outcome, and
+  // goes red here.
+  assert.match(selfTest, /if \(outcome === null\) throw commitFailure;/);
 });
 
 test("the step runs classify each sample's tier and the slab run never steps the plane route", () => {
@@ -874,7 +923,9 @@ test("the step runs classify each sample's tier and the slab run never steps the
   // both step runs. The slab run must also name its post kind to both
   // takeStep and the classifier, because defaulting either to the plane
   // route measures the plane while the row claims the slab, and the audit
-  // must classify slab posts for the same reason.
+  // must classify slab posts for the same reason. Each run builds its
+  // per-sample tier list through the pure helper, so the helper's own row
+  // covers both runs.
   const source = readFileSync(
     new URL("../src/viewer_mpr_work.mjs", import.meta.url), "utf8",
   );
@@ -883,15 +934,41 @@ test("the step runs classify each sample's tier and the slab run never steps the
     source.indexOf("export async function measureMprFirstPlane"),
   );
   assert.match(planeRun, /samplesOfRunTier\(samples, tiersPerSample\)/);
+  assert.match(planeRun, /tiersPerSampleOf\(samples, tiers, stepsPerPage\)/);
   const slabRun = source.slice(
     source.indexOf("async function runSlabStep"),
     source.indexOf("export async function measureSlabStep"),
   );
   assert.match(slabRun, /samplesOfRunTier\(samples, tiersPerSample\)/);
+  assert.match(slabRun, /tiersPerSampleOf\(samples, tiers, stepsPerPage\)/);
   assert.match(slabRun, /takeStep\(page, "slab"\)/);
   assert.match(slabRun, /stepSamplesOf\(await readEvents\(page\), baseline, "slab"\)/);
   assert.equal(slabRun.includes("takeStep(page)"), false,
     "the slab run names the slab post kind to its step wait");
+});
+
+test("tiersPerSampleOf names each sample with its page's tier, so mixed tiers cannot pool", () => {
+  // Two pages of different tiers: page 0 resolved tier C and stepped twice,
+  // page 1 resolved tier B and stepped twice, so the flat samples carry
+  // page 0's twice then page 1's twice over a per-page count of 2. The
+  // helper reads one tier per sample, C, C, B, B, so the classifier sees
+  // both tiers and invalidates page 1's samples against the run's tier C.
+  // A builder that labels every sample with the first page's tier, the
+  // mutation the S1 ruling names, pools the mixed tiers into one figure and
+  // goes red here, and both step runs build their list through it.
+  const samples = [
+    { ms: 10, valid: true }, { ms: 20, valid: true },
+    { ms: 30, valid: true }, { ms: 40, valid: true },
+  ];
+  const tiers = tiersPerSampleOf(samples, ["C", "B"], 2);
+  assert.deepEqual(tiers, ["C", "C", "B", "B"]);
+  const run = samplesOfRunTier(samples, tiers);
+  assert.equal(run.tier, "C");
+  assert.equal(run.samples[0].valid, true);
+  assert.equal(run.samples[1].valid, true);
+  assert.equal(run.samples[2].valid, false);
+  assert.equal(run.samples[2].reason, "the page resolved tier B against the run's tier C");
+  assert.equal(run.samples[3].valid, false);
 });
 
 test("figureFromSamples takes the median only over a full valid set", () => {
@@ -1102,6 +1179,7 @@ test("installMprHooks records an accepted reply, a stale discard and a refusal a
     const events = page.__mprEvents;
     page.volumeSend({ kind: "plane", id: 7 });
     page.volumeReply({ kind: "status", id: 9, ok: false });
+    page.volumeReply({ kind: "status", id: 12, ok: false, name: "tier-c-unavailable" });
     page.volumePlaneReply(vp, 1, "axial", 10, { id: 7, ok: true, accept: true });
     page.volumePlaneReply(vp, 1, "axial", 11, { id: 8, ok: true, accept: false });
     assert.deepEqual(seen, [
@@ -1111,12 +1189,17 @@ test("installMprHooks records an accepted reply, a stale discard and a refusal a
     assert.deepEqual(events.map((event) => [event.dir, event.kind, event.id]), [
       ["out", "plane", 7],
       ["in", "status", 9],
+      ["in", "status", 12],
       ["in", "consumed", 7],
       ["in", "consumed", 8],
     ]);
     assert.equal(events[1].ok, false, "a refusal status is recorded with its id");
-    assert.equal(events[2].consumed, true, "an accepted reply changed the cell's facts");
-    assert.equal(events[3].consumed, false, "a reply the page discarded as stale did not");
+    assert.equal(events[1].name, null,
+      "a refusal without a name records null, not undefined");
+    assert.equal(events[2].name, "tier-c-unavailable",
+      "the named refusal's name reaches the record the tier C outcome reads");
+    assert.equal(events[3].consumed, true, "an accepted reply changed the cell's facts");
+    assert.equal(events[4].consumed, false, "a reply the page discarded as stale did not");
     assert.deepEqual(vp.mprFacts, { generation: 7, mode: "axial", index: 10 },
       "the accepted reply's mode and index reach the page's handler");
   } finally {
