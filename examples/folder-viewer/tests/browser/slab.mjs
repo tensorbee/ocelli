@@ -61,9 +61,16 @@
 //       restores the drawn state the way a refused slab does. The wrapper
 //       holds the plane request the scroll from 6 sent and answers it with
 //       the plane-out-of-range refusal the worker names at a past-end
-//       index, by name and code, so the page's index returns to the shown
-//       stamp's plane and the drawn picture stays, and the retry after the
-//       refusal draws.
+//       index, by name and code, so the page's index returns to the drawn
+//       snapshot's plane and the drawn picture stays, and the retry after
+//       the refusal draws.
+//   N   f-253-snapshot-restore, the lead ruling after slice 5 review
+//       pass 4: the property is the test. A refusal from each control in
+//       turn, the thickness, the blend, the scroll, the mode and the two
+//       oblique angles, the review's three cases among them, and after
+//       each refusal every control value and the cell's state equal the
+//       drawn snapshot of what the canvas shows, the held picture
+//       unchanged.
 //
 // Every wait in this file waits on something observable, review S1 and
 // the lead ruling after slice 5 review pass 1: a reply matched by its
@@ -520,6 +527,50 @@ const slabWords = (page, cell) => page.evaluate((c) => {
   };
 }, cell);
 
+/** The oblique angle control's commit: fill the field, then Tab commits on
+ * change, the thickness control's own shape. */
+async function setAngle(page, cell, which, value) {
+  const input = page.locator(`.cell[data-cell="${cell}"] .mpr-angle-${which}`);
+  await input.fill(String(value));
+  await input.press("Tab");
+}
+
+/** The property the lead ruling after slice 5 review pass 4 states, read
+ * in the page: every control value and the cell's state equal the drawn
+ * snapshot of what the canvas shows. Returns the list of mismatches, the
+ * empty list the pass. */
+const snapshotMismatches = (page, cell) => page.evaluate((c) => {
+  const vp = viewports[c];
+  const snap = vp.mprShownSnap;
+  const words = {
+    mode: vp.mprMode, index: vp.mprIndex,
+    horizontal: vp.mprHorizontal, vertical: vp.mprVertical,
+    thickness: vp.mprThicknessMm, blend: vp.mprBlend,
+  };
+  const controls = {
+    mode: vp.dom.mprSelect.value,
+    index: null,
+    horizontal: vp.dom.mprAngleX.value,
+    vertical: vp.dom.mprAngleY.value,
+    thickness: vp.dom.mprThickness.value,
+    blend: vp.dom.mprBlendSelect.value,
+  };
+  const bad = [];
+  const word = (value) => (typeof value === "number" ? String(value) : value);
+  for (const [name, value] of Object.entries(words)) {
+    if (snap[name] !== value) {
+      bad.push(`state ${name} is ${String(value)}, snapshot ${String(snap[name])}`);
+    }
+    if (controls[name] !== null && controls[name] !== word(snap[name])) {
+      bad.push(`control ${name} shows ${controls[name]}, snapshot ${String(snap[name])}`);
+    }
+  }
+  if (snap.slab !== vp.mprDrawnSlab) {
+    bad.push(`held slab is ${String(vp.mprDrawnSlab)}, snapshot ${String(snap.slab)}`);
+  }
+  return bad;
+}, cell);
+
 async function waitFacts(page, cell, timeout = 30000) {
   await page.waitForFunction((c) => {
     const vp = viewports[c];
@@ -624,6 +675,21 @@ async function pollFingerprint(page, cell, want, deadline = 10000) {
   const end = Date.now() + deadline;
   let fp = await fingerprint(page, cell);
   while (fp !== want && Date.now() < end) {
+    await page.waitForTimeout(150);
+    fp = await fingerprint(page, cell);
+  }
+  return fp;
+}
+
+/** Poll the cell's canvas fingerprint until it differs from the wanted one
+ * or the deadline passes, pollFingerprint's shape for a changed picture,
+ * review pass 4's N1: the presented event can arrive before the bitmap
+ * reaches the canvas, so a single read after waitPresented can race the
+ * draw and go red without a defect. */
+async function pollFingerprintAway(page, cell, want, deadline = 10000) {
+  const end = Date.now() + deadline;
+  let fp = await fingerprint(page, cell);
+  while (fp === want && Date.now() < end) {
     await page.waitForTimeout(150);
     fp = await fingerprint(page, cell);
   }
@@ -774,7 +840,7 @@ async function observeTierSlab(url, chromium, folder) {
       "the refusal restored thickness 0, the cell holding no slab, the lead ruling "
       + "after slice 5 review pass 1's no-record half");
     assert.equal((await state(page, 0)).index, STILL,
-      "the page's index returned to the shown stamp's plane, the drawn plane");
+      "the page's index returned to the drawn snapshot's plane, the drawn plane");
     assert.equal(readback.max, "0", "the control's maximum is still the tier C plane's 0");
 
     // Thickness 0 sends the plane and draws F-203's plane byte for byte,
@@ -831,7 +897,7 @@ async function observeTierSlab(url, chromium, folder) {
       assert.equal((await slabWords(page, 0)).value, "0",
         `the ${name} refusal restored thickness 0, the cell holding no slab`);
       assert.equal((await state(page, 0)).index, STILL,
-        `the ${name} refusal restored the shown stamp's index`);
+        `the ${name} refusal restored the drawn snapshot's index`);
     }
     await page.close();
   } finally {
@@ -1371,7 +1437,7 @@ async function observeRefusal(url, chromium, folder) {
     assert.equal(await fingerprint(page, 0), heldFp,
       "the held slab keeps showing, the canvas unchanged, D3's ruled agreement");
     assert.equal((await state(page, 0)).index, STILL,
-      "the page restored the drawn still index from the reply's drawn record");
+      "the page restored the drawn still index from the drawn snapshot");
     assert.equal((await slabWords(page, 0)).max, "50",
       "the control's maximum never comes from the refused reply, pass 6 of slice 3b");
     await page.waitForFunction(() => /slab-incomplete/.test(document.getElementById("status").textContent || ""),
@@ -1398,7 +1464,7 @@ async function observeRefusal(url, chromium, folder) {
     assert.equal(await fingerprint(page, 0), heldFp,
       "the held slab keeps showing after the over-thickness refusal");
     assert.equal((await state(page, 0)).thickness, 10,
-      "the refusal restored the held thickness from the drawn record, the lead ruling "
+      "the refusal restored the held thickness from the drawn snapshot, the lead ruling "
       + "after slice 5 review pass 1 widening the index-only restore");
 
     // The valid retry draws a new picture, AC14's retry half and review
@@ -1722,8 +1788,9 @@ async function observeTrap(url, chromium, folder) {
 
 /**
  * f-253-drawn-restore, the lead ruling after slice 5 review pass 1, on
- * the GPU: a refusal restores the whole drawn state from the reply's
- * drawn record, the held slab's own still index, thickness and blend, a
+ * the GPU: a refusal restores the whole drawn state, the held slab's own
+ * still index, thickness and blend, now from the cell's drawn snapshot,
+ * a
  * scroll after the refusal sends the restored thickness and draws, and a
  * refused MIP leaves the select on the held blend. Each restore
  * assertion is red with only the index restored.
@@ -1747,7 +1814,7 @@ async function observeDrawnRestore(url, chromium, folder) {
 
     // The 60 mm refusal: the request goes out as typed and refuses
     // slab-incomplete with the drawn record beside it, and the page
-    // restores the record's index, thickness and blend.
+    // restores the snapshot's index, thickness and blend.
     await clearLog(page);
     await setThickness(page, 0, 60);
     const refused60 = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 60 });
@@ -1760,10 +1827,10 @@ async function observeDrawnRestore(url, chromium, folder) {
     const restored = await state(page, 0);
     assert.equal(restored.index, STILL, "the refusal restored the drawn still index");
     assert.equal(restored.thickness, 10,
-      "the refusal restored the held thickness from the drawn record, red with only "
+      "the refusal restored the held thickness from the drawn snapshot, red with only "
       + "the index restored");
     assert.equal(restored.blend, 0,
-      "the refusal restored the held blend from the drawn record, red with only "
+      "the refusal restored the held blend from the drawn snapshot, red with only "
       + "the index restored");
     const words = await slabWords(page, 0);
     assert.equal(words.value, "10", "the thickness control shows the restored 10");
@@ -1787,7 +1854,7 @@ async function observeDrawnRestore(url, chromium, folder) {
     // The refused MIP: the reader's MIP pick and an over-thickness 60
     // land in one commit frame, so one flush sends one slab request
     // carrying both, it refuses, and the select returns to the held
-    // blend from the drawn record, AC19's rejected shape undone.
+    // blend from the drawn snapshot, AC19's rejected shape undone.
     await clearLog(page);
     await page.evaluate(() => {
       const vp = viewports[0];
@@ -1818,15 +1885,15 @@ async function observeDrawnRestore(url, chromium, folder) {
 /**
  * f-253-tier-restore, the lead ruling's no-record half, on tier C: every
  * slab thickness refuses tier-c-unavailable and no drawn record comes
- * back, the cell holding no slab, so the page restores thickness 0 and
- * the shown stamp's index, and a scroll after the refusal sends the plane
+ * back, the cell holding no slab, so the page restores the drawn
+ * snapshot's thickness 0 and index, and a scroll after the refusal sends the plane
  * and draws it, the page's index left on the drawn plane. The scroll at a
  * slab thickness, D1 of slice 5 review pass 2, lands in the same commit
  * frame as the thickness commit, so the one flush sends the slab at the
  * scrolled index alone, and the refusal's restore puts the page's index
  * back on the drawn plane. Red with the restore leaving the thickness at
  * 10, the scroll then sending the slab that refuses and the plane never
- * drawing, and with the stamp-index restore removed, the index left at
+ * drawing, and with the snapshot restore removed, the index left at
  * the refused 7.
  */
 async function observeTierRestore(url, chromium, folder) {
@@ -1856,7 +1923,7 @@ async function observeTierRestore(url, chromium, folder) {
       "the page restored thickness 0, the cell holding no slab, the lead ruling's "
       + "no-record half");
     assert.equal(restored.index, STILL,
-      "the page's index returned to the shown stamp's plane, red with the index left "
+      "the page's index returned to the drawn snapshot's plane, red with the index left "
       + "at the refused 7");
     assert.equal((await slabWords(page, 0)).value, "0",
       "the thickness control shows the restored 0");
@@ -1880,9 +1947,9 @@ async function observeTierRestore(url, chromium, folder) {
     // one batched flush sends the slab at the scrolled index 7 alone, the
     // plane and slab selection being one request per dirty cell per
     // frame. The request refuses tier-c-unavailable by name with no
-    // drawn record, and the no-record restore puts the thickness back to
-    // 0 and the page's index back on the shown stamp's plane, the index 6
-    // plane the canvas still shows. Red with the stamp-index restore
+    // drawn record, and the restore puts the thickness back to
+    // 0 and the page's index back on the drawn snapshot's plane, the index
+    // 6 plane the canvas still shows. Red with the snapshot restore
     // removed, the index left at the refused 7.
     await clearLog(page);
     await page.evaluate(() => showIndex(viewports[0], 6));
@@ -1905,7 +1972,7 @@ async function observeTierRestore(url, chromium, folder) {
       "no drawn record rides the refusal, the cell holding no slab");
     const scrolled = await state(page, 0);
     assert.equal(scrolled.index, STILL,
-      "the page's index returned to the drawn plane, red with the stamp-index "
+      "the page's index returned to the drawn plane, red with the snapshot "
       + "restore removed, the index left at the refused 7");
     assert.equal(scrolled.thickness, 0,
       "the refusal restored thickness 0 after the scrolled slab");
@@ -1929,8 +1996,8 @@ async function observeTierRestore(url, chromium, folder) {
  * deterministic where no natural one exists at an in-range index, the
  * __holdSlab precedent. The worker never sees the held request, so the
  * canvas keeps the index 6 plane, and the page's restore puts the index
- * back on the shown stamp's plane, the page, the controls and the canvas
- * agreeing. Red with the plane reply's refusal restore removed, the index
+ * back on the drawn snapshot's plane, the page, the controls and the
+ * canvas agreeing. Red with the plane reply's refusal restore removed, the index
  * left at the refused 7. The retry after the refusal is not held and
  * draws, the page's index left on the drawn plane.
  */
@@ -1955,7 +2022,7 @@ async function observePlaneRestore(url, chromium, folder) {
     assert.equal(refusal.code, 26, "the plane refusal keeps its vocabulary code 26");
     const restored = await state(page, 0);
     assert.equal(restored.index, STILL,
-      "the page's index returned to the shown stamp's plane, red with the plane "
+      "the page's index returned to the drawn snapshot's plane, red with the plane "
       + "reply's refusal restore removed, the index left at the refused 7");
     assert.equal(restored.thickness, 0,
       "the cell holds no slab, the refusal's thickness rule keeps the 0");
@@ -1977,10 +2044,220 @@ async function observePlaneRestore(url, chromium, folder) {
     await waitPresented(page, 0);
     assert.equal((await state(page, 0)).index, 7,
       "the page's index left on the drawn plane after the retry");
-    assert.notEqual(await fingerprint(page, 0), planeFp,
-      "the plane at index 7 drew, the picture changed");
+    assert.notEqual(await pollFingerprintAway(page, 0, planeFp), planeFp,
+      "the plane at index 7 drew, the picture changed, the comparison polled "
+      + "like pollFingerprint, review pass 4's N1");
     console.log("f-253-plane-restore: the refused plane's restore, the drawn plane's "
       + "index and the retry asserted");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * f-253-snapshot-restore, the lead ruling after slice 5 review pass 4, on
+ * the GPU: the property is the test. A refusal from each control in turn,
+ * the thickness, the blend, the scroll, the mode and the two oblique
+ * angles, the review's three cases among them: a plane refused over a
+ * held slab, a refused oblique angle change, and a refused plane after a
+ * mode switch. After each refusal every control value and the cell's
+ * state equal the drawn snapshot of what the canvas shows, and every
+ * canvas comparison polls like pollFingerprint, N1, the presented event
+ * racing the bitmap. Red with any field of the restore removed, the
+ * refused value left standing in its control, with the snapshot cleared
+ * on a mode change, the refused mode left on the cell, and with the
+ * snapshot written on the send, the refused request's own values left on
+ * the cell.
+ */
+async function observeSnapshotRestore(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "axial");
+    await waitFacts(page, 0, 45000);
+    await waitPresented(page, 0);
+    await waitPlaneSettled(page, 0);
+    const planeFp = await fingerprint(page, 0);
+    // The snapshot the plane draw wrote: the controls and the state agree
+    // with it before any refusal runs.
+    let bad = await snapshotMismatches(page, 0);
+    assert.deepEqual(bad, [], "the controls and the state equal the drawn snapshot");
+
+    // The thickness refusal over the held slab: 60 above the 50.0 maximum
+    // refuses slab-incomplete, and the field goes back to the snapshot's
+    // 10.
+    await clearLog(page);
+    await setThickness(page, 0, 10);
+    const held = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10 });
+    await waitReply(page, held.id, true);
+    await waitPresented(page, 10);
+    const slabFp = await pollFingerprint(page, 0, planeFp);
+    bad = await snapshotMismatches(page, 0);
+    assert.deepEqual(bad, [], "the held slab's controls and state equal its snapshot");
+    await clearLog(page);
+    await setThickness(page, 0, 60);
+    const over = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 60 });
+    const overRefused = await waitReply(page, over.id, false);
+    assert.equal(overRefused.name, "slab-incomplete", "the over-thickness refusal names itself");
+    bad = await snapshotMismatches(page, 0);
+    assert.deepEqual(bad, [], "the thickness refusal restored every control and the state "
+      + "to the snapshot, red with the thickness restore removed");
+    assert.equal(await pollFingerprint(page, 0, slabFp), slabFp,
+      "the held slab keeps showing through the thickness refusal");
+
+    // The blend refusal: the reader's MIP pick and an over-thickness 60
+    // land in one commit frame, one slab request refuses, and the select
+    // goes back to the snapshot's Composite.
+    await clearLog(page);
+    await page.evaluate(() => {
+      const vp = viewports[0];
+      vp.dom.mprBlendSelect.value = "1";
+      vp.dom.mprBlendSelect.dispatchEvent(new Event("change"));
+      vp.dom.mprThickness.value = "60";
+      vp.dom.mprThickness.dispatchEvent(new Event("change"));
+    });
+    const mip = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 60, blend: 1 });
+    const mipRefused = await waitReply(page, mip.id, false);
+    assert.equal(mipRefused.name, "slab-incomplete", "the refused MIP names its refusal");
+    bad = await snapshotMismatches(page, 0);
+    assert.deepEqual(bad, [], "the blend refusal restored every control and the state to "
+      + "the snapshot, red with the blend restore removed");
+    assert.equal(await pollFingerprint(page, 0, slabFp), slabFp,
+      "the held slab keeps showing through the blend refusal");
+
+    // The scroll refusal at thickness 0: the commit draws the plane
+    // again, the plane request the scroll sent is refused by the wrapper,
+    // and the index goes back to the snapshot's 6.
+    await clearLog(page);
+    await setThickness(page, 0, 0);
+    const plane = await waitOutMatch(page, "plane", { viewport: 0, index: STILL });
+    await waitReply(page, plane.id, true);
+    await waitPresented(page, 0);
+    assert.equal(await pollFingerprint(page, 0, planeFp), planeFp,
+      "the plane at thickness 0 drew the still plane again");
+    await page.evaluate(() => { window.__refusePlane = 7; });
+    await page.evaluate(() => showIndex(viewports[0], 7));
+    const scroll = await waitOutMatch(page, "plane", { viewport: 0, index: 7 });
+    const scrollRefused = await waitReply(page, scroll.id, false);
+    assert.equal(scrollRefused.name, "plane-out-of-range",
+      "the held plane request answers the named refusal");
+    bad = await snapshotMismatches(page, 0);
+    assert.deepEqual(bad, [], "the scroll refusal restored every control and the state to "
+      + "the snapshot, red with the index restore removed");
+    assert.equal(await pollFingerprint(page, 0, planeFp), planeFp,
+      "the drawn plane keeps showing through the scroll refusal");
+    await page.evaluate(() => { window.__refusePlane = null; });
+
+    // Review case A, a plane refused over a held slab: the thickness
+    // commit to 0 sends the plane, the wrapper refuses it, and the field
+    // goes back to the held slab's 10, the readout and the canvas the
+    // held slab's own.
+    await clearLog(page);
+    await setThickness(page, 0, 10);
+    const heldAgain = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10 });
+    await waitReply(page, heldAgain.id, true);
+    await waitPresented(page, 10);
+    assert.equal(await pollFingerprint(page, 0, slabFp), slabFp,
+      "the held slab drew the same bytes again");
+    await page.evaluate(() => {
+      window.__refusePlane = 6;
+      const vp = viewports[0];
+      vp.dom.mprThickness.value = "0";
+      vp.dom.mprThickness.dispatchEvent(new Event("change"));
+    });
+    const overPlane = await waitOutMatch(page, "plane", { viewport: 0, index: STILL });
+    const planeRefused = await waitReply(page, overPlane.id, false);
+    assert.equal(planeRefused.name, "plane-out-of-range", "the refused plane names itself");
+    bad = await snapshotMismatches(page, 0);
+    assert.deepEqual(bad, [], "the refused plane over the held slab restored every control "
+      + "and the state to the snapshot, review case A, red with the thickness "
+      + "restore removed, the field left at 0");
+    assert.equal((await slabWords(page, 0)).value, "10",
+      "the field went back to the held slab's 10, review case A");
+    assert.equal((await slabWords(page, 0)).readout, "3 samples, max 50.00 mm, drawn 10.00 mm",
+      "the readout still names the held slab");
+    assert.equal(await pollFingerprint(page, 0, slabFp), slabFp,
+      "the held slab keeps showing through the refused plane, review case A");
+    await page.evaluate(() => { window.__refusePlane = null; });
+    // The disarm: the thickness commit to 0 draws the plane, the cell back
+    // on the drawn plane for the mode case.
+    await clearLog(page);
+    await setThickness(page, 0, 0);
+    const back = await waitOutMatch(page, "plane", { viewport: 0, index: STILL });
+    await waitReply(page, back.id, true);
+    await waitPresented(page, 0);
+    assert.equal(await pollFingerprint(page, 0, planeFp), planeFp,
+      "the plane drew after the disarm, the cell not wedged");
+
+    // Review case C, a refused plane after a mode switch: the sagittal
+    // request at the entry centre 24 refuses, and the mode select, the
+    // letters and the state go back to the drawn axial plane.
+    await clearLog(page);
+    await page.evaluate(() => { window.__refusePlane = 24; });
+    await mode(page, 0, "sagittal");
+    const sagittal = await waitOutMatch(page, "plane", { viewport: 0, mode: 2, index: 24 });
+    const modeRefused = await waitReply(page, sagittal.id, false);
+    assert.equal(modeRefused.name, "plane-out-of-range",
+      "the refused mode switch names its refusal");
+    bad = await snapshotMismatches(page, 0);
+    assert.deepEqual(bad, [], "the refused mode switch restored every control and the "
+      + "state to the snapshot, review case C, red with the mode restore "
+      + "removed, the sagittal mode left on the cell");
+    assert.equal(await pollFingerprint(page, 0, planeFp), planeFp,
+      "the drawn axial plane keeps showing through the refused mode switch");
+    const letters = await page.evaluate((c) => {
+      const vp = viewports[c];
+      const want = vp.mprShownSnap.facts.letters;
+      return [vp.dom.edges.left.textContent, vp.dom.edges.right.textContent,
+        vp.dom.edges.top.textContent, vp.dom.edges.bottom.textContent]
+        .every((word, at) => word === want[at]);
+    }, 0);
+    assert.ok(letters, "the letters were repainted from the snapshot's facts, review case C");
+    await page.evaluate(() => { window.__refusePlane = null; });
+
+    // Review case B, a refused oblique angle change: the oblique entry
+    // draws at the carried index, the horizontal commit to 20 refuses,
+    // and the field and the state go back to the drawn 0.
+    await clearLog(page);
+    await mode(page, 0, "oblique");
+    const oblique = await waitOutMatch(page, "plane", { viewport: 0, mode: 4 });
+    await waitReply(page, oblique.id, true);
+    await waitPresented(page, 0);
+    await waitPlaneSettled(page, 0);
+    const obliqueFp = await fingerprint(page, 0);
+    bad = await snapshotMismatches(page, 0);
+    assert.deepEqual(bad, [], "the oblique entry's controls and state equal its snapshot");
+    const obliqueIndex = await page.evaluate((c) => viewports[c].mprShownSnap.index, 0);
+    await page.evaluate((i) => { window.__refusePlane = i; }, obliqueIndex);
+    await setAngle(page, 0, "x", 20);
+    const turned = await waitOutMatch(page, "plane", { viewport: 0, horizontal: 20 });
+    const angleRefused = await waitReply(page, turned.id, false);
+    assert.equal(angleRefused.name, "plane-out-of-range",
+      "the refused angle change names its refusal");
+    bad = await snapshotMismatches(page, 0);
+    assert.deepEqual(bad, [], "the refused horizontal angle restored every control and the "
+      + "state to the snapshot, review case B, red with the angle restore "
+      + "removed, the 20 left in the field");
+    assert.equal(await pollFingerprint(page, 0, obliqueFp), obliqueFp,
+      "the drawn oblique plane keeps showing through the refused angle");
+    // The vertical angle the same way, the row's final comparison polled
+    // like pollFingerprint, N1.
+    await page.evaluate((i) => { window.__refusePlane = i; }, obliqueIndex);
+    await setAngle(page, 0, "y", -10);
+    const tilted = await waitOutMatch(page, "plane", { viewport: 0, vertical: -10 });
+    const verticalRefused = await waitReply(page, tilted.id, false);
+    assert.equal(verticalRefused.name, "plane-out-of-range",
+      "the refused vertical angle names its refusal");
+    bad = await snapshotMismatches(page, 0);
+    assert.deepEqual(bad, [], "the refused vertical angle restored every control and the "
+      + "state to the snapshot, red with the angle restore removed");
+    assert.equal(await pollFingerprint(page, 0, obliqueFp), obliqueFp,
+      "the drawn oblique plane keeps showing through the refused vertical "
+      + "angle, the row's final comparison polled, N1");
+    await page.evaluate(() => { window.__refusePlane = null; });
+    console.log("f-253-snapshot-restore: every control's refusal restored the drawn snapshot");
     await page.close();
   } finally {
     await browser.close();
@@ -2157,6 +2434,8 @@ async function main() {
     console.log("f-253-tier-restore: all asserted");
     await observePlaneRestore(server.url, chromium, folder);
     console.log("f-253-plane-restore: all asserted");
+    await observeSnapshotRestore(server.url, chromium, folder);
+    console.log("f-253-snapshot-restore: all asserted");
     await observePrimary(server.url, chromium, folder);
     console.log("f-253-primary: all asserted");
     await observeSurface(server.url, chromium, folder);

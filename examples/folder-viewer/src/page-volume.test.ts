@@ -716,7 +716,7 @@ describe("F203 slice D page halves", () => {
     let laid = 0;
     let painted = 0;
     const p = page(
-      ["volumePlaneReply", "volumeWindowFnName", "mprCell", "volumeSlabRefusalRestore"],
+      ["volumePlaneReply", "volumeWindowFnName", "volumeModeWire", "mprCell", "volumeRefusalRestore"],
       {
         volumeLayout: () => { laid += 1; },
         volumeRefuseSentence: () => undefined,
@@ -735,10 +735,13 @@ describe("F203 slice D page halves", () => {
       mprFacts: null, mprWindow: null, mprEntryWindow: null,
       mprShownStamp: null as { mode: number; index: number } | null,
     };
-    // F-252. The closure records the mode and index its plane message
+    // F-252. The closure records the drawn record its plane message
     // carried, wire code 2 for sagittal from the mode table above, and the
     // accepted reply stamps what the cell shows with them.
-    p.call("volumePlaneReply", vp, 4, 2, 5, {
+    p.call("volumePlaneReply", vp, 4, {
+      mode: "sagittal", index: 5, horizontal: 0, vertical: 0,
+      thickness: 0, blend: 0, slab: false,
+    }, {
       ok: true, residencyId: 7,
       width: 3, height: 3, columnMm: 0.8, rowMm: 10, absent: 0,
       letters: ["A", "P", "H", "F"],
@@ -756,11 +759,16 @@ describe("F203 slice D page halves", () => {
     expect(painted).toBe(2);
     // A reply whose residency no longer names the cell's volume is
     // discarded before use, and the stamp it would have written never
-    // lands.
-    p.call("volumePlaneReply", vp, 4, 2, 6, { ok: true, residencyId: 8 });
+    // lands. The discard rides the refusal branch, whose one restore puts
+    // the cell back on the drawn snapshot the first reply wrote, so the
+    // layout and the paints run again from the same record.
+    p.call("volumePlaneReply", vp, 4, {
+      mode: "sagittal", index: 6, horizontal: 0, vertical: 0,
+      thickness: 0, blend: 0, slab: false,
+    }, { ok: true, residencyId: 8 });
     expect(vp.mprShownStamp).toEqual({ mode: 2, index: 5 });
-    expect(laid).toBe(1);
-    expect(painted).toBe(2);
+    expect(laid).toBe(2);
+    expect(painted).toBe(4);
   });
 
   it("prints the probe's flattened value and patient point", () => {
@@ -956,63 +964,196 @@ describe("F253 slice 5 page halves", () => {
     expect(scheduled).toBe(1);
   });
 
-  it("restores the whole drawn state from a refused slab reply, the lead ruling after slice 5 review pass 1", () => {
-    // The lead ruling widens slice 3b's index-only restore, N1's after
-    // slice 3b review pass 7: on any refusal the page restores the still
-    // index, the thickness and the blend from the reply's drawn record,
-    // the held slab's own fields, so the worker, the controls and the
-    // canvas agree again, slice 4 pass 1's D3. A refusal whose reply
-    // carries no drawn record, the cell holding no slab, restores
-    // thickness 0 and the shown stamp's index, so the cell returns to the
-    // plane it shows, the tier C scroll's shape. The thickness and the
-    // blend ride the record only: with no record the select keeps the
-    // reader's pick. Every number here is synthetic.
-    const p = page(["volumeSlabRefusalRestore"]);
-    const vp = { mprIndex: 2, mprThicknessMm: 60, mprBlend: 1 };
-    p.call("volumeSlabRefusalRestore", vp, {
-      ok: false, name: "slab-incomplete",
-      drawn: { index: 5, thicknessMm: 10, blend: 0 },
+  it("writes the drawn snapshot on the accepted reply only, never on send, and a mode change leaves it standing", () => {
+    // The lead ruling after slice 5 review pass 4: each MPR cell keeps one
+    // snapshot of what its canvas shows, the mode, the still index, the
+    // two oblique angles, the thickness, the blend and whether a slab is
+    // held. It is written only when a reply is presented, a plane or slab
+    // drawn, never when a request is sent, and a mode change does not
+    // clear it, D3's refused mode switch needing the drawn state to
+    // survive its own request. The record is the request's own fields, so
+    // a control moved between the send and the reply never rides it. Every
+    // number here is synthetic.
+    const sent: Array<{ message: Record<string, unknown>; done: (reply: unknown) => void }> = [];
+    const p = page(
+      ["volumeSendPlane", "volumePlaneFields", "volumeModeWire", "volumeWindowFnName",
+        "volumeSlabSelection", "volumeNextId", "volumeSetMode", "mprCell",
+        "volumeSlabReply", "volumePlaneReply"],
+      {
+        volumeSend: (message: Record<string, unknown>, transfer: unknown, done: (reply: unknown) => void) => {
+          void transfer;
+          sent.push({ message, done });
+          return true;
+        },
+        volumeSeriesId: () => 3,
+        setTileMode: () => undefined,
+        syncStage: () => undefined,
+        scheduleLink: () => undefined,
+        scheduleHistogram: () => undefined,
+        volumePrepareCell: () => undefined,
+        volumeSchedule: () => undefined,
+        volumeLayout: () => undefined,
+        seriesOf: (vp: unknown) => (vp as { __series: unknown }).__series,
+        positions: new Map(),
+        currentImage: () => null,
+        showIndex: () => undefined,
+        hideFault: () => undefined,
+        volumeSpawn: 1,
+        paintEdges: () => undefined,
+        paintOverlays: () => undefined,
+        volumeStagedPosition: () => null,
+        volumeAxisExtent: () => null,
+        clearCursor: () => undefined,
+        syncVolumeBar: () => undefined,
+        volumeRefuseSentence: () => undefined,
+      },
+    );
+    const facts = {
+      width: 48, height: 32, columnMm: 1, rowMm: 5, absent: 0,
+      letters: ["A", "P", "H", "F"], maxThicknessMm: 50, sampleCount: 3,
+    };
+    const vp = {
+      cell: 0, seriesKey: "s1", mprMode: "axial", mprIndex: 6,
+      mprHorizontal: 0, mprVertical: 0, mprGeneration: 1, mprResidency: 7,
+      mprThicknessMm: 10, mprBlend: 0, mprFacts: null as unknown,
+      mprWindow: null, mprEntryWindow: null, mprPlaneDirty: true,
+      dom: {},
+      mprShownStamp: null as { mode: number; index: number } | null,
+      mprShownSnap: null as Record<string, unknown> | null,
+    };
+    // The slab request goes out and the snapshot is still unwritten: the
+    // send never writes it, the field reading null before any reply.
+    p.call("volumeSendPlane", vp);
+    expect(sent).toHaveLength(1);
+    const slabSent = sent[0];
+    if (!slabSent) throw new Error("the slab request left the page");
+    expect(slabSent.message).toMatchObject({
+      kind: "slab", mode: 1, index: 6, horizontal: 0, vertical: 0,
+      thicknessMm: 10, blend: 0,
     });
-    expect(vp.mprIndex).toBe(5);
+    expect(vp.mprShownSnap ?? null).toBeNull();
+    // The accepted reply is the draw, and the snapshot lands with the
+    // request's own fields beside the reply's facts record.
+    slabSent.done({
+      ok: true, residencyId: 7, ...facts,
+      windowCentre: 150, windowWidth: 400, windowFunction: 0,
+    });
+    expect(vp.mprShownSnap).toEqual({
+      mode: "axial", index: 6, horizontal: 0, vertical: 0,
+      thickness: 10, blend: 0, slab: true, facts,
+    });
+    expect(vp.mprShownStamp).toEqual({ mode: 1, index: 6 });
+    // The plane draw writes the snapshot the same way at thickness 0, no
+    // slab held. The send again writes nothing. A plane facts reply
+    // carries no sample count, the slab reply's own field.
+    const planeFacts = {
+      width: 48, height: 32, columnMm: 1, rowMm: 5, absent: 0,
+      letters: ["A", "P", "H", "F"], maxThicknessMm: 50,
+    };
+    vp.mprThicknessMm = 0;
+    vp.mprPlaneDirty = true;
+    p.call("volumeSendPlane", vp);
+    expect(sent).toHaveLength(2);
+    const planeSent = sent[1];
+    if (!planeSent) throw new Error("the plane request left the page");
+    expect(planeSent.message).toMatchObject({ kind: "plane", mode: 1, index: 6 });
+    expect(vp.mprShownSnap).toEqual({
+      mode: "axial", index: 6, horizontal: 0, vertical: 0,
+      thickness: 10, blend: 0, slab: true, facts,
+    });
+    planeSent.done({
+      ok: true, residencyId: 7, ...planeFacts,
+      windowCentre: 150, windowWidth: 400, windowFunction: 0,
+    });
+    expect(vp.mprShownSnap).toEqual({
+      mode: "axial", index: 6, horizontal: 0, vertical: 0,
+      thickness: 0, blend: 0, slab: false, facts: planeFacts,
+    });
+    // A mode change clears the shown stamp and the facts, the plane dirty
+    // for the new mode's request, and never the snapshot, D3's refused
+    // mode switch needing the drawn state to survive.
+    const kept = vp.mprShownSnap;
+    void p.call("volumeSetMode", vp, "sagittal");
+    expect(vp.mprMode).toBe("sagittal");
+    expect(vp.mprShownStamp).toBeNull();
+    expect(vp.mprFacts).toBeNull();
+    expect(vp.mprShownSnap).toBe(kept);
+  });
+
+  it("restores the cell and every control from the drawn snapshot, the lead ruling after slice 5 review pass 4", () => {
+    // The one restore the ruling names: every refusal of a plane or a
+    // slab, from any control, puts the cell's state and every control back
+    // on the drawn snapshot, the record of what the canvas shows, never
+    // from the refused request or a refusal record. The mode, the still
+    // index, the two angles, the thickness and the blend go back, the
+    // shown stamp is rewritten for the cursor's commit rule, and the
+    // facts record comes back so the letters, the corners, the readout
+    // and the maximum are repainted from the drawn plane. A cell with no
+    // snapshot holds no drawn plane, so nothing stands to restore. Every
+    // number here is synthetic.
+    let synced = 0;
+    let laid = 0;
+    let painted = 0;
+    const p = page(["volumeRefusalRestore", "volumeModeWire"], {
+      volumeLayout: () => { laid += 1; },
+      paintEdges: () => { painted += 1; },
+      paintOverlays: () => { painted += 1; },
+      syncVolumeBar: () => { synced += 1; },
+    });
+    const facts = { width: 48, height: 32, letters: ["A", "P", "H", "F"], maxThicknessMm: 50 };
+    // A refused mode switch, review pass 4's case C: the cell reads
+    // sagittal at 24 with the refused angles and thickness, while the
+    // canvas still shows the axial 6 slab the snapshot names.
+    const vp = {
+      mprShownSnap: {
+        mode: "axial", index: 6, horizontal: 0, vertical: 0,
+        thickness: 10, blend: 0, slab: true, facts,
+      },
+      mprMode: "sagittal", mprIndex: 24, viewIndex: 24,
+      mprHorizontal: 15, mprVertical: -10,
+      mprThicknessMm: 0, mprBlend: 2, mprFacts: null, mprPendingStart: true,
+      mprShownStamp: null as { mode: number; index: number } | null,
+    };
+    p.call("volumeRefusalRestore", vp);
+    expect(vp.mprMode).toBe("axial");
+    expect(vp.mprIndex).toBe(6);
+    expect(vp.viewIndex).toBe(6);
+    expect(vp.mprHorizontal).toBe(0);
+    expect(vp.mprVertical).toBe(0);
     expect(vp.mprThicknessMm).toBe(10);
     expect(vp.mprBlend).toBe(0);
-    // A field the record does not carry, the worker's 96-byte record
-    // always sending all three, leaves the held value standing rather
-    // than writing undefined into the state.
-    const partial = { mprIndex: 2, mprThicknessMm: 60, mprBlend: 1 };
-    p.call("volumeSlabRefusalRestore", partial, {
-      ok: false, name: "slab-budget", drawn: { index: 5, blend: 2 },
-    });
-    expect(partial.mprIndex).toBe(5);
-    expect(partial.mprThicknessMm).toBe(60);
-    expect(partial.mprBlend).toBe(2);
-    // A blend code outside the wire's 0..3, composite, MIP, MinIP and
-    // average, leaves the held blend standing.
-    const wild = { mprIndex: 2, mprThicknessMm: 60, mprBlend: 1 };
-    p.call("volumeSlabRefusalRestore", wild, {
-      ok: false, name: "slab-incomplete",
-      drawn: { index: 5, thicknessMm: 10, blend: 9 },
-    });
-    expect(wild.mprBlend).toBe(1);
-    // No drawn record, the cell holding no slab: thickness 0 and the
-    // shown stamp's index, the tier C scroll's shape.
-    const kept = {
-      mprIndex: 7, mprThicknessMm: 60, mprBlend: 1,
-      mprShownStamp: { mode: 1, index: 6 },
+    expect(vp.mprFacts).toBe(facts);
+    expect(vp.mprPendingStart).toBe(false);
+    expect(vp.mprShownStamp).toEqual({ mode: 1, index: 6 });
+    expect(laid).toBe(1);
+    expect(painted).toBe(2);
+    expect(synced).toBe(1);
+    // An acquired snapshot leaves viewIndex alone: the acquired still
+    // index is a staged stack position, and viewIndex names the stack
+    // image the cell left with.
+    const acquired = {
+      mprShownSnap: {
+        mode: "acquired", index: 4, horizontal: 0, vertical: 0,
+        thickness: 0, blend: 0, slab: false, facts,
+      },
+      mprMode: "sagittal", mprIndex: 24, viewIndex: 9,
+      mprHorizontal: 0, mprVertical: 0,
+      mprThicknessMm: 0, mprBlend: 0, mprFacts: null, mprPendingStart: true,
+      mprShownStamp: null as { mode: number; index: number } | null,
     };
-    p.call("volumeSlabRefusalRestore", kept, { ok: false, name: "tier-c-unavailable" });
-    expect(kept.mprThicknessMm).toBe(0);
-    expect(kept.mprIndex).toBe(6);
-    expect(kept.mprBlend).toBe(1);
-    // No drawn record and no shown stamp: thickness 0, the index kept.
-    const bare = { mprIndex: 7, mprThicknessMm: 60, mprBlend: 1, mprShownStamp: null };
-    p.call("volumeSlabRefusalRestore", bare, { ok: false, drawn: {} });
-    expect(bare.mprThicknessMm).toBe(0);
+    p.call("volumeRefusalRestore", acquired);
+    expect(acquired.mprMode).toBe("acquired");
+    expect(acquired.mprIndex).toBe(4);
+    expect(acquired.viewIndex).toBe(9);
+    expect(acquired.mprShownStamp).toEqual({ mode: 0, index: 4 });
+    expect(synced).toBe(2);
+    // A cell with no snapshot holds no drawn plane, the tier C entry
+    // before its first draw: the refusal leaves the state alone.
+    const bare = { mprShownSnap: null, mprIndex: 7, mprThicknessMm: 60 };
+    p.call("volumeRefusalRestore", bare);
     expect(bare.mprIndex).toBe(7);
-    // A lost reply is the no-slab shape too.
-    p.call("volumeSlabRefusalRestore", bare, null);
-    expect(bare.mprThicknessMm).toBe(0);
-    expect(bare.mprIndex).toBe(7);
+    expect(bare.mprThicknessMm).toBe(60);
+    expect(synced).toBe(2);
   });
 
   it("re-reads every other MPR cell's maximum when a cell's held slab changes, pass 6 of slice 3b", () => {

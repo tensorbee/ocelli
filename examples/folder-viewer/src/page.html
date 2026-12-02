@@ -2312,6 +2312,15 @@ function blankViewport(cell) {
     mprThicknessMm: 0, mprBlend: 0,
     mprMaxDirty: false, mprDrawnSlab: false, mprDrawnThickness: 0,
     mprDrawnStamp: null,
+    // F-253, the lead ruling after slice 5 review pass 4: the cell's one
+    // drawn snapshot, the record of what the canvas shows. The mode token,
+    // the still index, the two oblique angles, the committed thickness,
+    // the blend wire code, whether the draw held a slab, and the accepted
+    // reply's facts record the letters, the readout and the maximum read.
+    // An accepted plane or slab reply writes it, never a request send, and
+    // a mode change leaves it standing, so every refusal of either kind
+    // restores the cell and every control from it.
+    mprShownSnap: null,
     dom: null
   };
 }
@@ -18058,33 +18067,38 @@ function volumeThicknessCommit(vp, value) {
   volumeSchedule();
 }
 
-// The refused slab and plane replies' restore, a pure rule over the
-// reply: the whole drawn state comes back from the drawn record, the
-// held slab's own fields, so the worker, the controls and the canvas
-// agree again, slice 4 pass 1's D3, the lead ruling after slice 5 review
-// pass 1 widening slice 3b's index-only restore, and the plane reply's
-// refusal branch calling the same restore, S1 of slice 5 review pass 3.
-// The still index, the thickness and the blend ride the record's own
-// fields. A refusal whose reply carries no drawn record, the cell holding
-// no slab, restores thickness 0 and the shown stamp's index, so the cell
-// returns to the plane it shows, the tier C scroll's shape: tier C never
-// draws a slab, so every slab request there refuses without one. The
-// thickness and the blend ride the record only, a record field leaving
-// the held value standing, never an undefined write, and a blend code
-// outside the wire's 0..3 doing the same.
-function volumeSlabRefusalRestore(vp, reply) {
-  const drawn = reply && reply.drawn;
-  if (drawn && Number.isFinite(drawn.index)) {
-    vp.mprIndex = drawn.index;
-    if (Number.isFinite(drawn.thicknessMm)) vp.mprThicknessMm = drawn.thicknessMm;
-    if (Number.isInteger(drawn.blend) && drawn.blend >= 0 && drawn.blend <= 3) {
-      vp.mprBlend = drawn.blend;
-    }
-    return;
-  }
-  vp.mprThicknessMm = 0;
-  const stamp = vp.mprShownStamp;
-  if (stamp && Number.isFinite(stamp.index)) vp.mprIndex = stamp.index;
+// The one refusal restore, the lead ruling after slice 5 review pass 4:
+// every refusal of a plane or a slab, from any control, scroll, thickness,
+// blend, mode or angle, puts the cell's state and every control back on
+// the drawn snapshot, the record of what the canvas shows, never from the
+// refused request or a refusal record. The mode, the still index, the two
+// angles, the thickness and the blend go back, the shown stamp is
+// rewritten for the cursor's commit rule, and the snapshot's facts record
+// comes back so the letters, the corners, the readout and the maximum are
+// repainted from the drawn plane, a refused mode switch having cleared
+// them. A named plane's viewIndex follows the still index, D8, and an
+// acquired snapshot leaves it alone, the acquired still index being a
+// staged stack position and viewIndex the stack image. A cell with no
+// snapshot holds no drawn plane, so nothing stands to restore. No reply
+// is read: the canvas kept the drawn picture, the refused request never
+// drew.
+function volumeRefusalRestore(vp) {
+  const snap = vp && vp.mprShownSnap;
+  if (!snap) return;
+  vp.mprMode = snap.mode;
+  vp.mprIndex = snap.index;
+  if (snap.mode !== "acquired") vp.viewIndex = snap.index;
+  vp.mprHorizontal = snap.horizontal;
+  vp.mprVertical = snap.vertical;
+  vp.mprThicknessMm = snap.thickness;
+  vp.mprBlend = snap.blend;
+  vp.mprFacts = snap.facts;
+  vp.mprPendingStart = false;
+  vp.mprShownStamp = { mode: volumeModeWire(snap.mode), index: snap.index };
+  volumeLayout(vp);
+  paintEdges(vp);
+  paintOverlays(vp);
+  syncVolumeBar(vp);
 }
 
 // The slab readout's words: the latest reply record's sample count and
@@ -18296,7 +18310,9 @@ function volumeSetMode(vp, mode) {
     vp.mprFacts = null;
     // F-252. The previous plane's stamp dies with its facts, and the layer
     // is cleared: the layer is cleared when the cell enters or leaves an
-    // MPR mode, a mode change included.
+    // MPR mode, a mode change included. The drawn snapshot survives the
+    // mode change, the lead ruling after slice 5 review pass 4: a refusal
+    // of the new mode's request restores the drawn plane's state from it.
     vp.mprShownStamp = null;
     clearCursor(vp);
     // S1, review pass 2: a plane change inside an MPR mode starts the new
@@ -18419,8 +18435,12 @@ function volumeLeaveCell(vp) {
   vp.mprResidency = 0;
   vp.mprFacts = null;
   // F-252. The plane's stamp dies with the mode, and the layer is cleared:
-  // the layer is cleared when the cell enters or leaves an MPR mode.
+  // the layer is cleared when the cell enters or leaves an MPR mode. The
+  // drawn snapshot dies with it, the lead ruling after slice 5 review
+  // pass 4: the stack return ends the drawn plane, so the next entry's
+  // first accepted reply writes a fresh one.
   vp.mprShownStamp = null;
+  vp.mprShownSnap = null;
   clearCursor(vp);
   vp.mprWindow = null;
   vp.mprEntryWindow = null;
@@ -18765,52 +18785,68 @@ function volumeSendPlane(vp) {
   const generation = vp.mprGeneration;
   // F-253. The selection between the plane and the slab rides the same
   // batching and the same generation and residency discard, one request
-  // per dirty cell per frame, Q1's rule through volumeSlabSelection.
+  // per dirty cell per frame, Q1's rule through volumeSlabSelection. The
+  // drawn record rides the reply closure: the request's own fields, the
+  // state the request will draw, captured here so a control moved between
+  // the send and the reply never rides it. The accepted reply writes it
+  // into the cell's drawn snapshot, the lead ruling after slice 5 review
+  // pass 4, and a refused reply drops it, never writing the refused
+  // request.
   if (volumeSlabSelection(vp.mprThicknessMm) === "slab") {
+    const drawn = {
+      mode: vp.mprMode, index: fields.index,
+      horizontal: fields.horizontal, vertical: fields.vertical,
+      thickness: vp.mprThicknessMm, blend: vp.mprBlend, slab: true,
+    };
     volumeSend({
       kind: "slab", id: volumeNextId++, generation,
       series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
       mode: fields.mode, index: fields.index,
       horizontal: fields.horizontal, vertical: fields.vertical,
-      thicknessMm: vp.mprThicknessMm, blend: vp.mprBlend,
-    }, null, (reply) => volumeSlabReply(vp, generation, fields, reply));
+      thicknessMm: drawn.thickness, blend: drawn.blend,
+    }, null, (reply) => volumeSlabReply(vp, generation, drawn, reply));
     return;
   }
-  // F-252. The closure records the mode and index its plane message
-  // carried, so the accepted facts reply stamps what the cell shows with
-  // them and the cursor's commit rule can compare the worker's echo
-  // against it. showIndex sets mprIndex when it sends, not when the plane
-  // lands, so the stamp is the reply's record, never the live field.
+  // F-252. The closure records the drawn record its plane message will
+  // write, so the accepted reply stamps what the cell shows with the mode
+  // and index the message carried and the snapshot lands with them.
+  // showIndex sets mprIndex when it sends, not when the plane lands, so
+  // the record is the request's own, never the live field. A plane is
+  // thickness 0 and holds no slab, whatever the control moved to since.
+  const drawn = {
+    mode: vp.mprMode, index: fields.index,
+    horizontal: fields.horizontal, vertical: fields.vertical,
+    thickness: 0, blend: vp.mprBlend, slab: false,
+  };
   volumeSend({
     kind: "plane", id: volumeNextId++, generation,
     series: volumeSeriesId(vp.seriesKey), viewport: vp.cell,
     mode: fields.mode, index: fields.index,
     horizontal: fields.horizontal, vertical: fields.vertical,
-  }, null, (reply) => volumePlaneReply(vp, generation, fields.mode, fields.index, reply));
+  }, null, (reply) => volumePlaneReply(vp, generation, drawn, reply));
 }
 
 // The slab reply. An accepted reply's record is the slab's own: the facts
 // fields the layout path reads one shape of, with the sample count and
 // the trailing maximum beside them, so the control's max re-reads from
 // the latest record on its next paint. The F-203 generation and residency
-// discard applies unchanged, and a refused reply restores the whole
-// drawn state from the reply's drawn record, the lead ruling after slice
-// 5 review pass 1. The control's maximum never comes
+// discard applies unchanged, and a refused reply restores the cell and
+// every control from the drawn snapshot, the lead ruling after slice 5
+// review pass 4. The control's maximum never comes
 // from a refused reply: the refusal's own field names the requested
 // frame, pass 6 of slice 3b, so the max waits for the next admitted
 // record.
-function volumeSlabReply(vp, generation, fields, reply) {
+function volumeSlabReply(vp, generation, drawn, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
   if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
     volumeRefuseSentence(reply);
-    volumeSlabRefusalRestore(vp, reply);
-    syncVolumeBar(vp);
+    volumeRefusalRestore(vp);
     return;
   }
   // F-252. The accepted reply stamps what the cell shows with the mode
   // and index its slab message carried, the slab's centre plane the
   // cursor reads, the sprint merge review's D1 ruling.
-  vp.mprShownStamp = { mode: fields.mode, index: fields.index };
+  vp.mprShownStamp = { mode: volumeModeWire(drawn.mode), index: drawn.index };
   vp.mprFacts = {
     width: reply.width, height: reply.height,
     columnMm: reply.columnMm, rowMm: reply.rowMm,
@@ -18824,6 +18860,11 @@ function volumeSlabReply(vp, generation, fields, reply) {
     fn: volumeWindowFnName(reply.windowFunction),
   };
   if (!vp.mprEntryWindow) vp.mprEntryWindow = { ...vp.mprWindow };
+  // The accepted reply is the slab draw, the presented event's own
+  // confirmation riding behind it: the drawn record lands in the cell's
+  // snapshot, the request's own fields beside the reply's facts record,
+  // the lead ruling after slice 5 review pass 4.
+  vp.mprShownSnap = { ...drawn, facts: vp.mprFacts };
   volumeLayout(vp);
   // D3: each accepted facts reply repaints the letters, the corners and
   // the scale from the record's own facts, the reply's applied window
@@ -18840,23 +18881,22 @@ function volumeSlabReply(vp, generation, fields, reply) {
 // shown window, so the corner text, the highlighted window-list row and
 // the start of a W/L drag all read the window actually drawn, and the
 // residency's first applied window is the list's auto row's restore. A
-// refused reply restores the drawn state through the same restore the
-// slab reply's refusal branch calls, S1 of slice 5 review pass 3: the
-// plane refusal carries no drawn record, the plane request always carrying
-// the cell's own mode and angles, so the restore's stamp half puts the
-// still position back on the shown plane and holds thickness 0, the page,
-// the controls and the canvas agreeing again.
-function volumePlaneReply(vp, generation, mode, index, reply) {
+// refused reply restores the cell and every control from the drawn
+// snapshot, the same restore the slab reply's refusal branch calls, the
+// lead ruling after slice 5 review pass 4: the plane request always
+// carrying the cell's own mode and angles, the restore puts the drawn
+// plane's state back, the page, the controls and the canvas agreeing
+// again.
+function volumePlaneReply(vp, generation, drawn, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
   if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
     volumeRefuseSentence(reply);
-    volumeSlabRefusalRestore(vp, reply);
-    syncVolumeBar(vp);
+    volumeRefusalRestore(vp);
     return;
   }
   // F-252. The accepted reply stamps what the cell shows with the mode
   // and index its plane message carried.
-  vp.mprShownStamp = { mode, index };
+  vp.mprShownStamp = { mode: volumeModeWire(drawn.mode), index: drawn.index };
   vp.mprFacts = {
     width: reply.width, height: reply.height,
     columnMm: reply.columnMm, rowMm: reply.rowMm,
@@ -18872,6 +18912,10 @@ function volumePlaneReply(vp, generation, mode, index, reply) {
     fn: volumeWindowFnName(reply.windowFunction),
   };
   if (!vp.mprEntryWindow) vp.mprEntryWindow = { ...vp.mprWindow };
+  // The accepted reply is the plane draw: the drawn record lands in the
+  // cell's snapshot, thickness 0 and no slab held, the lead ruling after
+  // slice 5 review pass 4.
+  vp.mprShownSnap = { ...drawn, facts: vp.mprFacts };
   volumeLayout(vp);
   // D3: each accepted facts reply repaints the letters, the corners and
   // the scale from the plane's own facts, the reply's applied window
@@ -19119,8 +19163,12 @@ function volumeTrap() {
     vp.mprDrawnSlab = false;
     vp.mprDrawnThickness = 0;
     vp.mprDrawnStamp = null;
-    // F-252. The trap's reset drops the stamp and the layer with the rest.
+    // F-252. The trap's reset drops the stamp and the layer with the rest,
+    // and the drawn snapshot with them, the lead ruling after slice 5
+    // review pass 4: the trap killed the canvas the snapshot named, so the
+    // respawn's first accepted reply writes a fresh one.
     vp.mprShownStamp = null;
+    vp.mprShownSnap = null;
     clearCursor(vp);
     if (vp.dom.mprWrap) vp.dom.mprWrap.hidden = true;
     vp.dom.fault.hidden = false;
