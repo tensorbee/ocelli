@@ -1185,14 +1185,14 @@ fn library_reply_through(
     // cached, so a missing build keeps answering its error, and the lock is
     // held across the read so concurrent first requests share one read
     // instead of racing two.
-    let bytes = {
-        let mut held = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match payload {
-            // The static script is pinned at compile time, so its entry
-            // needs no stat and no read, keyed by the one fixed route.
-            LibraryPayload::Static(static_bytes) => match held.get(std::path::Path::new(path)) {
+    let bytes = match payload {
+        // The static script is pinned at compile time, so its entry
+        // needs no stat and no read, keyed by the one fixed route.
+        LibraryPayload::Static(static_bytes) => {
+            let mut held = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match held.get(std::path::Path::new(path)) {
                 Some(LibraryEntry::Static(bytes)) => std::sync::Arc::clone(bytes),
                 _ => {
                     let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(static_bytes);
@@ -1202,8 +1202,19 @@ fn library_reply_through(
                     );
                     bytes
                 }
-            },
-            LibraryPayload::File(file) => match std::fs::metadata(&file) {
+            }
+        }
+        LibraryPayload::File(file) => {
+            // The stat is taken before the cache lock, so a hit holds the
+            // lock only for the map lookup and compare. A rebuild landing
+            // between the stat and the read stores the new bytes under the
+            // old stat, which the next request's stat corrects with one
+            // extra read.
+            let stat = std::fs::metadata(&file);
+            let mut held = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match stat {
                 // Revalidation: one stat per request allocates nothing, and
                 // a length or modification time that differs from the
                 // entry's re-reads the file and replaces the entry, so a
@@ -1246,7 +1257,7 @@ fn library_reply_through(
                     Ok(bytes) => std::sync::Arc::from(bytes),
                     Err(_) => return text_reply(404, Some(code), missing),
                 },
-            },
+            }
         }
     };
     shared(200, content_type, bytes)
@@ -7098,6 +7109,61 @@ mod tests {
             if reads.borrow().len() != 6 {
                 return Err(format!(
                     "a metadata error drove {} reads, expected one uncached read per request",
+                    reads.borrow().len()
+                ));
+            }
+            // A read error after a successful stat is not cached either:
+            // the file is on disk, so the stat succeeds, and the seam read
+            // stands in for a permission refusal or a file removed between
+            // the stat and the read. The reply is the 404 with its error
+            // code, the held entry keeps the bytes it already had, and the
+            // next request through a working read serves the file. Hand
+            // count: "export const index = 7;\n" is 24 bytes, the same
+            // length the entry holds, so the recovery read is driven by the
+            // fresh modification time alone.
+            let rebuilt = b"export const index = 7;\n";
+            std::fs::write(&served, rebuilt).map_err(|e| e.to_string())?;
+            let failing = |file: &std::path::Path| -> std::io::Result<Vec<u8>> {
+                reads.borrow_mut().push(file.to_path_buf());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the seam read refused",
+                ))
+            };
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &failing);
+            if reply.status != 404 || reply.error != Some("library") {
+                return Err(format!(
+                    "a read error after a stat answered {} {:?}",
+                    reply.status, reply.error
+                ));
+            }
+            if reply.body
+                != b"the library build is not on disk. Run npm run build -w @ocelli/core in the repository"
+            {
+                return Err("a read error after a stat did not name the library build".to_owned());
+            }
+            if reads.borrow().len() != 7 {
+                return Err(format!(
+                    "a read error after a stat drove {} reads, expected the one failed read",
+                    reads.borrow().len()
+                ));
+            }
+            match cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&served)
+            {
+                Some(LibraryEntry::File { bytes, .. })
+                    if bytes.as_ref() == &b"export const index = 5;\n"[..] => {}
+                _ => return Err("a failed read replaced the held entry".to_owned()),
+            }
+            let reply =
+                library_reply_through(&cache, &root, "/lib/ocelli-core/index.js", false, &counted);
+            served_bytes("the recovery row", &reply, rebuilt)?;
+            if reads.borrow().len() != 8 {
+                return Err(format!(
+                    "the recovery request drove {} reads, expected the re-read",
                     reads.borrow().len()
                 ));
             }
