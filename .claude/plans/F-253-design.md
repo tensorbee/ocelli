@@ -1176,3 +1176,11 @@ The shown maximum has drawn findings on four passes because each fix covered one
 - **D1, the cursor on a slab cell.** F-252's linked cursor works on a slab cell, as cornerstone3D 5.8.2's crosshairs do on a slab viewport: the cursor's source point and its target answers use the geometry of the plane the slab is centred on, the slab's still frame, never a plane the cell drew earlier. A slab draw at a new index or mode moves the geometry the cursor reads in step, and a refused slab leaves it on the held state. No new refusal code. Host rows: a plane, then a slab at another index, then a cursor exchange answering at the slab's centre plane, red with the cursor reading the earlier plane. Another row has a refused slab leaving the cursor on the held geometry.
 - **S1.** The Rust uniqueness row enumerates the variants through a `match` with no wildcard arm, so a new variant missing from the row is a compile error.
 - **Nitpicks.** The vitest comment wraps as its neighbours do, and the vitest header lists the cursor's code 59 beside the slab codes.
+
+## Lead rulings after slice 6 review pass 1, 2026-12-02
+
+- **D1.** The composite difference is a named divergence, the pinned 5.8.2 mapping COMPOSITE to MEAN cited, never "measured", because no slab comparison exists in the oracle. D14 is cited only for a measured claim.
+- **S1.** `commitSlabThickness` stops early on a stale-reply discard as `waitForFirstFacts` and `takeStep` do, naming it, and unit rows go red with its `ok` check removed and with it waiting on a plane post. The catalogue limit and the runbook say what each wait's rows prove.
+- **S2.** The Slab section's status matches MPR's: partial, because both draw only over a local series until the DICOMweb route lands, and the sentence says so.
+- **S3.** A row pins the per-sample tier in `runSlabStep`, red when samples from mixed tiers pool into one figure, and a row goes red when the slab run audits or steps plane posts. `runPlaneStep` gains the same tier row.
+- **Nitpicks.** "Above 0" for the texture-limit refusal. The page keeps the latest reply's maximum and the worker computes it on each read, and the refusal's maximum and drawn record are named as present when the frame resolved and a slab is held. The unused `Volume` import goes. The five-sample row's comment says what it pins.
