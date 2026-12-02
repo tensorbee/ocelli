@@ -1184,3 +1184,20 @@ The shown maximum has drawn findings on four passes because each fix covered one
 - **D3.** slab.mjs gains rows for AC20, AC21's oblique byte 0 and AC24, each able to fail.
 - **Smells.** S2: window rows assert a byte that differs from the clear colour. S3: AC9 on the anisotropic sagittal. S4: the cursor row's slab sits at an index other than the entry plane's. S5: slab row reuse is counted on the worker side. S6: the trap row uses a non-default blend. S7: names, never the bare code. S8: the tier C row drives every blend.
 - **Nitpicks.** N1: slab.mjs imports `GPU_ARGS` and the adapter counter from one shared place. N2: the trap reset clears the drawn-slab state. N3: the maximum re-read runs when a cell's held slab changes, not on every presented frame, so a window drag sends no extra requests, with a row counting requests over a drag.
+
+## Lead rulings after slice 6 review pass 1, 2026-12-02
+
+- **D1.** The composite difference is a named divergence, the pinned 5.8.2 mapping COMPOSITE to MEAN cited, never "measured", because no slab comparison exists in the oracle. D14 is cited only for a measured claim.
+- **S1.** `commitSlabThickness` stops early on a stale-reply discard as `waitForFirstFacts` and `takeStep` do, naming it, and unit rows go red with its `ok` check removed and with it waiting on a plane post. The catalogue limit and the runbook say what each wait's rows prove.
+- **S2.** The Slab section's status matches MPR's: partial, because both draw only over a local series until the DICOMweb route lands, and the sentence says so.
+- **S3.** A row pins the per-sample tier in `runSlabStep`, red when samples from mixed tiers pool into one figure, and a row goes red when the slab run audits or steps plane posts. `runPlaneStep` gains the same tier row.
+- **Nitpicks.** "Above 0" for the texture-limit refusal. The page keeps the latest reply's maximum and the worker computes it on each read, and the refusal's maximum and drawn record are named as present when the frame resolved and a slab is held. The unused `Volume` import goes. The five-sample row's comment says what it pins.
+- **The bench precondition, carried by this slice.** The 180 s self-test timeout was an unbuilt `@ocelli/core` in a fresh worktree, not a regression: the volume worker's imports fail and nothing names it. `ensureVolumeGlueBuilt` also checks the five `packages/core/dist` modules the worker imports and fails by name with the build command. `waitForFirstFacts` and `commitSlabThickness` end early, naming the fault, when the cell shows a worker trap. F-203's and F-252's runners share both and their rows stay green.
+- **The slab self-test on tier C.** A headless run resolves tier C, which refuses every slab. The self-test reports a named outcome, that the subject does not apply on tier C, when the tier reads C and the commit is refused `tier-c-unavailable`, and records nothing. A unit row pins that outcome.
+
+## Lead rulings after slice 6 review pass 2, 2026-12-02
+
+- **S1.** The per-sample tier list is built by a pure helper, and a row feeds it two pages of different tiers and reads two tiers back, red when every sample takes the first page's tier. It covers `runSlabStep` and `runPlaneStep`.
+- **S2.** A row pins the slab self test's rethrow: a commit failure that is not the tier C refusal makes the self test fail, red when the rethrow becomes a return.
+- **S3.** Two stubs on `stubFactsPage` drive `waitForFirstFacts`'s refusal and stale branches, each red with its branch removed, and the catalogue limit and the runbook say what each row reaches.
+- **Nitpicks.** The `waitForFirstFacts` comment names the `.fault` nodes it reads. The runner's header says what the self test proves on a tier C host. A row checks the hook's recorded refusal name.

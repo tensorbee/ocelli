@@ -506,7 +506,17 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    until a cell enters an MPR mode. Each cell that holds a series carries a
    Plane control at its bottom edge with the choices Stack, Acquired, Axial,
    Sagittal, Coronal and Oblique, where Oblique shows two angle inputs, and
-   choosing a mode there enters or leaves that MPR mode. In an MPR mode
+   choosing a mode there enters or leaves that MPR mode. Beside the Plane
+   control, a Thickness number input in millimetres and a Blend select with
+   Composite, MIP, MinIP and Average, shown in every MPR mode and hidden in
+   Stack. A thickness above 0 draws a slab of that thickness through the
+   slab pass and 0 draws the plane, the blend switches the held slab
+   without recomputing or restaging it, the input's maximum names the
+   largest thickness the cell's next request admits, and a refusal keeps
+   the drawn picture and names its reason. While a slab is drawn the probe
+   refuses by name and the readout names the refusal, at thickness 0 the
+   probe is the plane's, and the linked cursor answers at the plane the
+   slab is centred on. In an MPR mode
    the cell's picture is the plane the worker draws into that cell's own
    canvas: Scroll, the scrubber, the arrow keys and the wheel move the
    plane's still position, the W/L tool windows the plane, Invert inverts it,
