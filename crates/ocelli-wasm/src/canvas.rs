@@ -516,23 +516,21 @@ pub(crate) fn volume_move_surface(
                 "no device is open".to_owned(),
             ));
         };
-        // N4's lead ruling after slice 4 review pass 2: the `(from, to)`
-        // choice is the machine's, read off the plan's own `Move { to }`.
-        let (from_row, to_row) = plan
-            .move_rows()
-            .unwrap_or_else(|| unreachable!("a moving plan names its rows"));
-        let (from, to) = match (from_row, to_row) {
-            (crate::surface_state::SurfaceRow::Plane, crate::surface_state::SurfaceRow::Slab) => {
-                (plane_id, slab_id)
-            }
-            (crate::surface_state::SurfaceRow::Slab, crate::surface_state::SurfaceRow::Plane) => {
-                (slab_id, plane_id)
-            }
-            _ => unreachable!("a move runs between the two distinct rows"),
-        };
-        graph
-            .move_surface(from, to)
-            .map_err(|error| crate::volume::VolumeRefusal::Graph(error.to_string()))?;
+        // N4's lead ruling after slice 4 review pass 3: the plan's own
+        // `Move { to }` is matched directly, the source being the row the
+        // surface sits on now, so no `unreachable!` stands in for a case
+        // the row pair cannot name. `moves_surface` answered true above,
+        // so the plan is a `Move` and the match's two arms are the whole
+        // of it.
+        if let crate::surface_state::MovePlan::Move { to } = plan {
+            let (from, to) = match to {
+                crate::surface_state::SurfaceRow::Slab => (plane_id, slab_id),
+                crate::surface_state::SurfaceRow::Plane => (slab_id, plane_id),
+            };
+            graph
+                .move_surface(from, to)
+                .map_err(|error| crate::volume::VolumeRefusal::Graph(error.to_string()))?;
+        }
         if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
             row.surface_on_slab = state.after_move(plan).on_slab();
         }
@@ -807,20 +805,21 @@ pub(crate) fn volume_rebind_surface(
                     graph
                         .bind_surface(id, held, extent)
                         .map_err(|error| error.to_string())?;
-                    // S2's lead ruling after slice 4 review pass 2: the
-                    // flag the table keeps follows the bind itself, the
-                    // state machine's `after_rebind`, whatever it said at
-                    // the loss. The transition sits at the step where the
-                    // bind happens, so a rebind step failing after it, the
-                    // stored rebind or the slab row's, leaves the flag
-                    // false and the re-show's move acting on the row that
-                    // holds the surface.
-                    if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
-                        let state = crate::surface_state::SurfaceState::new(
+                    // S2's lead ruling after slice 4 review pass 3: the
+                    // flag the table keeps is applied by the host-compiled
+                    // `rebind_flag_step`, the machine's `after_rebind` at
+                    // the step where the bind happens, so a rebind step
+                    // failing after it, the stored rebind or the slab
+                    // row's, leaves the flag false and the re-show's move
+                    // acting on the row that holds the surface.
+                    if let Some(row) = rows.get_mut(index).and_then(Option::as_mut)
+                        && let Some(flag) = crate::volume::rebind_flag_step(
+                            step,
                             row.surface_on_slab,
                             row.slab.is_some(),
-                        );
-                        row.surface_on_slab = state.after_rebind().on_slab();
+                        )
+                    {
+                        row.surface_on_slab = flag;
                     }
                 }
                 // D1's ruling: the row owns a stored extent, so the rebind

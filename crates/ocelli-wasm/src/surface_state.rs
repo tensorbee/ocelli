@@ -48,22 +48,6 @@ impl MovePlan {
         matches!(self, MovePlan::Move { .. })
     }
 
-    /// Which row the plan's move runs from, the answer the canvas's
-    /// `move_surface` call consumes, N4's lead ruling after slice 4
-    /// review pass 2: the `(from, to)` choice is the machine's, read off
-    /// the plan's own `Move { to }`, never off the request's flag again.
-    /// A move runs between the two distinct rows, so the answer is the
-    /// row the surface sits on now and the row the plan names.
-    pub(crate) fn move_rows(self) -> Option<(SurfaceRow, SurfaceRow)> {
-        match self {
-            MovePlan::Move { to } => Some(match to {
-                SurfaceRow::Slab => (SurfaceRow::Plane, SurfaceRow::Slab),
-                SurfaceRow::Plane => (SurfaceRow::Slab, SurfaceRow::Plane),
-            }),
-            MovePlan::Stay | MovePlan::RefusedNoSlabRow => None,
-        }
-    }
-
     /// Which row a refusal after the request's own move restores the
     /// surface to, D3: the move back happens only when the request moved
     /// it, and it moves back off the slab row the request had claimed. A
@@ -250,12 +234,6 @@ mod rows {
             "the first slab request moves the surface to the slab row"
         );
         assert!(plan.moves_surface(), "the move is this request's own");
-        assert_eq!(
-            plan.move_rows(),
-            Some((SurfaceRow::Plane, SurfaceRow::Slab)),
-            "the move runs from the plane row to the plan's own row, N4's \
-             answer"
-        );
         let slab_cell = plane_cell.after_move(plan);
         assert_eq!(slab_cell.holds(), SurfaceRow::Slab);
         assert!(slab_cell.on_slab(), "the flag follows the move");
@@ -521,12 +499,14 @@ mod rows {
 
     /// S2's lead ruling after slice 4 review pass 2: the flag clears at
     /// the bind itself, so a rebind step failing after it, the stored
-    /// rebind or the slab row's, leaves the flag false. The canvas seam
-    /// applies `after_rebind` at the `Bind` step, where the bind happens,
-    /// and the failing step leaves through its own error with the flag
-    /// already false, the re-show's move then acting on the plane row the
-    /// bind bound. Red when the transition waits for the whole loop, the
-    /// state pass 1's D2 found.
+    /// rebind or the slab row's, leaves the flag false. This row pins the
+    /// machine's own answer: `after_rebind` clears `on_slab` whatever it
+    /// said at the loss, and the re-show's move then acts on the plane
+    /// row the bind bound. It pins no glue placement. The step that
+    /// applies the answer is the host-compiled `rebind_flag_step` the
+    /// wasm32 loop calls, S2's lead ruling after slice 4 review pass 3,
+    /// and that placement's red is that function's own row,
+    /// `the_rebind_flag_resets_at_the_bind_step_inside_the_loop`.
     #[test]
     fn a_rebind_step_failing_after_the_bind_leaves_the_flag_false() {
         let slab_cell = SurfaceState::new(true, true);

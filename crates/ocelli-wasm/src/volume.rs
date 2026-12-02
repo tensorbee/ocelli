@@ -1251,6 +1251,51 @@ pub(crate) fn rebind_steps(held_slab: bool) -> Vec<RebindStep> {
     steps
 }
 
+// S2's lead ruling after slice 4 review pass 3: the steps where canvas.rs
+// and the recovery driver apply the state machine's answers are the two
+// host-compiled functions below, the wasm32 code calling them, so the
+// placements the wasm32 builds alone cannot show are pinned by rows.
+
+/// The flag one rebind step leaves the cell's `surface_on_slab` at,
+/// S2's lead ruling after slice 4 review pass 3: the step that applies the
+/// state machine's answer is this host-compiled function, the wasm32
+/// rebind loop in `canvas.rs` calling it as it runs [`rebind_steps`], so
+/// the reset sits where the bind happens and a rebind step failing after
+/// it leaves through its own error with the flag already false, the
+/// re-show's move then acting on the row the bind bound. The `Bind` step
+/// answers the machine's `after_rebind`, the surface binding to the plane
+/// row whatever the flag said at the loss, and every other step answers
+/// `None`, the flag standing where it was.
+pub(crate) fn rebind_flag_step(step: RebindStep, on_slab: bool, has_slab: bool) -> Option<bool> {
+    match step {
+        RebindStep::Bind => Some(
+            crate::surface_state::SurfaceState::new(on_slab, has_slab)
+                .after_rebind()
+                .on_slab(),
+        ),
+        RebindStep::Configure | RebindStep::RebindStored | RebindStep::RebindSlabRow => None,
+    }
+}
+
+/// The recovery driver's move back after a refused slab re-show draw,
+/// S2's lead ruling after slice 4 review pass 3: the step that applies the
+/// state machine's answer is this host-compiled function, the wasm32
+/// driver calling it with `volume_move_surface` as the seam, so a row
+/// pins the arm's shape. The machine's `refusal_restores` decides whether
+/// a move back runs, and the move is best effort, S3's ruling: a refused
+/// move back still leaves the refusal push and the plane fallback to run,
+/// so the function answers whether the move back landed and never
+/// propagates the move's own refusal.
+pub(crate) fn reshow_move_back(
+    moved: crate::surface_state::MovePlan,
+    move_surface: impl FnOnce(bool) -> Result<crate::surface_state::MovePlan, VolumeRefusal>,
+) -> bool {
+    if moved.refusal_restores().is_none() {
+        return false;
+    }
+    move_surface(false).is_ok()
+}
+
 /// One step of the tier C resize driver's order, N2's review note after
 /// slice C2b review pass 3, host-testable because none of it touches the
 /// publications.
@@ -6189,11 +6234,16 @@ fn draw_slab_order(
 /// The plane draw's order, the twin of [`draw_slab_order`]: one
 /// host-compiled function the wasm32 glue calls and the GPU rows call,
 /// S1's lead ruling after slice 4 review pass 2, so the rows stop
-/// replaying it. `set_voi` when the prepare's chain is named, the fitted
-/// camera, the `show_ortho` admission, one tick, and the tick's record is
-/// the identity the graph holds, read inside the closure, under this draw
-/// attempt's nonce, D2's lead ruling after slice D review pass 9. The
-/// answer says whether the tick drew this viewport's frame.
+/// replaying it. `set_voi` when the prepare's chain is named, the
+/// `show_ortho` admission, the fitted camera, one tick, and the tick's
+/// record is the identity the graph holds, read inside the closure, under
+/// this draw attempt's nonce, D2's lead ruling after slice D review pass
+/// 9. The admission runs before the camera, D1's lead ruling after slice
+/// 4 review pass 3, the rule pass 2 set for the slab path: a request's
+/// camera reaches the graph only when its draw is admitted, so a refused
+/// plane leaves the held plane at the held geometry, AC12, the tick's
+/// pixels the held ones. The answer says whether the tick drew this
+/// viewport's frame.
 #[allow(
     clippy::too_many_arguments,
     reason = "the order's own inputs ride together, the graph, its context and adapter, the image and its identity, the chain, camera and nonce, and splitting them into a struct would move the one order onto a type with one caller per target"
@@ -6214,12 +6264,17 @@ fn draw_plane_order(
     if let Some(chain) = voi {
         graph.set_voi(ctx, id, chain).map_err(graph_refusal)?;
     }
-    graph
-        .set_view(ctx, id, camera, dpr)
-        .map_err(graph_refusal)?;
+    // The admission: the staging refuses before any camera is written,
+    // D1's lead ruling after slice 4 review pass 3, the rule pass 2 set
+    // for the slab path. `upload_stored_present` writes the stored and
+    // data lanes only, so a refusal here leaves the camera lane the held
+    // draw's own.
     graph
         .show_ortho(ctx, adapter, id, image, background, Some(stamp))
         .map_err(map_ortho)?;
+    graph
+        .set_view(ctx, id, camera, dpr)
+        .map_err(graph_refusal)?;
     let outcome = graph.tick(ctx);
     if outcome == FrameOutcome::DeviceLost {
         return Err(VolumeRefusal::DeviceLost);
@@ -6320,8 +6375,9 @@ mod glue {
         CAPACITY, CellWindow, DrawnFrame, ModalityTransform, PhotometricInterpretation, PlaneStamp,
         RecoveryAction, RecoveryStep, SlabReshowStep, TierCResizeStep, VolumeRefusal,
         blend_row_tick, chain_of, draw_plane_order, draw_slab_order, graph_refusal,
-        recovery_action, recovery_steps, resize_scale_refusal, resize_surface_refusal,
-        slab_reshow_steps, tier_c_extent_refusal, tier_c_resize_steps, with_worker,
+        recovery_action, recovery_steps, reshow_move_back, resize_scale_refusal,
+        resize_surface_refusal, slab_reshow_steps, tier_c_extent_refusal, tier_c_resize_steps,
+        with_worker,
     };
     use js_sys::Uint8ClampedArray;
     use ocelli_pixel::LutChain;
@@ -6751,14 +6807,19 @@ mod glue {
                                                         // fallback drawing the
                                                         // entry's plane on the
                                                         // plane row the recovery
-                                                        // rebind bound.
-                                                        if moved.refusal_restores().is_some() {
-                                                            let _ =
-                                                                crate::canvas::volume_move_surface(
-                                                                    entry.viewport,
-                                                                    false,
-                                                                );
-                                                        }
+                                                        // rebind bound. S2's lead
+                                                        // ruling after slice 4
+                                                        // review pass 3: the step
+                                                        // that applies the answer
+                                                        // is the host-compiled
+                                                        // `reshow_move_back`, its
+                                                        // answer only a report.
+                                                        let _ = reshow_move_back(moved, |to| {
+                                                            crate::canvas::volume_move_surface(
+                                                                entry.viewport,
+                                                                to,
+                                                            )
+                                                        });
                                                         with_worker(|worker| {
                                                             worker.reshow_slab_draw_failed(
                                                                 entry.viewport,
@@ -7009,8 +7070,10 @@ mod glue {
     /// The slab draw's GPU arm, slice 4's seam: the cell's slab row
     /// registers at the first request, the cell's one surface moves to it
     /// through `move_surface`, then `set_voi` with the cell's chain,
-    /// `set_view` with the fitted camera, `show_slab` with the staged
-    /// image, and one tick, the plan's order. A refusal at any step after
+    /// `show_slab` with the staged image, `set_view` with the fitted
+    /// camera, and one tick, the plan's order, the admission before the
+    /// camera, D2's lead ruling after slice 4 review pass 2. A refusal at
+    /// any step after
     /// the surface move moves the surface back to the plane row only when
     /// this request moved it, D3's lead ruling after slice 4 review pass
     /// 1, the state machine's `refusal_restores`, so a refusal on a cell
@@ -7106,8 +7169,11 @@ mod glue {
     }
 
     /// The recovery driver's GPU half: reconfigure the cell's surface on
-    /// the rebuilt device at the cell's extent, re-show the plane through
-    /// `show_ortho`, and tick. The upload rides under the held plane's own
+    /// the rebuilt device at the cell's extent, then re-show the plane
+    /// through `draw_plane_order`, S1's lead ruling after slice 4 review
+    /// pass 3: the recovery holds no copy of the order, the reconfigure
+    /// staying outside it, the driver plan's own step. The upload rides
+    /// under the held plane's own
     /// stamp, the identity the entry carries beside the image it names,
     /// D1's lead ruling after slice D review pass 10, and the report the
     /// driver's event names is the graph's own held identity read inside
@@ -7127,32 +7193,25 @@ mod glue {
             graph
                 .reconfigure_surface(ctx, adapter, id, extent)
                 .map_err(graph_refusal)?;
-            graph.set_voi(ctx, id, &draw.chain).map_err(graph_refusal)?;
-            // D4: the re-shown plane draws fitted to the cell, the same
-            // camera the live draw ran.
-            graph
-                .set_view(
-                    ctx,
-                    id,
-                    super::plane_camera(draw.css_width, draw.css_height, &draw.image),
-                    draw.dpr,
-                )
-                .map_err(graph_refusal)?;
-            graph
-                .show_ortho(
-                    ctx,
-                    adapter,
-                    id,
-                    &draw.image,
-                    draw.background,
-                    Some(draw.stamp),
-                )
-                .map_err(super::map_ortho)?;
-            let outcome = graph.tick(ctx);
-            if outcome == FrameOutcome::DeviceLost {
-                return Err(VolumeRefusal::DeviceLost);
-            }
-            let drew = super::tick_presented(graph, id, outcome);
+            let drew = draw_plane_order(
+                graph,
+                ctx,
+                adapter,
+                id,
+                &draw.image,
+                draw.background,
+                Some(&draw.chain),
+                // D4: the re-shown plane draws fitted to the cell, the
+                // same camera the live draw ran.
+                super::plane_camera(draw.css_width, draw.css_height, &draw.image),
+                draw.dpr,
+                // The re-show reports through its own held read below, so
+                // the order's nonce record rides under 0, a nonce no live
+                // draw attempt takes, the live path's nonces
+                // pre-incrementing from zero.
+                0,
+                draw.stamp,
+            )?;
             let report = if drew {
                 // The tick redrew the identity the graph holds, so the
                 // report reads the graph's held identity, never the entry's
@@ -11834,6 +11893,105 @@ mod tests {
         );
     }
 
+    /// S2's lead ruling after slice 4 review pass 3: the rebind's flag
+    /// reset sits at the machine's `Bind` step inside the loop, never
+    /// after it, the host-compiled `rebind_flag_step` the wasm32 loop
+    /// calls answering there and nowhere else, so a rebind step failing
+    /// after the bind, the stored rebind or the slab row's, leaves the
+    /// flag false and the re-show's move acting on the row the bind
+    /// bound. Red when the reset moves after the rebind loop, the
+    /// function then answering at the list's last step instead, the flag
+    /// still true where the bind happened.
+    #[test]
+    fn the_rebind_flag_resets_at_the_bind_step_inside_the_loop() {
+        for (has_slab, steps) in [(false, rebind_steps(false)), (true, rebind_steps(true))] {
+            // A cell that showed its slab at the loss, the flag stale
+            // until the rebind lands, D2's lead ruling after slice 4
+            // review pass 1.
+            let mut flag = true;
+            let mut answered = 0;
+            for step in steps {
+                if let Some(next) = rebind_flag_step(step, flag, has_slab) {
+                    flag = next;
+                    answered += 1;
+                }
+                if step == RebindStep::Bind {
+                    assert!(
+                        !flag,
+                        "the flag clears at the bind step, the surface \
+                         being on the plane row whatever it said at the loss"
+                    );
+                }
+            }
+            assert_eq!(
+                answered, 1,
+                "exactly the bind step applies the machine's answer"
+            );
+            assert!(
+                !flag,
+                "the loop leaves the flag false, the re-show's move \
+                 acting on the row the bind bound"
+            );
+        }
+    }
+
+    /// S2's lead ruling after slice 4 review pass 3: the re-show failure
+    /// arm's move back is the host-compiled `reshow_move_back`, the
+    /// machine's `refusal_restores` deciding whether it runs and the move
+    /// best effort inside it, S3's ruling: a refused move back still
+    /// leaves the refusal push and the plane fallback to run. Red when
+    /// the move back becomes fatal, the function propagating the move's
+    /// own refusal instead of answering whether it landed, and when the
+    /// machine's answer is dropped, a plan that restores nothing running
+    /// the move.
+    #[test]
+    fn the_reshow_move_back_is_best_effort_over_the_machines_answer() {
+        // A moved plan runs the move back against the plane row and
+        // answers whether it landed.
+        let ran = std::cell::Cell::new(false);
+        let landed = reshow_move_back(
+            crate::surface_state::MovePlan::Move {
+                to: crate::surface_state::SurfaceRow::Slab,
+            },
+            |to| {
+                ran.set(true);
+                assert!(!to, "the move back asks for the plane row");
+                Ok(crate::surface_state::MovePlan::Move {
+                    to: crate::surface_state::SurfaceRow::Plane,
+                })
+            },
+        );
+        assert!(
+            ran.get(),
+            "the machine's answer names the move back, so it runs"
+        );
+        assert!(landed, "the move back landed, the arm's answer");
+        // A refused move back still answers, never propagating the move's
+        // own refusal: the refusal push and the plane fallback still run.
+        let refused = reshow_move_back(
+            crate::surface_state::MovePlan::Move {
+                to: crate::surface_state::SurfaceRow::Slab,
+            },
+            |_| Err(VolumeRefusal::Graph("the move back is refused".to_owned())),
+        );
+        assert!(
+            !refused,
+            "a refused move back answers false and keeps going, the \
+             arm's best effort"
+        );
+        // A plan the machine answers with no restoration moves nothing.
+        let ran = std::cell::Cell::new(false);
+        let stayed = reshow_move_back(crate::surface_state::MovePlan::Stay, |_| {
+            ran.set(true);
+            Ok(crate::surface_state::MovePlan::Stay)
+        });
+        assert!(
+            !ran.get(),
+            "the machine's answer names no move back, so none runs"
+        );
+        assert!(!stayed, "no move back ran, so none landed");
+    }
+
     #[test]
     fn the_slab_reshow_moves_the_surface_only_after_its_admission() {
         // D2's lead ruling after slice 3b review pass 1, the slab
@@ -15413,8 +15571,10 @@ mod tests {
     /// held fit is the grid's own: 4.0 mm by 2.0 mm into the 4 by 2 target
     /// is the min(4 / 4, 2 / 2) = 1 fit, so target pixel centre (0.5, 0.5)
     /// samples texel (0, 0), whose value 255 maps to ymax 255 under the
-    /// pass's neutral window, PS3.3 C.11.2.1.2.1: 255 is above c + w/2 =
-    /// 0.5. The refused request's grid is 2 columns by 4 rows, 2.0 mm by
+    /// pass's neutral window, PS3.3 C.11.2.1.2.1: the window is LINEAR,
+    /// fn_kind 0, and 255 is above the upper threshold
+    /// c - 0.5 + (w - 1)/2 = -0.5. The refused request's grid is 2 columns
+    /// by 4 rows, 2.0 mm by
     /// 4.0 mm, whose fit min(4 / 2, 2 / 4) = 0.5 letterboxes the 4 by 2
     /// target left and right, so pixel (0,0) is the clear colour. The
     /// refused request's `set_voi` writes the fixture's automatic window
@@ -15565,6 +15725,146 @@ mod tests {
         );
     }
 
+    /// D1's lead ruling after slice 4 review pass 3, the plane path of the
+    /// rule pass 2 set for the slab path: a request's camera reaches the
+    /// graph only when its draw is admitted, so a refused plane leaves the
+    /// held plane at the held geometry, AC12's "the last plane stays and
+    /// nothing is downsampled". The row opens a device and registers the
+    /// plane row over a 4 by 2 readback target, draws the held plane under
+    /// its own fit through `draw_plane_order`, then sends a refused plane
+    /// of other geometry through the same function: a 2 by 4 grid of
+    /// absent samples the admission refuses `PlaneIncomplete`, the
+    /// refusal class AC12 names, keeping the last texture. One tick, the
+    /// next tick of the graph: pixel (0,0) is the held draw's white again,
+    /// never the refused request's letterbox background. Red with
+    /// `set_view` first, the order the plane path ran before the ruling:
+    /// the refused request's camera then survives the refusal, and the
+    /// tick redraws the held plane under it, letterboxed.
+    ///
+    /// The hand values. The held plane is 4 columns by 2 rows at the 1.0
+    /// mm step, PS3.3 C.7.6.2 Table C.7-10, every sample 255, and the held
+    /// fit is the grid's own: 4.0 mm by 2.0 mm into the 4 by 2 target is
+    /// the min(4 / 4, 2 / 2) = 1 fit, so target pixel centre (0.5, 0.5)
+    /// samples texel (0, 0), whose value 255 maps to ymax 255 under the
+    /// pass's neutral window, PS3.3 C.11.2.1.2.1: the window is LINEAR,
+    /// and 255 is above the upper threshold c - 0.5 + (w - 1)/2 = -0.5.
+    /// The refused request's grid is 2 columns by 4 rows at the 1.0 mm
+    /// step, whose fit min(4 / 2, 2 / 4) = 0.5 would letterbox the 4 by 2
+    /// target left and right, so a tick under it draws the clear colour at
+    /// pixel (0,0), probe P1's [0, 0, 0, 255].
+    #[test]
+    #[ignore = "needs a real GPU adapter, which the CI floor does not have (D-04)"]
+    fn a_refused_plane_request_leaves_the_next_tick_s_pixels_the_held_ones() {
+        let Some((adapter, mut context)) = gpu_session() else {
+            println!("this machine resolved tier C, so there is no device");
+            return;
+        };
+        let Ok(mut graph) = RenderGraph::new(&mut context, 2, wgpu::TextureFormat::Rgba8Unorm)
+        else {
+            return;
+        };
+        // The plane row over a 4 by 2 readback target.
+        let target = context.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("ocelli refused request held plane target"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let plane_row = require_row(
+            graph
+                .register_stored(
+                    &context,
+                    &adapter,
+                    target.create_view(&wgpu::TextureViewDescriptor::default()),
+                    4,
+                    2,
+                    volume_row_pass(),
+                    StoredRoute::PreApplied,
+                )
+                .map_err(|error| error.to_string()),
+            "the plane row registration was refused",
+        );
+        // The held plane: every texel holds 255, one sample per pixel.
+        let held_image = OrthoImage {
+            width: 4,
+            height: 2,
+            column_mm: 1.0,
+            row_mm: 1.0,
+            samples: vec![PlaneSample::Present(255.0); 8],
+        };
+        let held = draw_plane_order(
+            &mut graph,
+            &context,
+            &adapter,
+            plane_row,
+            &held_image,
+            Background::Refuse,
+            None,
+            fitted_camera(4.0, 2.0, 4, 2, 1.0, 1.0),
+            1.0,
+            1,
+            PlaneStamp::new(1, 2.0, 0.0, 0.0),
+        );
+        assert!(matches!(held, Ok(true)), "the held plane draws: {held:?}");
+        let [red, green, blue, _alpha] = read_target_bytes(&context, &target);
+        assert_eq!(
+            [red, green, blue],
+            [255, 255, 255],
+            "the held plane's texel (0, 0), value 255, maps to ymax under \
+             the pass's neutral window, PS3.3 C.11.2.1.2.1"
+        );
+        // The refused request: a plane of other geometry, a 2 by 4 grid
+        // the admission refuses, every sample absent over the refuse
+        // background.
+        let refused_image = OrthoImage {
+            width: 2,
+            height: 4,
+            column_mm: 1.0,
+            row_mm: 1.0,
+            samples: vec![PlaneSample::Absent; 8],
+        };
+        let refused = draw_plane_order(
+            &mut graph,
+            &context,
+            &adapter,
+            plane_row,
+            &refused_image,
+            Background::Refuse,
+            None,
+            fitted_camera(4.0, 2.0, 2, 4, 1.0, 1.0),
+            1.0,
+            2,
+            PlaneStamp::new(3, 0.0, 0.0, 0.0),
+        );
+        assert!(
+            matches!(refused, Err(VolumeRefusal::PlaneIncomplete)),
+            "the refused request refuses by name: {refused:?}"
+        );
+        // One tick, the next tick of the graph: the held plane stays at
+        // the held geometry, the camera the refusal never wrote.
+        let _outcome = graph.tick(&context);
+        let [red, green, blue, _alpha] = read_target_bytes(&context, &target);
+        assert_eq!(
+            [red, green, blue],
+            [255, 255, 255],
+            "the next tick's pixel is the held plane's own under the held \
+             fit, never the refused request's letterbox background"
+        );
+        assert_eq!(
+            graph.held_plane(plane_row),
+            Some(PlaneStamp::new(1, 2.0, 0.0, 0.0)),
+            "the graph still names the held plane, axial 2.0"
+        );
+    }
+
     /// The slab draw refusals keep their own names at the draw, the wire
     /// codes the review's S4 rule gave the slab family, and the blend
     /// wire code's shader mode is the inverse of the admission's own
@@ -15688,13 +15988,15 @@ mod tests {
     /// surface never left. The rebuilt device's 3D-texture limit shrank
     /// below the plane's 4 columns, so the re-show refuses, the driver's
     /// fallback runs, and the fallback's draw is F-203's plane through
-    /// `show_ortho` on the plane row, read off the row's target as the
-    /// neutral window's white over the identity samples. S1's lead ruling
-    /// after slice 4 review pass 1: the row drives the recovery driver's
-    /// own fallback, the worker half `reshow_draw` re-resolving and
-    /// refreshing the cell, the graph half the driver's `reshow_gpu`
-    /// order, and the driver's push landing the presented event, no
-    /// hand-built state. A native
+    /// `draw_plane_order` on the plane row, read off the row's target as
+    /// the neutral window's white over the identity samples. S1's lead
+    /// ruling after slice 4 review pass 1: the row drives the recovery
+    /// driver's own fallback, the worker half `reshow_draw` re-resolving
+    /// and refreshing the cell, the graph half the driver's `reshow_gpu`
+    /// running `draw_plane_order`, S1's lead ruling after pass 3: the row
+    /// calls the shipping order, never the graph directly, and the
+    /// driver's push lands the presented event, no hand-built state. A
+    /// native
     /// `wgpu::Surface` cannot be fabricated, the note
     /// `surface_handover_tests` records, so the row reads the plane row's
     /// own target: the row the flag-level registry says the surface is
@@ -15859,30 +16161,32 @@ mod tests {
         });
         // The fallback's draw: F-203's plane on the plane row, the row
         // the surface never left, the graph half the driver's `reshow_gpu`
-        // runs. The driver's camera step is the D4 fit rows' pin and the
-        // row's 2 by 2 target is not the cell's 8 by 8 css box, so the
-        // row draws at the registration's own camera and reads the
-        // neutral window's white over the identity samples.
-        assert!(
-            graph
-                .show_ortho(
-                    &context,
-                    &adapter,
-                    plane_row,
-                    &draw.image,
-                    draw.background,
-                    Some(draw.stamp)
-                )
-                .is_ok(),
-            "the fallback plane uploads on the plane row"
+        // runs through `draw_plane_order`, S1's lead ruling after slice 4
+        // review pass 3: the row calls the shipping order, never the
+        // graph directly, and the recovery holds no copy of it. The
+        // driver's camera step is the D4 fit rows' pin and the row's 2 by
+        // 2 target is not the cell's 8 by 8 css box, so the row draws at
+        // the registration's own camera, the column-major identity
+        // `set_view` writes, and reads the neutral window's white over
+        // the identity samples, the chain staying the pass's own.
+        let presented = draw_plane_order(
+            &mut graph,
+            &context,
+            &adapter,
+            plane_row,
+            &draw.image,
+            draw.background,
+            None,
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            1.0,
+            1,
+            draw.stamp,
         );
-        assert_eq!(
-            graph.tick(&context),
-            FrameOutcome::Submitted {
-                viewports: 1,
-                passes: 1
-            },
-            "the plane row draws the fallback"
+        assert!(
+            matches!(presented, Ok(true)),
+            "the fallback plane draws on the plane row: {presented:?}"
         );
         // The driver's push: a tick that drew lands the presented event
         // naming the graph's held identity, the one push decision every
