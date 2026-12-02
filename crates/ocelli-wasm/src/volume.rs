@@ -1251,20 +1251,22 @@ pub(crate) fn rebind_steps(held_slab: bool) -> Vec<RebindStep> {
     steps
 }
 
-// S2's lead ruling after slice 4 review pass 3: the steps where canvas.rs
-// and the recovery driver apply the state machine's answers are the two
-// host-compiled functions below, the wasm32 code calling them, so the
-// placements the wasm32 builds alone cannot show are pinned by rows.
+// S2's lead ruling after slice 4 review pass 3, S1's after pass 4: the
+// steps where canvas.rs and the recovery driver apply the state machine's
+// answers are host-compiled, the wasm32 code supplying its steps as
+// closures and never deciding a placement of its own, so the placements
+// the wasm32 builds alone cannot show are pinned by rows.
 
 /// The flag one rebind step leaves the cell's `surface_on_slab` at,
 /// S2's lead ruling after slice 4 review pass 3: the step that applies the
-/// state machine's answer is this host-compiled function, the wasm32
-/// rebind loop in `canvas.rs` calling it as it runs [`rebind_steps`], so
-/// the reset sits where the bind happens and a rebind step failing after
-/// it leaves through its own error with the flag already false, the
-/// re-show's move then acting on the row the bind bound. The `Bind` step
-/// answers the machine's `after_rebind`, the surface binding to the plane
-/// row whatever the flag said at the loss, and every other step answers
+/// state machine's answer is this host-compiled function, the
+/// host-compiled [`rebind_loop`] calling it as it runs [`rebind_steps`],
+/// canvas.rs supplying that loop its wasm32 steps, so the reset sits
+/// where the bind happens and a rebind step failing after it leaves
+/// through its own error with the flag already false, the re-show's move
+/// then acting on the row the bind bound. The `Bind` step answers the
+/// machine's `after_rebind`, the surface binding to the plane row
+/// whatever the flag said at the loss, and every other step answers
 /// `None`, the flag standing where it was.
 pub(crate) fn rebind_flag_step(step: RebindStep, on_slab: bool, has_slab: bool) -> Option<bool> {
     match step {
@@ -1277,15 +1279,45 @@ pub(crate) fn rebind_flag_step(step: RebindStep, on_slab: bool, has_slab: bool) 
     }
 }
 
+/// The re-attach loop itself, S1's lead ruling after slice 4 review pass
+/// 4: the wasm32 loop in `canvas.rs` is lifted here, host-compiled, and
+/// runs [`rebind_steps`] over a step closure the wasm32 code supplies,
+/// placing the flag reset itself. The flag the table keeps follows the
+/// machine's `Bind` step inside the loop, [`rebind_flag_step`] answering
+/// there and nowhere else, so a rebind step failing after the bind, the
+/// stored rebind or the slab row's, leaves through its own error with
+/// the flag already false, the re-show's move then acting on the row the
+/// bind bound, and no later step running. The row that pins the
+/// placement is `the_rebind_flag_resets_at_the_bind_step_inside_the_loop`.
+///
+/// # Errors
+///
+/// The first failing step's own error text.
+pub(crate) fn rebind_loop(
+    on_slab: bool,
+    held_slab: bool,
+    mut run_step: impl FnMut(RebindStep) -> Result<(), String>,
+    mut apply_flag: impl FnMut(bool),
+) -> Result<(), String> {
+    for step in rebind_steps(held_slab) {
+        run_step(step)?;
+        if let Some(flag) = rebind_flag_step(step, on_slab, held_slab) {
+            apply_flag(flag);
+        }
+    }
+    Ok(())
+}
+
 /// The recovery driver's move back after a refused slab re-show draw,
 /// S2's lead ruling after slice 4 review pass 3: the step that applies the
-/// state machine's answer is this host-compiled function, the wasm32
-/// driver calling it with `volume_move_surface` as the seam, so a row
-/// pins the arm's shape. The machine's `refusal_restores` decides whether
-/// a move back runs, and the move is best effort, S3's ruling: a refused
-/// move back still leaves the refusal push and the plane fallback to run,
-/// so the function answers whether the move back landed and never
-/// propagates the move's own refusal.
+/// state machine's answer is this host-compiled function, the
+/// host-compiled [`reshow_failure_arm`] calling it with
+/// `volume_move_surface` as the seam, so a row pins the arm's shape. The
+/// machine's `refusal_restores` decides whether a move back runs, and
+/// the move is best effort, S3's ruling: a refused move back still
+/// leaves the refusal push and the plane fallback to run, so the
+/// function answers whether the move back landed and never propagates
+/// the move's own refusal.
 pub(crate) fn reshow_move_back(
     moved: crate::surface_state::MovePlan,
     move_surface: impl FnOnce(bool) -> Result<crate::surface_state::MovePlan, VolumeRefusal>,
@@ -1294,6 +1326,31 @@ pub(crate) fn reshow_move_back(
         return false;
     }
     move_surface(false).is_ok()
+}
+
+/// The recovery driver's failure arm itself, S1's lead ruling after
+/// slice 4 review pass 4: the move back, the refusal push and the plane
+/// fallback run in this one host-compiled function, the wasm32 glue
+/// calling it with its three steps as closures, so a row pins the arm's
+/// shape and not only the move back's answer. The move back is the
+/// host-compiled [`reshow_move_back`], best effort, S3's ruling: a
+/// refused move back still leaves the refusal push and the plane
+/// fallback to run. The arm's answer is the fallback's, the glue's `?`
+/// propagating it, never the move's own refusal. The row that pins the
+/// arm is `the_failure_arm_keeps_going_after_a_refused_move_back`.
+pub(crate) async fn reshow_failure_arm<F, Fut>(
+    moved: crate::surface_state::MovePlan,
+    move_back: impl FnOnce(bool) -> Result<crate::surface_state::MovePlan, VolumeRefusal>,
+    refusal_push: impl FnOnce(),
+    plane_fallback: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let _ = reshow_move_back(moved, move_back);
+    refusal_push();
+    plane_fallback().await
 }
 
 /// One step of the tier C resize driver's order, N2's review note after
@@ -6375,7 +6432,7 @@ mod glue {
         CAPACITY, CellWindow, DrawnFrame, ModalityTransform, PhotometricInterpretation, PlaneStamp,
         RecoveryAction, RecoveryStep, SlabReshowStep, TierCResizeStep, VolumeRefusal,
         blend_row_tick, chain_of, draw_plane_order, draw_slab_order, graph_refusal,
-        recovery_action, recovery_steps, reshow_move_back, resize_scale_refusal,
+        recovery_action, recovery_steps, reshow_failure_arm, resize_scale_refusal,
         resize_surface_refusal, slab_reshow_steps, tier_c_extent_refusal, tier_c_resize_steps,
         with_worker,
     };
@@ -6807,27 +6864,36 @@ mod glue {
                                                         // fallback drawing the
                                                         // entry's plane on the
                                                         // plane row the recovery
-                                                        // rebind bound. S2's lead
+                                                        // rebind bound. S1's lead
                                                         // ruling after slice 4
-                                                        // review pass 3: the step
-                                                        // that applies the answer
-                                                        // is the host-compiled
-                                                        // `reshow_move_back`, its
-                                                        // answer only a report.
-                                                        let _ = reshow_move_back(moved, |to| {
-                                                            crate::canvas::volume_move_surface(
-                                                                entry.viewport,
-                                                                to,
-                                                            )
-                                                        });
-                                                        with_worker(|worker| {
-                                                            worker.reshow_slab_draw_failed(
-                                                                entry.viewport,
-                                                                error.clone(),
-                                                                entry.residency,
-                                                            )
-                                                        });
-                                                        reshow_plane_step(&entry).await?;
+                                                        // review pass 4: the arm is
+                                                        // one host-compiled
+                                                        // function, the move back,
+                                                        // the refusal push and the
+                                                        // plane fallback its three
+                                                        // steps, so the arm's shape
+                                                        // is a row's and not this
+                                                        // loop's own reading.
+                                                        reshow_failure_arm(
+                                                            moved,
+                                                            |to| {
+                                                                crate::canvas::volume_move_surface(
+                                                                    entry.viewport,
+                                                                    to,
+                                                                )
+                                                            },
+                                                            || {
+                                                                with_worker(|worker| {
+                                                                    worker.reshow_slab_draw_failed(
+                                                                        entry.viewport,
+                                                                        error.clone(),
+                                                                        entry.residency,
+                                                                    )
+                                                                });
+                                                            },
+                                                            || reshow_plane_step(&entry),
+                                                        )
+                                                        .await?;
                                                     }
                                                     None => {
                                                         return Err(
@@ -11893,44 +11959,64 @@ mod tests {
         );
     }
 
-    /// S2's lead ruling after slice 4 review pass 3: the rebind's flag
-    /// reset sits at the machine's `Bind` step inside the loop, never
-    /// after it, the host-compiled `rebind_flag_step` the wasm32 loop
-    /// calls answering there and nowhere else, so a rebind step failing
-    /// after the bind, the stored rebind or the slab row's, leaves the
-    /// flag false and the re-show's move acting on the row the bind
-    /// bound. Red when the reset moves after the rebind loop, the
-    /// function then answering at the list's last step instead, the flag
-    /// still true where the bind happened.
+    /// S2's lead ruling after slice 4 review pass 3 and S1's after pass
+    /// 4: the rebind's flag reset sits at the machine's `Bind` step
+    /// inside the loop, never after it. The loop is the host-compiled
+    /// `rebind_loop`, which canvas.rs calls with its wasm32 steps, so the
+    /// placement this row drives is the placement the production rebind
+    /// has. The row runs that function over a step closure whose stored
+    /// rebind fails after the bind, and reads the flag that step saw
+    /// when it ran. Red when the reset moves after the rebind loop, the
+    /// failing step then reading the flag still true where the bind
+    /// happened.
     #[test]
     fn the_rebind_flag_resets_at_the_bind_step_inside_the_loop() {
-        for (has_slab, steps) in [(false, rebind_steps(false)), (true, rebind_steps(true))] {
+        for has_slab in [false, true] {
             // A cell that showed its slab at the loss, the flag stale
             // until the rebind lands, D2's lead ruling after slice 4
             // review pass 1.
-            let mut flag = true;
-            let mut answered = 0;
-            for step in steps {
-                if let Some(next) = rebind_flag_step(step, flag, has_slab) {
-                    flag = next;
-                    answered += 1;
-                }
-                if step == RebindStep::Bind {
-                    assert!(
-                        !flag,
-                        "the flag clears at the bind step, the surface \
-                         being on the plane row whatever it said at the loss"
-                    );
-                }
-            }
+            let flag = std::cell::Cell::new(true);
+            // The flag the step after the bind saw when it ran, true
+            // until the bind step's own reset proves otherwise.
+            let seen_after_bind = std::cell::Cell::new(true);
+            let applied = std::cell::Cell::new(0);
+            let answer = rebind_loop(
+                flag.get(),
+                has_slab,
+                |step| {
+                    // The stored rebind fails after the bind, the arm
+                    // leaving through its own error with the flag
+                    // already reset and a slab row's rebind never
+                    // reached.
+                    if step == RebindStep::RebindStored {
+                        seen_after_bind.set(flag.get());
+                        return Err("the stored rebind is refused".to_owned());
+                    }
+                    Ok(())
+                },
+                |next| {
+                    flag.set(next);
+                    applied.set(applied.get() + 1);
+                },
+            );
+            assert!(
+                answer.is_err(),
+                "the failing stored rebind is the loop's own error"
+            );
             assert_eq!(
-                answered, 1,
+                applied.get(),
+                1,
                 "exactly the bind step applies the machine's answer"
             );
             assert!(
-                !flag,
+                !flag.get(),
                 "the loop leaves the flag false, the re-show's move \
                  acting on the row the bind bound"
+            );
+            assert!(
+                !seen_after_bind.get(),
+                "the step after the bind read the flag already false, \
+                 the reset sitting at the bind step inside the loop"
             );
         }
     }
@@ -11990,6 +12076,98 @@ mod tests {
             "the machine's answer names no move back, so none runs"
         );
         assert!(!stayed, "no move back ran, so none landed");
+    }
+
+    /// S1's lead ruling after slice 4 review pass 4: the recovery
+    /// driver's failure arm is one host-compiled function, the glue
+    /// calling it with its wasm32 steps, so the arm's shape is pinned
+    /// here and not by reading the glue. The arm's order is the move
+    /// back, the refusal push, the plane fallback, and the move back is
+    /// best effort inside `reshow_move_back`, S3's ruling: a refused
+    /// move back still leaves the refusal push and the plane fallback to
+    /// run, the arm answering the fallback's result, never the move's
+    /// own refusal. Red when the arm returns early on a failed move
+    /// back, the push and the fallback then never running.
+    #[test]
+    fn the_failure_arm_keeps_going_after_a_refused_move_back() {
+        // A refused move back: the push and the fallback still run, the
+        // push before the fallback, and the arm answers the fallback's
+        // Ok.
+        let pushed = std::cell::Cell::new(false);
+        let fell_back = std::cell::Cell::new(false);
+        let order = std::cell::Cell::new(0);
+        let answer = pollster::block_on(reshow_failure_arm(
+            crate::surface_state::MovePlan::Move {
+                to: crate::surface_state::SurfaceRow::Slab,
+            },
+            |_| Err(VolumeRefusal::Graph("the move back is refused".to_owned())),
+            || {
+                pushed.set(true);
+                order.set(order.get() + 1);
+            },
+            || {
+                fell_back.set(true);
+                order.set(order.get() + 1);
+                std::future::ready(Ok::<(), String>(()))
+            },
+        ));
+        assert!(
+            pushed.get(),
+            "a refused move back still leaves the refusal push to run"
+        );
+        assert!(
+            fell_back.get(),
+            "a refused move back still leaves the plane fallback to run"
+        );
+        assert_eq!(
+            order.get(),
+            2,
+            "the push runs before the fallback, the arm's order"
+        );
+        assert!(
+            answer.is_ok(),
+            "the arm answers the fallback's result, never the move's \
+             own refusal"
+        );
+        // A landed move back changes none of that.
+        let pushed = std::cell::Cell::new(false);
+        let fell_back = std::cell::Cell::new(false);
+        let answer = pollster::block_on(reshow_failure_arm(
+            crate::surface_state::MovePlan::Move {
+                to: crate::surface_state::SurfaceRow::Slab,
+            },
+            |to| {
+                assert!(!to, "the move back asks for the plane row");
+                Ok(crate::surface_state::MovePlan::Move {
+                    to: crate::surface_state::SurfaceRow::Plane,
+                })
+            },
+            || pushed.set(true),
+            || {
+                fell_back.set(true);
+                std::future::ready(Ok::<(), String>(()))
+            },
+        ));
+        assert!(pushed.get(), "the landed arm's refusal push still runs");
+        assert!(
+            fell_back.get(),
+            "the landed arm's plane fallback still runs"
+        );
+        assert!(answer.is_ok(), "the landed arm answers the fallback's Ok");
+        // The fallback's own error is the arm's answer, the glue's `?`
+        // propagating it.
+        let answer = pollster::block_on(reshow_failure_arm(
+            crate::surface_state::MovePlan::Stay,
+            |_| Ok(crate::surface_state::MovePlan::Stay),
+            || {},
+            || std::future::ready(Err::<(), String>("the fallback refused".to_owned())),
+        ));
+        assert_eq!(
+            answer,
+            Err("the fallback refused".to_owned()),
+            "the arm answers the fallback's error, the glue's `?` \
+             propagating it"
+        );
     }
 
     #[test]

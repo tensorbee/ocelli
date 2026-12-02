@@ -502,11 +502,12 @@ mod rows {
     /// rebind or the slab row's, leaves the flag false. This row pins the
     /// machine's own answer: `after_rebind` clears `on_slab` whatever it
     /// said at the loss, and the re-show's move then acts on the plane
-    /// row the bind bound. It pins no glue placement. The step that
-    /// applies the answer is the host-compiled `rebind_flag_step` the
-    /// wasm32 loop calls, S2's lead ruling after slice 4 review pass 3,
-    /// and that placement's red is that function's own row,
-    /// `the_rebind_flag_resets_at_the_bind_step_inside_the_loop`.
+    /// row the bind bound. The step that applies the answer is the
+    /// host-compiled `rebind_loop` in `volume.rs`, which canvas.rs calls
+    /// with its wasm32 steps, S2's lead ruling after slice 4 review pass
+    /// 3 and S1's after pass 4, and that placement's red is that loop's
+    /// own row, `the_rebind_flag_resets_at_the_bind_step_inside_the_loop`,
+    /// which runs the same host function over a failing step closure.
     #[test]
     fn a_rebind_step_failing_after_the_bind_leaves_the_flag_false() {
         let slab_cell = SurfaceState::new(true, true);

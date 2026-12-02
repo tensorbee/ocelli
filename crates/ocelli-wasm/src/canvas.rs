@@ -776,14 +776,22 @@ pub(crate) fn volume_rebind_surface(
         // list. The surface moves nowhere here, D2's lead ruling after
         // slice 3b review pass 1: it moves to the slab row only once the
         // slab re-show's admission succeeds, `slab_reshow_steps`'s plan.
+        // The loop itself is the host-compiled `rebind_loop`, S1's lead
+        // ruling after slice 4 review pass 4: this code supplies the
+        // steps and the flag application, the loop placing the reset.
         let mut surface = Some(surface);
-        let held_slab = rows
-            .get(index)
-            .and_then(Option::as_ref)
-            .map(|row| row.slab.is_some())
-            .unwrap_or(false);
-        for step in crate::volume::rebind_steps(held_slab) {
-            match step {
+        let row = rows.get(index).and_then(Option::as_ref);
+        let held_slab = row.map(|row| row.slab.is_some()).unwrap_or(false);
+        let on_slab = row.map(|row| row.surface_on_slab).unwrap_or(false);
+        let slab_id = row.and_then(|row| row.slab);
+        // S1's lead ruling after slice 4 review pass 4: the loop is the
+        // host-compiled `rebind_loop`, this code supplying its wasm32
+        // steps and the flag application, the loop placing the reset at
+        // the step its own ordering names.
+        crate::volume::rebind_loop(
+            on_slab,
+            held_slab,
+            |step| match step {
                 crate::volume::RebindStep::Configure => {
                     let held = surface.as_ref().unwrap_or_else(|| {
                         unreachable!("the surface is bound once, at the seam's bind step")
@@ -797,6 +805,7 @@ pub(crate) fn volume_rebind_surface(
                                 .to_owned(),
                         );
                     }
+                    Ok(())
                 }
                 crate::volume::RebindStep::Bind => {
                     let held = surface.take().unwrap_or_else(|| {
@@ -804,29 +813,13 @@ pub(crate) fn volume_rebind_surface(
                     });
                     graph
                         .bind_surface(id, held, extent)
-                        .map_err(|error| error.to_string())?;
-                    // S2's lead ruling after slice 4 review pass 3: the
-                    // flag the table keeps is applied by the host-compiled
-                    // `rebind_flag_step`, the machine's `after_rebind` at
-                    // the step where the bind happens, so a rebind step
-                    // failing after it, the stored rebind or the slab
-                    // row's, leaves the flag false and the re-show's move
-                    // acting on the row that holds the surface.
-                    if let Some(row) = rows.get_mut(index).and_then(Option::as_mut)
-                        && let Some(flag) = crate::volume::rebind_flag_step(
-                            step,
-                            row.surface_on_slab,
-                            row.slab.is_some(),
-                        )
-                    {
-                        row.surface_on_slab = flag;
-                    }
+                        .map_err(|error| error.to_string())
                 }
                 // D1's ruling: the row owns a stored extent, so the rebind
                 // goes through `rebind_stored`, and the caller uploads
                 // again through `reshow_gpu`'s `show_ortho`.
                 crate::volume::RebindStep::RebindStored => {
-                    crate::volume::rebind_volume_row(graph, context, adapter, id)?;
+                    crate::volume::rebind_volume_row(graph, context, adapter, id)
                 }
                 // F-253 slice 4: the slab row rebinds through the graph's
                 // `rebind`, which this row's own placeholder views feed,
@@ -838,20 +831,25 @@ pub(crate) fn volume_rebind_surface(
                 // admission succeeds, `slab_reshow_steps`'s plan, never
                 // here in the re-attach.
                 crate::volume::RebindStep::RebindSlabRow => {
-                    let slab_id = rows
-                        .get(index)
-                        .and_then(Option::as_ref)
-                        .and_then(|row| row.slab)
+                    let slab_id = slab_id
                         .ok_or_else(|| "the cell's slab row is not registered".to_owned())?;
                     let target =
                         crate::volume::placeholder_target(context.device(), graph.color_format());
                     let source = crate::volume::placeholder_source(context.device());
                     graph
                         .rebind(context, slab_id, target, source)
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| error.to_string())
                 }
-            }
-        }
+            },
+            // S2's lead ruling after slice 4 review pass 3: the flag the
+            // table keeps is applied where the loop places it, the
+            // machine's answer at the bind step.
+            |flag| {
+                if let Some(row) = rows.get_mut(index).and_then(Option::as_mut) {
+                    row.surface_on_slab = flag;
+                }
+            },
+        )?;
         // The steps ran. The flag the table keeps followed the bind step
         // itself, S2's lead ruling after slice 4 review pass 2, so a step
         // failing after it left through the `?` with the flag already
