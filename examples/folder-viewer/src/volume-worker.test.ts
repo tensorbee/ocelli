@@ -29,7 +29,7 @@
  * `crates/ocelli-wasm/src/volume.rs`, the one table both vocabularies live
  * in: 8 too-few-slices, 22 residency-exceeded, 31 wrong-residency, 34
  * capacity, 37 plane-incomplete, 38 oversize-plane, 40 second-interpolant,
- * and F-253's slab rows 60 to 67.
+ * 59 cursor-uid-too-long, and F-253's slab rows 60 to 67.
  *
  * A thrown `WebAssembly.RuntimeError` from a mocked export is unit evidence
  * for the trap path only. The unit mocks are not real worker or browser
@@ -1524,9 +1524,10 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     // N2, review pass 1: the cursor point source's UID over 64 bytes,
     // beside the Rust table's own pin and the 20-byte refusal name field.
     expect(names.get(59)).toBe("cursor-uid-too-long");
-    // F-253's slab refusals, each with its own code from 60, after F-252's cursor code 59, AC23's
-    // vocabulary row: the thickness and normal leave the level lump's 28
-    // for their own codes, and every admission refusal answers for itself.
+    // F-253's slab refusals, each with its own code from 60, after F-252's
+    // cursor code 59, AC23's vocabulary row: the thickness and normal leave
+    // the level lump's 28 for their own codes, and every admission refusal
+    // answers for itself.
     expect(names.get(60)).toBe("slab-thickness");
     expect(names.get(61)).toBe("slab-normal");
     expect(names.get(62)).toBe("slab-extent");

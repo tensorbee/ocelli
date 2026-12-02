@@ -921,6 +921,13 @@ const SLAB_HOST_BYTES: u64 = 268_435_456;
 /// GPU upload and draw, so no sample crosses to JavaScript from here.
 struct CellSlab {
     plane: SlabPlane,
+    /// The plane the slab is centred on, the request's own still frame as
+    /// a patient plane. The cursor reads this on a slab cell, D1's lead
+    /// ruling after the sprint merge review: an admitted slab draw moves
+    /// it in step, a refused one leaves it where the last admitted draw
+    /// put it, and the next plane request clears the slab and the cursor
+    /// falls back to the held plane.
+    centre: ObliquePlane,
     image: SlabImage,
     blend: u32,
     thickness_mm: f64,
@@ -3552,6 +3559,7 @@ impl VolumeWorker {
             let letters = edge_letters(admission.row_patient, admission.column_patient);
             cell.slab = Some(CellSlab {
                 plane: admission.plane,
+                centre: admission.centre,
                 image,
                 blend,
                 thickness_mm,
@@ -3788,7 +3796,7 @@ impl VolumeWorker {
     /// a viewport names no cell, [`VolumeRefusal::WrongResidency`] when
     /// the source cell holds another residency, and
     /// [`VolumeRefusal::NoSample`] when the source cell holds no plane or
-    /// the pixel is off it.
+    /// slab, or the pixel is off the geometry the cell holds.
     fn cursor(&self, source: CursorSource, targets: &[u32]) -> Result<Vec<u8>, VolumeRefusal> {
         let (point, frame) = match source {
             CursorSource::Cell {
@@ -3815,12 +3823,15 @@ impl VolumeWorker {
                 if cell.residency != id {
                     return Err(VolumeRefusal::WrongResidency);
                 }
-                let held = cell.held.as_ref().ok_or(VolumeRefusal::NoSample)?;
-                if column >= held.image.width || row >= held.image.height {
+                // D1's lead ruling after the sprint merge review: on a
+                // slab cell the source point is the slab's centre plane's,
+                // not the plane a draw before the slab left in `held`.
+                let hold = cursor_hold(cell).ok_or(VolumeRefusal::NoSample)?;
+                if column >= hold.width || row >= hold.height {
                     return Err(VolumeRefusal::NoSample);
                 }
                 let uid = residency.frame_of_reference.clone();
-                (held.geometry.pixel_world(column, row), Some(uid))
+                (hold.geometry.pixel_world(column, row), Some(uid))
             }
             CursorSource::Point { point, frame } => (point, frame),
         };
@@ -3841,14 +3852,15 @@ impl VolumeWorker {
     }
 
     /// One target viewport's cursor answer. The frame-of-reference check
-    /// runs first and names no move, then `locate` on the cell's held
-    /// geometry, then the follow: a named or acquired cell holds through
-    /// `named_hold` at its held spatial index and follows, an oblique
-    /// cell answers `oblique-fixed-centre` because `oblique_plane` is
-    /// centred on the volume whatever the request. The draw distance is
-    /// the hold's own signed offset of the point, at the moved index
-    /// after a move and at the held index otherwise, so the dead zone and
-    /// the threshold read one quantity.
+    /// runs first and names no move, then `locate` on the geometry the
+    /// cell holds, the slab's centre plane on a slab cell, D1's lead
+    /// ruling after the sprint merge review, then the follow: a named or
+    /// acquired cell holds through `named_hold` at its held spatial index
+    /// and follows, an oblique cell answers `oblique-fixed-centre`
+    /// because `oblique_plane` is centred on the volume whatever the
+    /// request. The draw distance is the hold's own signed offset of the
+    /// point, at the moved index after a move and at the held index
+    /// otherwise, so the dead zone and the threshold read one quantity.
     ///
     /// # Errors
     ///
@@ -3872,7 +3884,8 @@ impl VolumeWorker {
             .iter()
             .find(|residency| residency.id == cell.residency)
             .ok_or(VolumeRefusal::UnknownResidency)?;
-        let stamp = cell.held.as_ref().map(|held| held.stamp);
+        let read = cursor_hold(cell);
+        let stamp = read.as_ref().map(|read| read.stamp);
         if !same_frame_of_reference(frame, Some(&residency.frame_of_reference)) {
             return Ok(CursorTargetRecord::refused(
                 cell.residency,
@@ -3880,17 +3893,17 @@ impl VolumeWorker {
                 CursorStatus::FrameOfReference,
             ));
         }
-        let Some(held) = cell.held.as_ref() else {
+        let Some(read) = read else {
             return Ok(CursorTargetRecord::refused(
                 cell.residency,
                 None,
                 CursorStatus::Degenerate,
             ));
         };
-        let Some(location) = held.geometry.locate(point) else {
+        let Some(location) = read.geometry.locate(point) else {
             return Ok(CursorTargetRecord::refused(
                 cell.residency,
-                Some(held.stamp),
+                Some(read.stamp),
                 CursorStatus::Degenerate,
             ));
         };
@@ -3898,23 +3911,23 @@ impl VolumeWorker {
             page_from_index(location.column),
             page_from_index(location.row),
         ];
-        let outside = !page_inside(page[0], page[1], held.image.width, held.image.height);
+        let outside = !page_inside(page[0], page[1], read.width, read.height);
         // The stamp's mode and index go through the one parse the plane
         // message itself went through, so the cursor names the plane the
         // page drew and no second mode table or index domain can drift
         // from `parse_request`'s. A stamp outside that domain names a
         // defect the cursor answers with a degenerate target.
         let request = match parse_request(
-            held.stamp.mode(),
-            held.stamp.index(),
-            f64::from(held.stamp.horizontal()),
-            f64::from(held.stamp.vertical()),
+            read.stamp.mode(),
+            read.stamp.index(),
+            f64::from(read.stamp.horizontal()),
+            f64::from(read.stamp.vertical()),
         ) {
             Ok(request) => request,
             Err(_) => {
                 return Ok(CursorTargetRecord::refused(
                     cell.residency,
-                    Some(held.stamp),
+                    Some(read.stamp),
                     CursorStatus::Degenerate,
                 ));
             }
@@ -3923,7 +3936,7 @@ impl VolumeWorker {
             PlaneRequest::Oblique { .. } => {
                 return Ok(CursorTargetRecord {
                     residency: cell.residency,
-                    stamp: Some(held.stamp),
+                    stamp: Some(read.stamp),
                     status: CursorStatus::ObliqueFixedCentre,
                     moved_index: 0.0,
                     distance_mm: location.distance_mm,
@@ -3937,7 +3950,7 @@ impl VolumeWorker {
         let Some(spatial) = cursor_held_index(residency, name, spatial) else {
             return Ok(CursorTargetRecord::refused(
                 cell.residency,
-                Some(held.stamp),
+                Some(read.stamp),
                 CursorStatus::Degenerate,
             ));
         };
@@ -3946,7 +3959,7 @@ impl VolumeWorker {
             Err(_) => {
                 return Ok(CursorTargetRecord::refused(
                     cell.residency,
-                    Some(held.stamp),
+                    Some(read.stamp),
                     CursorStatus::Degenerate,
                 ));
             }
@@ -3955,7 +3968,7 @@ impl VolumeWorker {
             Err(FollowRefusal::Unavailable) => {
                 return Ok(CursorTargetRecord::refused(
                     cell.residency,
-                    Some(held.stamp),
+                    Some(read.stamp),
                     CursorStatus::Degenerate,
                 ));
             }
@@ -3975,7 +3988,7 @@ impl VolumeWorker {
                     None => {
                         return Ok(CursorTargetRecord::refused(
                             cell.residency,
-                            Some(held.stamp),
+                            Some(read.stamp),
                             CursorStatus::Degenerate,
                         ));
                     }
@@ -3985,13 +3998,13 @@ impl VolumeWorker {
         let Some(distance_mm) = cursor_distance(&hold, point, index) else {
             return Ok(CursorTargetRecord::refused(
                 cell.residency,
-                Some(held.stamp),
+                Some(read.stamp),
                 CursorStatus::Degenerate,
             ));
         };
         Ok(CursorTargetRecord {
             residency: cell.residency,
-            stamp: Some(held.stamp),
+            stamp: Some(read.stamp),
             status,
             moved_index,
             distance_mm,
@@ -4688,6 +4701,10 @@ struct SlabRefusal {
 /// from the state the draw leaves.
 struct SlabAdmission {
     plane: SlabPlane,
+    /// The plane the slab is centred on, the request's own still frame as
+    /// a patient plane, what the cursor reads on a slab cell, D1's lead
+    /// ruling after the sprint merge review.
+    centre: ObliquePlane,
     row_patient: [f64; 3],
     column_patient: [f64; 3],
     #[cfg(test)]
@@ -4765,26 +4782,55 @@ fn slab_absent_columns(image: &SlabImage) -> u32 {
     u32::try_from(absent).unwrap_or(u32::MAX)
 }
 
+/// What one slab request resolves to, the slab analogue of
+/// [`resolve_plane`]'s answer: the frame the slab samples with, the plane
+/// it is centred on as a patient plane, the patient cosines the facts
+/// letters read, PS3.3 C.7.6.1.1.1, and F-203's background choice.
+struct ResolvedSlab {
+    frame: SlabPlane,
+    centre: ObliquePlane,
+    row_patient: [f64; 3],
+    column_patient: [f64; 3],
+    background: Background,
+}
+
 /// Resolve one slab request from the resident volume, the slab analogue of
 /// [`resolve_plane`]: the named planes through `named_slab_frame`, the
 /// user oblique through `oblique_plane` and `oblique_slab_frame`, with
-/// F-203's background choice and the patient cosines the facts letters
-/// read, PS3.3 C.7.6.1.1.1.
+/// F-203's background choice, the patient cosines the facts letters read,
+/// PS3.3 C.7.6.1.1.1, and the plane the slab is centred on as its centre
+/// geometry, the patient plane the cursor reads on a slab cell, D1's lead
+/// ruling after the sprint merge review.
 fn resolve_slab(
     volume: &Volume,
     base: PlaneName,
     request: PlaneRequest,
-) -> Result<(SlabPlane, [f64; 3], [f64; 3], Background), VolumeRefusal> {
+) -> Result<ResolvedSlab, VolumeRefusal> {
     match request {
         PlaneRequest::Named(name, index) => {
             let plane = named_plane(volume, name, index).map_err(VolumeRefusal::Volume)?;
             let frame = named_slab_frame(volume, name, index).map_err(VolumeRefusal::Volume)?;
-            Ok((
+            // The plane the slab is centred on, the request's own still
+            // frame, the same patient equation `resolve_plane` names for
+            // the named plane, PS3.3 C.7.6.2.1.1. The cursor reads it, D1's
+            // lead ruling after the sprint merge review, so the slab
+            // carries its centre plane beside its own frame.
+            let centre = ObliquePlane {
+                origin: plane.origin,
+                row: plane.row,
+                column: plane.column,
+                columns: plane.image.width,
+                rows: plane.image.height,
+                column_mm: plane.image.column_mm,
+                row_mm: plane.image.row_mm,
+            };
+            Ok(ResolvedSlab {
                 frame,
-                [plane.row.x, plane.row.y, plane.row.z],
-                [plane.column.x, plane.column.y, plane.column.z],
-                Background::Refuse,
-            ))
+                centre,
+                row_patient: [plane.row.x, plane.row.y, plane.row.z],
+                column_patient: [plane.column.x, plane.column.y, plane.column.z],
+                background: Background::Refuse,
+            })
         }
         PlaneRequest::Oblique {
             horizontal,
@@ -4793,12 +4839,13 @@ fn resolve_slab(
             let geometry =
                 oblique_plane(volume, base, horizontal, vertical).map_err(VolumeRefusal::Volume)?;
             let frame = oblique_slab_frame(volume, &geometry).map_err(VolumeRefusal::Volume)?;
-            Ok((
+            Ok(ResolvedSlab {
                 frame,
-                [geometry.row.x, geometry.row.y, geometry.row.z],
-                [geometry.column.x, geometry.column.y, geometry.column.z],
-                Background::Mask,
-            ))
+                centre: geometry,
+                row_patient: [geometry.row.x, geometry.row.y, geometry.row.z],
+                column_patient: [geometry.column.x, geometry.column.y, geometry.column.z],
+                background: Background::Mask,
+            })
         }
     }
 }
@@ -4866,8 +4913,14 @@ fn admit_slab(
     if blend > 3 {
         return Err(refused(VolumeRefusal::SlabBlend, None));
     }
-    let (plane, row_patient, column_patient, _background) =
-        resolve_slab(volume, base, request).map_err(|refusal| refused(refusal, None))?;
+    let resolved = resolve_slab(volume, base, request).map_err(|refusal| refused(refusal, None))?;
+    let ResolvedSlab {
+        frame: plane,
+        centre,
+        row_patient,
+        column_patient,
+        background: _background,
+    } = resolved;
     // The step is the host tests' pin, review N3: the drawn slab's own
     // `SlabImage` carries the step slice 4 reads, so the production build
     // computes no step here.
@@ -4949,6 +5002,7 @@ fn admit_slab(
     // maximum row reads through `slab_facts` or the refusal export.
     Ok(SlabAdmission {
         plane,
+        centre,
         row_patient,
         column_patient,
         #[cfg(test)]
@@ -5007,8 +5061,8 @@ fn slab_shown_max(
     budget: u64,
     held_thickness: f64,
 ) -> f64 {
-    let (plane, _, _, _) = match resolve_slab(volume, base, request) {
-        Ok(resolved) => resolved,
+    let plane = match resolve_slab(volume, base, request) {
+        Ok(resolved) => resolved.frame,
         Err(_) => return 0.0,
     };
     let ceiling = slab_ceiling(
@@ -5540,8 +5594,9 @@ impl CursorStatus {
 /// One target viewport's cursor answer, the fixed record's fields.
 struct CursorTargetRecord {
     residency: u64,
-    /// The held plane's stamp in the page's terms, `None` when the cell
-    /// holds no plane.
+    /// The stamp of the geometry the cell holds, the slab's still frame on
+    /// a slab cell and the held plane's otherwise, in the page's terms,
+    /// `None` when the cell holds neither.
     stamp: Option<PlaneStamp>,
     status: CursorStatus,
     /// The index the move names in the page's terms, 0.0 when the status
@@ -5685,6 +5740,44 @@ impl SlabFacts {
 /// Advance a ticket or id counter, never through 0.
 const fn next_nonzero(value: u32) -> u32 {
     if value == u32::MAX { 1 } else { value + 1 }
+}
+
+/// The geometry, extent and stamp the cursor reads on one cell, D1's lead
+/// ruling after the sprint merge review, 2026-12-02: a cell that holds a
+/// slab is read at the plane the slab is centred on, the slab's still
+/// frame, never at a plane the cell drew earlier. An admitted slab draw
+/// moves the read in step, because it writes the slab, and a refused one
+/// leaves it where the last admitted draw put it. A plane-only cell is
+/// read at its held plane as before, and the probe keeps its own refusal
+/// on a slab cell, Q5's ruling, so this read is the cursor's alone.
+struct CursorHold<'a> {
+    geometry: &'a ObliquePlane,
+    width: u32,
+    height: u32,
+    stamp: PlaneStamp,
+}
+
+/// One cell's cursor read, [`CursorHold`]'s slab-versus-plane choice, the
+/// one place that choice exists.
+fn cursor_hold(cell: &Cell) -> Option<CursorHold<'_>> {
+    if let Some(slab) = cell.slab.as_ref() {
+        return Some(CursorHold {
+            geometry: &slab.centre,
+            width: slab.plane.width,
+            height: slab.plane.height,
+            // The slab's own page fields through the one constructor the
+            // draw itself used, so the stamp is the still frame the slab
+            // drew under.
+            stamp: PlaneStamp::new(slab.mode, slab.index, slab.horizontal, slab.vertical),
+        });
+    }
+    let held = cell.held.as_ref()?;
+    Some(CursorHold {
+        geometry: &held.geometry,
+        width: held.image.width,
+        height: held.image.height,
+        stamp: held.stamp,
+    })
 }
 
 /// The held spatial index a named or acquired request carries: the named
@@ -11405,6 +11498,110 @@ mod tests {
         assert_exact(view.index, 1.0, "the axial target's stamp index");
     }
 
+    /// The cursor-on-a-slab fixture series: nine axial slices, Rows 4 by
+    /// Columns 4, IOP `1\0\0\0\1\0`, Pixel Spacing `0.5\1.0`, PS3.3 Table
+    /// C.7-10, and IPP of slice k `(0, 0, k)`, so Equation C.7.6.2.1-1
+    /// places voxel `(i, j, k)` at `(1.0 i, 0.5 j, 1.0 k)`. Every spacing
+    /// is a power of two, so the rows' hand values read exact.
+    fn stage_cursor_slab_series(series: u32) {
+        for k in 0..9_u32 {
+            stage_slice(
+                series,
+                k,
+                &SliceSpec {
+                    instance: k,
+                    ipp: [0.0, 0.0, f64::from(k)],
+                    rows: 4,
+                    columns: 4,
+                    pixel: vec![0_u8; 16],
+                    spacing: "0.5\\1.0",
+                    ..SliceSpec::default()
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn the_cursor_on_a_slab_cell_answers_at_the_slabs_centre_plane() {
+        // D1's lead ruling after the sprint merge review, 2026-12-02. The
+        // cell draws the axial plane at k = 2, then an admitted slab at
+        // k = 5, and the cursor exchange after it reads the plane the slab
+        // is centred on, the slab's still frame, never the plane the cell
+        // drew earlier. The slab's centre plane is the axial plane at
+        // k = 5, whose origin is voxel (0, 0, 5) at (0, 0, 5) and whose
+        // grid steps 1.0 mm per column along x and 0.5 mm per row along y,
+        // Equation C.7.6.2.1-1. The source pixel (1, 2) sits at origin +
+        // 1 * 1.0 * (1, 0, 0) + 2 * 0.5 * (0, 1, 0) = (1.0, 1.0, 5.0). The
+        // target is the same cell, so the answer's stamp names the slab's
+        // still frame, axial at 5, and the point sits on the plane it
+        // names: locate reads column 1.0 / 1.0 = 1.0 and row 1.0 / 0.5 =
+        // 2.0, page (1.5, 2.5) inside the 4 by 4 grid, the hold along z at
+        // 0 mm from index 5 keeps, and the distance against the held plane
+        // is 0.
+        reset();
+        stage_cursor_slab_series(90);
+        let bound =
+            with_worker(|worker| worker.bind_gpu_cell(0, 8.0, 8.0, 1.0).is_ok()).unwrap_or(false);
+        assert!(bound, "the gpu-shaped cell bind was refused");
+        let handle = volume_construct(90, 0);
+        assert_ne!(handle, 0);
+        // The host cannot run a GPU cell's plane draw, the wasm32 glue's
+        // own, so the plane leg stands in the state a drawn axial plane at
+        // k = 2 leaves, `held_named_plane_state`'s contract.
+        held_named_plane_state(handle, 1, 2.0);
+        assert_eq!(volume_slab(handle, 0, 1, 5.0, 0.0, 0.0, 2.0, 0), 1);
+        let record = volume_cursor_cell(handle, 0, 1, 2, &[0]);
+        assert_eq!(record.len(), CURSOR_HEADER_BYTES + CURSOR_TARGET_BYTES);
+        let (point, frame) = cursor_header(&record);
+        assert_exact(point[0], 1.0, "pixel (1, 2)'s x on the centre plane");
+        assert_exact(point[1], 1.0, "pixel (1, 2)'s y on the centre plane");
+        assert_exact(point[2], 5.0, "pixel (1, 2)'s z on the centre plane");
+        assert_eq!(frame, FRAME_OF_REFERENCE, "the source residency's UID");
+        let view = cursor_target(&record, 0);
+        assert_eq!(view.status, CursorStatus::Kept.code(), "the point is on it");
+        assert_exact(view.moved_index, 0.0, "the follow kept the index");
+        assert_exact(view.distance_mm, 0.0, "the held plane's signed offset");
+        assert_exact(view.page[0], 1.5, "the page column");
+        assert_exact(view.page[1], 2.5, "the page row");
+        assert_eq!(view.mode, 1, "the slab's stamp mode");
+        assert_exact(view.index, 5.0, "the slab's still index");
+        assert_eq!(view.threshold, 0, "the 0 mm offset is inside the threshold");
+        assert_eq!(view.outside, 0, "the page point is inside the slab grid");
+    }
+
+    #[test]
+    fn a_refused_slab_leaves_the_cursor_on_the_geometry_the_cell_holds() {
+        // D1's lead ruling after the sprint merge review. The same fixture
+        // and the same exchange as the row above: the admitted slab at
+        // k = 5 moves the geometry the cursor reads to the slab's centre
+        // plane, and a refused slab at k = 7, its blend wire code 4 above
+        // the 0 to 3 the codes name, moves nothing. Both cursors answer
+        // the source pixel (1, 2) at (1.0, 1.0, 5.0), Equation
+        // C.7.6.2.1-1 as the row above computes it, and both stamps name
+        // the still frame the admitted slab drew, axial at 5.
+        reset();
+        stage_cursor_slab_series(91);
+        let bound =
+            with_worker(|worker| worker.bind_gpu_cell(0, 8.0, 8.0, 1.0).is_ok()).unwrap_or(false);
+        assert!(bound, "the gpu-shaped cell bind was refused");
+        let handle = volume_construct(91, 0);
+        assert_ne!(handle, 0);
+        // The plane leg as the row above stands it in: the state a drawn
+        // axial plane at k = 2 leaves.
+        held_named_plane_state(handle, 1, 2.0);
+        assert_eq!(volume_slab(handle, 0, 1, 5.0, 0.0, 0.0, 2.0, 0), 1);
+        let record = volume_cursor_cell(handle, 0, 1, 2, &[0]);
+        let view = cursor_target(&record, 0);
+        assert_exact(view.index, 5.0, "the admitted slab's still frame");
+        assert_eq!(volume_slab(handle, 0, 1, 7.0, 0.0, 0.0, 2.0, 4), 0);
+        assert_eq!(volume_refusal_code(), 64, "slab-blend");
+        let record = volume_cursor_cell(handle, 0, 1, 2, &[0]);
+        let (point, _) = cursor_header(&record);
+        assert_exact(point[2], 5.0, "the refused slab moved nothing");
+        let view = cursor_target(&record, 0);
+        assert_exact(view.index, 5.0, "the stamp stays on the admitted slab");
+    }
+
     #[test]
     fn the_cursor_moves_an_acquired_target_in_stack_terms() {
         // AC11, the acquired mapping. The series is staged in reverse:
@@ -15595,17 +15792,231 @@ mod tests {
         );
     }
 
+    /// The uniqueness row's outer half, S1's lead ruling after the sprint
+    /// merge review, 2026-12-02: one arm per `VolumeRefusal` variant and
+    /// no wildcard arm, so a variant the enum gains without an arm here
+    /// is a compile error and the row cannot pass a code the vocabulary
+    /// never named. Each arm pushes its variant's own representative,
+    /// except `Volume`, whose payload is the inner half's enumeration: it
+    /// names no code, every [`VolumeError`] code being pushed there. The
+    /// row drives the helper once per variant through the token list
+    /// beneath it, the same list read twice, and a variant armed here but
+    /// missing from that list would still compile: the match is the
+    /// guard, and the list sits directly beneath it in this file.
+    fn push_outer_code(codes: &mut Vec<u32>, token: &VolumeRefusal) {
+        match token {
+            VolumeRefusal::NotStaged => codes.push(VolumeRefusal::NotStaged.code()),
+            VolumeRefusal::Parse => codes.push(VolumeRefusal::Parse.code()),
+            VolumeRefusal::Multiframe => codes.push(VolumeRefusal::Multiframe.code()),
+            VolumeRefusal::Attribute => codes.push(VolumeRefusal::Attribute.code()),
+            VolumeRefusal::UnsupportedSyntax => {
+                codes.push(VolumeRefusal::UnsupportedSyntax.code());
+            }
+            VolumeRefusal::Decode => codes.push(VolumeRefusal::Decode.code()),
+            VolumeRefusal::NoCell => codes.push(VolumeRefusal::NoCell.code()),
+            VolumeRefusal::UnknownResidency => {
+                codes.push(VolumeRefusal::UnknownResidency.code());
+            }
+            VolumeRefusal::WrongResidency => codes.push(VolumeRefusal::WrongResidency.code()),
+            VolumeRefusal::DeviceLost => codes.push(VolumeRefusal::DeviceLost.code()),
+            VolumeRefusal::PlaneMode => codes.push(VolumeRefusal::PlaneMode.code()),
+            VolumeRefusal::Capacity => codes.push(VolumeRefusal::Capacity.code()),
+            VolumeRefusal::Window => codes.push(VolumeRefusal::Window.code()),
+            VolumeRefusal::NoSample => codes.push(VolumeRefusal::NoSample.code()),
+            VolumeRefusal::PlaneIncomplete => {
+                codes.push(VolumeRefusal::PlaneIncomplete.code());
+            }
+            VolumeRefusal::OversizePlane => codes.push(VolumeRefusal::OversizePlane.code()),
+            VolumeRefusal::Raster(error) => {
+                codes.push(VolumeRefusal::Raster(*error).code());
+            }
+            VolumeRefusal::SecondInterpolant => {
+                codes.push(VolumeRefusal::SecondInterpolant.code());
+            }
+            VolumeRefusal::TierCUnavailable => {
+                codes.push(VolumeRefusal::TierCUnavailable.code());
+            }
+            VolumeRefusal::Graph(text) => {
+                codes.push(VolumeRefusal::Graph(text.clone()).code());
+            }
+            VolumeRefusal::StackPositions => codes.push(VolumeRefusal::StackPositions.code()),
+            VolumeRefusal::FileWindowIndex => codes.push(VolumeRefusal::FileWindowIndex.code()),
+            VolumeRefusal::DeviceOpen => codes.push(VolumeRefusal::DeviceOpen.code()),
+            VolumeRefusal::OversizeSurface => codes.push(VolumeRefusal::OversizeSurface.code()),
+            VolumeRefusal::DeviceScale => codes.push(VolumeRefusal::DeviceScale.code()),
+            VolumeRefusal::TierCExtent => codes.push(VolumeRefusal::TierCExtent.code()),
+            VolumeRefusal::ViewportRange => codes.push(VolumeRefusal::ViewportRange.code()),
+            VolumeRefusal::TableBusy => codes.push(VolumeRefusal::TableBusy.code()),
+            VolumeRefusal::NoSurface => codes.push(VolumeRefusal::NoSurface.code()),
+            VolumeRefusal::TierCNoDevice => codes.push(VolumeRefusal::TierCNoDevice.code()),
+            VolumeRefusal::EmptyExtent => codes.push(VolumeRefusal::EmptyExtent.code()),
+            VolumeRefusal::NoRenderAttachment => {
+                codes.push(VolumeRefusal::NoRenderAttachment.code());
+            }
+            VolumeRefusal::NoPresentMode => codes.push(VolumeRefusal::NoPresentMode.code()),
+            VolumeRefusal::NoAlphaMode => codes.push(VolumeRefusal::NoAlphaMode.code()),
+            VolumeRefusal::SurfaceFormat => codes.push(VolumeRefusal::SurfaceFormat.code()),
+            VolumeRefusal::SurfaceCreate => codes.push(VolumeRefusal::SurfaceCreate.code()),
+            VolumeRefusal::CursorFrameTooLong => {
+                codes.push(VolumeRefusal::CursorFrameTooLong.code());
+            }
+            VolumeRefusal::SlabExtent => codes.push(VolumeRefusal::SlabExtent.code()),
+            VolumeRefusal::SlabBudget => codes.push(VolumeRefusal::SlabBudget.code()),
+            VolumeRefusal::SlabBlend => codes.push(VolumeRefusal::SlabBlend.code()),
+            VolumeRefusal::SlabCapacity => codes.push(VolumeRefusal::SlabCapacity.code()),
+            VolumeRefusal::SlabIncomplete => codes.push(VolumeRefusal::SlabIncomplete.code()),
+            VolumeRefusal::SlabProbe => codes.push(VolumeRefusal::SlabProbe.code()),
+            VolumeRefusal::Volume(_) => {}
+        }
+    }
+
+    /// The uniqueness row's inner half, the same guard over the crate's
+    /// own error vocabulary: one arm per [`VolumeError`] variant and no
+    /// wildcard, each arm pushing the code its variant answers through
+    /// [`VolumeRefusal::Volume`].
+    fn push_inner_code(codes: &mut Vec<u32>, token: &VolumeError) {
+        match token {
+            VolumeError::TooFewSlices => {
+                codes.push(VolumeRefusal::Volume(VolumeError::TooFewSlices).code());
+            }
+            VolumeError::DuplicatePosition { .. } => {
+                codes
+                    .push(VolumeRefusal::Volume(VolumeError::DuplicatePosition { at: 4.0 }).code());
+            }
+            VolumeError::NonUniformSpacing { .. } => codes.push(
+                VolumeRefusal::Volume(VolumeError::NonUniformSpacing {
+                    median: 1.0,
+                    worst: 2.0,
+                    index: 3,
+                })
+                .code(),
+            ),
+            VolumeError::ShearedVolume { .. } => {
+                codes.push(VolumeRefusal::Volume(VolumeError::ShearedVolume { cosine: 0.5 }).code())
+            }
+            VolumeError::InconsistentShear { .. } => codes.push(
+                VolumeRefusal::Volume(VolumeError::InconsistentShear { millimetres: 0.5 }).code(),
+            ),
+            VolumeError::OrthogonalStack => {
+                codes.push(VolumeRefusal::Volume(VolumeError::OrthogonalStack).code());
+            }
+            VolumeError::NotOneVolume => {
+                codes.push(VolumeRefusal::Volume(VolumeError::NotOneVolume).code());
+            }
+            VolumeError::InconsistentDimensions => {
+                codes.push(VolumeRefusal::Volume(VolumeError::InconsistentDimensions).code());
+            }
+            VolumeError::InconsistentSpacing => {
+                codes.push(VolumeRefusal::Volume(VolumeError::InconsistentSpacing).code());
+            }
+            VolumeError::UnsupportedVoxelKind { .. } => codes.push(
+                VolumeRefusal::Volume(VolumeError::UnsupportedVoxelKind {
+                    allocated: 16,
+                    signed: false,
+                })
+                .code(),
+            ),
+            VolumeError::SliceOutOfRange { .. } => codes.push(
+                VolumeRefusal::Volume(VolumeError::SliceOutOfRange { index: 9, count: 4 }).code(),
+            ),
+            VolumeError::SliceSizeMismatch { .. } => codes.push(
+                VolumeRefusal::Volume(VolumeError::SliceSizeMismatch {
+                    expected: 8,
+                    actual: 4,
+                })
+                .code(),
+            ),
+            VolumeError::ModalityDisagreement => {
+                codes.push(VolumeRefusal::Volume(VolumeError::ModalityDisagreement).code());
+            }
+            VolumeError::ModalityLutSequence => {
+                codes.push(VolumeRefusal::Volume(VolumeError::ModalityLutSequence).code());
+            }
+            VolumeError::ResidencyExceeded { .. } => {
+                codes.push(
+                    VolumeRefusal::Volume(VolumeError::ResidencyExceeded {
+                        bytes: 8,
+                        budget: 4,
+                    })
+                    .code(),
+                );
+            }
+            VolumeError::FrameAttributes(_) => codes.push(
+                VolumeRefusal::Volume(VolumeError::FrameAttributes(
+                    ocelli_pixel::PixelError::InvalidImagePosition,
+                ))
+                .code(),
+            ),
+            VolumeError::MissingFrameOfReference => {
+                codes.push(VolumeRefusal::Volume(VolumeError::MissingFrameOfReference).code());
+            }
+            VolumeError::PlaneOutOfRange { .. } => codes.push(
+                VolumeRefusal::Volume(VolumeError::PlaneOutOfRange {
+                    axis: 2,
+                    index: 9.0,
+                })
+                .code(),
+            ),
+            VolumeError::ObliquePlane => {
+                codes.push(VolumeRefusal::Volume(VolumeError::ObliquePlane).code());
+            }
+            VolumeError::LevelAbsent { .. } => {
+                codes.push(VolumeRefusal::Volume(VolumeError::LevelAbsent { index: 2 }).code());
+            }
+            VolumeError::LevelShape => {
+                codes.push(VolumeRefusal::Volume(VolumeError::LevelShape).code());
+            }
+            VolumeError::BrickNotReady { .. } => codes.push(
+                VolumeRefusal::Volume(VolumeError::BrickNotReady { brick: [0, 0, 1] }).code(),
+            ),
+            VolumeError::SliceNotPresent { .. } => {
+                codes.push(VolumeRefusal::Volume(VolumeError::SliceNotPresent { index: 2 }).code())
+            }
+            VolumeError::BrickCut { .. } => {
+                codes.push(
+                    VolumeRefusal::Volume(VolumeError::BrickCut { axis: 0, value: 9 }).code(),
+                );
+            }
+            VolumeError::SlabThickness => {
+                codes.push(VolumeRefusal::Volume(VolumeError::SlabThickness).code());
+            }
+            VolumeError::SlabNormal => {
+                codes.push(VolumeRefusal::Volume(VolumeError::SlabNormal).code());
+            }
+            VolumeError::DescriptionMismatch { .. } => {
+                // The description row's own 3 by 4 is nonzero, so the
+                // constructor answers here and the row joins the table.
+                // Checked and not forced, because the panic lints deny a
+                // forced construction in a test too.
+                if let Ok(dimensions) = ImageDimensions::new(3, 4) {
+                    codes.push(
+                        VolumeRefusal::Volume(VolumeError::DescriptionMismatch {
+                            rows: 4,
+                            columns: 3,
+                            description: dimensions,
+                        })
+                        .code(),
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_refusal_code_the_worker_answers_is_distinct() {
         // The ring event carries the code at bytes 8..12 and the status
         // reply carries the name from the one table, so two features
         // claiming one code would answer a mixed vocabulary to whichever
         // reader arrives second. Every `VolumeRefusal` variant and every
-        // `VolumeError` variant stands in this row. The documented
-        // exception is the level lump's five variants, which share 28 by
-        // the naming ruling in `code`'s own comment, so the row counts
-        // that lump exactly and refuses any other duplicate.
-        let outer = [
+        // `VolumeError` variant stands in this row, the enumeration read
+        // through the two matches above, one arm per variant and no
+        // wildcard, so a variant missing from the row is a compile error.
+        // The documented exception is the level lump's five variants,
+        // which share 28 by the naming ruling in `code`'s own comment, so
+        // the row counts that lump exactly and refuses any other
+        // duplicate.
+        let mut codes: Vec<u32> = Vec::new();
+        for token in [
             VolumeRefusal::NotStaged,
             VolumeRefusal::Parse,
             VolumeRefusal::Multiframe,
@@ -15649,8 +16060,10 @@ mod tests {
             VolumeRefusal::SlabCapacity,
             VolumeRefusal::SlabIncomplete,
             VolumeRefusal::SlabProbe,
-        ];
-        let mut inner = vec![
+        ] {
+            push_outer_code(&mut codes, &token);
+        }
+        for token in [
             VolumeError::TooFewSlices,
             VolumeError::DuplicatePosition { at: 4.0 },
             VolumeError::NonUniformSpacing {
@@ -15693,23 +16106,24 @@ mod tests {
             VolumeError::BrickCut { axis: 0, value: 9 },
             VolumeError::SlabThickness,
             VolumeError::SlabNormal,
-        ];
+        ] {
+            push_inner_code(&mut codes, &token);
+        }
         // The description row's own 3 by 4 is nonzero, so the constructor
         // answers here and the row joins the table. Checked and not forced,
-        // because the panic lints deny a forced construction in a test too.
+        // because the panic lints deny a forced construction in a test too,
+        // and the arm in `push_inner_code` carries the same check to stay
+        // total for every caller.
         if let Ok(dimensions) = ImageDimensions::new(3, 4) {
-            inner.push(VolumeError::DescriptionMismatch {
-                rows: 4,
-                columns: 3,
-                description: dimensions,
-            });
+            push_inner_code(
+                &mut codes,
+                &VolumeError::DescriptionMismatch {
+                    rows: 4,
+                    columns: 3,
+                    description: dimensions,
+                },
+            );
         }
-        let mut codes: Vec<u32> = outer.iter().map(|refusal| refusal.clone().code()).collect();
-        codes.extend(
-            inner
-                .iter()
-                .map(|error| VolumeRefusal::Volume(*error).code()),
-        );
         assert!(
             codes.iter().all(|code| *code != 0),
             "no refusal answers the drawn call's 0"
@@ -19818,6 +20232,30 @@ mod tests {
         bind_cpu_cells(1, 8.0, 8.0);
         let handle = volume_construct(112, 0);
         assert_ne!(handle, 0);
+        let centre = with_worker(|worker| {
+            let id = u64::from(handle);
+            let residency = worker
+                .residencies
+                .iter()
+                .find(|residency| residency.id == id)
+                .unwrap_or_else(|| unreachable!("the fixture handle names a residency"));
+            // The centre plane the slab's own still frame names, read
+            // through the one resolution the named plane answers, the
+            // stand-in's read being the cursor's, D1's lead ruling after
+            // the sprint merge review.
+            let plane = named_plane(&residency.volume, PlaneName::Axial, 1)
+                .unwrap_or_else(|error| unreachable!("the axial centre resolves: {error:?}"));
+            ObliquePlane {
+                origin: plane.origin,
+                row: plane.row,
+                column: plane.column,
+                columns: plane.image.width,
+                rows: plane.image.height,
+                column_mm: plane.image.column_mm,
+                row_mm: plane.image.row_mm,
+            }
+        })
+        .unwrap_or_else(|| unreachable!("the worker thread local is always present"));
         with_worker(|worker| {
             let Some(Some(cell)) = worker.cells.get_mut(0) else {
                 unreachable!("the cpu cell is bound");
@@ -19833,6 +20271,7 @@ mod tests {
                     column_mm: 1.0,
                     row_mm: 1.0,
                 },
+                centre,
                 image: SlabImage {
                     width: 4,
                     height: 3,
