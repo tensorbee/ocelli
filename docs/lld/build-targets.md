@@ -1,7 +1,7 @@
 # Build targets
 
 **F-IDs that contributed:** F-002, F-004, F-005, F-007, F-008, F-016, F-017, F-021, F-022, F-023, F-026, F-039, F-050, F-101, F-X003, F-X008, F-110, F-198, F-233, F-231, F-239, F-240, F-238, F-244, F-268, F-266, F-245, F-204, F-281, F-247, F-202, F-241, F-242, F-249, F-265
-**Last updated:** 2026-11-28
+**Last updated:** 2026-12-02
 
 The wasm build pipeline, the size budget, and the invariants that keep the
 core target-agnostic. This describes what the code does today.
@@ -1273,10 +1273,13 @@ input, and reads the real canvas bytes the drawn replies paint. It asserts
 the `X-Ocelli-Overlay-Bits` and `X-Ocelli-Shutter` reply headers, the
 bottom-right corner's absent-value and refusal notices, frame stepping on
 multi-frame overlays, the toggle in single and tile mode against the grey
-cache key, and the invert toggle's untouched mask byte. The remote route
-exists and applies no shutter or overlay yet, and F-247's remote half is
-carried to S49. It is registered in the `viewer-browser` gate's module
-list after `colour.mjs`.
+cache key, and the invert toggle's untouched mask byte. The suite covers the
+local route. The remote route draws the frame's presentation mask through the
+same decision: the decode route builds the wire from the kept parse and the
+render session accepts it beside the frame commit, with the page reading only
+the plain presentation notice token, and the remote route's browser rows are
+F-247's in the `worker.mjs` suite. It is registered in the `viewer-browser`
+gate's module list after `colour.mjs`.
 
 `examples/folder-viewer/tests/browser/one-to-one.mjs` is the F-204 browser
 suite. It writes seven wholly synthetic identity fixtures into a temporary

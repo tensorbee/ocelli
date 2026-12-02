@@ -1,6 +1,6 @@
 # Public API
 
-**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252
+**F-IDs that contributed:** F-100, F-101, F-104, F-050, F-103, F-102, F-X003, F-068, F-069, F-072, F-071, F-073, F-074, F-075, F-076, F-077, F-078, F-079, F-080, F-084, F-081, F-082, F-083, F-085, F-086, F-087, F-088, F-090, F-091, F-089, F-092, F-093, F-094, F-095, F-098, F-099, F-096, F-097, F-196, F-105, F-108, F-106, F-107, F-109, F-112, F-114, F-111, F-115, F-116, F-117, F-118, F-199, F-200, F-201, F-230, F-231, F-236, F-225, F-215, F-245, F-205, F-279, F-247, F-248, F-249, F-263, F-265, F-284, F-202, F-252, F-283, F-241
 **Last updated:** 2026-12-02
 
 The viewport, scene and tool surface. It is a new API, HLD section 2.1.
@@ -119,10 +119,13 @@ means refining. `readViewportState` reads a 96-byte copy into plain numbers.
 `ocelli-dicom` exports `has_presentation_mask` and `presentation_mask`
 beside `read_overlays`, and `ocelli-render` exports `mask_display_bytes`
 beside `display_index`. These are Rust-side exports for the two drawing
-consumers. `@ocelli/core` gains nothing: the mask never crosses the
-wasm boundary, no new command kind, ring kind or TypeScript declaration
-exists for it, and the page sees only the toggle, the two reply headers and
-the notice text.
+consumers. `@ocelli/core` gains nothing: no `@ocelli/core` export, command
+kind, ring kind or TypeScript declaration exists for the mask. On the remote
+route the mask bits do cross a wasm boundary without ever being pixels: the
+decode module's `mask_ptr` and `mask_len` exports hand the wire form to the
+page's worker relay, and the render module's `accept_presentation_mask`
+accepts it beside the frame commit, so the library surface still sees only
+the page's toggle, the two reply headers and the notice text.
 
 ## Options and refusals
 
@@ -199,6 +202,31 @@ folder viewer example's own, written in `examples/folder-viewer/src` and
 served by that viewer, and the library's surface is unchanged by it. The
 pieces the example reuses, `holdSessionBytes` and `exportDecodedFrame` in
 `packages/core/src/bulk.ts`, already shipped.
+
+## The video source, F-241
+
+F-241 adds the library video surface, `packages/core/src/video.ts`, exported
+from the package index: the `VideoSource` class, `loadVideo`, `readMetadata`,
+`VideoError` and `VideoControlRefused`, the `VIDEO_ERROR_CODES` worker codes,
+and the value and protocol types beside them, `VideoStream`, `VideoMetadata`,
+`VideoSourceOptions`, `VideoPresentationState` and
+`VideoModuleExports` among them. A `VideoSource` owns one worker built on
+`packages/core/src/video.worker.ts` and binds one presentation canvas whose
+control transfers to it, so the element must not already have been
+transferred. The inputs are mutually exclusive and typed as never together: a
+`stream`, an `instance` or a `dicomweb` request. `VideoSourceOptions` has a
+declared key list, `VIDEO_SOURCE_OPTION_KEYS` in `options.ts`, whose
+completeness against the type is a compile-time check, and `moduleUrl`
+names the built video module's `ocelli_wasm.js` while `mpeg2ModuleUrl` names
+F-242's MPEG-2 module, required for an MPEG-2 stream and refused when present
+and not a non-empty string. The stream bytes cross by structured clone, not
+by transfer, so a refused open leaves the caller's stream intact for its
+retry, and the presentation is a worker-side fence: an obsolete response
+cannot settle, refuse or publish a newer show. `readMetadata` parses the
+worker's metadata JSON into a `VideoMetadata` on the main thread, and
+`VIDEO_ERROR_CODES` is the one numeric code vocabulary both sides share, so
+a refusal crosses the worker boundary as a code and a message, never as a
+pixel.
 
 ## Scene and stack viewport
 

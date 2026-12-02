@@ -1,6 +1,6 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252, F-246, F-283
 **Last updated:** 2026-12-02
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
@@ -182,6 +182,31 @@ viewport's, so the entry point's bumps are what the flush gate reads.
 F-202's own per-batch `choice` stays the retirement identity of the dispatch
 mechanics beside it and compares no window state. Invert is not a window
 choice: it bumps no epoch and travels with no copy.
+
+## Interpolation mode ownership in the folder viewer shell
+
+The folder viewer page owns the display interpolation mode per viewport,
+F-246. The committed mode is `0` Nearest and `1` Linear, with the trial
+choice a successful current draw commits beside it. A remote owner carries
+the mode through F-202's batch as an `interpolation` and
+`interpolationGeneration` pair: the page increments a per-owner interpolation
+generation, the trial waits to ride a batch, and the batch records the trial
+it actually sent, so a terminal worker refusal restores the selector from the
+failed generation alone and never rolls back a newer intent. The render
+worker applies the mode through the CPU raster's interpolation setter and
+publishes once through its owned canvas. The mode joins the page's grey
+cache key as its tail word, the mode and the unrotated target extent, so a
+mode change cannot serve the other mode's reply. The selector hides on an
+F-203 MPR cell whose plane the volume worker draws and returns on Stack with
+the committed mode. A Linear target above the preview's own cap, 8192 by 8192
+device pixels, refuses before the geometry changes: the zoom that would
+exceed the cap is not applied, the cell keeps its last usable frame, and the
+named refusal is shown. A view that derives no display request, a Nearest
+among them, is never refused by that cap. On the native route the mode rides
+the `/preview` request's three optional display headers, all three present or
+all three absent, and the display reply reports the target extent beside the
+source extent, which `FrameFacts` never overwrites. The GPU stack pass takes
+no mode: its `textureLoad` sampling is unchanged on every tier.
 
 Two rules beside the commit block complete the record. The tile rule stated
 beside the page's AC15 skip paints a settled tile once: a tile whose drawn
