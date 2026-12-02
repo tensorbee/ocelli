@@ -20,6 +20,7 @@ import {
   MPR_FRAME_UID,
   MPR_PAGES,
   MPR_SERIES_UID,
+  MPR_SLAB_THICKNESS_MM,
   MPR_STEPS_PER_PAGE,
   MPR_VOLUME_BYTES,
   planeStepDetailOf,
@@ -374,6 +375,89 @@ test("stepSamplesOf counts a post that never met its reply", () => {
   assert.equal(result.counts.unmatchedPosts, 1);
 });
 
+test("stepSamplesOf pairs slab posts with their own consumed slabFacts replies", () => {
+  // F-253's step subject classifies the same windows over `slab` posts. The
+  // spans are hand-computed off the consumed records that close them:
+  // 31 - 10 = 21 and 62 - 50 = 12, and a `plane` post between the two slab
+  // windows opens no window, because the caller named `slab`.
+  const events = [
+    { at: 10, dir: "out", kind: "slab", id: 11 },
+    { at: 30, dir: "in", kind: "slabFacts", id: 11, ok: true },
+    { at: 31, dir: "in", kind: "consumed", id: 11, ok: true, consumed: true },
+    { at: 40, dir: "out", kind: "plane", id: 12 },
+    { at: 42, dir: "in", kind: "consumed", id: 12, ok: true, consumed: true },
+    { at: 50, dir: "out", kind: "slab", id: 13 },
+    { at: 62, dir: "in", kind: "consumed", id: 13, ok: true, consumed: true },
+  ];
+  const result = stepSamplesOf(events, 0, "slab");
+  assert.equal(result.samples.length, 2);
+  assert.equal(result.samples[0].ms, 21);
+  assert.equal(result.samples[1].ms, 12);
+  assert.ok(result.samples.every((sample) => sample.valid));
+  assert.equal(result.counts.refusals, 0);
+  assert.equal(result.counts.stale, 0);
+  assert.equal(result.counts.unmatchedPosts, 0);
+  // The default stays F-203's: the same events classify the one plane
+  // window when the caller names no kind, the slab posts opening nothing.
+  const planeDefault = stepSamplesOf(events, 0);
+  assert.equal(planeDefault.samples.length, 1);
+  assert.equal(planeDefault.samples[0].ms, 2);
+  assert.equal(planeDefault.counts.unmatchedPosts, 0);
+});
+
+test("a refusal status invalidates the slab window it matches", () => {
+  // The refused slab step is a sample, invalidated and counted, and the
+  // following step is valid, the same shape the plane rows pin.
+  const refused = [
+    { at: 10, dir: "out", kind: "slab", id: 11 },
+    { at: 20, dir: "in", kind: "status", id: 11, ok: false },
+    { at: 21, dir: "in", kind: "consumed", id: 11, ok: false, consumed: false },
+    { at: 50, dir: "out", kind: "slab", id: 13 },
+    { at: 62, dir: "in", kind: "consumed", id: 13, ok: true, consumed: true },
+  ];
+  const result = stepSamplesOf(refused, 0, "slab");
+  assert.equal(result.samples.length, 2);
+  assert.equal(result.samples[0].valid, false);
+  assert.equal(result.samples[1].valid, true);
+  assert.equal(result.samples[1].ms, 12);
+  assert.equal(result.counts.refusals, 1);
+});
+
+test("takeStep matches only the post kind its caller names", async () => {
+  // The stub page pattern the plane row uses. Appended events carry a
+  // `plane` post and its consumed reply, so the default call pairs them,
+  // and the same events at `slab` end the wait on no event, because the
+  // named kind opens no window. Deleting the kind from the wait's find goes
+  // red on the second call, which then pairs the plane post.
+  const appended = [
+    { at: 10, dir: "out", kind: "plane", id: 5 },
+    { at: 30, dir: "in", kind: "consumed", id: 5, ok: true, consumed: true },
+  ];
+  const stubPage = () => {
+    const page = {
+      __mprEvents: [],
+      evaluate(fn) {
+        globalThis.window = page;
+        return fn();
+      },
+      keyboard: { press: () => page.__mprEvents.push(...appended) },
+      waitForFunction(fn, start) {
+        globalThis.window = page;
+        return Promise.resolve({ jsonValue: async () => fn(start) });
+      },
+    };
+    return page;
+  };
+  try {
+    const paired = await takeStep(stubPage());
+    assert.equal(paired.ms, 20);
+    await assert.rejects(takeStep(stubPage(), "slab"),
+      /the step wait ended on no event/);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
 test("firstPlaneFailureOf names a refusal status, whatever id it carries, with its count", () => {
   // The early end happens because no consumed reply arrived, so the reason
   // must name the refusal status that ended the wait, not the missing
@@ -665,6 +749,16 @@ test("each recorded run builds its detail through its pure builder", () => {
   assert.match(stepRun, /detail: planeStepDetailOf\(/);
   assert.equal(stepRun.includes("reduce"), false,
     "the step run sums counts through its builder, not inline");
+  // F-253's slab step run is the same shape at the held thickness, and the
+  // detail builder is the shared one, so re-inlining a counts reduce inside
+  // the slab run goes red here too.
+  const slabRun = source.slice(
+    source.indexOf("async function runSlabStep"),
+    source.indexOf("export async function measureSlabStep"),
+  );
+  assert.match(slabRun, /detail: planeStepDetailOf\(/);
+  assert.equal(slabRun.includes("reduce"), false,
+    "the slab step run sums counts through its builder, not inline");
 });
 
 test("the MPR page hooks wrap the page's own send, reply and plane-reply functions", () => {
@@ -672,7 +766,54 @@ test("the MPR page hooks wrap the page's own send, reply and plane-reply functio
   assert.match(source, /window\.volumeSend/);
   assert.match(source, /window\.volumeReply/);
   assert.match(source, /window\.volumePlaneReply/);
+  assert.match(source, /window\.volumeSlabReply/);
   assert.match(source, /__mprEvents/);
+});
+
+test("installMprHooks records the slab reply's consumption through the page's own handler", () => {
+  // The slab hook is driven in node against a stand-in window, the pattern
+  // the plane hook row uses. The page's real slab handler takes
+  // `volumeSlabReply(vp, generation, fields, reply)`, page.html's
+  // volumeSlabReply and its caller, so the reply is the fourth argument, and
+  // an accepted reply rewrites the cell's `mprFacts` while a refused one
+  // leaves it. Swapping the reply's position with a field's goes red here.
+  const seen = [];
+  const page = {
+    volumeSend() { return "sent"; },
+    volumeReply() { return "replied"; },
+    volumePlaneReply() { return "planned"; },
+    volumeSlabReply(vp, generation, fields, reply) {
+      seen.push([generation, fields && fields.mode, reply && reply.id]);
+      if (reply && reply.accept) vp.mprFacts = { generation: reply.id };
+    },
+  };
+  const vp = { mprFacts: { generation: 0 } };
+  globalThis.window = page;
+  try {
+    installMprHooks();
+    const events = page.__mprEvents;
+    page.volumeSend({ kind: "slab", id: 21 });
+    page.volumeReply({ kind: "slabFacts", id: 21, ok: true });
+    page.volumeSlabReply(vp, 1, { mode: "axial" }, { id: 21, ok: true, accept: true });
+    page.volumeSlabReply(vp, 1, { mode: "axial" }, { id: 22, ok: false, accept: false });
+    assert.deepEqual(seen, [
+      [1, "axial", 21],
+      [1, "axial", 22],
+    ], "the hook forwards every argument the page's slab handler takes");
+    assert.deepEqual(events.map((event) => [event.dir, event.kind, event.id]), [
+      ["out", "slab", 21],
+      ["in", "slabFacts", 21],
+      ["in", "consumed", 21],
+      ["in", "consumed", 22],
+    ]);
+    assert.equal(events[2].consumed, true, "an accepted reply changed the cell's facts");
+    // A refused reply records ok false, so the step classifier's stale count,
+    // which requires ok true, never mistakes it for a stale discard.
+    assert.equal(events[3].ok, false);
+    assert.equal(events[3].consumed, false);
+  } finally {
+    delete globalThis.window;
+  }
 });
 
 test("installMprHooks records an accepted reply, a stale discard and a refusal as they arrive", () => {
@@ -696,6 +837,9 @@ test("installMprHooks records an accepted reply, a stale discard and a refusal a
       seen.push([generation, mode, index, reply && reply.id]);
       if (reply && reply.accept) vp.mprFacts = { generation: reply.id, mode, index };
     },
+    // The hooks now also wrap the slab handler, so the stand-in page
+    // declares it, doing nothing: this row drives the plane hook alone.
+    volumeSlabReply() { return "slabbed"; },
   };
   const vp = { mprFacts: { generation: 0 } };
   globalThis.window = page;
@@ -730,6 +874,7 @@ test("each MPR runner is a thin wrapper that names its subject and self-tests", 
   for (const [file, id, measure] of [
     ["viewer_mpr_first_plane.mjs", "viewer\\.mpr_first_plane", "measureMprFirstPlane"],
     ["viewer_mpr_plane_step.mjs", "viewer\\.mpr_plane_step", "measureMprPlaneStep"],
+    ["viewer_slab_step.mjs", "viewer\\.slab_step", "measureSlabStep"],
   ]) {
     const source = readFileSync(new URL(`../src/runners/${file}`, import.meta.url), "utf8");
     assert.match(source, new RegExp(`export const id = "${id}"`));
@@ -799,6 +944,55 @@ test("the tracked subject rows carry the amended workload and the tier dimension
   assert.match(step.definition, /posts one plane message for a one-index step/);
   assert.match(step.definition, /the step issued only after the previous reply/);
   assert.match(step.definition, /12 one-index steps per page/);
+});
+
+test("the slab step subject's held thickness is a five-sample slab of the workload", () => {
+  // The workload's Image Position z is the slice spacing times the index,
+  // PS3.3 C.7.6.2.1.1, so the slices sit 1.0 mm apart along patient z. The
+  // thick-slab inclusion rule, docs/lld/volumes.md "Thick slab", includes
+  // every integer t whose abs(t * step_mm) is within half the thickness:
+  // abs(t * 1.0) <= 2.5 gives t = -2 to 2, five samples. A held thickness
+  // the admission refused would make the subject measure refusals instead
+  // of slab steps, and this row goes red if the constant or the workload's
+  // spacing moves apart.
+  assert.equal(MPR_SLAB_THICKNESS_MM, 5.0);
+  const sliceSpacingMm = 1.0;
+  const included = [];
+  for (let t = -5; t <= 5; t += 1) {
+    if (Math.abs(t * sliceSpacingMm) <= MPR_SLAB_THICKNESS_MM / 2) included.push(t);
+  }
+  assert.deepEqual(included, [-2, -1, 0, 1, 2]);
+  assert.equal(included.length, 5);
+  // Twelve one-index steps from the volume's centre stay on the axis:
+  // centre 64, last step 76, extent 128, the same walk the plane step rows
+  // state.
+  assert.ok(Math.floor(MPR_COUNT / 2) + MPR_STEPS_PER_PAGE < MPR_COUNT);
+});
+
+test("the F-253 slab step row is registered beside the plane step row with no threshold", () => {
+  const registry = JSON.parse(
+    readFileSync(new URL("../subjects.json", import.meta.url), "utf8"),
+  );
+  const row = registry.subjects.find((subject) => subject.id === "viewer.slab_step");
+  assert.ok(row, "viewer.slab_step is registered in tools/bench/subjects.json");
+  assert.equal(row.subject_story, "F-253");
+  assert.deepEqual(row.dimensions, ["host", "profile", "series", "tier"]);
+  // Tier C refuses every slab by name, so the row declares no C row to wait
+  // for, D-07's "does not apply" answer the stack-pair row set the shape of.
+  assert.deepEqual(row.tiers, ["A", "B"]);
+  assert.equal(row.unit, "ms");
+  assert.match(row.definition, /posts one slab message for a one-index step/);
+  assert.match(row.definition, /matching slabFacts reply/);
+  assert.match(row.definition, /the step issued only after the previous reply/);
+  assert.match(row.definition, /12 one-index steps per page/);
+  // One scalar figure for the one configuration the runner measures, never
+  // a pooled median across configurations.
+  assert.match(row.definition, /one figure for the one configuration the runner measures/);
+  assert.match(row.definition, /No threshold\.$/);
+  assert.match(row.note, /geometricCtPart10/);
+  assert.match(row.note, /temporary directory/);
+  assert.match(row.note, /no figure is recorded until the end-of-sprint batch/);
+  assert.match(row.note, /Tier C refuses the slab by name, so this runner fills no C row/);
 });
 
 test("the MPR workload writer produces the series it declares, in a temporary directory", async () => {

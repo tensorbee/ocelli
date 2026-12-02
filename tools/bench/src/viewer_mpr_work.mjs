@@ -1,8 +1,10 @@
 // Shared work for the two F-203 MPR subjects, `viewer.mpr_first_plane` and
-// `viewer.mpr_plane_step`. Each runner generates its own geometric CT series
-// in a temporary directory, drives the release folder viewer, and times the
-// page's own MPR route with performance.now() in the page, the clock the
-// page-timed rows state.
+// `viewer.mpr_plane_step`, and for F-253's `viewer.slab_step`, which rides
+// the same workload, the same hooks and the same step machinery at the
+// thickness the runner holds. Each runner generates its own geometric CT
+// series in a temporary directory, drives the release folder viewer, and
+// times the page's own MPR route with performance.now() in the page, the
+// clock the page-timed rows state.
 //
 // The workload exists only inside the runner: the other viewer subjects'
 // 1,693-file series carries no Image Position, no Image Orientation, no
@@ -76,8 +78,14 @@ export const MPR_STORED = 50;
 export const MPR_VOLUME_BYTES = MPR_COUNT * MPR_EDGE * MPR_EDGE * 2;
 /** `VOLUME_RESIDENCY_BYTES`, crates/ocelli-wasm/src/volume.rs. */
 export const VOLUME_RESIDENCY_BYTES = 268435456;
-/** One-index steps per page for the step subject, issued serially. */
+/** One-index steps per page for the step subjects, issued serially. */
 export const MPR_STEPS_PER_PAGE = 12;
+/** The slab step subject's held thickness in millimetres. The workload's
+ * slices sit 1.0 mm apart along patient z, Image Position z being the slice
+ * spacing times the index, PS3.3 C.7.6.2.1.1, so a 5.0 mm thickness includes
+ * every integer t with abs(t * 1.0) within 2.5, t = -2 to 2, a five-sample
+ * slab the admission admits beside an empty budget. */
+export const MPR_SLAB_THICKNESS_MM = 5.0;
 /** Fresh pages per recorded run, the figure both rows state. */
 export const MPR_PAGES = 5;
 /** One Frame of Reference UID for the whole series, PS3.3 C.7.4.1.1.1. */
@@ -241,7 +249,7 @@ export async function ensureMprWorkload(options = {}) {
 
 /**
  * The page-side hooks, installed after the folder is open and before the
- * first MPR mode is entered. They wrap three functions the page's own script
+ * first MPR mode is entered. They wrap four functions the page's own script
  * declares at global scope, so the runner reads the route's real posts and
  * the page's real consumption without the page carrying any bench code:
  *
@@ -253,6 +261,9 @@ export async function ensureMprWorkload(options = {}) {
  *   wrapper reads the cell's `mprFacts` before and after the page's own
  *   handler, so a reply the page accepted is `consumed` and a reply it
  *   discarded as stale, a left generation or a stale residency, is not.
+ * - `volumeSlabReply` records what the page did with a slab reply the same
+ *   way, the accepted reply's `mprFacts` rewrite being the slab path's own
+ *   consumption, F-253's `volumeSlabReply`.
  */
 export function installMprHooks() {
   const events = [];
@@ -260,7 +271,8 @@ export function installMprHooks() {
   const record = (entry) => events.push({ at: performance.now(), ...entry });
   if (typeof window.volumeSend !== "function"
     || typeof window.volumeReply !== "function"
-    || typeof window.volumePlaneReply !== "function") {
+    || typeof window.volumePlaneReply !== "function"
+    || typeof window.volumeSlabReply !== "function") {
     throw new Error("the page did not expose the volume route's functions");
   }
   const sendOriginal = window.volumeSend;
@@ -287,6 +299,24 @@ export function installMprHooks() {
     const reply = args[4];
     const before = vp && vp.mprFacts ? vp.mprFacts : null;
     planeOriginal.apply(this, args);
+    record({
+      dir: "in",
+      kind: "consumed",
+      id: reply && reply.id,
+      ok: Boolean(reply) && reply.ok === true,
+      consumed: Boolean(vp) && Boolean(vp.mprFacts) && vp.mprFacts !== before,
+    });
+  };
+  // The slab handler takes `volumeSlabReply(vp, generation, fields, reply)`,
+  // so the reply is the fourth argument and the same before-and-after read
+  // decides consumption: the accepted reply rewrites the cell's `mprFacts`
+  // and a refused or stale one leaves it.
+  const slabOriginal = window.volumeSlabReply;
+  window.volumeSlabReply = function hookedVolumeSlabReply(...args) {
+    const vp = args[0];
+    const reply = args[3];
+    const before = vp && vp.mprFacts ? vp.mprFacts : null;
+    slabOriginal.apply(this, args);
     record({
       dir: "in",
       kind: "consumed",
@@ -346,17 +376,59 @@ export async function readEvents(page) {
 }
 
 /**
+ * Commit the slab step subject's held thickness on the page's first cell's
+ * Thickness control, the input's change event being the commit the page
+ * acts on, and wait for that first slab post's matching consumed slabFacts
+ * reply, so the measured steps below start from a cell whose slab is
+ * already drawn. The wait is takeStep's own observable condition over the
+ * recorded events, never a fixed sleep, and it ends early on a refusal
+ * status, which the failure builder names.
+ */
+export async function commitSlabThickness(page, thicknessMm = MPR_SLAB_THICKNESS_MM) {
+  const baseline = await page.evaluate(() => (window.__mprEvents || []).length);
+  await page.evaluate((thickness) => {
+    const input = document.querySelector(".mpr-thickness");
+    if (!input) throw new Error("the page has no thickness control");
+    input.value = String(thickness);
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }, thicknessMm);
+  const outcome = await (await page.waitForFunction((start) => {
+    const fresh = (window.__mprEvents || []).slice(start);
+    const refusal = fresh.find((event) => event.dir === "in"
+      && event.kind === "status" && event.ok === false);
+    if (refusal) return { ended: refusal };
+    const post = fresh.find((event) => event.dir === "out" && event.kind === "slab");
+    if (!post) return false;
+    const consumed = fresh.find((event) => event.dir === "in"
+      && event.kind === "consumed" && event.id === post.id
+      && event.ok === true && event.consumed === true);
+    return consumed ? { ok: true } : false;
+  }, baseline, { timeout: 180000 })).jsonValue();
+  if (outcome.ok) return;
+  // A refusal ends the wait at once, and the pure builder names the status
+  // that ended it and its counts instead of the silence every early end
+  // shares.
+  const events = await readEvents(page);
+  const ended = events.slice(baseline).find((event) => event.dir === "in"
+    && event.kind === "status" && event.ok === false) ?? null;
+  throw new Error(stepFailureOf(events, baseline, ended).message);
+}
+
+/**
  * One one-index step, issued only after the previous reply, so animation-
  * frame coalescing never folds two steps into one sample. ArrowDown is the
  * page's own next-index key, `showIndex(vp, vp.viewIndex + 1)`, which marks
- * the plane dirty and posts one `plane` message on the next animation frame.
+ * the plane dirty and posts one message on the next animation frame: a
+ * `plane` post at thickness 0 and a `slab` post at the held thickness, so
+ * the slab step subject passes `postKind` "slab" and measures the same
+ * navigation's slab route.
  */
-export async function takeStep(page) {
+export async function takeStep(page, postKind = "plane") {
   const baseline = await page.evaluate(() => (window.__mprEvents || []).length);
   await page.keyboard.press("ArrowDown");
   // Playwright's waitForFunction answers with a JSHandle, not the value, so
   // the outcome is unwrapped before its fields are read.
-  const outcome = await (await page.waitForFunction((start) => {
+  const outcome = await (await page.waitForFunction(([start, kind]) => {
     const fresh = (window.__mprEvents || []).slice(start);
     const refusal = fresh.find((event) => event.dir === "in"
       && event.kind === "status" && event.ok === false);
@@ -364,13 +436,13 @@ export async function takeStep(page) {
     const stale = fresh.find((event) => event.dir === "in"
       && event.kind === "consumed" && event.ok === true && event.consumed === false);
     if (stale) return { ended: stale };
-    const post = fresh.find((event) => event.dir === "out" && event.kind === "plane");
+    const post = fresh.find((event) => event.dir === "out" && event.kind === kind);
     if (!post) return false;
     const consumed = fresh.find((event) => event.dir === "in"
       && event.kind === "consumed" && event.id === post.id
       && event.ok === true && event.consumed === true);
     return consumed ? { start: post.at, end: consumed.at } : false;
-  }, baseline, { timeout: 60000 })).jsonValue();
+  }, [baseline, postKind], { timeout: 60000 })).jsonValue();
   if (outcome.start !== undefined) {
     return { start: outcome.start, end: outcome.end, ms: outcome.end - outcome.start };
   }
@@ -439,15 +511,16 @@ export function firstPlaneSampleOf(events) {
 }
 
 /**
- * The step subject's samples from one page's recorded events after
- * `baseline`. Each `plane` post opens one window, closed by the consumed
- * facts reply that matches its id. A refusal status or a stale reply inside
+ * The step subjects' samples from one page's recorded events after
+ * `baseline`. Each post of `postKind`, `plane` for F-203's step subject and
+ * `slab` for F-253's, opens one window, closed by the consumed facts or
+ * slabFacts reply that matches its id. A refusal status or a stale reply inside
  * a window invalidates that window's sample, and a refusal or a stale reply
  * outside any window is counted too, so every event the wait ends on is
  * counted wherever it falls. A second post while one waits, or a post
  * that never met its reply, is counted and produces no sample.
  */
-export function stepSamplesOf(events, baseline) {
+export function stepSamplesOf(events, baseline, postKind = "plane") {
   const fresh = events.slice(baseline);
   const samples = [];
   const counts = { refusals: 0, stale: 0, unmatchedPosts: 0 };
@@ -475,7 +548,7 @@ export function stepSamplesOf(events, baseline) {
   };
   for (const event of fresh) {
     if (post === null) {
-      if (event.dir === "out" && event.kind === "plane") {
+      if (event.dir === "out" && event.kind === postKind) {
         post = event;
         windowEvents = [];
       } else if (event.dir === "in" && event.kind === "status" && event.ok === false) {
@@ -490,7 +563,7 @@ export function stepSamplesOf(events, baseline) {
       }
       continue;
     }
-    if (event.dir === "out" && event.kind === "plane") {
+    if (event.dir === "out" && event.kind === postKind) {
       counts.unmatchedPosts += 1;
       continue;
     }
@@ -828,4 +901,108 @@ export async function measureMprPlaneStep(options = {}) {
     });
   }
   return runPlaneStep(options);
+}
+
+/**
+ * F-253's slab step run, the plane step run's shape at the held thickness:
+ * each page enters the axial mode, commits the runner's thickness and waits
+ * for the first slab's own reply, then issues the serial one-index steps,
+ * whose posts are `slab` messages now. The detail builder is the step
+ * subjects' shared one, the recorded fields being the same shape.
+ */
+async function runSlabStep(options) {
+  return withRun(options, async ({ workload, server, chromium, reported }) => {
+    const pages = MPR_PAGES;
+    const stepsPerPage = MPR_STEPS_PER_PAGE;
+    const pageResults = [];
+    const tiers = [];
+    for (let index = 0; index < pages; index += 1) {
+      const page = await openPage(browserState.browser, server.url);
+      try {
+        await openFolder(page, workload.dir);
+        await instrumentMpr(page);
+        await enterMprMode(page, "axial");
+        await waitForFirstFacts(page);
+        await commitSlabThickness(page);
+        const baseline = await page.evaluate(() => (window.__mprEvents || []).length);
+        const arrivals = [];
+        for (let step = 0; step < stepsPerPage; step += 1) {
+          arrivals.push(await takeStep(page, "slab"));
+        }
+        const audited = stepSamplesOf(await readEvents(page), baseline, "slab");
+        if (audited.samples.length !== stepsPerPage) {
+          throw new Error(
+            `the page recorded ${audited.samples.length} step samples, issued ${stepsPerPage}`,
+          );
+        }
+        if (audited.counts.unmatchedPosts !== 0) {
+          throw new Error(
+            `the page recorded ${audited.counts.unmatchedPosts} slab posts outside a serial step`,
+          );
+        }
+        pageResults.push(audited);
+        tiers.push(await observeTier(page));
+      } finally {
+        await page.close();
+      }
+    }
+    const samples = pageResults.flatMap((result) => result.samples);
+    const tiersPerSample = pageResults.flatMap(
+      (result, index) => result.samples.map(() => tiers[index]),
+    );
+    const run = samplesOfRunTier(samples, tiersPerSample);
+    const figure = figureFromSamples(run.samples, pages * stepsPerPage, "the slab step");
+    return {
+      value: figure,
+      detail: planeStepDetailOf({ reported, pages, stepsPerPage, run, pageResults, workload }),
+      instrument: { chromium, tier: run.tier },
+    };
+  });
+}
+
+/**
+ * The third subject, `viewer.slab_step`. The figure is the median of the
+ * slab step samples over 5 fresh pages, 12 serial one-index steps per page
+ * at the held thickness. `selfTest` runs one page with 3 steps and reports
+ * no figure.
+ */
+export async function measureSlabStep(options = {}) {
+  if (options.selfTest === true) {
+    return withRun({}, async ({ workload, server, chromium, reported }) => {
+      const page = await openMprPage(browserState.browser, server, workload);
+      try {
+        await commitSlabThickness(page);
+        const baseline = await page.evaluate(() => (window.__mprEvents || []).length);
+        for (let step = 0; step < 3; step += 1) await takeStep(page, "slab");
+        const audited = stepSamplesOf(await readEvents(page), baseline, "slab");
+        if (audited.samples.length !== 3) {
+          throw new Error(`the self test recorded ${audited.samples.length} step samples, issued 3`);
+        }
+        const invalid = audited.samples.filter((sample) => !sample.valid);
+        if (invalid.length > 0) {
+          throw new Error(`the self test recorded an invalid step sample: ${invalid[0].reason}`);
+        }
+        const tier = await observeTier(page);
+        return {
+          selfTest: true,
+          profile: reported,
+          thickness_mm: MPR_SLAB_THICKNESS_MM,
+          step_ms: audited.samples.map((sample) => sample.ms),
+          refusals: audited.counts.refusals,
+          stale: audited.counts.stale,
+          tier,
+          workload: {
+            count: workload.count,
+            rows: workload.rows,
+            columns: workload.columns,
+            volume_bytes: workload.volumeBytes,
+          },
+          instrument: { chromium, tier },
+        };
+      } finally {
+        await page.close();
+      }
+    });
+  }
+  return runSlabStep(options);
 }

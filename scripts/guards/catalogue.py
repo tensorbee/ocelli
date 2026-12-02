@@ -19136,26 +19136,31 @@ GUARDS: tuple[Guard, ...] = (
              "pass 1, and the slice E review's D1 and D2: a workload that can "
              "reach a plane, and the route's real events. The pass 2 lead "
              "rulings add the resolved tier, the budget refusal and the "
-             "waits that end a sample at once",
+             "waits that end a sample at once. F-253 slice 6 adds the slab "
+             "step subject, which rides the same workload, hooks and step "
+             "machinery at the held thickness",
         refuses="A geometric slice without its stack index or without one "
                 "256 by 256 16-bit pixel block, a page that does not expose "
-                "the volume route's functions, a page with no plane control "
-                "or no volume worker to ask its tier, a volume route that "
-                "refused the first plane, a step whose sample is invalid or "
-                "whose reply never arrived, an early end of the first plane "
-                "or of a step whose cause and counts the pure failure "
-                "builders name, a sample set that is not exactly "
-                "the expected count or carries an invalid sample, a missing "
-                "volume module build, a page whose recorded step samples do "
-                "not match the issued steps or whose plane posts fall "
-                "outside a serial step, a self test whose first plane never "
-                "completed or whose steps do not match the issued three, and "
-                "a workload series the residency budget cannot hold.",
+                "the volume route's functions, a page with no plane control, "
+                "no thickness control or no volume worker to ask its tier, a "
+                "volume route that refused the first plane or the first slab "
+                "at the committed thickness, a step whose sample is invalid "
+                "or whose reply never arrived, an early end of the first "
+                "plane, of the first slab or of a step whose cause and "
+                "counts the pure failure builders name, a sample set that is "
+                "not exactly the expected count or carries an invalid "
+                "sample, a missing volume module build, a page whose "
+                "recorded step samples do not match the issued steps or "
+                "whose plane or slab posts fall outside a serial step, a "
+                "self test whose first plane never completed or whose steps "
+                "do not match the issued three, and a workload series the "
+                "residency budget cannot hold.",
         claims=(
             "a geometric slice needs its stack index",
             "a geometric slice needs one 256 by 256 16-bit pixel block",
             "the page did not expose the volume route's functions",
             "the page has no plane control",
+            "the page has no thickness control",
             "the page has no volume worker to ask its tier",
             r"\$ took \$ samples, expected \$",
             r"\$ has \$ invalid samples: \$",
@@ -19167,32 +19172,36 @@ GUARDS: tuple[Guard, ...] = (
             r"the step's sample is invalid: \$",
             r"the page recorded \$ step samples, issued \$",
             r"the page recorded \$ plane posts outside a serial step",
+            r"the page recorded \$ slab posts outside a serial step",
             r"the self test recorded \$ step samples, issued 3",
             r"the self test recorded an invalid step sample: \$",
-            # The two waits throw the pure failure builders' messages, so the
-            # throw sites carry no words this scan can read and take the
+            # The three waits throw the pure failure builders' messages, so
+            # the throw sites carry no words this scan can read and take the
             # fallback identity. The ordinals are per file and sorted by
-            # line, so #1 is the first plane's wait and #2 the step's. A
-            # third unclaimed throw in this file shifts them and the census
-            # fails loudly here rather than passing quietly.
+            # line, so #1 is the first plane's wait, #2 the slab thickness
+            # commit's wait and #3 the step's. A fourth unclaimed throw in
+            # this file shifts them and the census fails loudly here rather
+            # than passing quietly.
             r"viewer_mpr_work\.mjs: refusal with no message of its own, "
             r"js-throw #1",
             r"viewer_mpr_work\.mjs: refusal with no message of its own, "
             r"js-throw #2",
+            r"viewer_mpr_work\.mjs: refusal with no message of its own, "
+            r"js-throw #3",
         ),
         covered_by=("tools/bench/tests/viewer_mpr_work_test.mjs",),
-        limit="The two figures and their waits need a browser, so the unit "
+        limit="The figures and their waits need a browser, so the unit "
               "test drives only the pure half: the workload's size and its "
               "budget refusal, the generator's refusals, the sample "
               "classifiers and early-end messages, the run-tier classifier, "
               "the recorded runs' detail builders over valid samples, and "
-              "the hook function and the step wait against a stand-in "
-              "window. The two runners' self tests, which record no figure, "
-              "reach only the accepting path, and the recorded runs' "
-              "browser half is reached by nothing else but the end-of-"
-              "sprint batch, so the refusal and stale branches of a live "
-              "wait are proven by the pure rows and by the step-wait row, "
-              "which pins the ending event's hand-off to the failure "
+              "the hook functions and the step wait against a stand-in "
+              "window. The three runners' self tests, which record no "
+              "figure, reach only the accepting path, and the recorded "
+              "runs' browser half is reached by nothing else but the "
+              "end-of-sprint batch, so the refusal and stale branches of a "
+              "live wait are proven by the pure rows and by the step-wait "
+              "row, which pins the ending event's hand-off to the failure "
               "builder over a stub page.",
     ),
     Guard(
