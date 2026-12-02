@@ -57,6 +57,13 @@
 //       review S6, and the controls agree.
 //   W   the DICOMweb cell, AC24: the MPR entry refuses by name, the slab
 //       controls stay hidden, and no volume message is ever sent.
+//   V   f-253-plane-restore, S1 of slice 5 review pass 3: a refused plane
+//       restores the drawn state the way a refused slab does. The wrapper
+//       holds the plane request the scroll from 6 sent and answers it with
+//       the plane-out-of-range refusal the worker names at a past-end
+//       index, by name and code, so the page's index returns to the shown
+//       stamp's plane and the drawn picture stays, and the retry after the
+//       refusal draws.
 //
 // Every wait in this file waits on something observable, review S1 and
 // the lead ruling after slice 5 review pass 1: a reply matched by its
@@ -103,8 +110,10 @@
 
 // Browser globals inside page.evaluate callbacks. The names the lint
 // config already grants the browser suites, setLayout, showIndex,
-// chooseWindow, viewports among them, are not repeated here.
-/* global volumeWorker, setLayout, setTool, volumeThicknessCommit, OffscreenCanvas, requestAnimationFrame */
+// chooseWindow, viewports among them, are not repeated here. MessageEvent
+// is the init script's own: row V's held plane refusal is dispatched as
+// one, so the page's onmessage handler receives it like a real reply.
+/* global volumeWorker, setLayout, setTool, volumeThicknessCommit, OffscreenCanvas, requestAnimationFrame, MessageEvent */
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -361,12 +370,16 @@ function ensureVolumeTrapProbe() {
 // request interception: with `__holdSlab` set, a slab message is logged
 // and kept instead of posted, and `__releaseHeldSlabs` posts the held
 // ones later, so a reply's arrival after a generation bump is
-// deterministic rather than a race.
+// deterministic rather than a race. With `__refusePlane` set to an index,
+// a plane message at that index is logged and kept too, and the wrapper
+// itself answers it with the plane-out-of-range refusal the worker names
+// at a past-end index, row V's own deterministic refusal.
 const INSTRUMENT = () => {
   window.__log = [];
   window.__frames = 0;
   window.__holdSlab = false;
   window.__heldSlabs = [];
+  window.__refusePlane = null;
   window.__releaseHeldSlabs = () => {
     window.__holdSlab = false;
     const held = window.__heldSlabs;
@@ -402,6 +415,20 @@ const INSTRUMENT = () => {
         window.__log.push({ dir: "out", f: window.__frames, m: summarize(m) });
         if (window.__holdSlab && m && typeof m === "object" && m.kind === "slab") {
           window.__heldSlabs.push([this, m, t]);
+          return;
+        }
+        if (window.__refusePlane !== null && m && typeof m === "object"
+          && m.kind === "plane" && m.index === window.__refusePlane) {
+          // The held plane request's refusal, the reply shape the worker's
+          // own refusal answers with, dispatched on the task after the
+          // send the way a real reply arrives, never inside the send.
+          const reply = { kind: "status", ok: false, id: m.id,
+            name: "plane-out-of-range", code: 26,
+            residencyId: viewports[m.viewport].mprResidency,
+            viewport: m.viewport, generation: m.generation };
+          setTimeout(() => {
+            this.dispatchEvent(new MessageEvent("message", { data: reply }));
+          }, 0);
           return;
         }
       }
@@ -1893,6 +1920,74 @@ async function observeTierRestore(url, chromium, folder) {
 }
 
 /**
+ * f-253-plane-restore, S1 of slice 5 review pass 3, on the GPU: a refused
+ * plane restores the drawn state the way a refused slab does, the
+ * documents' sentence about a refused plane. The wrapper holds the plane
+ * request the scroll from 6 sent and answers it with the plane-out-of-range
+ * refusal the worker names at a past-end index, a still index outside the
+ * volume's own axis extent, by name and code 26, so the refusal is
+ * deterministic where no natural one exists at an in-range index, the
+ * __holdSlab precedent. The worker never sees the held request, so the
+ * canvas keeps the index 6 plane, and the page's restore puts the index
+ * back on the shown stamp's plane, the page, the controls and the canvas
+ * agreeing. Red with the plane reply's refusal restore removed, the index
+ * left at the refused 7. The retry after the refusal is not held and
+ * draws, the page's index left on the drawn plane.
+ */
+async function observePlaneRestore(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "axial");
+    await waitFacts(page, 0, 45000);
+    await waitPresented(page, 0);
+    await waitPlaneSettled(page, 0);
+    const planeFp = await fingerprint(page, 0);
+    // The scroll from 6 to 7 with the wrapper refusing the plane at 7.
+    await clearLog(page);
+    await page.evaluate(() => { window.__refusePlane = 7; });
+    await page.evaluate(() => showIndex(viewports[0], 7));
+    const sent = await waitOutMatch(page, "plane", { viewport: 0, index: 7 });
+    const refusal = await waitReply(page, sent.id, false);
+    assert.equal(refusal.name, "plane-out-of-range",
+      "the held plane request answers the named refusal");
+    assert.equal(refusal.code, 26, "the plane refusal keeps its vocabulary code 26");
+    const restored = await state(page, 0);
+    assert.equal(restored.index, STILL,
+      "the page's index returned to the shown stamp's plane, red with the plane "
+      + "reply's refusal restore removed, the index left at the refused 7");
+    assert.equal(restored.thickness, 0,
+      "the cell holds no slab, the refusal's thickness rule keeps the 0");
+    assert.equal((await slabWords(page, 0)).value, "0",
+      "the thickness control shows the restored 0");
+    assert.equal((await slabWords(page, 0)).blend, "0",
+      "the blend control keeps Composite");
+    assert.equal(await fingerprint(page, 0), planeFp,
+      "the canvas keeps the index 6 plane, the held request never reached the worker");
+    assert.equal(await statusText(page), "The volume route refused: plane-out-of-range.",
+      "the status line names the plane refusal");
+    // The retry: the wrapper disarmed, the plane at 7 answers and draws,
+    // the page's index left on the drawn plane, the cell not wedged.
+    await clearLog(page);
+    await page.evaluate(() => { window.__refusePlane = null; });
+    await page.evaluate(() => showIndex(viewports[0], 7));
+    const plane = await waitOutMatch(page, "plane", { viewport: 0, index: 7 });
+    await waitReply(page, plane.id, true);
+    await waitPresented(page, 0);
+    assert.equal((await state(page, 0)).index, 7,
+      "the page's index left on the drawn plane after the retry");
+    assert.notEqual(await fingerprint(page, 0), planeFp,
+      "the plane at index 7 drew, the picture changed");
+    console.log("f-253-plane-restore: the refused plane's restore, the drawn plane's "
+      + "index and the retry asserted");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
  * f-253-max-quiet, review N3, on the GPU: a window drag on a slab cell
  * re-presents the held thickness every frame but sends no plane or slab
  * request for the neighbouring MPR cell, the re-read running when the
@@ -2060,6 +2155,8 @@ async function main() {
     console.log("the tier C rows: all asserted");
     await observeTierRestore(server.url, chromium, folder);
     console.log("f-253-tier-restore: all asserted");
+    await observePlaneRestore(server.url, chromium, folder);
+    console.log("f-253-plane-restore: all asserted");
     await observePrimary(server.url, chromium, folder);
     console.log("f-253-primary: all asserted");
     await observeSurface(server.url, chromium, folder);

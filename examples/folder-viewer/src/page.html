@@ -18058,18 +18058,20 @@ function volumeThicknessCommit(vp, value) {
   volumeSchedule();
 }
 
-// The refused slab reply's restore, a pure rule over the reply: the whole
-// drawn state comes back from the drawn record, the held slab's own
-// fields, so the worker, the controls and the canvas agree again, slice 4
-// pass 1's D3, the lead ruling after slice 5 review pass 1 widening slice
-// 3b's index-only restore. The still index, the thickness and the blend
-// ride the record's own fields. A refusal whose reply carries no drawn
-// record, the cell holding no slab, restores thickness 0 and the shown
-// stamp's index, so the cell returns to the plane it shows, the tier C
-// scroll's shape: tier C never draws a slab, so every slab request there
-// refuses without one. The thickness and the blend ride the record only,
-// a record field leaving the held value standing, never an undefined
-// write, and a blend code outside the wire's 0..3 doing the same.
+// The refused slab and plane replies' restore, a pure rule over the
+// reply: the whole drawn state comes back from the drawn record, the
+// held slab's own fields, so the worker, the controls and the canvas
+// agree again, slice 4 pass 1's D3, the lead ruling after slice 5 review
+// pass 1 widening slice 3b's index-only restore, and the plane reply's
+// refusal branch calling the same restore, S1 of slice 5 review pass 3.
+// The still index, the thickness and the blend ride the record's own
+// fields. A refusal whose reply carries no drawn record, the cell holding
+// no slab, restores thickness 0 and the shown stamp's index, so the cell
+// returns to the plane it shows, the tier C scroll's shape: tier C never
+// draws a slab, so every slab request there refuses without one. The
+// thickness and the blend ride the record only, a record field leaving
+// the held value standing, never an undefined write, and a blend code
+// outside the wire's 0..3 doing the same.
 function volumeSlabRefusalRestore(vp, reply) {
   const drawn = reply && reply.drawn;
   if (drawn && Number.isFinite(drawn.index)) {
@@ -18837,11 +18839,19 @@ function volumeSlabReply(vp, generation, fields, reply) {
 // re-laid from them. D9: the reply's applied window becomes the cell's
 // shown window, so the corner text, the highlighted window-list row and
 // the start of a W/L drag all read the window actually drawn, and the
-// residency's first applied window is the list's auto row's restore.
+// residency's first applied window is the list's auto row's restore. A
+// refused reply restores the drawn state through the same restore the
+// slab reply's refusal branch calls, S1 of slice 5 review pass 3: the
+// plane refusal carries no drawn record, the plane request always carrying
+// the cell's own mode and angles, so the restore's stamp half puts the
+// still position back on the shown plane and holds thickness 0, the page,
+// the controls and the canvas agreeing again.
 function volumePlaneReply(vp, generation, mode, index, reply) {
   if (generation !== vp.mprGeneration || !mprCell(vp)) return;
   if (!reply || reply.ok !== true || reply.residencyId !== vp.mprResidency) {
     volumeRefuseSentence(reply);
+    volumeSlabRefusalRestore(vp, reply);
+    syncVolumeBar(vp);
     return;
   }
   // F-252. The accepted reply stamps what the cell shows with the mode
