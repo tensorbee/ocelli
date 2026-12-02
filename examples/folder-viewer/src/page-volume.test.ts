@@ -208,7 +208,7 @@ describe("F203 slice D page halves", () => {
     // the device extent squared again.
     const sent: Array<Record<string, unknown>> = [];
     const p = page(
-      ["volumeLayout", "volumeAspect", "volumeSendResize", "volumeNextId"],
+      ["volumeLayout", "volumeAspect", "volumeSendResize", "volumeNextId", "rotatedExtents"],
       {
         window: { devicePixelRatio: 2 },
         SQUARE_ASPECT: { x: 1, y: 1 },
@@ -225,6 +225,9 @@ describe("F203 slice D page halves", () => {
     const vp: Record<string, unknown> = {
       mprCanvas: canvas,
       mprFacts: null,
+      // The page's own viewport record always carries the stage rotation,
+      // 0 on a cell that never turned.
+      rotation: 0,
       mprSentWidth: 968, mprSentHeight: 645, mprSentDpr: 2,
       mprResizeDirty: false,
       // D9: the plane box follows the cell's own box, so the stub is the
@@ -246,6 +249,46 @@ describe("F203 slice D page halves", () => {
     expect(sent[0]).toMatchObject({ kind: "resize", width: 968, height: 363, dpr: 2 });
   });
 
+  it("fits a quarter-turned non-square plane through the turned extents", () => {
+    // D1, review pass 2: the fit goes through rotatedExtents the way the
+    // stack route's fitScale does, so a quarter turn of a non-square plane
+    // stays whole in its cell. Hand computation: the facts give a shown
+    // grid 8 by 3 (width 4 over column 1.6, height 3 over row 0.8) in a
+    // 968 by 645 cell. At 90 degrees the turned extents are 3 by 8, so the
+    // fit is min(968 / 3, 645 / 8) = 80.625, and the unturned box is
+    // floor(8 * 80.625) = 645 by floor(3 * 80.625) = 241, whose own turn
+    // lays the 241 side across and stays inside the cell.
+    const sent: Array<Record<string, unknown>> = [];
+    const p = page(
+      ["volumeLayout", "volumeAspect", "volumeSendResize", "volumeNextId", "rotatedExtents"],
+      {
+        window: { devicePixelRatio: 2 },
+        SQUARE_ASPECT: { x: 1, y: 1 },
+        leavePointerFor: () => undefined,
+        volumeSchedule: () => undefined,
+        volumeSend: (_message: unknown, _transfer: unknown, onReply: unknown) => {
+          sent.push(_message as Record<string, unknown>);
+          void onReply;
+          return true;
+        },
+      },
+    );
+    const vp: Record<string, unknown> = {
+      mprCanvas: { style: {} as Record<string, string> },
+      mprFacts: { width: 4, height: 3, columnMm: 1.6, rowMm: 0.8 },
+      rotation: 90,
+      mprResizeDirty: false,
+      dom: { cell: { getBoundingClientRect: () => ({ width: 968, height: 645 }) } },
+    };
+    p.call("volumeLayout", vp);
+    expect(vp.mprSentWidth).toBe(645);
+    expect(vp.mprSentHeight).toBe(241);
+    expect(vp.mprSentDpr).toBe(2);
+    expect(vp.mprResizeDirty).toBe(true);
+    p.call("volumeSendResize", vp);
+    expect(sent[0]).toMatchObject({ kind: "resize", width: 645, height: 241, dpr: 2 });
+  });
+
   it("paints an MPR cell's edge letters from the plane's own facts", () => {
     // D4: the sagittal facts say A, P, H, F, so the edges read A and P at
     // the left and right and H and F at the top and bottom, never the
@@ -260,6 +303,7 @@ describe("F203 slice D page halves", () => {
       mprFacts: { letters: ["A", "P", "H", "F"] } as { letters: string[] } | null,
       shownFacts: { left: "R", right: "L", top: "A", bottom: "P" },
       tileMode: false,
+      rotation: 0,
       dom: { edges: { left: edge(), right: edge(), top: edge(), bottom: edge() } },
     };
     p.call("paintEdges", vp);
@@ -271,6 +315,16 @@ describe("F203 slice D page halves", () => {
     vp.mprFacts = null;
     p.call("paintEdges", vp);
     expect(vp.dom.edges.left.hidden).toBe(true);
+    // D2, review pass 1: a turned plane's edge nodes do not turn with the
+    // picture, so the letters hide for any non-zero turn, the stack
+    // branch's own rule, and return at 0.
+    vp.mprFacts = { letters: ["A", "P", "H", "F"] };
+    vp.rotation = 180;
+    p.call("paintEdges", vp);
+    expect(vp.dom.edges.left.hidden).toBe(true);
+    vp.rotation = 0;
+    p.call("paintEdges", vp);
+    expect(vp.dom.edges.left).toMatchObject({ hidden: false, textContent: "A" });
   });
 
   it("hides an MPR cell's scale bar, the acquired frame's calibration", () => {
@@ -297,13 +351,40 @@ describe("F203 slice D page halves", () => {
     expect(vp.dom.scale.hidden).toBe(true);
   });
 
+  it("hides the interpolation control on an MPR cell, whose plane the worker draws", () => {
+    // F-246's control acts on the stack route's draw. On an F-203 MPR cell
+    // the volume worker draws the plane, so the control hides even though
+    // the cell still holds a stack image.
+    const p = page(
+      ["updateInterpControl", "mprCell"],
+      {
+        remoteOwns: () => false,
+        remoteOwner: null,
+        currentImage: () => ({ info: {} }),
+      },
+    );
+    const control = () => ({
+      interp: { hidden: false },
+      interpSelect: { value: "0" },
+    });
+    const mpr = { mprMode: "axial", interpolation: 0, dom: control() };
+    p.call("updateInterpControl", mpr);
+    expect(mpr.dom.interp.hidden).toBe(true);
+    const stack = { mprMode: null, interpolation: 0, dom: control() };
+    p.call("updateInterpControl", stack);
+    expect(stack.dom.interp.hidden).toBe(false);
+  });
+
   it("paints an MPR cell's corners from the window the plane was drawn under", () => {
     // D4 and D9: the per-frame corner lines hide, and the bottom right
     // corner names the applied window the facts reply adopted.
     const p = page(
-      ["paintOverlays", "assignText", "mprCell"],
+      ["paintOverlays", "assignText", "mprCell", "cursorPendingPaint", "cursorPending"],
       {
         remoteOwns: () => false,
+        // F-246's interpolation control, merged in from the sprint: its own
+        // MPR behaviour has the row below.
+        updateInterpControl: () => undefined,
         showCorners: true,
         displayedImage: () => null,
         paintScale: () => undefined,
@@ -339,6 +420,8 @@ describe("F203 slice D page halves", () => {
         // F-283 slice B's lens press handling, merged in from the sprint:
         // no lens is placed or armed in this harness.
         lensPressMode: () => "",
+        // F-284's held-sculpt guard in onPointerDown: no sculpt is held here.
+        sculpt: null,
         knownFunction: (fn: unknown) => (fn === "SIGMOID" ? "SIGMOID" : "LINEAR"),
         status: { textContent: "" },
         draft: null,
@@ -378,6 +461,8 @@ describe("F203 slice D page halves", () => {
         // F-283 slice B's lens press handling, merged in from the sprint:
         // no lens is placed or armed in this harness.
         lensPressMode: () => "",
+        // F-284's held-sculpt guard in onPointerDown: no sculpt is held here.
+        sculpt: null,
         knownFunction: (fn: unknown) => (fn === "SIGMOID" ? "SIGMOID" : "LINEAR"),
         status: { textContent: "" },
         draft: null,
@@ -401,7 +486,8 @@ describe("F203 slice D page halves", () => {
     // the entry path asks the panel, whose own refusal hides them.
     let scheduled = 0;
     const p = page(
-      ["volumeSetMode", "volumeEnterCell", "volumeLeaveCell", "mprCell", "volumeEntryRefusal"],
+      ["volumeSetMode", "volumeEnterCell", "volumeLeaveCell", "mprCell", "volumeEntryRefusal",
+        "clearCursor", "cursorPending", "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"],
       {
         setTileMode: () => undefined,
         syncStage: () => undefined,
@@ -409,6 +495,9 @@ describe("F203 slice D page halves", () => {
         scheduleHistogram: () => { scheduled += 1; },
         volumePrepareCell: () => undefined,
         volumeSchedule: () => undefined,
+        // S1, review pass 2: the mode change re-lays the cell for the new
+        // plane's unturned start, which is browser evidence here.
+        volumeLayout: () => undefined,
         volumeSend: () => true,
         seriesOf: (vp: unknown) => (vp as { __series: unknown }).__series,
         positions: new Map(),
@@ -640,13 +729,18 @@ describe("F203 slice D page halves", () => {
     const vp = {
       mprMode: "sagittal", mprGeneration: 4, mprResidency: 7,
       mprFacts: null, mprWindow: null, mprEntryWindow: null,
+      mprShownStamp: null as { mode: number; index: number } | null,
     };
-    p.call("volumePlaneReply", vp, 4, {
+    // F-252. The closure records the mode and index its plane message
+    // carried, wire code 2 for sagittal from the mode table above, and the
+    // accepted reply stamps what the cell shows with them.
+    p.call("volumePlaneReply", vp, 4, 2, 5, {
       ok: true, residencyId: 7,
       width: 3, height: 3, columnMm: 0.8, rowMm: 10, absent: 0,
       letters: ["A", "P", "H", "F"],
       windowCentre: 40, windowWidth: 400, windowFunction: 1,
     });
+    expect(vp.mprShownStamp).toEqual({ mode: 2, index: 5 });
     expect(vp.mprFacts).toEqual({
       width: 3, height: 3, columnMm: 0.8, rowMm: 10, absent: 0,
       letters: ["A", "P", "H", "F"],
@@ -657,8 +751,10 @@ describe("F203 slice D page halves", () => {
     // The accepted facts reply repaints the edges and the corners, D3.
     expect(painted).toBe(2);
     // A reply whose residency no longer names the cell's volume is
-    // discarded before use.
-    p.call("volumePlaneReply", vp, 4, { ok: true, residencyId: 8 });
+    // discarded before use, and the stamp it would have written never
+    // lands.
+    p.call("volumePlaneReply", vp, 4, 2, 6, { ok: true, residencyId: 8 });
+    expect(vp.mprShownStamp).toEqual({ mode: 2, index: 5 });
     expect(laid).toBe(1);
     expect(painted).toBe(2);
   });
@@ -734,7 +830,9 @@ describe("F203 slice D page halves", () => {
     // hidden or shown, learns of the trap and shows its named refusal.
     let prepared = 0;
     const p = page(
-      ["volumeTrap", "mprCell"],
+      ["volumeTrap", "mprCell", "clearCursor", "cursorPending", "cursorState",
+        "volumeCursorQueued", "cursorFlight",
+        "CURSOR_OBLIQUE_WORDS", "CURSOR_EDGE_WORDS"],
       {
         volumeWorker: { terminate: () => undefined } as unknown,
         volumeSpawn: 2,
@@ -743,6 +841,11 @@ describe("F203 slice D page halves", () => {
         volumePrepareCell: () => { prepared += 1; },
       },
     );
+    // F-252, S3: the trap ends any cursor exchange in flight, dropping the
+    // queued worker message and leaving busy to the next exchange.
+    (p.context.cursorState as Record<string, unknown>).busy = true;
+    p.context.volumeCursorQueued = { message: { kind: "cursor" } };
+    p.context.cursorFlight = 5;
     p.context.volumePending = new Map();
     p.context.volumeStagedKeys = new Map([["s1", "resident"]]);
     p.context.volumeStageWaiters = new Map();
@@ -763,6 +866,9 @@ describe("F203 slice D page halves", () => {
     expect(prepared).toBe(0);
     expect(p.context.volumeWorker).toBeNull();
     expect((p.context.volumeStagedKeys as Map<string, string>).size).toBe(0);
+    expect(p.context.volumeCursorQueued).toBeNull();
+    expect((p.context.cursorState as Record<string, unknown>).busy).toBe(false);
+    expect(p.context.cursorFlight).toBe(6);
     expect(shown.mprMode).toBe("axial");
     expect(shown.mprResidency).toBe(0);
     expect(shown.dom.fault.hidden).toBe(false);

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use ocelli_pixel::{AutoWindowBasis, AutoWindowPool, VoiFunction};
 
+use crate::cursor::{CURSOR_NUMBER_CHARS, POINT_WORD, cursor_json};
 use crate::held::{
     BodyPermit, CacheHandle, CachedFrame, FileId, Flight, GreyClaim, GreyGate, GreyHome,
     GreyWaiter, KEPT_INSPECT_CAP, PageToken, PreviewSource, SharedBytes, Viewer, ViewerConfig,
@@ -641,6 +642,11 @@ fn route(
         }
         ("POST", "/link") => {
             let reply = link_route(&request);
+            retire_request_body(charge, request.body);
+            (reply, None)
+        }
+        ("POST", "/cursor") => {
+            let reply = cursor_route(&request);
             retire_request_body(charge, request.body);
             (reply, None)
         }
@@ -2647,6 +2653,18 @@ fn link_route(request: &Request) -> Reply {
     }
 }
 
+/// `POST /cursor`: the patient-space linked cursor for stack targets.
+///
+/// The body carries every plane the answer needs, so this process holds
+/// nothing between requests and reads no file. A body it would not write is
+/// `400` with `X-Ocelli-Error: cursor`.
+fn cursor_route(request: &Request) -> Reply {
+    match cursor_json(&request.body) {
+        Ok(json) => bare(200, "application/json; charset=utf-8", json.into_bytes()),
+        Err(_) => text_reply(400, Some("cursor"), "the cursor request is not usable"),
+    }
+}
+
 /// ASCII `x,y` pairs separated by one space, each number a finite decimal,
 /// at most [`FREEFORM_POINT_CAP`] pairs. Anything else is `None`. The count
 /// each shape takes is checked by the caller.
@@ -3957,6 +3975,13 @@ fn read_request_charged(
                 "the link request is too large",
             )));
         }
+        Some(value) if parsed.path == "/cursor" && value > CURSOR_BODY_CAP => {
+            return Err(ReadStop::Reply(text_reply(
+                400,
+                Some("cursor"),
+                "the cursor request is too large",
+            )));
+        }
         Some(value) if parsed.path == "/forget" && value > FORGET_BODY_CAP => {
             return Err(ReadStop::Reply(text_reply(
                 400,
@@ -4961,6 +4986,50 @@ const LINK_BODY_CAP: usize =
     LINK_SOURCES * LINK_SOURCE_LINE_MAX + LINK_TARGETS * LINK_TARGET_LINE_MAX;
 const _: () = assert!(LINK_BODY_CAP < BODY_CAP);
 const _: () = assert!(COUNT_FIELD_CHARS >= digits(FRAME_LIST_CAP - 1));
+
+/// `source <cell> <uid> <plane> <x> <y>` and its newline, each field at its
+/// longest. The cell field is a count of at most `COUNT_FIELD_CHARS`
+/// digits, so the bound holds whatever value the grammar admits, including
+/// a leading-zero cell, and the two number fields are the measured
+/// [`CURSOR_NUMBER_CHARS`] each.
+const CURSOR_SOURCE_LINE_MAX: usize = SOURCE_WORD.len()
+    + 1
+    + COUNT_FIELD_CHARS
+    + 1
+    + UID_MAX_CHARS
+    + 1
+    + TOKEN_MAX_CHARS
+    + 1
+    + CURSOR_NUMBER_CHARS
+    + 1
+    + CURSOR_NUMBER_CHARS
+    + 1;
+/// `point <uid> <x> <y> <z>` and its newline.
+const CURSOR_POINT_LINE_MAX: usize =
+    POINT_WORD.len() + 1 + UID_MAX_CHARS + 3 * (CURSOR_NUMBER_CHARS + 1) + 1;
+/// `target <cell> <shown>`, `FRAME_LIST_CAP` images and a newline. A
+/// cursor target line has no scroll field: a cursor target always follows
+/// the nearest slice.
+const CURSOR_TARGET_LINE_MAX: usize = TARGET_WORD.len()
+    + 1
+    + digits(CELLS - 1)
+    + 1
+    + digits(FRAME_LIST_CAP - 1)
+    + FRAME_LIST_CAP * LINK_IMAGE_MAX
+    + 1;
+/// Longest `/cursor` body. A longer one is refused from its declared
+/// length, before any of it is read. The grammar admits one head line and
+/// targets on every cell but the source's, so a stack-source body's
+/// longest form is a source line and `CELLS - 1` target lines, and an MPR
+/// body's is a point line and `CELLS` of them. The cap is the larger,
+/// which the point form is, so a body of exactly [`CURSOR_BODY_CAP`] bytes
+/// is a body the grammar admits.
+pub const CURSOR_BODY_CAP: usize = CURSOR_POINT_LINE_MAX + CELLS * CURSOR_TARGET_LINE_MAX;
+const _: () = assert!(
+    CURSOR_POINT_LINE_MAX + CELLS * CURSOR_TARGET_LINE_MAX
+        >= CURSOR_SOURCE_LINE_MAX + (CELLS - 1) * CURSOR_TARGET_LINE_MAX
+);
+const _: () = assert!(CURSOR_BODY_CAP < BODY_CAP);
 
 fn parse_header(header: &str) -> Result<HeaderParts, Reply> {
     let mut lines = header.split("\r\n");

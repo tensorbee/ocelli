@@ -172,7 +172,29 @@ also offers a DICOMweb source, described under Start the local series viewer
 below. The viewer draws the file's DICOM overlay planes and display shutter
 with one toolbar toggle, described on the More page, on the local route and
 on the remote display alike, and a remote frame names a refused mask or an
-absent shutter value on screen. The Use book the viewer
+absent shutter value on screen. Each viewport draws with its own
+interpolation mode, chosen per cell in the selector under the image:
+Nearest is the default and shows stored texels, Linear blends the display
+chain's own values at the drawn size, Reset keeps the mode, and the window
+and zoom links never copy the choice. A waveform or a video frame refuses
+by name, and a Linear target that would exceed the device pixel cap refuses
+with its named sentence before any geometry changes, at the choice, the zoom
+gesture, a linked zoom, one to one, a window drag or window choice and a
+device pixel ratio change alike, each keeping the committed mode and the
+last usable frame: the ratio change keeps the kept frame laid out at the
+zoom its label names, a refused window keeps the drawn window the corner
+names, and the sentence leaves the status line when the refusal no longer
+holds. The canvas lays out at the drawn target's exact device-size extent
+so the browser adds no second filter, except while a ratio refusal holds,
+when the kept frame keeps the extent it was drawn at and each target pixel
+shows as a square of device pixels whose side is the new ratio over the
+ratio the kept frame was drawn at, until the refusal clears.
+While Linear is
+selected the magnify lens refuses with its own sentence, because its
+sampling is nearest only, and shows again on the return to Nearest. The
+selector hides in an MPR mode, because the volume worker draws the plane,
+and Stack shows it again with the cell's committed mode. The Use
+book the viewer
 serves at `/use` and the More page at `/more`
 carry the user-facing detail.
 
@@ -463,14 +485,16 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    W/L, Region window `Y`), the drawing tools (Length, Angle `Q`, Cobb `J`,
    Bidirectional `B`, Rectangle, Ellipse, Freeform, Arrow `U`, Probe `X`,
    Circle ROI, Height, Spline ROI, Livewire contour, ETDRS grid, Drag
-   probe and Text, whose six new controls have no key yet), the view (Invert,
+   probe, Eraser, Sculptor and Text, whose eight new controls have no key
+   yet), the view (Invert,
    Rotate 90, Rotate planar, Flip horizontal, Flip vertical), the
    display (Pointer cross, Magnifier, Magnify lens with its factor list,
    Corners, Orientation letters), the
    layout (Layout `G`, which opens a 3 by 3 picker, Four images `Shift G`,
    which shows four neighbouring images in the outlined viewport, the MPR
    preset, which has no key, Link,
-   Reference lines, Slice intersection and Overlay grid, which have no key),
+   Reference lines, Slice intersection, Overlay grid and Linked cursor,
+   which have no key),
    and Key image, Headers, Fit, One to one, Reset and Full screen. Rotate
    planar and Magnify lens take no key. Key image
    flags the image, and Save marks
@@ -487,14 +511,29 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    canvas: Scroll, the scrubber, the arrow keys and the wheel move the
    plane's still position, the W/L tool windows the plane, Invert inverts it,
    and the pointer readout names the value and patient position under the
-   pointer from the worker's probe. A window preset from the list applies to
+   pointer from the worker's probe. The Rotate planar tool turns the drawn
+   plane in display, through the cell's transform and without a re-reslice,
+   and while it is chosen the wheel turns the plane 10 degrees a step
+   instead of moving it. Entering an MPR mode starts the plane unturned,
+   whatever rotation the stack view held, a plane change inside a mode
+   starts the new plane unturned the same way, and Stack returns the cell
+   to its acquired-frame view with the stack view's own rotation. The turn
+   is fitted through the turned extents the stack route fits its own
+   turned picture with, so a quarter turn of a non-square plane stays
+   whole in its cell. A window preset from the list applies to
    the plane, the list's file window rows refuse because a plane has no file
    window, and the cell's orientation letters and its corner window line are
    the plane's own, from the worker's facts reply. The other per-frame tools refuse by
    name and keep the plane: the drawing and measure tools, the region
    window, the histogram, Key image and marks, the overlay planes and
    display shutter toggle, Rotate 90 and the flips, slice intersection, the
-   overlay grid and the viewport links. Stack returns the cell to its
+   overlay grid and the viewport links. Slice intersection or the overlay
+   grid held before the entry does not follow the cell in: the held toggles
+   clear with their named sentence, "The slice intersection and the overlay
+   grid are not available in an MPR mode, because the volume worker draws
+   the cell's plane." The interpolation selector hides in an MPR mode,
+   because the volume worker draws the plane, and Stack shows it again with
+   the cell's committed mode. Stack returns the cell to its
    acquired-frame view, where those tools work again. A series a DICOMweb
    frame owns refuses MPR with "MPR is not available for a DICOMweb series
    yet.", because the remote route is not available yet. The mouse profile picks
@@ -748,8 +787,28 @@ OCELLI_PORT=8742 cargo run --release -p ocelli-folder-viewer
    Spacing or Imager Pixel Spacing, and its pointer readout names the
    region, with the nasal or temporal side when the image's Image
    Laterality, or else its Laterality, names one. The drag probe shows
-   the column, row and modality value while held and keeps nothing. Save marks downloads one DICOM SR
-   TID 1500 file
+   the column, row and modality value while held and keeps nothing. The
+   eraser removes every mark on the image
+   whose drawn geometry comes within ten screen pixels of the click, in
+   one undo step, and Undo brings it back. The sculptor pushes a freehand
+   or spline mark to the edge of the cursor circle, the circle sized from
+   the view and the distance to the contour, and the mark is measured
+   again. A sculpt drag that starts with no freehand or spline mark within
+   the cursor circle does nothing, a deliberate difference from
+   cornerstone3D 5.8.2, whose sculptor takes the nearest freehand mark at
+   any distance, so a stray drag across empty image would reshape a
+   distant contour, the quietly wrong edit this project avoids. Every
+   pushed point is clamped to the image extent, so a push cannot move a
+   freehand contour outside the picture and the label measures the image
+   for a freehand contour, while for a spline the pushed control points
+   stay inside the picture and the curve between them may leave it. The
+   eraser, the sculptor, Undo and Redo need the built
+   <code>packages/core/dist</code> like the region window, and say so when
+   it is missing. Undo and Redo sit on buttons beside Save marks and ride
+   Ctrl+Z and Ctrl+Shift+Z, Cmd+Z and Cmd+Shift+Z on a Mac, walking the
+   mark history of the open folder fifty entries deep, and each button is
+   disabled while its stack is empty. Opening another folder clears the
+   history with the marks. Save marks downloads one DICOM SR TID 1500 file
    per study for the Freeform, Rectangle, Ellipse, Length, Text, Circle,
    Height, Cobb, Bidirectional, Arrow, Probe, Spline and Livewire marks,
    and one Key Object Selection file per study for the key images. Nothing

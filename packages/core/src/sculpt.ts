@@ -927,27 +927,79 @@ export function dropBelowSpacing(
 }
 
 /**
+ * The image extent in the rule's own client px, the bounds the pushed
+ * points are clamped to before the spacing pass, the lead ruling after
+ * review pass 3, D1. The page maps the image rectangle's four corners
+ * through imageToClient and passes their bounds, so the rule clamps in the
+ * space it works in and the extent stays the image's, Columns (0028,0011)
+ * and Rows (0028,0010) of PS3.3 C.7.6.3.
+ */
+export type SculptExtent = {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+};
+
+/**
+ * Whether the press's cursor centre sits outside the closed ring, the
+ * sculptor's external decision, the lead ruling after review pass 3, D1:
+ * taken once at the press and kept for the whole drag, as the radius is,
+ * so a boundary clamped on the image edge never turns an outward drag into
+ * a bite back into the region. True is external, false internal. The
+ * even-odd ray cast of the ring decides, the winding's direction
+ * irrelevant. Non-finite input or a ring of fewer than three points
+ * refuses with null. The caller list is not written.
+ */
+export function sculptExternal(
+  points: readonly { x: number; y: number }[],
+  x: number,
+  y: number,
+): boolean | null {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    return null;
+  }
+  if (points.length < 3) {
+    return null;
+  }
+  for (const point of points) {
+    if (point === undefined || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+      return null;
+    }
+  }
+  return !ringContains(points, x, y);
+}
+
+/**
  * The sculptor push, F-284 Scope 2. The points are the mark's closed
  * ring in client CSS px, x and y the cursor circle's client centre and
  * radius its client radius, and minSpacing the caller's spacing floor,
- * 1 client px in the page. Returns the pushed ring, or null when
- * nothing changed and no history entry is committed, which covers the
- * refusals, a push whose ring never crosses the cursor circle, with no
- * vertex within the radius or with every vertex within it, the
+ * 1 client px in the page. external is the press's own external or
+ * internal decision, the page's sculptExternal read at the press and kept
+ * for the whole drag, the lead ruling after review pass 3, D1, and extent
+ * the image extent in client px the pushed points are clamped to. Both
+ * are required, the lead ruling after review pass 4, S1, so a caller
+ * driving a drag cannot fall back to a per-move containment decision or
+ * to an unclamped push. Returns the pushed ring, or null
+ * when nothing changed and no history entry is committed, which covers
+ * the refusals, a push whose ring never crosses the cursor circle, with
+ * no vertex within the radius or with every vertex within it, the
  * equal-angle no-op, an entry and exit angle whose gap, measured
  * modulo 2 pi, is at most 1e-5 rad, isEqual's tolerance, which is a
  * departure, the reference comparing the angles exactly, the
- * every-selection-skipped no-op, and a push whose result would keep
- * fewer than three points, the lead ruling for review pass 3, a stated
- * departure, the reference returning such a ring.
+ * every-selection-skipped no-op, a push whose result would keep fewer
+ * than three points, the lead ruling for review pass 3, a stated
+ * departure, the reference returning such a ring, and an extent whose
+ * bounds are not finite or crossed.
  *
  * Before the walk the ring is normalised clockwise by its signed area,
  * this plan's departure, and the result is reversed back to the note's
- * drawn order. The press decides external per press by containment,
- * a press whose centre is inside the contour is internal and pushes the
- * boundary outward on the increasing arc. Crossings are paired by angle
- * and merged as the reference does, and the minSpacing drop runs on the
- * clockwise working copy before the reversal back. Non-finite input, a
+ * drawn order. Crossings are paired by angle and merged as the reference
+ * does. The pushed points are clamped to the extent before the minSpacing
+ * drop runs on the clockwise working copy, the lead ruling after review
+ * pass 3, D1, so a boundary pushed past the image edge clamps onto it
+ * first and no two returned points sit under the spacing limit, where a
+ * clamp after the drop would leave both. Non-finite input, a
  * non-positive radius, a ring of fewer than three points and a
  * non-finite minSpacing refuse with null. The caller list is not
  * written.
@@ -958,6 +1010,8 @@ export function sculptPush(
   y: number,
   radius: number,
   minSpacing: number,
+  external: boolean,
+  extent: SculptExtent,
 ): readonly { x: number; y: number }[] | null {
   if (
     !Number.isFinite(x) ||
@@ -965,6 +1019,16 @@ export function sculptPush(
     !Number.isFinite(radius) ||
     !(radius > 0) ||
     !Number.isFinite(minSpacing)
+  ) {
+    return null;
+  }
+  if (
+    !Number.isFinite(extent.minX) ||
+    !Number.isFinite(extent.minY) ||
+    !Number.isFinite(extent.maxX) ||
+    !Number.isFinite(extent.maxY) ||
+    extent.minX > extent.maxX ||
+    extent.minY > extent.maxY
   ) {
     return null;
   }
@@ -978,17 +1042,33 @@ export function sculptPush(
   }
   const reversed = ringSignedArea(points) < 0;
   const working = reversed ? points.slice().reverse() : points;
-  const external = !ringContains(working, x, y);
+  const outside = external;
   const intersections = walkIntersections(working, x, y, radius);
   if (intersections.length === 0) {
     return null;
   }
   const selections = pairSelections(intersections, working.length);
-  const pushed = sculptApplySelections(working, selections, external, x, y, radius);
+  const pushed = sculptApplySelections(working, selections, outside, x, y, radius);
   if (pushed === null) {
     return null;
   }
-  const spaced = dropBelowSpacing(pushed, minSpacing);
+  // The lead ruling after review pass 3, D1: each pushed point is
+  // clamped to the extent before the spacing pass, so the points a push
+  // past the image edge leaves collapsed on the edge are dropped here and
+  // no two returned points sit under the spacing limit, and the pushed
+  // ring never carries a point outside the picture, so the area label
+  // measures the image for a freehand contour. The edge holds to the
+  // float rounding of the client round trip, the lead ruling after
+  // review pass 4, N2: the clamp runs in client px and the page maps the
+  // ring back through its client to image transform, so a point clamped
+  // onto the edge reads past it by float rounding, about 6e-6 image px
+  // on the synthetic, review pass 4's B2 measurement, and not by a
+  // clamp miss, the pass 5 ruling for N2.
+  const clamped = pushed.map((point) => ({
+    x: Math.min(Math.max(point.x, extent.minX), extent.maxX),
+    y: Math.min(Math.max(point.y, extent.minY), extent.maxY),
+  }));
+  const spaced = dropBelowSpacing(clamped, minSpacing);
   // The lead ruling for review pass 3: a push whose result would keep
   // fewer than three points returns null, a stated departure, the
   // reference returning such a ring. A closed contour of fewer than

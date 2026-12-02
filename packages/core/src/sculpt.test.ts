@@ -6,10 +6,31 @@ import {
   markNearGeometry,
   mipIndex,
   sculptApplySelections,
+  sculptExternal,
   sculptPush,
   sculptVertex,
 } from "./sculpt.js";
 import type { MarkNearKind, SculptIntersection } from "./sculpt.js";
+
+// The slice B ruling makes the side and the extent required arguments,
+// the lead ruling after review pass 4, S1: every row passes the side
+// sculptExternal gives for its press and this extent, whose bounds cover
+// every fixture coordinate with room for every pushed sample, so the
+// clamp the rule now always runs never moves a point and each row's
+// pinned expectations are unchanged.
+const UNBOUNDED = { minX: -1e6, minY: -1e6, maxX: 1e6, maxY: 1e6 };
+
+// The press's own side, the answer sculptExternal gives for the row's
+// press. The rows' presses are finite on rings of three or more points,
+// so the refusal never fires, and the guard keeps the answer's null out
+// of the required boolean.
+const pressSide = (ring: readonly { x: number; y: number }[], x: number, y: number): boolean => {
+  const answer = sculptExternal(ring, x, y);
+  if (answer === null) {
+    throw new Error("the row's press is not one sculptExternal answers");
+  }
+  return answer;
+};
 
 describe("sculpt, eraser and MIP index", () => {
   it("moves one vertex by the pixel delta", () => {
@@ -880,7 +901,7 @@ describe("sculptor push, F-284 slice A2b", () => {
     // The row's second sample (-7.5857, 6.5159) is the divided step,
     // not the fixed 0.25 rad step whose second sample the row gives as
     // (-7.5598, 6.5460), so the asserted sample pins the division.
-    const pushed = sculptPush(externalRing, 0, 0, 10, 1);
+    const pushed = sculptPush(externalRing, 0, 0, 10, 1, pressSide(externalRing, 0, 0), UNBOUNDED);
     expectRing(pushed, [
       [20, 5],
       [20, 30],
@@ -917,7 +938,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       { x: 0, y: 5 },
       { x: -20, y: 5 },
     ];
-    const pushed = sculptPush(reversed, 0, 0, 10, 1);
+    const pushed = sculptPush(reversed, 0, 0, 10, 1, pressSide(reversed, 0, 0), UNBOUNDED);
     expectRing(pushed, [
       [8.9443, 4.4721],
       [7.5857, 6.5159],
@@ -939,8 +960,10 @@ describe("sculptor push, F-284 slice A2b", () => {
   it("pushes an internal press outward on the increasing arc", () => {
     // The row's third case. Ring (20, 5), (0, 5), (-20, 5), (-20, -30),
     // (20, -30), signed area +1400, centre (0, 0) inside the ring, so
-    // the press is internal by containment (SculptorTool.js 376-386)
-    // and ae stays the increasing arc, a0 = 0.463648 to ae = 2.677945,
+    // the press is internal, the side sculptExternal gives for this
+    // press, the containment read the reference takes per move
+    // (SculptorTool.js 376-386) and the press fixes once, and ae stays
+    // the increasing arc, a0 = 0.463648 to ae = 2.677945,
     // count 9. The ten samples run outside the region.
     const ring = [
       { x: 20, y: 5 },
@@ -949,7 +972,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       { x: -20, y: -30 },
       { x: 20, y: -30 },
     ];
-    const pushed = sculptPush(ring, 0, 0, 10, 1);
+    const pushed = sculptPush(ring, 0, 0, 10, 1, pressSide(ring, 0, 0), UNBOUNDED);
     expectRing(pushed, [
       [-20, 5],
       [-20, -30],
@@ -987,7 +1010,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       { x: -30, y: 30 },
       { x: -8, y: 0 },
     ];
-    const pushed = sculptPush(ring, 0, 0, 15, 1);
+    const pushed = sculptPush(ring, 0, 0, 15, 1, pressSide(ring, 0, 0), UNBOUNDED);
     expect(pushed).not.toBeNull();
     if (pushed === null) {
       return;
@@ -1078,7 +1101,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       }
       return samples;
     };
-    const pushed = sculptPush(rotated, 0, 0, 15, 1);
+    const pushed = sculptPush(rotated, 0, 0, 15, 1, pressSide(rotated, 0, 0), UNBOUNDED);
     expectRing(pushed, [
       [30, 30],
       [-30, 30],
@@ -1118,20 +1141,15 @@ describe("sculptor push, F-284 slice A2b", () => {
     // output is the row's first case verbatim, 14 points, because the
     // drop removes (20, 30.5), 0.5 client px from its predecessor
     // (20, 30) on the clockwise working copy.
-    const pushed = sculptPush(
-      [
-        { x: -20, y: 5 },
-        { x: 0, y: 5 },
-        { x: 20, y: 5 },
-        { x: 20, y: 30 },
-        { x: 20, y: 30.5 },
-        { x: -20, y: 30 },
-      ],
-      0,
-      0,
-      10,
-      1,
-    );
+    const withSpike = [
+      { x: -20, y: 5 },
+      { x: 0, y: 5 },
+      { x: 20, y: 5 },
+      { x: 20, y: 30 },
+      { x: 20, y: 30.5 },
+      { x: -20, y: 30 },
+    ];
+    const pushed = sculptPush(withSpike, 0, 0, 10, 1, pressSide(withSpike, 0, 0), UNBOUNDED);
     expectRing(pushed, [
       [20, 5],
       [20, 30],
@@ -1161,20 +1179,15 @@ describe("sculptor push, F-284 slice A2b", () => {
     // copy before the reversal back, the lead ruling's ordering
     // clause. The rest of the ring is the row's second case, its ten
     // samples in reverse order ahead of the kept corners.
-    const pushed = sculptPush(
-      [
-        { x: -20, y: 30 },
-        { x: 20, y: 30 },
-        { x: 20, y: 30.5 },
-        { x: 20, y: 5 },
-        { x: 0, y: 5 },
-        { x: -20, y: 5 },
-      ],
-      0,
-      0,
-      10,
-      1,
-    );
+    const reversedSpike = [
+      { x: -20, y: 30 },
+      { x: 20, y: 30 },
+      { x: 20, y: 30.5 },
+      { x: 20, y: 5 },
+      { x: 0, y: 5 },
+      { x: -20, y: 5 },
+    ];
+    const pushed = sculptPush(reversedSpike, 0, 0, 10, 1, pressSide(reversedSpike, 0, 0), UNBOUNDED);
     expectRing(pushed, [
       [8.9443, 4.4721],
       [7.5857, 6.5159],
@@ -1213,7 +1226,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       { x: 30, y: 9 },
     ];
     const untouched = ring.map((point) => ({ ...point }));
-    expect(sculptPush(ring, 0, 0, 10, 1)).toBeNull();
+    expect(sculptPush(ring, 0, 0, 10, 1, pressSide(ring, 0, 0), UNBOUNDED)).toBeNull();
     expect(ring).toEqual(untouched);
   });
 
@@ -1238,7 +1251,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       { x: 30, y: 9 },
     ];
     const untouched = ring.map((point) => ({ ...point }));
-    expect(sculptPush(ring, 0, 0, 10, 1)).toBeNull();
+    expect(sculptPush(ring, 0, 0, 10, 1, pressSide(ring, 0, 0), UNBOUNDED)).toBeNull();
     expect(ring).toEqual(untouched);
   });
 
@@ -1260,7 +1273,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       { x: 30, y: 9 },
     ];
     const untouched = ring.map((point) => ({ ...point }));
-    expect(sculptPush(ring, 0, 0, 10, 1)).toBeNull();
+    expect(sculptPush(ring, 0, 0, 10, 1, pressSide(ring, 0, 0), UNBOUNDED)).toBeNull();
     expect(ring).toEqual(untouched);
   });
 
@@ -1292,7 +1305,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       y: -point.x * sin + point.y * cos,
     }));
     const untouched = ring.map((point) => ({ ...point }));
-    expect(sculptPush(ring, 0, 0, 10, 1)).toBeNull();
+    expect(sculptPush(ring, 0, 0, 10, 1, pressSide(ring, 0, 0), UNBOUNDED)).toBeNull();
     expect(ring).toEqual(untouched);
   });
 
@@ -1322,7 +1335,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       { x: 30, y: 9 },
     ];
     const untouched = ring.map((point) => ({ ...point }));
-    const pushed = sculptPush(ring, 0, 0, 10, 1);
+    const pushed = sculptPush(ring, 0, 0, 10, 1, pressSide(ring, 0, 0), UNBOUNDED);
     expect(pushed).not.toBeNull();
     expect(pushed).toHaveLength(34);
     expect(ring).toEqual(untouched);
@@ -1350,7 +1363,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       { x: 30, y: 9 },
     ];
     const untouched = ring.map((point) => ({ ...point }));
-    const pushed = sculptPush(ring, 0, 0, 10, 1);
+    const pushed = sculptPush(ring, 0, 0, 10, 1, pressSide(ring, 0, 0), UNBOUNDED);
     expect(pushed).not.toBeNull();
     expect(pushed).toHaveLength(8);
     expect(ring).toEqual(untouched);
@@ -1375,7 +1388,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       { x: 20, y: 30 },
       { x: -20, y: 30 },
     ];
-    expectRing(sculptPush(ring, 0, 0, 10, 1), [
+    expectRing(sculptPush(ring, 0, 0, 10, 1, pressSide(ring, 0, 0), UNBOUNDED), [
       [10.000003, 0],
       [20, 30],
       [-20, 30],
@@ -1400,7 +1413,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       { x: 10.000003, y: 0 },
     ];
     const untouched = ring.map((point) => ({ ...point }));
-    expect(sculptPush(ring, 0, 0, 10, 1)).toBeNull();
+    expect(sculptPush(ring, 0, 0, 10, 1, pressSide(ring, 0, 0), UNBOUNDED)).toBeNull();
     expect(ring).toEqual(untouched);
   });
 
@@ -1412,7 +1425,7 @@ describe("sculptor push, F-284 slice A2b", () => {
     // result would keep one point and the push is refused and commits
     // nothing, where the reference returns that one-point ring.
     const untouched = externalRing.map((point) => ({ ...point }));
-    expect(sculptPush(externalRing, 0, 0, 10, 1000)).toBeNull();
+    expect(sculptPush(externalRing, 0, 0, 10, 1000, pressSide(externalRing, 0, 0), UNBOUNDED)).toBeNull();
     expect(externalRing).toEqual(untouched);
   });
 
@@ -1445,7 +1458,7 @@ describe("sculptor push, F-284 slice A2b", () => {
       { x: -1, y: -22 },
     ];
     expectRing(
-      sculptPush(ring, -2.0352718234062195, -4.847538471221924, 12.641392469406128, 1),
+      sculptPush(ring, -2.0352718234062195, -4.847538471221924, 12.641392469406128, 1, pressSide(ring, -2.0352718234062195, -4.847538471221924), UNBOUNDED),
       [
         [19, 28],
         [5.270117505338077, 5.469248350314466],
@@ -1459,22 +1472,62 @@ describe("sculptor push, F-284 slice A2b", () => {
     // within the radius, the drag does nothing and commits no entry.
     // The row's first ring keeps its nearest vertex (0, 5) five client
     // px from the centre, so a radius of 3 crosses nothing.
-    expect(sculptPush(externalRing, 0, 0, 3, 1)).toBeNull();
+    expect(sculptPush(externalRing, 0, 0, 3, 1, pressSide(externalRing, 0, 0), UNBOUNDED)).toBeNull();
   });
 
   it("refuses non-finite input, a non-positive radius and a short ring", () => {
     // The module's refusal style, the same non-finite and non-positive
     // refusals sculptVertex and eraseNearest apply, since the row gives
-    // client space inputs only and names no further refusal.
-    expect(sculptPush(externalRing, Number.NaN, 0, 10, 1)).toBeNull();
-    expect(sculptPush(externalRing, 0, Number.NaN, 10, 1)).toBeNull();
-    expect(sculptPush(externalRing, 0, 0, 0, 1)).toBeNull();
-    expect(sculptPush(externalRing, 0, 0, -1, 1)).toBeNull();
-    expect(sculptPush(externalRing, 0, 0, Number.POSITIVE_INFINITY, 1)).toBeNull();
-    expect(sculptPush(externalRing, 0, 0, 10, Number.NaN)).toBeNull();
-    expect(sculptPush(externalRing.slice(0, 2), 0, 0, 10, 1)).toBeNull();
+    // client space inputs only and names no further refusal. The rows
+    // whose refusal fires before the side is read, the press non-finite,
+    // the ring too short for sculptExternal to answer or a ring point
+    // non-finite, pass the literal true for the side, because the
+    // refusal fires before external is read and the value never matters,
+    // and the others pass sculptExternal's own answer for the same
+    // press.
+    expect(sculptPush(externalRing, Number.NaN, 0, 10, 1, true, UNBOUNDED)).toBeNull();
+    expect(sculptPush(externalRing, 0, Number.NaN, 10, 1, true, UNBOUNDED)).toBeNull();
+    expect(sculptPush(externalRing, 0, 0, 0, 1, pressSide(externalRing, 0, 0), UNBOUNDED)).toBeNull();
+    expect(sculptPush(externalRing, 0, 0, -1, 1, pressSide(externalRing, 0, 0), UNBOUNDED)).toBeNull();
+    expect(sculptPush(externalRing, 0, 0, Number.POSITIVE_INFINITY, 1, pressSide(externalRing, 0, 0), UNBOUNDED)).toBeNull();
+    expect(sculptPush(externalRing, 0, 0, 10, Number.NaN, pressSide(externalRing, 0, 0), UNBOUNDED)).toBeNull();
+    expect(sculptPush(externalRing.slice(0, 2), 0, 0, 10, 1, true, UNBOUNDED)).toBeNull();
     expect(
-      sculptPush([{ x: Number.NaN, y: 5 }, ...externalRing.slice(1)], 0, 0, 10, 1),
+      sculptPush(
+        [{ x: Number.NaN, y: 5 }, ...externalRing.slice(1)],
+        0,
+        0,
+        10,
+        1,
+        true,
+        UNBOUNDED,
+      ),
+    ).toBeNull();
+    // The extent refusal, the lead ruling after review pass 3, D1: a
+    // bounds object that is not finite or whose bounds cross refuses with
+    // null, the same outcome as the other refusals, the ring unchanged
+    // and no entry committed.
+    expect(
+      sculptPush(externalRing, 0, 0, 10, 1, true, {
+        minX: Number.NaN,
+        minY: 0,
+        maxX: 10,
+        maxY: 10,
+      }),
+    ).toBeNull();
+    expect(
+      sculptPush(externalRing, 0, 0, 10, 1, true, {
+        minX: 0,
+        minY: Number.POSITIVE_INFINITY,
+        maxX: 10,
+        maxY: 10,
+      }),
+    ).toBeNull();
+    expect(
+      sculptPush(externalRing, 0, 0, 10, 1, true, { minX: 10, minY: 0, maxX: 0, maxY: 10 }),
+    ).toBeNull();
+    expect(
+      sculptPush(externalRing, 0, 0, 10, 1, true, { minX: 0, minY: 10, maxX: 10, maxY: 0 }),
     ).toBeNull();
   });
 
@@ -1499,5 +1552,99 @@ describe("sculptor push, F-284 slice A2b", () => {
       sculptApplySelections(externalRing, [selection, selection.slice()], true, 0, 0, 10),
     ).toBeNull();
     expect(externalRing).toEqual(untouched);
+  });
+
+  it("keeps the captured edge push inside the image, spaced, and never shrunk", () => {
+    // F-284 review pass 3, D1, the lead ruling. The S5 browser row's edge
+    // push, replayed as the chained sculptPush calls the page's drag makes,
+    // in client px: the drawn loop stands two columns from the right edge
+    // of the 128 column synthetic, the press inside it carries the cursor
+    // circle past the edge, and the drag walks outward across column 128.
+    // Three properties, each the ruling's: no returned point outside the
+    // image extent, the Columns (0028,0011) and Rows (0028,0010) of PS3.3
+    // C.7.6.3, here in the client px the page's imageToClient maps them to,
+    // the contour points being the drawn polygon path of PS3.3
+    // C.18.6.1.2 POLYLINE the page mapped in, no two neighbouring returned
+    // points under the 1 client px spacing floor, AC2's rejected list, and
+    // no notch, the region never shrinking while the drag pushes outward,
+    // which is what the external or internal choice fixed at the press
+    // buys, because a boundary clamped on the image edge leaves the cursor
+    // centre outside the ring, where a per-move containment would take the
+    // external arc and push the contour back into the picture. The loop's
+    // corners, the press at (125, 24) and the drag's end at (140, 24) are
+    // the browser row's, and the scale is that capture's 5.2753 client px
+    // per image px, review pass 3. The press sits one column and four rows
+    // from the loop's nearest corner vertex, so the radius is the page's
+    // press rule, hypot(1, 4) image px scaled, and the circle reaches past
+    // the 128 column edge from the press. The last neighbour pair is not
+    // asserted, because the spacing pass is linear over the indices and
+    // the first point has no predecessor in it. The notch guard is a
+    // measured tolerance on this drag, not a bound derived from the
+    // rule, the lead ruling after review pass 4, S2: 1 client px2,
+    // against the seam's worst one-step dip measured 0.6054 client px2
+    // across this drag with the dist build, review pass 4, about 1.65
+    // times headroom, the seam being a crossing midpoint sample landing
+    // just inside the edge, while the per-move containment this row
+    // exists to refuse bit 623.427 client px2 off the same drag in one
+    // step, the review's captured notch.
+    const scale = 5.2753;
+    const extent = { minX: 0, minY: 0, maxX: 128 * scale, maxY: 96 * scale };
+    const at = (x: number, y: number) => ({ x: x * scale, y: y * scale });
+    const drawn = [at(118, 20), at(126, 20), at(126, 28), at(118, 28)];
+    const radius = Math.hypot(1, 4) * scale;
+    const shoelace = (ring: readonly { x: number; y: number }[]) => {
+      let twice = 0;
+      for (let index = 0; index < ring.length; index += 1) {
+        const a = ring[index] as { x: number; y: number };
+        const b = ring[(index + 1) % ring.length] as { x: number; y: number };
+        twice += a.x * b.y - b.x * a.y;
+      }
+      return Math.abs(twice) / 2;
+    };
+    let ring: readonly { x: number; y: number }[] = drawn;
+    let area = shoelace(drawn);
+    const drawnArea = area;
+    for (let step = 0; step <= 30; step += 1) {
+      const cursor = at(125 + step * 0.5, 24);
+      const pushed = sculptPush(ring, cursor.x, cursor.y, radius, 1, false, extent);
+      if (pushed === null) continue;
+      ring = pushed;
+      for (const point of ring) {
+        expect(point.x).toBeGreaterThanOrEqual(extent.minX);
+        expect(point.x).toBeLessThanOrEqual(extent.maxX);
+        expect(point.y).toBeGreaterThanOrEqual(extent.minY);
+        expect(point.y).toBeLessThanOrEqual(extent.maxY);
+      }
+      for (let index = 0; index + 1 < ring.length; index += 1) {
+        const a = ring[index] as { x: number; y: number };
+        const b = ring[index + 1] as { x: number; y: number };
+        expect(Math.hypot(b.x - a.x, b.y - a.y)).toBeGreaterThanOrEqual(1);
+      }
+      const next = shoelace(ring);
+      expect(next).toBeGreaterThanOrEqual(area - 1);
+      area = next;
+    }
+    // The push reached the clamped edge and the region grew, so the row
+    // proves the three properties against a push that actually happened:
+    // the boundary rode the cursor out to the 128 column edge and stayed
+    // there, and the drawn 8 by 8 loop's 64 image px2 grew with it.
+    expect(Math.max(...ring.map((point) => point.x))).toBe(extent.maxX);
+    expect(area).toBeGreaterThan(drawnArea);
+  });
+
+  it("takes the press's external decision once, outside or inside the ring", () => {
+    // F-284 review pass 3, D1, the lead ruling: the external or internal
+    // choice is decided at the press and kept for the whole drag, so the
+    // page asks the rule once per press and passes the answer to every
+    // push of the drag. The ring spans x -20 to 20 and y 5 to 30, so the
+    // centre (0, 10) sits inside it and the answer is internal, the
+    // centre (0, 0) below the ring's bottom edge sits outside it and the
+    // answer is external, and the refusals mirror sculptPush's own.
+    expect(sculptExternal(externalRing, 0, 10)).toBe(false);
+    expect(sculptExternal(externalRing, 0, 0)).toBe(true);
+    expect(sculptExternal(externalRing, Number.NaN, 10)).toBeNull();
+    expect(sculptExternal(externalRing, 0, Number.NaN)).toBeNull();
+    expect(sculptExternal(externalRing.slice(0, 2), 0, 10)).toBeNull();
+    expect(sculptExternal([{ x: Number.NaN, y: 5 }, ...externalRing.slice(1)], 0, 10)).toBeNull();
   });
 });

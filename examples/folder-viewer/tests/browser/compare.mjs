@@ -63,6 +63,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
+import { armPassthroughRoute } from "./window.mjs";
 import { startSyntheticDicomweb } from "./dicomweb.mjs";
 
 const CT = "1.2.840.10008.5.1.4.1.1.2";
@@ -280,6 +281,7 @@ function clipboardProbe() {
 
 async function openFolder(context, url, folder, { setup, wait = "1 series." } = {}) {
   const page = await context.newPage();
+  await armPassthroughRoute(page);
   page.setDefaultTimeout(20000);
   const surfaces = [];
   page.on("pageerror", (error) => surfaces.push(`pageerror ${String(error)}`));

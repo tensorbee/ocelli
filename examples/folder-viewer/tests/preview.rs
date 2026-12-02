@@ -1,6 +1,7 @@
 //! Synthetic Part 10 frames. The expected grey bytes are computed from
 //! PS3.3 C.11.2.1.3.2, not from a previous run of this preview.
 
+use std::cmp::Ordering;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -9,11 +10,11 @@ use std::time::Duration;
 use ocelli_core::{Index, Pt};
 use ocelli_dicom::{FrameGeometry, MetadataSet, MultiframeMetadata, parse_part10};
 use ocelli_folder_viewer::{
-    AutoSource, FRAME_LIST_CAP, FrameRequest, ImagePoint, LINK_SOURCES, MeasureShape, Preview,
-    PreviewError, SLICES, ShutterState, Viewer, ViewerConfig, age_text, dicom_date_text,
-    dicom_time_text, exposure_mas, handle_connection, headers_json, inspect_json, measure_frame,
-    patient_orientation_letters, person_name_text, plane_from_token, plane_token,
-    preview_first_frame, preview_frame, serve_on, slice,
+    AutoSource, CURSOR_BODY_CAP, CURSOR_NUMBER_CHARS, FRAME_LIST_CAP, FrameRequest, ImagePoint,
+    LINK_SOURCES, MeasureShape, Preview, PreviewError, SLICES, ShutterState, Viewer, ViewerConfig,
+    age_text, dicom_date_text, dicom_time_text, exposure_mas, handle_connection, headers_json,
+    inspect_json, measure_frame, patient_orientation_letters, person_name_text, plane_from_token,
+    plane_token, preview_first_frame, preview_frame, serve_on, slice,
 };
 use ocelli_pixel::VoiFunction;
 use ocelli_viewport::link::reference_segment;
@@ -347,6 +348,12 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
         "\"tool-bidirectional\": \"Drag the long axis. A short axis is placed across its middle at half its length. The local process reports both lengths as drawn. Save marks writes it as TID 1500.\"",
         "\"tool-arrow\": \"Drag from the tail to the head, then type an optional note and press Enter. It has no number. Save marks writes it as TID 1500.\"",
         "\"tool-probe\": \"Click a pixel. The local process reports its modality value with its unit. Save marks writes it as TID 1500.\"",
+        // F-284 slice B. The eraser, the sculptor and the undo and redo
+        // buttons name their sentences, the plan's compatibility row.
+        "\"tool-eraser\": \"Click. Every mark on this image whose drawn geometry comes within 10 screen pixels of the click is removed in one undo step, and Undo brings it back. The ETDRS grid answers near its rings, spokes or centre, and a text mark near its anchor or its label box.\"",
+        "\"tool-sculpt\": \"Press inside the cursor circle on a freehand or spline mark and drag. The contour moves to the circle's edge and the mark is measured again. Undo brings the drawn contour back.\"",
+        "\"undo-button\": \"Take the last mark change in the open folder back, the same as Ctrl+Z, or Cmd+Z on a Mac.\"",
+        "\"redo-button\": \"Apply the last undone mark change again, the same as Ctrl+Shift+Z, or Cmd+Shift+Z on a Mac.\"",
         "\"key-image\": \"Marks this image in the series list. Save marks writes the key images as a Key Object Selection.\"",
     ] {
         if !page.contains(sentence) {
@@ -390,7 +397,7 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
     for used in [
         "const pictureW = Math.max(1, imageWidth * scale * aspectX);",
         "const pictureH = Math.max(1, imageHeight * scale * aspectY);",
-        "node.dataset.aspect = String(aspect.y / aspect.x);",
+        "node.dataset.aspect = grey.sourceWidth ? \"1\" : String(aspect.y / aspect.x);",
     ] {
         if !page.contains(used) {
             return Err(format!(
@@ -440,7 +447,7 @@ fn the_page_offers_a_folder_picker() -> Result<(), String> {
         "const SCALE_SIZES = [16000, 8000, 4000, 2000, 1000, 500, 250, 100, 50, 25, 10, 5, 2];",
         "SCALE_SIZES.find((mm) => mm < viewMm * 0.6 && mm > viewMm * 0.2)",
         "if (facts.calibrationSource === \"detector\") label += \" at the detector\";",
-        "const perMm = show ? vp.scale * vp.aspectX / column : 0;",
+        "const perMm = show ? vp.cssScaleX / column : 0;",
     ] {
         if !page.contains(used) {
             return Err(format!("the scale bar lacks {used}"));
@@ -5094,6 +5101,790 @@ fn long_exchange(addr: SocketAddr, request: &[u8]) -> Result<Vec<u8>, String> {
         .read_to_end(&mut response)
         .map_err(|error| error.to_string())?;
     Ok(response)
+}
+
+// F-252 slice C, `POST /cursor`. The fixtures are the crate fixture's own,
+// hand-computed from PS3.3 C.7.6.2.1.1 and PS3.3 10.7.1.3 in
+// `crates/ocelli-viewport/tests/cursor.rs`: source S has IPP (0, 0, 4),
+// row cosine X (1, 0, 0), column cosine Y (0, 1, 0), Pixel Spacing row 0.5
+// then column 2.0, 3 rows and 4 columns, and target T1 has IPP (6, 0, 8),
+// row cosine (0, 1, 0), column cosine (0, 0, -1), the same spacings, 20
+// rows and 8 columns, whose unit normal is (0,1,0) x (0,0,-1) = (-1, 0, 0).
+// All spacings are powers of two, so every value below is exact in binary
+// `f64`.
+
+/// Source S as a plane token.
+const CURSOR_SOURCE: &str = "0e0,0e0,4e0,1e0,0e0,0e0,0e0,1e0,0e0,5e-1,2e0,3,4";
+/// Source S0, S with Rows 1 and Pixel Spacing `0\2`, the zero row spacing
+/// PS3.3 10.7.1.3 allows on a single row.
+const CURSOR_SOURCE_ZERO_ROW: &str = "0e0,0e0,4e0,1e0,0e0,0e0,0e0,1e0,0e0,0e0,2e0,1,4";
+/// Target T1 as a plane token.
+const CURSOR_TARGET: &str = "6e0,0e0,8e0,0e0,1e0,0e0,0e0,0e0,-1e0,5e-1,2e0,20,8";
+/// Target T2, T1 with IPP (6, 0, 7.75) and Rows 8.
+const CURSOR_TARGET_SHORT: &str = "6e0,0e0,7.75e0,0e0,1e0,0e0,0e0,0e0,-1e0,5e-1,2e0,8,8";
+/// Target T3, T1 with Rows 8.
+const CURSOR_TARGET_EIGHT_ROWS: &str = "6e0,0e0,8e0,0e0,1e0,0e0,0e0,0e0,-1e0,5e-1,2e0,8,8";
+/// A plane shaped like T1 at IPP (10, 0, 8), 6 mm from the AC1 point, and
+/// one at IPP (16, 0, 8), 12 mm away, for a target the cursor refuses
+/// wherever it shows.
+const CURSOR_TARGET_SIX_MM: &str = "1e1,0e0,8e0,0e0,1e0,0e0,0e0,0e0,-1e0,5e-1,2e0,20,8";
+const CURSOR_TARGET_TWELVE_MM: &str = "1.6e1,0e0,8e0,0e0,1e0,0e0,0e0,0e0,-1e0,5e-1,2e0,20,8";
+
+fn post_cursor(addr: SocketAddr, body: &[u8]) -> Result<(String, String), String> {
+    let response = exchange(addr, &http_post_to("/cursor", "", body))?;
+    let (header, body) = split_http(&response)?;
+    Ok((
+        header.to_owned(),
+        String::from_utf8_lossy(body).into_owned(),
+    ))
+}
+
+fn expect_cursor(addr: SocketAddr, name: &str, body: &str, want: &str) -> Result<(), String> {
+    let (header, reply) = post_cursor(addr, body.as_bytes())?;
+    if !header.starts_with("HTTP/1.1 200 ") || reply != want {
+        return Err(format!("{name}: {header} {reply}"));
+    }
+    Ok(())
+}
+
+/// The three numbers of the one `"point"` array in a reply, read back for
+/// the round-trip row.
+fn point_numbers(reply: &str) -> Result<[f64; 3], String> {
+    let mark = r#""point":["#;
+    let at = reply
+        .find(mark)
+        .ok_or_else(|| "the reply carries no point".to_owned())?
+        + mark.len();
+    let end = reply[at..]
+        .find(']')
+        .ok_or_else(|| "the point does not close".to_owned())?
+        + at;
+    let mut numbers = [0.0; 3];
+    for (slot, field) in reply[at..end].split(',').enumerate() {
+        *numbers
+            .get_mut(slot)
+            .ok_or_else(|| "the point carries more than three numbers".to_owned())? = field
+            .parse()
+            .map_err(|_| format!("{field} is not a number"))?;
+    }
+    Ok(numbers)
+}
+
+#[test]
+fn cursor_route_draws_the_hand_computed_projection() -> Result<(), String> {
+    // AC1. The page point (2.5, 1.5) is the index (2, 1) by the half-pixel
+    // convention, and PS3.3 C.7.6.2.1.1's Equation C.7.6.2.1-1,
+    // Pxyz = Sxyz + Xxyz * Δi * i + Yxyz * Δj * j, with PS3.3 10.7.1.3's
+    // order, Δi the column spacing 2.0 and Δj the row spacing 0.5, gives
+    // (0,0,4) + (1,0,0) * 2.0 * 2 + (0,1,0) * 0.5 * 1 = (4, 0.5, 4). On T1,
+    // p - IPP = (-2, 0.5, -4), whose distance along the normal (-1, 0, 0)
+    // is 2, and the projection reads i = 0.5 / 2.0 = 0.25 and
+    // j = 4 / 0.5 = 8. The page point is (0.75, 8.5), inside 8 by 20 with
+    // the edges included, and 2 mm is below the 5 mm display threshold, so
+    // the cursor is drawn.
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"x":0.75,"y":8.5}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_refuses_at_the_threshold() -> Result<(), String> {
+    // AC4, ReferenceCursors.js:275: the cursor is drawn only while the
+    // distance is below the 5 mm display threshold. The page point
+    // (1.125, 1.5) is the index (0.625, 1), whose world x is
+    // 0.625 * 2.0 = 1.25 by C.7.6.2.1.1, so the distance to T1's plane
+    // x = 6 is 6 - 1.25 = 4.75, drawn. Page x 1.0 is the index 0.5, world
+    // x 1.0, distance exactly 5.0, refused. Page x 0.5 is the index 0,
+    // world x 0, distance 6, refused. Every drawn projection reads
+    // (0.75, 8.5), the same i = 0.25 and j = 8 as AC1.
+    let body = |x: &str| {
+        format!(
+            "source 0 2.25.44000 {CURSOR_SOURCE} {x} 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+        )
+    };
+    for (name, addr) in link_viewers()? {
+        expect_cursor(
+            addr,
+            name,
+            &body("1.125"),
+            concat!(
+                r#"{"point":[1.25,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"x":0.75,"y":8.5}]}"#
+            ),
+        )?;
+        expect_cursor(
+            addr,
+            name,
+            &body("1.0"),
+            concat!(
+                r#"{"point":[1,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"refused":"threshold"}]}"#
+            ),
+        )?;
+        expect_cursor(
+            addr,
+            name,
+            &body("0.5"),
+            concat!(
+                r#"{"point":[0,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"refused":"threshold"}]}"#
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_answers_each_target_size() -> Result<(), String> {
+    // AC5. T2 is T1 with IPP (6, 0, 7.75) and Rows 8: the AC1 point gives
+    // p - IPP = (-2, 0.5, -3.75), distance 2 along the normal, and the
+    // projection reads i = 0.5 / 2.0 = 0.25 and j = 3.75 / 0.5 = 7.5, so
+    // the page point is (0.75, 8.0), inside Rows 8 by the edge rule, drawn.
+    // T3 is T1 with Rows 8: j = 4 / 0.5 = 8, so the page point
+    // (0.75, 8.5) is past Rows 8, and the cursor is refused as outside
+    // while the shown slice it names still stands.
+    let short = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET_SHORT}"
+    );
+    let eight = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET_EIGHT_ROWS}"
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(
+            addr,
+            name,
+            &short,
+            concat!(
+                r#"{"point":[4,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"x":0.75,"y":8}]}"#
+            ),
+        )?;
+        expect_cursor(
+            addr,
+            name,
+            &eight,
+            concat!(
+                r#"{"point":[4,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"refused":"outside"}]}"#
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_refuses_a_zero_spacing_source() -> Result<(), String> {
+    // AC5. S0 is S with Rows 1 and Pixel Spacing `0\2`, the zero row
+    // spacing PS3.3 10.7.1.3 allows on a single row. C.7.6.2.1.1's Δj = 0
+    // cannot scale j, and `index_to_world` would substitute 1.0 and read
+    // millimetres as an index, so `point_on_plane` refuses the projection
+    // and the route writes no point and answers every target degenerate.
+    // The page point (2.5, 0.75) is the index (2, 0.25).
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE_ZERO_ROW} 2.5 0.75\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+    );
+    let want = r#"{"targets":[{"cell":1,"shown":0,"refused":"degenerate"}]}"#;
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_answers_a_missing_plane() -> Result<(), String> {
+    // A source whose plane is `-` has no patient point to project, so the
+    // route writes no point and answers every target no-plane. A target
+    // whose only image has no plane is skipped by the nearest-slice scan,
+    // which then has no answer, and is refused degenerate before a slice
+    // is chosen. A body with no target line at all is one drawn point and
+    // an empty list.
+    let dash = format!("source 0 2.25.44000 - 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}");
+    let no_image_plane =
+        format!("source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 -");
+    let alone = format!("source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5");
+    for (name, addr) in link_viewers()? {
+        expect_cursor(
+            addr,
+            name,
+            &dash,
+            r#"{"targets":[{"cell":1,"shown":0,"refused":"no-plane"}]}"#,
+        )?;
+        expect_cursor(
+            addr,
+            name,
+            &no_image_plane,
+            concat!(
+                r#"{"point":[4,0.5,4],"targets":"#,
+                r#"[{"cell":1,"shown":0,"refused":"degenerate"}]}"#
+            ),
+        )?;
+        expect_cursor(addr, name, &alone, r#"{"point":[4,0.5,4],"targets":[]}"#)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_answers_an_mpr_point() -> Result<(), String> {
+    // AC6. A point line is an MPR source: the patient point the volume
+    // worker answered and the source residency's Frame of Reference UID,
+    // both forwarded unread by the page. The reply carries no point field,
+    // and the projection is the one AC1 draws from the page point:
+    // (4, 0.5, 4) on T1 is (0.75, 8.5). Signed zero is the same value:
+    // String(-0) writes "0", so a point the page re-sends reads back as
+    // 0.0 either way, and every rule here compares values, never bits.
+    // Both x spellings measure 6 - 0 = 6 mm to T1 and are refused.
+    let point = "point 2.25.44000 4 0.5 4\ntarget 1 0 2.25.44000 ";
+    let body = format!("{point}{CURSOR_TARGET}");
+    let zero =
+        |x: &str| format!("point 2.25.44000 {x} 0.5 4\ntarget 1 0 2.25.44000 {CURSOR_TARGET}");
+    let refused = r#"{"targets":[{"cell":1,"shown":0,"refused":"threshold"}]}"#;
+    for (name, addr) in link_viewers()? {
+        expect_cursor(
+            addr,
+            name,
+            &body,
+            r#"{"targets":[{"cell":1,"shown":0,"x":0.75,"y":8.5}]}"#,
+        )?;
+        expect_cursor(addr, name, &zero("-0"), refused)?;
+        expect_cursor(addr, name, &zero("0"), refused)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_refuses_another_frame() -> Result<(), String> {
+    // AC6. A target whose UID differs from the source's, or that names no
+    // UID, is a different or unidentified Frame of Reference, PS3.3
+    // C.7.4.1.1.1, and links nothing. A source that names no UID links
+    // nothing either. Every refusal echoes the request's shown, so nothing
+    // moves across frames, and the source's own projection is still
+    // written.
+    let other = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44001 {CURSOR_TARGET}"
+    );
+    let unnamed =
+        format!("source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 - {CURSOR_TARGET}");
+    let sourceless =
+        format!("source 0 - {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}");
+    let want = concat!(
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"refused":"frame-of-reference"}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &other, want)?;
+        expect_cursor(addr, name, &unnamed, want)?;
+        expect_cursor(addr, name, &sourceless, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_carries_the_moved_shown() -> Result<(), String> {
+    // The target lists two planes 6 mm and 12 mm from the AC1 point and
+    // shows the second. The nearest slice is the first, so the shown moves
+    // from 1 to 0, and 6 mm is not below the 5 mm display threshold
+    // (ReferenceCursors.js:275), so the cursor is refused. The refusal
+    // still carries the new shown, so the target scrolls even where the
+    // cursor is not drawn, as cornerstone syncs before it filters
+    // (ReferenceCursors.js:135-137 before :275).
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 1 2.25.44000 {CURSOR_TARGET_SIX_MM} 2.25.44000 {CURSOR_TARGET_TWELVE_MM}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"refused":"threshold"}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_carries_the_moved_shown_when_drawn() -> Result<(), String> {
+    // The target lists T1 and the 12 mm plane and shows the second. The
+    // nearest slice is the first: PS3.3 C.7.6.2.1.1 puts the AC1 source
+    // page (2.5, 1.5) at the world point (4, 0.5, 4), which lies 2 mm from
+    // T1's plane at x 6 and 12 mm from the plane at x 16, so the shown
+    // moves from 1 to 0. 2 mm is below the 5 mm display threshold
+    // (ReferenceCursors.js:275), so the cursor is drawn at AC1's page point
+    // (0.75, 8.5). The drawn answer still carries the new shown, so the
+    // page scrolls the target under the cursor in the primary case, where
+    // the nearest slice is drawable.
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 1 2.25.44000 {CURSOR_TARGET} 2.25.44000 {CURSOR_TARGET_TWELVE_MM}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"x":0.75,"y":8.5}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_carries_the_moved_shown_outside() -> Result<(), String> {
+    // The target lists T3, Rows 8, and the 12 mm plane and shows the
+    // second. The nearest slice is the first, 2 mm from the AC1 point
+    // against 12 mm, so the shown moves from 1 to 0. AC5's projection puts
+    // the cursor at j = 4 / 0.5 = 8 on T1's geometry, page y 8.5, past
+    // T3's 8 rows (PS3.3 C.7.6.2.1.1 and 10.7.1.3), so the answer is
+    // refused `outside`. The refusal still carries the new shown.
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 1 2.25.44000 {CURSOR_TARGET_EIGHT_ROWS} 2.25.44000 {CURSOR_TARGET_TWELVE_MM}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.5,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"refused":"outside"}]}"#
+    );
+    for (name, addr) in link_viewers()? {
+        expect_cursor(addr, name, &body, want)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_round_trips_the_point() -> Result<(), String> {
+    // AC6. Page y 2.0001 on S has no short decimal world form: the index is
+    // 2.0001 - 0.5 = 1.5001000000000002 (the subtraction is exact in f64),
+    // whose world y is 1.5001000000000002 * 0.5 = 0.7500500000000001 by
+    // C.7.6.2.1.1, the halving exact. The reply writes it with Rust's `{}`,
+    // the shortest text that parses back to the same value, which
+    // JSON.parse and String both round-trip, so the point the page reads
+    // back is the value Rust computed. The row reads the three numbers
+    // back, re-sends them on a point line written with this file's own
+    // js_string, the model of String(number), and the route answers the
+    // same projection drawn: the point lies 2 mm from T1's plane, below the
+    // 5 mm threshold (ReferenceCursors.js:275), at the page point
+    // 0.7500500000000001 / 2.0 + 0.5 = 0.875025, y (8 - 4) / 0.5 + 0.5 =
+    // 8.5 (C.7.6.2.1.1), inside 8 by 20. The drawn answer pins the
+    // re-sent value: the last written digit of the y text picks between
+    // three neighbouring f64 values, and each writes a different page x,
+    // 0.8750249999999999, 0.875025 and 0.8750250000000002, so a text that
+    // parses to a different value is red.
+    let body = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 2.0001\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+    );
+    let want = concat!(
+        r#"{"point":[4,0.7500500000000001,4],"targets":"#,
+        r#"[{"cell":1,"shown":0,"x":0.875025,"y":8.5}]}"#
+    );
+    let round = r#"{"targets":[{"cell":1,"shown":0,"x":0.875025,"y":8.5}]}"#;
+    for (name, addr) in link_viewers()? {
+        let (header, reply) = post_cursor(addr, body.as_bytes())?;
+        if !header.starts_with("HTTP/1.1 200 ") || reply != want {
+            return Err(format!("{name}: {header} {reply}"));
+        }
+        let [x, y, z] = point_numbers(&reply)?;
+        let sent = format!(
+            "point 2.25.44000 {} {} {}\ntarget 1 0 2.25.44000 {CURSOR_TARGET}",
+            js_string(x)?,
+            js_string(y)?,
+            js_string(z)?
+        );
+        expect_cursor(addr, name, &sent, round)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_route_refuses_a_malformed_body() -> Result<(), String> {
+    // AC6. The page sends only text this process wrote, so anything else
+    // is 400 `cursor` and moves nothing. Every number field is parsed as
+    // `f64` and must be finite, because Rust's parse accepts NaN and inf,
+    // and no number field may be longer than the measured String(number)
+    // bound. The two target-cap rows' bodies stay far under the body cap,
+    // so the parse is the only guard against them.
+    let good = format!(
+        "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+    );
+    let long_field = "0".repeat(26);
+    let wide_cosine = "0e0,0e0,0e0,2e0,0e0,0e0,0e0,1e0,0e0,5e-1,2e0,3,4";
+    let cases: Vec<(&str, String)> = vec![
+        ("empty", String::new()),
+        (
+            "a target first",
+            format!("target 1 0 2.25.44000 {CURSOR_TARGET}"),
+        ),
+        (
+            "a second source line",
+            format!("{good}\nsource 2 2.25.44000 {CURSOR_SOURCE} 1 1"),
+        ),
+        (
+            "a point line after a source",
+            format!("{good}\npoint 2.25.44000 1 2 3"),
+        ),
+        (
+            "a source line after a point",
+            format!("point 2.25.44000 1 2 3\nsource 0 2.25.44000 {CURSOR_SOURCE} 1 1"),
+        ),
+        (
+            "an unknown word",
+            format!("{good}\nmove 1 0 2.25.44000 {CURSOR_TARGET}"),
+        ),
+        (
+            "a target naming the source cell",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 0 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        (
+            "a repeated target cell",
+            format!("{good}\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"),
+        ),
+        (
+            "a source cell past 8",
+            format!(
+                "source 9 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        (
+            "a target cell past 8",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 9 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        (
+            "a target with one image too many",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0{}",
+                " - -".repeat(FRAME_LIST_CAP + 1)
+            ),
+        ),
+        (
+            "a source field more",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5 0\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        (
+            "a source field less",
+            format!("source 0 2.25.44000 {CURSOR_SOURCE} 2.5"),
+        ),
+        ("a point field less", "point 2.25.44000 4 0.5".to_owned()),
+        (
+            "a point field more",
+            format!("point 2.25.44000 4 0.5 4 0\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"),
+        ),
+        (
+            "a target without an image",
+            format!("source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 0"),
+        ),
+        (
+            "a shown past the list",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\ntarget 1 1 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        ("a negative cell", good.replacen("source 0", "source -1", 1)),
+        ("a double space", good.replacen("target 1", "target  1", 1)),
+        (
+            "a blank line",
+            format!(
+                "source 0 2.25.44000 {CURSOR_SOURCE} 2.5 1.5\n\ntarget 1 0 2.25.44000 {CURSOR_TARGET}"
+            ),
+        ),
+        ("two trailing newlines", format!("{good}\n\n")),
+        ("a carriage return", good.replace('\n', "\r\n")),
+        (
+            "a non-ASCII byte",
+            good.replacen("2.25.44000", "2.25.4400\u{00e9}", 1),
+        ),
+        (
+            "a UID with a letter",
+            good.replacen("2.25.44000", "2.25.4400a", 1),
+        ),
+        (
+            "a 65 character UID",
+            good.replacen("2.25.44000", &"1".repeat(65), 1),
+        ),
+        (
+            "a non-unit cosine",
+            good.replacen(CURSOR_SOURCE, wide_cosine, 1),
+        ),
+        (
+            "a 26 character number",
+            good.replacen(" 2.5 1.5", &format!(" 2.5 {long_field}"), 1),
+        ),
+        ("not a number", good.replacen(" 2.5 1.5", " x 1.5", 1)),
+        ("infinity", good.replacen(" 2.5 1.5", " inf 1.5", 1)),
+        (
+            "negative infinity",
+            good.replacen(" 2.5 1.5", " 2.5 -inf", 1),
+        ),
+        ("NaN", good.replacen(" 2.5 1.5", " 2.5 NaN", 1)),
+        ("a NaN point", "point 2.25.44000 NaN 0.5 4".to_owned()),
+        ("an inf point z", "point 2.25.44000 4 0.5 inf".to_owned()),
+        (
+            "a file",
+            String::from_utf8_lossy(&slice(2).unwrap_or_default()).into_owned(),
+        ),
+    ];
+    for (name, addr) in link_viewers()? {
+        for (case, body) in &cases {
+            let (header, _) = post_cursor(addr, body.as_bytes())?;
+            if !header.starts_with("HTTP/1.1 400 ")
+                || header_line(&header, "X-Ocelli-Error") != Some("cursor")
+            {
+                return Err(format!("{name} {case}: {header}"));
+            }
+        }
+        // The control: the well-formed body, with one trailing newline.
+        let (header, _) = post_cursor(addr, format!("{good}\n").as_bytes())?;
+        if !header.starts_with("HTTP/1.1 200 ") {
+            return Err(format!("{name}: the good body was refused: {header}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cursor_number_field_measures_javascript_string() -> Result<(), String> {
+    // The number fields the page writes are String(number) texts, so the
+    // field bound and the body cap are measured over the extremes, never
+    // guessed. The measurement runs on js_string below, a Rust model of
+    // ECMA-262 Number::toString(10), not on JavaScript itself, and node
+    // cross-checks the model on the two pinned extreme texts. The longest
+    // fixed-notation form sits at the boundary where
+    // the decimal exponent leaves fixed notation: a sign, `0.`, five zeros
+    // and seventeen significant digits, `-0.0000010000000000000002`, 25
+    // characters. The longest exponential form is the negative extreme,
+    // `-1.7976931348623157e+308`, 24. Seventeen significant digits are the
+    // most a shortest round-trip form ever needs, so no finite `f64`
+    // writes longer.
+    let extremes = [
+        f64::MAX,
+        -f64::MAX,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        f64::MIN_POSITIVE * f64::EPSILON,
+        -(f64::MIN_POSITIVE * f64::EPSILON),
+        f64::EPSILON,
+        -f64::EPSILON,
+        9007199254740991.0,
+        -9007199254740991.0,
+        1e20,
+        -1e20,
+        1e21,
+        -1e21,
+        1e-6,
+        -1e-6,
+        1e-7,
+        -1e-7,
+        0.1,
+        -0.1,
+        1.0 / 3.0,
+        -(1.0 / 3.0),
+        1.0000000000000002e-6,
+        -1.0000000000000002e-6,
+        1.0000000000000002e-7,
+        -1.0000000000000002e-7,
+        1.0000000000000002e20,
+        -1.0000000000000002e20,
+    ];
+    // The seventeen-digit shortest forms live just above each decimal
+    // binade's bottom, so the neighbours of every power of ten from 1e-6,
+    // where fixed notation ends, to 1e20, where it ends above, are
+    // measured too.
+    let bases: [f64; 27] = [
+        1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+        1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20,
+    ];
+    let mut values = Vec::from(extremes.as_slice());
+    for base in bases {
+        let mut up = base;
+        let mut down = base;
+        for _ in 0..64 {
+            up = f64::from_bits(up.to_bits() + 1);
+            down = f64::from_bits(down.to_bits() - 1);
+            values.extend_from_slice(&[up, -up, down, -down]);
+        }
+    }
+    let mut longest = 0_usize;
+    let mut longest_text = String::new();
+    for value in &values {
+        let text = js_string(*value)?;
+        // String(number) always reads back to the value it names, signed
+        // zero included, where String(-0) is "0" and -0.0 == 0.0. The
+        // comparison is exact: a shortest round-trip form that parsed to
+        // any other value would break the round-trip row.
+        let read = text
+            .parse::<f64>()
+            .map_err(|_| format!("{text} does not parse"))?;
+        if read.partial_cmp(value) != Some(Ordering::Equal) {
+            return Err(format!("{text} reads back {read}, not {value}"));
+        }
+        if text.len() > longest {
+            longest = text.len();
+            longest_text = text;
+        }
+    }
+    if longest != CURSOR_NUMBER_CHARS {
+        return Err(format!(
+            "the longest String(number) is {longest} characters: {longest_text}"
+        ));
+    }
+    if js_string(-f64::MAX)? != "-1.7976931348623157e+308" {
+        return Err("the negative extreme is not its 24 character text".to_owned());
+    }
+    if js_string(-1.0000000000000002e-6)? != "-0.0000010000000000000002" {
+        return Err("the fixed-notation extreme is not its 25 character text".to_owned());
+    }
+    Ok(())
+}
+
+/// The text JavaScript's `String(number)` writes for a finite `f64`, made
+/// from Rust's `{:e}`, which carries the same shortest round-trip digits:
+/// fixed notation for decimal exponents -6 to 20 and exponential with an
+/// explicit sign otherwise, an integer with no point when the digits end
+/// before the exponent does, and `0` for either zero.
+fn js_string(value: f64) -> Result<String, String> {
+    if value == 0.0 {
+        return Ok("0".to_owned());
+    }
+    let text = format!("{:e}", value);
+    let (mantissa, exponent) = text
+        .split_once('e')
+        .ok_or_else(|| format!("{text} carries no exponent"))?;
+    let exponent: i32 = exponent
+        .parse()
+        .map_err(|_| format!("{text} carries a bad exponent"))?;
+    // The magnitudes the repeats need, without a sign-losing cast.
+    let magnitude = usize::try_from(exponent.unsigned_abs())
+        .map_err(|_| format!("{text} carries a huge exponent"))?;
+    if !(-6..21).contains(&exponent) {
+        let mark = if exponent < 0 { "-" } else { "+" };
+        return Ok(format!("{mantissa}e{mark}{}", exponent.abs()));
+    }
+    let sign = if mantissa.starts_with('-') { "-" } else { "" };
+    let digits: String = mantissa
+        .chars()
+        .filter(|glyph| glyph.is_ascii_digit())
+        .collect();
+    if exponent < 0 {
+        // The exponent is below 0, so the magnitude is above it by one
+        // leading zero at least.
+        return Ok(format!("{sign}0.{}{digits}", "0".repeat(magnitude - 1)));
+    }
+    let split = (magnitude + 1).min(digits.len());
+    let (head, tail) = digits.split_at(split);
+    let zeros = "0".repeat((magnitude + 1).saturating_sub(digits.len()));
+    if tail.is_empty() {
+        Ok(format!("{sign}{head}{zeros}"))
+    } else {
+        Ok(format!("{sign}{head}.{tail}"))
+    }
+}
+
+#[test]
+fn cursor_body_cap_admits_the_largest_body() -> Result<(), String> {
+    // AC6, the declared-length cap. The largest body the page can send: a
+    // point line, which leaves every cell free for targets, of the longest
+    // 149 characters the grammar admits, a 64 character UID, PS3.5 Table
+    // 6.2-1, and three numbers at the measured 25 character String(number)
+    // bound, and nine targets, which is MAX_SIDE 3 squared and every cell
+    // there is, each showing the last of FRAME_LIST_CAP images, each image
+    // a space, a 64 character UID and the widest 296 character token, and
+    // a newline after every line. It is accepted whole, and one byte more
+    // is refused from the declared length before any body is sent.
+    let uid = format!("2.25.{}", "1".repeat(59));
+    let zero = widest('0', "0");
+    let one = widest('1', "0");
+    let token = [
+        zero.clone(),
+        zero.clone(),
+        zero.clone(),
+        one.clone(),
+        zero.clone(),
+        zero.clone(),
+        zero.clone(),
+        one,
+        zero,
+        widest('7', "-1"),
+        widest('5', "-1"),
+        "4294967295".to_owned(),
+        "4294967295".to_owned(),
+    ]
+    .join(",");
+    let number = "-0.0000010000000000000002".to_owned();
+    if uid.len() != 64
+        || number.len() != CURSOR_NUMBER_CHARS
+        || token
+            .split(',')
+            .any(|field| field.len() != 24 && field.len() != 10)
+    {
+        return Err("the largest fields are not their longest".to_owned());
+    }
+    let head = format!("point {uid} {number} {number} {number}\n");
+    if head.len() != 149 {
+        return Err(format!(
+            "the largest point line is {} characters",
+            head.len()
+        ));
+    }
+    let image = format!(" {uid} {token}");
+    let mut body = head;
+    for cell in 0..9 {
+        body.push_str(&format!("target {cell} 65535"));
+        for _ in 0..FRAME_LIST_CAP {
+            body.push_str(&image);
+        }
+        body.push('\n');
+    }
+    if body.len() != CURSOR_BODY_CAP {
+        return Err(format!(
+            "the largest body is {} bytes and the cap is {CURSOR_BODY_CAP}",
+            body.len()
+        ));
+    }
+    for (name, addr) in link_viewers()? {
+        let mut request = format!(
+            "POST /cursor HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len}\r\n\r\n",
+            len = body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body.as_bytes());
+        let response = long_exchange(addr, &request)?;
+        let (header, reply) = split_http(&response)?;
+        let reply = std::str::from_utf8(reply).map_err(|_| "the reply is not text".to_owned())?;
+        // Every image sits on one plane through the origin, so every
+        // distance ties and the nearest-slice scan keeps the highest index
+        // of a tie, the last image the target already shows, and each
+        // target is drawn at the fractional page point of that slice. An
+        // MPR point writes no point field.
+        if !header.starts_with("HTTP/1.1 200 ")
+            || !reply.starts_with("{\"targets\":[{\"cell\":0,\"shown\":65535,\"x\":")
+            || !reply.contains("\"cell\":8")
+            || reply.contains("\"point\"")
+        {
+            return Err(format!(
+                "{name}: the largest body was refused: {header} {reply}"
+            ));
+        }
+        let over = format!(
+            "POST /cursor HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len}\r\n\r\n",
+            len = body.len() + 1
+        );
+        let response = exchange(addr, over.as_bytes())?;
+        let (header, reply) = split_http(&response)?;
+        if !header.starts_with("HTTP/1.1 400 ")
+            || header_line(header, "X-Ocelli-Error") != Some("cursor")
+            || reply != b"the cursor request is too large"
+        {
+            return Err(format!("{name}: one byte over was not refused: {header}"));
+        }
+    }
+    Ok(())
 }
 
 /// The four numbers of the one `"line"` array in a reply, read back for a

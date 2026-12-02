@@ -29,7 +29,7 @@
  * `crates/ocelli-wasm/src/volume.rs`, the one table both vocabularies live
  * in: 8 too-few-slices, 22 residency-exceeded, 31 wrong-residency, 34
  * capacity, 37 plane-incomplete, 38 oversize-plane, 40 second-interpolant,
- * and F-253's slab rows 59 to 66.
+ * and F-253's slab rows 60 to 67.
  *
  * A thrown `WebAssembly.RuntimeError` from a mocked export is unit evidence
  * for the trap path only. The unit mocks are not real worker or browser
@@ -38,6 +38,7 @@
 
 /// <reference lib="webworker" />
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
 /** The exact leaf URLs the worker imports, and the glue URL it lazy-loads. */
@@ -141,6 +142,51 @@ function probeRefusalRecord(code = 31, name = "wrong-residency"): Uint8Array {
   view.setBigUint64(0, BigInt(RESIDENCY), true);
   view.setUint32(8, code, true);
   bytes.set([...name].map((char) => char.charCodeAt(0)), 12);
+  return bytes;
+}
+
+/** The cursor reply's fixed record, hand-built from the pinned layout of
+ * `crates/ocelli-wasm/src/volume.rs`: one 88-byte header, the point as
+ * three f64 at 0..24 and the source UID NUL-padded to 64 bytes at 24..88,
+ * then one 68-byte record per target: the residency id u64 at 0..8, the
+ * held plane's stamp mode u32 at 8..12, the stamp's still index f64 at
+ * 12..20, the two oblique angles f32 at 20..28, the status u32 at 28..32,
+ * the moved index f64 at 32..40, the signed distance f64 at 40..48, the
+ * page point as two f64 at 48..64, the threshold flag u8 at 64 and the
+ * outside flag u8 at 65, little-endian throughout. The fixture target
+ * record names an axial stamp at index 2 with status moved to index 4,
+ * distance 1 mm, page (1.5, 3.5), and echoes the fixture residency the
+ * message's target series resolves to, the echo the export's own record
+ * carries. */
+function cursorRecord(
+  targets: number,
+  overrides: {
+    point?: [number, number, number];
+    frame?: string;
+    residencyId?: number;
+    status?: number;
+  } = {},
+): Uint8Array {
+  const bytes = new Uint8Array(88 + targets * 68);
+  const view = new DataView(bytes.buffer);
+  const [px, py, pz] = overrides.point ?? [10, 20, 30];
+  view.setFloat64(0, px, true);
+  view.setFloat64(8, py, true);
+  view.setFloat64(16, pz, true);
+  bytes.set([...(overrides.frame ?? "2.25.203")].map((char) => char.charCodeAt(0)), 24);
+  for (let index = 0; index < targets; index += 1) {
+    const start = 88 + index * 68;
+    view.setBigUint64(start, BigInt(overrides.residencyId ?? RESIDENCY), true);
+    view.setUint32(start + 8, 1, true);
+    view.setFloat64(start + 12, 2, true);
+    view.setUint32(start + 28, overrides.status ?? 1, true);
+    view.setFloat64(start + 32, 4, true);
+    view.setFloat64(start + 40, 1, true);
+    view.setFloat64(start + 48, 1.5, true);
+    view.setFloat64(start + 56, 3.5, true);
+    view.setUint8(start + 64, 0);
+    view.setUint8(start + 65, 0);
+  }
   return bytes;
 }
 
@@ -253,6 +299,19 @@ function makeGlue(overrides: Record<string, unknown> = {}): GlueFixture {
       calls.push(`volume_probe:${handle}:${viewport}:${column}:${row}`);
       return probeRecord();
     },
+    volume_cursor_cell: (
+      handle: number, viewport: number, column: number, row: number,
+      targets: number[],
+    ) => {
+      calls.push(
+        `volume_cursor_cell:${handle}:${viewport}:${column}:${row}:${targets.join(",")}`,
+      );
+      return cursorRecord(1);
+    },
+    volume_cursor_point: (x: number, y: number, z: number, frame: string, targets: number[]) => {
+      calls.push(`volume_cursor_point:${x}:${y}:${z}:${frame}:${targets.join(",")}`);
+      return cursorRecord(1);
+    },
     volume_facts: (viewport: number) => {
       calls.push(`volume_facts:${viewport}`);
       return factsRecord(viewport);
@@ -349,7 +408,8 @@ const realSleep = (ms: number) =>
 
 async function boot(fixture: GlueFixture): Promise<WorkerRealm> {
   vi.resetModules();
-  selfPosts.length = 0;
+  const posts: SelfPost[] = [];
+  selfPosts = posts;
   vi.doMock(BULK_URL, async () => await vi.importActual("../../../packages/core/src/bulk.js"));
   vi.doMock(PANIC_URL, async () => await vi.importActual("../../../packages/core/src/panic.js"));
   vi.doMock(LOAD_URL, async () => await vi.importActual("../../../packages/core/src/load.js"));
@@ -361,7 +421,7 @@ async function boot(fixture: GlueFixture): Promise<WorkerRealm> {
   vi.stubGlobal("self", {
     onmessage: null,
     postMessage: (message: unknown, transfer?: Transferable[]) => {
-      selfPosts.push({ message: message as Record<string, unknown>, transfer: transfer ?? [] });
+      posts.push({ message: message as Record<string, unknown>, transfer: transfer ?? [] });
     },
     addEventListener: () => undefined,
     removeEventListener: () => undefined,
@@ -381,7 +441,10 @@ async function boot(fixture: GlueFixture): Promise<WorkerRealm> {
   return realm;
 }
 
-const selfPosts: SelfPost[] = [];
+// Each boot gets its own log, and each realm's postMessage closes over the
+// log of the boot that made it, so a reply a previous test's worker posts
+// late, under load, lands in that test's log and never in the next one's.
+let selfPosts: SelfPost[] = [];
 
 function send(realm: WorkerRealm, data: unknown): void {
   realm.onmessage?.(new MessageEvent("message", { data }));
@@ -750,7 +813,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
         return new Uint8Array(0);
       },
     });
-    fixture.setRefusal(65);
+    fixture.setRefusal(66);
     // The refusal record's own maximum rides the reply in its own field,
     // ruling D2 and D1 and S1's lead ruling after slice 3b review pass 6,
     // never read out of the cell.
@@ -762,7 +825,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     });
     const refused = await waitReply(22, "status");
     expect(refused).toMatchObject({
-      ok: false, code: 65, name: "slab-incomplete",
+      ok: false, code: 66, name: "slab-incomplete",
       residencyId: RESIDENCY, viewport: 2, generation: 1,
       maxThicknessMm: 3.2,
     });
@@ -788,7 +851,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       volume_facts: () => factsRecord(2, 0),
       volume_slab_facts: () => new Uint8Array(0),
     });
-    fixture.setRefusal(59);
+    fixture.setRefusal(60);
     const realm = await bindCell(fixture);
     send(realm, {
       kind: "slab", id: 26, generation: 1, series: SERIES, viewport: 2,
@@ -796,7 +859,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     });
     const refused = await waitReply(26, "status");
     expect(refused).toMatchObject({
-      ok: false, code: 59, name: "slab-thickness",
+      ok: false, code: 60, name: "slab-thickness",
       residencyId: RESIDENCY, viewport: 2, generation: 1,
     });
     send(realm, {
@@ -805,7 +868,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     });
     const negativeZero = await waitReply(27, "status");
     expect(negativeZero).toMatchObject({
-      ok: false, code: 59, name: "slab-thickness",
+      ok: false, code: 60, name: "slab-thickness",
     });
     // Both sends reached the export: the worker never routes a 0 or -0
     // thickness to the plane path. The template spells -0 as 0, the
@@ -857,7 +920,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       // A held slab whose own record names a different maximum, 3.2.
       volume_slab_facts: () => slabFactsRecord(2),
     });
-    fixture.setRefusal(62);
+    fixture.setRefusal(63);
     // The refusal record's own maximum, which the reply carries in its
     // own field, ruling D2 and D1 and S1's lead ruling after slice 3b
     // review pass 6, never written into the cell.
@@ -869,7 +932,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     });
     const refused = await waitReply(28, "status");
     expect(refused).toMatchObject({
-      ok: false, code: 62, name: "slab-budget",
+      ok: false, code: 63, name: "slab-budget",
       residencyId: RESIDENCY, viewport: 2, generation: 1,
       maxThicknessMm: 6.4,
     });
@@ -888,7 +951,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
       volume_slab: () => 0,
       volume_slab_facts: () => new Uint8Array(0),
     });
-    fixture.setRefusal(59);
+    fixture.setRefusal(60);
     fixture.setRefusalMax(undefined);
     const realm = await bindCell(fixture);
     send(realm, {
@@ -897,7 +960,7 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     });
     const refused = await waitReply(30, "status");
     expect(refused).toMatchObject({
-      ok: false, code: 59, name: "slab-thickness",
+      ok: false, code: 60, name: "slab-thickness",
       residencyId: RESIDENCY, viewport: 2, generation: 1,
     });
     expect("maxThicknessMm" in refused).toBe(false);
@@ -1200,6 +1263,196 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(reply.residencyId).toBe(RESIDENCY);
   });
 
+  it("refuses a cursor message's unknown keys on the message, source and targets the F-230 way", async () => {
+    // AC11. Each nested object is checked against its own exact key
+    // list, refused like every message, and a refused cursor calls no
+    // export.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    const source = { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 };
+    const targets = [{ viewport: 2, generation: 1, series: SERIES }];
+    send(realm, { kind: "cursor", id: 60, source, targets, extra: 1 });
+    const message = await waitReply(60, "status");
+    expect(message.ok).toBe(false);
+    expect(message.code).toBe("UnknownOption");
+    send(realm, { kind: "cursor", id: 61, source: { ...source, extra: 1 }, targets });
+    const refusedSource = await waitReply(61, "status");
+    expect(refusedSource.ok).toBe(false);
+    expect(refusedSource.code).toBe("UnknownOption");
+    send(realm, {
+      kind: "cursor", id: 62, source,
+      targets: [{ ...targets[0]!, extra: 1 }],
+    });
+    const refusedTarget = await waitReply(62, "status");
+    expect(refusedTarget.ok).toBe(false);
+    expect(refusedTarget.code).toBe("UnknownOption");
+    send(realm, { kind: "cursor", id: 63, source: { ...source, kind: "angle" }, targets });
+    const kind = await waitReply(63, "status");
+    expect(kind.ok).toBe(false);
+    expect(kind.code).toBe("InvalidOptions");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
+  });
+
+  it("refuses a stale generation on the cursor's source cell and on each target", async () => {
+    // AC11. The generation check runs on the source cell and on every
+    // target, each before its call.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 64,
+      source: { kind: "cell", viewport: 2, generation: 99, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const staleSource = await waitReply(64, "status");
+    expect(staleSource.ok).toBe(false);
+    expect(staleSource.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
+    send(realm, {
+      kind: "cursor", id: 65,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: "-" },
+      targets: [{ viewport: 2, generation: 99, series: SERIES }],
+    });
+    const staleTarget = await waitReply(65, "status");
+    expect(staleTarget.ok).toBe(false);
+    expect(staleTarget.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
+  });
+
+  it("cursors from a cell and forwards the point and frame with the parsed targets", async () => {
+    // AC11. The reply carries the point and frame a cell source names,
+    // for the page to forward to /cursor, and each target's fixed
+    // record parsed by exact length. A cursor drains no ring, like a
+    // refused probe: a pointer's batched moves would flood the ring.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 66,
+      source: { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const reply = await waitReply(66, "cursor");
+    expect(reply).toMatchObject({
+      ok: true, residencyId: RESIDENCY, generation: 1,
+      point: [10, 20, 30], frame: "2.25.203",
+      targets: [{
+        residencyId: RESIDENCY, mode: 1, index: 2, horizontal: 0, vertical: 0,
+        status: "moved", movedIndex: 4, distanceMm: 1,
+        pageX: 1.5, pageY: 3.5, threshold: false, outside: false,
+      }],
+    });
+    expect(fixture.calls).toContain(`volume_cursor_cell:${RESIDENCY}:2:1:3:2`);
+    expect(fixture.calls).not.toContain("volume_drain_events");
+  });
+
+  it("cursors from a patient point and carries no point or frame of its own", async () => {
+    // AC11. The page already holds a point source's point and frame, so
+    // the reply carries the targets alone.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 67,
+      source: { kind: "point", x: 0.5, y: 1.5, z: 4, frame: "2.25.777" },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const reply = await waitReply(67, "cursor");
+    expect(reply.ok).toBe(true);
+    expect(reply.point).toBeUndefined();
+    expect(reply.frame).toBeUndefined();
+    expect(reply.targets).toHaveLength(1);
+    expect(fixture.calls).toContain("volume_cursor_point:0.5:1.5:4:2.25.777:2");
+  });
+
+  it("answers a refused cursor call in its own reply, naming the refusal", async () => {
+    // AC11. The 32-byte refusal record is the probe refusal's own
+    // shape, told apart by length.
+    const fixture = makeGlue({
+      volume_cursor_cell: () => probeRefusalRecord(),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 68,
+      source: { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const reply = await waitReply(68, "cursor");
+    expect(reply.ok).toBe(false);
+    expect(reply.refusal).toMatchObject({ code: 31, name: "wrong-residency" });
+    expect(reply.targets).toEqual([]);
+  });
+
+  it("parses the cursor record by exact length", async () => {
+    // AC11. A record that is neither the fixed refusal nor the fixed
+    // header plus one fixed record per target is refused, so a record
+    // that grows silently cannot parse. The 89-byte record is one byte
+    // short of one target's 156 and the 157-byte record one byte over it,
+    // so a floor that only refuses shorter records fails the second.
+    const fixture = makeGlue({
+      volume_cursor_point: () => new Uint8Array(89),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 69,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: "-" },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const refused = await waitReply(69, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.code).toBe("ExportUnavailable");
+    const grown = makeGlue({
+      // One byte longer than the fixed 156, cut from the fixture's own
+      // two-target record so the header and the whole first target are
+      // valid and only the length rule can refuse it.
+      volume_cursor_point: () => cursorRecord(2).slice(0, 157),
+    });
+    const grownRealm = await bindCell(grown);
+    send(grownRealm, {
+      kind: "cursor", id: 70,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: "-" },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const over = await waitReply(70, "status");
+    expect(over.ok).toBe(false);
+    expect(over.code).toBe("ExportUnavailable");
+  });
+
+  it("refuses a cursor record whose residency echo does not name the target's residency", async () => {
+    // S3, the lead ruling after slice D review pass 1. Each target's
+    // series resolves to a residency before the export runs, and the
+    // export's record echoes the residency the cell actually holds. A
+    // cell that adopted another series would otherwise answer for that
+    // series with the page's echo check the only guard, so the worker
+    // refuses the mismatch by name.
+    const fixture = makeGlue({
+      volume_cursor_cell: () => cursorRecord(1, { residencyId: 999 }),
+    });
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 71,
+      source: { kind: "cell", viewport: 2, generation: 1, series: SERIES, column: 1, row: 3 },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const refused = await waitReply(71, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.code).toBe("ExportUnavailable");
+  });
+
+  it("refuses a point source whose frame is longer than the 64 characters a UI carries", async () => {
+    // N2, the lead ruling after slice D review pass 1. PS3.5 Table 6.2-1
+    // bounds UI at 64 characters, so a longer frame text is not a UID and
+    // the message is refused before any export runs.
+    const fixture = makeGlue();
+    const realm = await bindCell(fixture);
+    send(realm, {
+      kind: "cursor", id: 72,
+      source: { kind: "point", x: 1, y: 2, z: 3, frame: `2.25.777.${"1".repeat(56)}` },
+      targets: [{ viewport: 2, generation: 1, series: SERIES }],
+    });
+    const refused = await waitReply(72, "status");
+    expect(refused.ok).toBe(false);
+    expect(refused.code).toBe("InvalidValue");
+    expect(fixture.calls.filter((call) => call.startsWith("volume_cursor"))).toHaveLength(0);
+  });
+
   it("resizes the cell's canvas through the per-tier resize export", async () => {
     const fixture = makeGlue();
     const realm = await bindCell(fixture);
@@ -1268,17 +1521,36 @@ describe("the volume worker's message contract, F-203 slice D", () => {
     expect(names.get(56)).toBe("no-alpha-mode");
     expect(names.get(57)).toBe("surface-format");
     expect(names.get(58)).toBe("surface-create");
-    // F-253's slab refusals, each with its own code from 59, AC23's
+    // N2, review pass 1: the cursor point source's UID over 64 bytes,
+    // beside the Rust table's own pin and the 20-byte refusal name field.
+    expect(names.get(59)).toBe("cursor-uid-too-long");
+    // F-253's slab refusals, each with its own code from 60, after F-252's cursor code 59, AC23's
     // vocabulary row: the thickness and normal leave the level lump's 28
     // for their own codes, and every admission refusal answers for itself.
-    expect(names.get(59)).toBe("slab-thickness");
-    expect(names.get(60)).toBe("slab-normal");
-    expect(names.get(61)).toBe("slab-extent");
-    expect(names.get(62)).toBe("slab-budget");
-    expect(names.get(63)).toBe("slab-blend");
-    expect(names.get(64)).toBe("slab-capacity");
-    expect(names.get(65)).toBe("slab-incomplete");
-    expect(names.get(66)).toBe("slab-probe");
+    expect(names.get(60)).toBe("slab-thickness");
+    expect(names.get(61)).toBe("slab-normal");
+    expect(names.get(62)).toBe("slab-extent");
+    expect(names.get(63)).toBe("slab-budget");
+    expect(names.get(64)).toBe("slab-blend");
+    expect(names.get(65)).toBe("slab-capacity");
+    expect(names.get(66)).toBe("slab-incomplete");
+    expect(names.get(67)).toBe("slab-probe");
+  });
+
+  it("answers every code in REFUSAL_NAMES exactly once", async () => {
+    // A Map literal swallows a duplicated code key, so the live map cannot
+    // fail this check. The row reads the table's own entries out of the
+    // worker source instead, the parse-based scan, so two features
+    // claiming one code go red here rather than answering a mixed
+    // vocabulary to whichever reader arrives second.
+    const source = readFileSync(new URL("./volume-worker.js", import.meta.url), "utf8");
+    const table = source.slice(
+      source.indexOf("const REFUSAL_NAMES = new Map(["),
+      source.indexOf("]);", source.indexOf("const REFUSAL_NAMES = new Map([")),
+    );
+    const codes = [...table.matchAll(/\[(\d+), "/g)].map((match) => match[1]);
+    expect(codes.length).toBeGreaterThan(0);
+    expect(new Set(codes).size).toBe(codes.length);
   });
 
   it("answers a wasm trap with the numeric code and poisons the worker", async () => {

@@ -172,6 +172,9 @@ async function startSyntheticDicomweb({ origin, origins, study, series, instance
   });
 
   async function close() {
+    // A fetch whose body the closing browser never drained leaves an open
+    // keep-alive socket, which server.close alone waits on forever.
+    server.closeAllConnections?.();
     for (const socket of sockets) socket.destroy();
     await new Promise((resolve, reject) => {
       server.close((error) => {

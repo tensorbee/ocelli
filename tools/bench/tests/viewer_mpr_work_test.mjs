@@ -680,14 +680,21 @@ test("installMprHooks records an accepted reply, a stale discard and a refusal a
   // comparison that decides consumed goes red here and not only in a live
   // run, where the same inversion records every accepted reply as stale,
   // ends every sample invalid and records no figure.
+  // D3, review pass 2: the stub takes the page's real arguments, the five
+  // `volumePlaneReply(vp, generation, mode, index, reply)` the plane post's
+  // callback hands it, page.html's volumePlaneReply and its caller, so a
+  // hook that forwards three lands the facts reply in mode's position and
+  // this row goes red.
+  const seen = [];
   const page = {
     volumeSend() { return "sent"; },
     volumeReply() { return "replied"; },
     // The page's own handler consumes a reply by writing the cell's facts,
     // so a reply that writes them is accepted and one that leaves them is
     // discarded as stale, the two outcomes the page's plane handler has.
-    volumePlaneReply(vp, generation, reply) {
-      if (reply.accept) vp.mprFacts = { generation: reply.id };
+    volumePlaneReply(vp, generation, mode, index, reply) {
+      seen.push([generation, mode, index, reply && reply.id]);
+      if (reply && reply.accept) vp.mprFacts = { generation: reply.id, mode, index };
     },
   };
   const vp = { mprFacts: { generation: 0 } };
@@ -697,8 +704,12 @@ test("installMprHooks records an accepted reply, a stale discard and a refusal a
     const events = page.__mprEvents;
     page.volumeSend({ kind: "plane", id: 7 });
     page.volumeReply({ kind: "status", id: 9, ok: false });
-    page.volumePlaneReply(vp, 1, { id: 7, ok: true, accept: true });
-    page.volumePlaneReply(vp, 1, { id: 8, ok: true, accept: false });
+    page.volumePlaneReply(vp, 1, "axial", 10, { id: 7, ok: true, accept: true });
+    page.volumePlaneReply(vp, 1, "axial", 11, { id: 8, ok: true, accept: false });
+    assert.deepEqual(seen, [
+      [1, "axial", 10, 7],
+      [1, "axial", 11, 8],
+    ], "the hook forwards every argument the page's handler takes");
     assert.deepEqual(events.map((event) => [event.dir, event.kind, event.id]), [
       ["out", "plane", 7],
       ["in", "status", 9],
@@ -708,6 +719,8 @@ test("installMprHooks records an accepted reply, a stale discard and a refusal a
     assert.equal(events[1].ok, false, "a refusal status is recorded with its id");
     assert.equal(events[2].consumed, true, "an accepted reply changed the cell's facts");
     assert.equal(events[3].consumed, false, "a reply the page discarded as stale did not");
+    assert.deepEqual(vp.mprFacts, { generation: 7, mode: "axial", index: 10 },
+      "the accepted reply's mode and index reach the page's handler");
   } finally {
     delete globalThis.window;
   }

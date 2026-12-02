@@ -444,7 +444,7 @@ In scope, the local route, over F-203's volume worker:
     where every blend is the centre sample, and the reply names count 1.
   - Wire codes, the review's S4. `SlabThickness` and `SlabNormal` leave the
     shared code 28 (`volume.rs:333-339`) for their own, and the slab
-    refusals take new codes from 59, after `SurfaceCreate` 58
+    refusals take new codes from 60, after F-252's `cursor-uid-too-long` 59
     (`volume.rs:374`): `slab-thickness`, `slab-normal`, `slab-extent`,
     `slab-budget`, `slab-blend`, `slab-capacity`, `slab-incomplete` and
     `slab-probe`. Tier C reuses `tier-c-unavailable` 41, whose doc comment
@@ -1077,7 +1077,7 @@ Redesign review passes 1 to 3 against the delivered volume worker route. Pass 3 
 ## Lead rulings after slice 3a review pass 2, 2026-11-30
 
 - **S2.** A held slab's real cost counts the `SlabImage` the worker's `CellSlab` retains as well as the graph's stamp. The byte rule's `held` and the clone term both charge the retained image, per sample, measured and pinned by a test, and the `SLAB_HOST_BYTES` comment states the count of full slabs the budget then holds, derived by its pin. The image is kept, because slice 3b's recovery re-shows from it. A row with held slabs at the real cost refuses the request the old accounting admitted.
-- **S1, amendment to slice 4.** Slice 4 owns three named rows under `gate gpu`, on a GPU cell with the slice 3a D5 fixture: a slab, then a plane, then `volume_facts` bytes 56 to 64 read as 4.0. The same slab sent again refuses with code 62. A sagittal plane reports 3.2 at index 2 and 0.0 at index 0. They pin the `is_cpu` gate in `plane_draw`, the plane path's `slab_stamp` preservation and the clone term `plane_draw` passes. Slice 4 also keeps the worker's held-stamp mirror in step with the graph's `held_slab`, or reads the term from the graph.
+- **S1, amendment to slice 4.** Slice 4 owns three named rows under `gate gpu`, on a GPU cell with the slice 3a D5 fixture: a slab, then a plane, then `volume_facts` bytes 56 to 64 read as 4.0. The same slab sent again refuses with code 63. A sagittal plane reports 3.2 at index 2 and 0.0 at index 0. They pin the `is_cpu` gate in `plane_draw`, the plane path's `slab_stamp` preservation and the clone term `plane_draw` passes. Slice 4 also keeps the worker's held-stamp mirror in step with the graph's `held_slab`, or reads the term from the graph.
 - **N1.** The `Bs` pin compares the stamp type's real size with the constant, and graph.rs's compile-time assert names the constant. **N2.** The vitest row asserts both sends reached the export.
 
 ## Lead rulings after slice 3a review pass 3, 2026-11-30

@@ -14,7 +14,8 @@
 //!
 //! Page marks are in image-pixel coordinates, where cell `c` covers
 //! `[c, c + 1)` and has its centre at `c + 0.5`. Index space puts that
-//! centre at `c`. The shift is `ImagePoint::to_index`, which owns it for
+//! centre at `c`. The shift is `ImagePoint::to_index`, which takes it from
+//! `ocelli_viewport::link`'s shared page-pixel functions, the one copy for
 //! the whole folder viewer. PS3.3 C.7.6.2: Pixel Spacing is the adjacent row spacing, then the
 //! adjacent column spacing, in mm. PS3.3 C.7.6.2.1.1 scales the column index
 //! `i` by the column spacing and the row index `j` by the row spacing, so a

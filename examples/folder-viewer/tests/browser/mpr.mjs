@@ -1514,6 +1514,74 @@ async function observeFocusAndMarks(url, chromium, folder) {
 }
 
 /**
+ * The F-246 integration pass 1 S1 row. The interpolation selector is a
+ * stack-route control, so it hides on an MPR cell, whose plane the volume
+ * worker draws, and shows again on Stack with the cell's committed mode.
+ * The row commits Linear on a stack cell with the selector visible, enters
+ * Axial, reads the selector hidden with the committed mode unchanged and
+ * no /preview request sent since the commit, returns to Stack, and reads
+ * the selector shown again with the committed mode.
+ */
+async function observeInterpHide(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    let previews = 0;
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/preview") previews += 1;
+    });
+    await pickSeries(page, 0, 1);
+    // The committed Linear. The commit is waited for by its own observables,
+    // the mode committed, no trial standing, the select at the committed
+    // value and the selector visible.
+    await page.locator('.cell[data-cell="0"] .interp-select').selectOption("1");
+    await page.waitForFunction(() => viewports[0].interpolation === 1
+      && !viewports[0].interpTrial && viewports[0].dom.interpSelect.value === "1"
+      && !viewports[0].dom.interp.hidden, null, { timeout: 30000 });
+    await page.waitForTimeout(800);
+    const before = await page.evaluate(() => ({
+      hidden: viewports[0].dom.interp.hidden,
+      select: viewports[0].dom.interpSelect.value,
+      mode: viewports[0].interpolation,
+    }));
+    assert.equal(before.hidden, false, "the selector is visible on the stack cell before the entry");
+    // The mark the request count is read against: everything from here to
+    // the Stack return, the entry included, must send no preview request.
+    const mark = previews;
+    await mode(page, 0, "axial");
+    await waitFacts(page, 0, 45000);
+    await page.waitForTimeout(800);
+    const entered = await page.evaluate(() => ({
+      hidden: viewports[0].dom.interp.hidden,
+      select: viewports[0].dom.interpSelect.value,
+      mode: viewports[0].interpolation,
+      trial: viewports[0].interpTrial ? viewports[0].interpTrial.mode : null,
+    }));
+    assert.equal(entered.hidden, true, "the interpolation selector hides on the MPR cell");
+    assert.equal(entered.select, "1", "the select keeps the committed Linear on the MPR cell");
+    assert.equal(entered.mode, 1, "the committed mode is unchanged on the MPR cell");
+    assert.equal(entered.trial, null, "no trial stands on the MPR cell");
+    await mode(page, 0, "stack");
+    await page.waitForFunction(() => viewports[0].mprMode === null, null, { timeout: 30000 });
+    await page.waitForTimeout(1000);
+    const back = await page.evaluate(() => ({
+      hidden: viewports[0].dom.interp.hidden,
+      select: viewports[0].dom.interpSelect.value,
+      mode: viewports[0].interpolation,
+    }));
+    assert.equal(back.hidden, false, "the selector shows again on Stack");
+    assert.equal(back.select, "1", "the selector shows the committed mode again on Stack");
+    assert.equal(back.mode, 1, "the committed mode survived the return to Stack");
+    assert.equal(previews, mark,
+      "no /preview request was sent between the committed Linear and the Stack return");
+    console.log("F-246: the selector committed Linear visible, hid on the Axial entry with the committed mode unchanged and no preview request, and returned visible on Stack with the committed mode");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
  * The D8 trap row over the armed viewer, the F-202 AC25 and AC26 arming:
  * OCELLI_TEST_ARMING=1 serves the volume panic-probe build and the page's
  * one-shot query flag ocelli-test-trap-volume arms the volume spawn's
@@ -1600,6 +1668,8 @@ async function main() {
     console.log("the angle row: all asserted");
     await observeFocusAndMarks(server.url, chromium, folder);
     console.log("the focus and marks row: all asserted");
+    await observeInterpHide(server.url, chromium, folder);
+    console.log("the F-246 interpolation hide row: all asserted");
     ensureVolumeTrapProbe();
     const armed = await startViewer(binary, { OCELLI_TEST_ARMING: "1" });
     console.log(`armed viewer ${armed.url} pid ${armed.pid}`);

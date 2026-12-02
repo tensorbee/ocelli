@@ -32,6 +32,11 @@
  *               invert, function }
  *   resize    { kind, id, generation, viewport, width, height, dpr }
  *   probe     { kind, id, generation, series, viewport, column, row }
+ *   cursor    { kind, id, source, targets }
+ *             source  { kind: "cell", viewport, generation, series,
+ *                       column, row }
+ *                     | { kind: "point", x, y, z, frame }
+ *             targets [ { viewport, generation, series }, ... ]
  *   release   { kind, id, generation, series, viewport }
  *   status    { kind, id }                          the frame's drain
  *                                                   request, the ring's
@@ -72,12 +77,13 @@
  *
  * The per-series messages `plane`, `window` and `probe` carry `series`,
  * and the worker names the volume they ask for through
- * `volume_residency`. Every reply about that volume and every ring event
- * carries its residency id, so a reply for a replaced or evicted residency
- * is discarded before use. A refused probe lands no ring event and names
- * the refusal in its own reply, the lead ruling after slice C2b review
- * pass 1, because a pointer's batched moves would flood the 256-event
- * ring.
+ * `volume_residency`. The cursor message carries `series` nested in its
+ * source and in each target, resolved the same way. Every reply about a
+ * volume and every ring event carries its residency id, so a reply for a
+ * replaced or evicted residency is discarded before use. A refused probe
+ * or cursor lands no ring event and names the refusal in its own reply,
+ * the lead ruling after slice C2b review pass 1, because a pointer's
+ * batched moves would flood the 256-event ring.
  *
  * `plane` carries the mode, 0 acquired, 1 axial, 2 sagittal, 3 coronal, 4
  * oblique, the still index along the resolved axis, and the two oblique
@@ -134,6 +140,20 @@
  *   probe      { kind, id, ok, viewport, generation, residencyId, value?,
  *               patientX?, patientY?, patientZ?, refusal? }
  *                                       the probe's own reply
+ *   cursor     { kind, id, ok, residencyId?, generation?, point?, frame?,
+ *               targets, refusal? }
+ *                                       the cursor's own reply: a cell
+ *                                       source carries the residency id,
+ *                                       generation, point and frame the
+ *                                       page forwards to /cursor, a
+ *                                       refused call carries the refusal
+ *                                       and empty targets, and each
+ *                                       target carries its residency id,
+ *                                       the held plane's stamp, the
+ *                                       status, the moved index in the
+ *                                       page's terms, the signed
+ *                                       distance, the page point and the
+ *                                       threshold and outside flags
  *   events     { kind, events }           the drained ring's forwarded
  *                                       copy, each event carrying its
  *                                       residency id
@@ -202,9 +222,19 @@ const REQUEST_KEYS = {
   ],
   resize: ["kind", "id", "generation", "viewport", "width", "height", "dpr"],
   probe: ["kind", "id", "generation", "series", "viewport", "column", "row"],
+  cursor: ["kind", "id", "source", "targets"],
   release: ["kind", "id", "generation", "series", "viewport"],
   status: ["kind", "id"],
 };
+
+/** The cursor message's nested own-key allowlists, one per source kind
+ * and one for every target. Each nested object is refused the F-230 way
+ * on its own exact list, like the message itself. */
+const CURSOR_SOURCE_KEYS = {
+  cell: ["kind", "viewport", "generation", "series", "column", "row"],
+  point: ["kind", "x", "y", "z", "frame"],
+};
+const CURSOR_TARGET_KEYS = ["viewport", "generation", "series"];
 
 /** The worker's own capacity guard, AC23, the same eight the module's
  * per-cell table holds. The ninth cell refuses before any bind. */
@@ -301,17 +331,21 @@ const REFUSAL_NAMES = new Map([
   [56, "no-alpha-mode"],
   [57, "surface-format"],
   [58, "surface-create"],
-  // F-253's slab refusals, each with its own code from 59. The thickness
+  // N2, review pass 1: the cursor point source's Frame of Reference UID
+  // over the 64 bytes PS3.5 Table 6.2-1 allows a UI, refused by name
+  // rather than truncated into a different UID.
+  [59, "cursor-uid-too-long"],
+  // F-253's slab refusals, each with its own code from 60. The thickness
   // and normal leave the level lump's 28 for their own codes, and every
   // admission refusal answers for itself, AC23.
-  [59, "slab-thickness"],
-  [60, "slab-normal"],
-  [61, "slab-extent"],
-  [62, "slab-budget"],
-  [63, "slab-blend"],
-  [64, "slab-capacity"],
-  [65, "slab-incomplete"],
-  [66, "slab-probe"],
+  [60, "slab-thickness"],
+  [61, "slab-normal"],
+  [62, "slab-extent"],
+  [63, "slab-budget"],
+  [64, "slab-blend"],
+  [65, "slab-capacity"],
+  [66, "slab-incomplete"],
+  [67, "slab-probe"],
 ]);
 
 /** A trap marker thrown by the export guard once the instance is poisoned. */
@@ -711,6 +745,80 @@ function parseProbeRecord(record) {
   throw invalid("ExportUnavailable", "the probe record is neither fixed record");
 }
 
+/** The cursor reply's fixed layout: one 88-byte header, the point as
+ * three f64 at 0..24 and the source UID NUL-padded to 64 bytes at 24..88,
+ * then one 68-byte record per target: the residency id u64 at 0..8, the
+ * held plane's stamp mode u32 at 8..12, the stamp's still index f64 at
+ * 12..20, the two oblique angles f32 at 20..28, the status u32 at 28..32,
+ * the moved index f64 at 32..40, the signed distance f64 at 40..48, the
+ * page point as two f64 at 48..64, the threshold flag u8 at 64 and the
+ * outside flag u8 at 65, little-endian throughout. */
+const CURSOR_HEADER_BYTES = 88;
+const CURSOR_TARGET_BYTES = 68;
+
+/** The cursor record's status words, the one table `CursorStatus::code`
+ * forms in `crates/ocelli-wasm/src/volume.rs`. */
+const CURSOR_STATUS_NAMES = new Map([
+  [0, "kept"],
+  [1, "moved"],
+  [2, "edge"],
+  [3, "oblique-fixed-centre"],
+  [4, "frame-of-reference"],
+  [5, "degenerate"],
+]);
+
+/** Read one target's fixed 68-byte record at `offset`. */
+function parseCursorTarget(record, offset) {
+  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+  return {
+    residencyId: Number(view.getBigUint64(offset, true)),
+    mode: view.getUint32(offset + 8, true),
+    index: view.getFloat64(offset + 12, true),
+    horizontal: view.getFloat32(offset + 20, true),
+    vertical: view.getFloat32(offset + 24, true),
+    status: CURSOR_STATUS_NAMES.get(view.getUint32(offset + 28, true)) ?? "unknown-status",
+    movedIndex: view.getFloat64(offset + 32, true),
+    distanceMm: view.getFloat64(offset + 40, true),
+    pageX: view.getFloat64(offset + 48, true),
+    pageY: view.getFloat64(offset + 56, true),
+    threshold: view.getUint8(offset + 64) === 1,
+    outside: view.getUint8(offset + 65) === 1,
+  };
+}
+
+/** Read the cursor's fixed record: one header plus one fixed record per
+ * target, parsed by exact length, or the 32-byte refusal record, the
+ * probe refusal's own shape, told apart by length and read by the probe
+ * record's own reader. */
+function parseCursorRecord(record, targetCount) {
+  if (record.byteLength === 32) {
+    return parseProbeRecord(record);
+  }
+  if (record.byteLength !== CURSOR_HEADER_BYTES + targetCount * CURSOR_TARGET_BYTES) {
+    throw invalid("ExportUnavailable", "the cursor record is neither fixed length");
+  }
+  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+  let frame = "";
+  for (let offset = 24; offset < CURSOR_HEADER_BYTES; offset += 1) {
+    const char = view.getUint8(offset);
+    if (char === 0) break;
+    frame += String.fromCharCode(char);
+  }
+  const targets = [];
+  for (let index = 0; index < targetCount; index += 1) {
+    targets.push(parseCursorTarget(record, CURSOR_HEADER_BYTES + index * CURSOR_TARGET_BYTES));
+  }
+  return {
+    point: [
+      view.getFloat64(0, true),
+      view.getFloat64(8, true),
+      view.getFloat64(16, true),
+    ],
+    frame,
+    targets,
+  };
+}
+
 function u32Field(value, name) {
   if (!Number.isSafeInteger(value) || value < 0 || value > U32_MAX) {
     throw invalid("InvalidValue", `the volume worker's ${name} is not a u32`);
@@ -738,7 +846,7 @@ function validateRequest(data) {
   if (keys === undefined) {
     throw invalid(
       "InvalidOptions",
-      "volume worker message kind is not one of stage, bytes, construct, plane, slab, window, resize, probe, release, status",
+      "volume worker message kind is not one of stage, bytes, construct, plane, slab, window, resize, probe, cursor, release, status",
     );
   }
   // The window message's file window index is refused by its own name
@@ -860,8 +968,77 @@ function validateRequest(data) {
     request.viewport = u32Field(data.viewport, "viewport");
     request.column = u32Field(data.column, "column");
     request.row = u32Field(data.row, "row");
+  } else if (data.kind === "cursor") {
+    request.source = validateCursorSource(data.source);
+    request.targets = validateCursorTargets(data.targets);
   }
   return request;
+}
+
+/**
+ * Validate one cursor source against its own kind's exact key list,
+ * refused the F-230 way like every message, and normalize its fields.
+ */
+function validateCursorSource(source) {
+  if (source === null || typeof source !== "object" || Array.isArray(source)) {
+    throw invalid("InvalidOptions", "the cursor message's source is not an options object");
+  }
+  const keys = CURSOR_SOURCE_KEYS[source.kind];
+  if (keys === undefined) {
+    throw invalid("InvalidOptions", "the cursor source kind is not one of cell, point");
+  }
+  optionsModule.refuseUnknownOptions("VolumeWorkerCursorSource", source, keys);
+  if (source.kind === "cell") {
+    return {
+      kind: source.kind,
+      viewport: u32Field(source.viewport, "cursor viewport"),
+      generation: u32Field(source.generation, "cursor generation"),
+      series: u32Field(source.series, "cursor series"),
+      column: u32Field(source.column, "cursor column"),
+      row: u32Field(source.row, "cursor row"),
+    };
+  }
+  if (typeof source.frame !== "string") {
+    throw invalid("InvalidValue", "the cursor source's frame is not a string");
+  }
+  // PS3.5 Table 6.2-1 bounds UI at 64 characters, the bound the record's
+  // 64-byte frame field carries. A longer text is not a UID the worker can
+  // echo, so it is refused here before any export runs, the same rule the
+  // export answers cursor-uid-too-long on its own side.
+  if (source.frame.length > 64) {
+    throw invalid(
+      "InvalidValue",
+      "the cursor source's frame is longer than the 64 characters PS3.5 Table 6.2-1 allows a UI",
+    );
+  }
+  return {
+    kind: source.kind,
+    x: finiteField(source.x, "cursor x"),
+    y: finiteField(source.y, "cursor y"),
+    z: finiteField(source.z, "cursor z"),
+    frame: source.frame,
+  };
+}
+
+/**
+ * Validate every cursor target against its own exact key list, refused
+ * the F-230 way like every message, and normalize its fields.
+ */
+function validateCursorTargets(targets) {
+  if (!Array.isArray(targets)) {
+    throw invalid("InvalidOptions", "the cursor message's targets are not an array");
+  }
+  return targets.map((target) => {
+    if (target === null || typeof target !== "object" || Array.isArray(target)) {
+      throw invalid("InvalidOptions", "a cursor target is not an options object");
+    }
+    optionsModule.refuseUnknownOptions("VolumeWorkerCursorTarget", target, CURSOR_TARGET_KEYS);
+    return {
+      viewport: u32Field(target.viewport, "cursor viewport"),
+      generation: u32Field(target.generation, "cursor generation"),
+      series: u32Field(target.series, "cursor series"),
+    };
+  });
 }
 
 /** Bind one cell's dedicated canvas, or replace one bound cell's generation. */
@@ -1167,6 +1344,69 @@ function runProbe(request) {
   });
 }
 
+/** Cursor one pointer position from an MPR cell or a stack source: one
+ * fixed answer per target viewport, the export's own record parsed by
+ * exact length. A cursor lands no ring event, like a refused probe,
+ * because a pointer's batched moves would flood the ring. */
+function runCursor(request) {
+  const targets = request.targets.map((target) => {
+    requireCell(target.viewport);
+    checkedGeneration(target.viewport, target.generation);
+    return { viewport: target.viewport, residency: requireResidency(target.series) };
+  });
+  const source = request.source;
+  let record;
+  let residency;
+  if (source.kind === "cell") {
+    requireCell(source.viewport);
+    checkedGeneration(source.viewport, source.generation);
+    residency = requireResidency(source.series);
+    record = requireExport("volume_cursor_cell")(
+      residency, source.viewport, source.column, source.row,
+      targets.map((target) => target.viewport),
+    );
+  } else {
+    record = requireExport("volume_cursor_point")(
+      source.x, source.y, source.z, source.frame,
+      targets.map((target) => target.viewport),
+    );
+  }
+  const parsed = parseCursorRecord(record, targets.length);
+  if (parsed.refusal !== undefined) {
+    post({
+      kind: "cursor", id: request.id, ok: false,
+      ...(residency === undefined ? {} : { residencyId: residency }),
+      refusal: parsed.refusal, targets: [],
+    });
+    return;
+  }
+  // Each target's record echoes the residency the cell actually holds,
+  // and the message named a series whose residency the worker resolved
+  // before the export ran. A cell that adopted another series would
+  // otherwise answer for that series with the page's echo check the only
+  // guard, so a mismatch refuses the reply by name.
+  parsed.targets.forEach((target, index) => {
+    if (target.residencyId !== targets[index].residency) {
+      throw invalid(
+        "ExportUnavailable",
+        "the cursor record's residency echo does not name the target's residency",
+      );
+    }
+  });
+  post({
+    kind: "cursor", id: request.id, ok: true,
+    ...(source.kind === "cell"
+      ? {
+        residencyId: residency,
+        generation: cellGeneration(source.viewport),
+        point: parsed.point,
+        frame: parsed.frame,
+      }
+      : {}),
+    targets: parsed.targets,
+  });
+}
+
 /** Release one viewport's hold on one series' residency. */
 function runRelease(request) {
   requireCell(request.viewport);
@@ -1250,6 +1490,8 @@ async function dispatch(data) {
       await runResize(request);
     } else if (request.kind === "probe") {
       runProbe(request);
+    } else if (request.kind === "cursor") {
+      runCursor(request);
     } else if (request.kind === "status") {
       runStatus();
     } else {

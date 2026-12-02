@@ -576,6 +576,18 @@ const config = tseslint.config(
     } },
   },
   {
+    // F-252's cursor work test drains the hook's promise resolution on the
+    // node macrotask queue and reads the same performance clock the page's
+    // hooks record with, so those two node globals are named here and
+    // `no-undef` still catches a typo. Its Buffer is imported from
+    // node:buffer like every other bench test's.
+    files: ["tools/bench/tests/viewer_cursor_work_test.mjs"],
+    languageOptions: { globals: {
+      performance: "readonly",
+      setImmediate: "readonly",
+    } },
+  },
+  {
     // F-223 is a Node controller with callbacks serialized into the two real
     // browser pages. These names describe those execution contexts only.
     // No rule or wasm-memory allowance is changed.
@@ -643,6 +655,30 @@ const config = tseslint.config(
     },
   },
   {
+    // F-252's cursor workload driver. The file runs under node and takes
+    // the node globals from the bench block above, and its Buffer is
+    // imported from node:buffer like every other bench file's. The
+    // callbacks it hands to Playwright run in Chromium against the folder
+    // viewer, so the browser globals they use, other than the bench block's
+    // timers, are named here: the window and the clock the hooks record
+    // with, the page's series list and viewport records, the page's own
+    // mapping functions the exchange positions go through, and the 2d
+    // raster context class the stack route's tier read checks against.
+    files: ["tools/bench/src/viewer_cursor_work.mjs"],
+    languageOptions: {
+      globals: {
+        window: "readonly",
+        performance: "readonly",
+        seriesList: "readonly",
+        viewports: "readonly",
+        imageToClient: "readonly",
+        volumePlaneBox: "readonly",
+        volumePlaneClient: "readonly",
+        CanvasRenderingContext2D: "readonly",
+      },
+    },
+  },
+  {
     // F-208's browser checks of the folder viewer, the displayed aspect and
     // the pointer readout. They run under node and hand Playwright callbacks
     // that read the page's DOM and call the page's own top-level functions
@@ -682,6 +718,12 @@ const config = tseslint.config(
         // fetches the synthetic study's slices under node.
         notes: "readonly",
         keyImages: "readonly",
+        // F-284's hold row reads the page's active cell across its two
+        // cell wheel case, and its pass 6 rows read the page's held
+        // sculpt drag and release its capture through the wrap.
+        activeCell: "readonly",
+        sculpt: "readonly",
+        wrap: "readonly",
         // F-245 dicomweb.mjs hashes the canvas with crypto.subtle and reads the
         // page documents and cache generation to prove remote steps keep them.
         // The staged-release steps read the page's provider through
@@ -715,7 +757,15 @@ const config = tseslint.config(
         clearTimeout: "readonly",
         seriesOf: "readonly",
         cacheKey: "readonly",
+        // F-246's pass 9 row reads the page's byte budget beside the
+        // zoom-in change it counts, and the cache itself is named above.
+        CACHE_BYTE_BUDGET: "readonly",
         PLAIN_VIEW: "readonly",
+        // F-246's interpolation.mjs builds the corner line the draw reports
+        // from the page's autoWords, and its refusal rows read the page's
+        // mask flag around the toggle press.
+        autoWords: "readonly",
+        showPresentationMask: "readonly",
         // F-205's preferences.mjs spies on the page's storage accessor,
         // reads the whole origin's stores and counts the page's greys.
         Storage: "readonly",
@@ -732,12 +782,43 @@ const config = tseslint.config(
         // F-283's view-tools.mjs drives the layout entry point and the lens
         // factor helper directly and reads the page's draft state. It names
         // getComputedStyle in its own global comment, as its neighbours do.
+        // F-246's interpolation.mjs drives the page's own zoomAt for the
+        // size-cap refusal row, whose zooms are synchronous page state
+        // changes, and names getComputedStyle in its own global comment.
+        // The pass 2 rows drive the choice entry point and the zoom link's
+        // copy the same way, and view-tools's race row starts the Nearest
+        // trial inside the task it reads.
         layoutViewport: "readonly",
+        zoomAt: "readonly",
+        copyZoom: "readonly",
+        chooseInterpolation: "readonly",
         lensFactor: "readonly",
         draft: "readonly",
         // F-226's forget.mjs bounds its node-side census fetches with
         // AbortSignal.timeout, so a process that stops answering fails.
         AbortSignal: "readonly",
+        // F-284's marks-history.mjs reads the page's annotation store and
+        // the remote ownership the new controls refuse under, and review
+        // pass 2's rows read the page's label writer. The page's
+        // displayedImage is reached through globalThis there, because
+        // other browser suites declare their own of the same name.
+        annState: "readonly",
+        remoteOwns: "readonly",
+        noteText: "readonly",
+        // F-252's cursor.mjs reads the page's plane box and its inverse
+        // mapping, the pointer read-back through volumePoint, the plane
+        // repaint the S6 row drives, and the link state the AC17
+        // independence row asserts is unset. The D1 row reads the page's
+        // exchange state, whose busy the dead flight's reply must leave,
+        // and the frame slot beside it, so a settle waits for a scheduled
+        // send as well.
+        volumePlaneBox: "readonly",
+        volumePlaneClient: "readonly",
+        volumePoint: "readonly",
+        paintOverlays: "readonly",
+        links: "readonly",
+        cursorState: "readonly",
+        cursorFrame: "readonly",
       },
     },
   },

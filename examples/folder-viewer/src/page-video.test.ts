@@ -18,6 +18,13 @@ function page(names: string[], globals: Record<string, unknown> = {}) {
     showPresentationMask: true, histogramRepaintBand: vi.fn(), scheduleHistogram: vi.fn(),
     // F-280's paintedKey, recorded by adoptGrey beside paintedImage.
     cacheKey: () => "synthetic-key",
+    // F-246. The selector state the painters resync, a collaborator these
+    // transitions do not assert on, and the display request the preview
+    // request path derives, which returns null for a view without the
+    // viewport's own interpolation state. The cap refusal beside it never
+    // fires in these scheduling rows.
+    updateInterpControl: vi.fn(), displayRequestFor: vi.fn(() => null),
+    displayTargetRefusal: vi.fn(() => ""),
     ...globals });
   for (const name of new Set(["remoteOwns", "remoteLocalAction", "remoteSyncViewportChrome", "honourOwedDraw", "mprCell", ...names])) {
     const text = functions.get(name);
@@ -430,17 +437,176 @@ describe("page lifecycle and subordinate consumers", () => {
     const f = fixture(), neighbours = [{ ...f.image, frame: 0 }, f.image, { ...f.image, frame: 2 }, { ...f.image, frame: 3 }];
     const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
     const request = vi.fn(async () => ({}));
-    const p = page([...common, "schedulePrefetch"], { seriesOf: () => ({ images: neighbours }), seriesWindowWanted: () => false, currentImage: () => f.image,
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { seriesOf: () => ({ images: neighbours }), seriesWindowWanted: () => false, currentImage: () => f.image,
       prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true, cacheKey: (image: { frame: number }) => String(image.frame), cache: new Map(), inflight: new Map(),
+      CACHE_BYTE_BUDGET: 64 * 1024 * 1024,
       requestGrey: request, rememberGrey: vi.fn() });
     p.call("schedulePrefetch", vp); await Promise.resolve();
     expect(request).toHaveBeenCalledTimes(3);
     for (const args of request.mock.calls as unknown as [unknown, { owner: unknown; purpose: string }][]) expect(args[1]).toMatchObject({ owner: vp, purpose: "prefetch" });
   });
+  // S1, review pass 9. The three scheduling behaviours the browser rows
+  // cannot observe, pinned over the scheduling function itself, each red
+  // when that one behaviour is removed.
+  it("a second prefetch schedule aborts the first schedule's signal", () => {
+    const f = fixture(), images = [{ ...f.image, frame: 0 }, f.image, { ...f.image, frame: 2 }, { ...f.image, frame: 3 }];
+    const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
+    const request = vi.fn(async () => new Promise(() => {}));
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { seriesOf: () => ({ images }), seriesWindowWanted: () => false,
+      currentImage: () => f.image, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true,
+      cacheKey: (image: { frame: number }) => String(image.frame), cache: new Map(), inflight: new Map(),
+      CACHE_BYTE_BUDGET: 64 * 1024 * 1024, requestGrey: request, rememberGrey: vi.fn() });
+    p.call("schedulePrefetch", vp);
+    expect(request).toHaveBeenCalledTimes(3);
+    const first = (vp.prefetchAbort as AbortController).signal;
+    p.call("schedulePrefetch", vp);
+    expect(first.aborted).toBe(true);
+    expect((vp.prefetchAbort as AbortController).signal).not.toBe(first);
+  });
+  it("a budget that holds two greys but not four sends one neighbour", () => {
+    // Review pass 10, D1. Each display grey is 40 bytes, so the budget of
+    // 80 holds the drawn grey and one neighbour, and not the drawn grey
+    // and three. The schedule total starts at the drawn grey and every
+    // neighbour admitted adds its own size, so the second and third
+    // neighbours pass the old per-neighbour check and fail this one. The
+    // offsets are ordered forward first, so the single neighbour is the
+    // frame the reader scrolls to next.
+    const f = fixture(), grey = { columns: 8, rows: 5 };
+    const plain = { file: f.file, frame: 1, info: { colour: false, ...grey }, seriesKey: "s" };
+    const images = [{ ...plain, frame: 0 }, plain, { ...plain, frame: 2 }, { ...plain, frame: 3 }];
+    const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
+    const sent: number[] = [];
+    const request = vi.fn(async (image: { frame: number }) => {
+      sent.push(image.frame);
+      return new Promise(() => {});
+    });
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { seriesOf: () => ({ images }), seriesWindowWanted: () => false,
+      currentImage: () => plain, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true,
+      cacheKey: (image: { frame: number }) => String(image.frame), cache: new Map(), inflight: new Map(),
+      CACHE_BYTE_BUDGET: 80, requestGrey: request, rememberGrey: vi.fn() });
+    p.call("schedulePrefetch", vp);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(sent).toEqual([2]);
+  });
+  it("a prefetch job stays out of inflight", () => {
+    // Review pass 10, S1. The images are the non-video plain shape, so the
+    // exclusion is the one the old inflight.set guarded, and the request
+    // never settles, so no finally could delete a key the row would see.
+    const f = fixture(), plain = { file: f.file, frame: 1, info: { colour: false }, seriesKey: "s" };
+    const images = [{ ...plain, frame: 0 }, plain, { ...plain, frame: 2 }, { ...plain, frame: 3 }];
+    const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
+    const inflight = new Map();
+    const request = vi.fn(async () => new Promise(() => {}));
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { seriesOf: () => ({ images }), seriesWindowWanted: () => false,
+      currentImage: () => plain, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true,
+      cacheKey: (image: { frame: number }) => String(image.frame), cache: new Map(), inflight,
+      CACHE_BYTE_BUDGET: 64 * 1024 * 1024, requestGrey: request, rememberGrey: vi.fn() });
+    p.call("schedulePrefetch", vp);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(inflight.size).toBe(0);
+  });
+  it("a reply that resolves after a replacement schedule is not remembered", async () => {
+    const f = fixture(), plain = { file: f.file, frame: 1, info: { colour: false }, seriesKey: "s" };
+    const images = [{ ...plain, frame: 0 }, plain, { ...plain, frame: 2 }, { ...plain, frame: 3 }];
+    const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
+    const pending: Array<{ signal: AbortSignal, resolve: (value: unknown) => void }> = [];
+    const request = vi.fn(async (_image: unknown, options: { signal: AbortSignal }) =>
+      new Promise((resolve) => { pending.push({ signal: options.signal, resolve }); }));
+    const remember = vi.fn();
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { seriesOf: () => ({ images }), seriesWindowWanted: () => false,
+      currentImage: () => plain, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true,
+      cacheKey: (image: { frame: number }) => String(image.frame), cache: new Map(), inflight: new Map(),
+      CACHE_BYTE_BUDGET: 64 * 1024 * 1024, requestGrey: request, rememberGrey: remember });
+    p.call("schedulePrefetch", vp);
+    p.call("schedulePrefetch", vp);
+    expect(request).toHaveBeenCalledTimes(6);
+    for (const entry of pending) if (entry.signal.aborted) entry.resolve({});
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(remember).not.toHaveBeenCalled();
+  });
+  it("schedules the neighbour prefetch from a current visible reply alone", async () => {
+    // F-246, the lead ruling after review pass 12, S1 and D1. The ordering
+    // is pinned deterministically, in two halves that compose the real
+    // chain. postPreview's half: the caller's `sent` runs only once a
+    // non-410 reply is held, never at the send, so the prefetch is never
+    // scheduled in the same task as the visible fetch. The pump's half: the
+    // `sent` the pump hands down reads the viewport at the reply, so a
+    // reply for a viewport that moved while the draw rendered schedules
+    // nothing, and the current reply's `sent` schedules the neighbours
+    // exactly once. Each case is red under a schedule made at the send
+    // point or from a stale reply.
+    const f = fixture();
+    const plain = { file: f.file, frame: 1, info: { colour: false }, seriesKey: "s" };
+    {
+      const sent = vi.fn(), pending = held<Response>();
+      const p = page([...common, "postPreview"], { filePosts: new Map([[f.file, "a.b"]]), ensureFile: async () => "a.b", sendPreview: vi.fn(() => pending.promise) });
+      const work = p.call<Promise<Response>>("postPreview", plain, {}, undefined, { sent });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(sent).not.toHaveBeenCalled();
+      pending.resolve(new Response(null, { status: 200 }));
+      await work;
+      expect(sent).toHaveBeenCalledTimes(1);
+    }
+    {
+      const sent = vi.fn(), send = vi.fn(async () => new Response(null, { status: 410 }));
+      const p = page([...common, "postPreview"], { filePosts: new Map([[f.file, "a.b"]]), ensureFile: vi.fn(async () => "a.b"), sendPreview: send });
+      const response = await p.call<Promise<Response>>("postPreview", plain, {}, undefined, { sent });
+      expect(response.status).toBe(410);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(sent).not.toHaveBeenCalled();
+    }
+    {
+      const sent = vi.fn();
+      const p = page([...common, "postPreview"], { filePosts: new Map([[f.file, "a.b"]]), ensureFile: async () => "a.b",
+        sendPreview: async () => { throw new Error("the connection dropped"); } });
+      await expect(p.call<Promise<unknown>>("postPreview", plain, {}, undefined, { sent })).rejects.toThrow("the connection dropped");
+      expect(sent).not.toHaveBeenCalled();
+    }
+    {
+      const schedule = vi.fn();
+      let calls = 0;
+      const vp = { ...f.owner, paintedImage: null, mainBusy: false, mainAbort: new AbortController(), tileMode: false };
+      const p = page([...common, "pumpMain"], { currentImage: () => plain, drawable: () => true, cellShown: () => true,
+        cacheKey: () => "k", seriesWindowWanted: () => false, paintHeld: () => false, schedulePrefetch: schedule, applyGrey: vi.fn(() => true),
+        fetchGrey: async (_image: unknown, _view: unknown, options: { sent: () => void }) => {
+          calls += 1;
+          if (calls === 1) vp.viewIndex = 2;
+          options.sent();
+          return { width: 1, height: 1, channels: 1 };
+        } });
+      await p.call<Promise<boolean>>("pumpMain", vp);
+      expect(calls).toBe(2);
+      expect(schedule).toHaveBeenCalledTimes(1);
+    }
+  });
 });
 
 
 describe("review closure controls", () => {
+  // F-246, review pass 1 smell S4. The selector's local video refusal is a
+  // named sentence of the interpolation surface, observed through the real
+  // chooseInterpolation entry: it refuses before any trial, clears a trial
+  // a prior state left, never reaches the pump and keeps the committed
+  // mode, so the sentence is the whole named surface AC11's local video
+  // clause asks for.
+  it("refuses the interpolation choice on a video frame with its named sentence", () => {
+    const f = fixture();
+    const vp: Record<string, unknown> = {
+      cell: 0, interpTrial: { mode: 1 }, interpolation: 0,
+    };
+    const pumpMain = vi.fn();
+    const updateInterpControl = vi.fn();
+    const p = page([...common, "chooseInterpolation", "refuseInterpolation"], {
+      remoteOwns: () => false, currentImage: () => f.image, pumpMain, updateInterpControl,
+      status: { textContent: "" }, activeCell: 0,
+    });
+    p.call("chooseInterpolation", vp, 1);
+    expect(vp.interpTrial).toBeNull();
+    expect(vp.interpolation).toBe(0);
+    expect((p.context.status as { textContent: string }).textContent).toBe("Not available on a video frame.");
+    expect(pumpMain).not.toHaveBeenCalled();
+    expect(updateInterpControl).toHaveBeenCalledOnce();
+  });
   it("keeps stream facts visible independently of conformance findings", () => {
     const dom = new JSDOM(html); const document = dom.window.document;
     const facts = document.getElementById("video-source-facts")!;
@@ -495,7 +661,7 @@ describe("review closure controls", () => {
   it("deleting a mark aborts its already-reading video measurement body", async () => {
     const f = fixture(), abort = new AbortController(), note = { id: 8 }, requests = new WeakMap(), pool = new Set([abort]); requests.set(note, { abort, pool });
     const p = page([...common, "readVideoBytes", "deleteSelected", "displayedImage", "cancelVideoMeasurement"], { activeViewport: () => ({ paintedImage: f.image }), selected: 8, noteKey: () => "k", notes: new Map([["k", [note]]]),
-      videoMeasurements: requests, markStudyChanged: vi.fn(), renderInkAll: vi.fn(), paintMarks: vi.fn() });
+      videoMeasurements: requests, markStudyChanged: vi.fn(), renderInkAll: vi.fn(), paintMarks: vi.fn(), commitMarks: vi.fn() });
     const cancel = vi.fn(); const stream = new ReadableStream({ cancel });
     const work = p.call<Promise<unknown>>("readVideoBytes", new Response(stream), 4096, abort.signal);
     p.call("deleteSelected"); expect(abort.signal.aborted).toBe(true); expect(pool.size).toBe(0); expect(requests.has(note)).toBe(false);
@@ -694,8 +860,9 @@ describe("final native-ID publication handoff", () => {
   it("does not put a stale native prefetch reply into the raster cache", async () => {
     const f = fixture(), posts = new Map([[f.file, "a.b"]]), remember = vi.fn();
     const vp = { ...f.owner, scrollDir: 1, prefetchAbort: new AbortController() };
-    const p = page([...common, "schedulePrefetch"], { currentImage: () => f.image, seriesOf: () => ({ images: [{ ...f.image, frame: 0 }, f.image, { ...f.image, frame: 2 }] }),
+    const p = page([...common, "schedulePrefetch", "greyBytes"], { currentImage: () => f.image, seriesOf: () => ({ images: [{ ...f.image, frame: 0 }, f.image, { ...f.image, frame: 2 }] }),
       seriesWindowWanted: () => false, prefetchCovered: () => false, cacheGeneration: 1, drawable: () => true, cacheKey: () => "k", cache: new Map(), inflight: new Map(),
+      CACHE_BYTE_BUDGET: 64 * 1024 * 1024,
       filePosts: posts, rememberGrey: remember,
       requestGrey: async (_image: unknown, options: { transport: { file: string } }) => { options.transport.file = "a.b"; queueMicrotask(() => posts.set(f.file, "c.d")); return {}; } });
     p.call("schedulePrefetch", vp); await new Promise(resolve => setTimeout(resolve, 0)); expect(remember).not.toHaveBeenCalled();

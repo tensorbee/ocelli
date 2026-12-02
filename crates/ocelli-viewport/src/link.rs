@@ -1,12 +1,15 @@
-//! Linked viewports: one frame-of-reference rule, the nearest coplanar
-//! image and the reference line where one image plane cuts another.
+//! Linked viewports: one frame-of-reference rule, the stack cursor a
+//! patient point drives, the nearest coplanar image and the reference line
+//! where one image plane cuts another.
 //!
 //! PS3.3 C.7.6.2.1.1 is implemented once, in [`ImagePlane::index_to_world`],
 //! and its normal is [`ImagePlane::slice_normal`]. That section spans the
 //! image plane with the row cosine `X` and the column cosine `Y`, which it
 //! requires orthogonal and of unit length, so `X cross Y` is a unit normal
-//! of the plane. It does not name the normal, and no rule here reads its
-//! sign. PS3.3 10.7.1.3: Pixel Spacing is the row spacing, then the column
+//! of the plane. It does not name the normal. [`locate_on_plane`] reports
+//! a distance signed along that normal, and no decision here reads the
+//! sign: the threshold and the nearest-slice scan both take its absolute
+//! value. PS3.3 10.7.1.3: Pixel Spacing is the row spacing, then the column
 //! spacing. `ImagePlane` keeps that order.
 //!
 //! The behaviour is cornerstone3D 5.8.2's, transcribed in
@@ -23,6 +26,20 @@ use ocelli_pixel::ImagePlane;
 /// The UID type the rule takes, re-exported so a caller of this module does
 /// not need its own dependency on `ocelli-volume`.
 pub use ocelli_volume::FrameOfReferenceUid;
+/// The held plane the cursor rules run on, whose
+/// [`HeldPlane::offset_from_plane`] is the one signed offset the follow and
+/// the draw distance both read.
+pub use ocelli_volume::HeldPlane;
+
+/// Slice A's cursor rules, re-exported so a caller of this module does not
+/// need its own dependency on `ocelli-volume`: the display threshold
+/// constant and its rule, the dead-zone constant, the page-pixel convention
+/// and the plane-location type. The cursor is drawn only while the
+/// threshold rule holds, and no second copy of any rule exists here.
+pub use ocelli_volume::{
+    DEAD_ZONE_MM, DISPLAY_THRESHOLD_MM, PAGE_PIXEL_CENTRE, PlaneLocation, index_from_page,
+    page_from_index, page_inside, within_display_threshold,
+};
 
 /// cornerstone3D 5.8.2 `areViewportsCoplanar`: `abs(dot) > 0.9`.
 pub const COPLANAR_DOT: f64 = 0.9;
@@ -156,6 +173,95 @@ pub fn reference_segment(
     }
 }
 
+/// The signed distance from `point` to `plane`, in millimetres, as
+/// `slice_normal . (point - IPP)`. One home for the plane distance, shared
+/// by [`locate_on_plane`] and [`nearest_slice_to_point`].
+fn signed_plane_distance(plane: &ImagePlane, point: DVec3) -> f64 {
+    plane.slice_normal().dot(point - plane.position_vector())
+}
+
+/// The patient point of an index point on `plane`, PS3.3 C.7.6.2.1.1.
+///
+/// # Errors
+///
+/// [`LinkError::Degenerate`] when either spacing is zero, PS3.3 10.7.1.3's
+/// singleton-axis case, because `index_to_world` substitutes 1.0 there and
+/// the point would be wrong, or when the index or the answer is not finite.
+pub fn point_on_plane(plane: &ImagePlane, index: Pt<Index>) -> Result<Pt<World>, LinkError> {
+    let spacing = plane.spacing();
+    if spacing.row_mm() <= 0.0 || spacing.column_mm() <= 0.0 {
+        return Err(LinkError::Degenerate);
+    }
+    let point = plane.index_to_world().apply(index);
+    if finite(point) {
+        Ok(point)
+    } else {
+        Err(LinkError::Degenerate)
+    }
+}
+
+/// The orthogonal projection of `point` onto `plane` in its index space,
+/// first pixel centre 0, and its signed distance along `slice_normal`.
+///
+/// # Errors
+///
+/// [`LinkError::Degenerate`] when `point` or the projection is not finite,
+/// or, before projecting, when either spacing is zero, PS3.3 10.7.1.3's
+/// singleton-axis case, because `index_to_world` substitutes 1.0 there and
+/// the inverse would read a millimetre value as an index.
+pub fn locate_on_plane(point: Pt<World>, plane: &ImagePlane) -> Result<PlaneLocation, LinkError> {
+    if !finite(point) {
+        return Err(LinkError::Degenerate);
+    }
+    let spacing = plane.spacing();
+    if spacing.row_mm() <= 0.0 || spacing.column_mm() <= 0.0 {
+        return Err(LinkError::Degenerate);
+    }
+    let index = plane.index_to_world().inverse().apply(point);
+    if !finite(index) {
+        return Err(LinkError::Degenerate);
+    }
+    let distance_mm = signed_plane_distance(plane, DVec3::new(point.x, point.y, point.z));
+    Ok(PlaneLocation {
+        column: index.x,
+        row: index.y,
+        distance_mm,
+    })
+}
+
+/// The index into `stack` whose plane is nearest `point`, each slice
+/// measured against its own `slice_normal`, ties to the highest index. A
+/// `None` entry has no geometry and is skipped.
+///
+/// This is the scan, not the oracle's walk from the shown index: the walk
+/// breaks on the first increase and so assumes the stack is in spatial
+/// order, which a page list need not be. The tie rule is the walk's own,
+/// replacement on an equal or smaller distance, which over an ascending
+/// scan keeps the highest index of a tie.
+///
+/// # Errors
+///
+/// [`LinkError::Degenerate`] when no entry has a finite distance, an empty
+/// list included.
+pub fn nearest_slice_to_point(
+    point: Pt<World>,
+    stack: &[Option<ImagePlane>],
+) -> Result<usize, LinkError> {
+    let point = DVec3::new(point.x, point.y, point.z);
+    let mut best: Option<(usize, f64)> = None;
+    for (index, plane) in stack.iter().enumerate() {
+        let Some(plane) = plane else { continue };
+        let distance = signed_plane_distance(plane, point).abs();
+        // A non-finite distance never compares as smaller or equal, so a
+        // slice without geometry answers nothing.
+        let least = best.map_or(f64::INFINITY, |(_, least)| least);
+        if distance.is_finite() && distance <= least {
+            best = Some((index, distance));
+        }
+    }
+    best.map(|(index, _)| index).ok_or(LinkError::Degenerate)
+}
+
 /// cornerstone3D 5.8.2 `linePlaneIntersection` for the plane
 /// `normal . p = offset`. An edge parallel to the plane divides by zero and
 /// is refused rather than drawn.
@@ -170,6 +276,6 @@ fn cut(from: DVec3, to: DVec3, normal: DVec3, offset: f64) -> Result<DVec3, Link
     }
 }
 
-fn finite(point: Pt<Index>) -> bool {
+fn finite<S>(point: Pt<S>) -> bool {
     point.x.is_finite() && point.y.is_finite() && point.z.is_finite()
 }

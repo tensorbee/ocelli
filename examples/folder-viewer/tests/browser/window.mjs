@@ -408,6 +408,7 @@ export async function observeTiles(url, chromium, folder, delay = 0) {
   let inspectHold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     if (delay > 0) inspectHold = await holdRequests(page, { path: "/inspect", all: true }, delay);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
@@ -472,6 +473,7 @@ export async function observeMultiframe(url, chromium, folder, want = MULTIFRAME
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     let drawn = false;
     let posts = 0;
     page.on("request", (request) => {
@@ -594,6 +596,7 @@ export async function observeWindows(url, chromium, folder) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -649,7 +652,10 @@ export function heldRequestMatches(request, tuple) {
       (!tuple.plain || ["x-ocelli-window-center", "x-ocelli-window-width", "x-ocelli-window-function", "x-ocelli-window-preset"].every(key => headers[key] === undefined))));
 }
 
-function deadline(label, milliseconds = 8000) {
+// The single wait budget for held-request terminal and admission deadlines.
+const HOLD_BUDGET_MS = 8000;
+
+function deadline(label, milliseconds = HOLD_BUDGET_MS) {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   const timer = setTimeout(() => reject(new Error(`${label} timed out`)), milliseconds);
@@ -659,9 +665,35 @@ function deadline(label, milliseconds = 8000) {
     cancel: () => { clearTimeout(timer); reject(new Error(`${label} disposed`)); } };
 }
 
+/**
+ * Arm one pass-through route for every URL on a fresh page, before its first
+ * goto. Interception enabled mid-session can miss the first request.
+ */
+export async function armPassthroughRoute(page) {
+  await page.route("**/*", route => route.fallback());
+}
+
 /** Own actual Request identities and their terminal events before any newer intent. */
 export async function holdRequests(page, tuple, delayMs = null) {
-  const admission = deadline("exact held request admission");
+  // Every request the route handler sees on tuple.path, recorded before the
+  // match test, so an admission timeout can name what arrived instead.
+  // Recording stops once the hold is admitted: only the timeout reads it.
+  const saw = [];
+  let sawSealed = false;
+  let admissionResolve, admissionReject;
+  const admissionPromise = new Promise((yes, no) => { admissionResolve = yes; admissionReject = no; });
+  // Prevent an early unhandled rejection. Owners still await this same promise.
+  void admissionPromise.catch(() => {});
+  let admissionTimer = null;
+  const admit = value => {
+    sawSealed = true;
+    if (admissionTimer !== null) clearTimeout(admissionTimer);
+    admissionResolve(value);
+  };
+  const cancelAdmission = () => {
+    if (admissionTimer !== null) clearTimeout(admissionTimer);
+    admissionReject(new Error("exact held request admission disposed"));
+  };
   const entries = [];
   let released = false;
   const gate = {};
@@ -684,6 +716,14 @@ export async function holdRequests(page, tuple, delayMs = null) {
   page.on("requestfailed", failed);
   const handler = async route => {
     const request = route.request();
+    if (!sawSealed && new URL(request.url()).pathname === tuple.path) {
+      const headers = request.headers();
+      const record = { method: request.method() };
+      for (const key of Object.keys(headers)) {
+        if (key.startsWith("x-ocelli-")) record[key] = headers[key];
+      }
+      saw.push(record);
+    }
     if (!heldRequestMatches(request, tuple) || released) { await route.continue(); return; }
     const terminal = deadline("exact held request terminal");
     const entry = { request, headers: { ...request.headers() }, terminal, diagnostic: null, action: null };
@@ -700,15 +740,20 @@ export async function holdRequests(page, tuple, delayMs = null) {
     })();
     // Retain the original action for receipts/disposal, including rejection.
     void entry.action.catch(() => {});
-    admission.resolve(entry);
+    admit(entry);
     await entry.action;
   };
   const pattern = `**${tuple.path}`;
   try { await page.route(pattern, handler); }
-  catch (error) { page.off("requestfinished", finished); page.off("requestfailed", failed); admission.cancel(); throw error; }
+  catch (error) { page.off("requestfinished", finished); page.off("requestfailed", failed); cancelAdmission(); throw error; }
+  // Registration time is not charged to the request: the admission deadline
+  // starts here, after the route is in place, with HOLD_BUDGET_MS, deadline's default.
+  if (entries.length === 0) {
+    admissionTimer = setTimeout(() => admissionReject(new Error(`exact held request admission timed out for ${JSON.stringify(tuple)}, saw ${JSON.stringify(saw)}`)), HOLD_BUDGET_MS);
+  }
   const release = () => { released = true; gate.release(); };
   return {
-    admitted: admission.promise,
+    admitted: admissionPromise,
     entries,
     release,
     async receipts() {
@@ -722,7 +767,7 @@ export async function holdRequests(page, tuple, delayMs = null) {
       return receipts;
     },
     async dispose() {
-      release(); admission.cancel();
+      release(); cancelAdmission();
       try { await heldCleanup(entries.map(entry => async () => { try { await entry.action; } finally { entry.terminal.cancel(); } })); }
       finally { try { await page.unroute(pattern, handler); } finally { page.off("requestfinished", finished); page.off("requestfailed", failed); } }
     },
@@ -782,6 +827,7 @@ export async function observeOutOfOrderPresets(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -818,6 +864,7 @@ export async function observeHeldPresetThenReset(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -842,6 +889,7 @@ export async function observeHeldPresetDuringDrag(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -905,6 +953,7 @@ export async function observeHeldLoad(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -956,6 +1005,7 @@ export async function observeProfileKeys(url, chromium) {
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     const read = () => page.evaluate(() => ({
       profile: document.getElementById("mouse-profile").value,
@@ -1023,6 +1073,7 @@ export async function observeHeldRegionThenPreset(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1070,6 +1121,7 @@ export async function observeLinkedRegionDropsLabel(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await settleHeld(page, EXPECTED[3]);
@@ -1131,6 +1183,7 @@ export async function observeRegionGestureOwnership(url, chromium, folder, publi
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await settleHeld(page, EXPECTED[3]);
@@ -1216,6 +1269,7 @@ export async function observeUndrawableRegion(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await settleHeld(page, EXPECTED[3]);
@@ -1431,6 +1485,7 @@ export async function observeHeldDragThenPreset(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1483,6 +1538,7 @@ export async function observeHeldResetThenPreset(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1574,6 +1630,7 @@ export async function observeOwedDrawAfterRefusedPreset(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1651,6 +1708,7 @@ export async function observeOwedDrawAfterRefusedChoiceOnInvert(url, chromium, f
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1724,6 +1782,7 @@ export async function observeOwedDrawAfterRefusalWithTrialHeld(url, chromium, fo
   let releaseTrial = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1825,6 +1884,7 @@ export async function observeHeldLinkTargetThenNewer(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1859,6 +1919,7 @@ export async function observeHeldLinkTargetThenNewer(url, chromium, folder) {
     } finally { if (hold) await hold.dispose(); }
     // The aborted half: a fresh page, the target's copied replies refused.
     const page2 = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await armPassthroughRoute(page2);
     await page2.goto(url);
     await page2.locator("#folder").setInputFiles(folder);
     await page2.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -1959,6 +2020,7 @@ export async function observeFinalLivePaint(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.addInitScript(LIVE_PROBE);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
@@ -2000,6 +2062,7 @@ export async function observeRefusedDragCommit(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -2068,6 +2131,7 @@ export async function observeInvertDuringHeldTrial(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -2121,6 +2185,7 @@ export async function observeHeldChoiceAcrossSlice(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -2217,6 +2282,7 @@ export async function observeCopyKeepsTargetInvert(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -2278,6 +2344,7 @@ export async function observeCopySurvivesFocusChange(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("2 series."));
@@ -2353,6 +2420,7 @@ export async function observeKindTransitions(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("3 series."));
@@ -2520,6 +2588,7 @@ export async function observeKindTilesAcrossFault(url, chromium, folder) {
   let primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
     await page.waitForFunction(() => (document.getElementById("status").textContent || "").startsWith("3 series."));
@@ -2597,13 +2666,20 @@ async function main() {
   const undrawable = mkdtempSync(join(tmpdir(), "ocelli-f279-undrawable-"));
   const kindFolder = mkdtempSync(join(tmpdir(), "ocelli-f280-kinds-"));
   // Each observation has its own viewer process, so `GET /held` counts that
-  // observation's file alone.
-  const alone = async (observe) => {
-    const server = await startViewer(binary);
+  // observation's file alone. Any error on the path is prefixed with the case
+  // name, so a failure names its case even when the message itself does not.
+  // startViewer sits inside the try for the same reason, and the viewer it
+  // did start is stopped whether the observation passed or failed.
+  const alone = async (name, observe) => {
+    let server = null;
     try {
+      server = await startViewer(binary);
       return await observe(server.url);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`${name}: ${message}`, { cause: error });
     } finally {
-      await stopByPid(server.pid);
+      if (server !== null) await stopByPid(server.pid);
     }
   };
   let seen;
@@ -2628,35 +2704,35 @@ async function main() {
     writeLate(late);
     writeUndrawableFolder(undrawable);
     writeKindFolder(kindFolder);
-    linkedRegion = await alone(url => observeLinkedRegionDropsLabel(url, chromium, folder));
-    undrawableRegion = await alone(url => observeUndrawableRegion(url, chromium, undrawable));
-    pendingRegion = await alone(url => observeRegionGestureOwnership(url, chromium, folder));
-    publishingRegion = await alone(url => observeRegionGestureOwnership(url, chromium, folder, true));
-    seen = await alone((url) => observeWindows(url, chromium, folder));
-    heldPreset = await alone((url) => observeOutOfOrderPresets(url, chromium, folder));
-    heldPresetThenReset = await alone((url) => observeHeldPresetThenReset(url, chromium, folder));
-    heldRegion = await alone((url) => observeHeldRegionThenPreset(url, chromium, folder));
-    heldDrag = await alone((url) => observeHeldPresetDuringDrag(url, chromium, folder));
-    heldLoad = await alone((url) => observeHeldLoad(url, chromium, folder));
-    frames = await alone((url) => observeMultiframe(url, chromium, multi));
-    tiles = await alone((url) => observeTiles(url, chromium, tiled));
-    delayed = await alone((url) => observeTiles(url, chromium, tiled, 2500));
-    lateFrames = await alone((url) => observeMultiframe(url, chromium, late, LATE));
-    profiles = await alone((url) => observeProfileKeys(url, chromium));
-    heldDragPreset = await alone((url) => observeHeldDragThenPreset(url, chromium, folder));
-    heldResetPreset = await alone((url) => observeHeldResetThenPreset(url, chromium, folder));
-    linkTarget = await alone((url) => observeHeldLinkTargetThenNewer(url, chromium, folder));
-    finalLive = await alone((url) => observeFinalLivePaint(url, chromium, folder));
-    refusedDrag = await alone((url) => observeRefusedDragCommit(url, chromium, folder));
-    invertTrial = await alone((url) => observeInvertDuringHeldTrial(url, chromium, folder));
-    owedStep = await alone((url) => observeOwedDrawAfterRefusedPreset(url, chromium, folder));
-    owedInvert = await alone((url) => observeOwedDrawAfterRefusedChoiceOnInvert(url, chromium, folder));
-    owedHeldTrial = await alone((url) => observeOwedDrawAfterRefusalWithTrialHeld(url, chromium, folder));
-    choiceAcrossSlice = await alone((url) => observeHeldChoiceAcrossSlice(url, chromium, folder));
-    copyInvert = await alone((url) => observeCopyKeepsTargetInvert(url, chromium, folder));
-    copyFocus = await alone((url) => observeCopySurvivesFocusChange(url, chromium, folder));
-    kindArms = await alone((url) => observeKindTransitions(url, chromium, kindFolder));
-    kindTiles = await alone((url) => observeKindTilesAcrossFault(url, chromium, kindFolder));
+    linkedRegion = await alone("linkedRegion", url => observeLinkedRegionDropsLabel(url, chromium, folder));
+    undrawableRegion = await alone("undrawableRegion", url => observeUndrawableRegion(url, chromium, undrawable));
+    pendingRegion = await alone("pendingRegion", url => observeRegionGestureOwnership(url, chromium, folder));
+    publishingRegion = await alone("publishingRegion", url => observeRegionGestureOwnership(url, chromium, folder, true));
+    seen = await alone("seen", (url) => observeWindows(url, chromium, folder));
+    heldPreset = await alone("heldPreset", (url) => observeOutOfOrderPresets(url, chromium, folder));
+    heldPresetThenReset = await alone("heldPresetThenReset", (url) => observeHeldPresetThenReset(url, chromium, folder));
+    heldRegion = await alone("heldRegion", (url) => observeHeldRegionThenPreset(url, chromium, folder));
+    heldDrag = await alone("heldDrag", (url) => observeHeldPresetDuringDrag(url, chromium, folder));
+    heldLoad = await alone("heldLoad", (url) => observeHeldLoad(url, chromium, folder));
+    frames = await alone("frames", (url) => observeMultiframe(url, chromium, multi));
+    tiles = await alone("tiles", (url) => observeTiles(url, chromium, tiled));
+    delayed = await alone("delayed", (url) => observeTiles(url, chromium, tiled, 2500));
+    lateFrames = await alone("lateFrames", (url) => observeMultiframe(url, chromium, late, LATE));
+    profiles = await alone("profiles", (url) => observeProfileKeys(url, chromium));
+    heldDragPreset = await alone("heldDragPreset", (url) => observeHeldDragThenPreset(url, chromium, folder));
+    heldResetPreset = await alone("heldResetPreset", (url) => observeHeldResetThenPreset(url, chromium, folder));
+    linkTarget = await alone("linkTarget", (url) => observeHeldLinkTargetThenNewer(url, chromium, folder));
+    finalLive = await alone("finalLive", (url) => observeFinalLivePaint(url, chromium, folder));
+    refusedDrag = await alone("refusedDrag", (url) => observeRefusedDragCommit(url, chromium, folder));
+    invertTrial = await alone("invertTrial", (url) => observeInvertDuringHeldTrial(url, chromium, folder));
+    owedStep = await alone("owedStep", (url) => observeOwedDrawAfterRefusedPreset(url, chromium, folder));
+    owedInvert = await alone("owedInvert", (url) => observeOwedDrawAfterRefusedChoiceOnInvert(url, chromium, folder));
+    owedHeldTrial = await alone("owedHeldTrial", (url) => observeOwedDrawAfterRefusalWithTrialHeld(url, chromium, folder));
+    choiceAcrossSlice = await alone("choiceAcrossSlice", (url) => observeHeldChoiceAcrossSlice(url, chromium, folder));
+    copyInvert = await alone("copyInvert", (url) => observeCopyKeepsTargetInvert(url, chromium, folder));
+    copyFocus = await alone("copyFocus", (url) => observeCopySurvivesFocusChange(url, chromium, folder));
+    kindArms = await alone("kindArms", (url) => observeKindTransitions(url, chromium, kindFolder));
+    kindTiles = await alone("kindTiles", (url) => observeKindTilesAcrossFault(url, chromium, kindFolder));
   } finally {
     rmSync(folder, { recursive: true, force: true });
     rmSync(multi, { recursive: true, force: true });

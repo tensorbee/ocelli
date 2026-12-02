@@ -36,7 +36,7 @@ import { fileURLToPath } from "node:url";
 
 import { ensureViewerBinary, longEl, shortEl, startViewer } from "../../../../tools/bench/src/viewer_work.mjs";
 import { loadPlaywright, stopByPid } from "./aspect.mjs";
-import { heldCleanup, holdRequests } from "./window.mjs";
+import { armPassthroughRoute, heldCleanup, holdRequests } from "./window.mjs";
 
 /** The classic CT, the enhanced CT and the enhanced MR of the folder. */
 const FILES = ["a-classic.dcm", "b-enhanced.dcm", "c-enhanced-mr.dcm"];
@@ -339,6 +339,7 @@ export async function observeCorners(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     page.setDefaultTimeout(15000);
     await page.goto(url);
     await page.locator("#folder").setInputFiles(folder);
@@ -416,6 +417,7 @@ export async function observeClassicScan(url, chromium, folder) {
   let hold = null, primary = null;
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+    await armPassthroughRoute(page);
     await page.goto(url);
     // The server-generated file id does not exist until this first upload.
     // Admit its sole preview, then qualify its actual id against the selected

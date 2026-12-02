@@ -18,6 +18,7 @@ use ocelli_dicom::{
 use ocelli_pixel::{
     ImageDimensions, ModalityTransform, PixelRepresentation, StoredPixelDescription,
 };
+use ocelli_viewport::link::{index_from_page, page_from_index};
 use ocelli_viewport::view::f32_from_f64;
 
 use crate::preview::{
@@ -40,14 +41,6 @@ pub(crate) const UNIT_MAX_BYTES: usize = UNIT_MAX_CHARS * char::MAX_LEN_UTF8;
 /// Every integer up to `2^24` is exact in `f32`, which is what `Stored` holds.
 const EXACT_STORED_BITS: u8 = 24;
 
-/// Where the page puts the centre of pixel `c`, as an offset from `c`.
-///
-/// Page marks are in image-pixel coordinates, where cell `c` covers
-/// `[c, c + 1)` and has its centre at `c + 0.5`. Index space puts that
-/// centre at `c`, so `index = page - 0.5` on both axes, here and nowhere
-/// else. This is a change between two local conventions, not DICOM geometry.
-const PAGE_PIXEL_CENTRE: f64 = 0.5;
-
 /// A point in page image-pixel coordinates.
 ///
 /// Cell `c` covers `[c, c + 1)` and its centre is `c + 0.5`. The right and
@@ -62,19 +55,21 @@ pub struct ImagePoint {
 
 impl ImagePoint {
     /// The index point with the first pixel centre at `0`, on the image
-    /// plane, so `z` is `0`.
+    /// plane, so `z` is `0`. The half-pixel shift is
+    /// `ocelli_viewport::link`'s `index_from_page`, so the page-pixel
+    /// convention exists once.
     #[must_use]
     pub fn to_index(self) -> Pt<Index> {
-        Pt::new(self.x - PAGE_PIXEL_CENTRE, self.y - PAGE_PIXEL_CENTRE, 0.0)
+        Pt::new(index_from_page(self.x), index_from_page(self.y), 0.0)
     }
 
     /// The page point of an index point. `z` is not a page coordinate and is
-    /// dropped.
+    /// dropped. The shift back is the same convention's `page_from_index`.
     #[must_use]
     pub fn from_index(point: Pt<Index>) -> Self {
         Self {
-            x: point.x + PAGE_PIXEL_CENTRE,
-            y: point.y + PAGE_PIXEL_CENTRE,
+            x: page_from_index(point.x),
+            y: page_from_index(point.y),
         }
     }
 }
