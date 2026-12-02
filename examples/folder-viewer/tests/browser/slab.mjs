@@ -71,6 +71,16 @@
 //       each refusal every control value and the cell's state equal the
 //       drawn snapshot of what the canvas shows, the held picture
 //       unchanged.
+//   Q   f-253-superseded-refusal, D1 of slice 5 review pass 5: a refusal
+//       of a request the cell already superseded never restores, so the
+//       drawn 20 behind a refused 60 leaves the readout, the field and the
+//       state on 20, and the next scroll sends 20.
+//   A   f-253-acquired-restore, D2 of slice 5 review pass 5: a refused
+//       acquired scroll and a refused switch away from acquired return the
+//       stack image the acquired plane showed.
+//   Z   f-253-turn-restore, D3 of slice 5 review pass 5: a refused mode
+//       switch, once or twice before the reply, puts the reader's planar
+//       turn back on the drawn plane.
 //
 // Every wait in this file waits on something observable, review S1 and
 // the lead ruling after slice 5 review pass 1: a reply matched by its
@@ -120,7 +130,7 @@
 // chooseWindow, viewports among them, are not repeated here. MessageEvent
 // is the init script's own: row V's held plane refusal is dispatched as
 // one, so the page's onmessage handler receives it like a real reply.
-/* global volumeWorker, setLayout, setTool, volumeThicknessCommit, OffscreenCanvas, requestAnimationFrame, MessageEvent */
+/* global volumeWorker, setLayout, setTool, volumeThicknessCommit, volumeFlush, volumeStagedPosition, OffscreenCanvas, requestAnimationFrame, MessageEvent */
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
@@ -2265,6 +2275,248 @@ async function observeSnapshotRestore(url, chromium, folder) {
 }
 
 /**
+ * f-253-superseded-refusal, D1 of slice 5 review pass 5, on the GPU: a
+ * refusal of a request the cell has already superseded never restores.
+ * Over a held 10 mm slab, 60 and 20 are committed in two flushes before
+ * either reply, the page's own frame flush called twice so both requests
+ * are in flight when the first reply lands, deterministic rather than a
+ * race on the worker's latency. The real worker refuses 60 above the
+ * 50.0 mm maximum and draws 20 in order. Afterwards the canvas readout,
+ * the Thickness field and the cell state all name 20, and the next scroll
+ * sends a slab at 20. Red with the send sequence check dropped, the
+ * older refusal then putting the field and the state back to 10 under a
+ * canvas showing 20.
+ */
+async function observeSupersededRestore(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "axial");
+    await waitFacts(page, 0, 45000);
+    await waitPresented(page, 0);
+    await waitPlaneSettled(page, 0);
+    await clearLog(page);
+    await setThickness(page, 0, 10);
+    const held = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 10 });
+    await waitReply(page, held.id, true);
+    await waitPresented(page, 10);
+    await clearLog(page);
+    await page.evaluate(() => {
+      const vp = viewports[0];
+      vp.dom.mprThickness.value = "60";
+      vp.dom.mprThickness.dispatchEvent(new Event("change"));
+      volumeFlush();
+      vp.dom.mprThickness.value = "20";
+      vp.dom.mprThickness.dispatchEvent(new Event("change"));
+      volumeFlush();
+    });
+    const over = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 60 });
+    const twenty = await waitOutMatch(page, "slab", { viewport: 0, thicknessMm: 20 });
+    const overRefused = await waitReply(page, over.id, false);
+    assert.equal(overRefused.name, "slab-incomplete", "the over-thickness 60 refuses by name");
+    await waitReply(page, twenty.id, true);
+    await waitPresented(page, 20);
+    // PS3.3 C.7.6.2 Table C.7-10: the axial step is 5.0 mm, so 20 mm at
+    // the still index 6 counts floor(20 / 5) + 1 = 5 samples under the
+    // 50.0 mm maximum.
+    await page.waitForFunction(() => viewports[0].dom.mprSlabReadout.textContent
+      === "5 samples, max 50.00 mm, drawn 20.00 mm", null, { timeout: 20000 });
+    const words = await slabWords(page, 0);
+    assert.equal(words.value, "20",
+      "the Thickness field names the drawn 20, red with the send sequence check dropped");
+    const cell = await state(page, 0);
+    assert.equal(cell.thickness, 20,
+      "the cell's thickness is the drawn 20, red with the send sequence check dropped");
+    const bad = await snapshotMismatches(page, 0);
+    assert.deepEqual(bad, [], "every control and the state equal the drawn 20's snapshot");
+    // The next scroll carries the drawn thickness.
+    await clearLog(page);
+    await page.evaluate(() => showIndex(viewports[0], 5));
+    const next = await waitOutMatch(page, "slab", { viewport: 0, index: 5 });
+    assert.equal(next.thicknessMm, 20, "the next scroll sends a slab at the drawn 20");
+    await waitReply(page, next.id, true);
+    console.log("f-253-superseded-refusal: the older refusal left the drawn 20 standing");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * f-253-acquired-restore, D2 of slice 5 review pass 5, on the GPU: a
+ * refusal on an acquired snapshot puts the stack image back. In acquired
+ * mode a scroll writes the stack image index before the request goes out,
+ * so the restore returns it to the image the acquired plane showed. A
+ * refused scroll from image 0 to image 1 returns the image index to 0 and
+ * the next wheel step goes to image 1's staged position, never past it.
+ * A refused switch from acquired to axial returns the acquired mode and
+ * the image it showed, so the stack return opens on image 0 rather than
+ * the refused axial centre 6. Red with the old restore that left the
+ * image index alone on an acquired snapshot.
+ */
+async function observeAcquiredRestore(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "acquired");
+    await waitFacts(page, 0, 45000);
+    await waitPresented(page, 0);
+    await waitPlaneSettled(page, 0);
+    const start = await page.evaluate(() => viewports[0].viewIndex);
+    assert.equal(start, 0, "the acquired plane opens on the stack's image 0");
+    const staged = await page.evaluate(() => [0, 1].map((n) => volumeStagedPosition(seriesOf(viewports[0]), n)));
+    assert.notEqual(staged[0], staged[1], "images 0 and 1 stage at two positions");
+    const drawnFp = await fingerprint(page, 0);
+
+    // The refused scroll from image 0 to image 1.
+    await clearLog(page);
+    await page.evaluate((i) => { window.__refusePlane = i; }, staged[1]);
+    await page.evaluate(() => showIndex(viewports[0], 1));
+    const scroll = await waitOutMatch(page, "plane", { viewport: 0, index: staged[1] });
+    await waitReply(page, scroll.id, false);
+    await page.evaluate(() => { window.__refusePlane = null; });
+    const afterScroll = await page.evaluate(() => ({
+      index: viewports[0].mprIndex, viewIndex: viewports[0].viewIndex,
+    }));
+    assert.equal(afterScroll.index, staged[0], "the still index is the drawn image's staged position");
+    assert.equal(afterScroll.viewIndex, 0,
+      "the refused acquired scroll returned the image index to 0, red with the old acquired branch");
+    assert.equal(await pollFingerprint(page, 0, drawnFp), drawnFp,
+      "the drawn acquired plane keeps showing through the refused scroll");
+    // The next wheel step forward goes to image 1, not image 2.
+    await clearLog(page);
+    const box = await page.locator('.cell[data-cell="0"]').boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, 120);
+    const step = await waitOutMatch(page, "plane", { viewport: 0 });
+    assert.equal(step.index, staged[1],
+      "the next wheel step sends image 1's staged position, red with the old acquired branch");
+    await waitReply(page, step.id, true);
+    await waitPresented(page, 0);
+    // Back on image 0 for the mode case.
+    await clearLog(page);
+    await page.evaluate(() => showIndex(viewports[0], 0));
+    const home = await waitOutMatch(page, "plane", { viewport: 0, index: staged[0] });
+    await waitReply(page, home.id, true);
+    await waitPresented(page, 0);
+    assert.equal(await pollFingerprint(page, 0, drawnFp), drawnFp, "image 0 drew again");
+
+    // The refused switch from acquired to axial, the axial centre 6.
+    await clearLog(page);
+    await page.evaluate((i) => { window.__refusePlane = i; }, STILL);
+    await mode(page, 0, "axial");
+    const axial = await waitOutMatch(page, "plane", { viewport: 0, mode: 1, index: STILL });
+    await waitReply(page, axial.id, false);
+    await page.evaluate(() => { window.__refusePlane = null; });
+    const afterMode = await page.evaluate(() => ({
+      mode: viewports[0].mprMode, select: viewports[0].dom.mprSelect.value,
+      index: viewports[0].mprIndex, viewIndex: viewports[0].viewIndex,
+    }));
+    assert.equal(afterMode.mode, "acquired", "the refused switch returned the acquired mode");
+    assert.equal(afterMode.select, "acquired", "the mode select reads acquired again");
+    assert.equal(afterMode.index, staged[0], "the still index is image 0's staged position");
+    assert.equal(afterMode.viewIndex, 0,
+      "the refused switch returned the image the acquired plane showed, red with the old acquired branch");
+    assert.equal(await pollFingerprint(page, 0, drawnFp), drawnFp,
+      "the drawn acquired plane keeps showing through the refused switch");
+    // The stack return opens on the image the acquired plane showed.
+    await mode(page, 0, "stack");
+    await page.waitForFunction(() => !viewports[0].mprMode);
+    assert.equal(await page.evaluate(() => viewports[0].viewIndex), 0,
+      "the stack return opens on image 0, the image the acquired plane showed");
+    console.log("f-253-acquired-restore: the refused scroll and switch restored the stack image");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
+ * f-253-turn-restore, D3 of slice 5 review pass 5, on the GPU: a refused
+ * mode switch keeps the reader's planar turn. The planar rotate tool turns
+ * the axial plane 90 degrees in nine 10 degree wheel notches, the switch
+ * to sagittal resets the turn and is refused, and the wrap's transform and
+ * the cell's rotation come back at the turn. Two switches before the
+ * reply, sagittal then coronal in one frame, keep the turn the same way,
+ * the second switch finding the cell already off the drawn mode. A
+ * refused scroll inside the drawn mode leaves the reader's current turn
+ * alone. Red with the rotation restore dropped, and red at the two
+ * switches with the turn recorded on every switch.
+ */
+async function observeTurnRestore(url, chromium, folder) {
+  const browser = await chromium.launch({ headless: true, args: GPU_ARGS });
+  try {
+    const page = await openPage(browser, url, { folder });
+    await pickSeries(page, 0, 1);
+    await mode(page, 0, "axial");
+    await waitFacts(page, 0, 45000);
+    await waitPresented(page, 0);
+    await waitPlaneSettled(page, 0);
+    const turn = () => page.evaluate(() => ({
+      rotation: viewports[0].rotation, transform: viewports[0].dom.mprWrap.style.transform,
+      mode: viewports[0].mprMode,
+    }));
+    await page.evaluate(() => setTool("rotate-planar"));
+    const box = await page.locator('.cell[data-cell="0"]').boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    for (let notch = 1; notch <= 9; notch += 1) {
+      await page.mouse.wheel(0, 120);
+      await page.waitForFunction((want) => viewports[0].rotation === want, notch * 10);
+    }
+    assert.deepEqual(await turn(), { rotation: 90, transform: "rotate(90deg)", mode: "axial" },
+      "the planar rotate tool turned the axial plane 90 degrees");
+
+    // One refused switch: sagittal at its centre 24.
+    await clearLog(page);
+    await page.evaluate(() => { window.__refusePlane = 24; });
+    await mode(page, 0, "sagittal");
+    const sagittal = await waitOutMatch(page, "plane", { viewport: 0, mode: 2, index: 24 });
+    await waitReply(page, sagittal.id, false);
+    await page.evaluate(() => { window.__refusePlane = null; });
+    assert.deepEqual(await turn(), { rotation: 90, transform: "rotate(90deg)", mode: "axial" },
+      "the refused switch put the turn back, red with the rotation restore dropped");
+
+    // Two switches before the reply: sagittal then coronal in one frame,
+    // so one coronal request at its centre 16 goes out and is refused.
+    await clearLog(page);
+    await page.evaluate(() => {
+      window.__refusePlane = 16;
+      const select = viewports[0].dom.mprSelect;
+      select.value = "sagittal";
+      select.dispatchEvent(new Event("change"));
+      select.value = "coronal";
+      select.dispatchEvent(new Event("change"));
+    });
+    const coronal = await waitOutMatch(page, "plane", { viewport: 0, mode: 3, index: 16 });
+    await waitReply(page, coronal.id, false);
+    await page.evaluate(() => { window.__refusePlane = null; });
+    assert.deepEqual(await turn(), { rotation: 90, transform: "rotate(90deg)", mode: "axial" },
+      "two switches before the refusal kept the turn, red with the turn recorded on every switch");
+
+    // A refused scroll inside the drawn mode, after the reader turned the
+    // plane one more notch, leaves that turn alone.
+    await page.mouse.wheel(0, 120);
+    await page.waitForFunction(() => viewports[0].rotation === 100);
+    await clearLog(page);
+    await page.evaluate(() => { window.__refusePlane = 7; });
+    await page.evaluate(() => showIndex(viewports[0], 7));
+    const scroll = await waitOutMatch(page, "plane", { viewport: 0, index: 7 });
+    await waitReply(page, scroll.id, false);
+    await page.evaluate(() => { window.__refusePlane = null; });
+    assert.deepEqual(await turn(), { rotation: 100, transform: "rotate(100deg)", mode: "axial" },
+      "a refused scroll inside the drawn mode left the reader's turn alone");
+    assert.equal(await page.evaluate(() => viewports[0].mprIndex), STILL,
+      "the refused scroll restored the drawn still index");
+    console.log("f-253-turn-restore: the refused switches kept the planar turn");
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+}
+
+/**
  * f-253-max-quiet, review N3, on the GPU: a window drag on a slab cell
  * re-presents the held thickness every frame but sends no plane or slab
  * request for the neighbouring MPR cell, the re-read running when the
@@ -2296,10 +2548,25 @@ async function observeMaxQuiet(url, chromium, folder) {
     await waitReply(page, slab.id, true);
     await waitPresented(page, 10);
     // Cell 1's pass 6 re-read: the held slab's arrival marked it once, the
-    // equal plane request answering with the fresh maximum. The wait for
-    // its reply ends the marked window, so the drag's count starts clean.
-    const reread = await waitOutMatch(page, "plane", { viewport: 1 });
-    await waitReply(page, reread.id, true);
+    // equal plane request answering with the fresh maximum. The log was
+    // never cleared, so cell 1's own entry plane request already stands in
+    // it, and the wait requires a cell 1 plane sent after the first
+    // presented 10, the ordering the row's second half uses, S1 of slice 5
+    // review pass 5. The wait for that re-read's reply ends the marked
+    // window, so the drag's count starts clean.
+    const rereadHandle = await page.waitForFunction(() => {
+      const entries = window.__log;
+      const presented = entries.findIndex((entry) => entry.dir === "in"
+        && entry.m.kind === "events"
+        && entry.m.events.some((event) => event.kind === "presented"
+          && Number(event.slabThickness) === 10));
+      if (presented < 0) return false;
+      const reread = entries.find((entry, at) => at > presented && entry.dir === "out"
+        && entry.m.kind === "plane" && entry.m.viewport === 1);
+      return reread ? reread.m.id : false;
+    }, null, { timeout: 20000 });
+    const rereadId = await rereadHandle.jsonValue();
+    await waitReply(page, rereadId, true);
 
     // The drag drives the flush: window messages for cell 0 and
     // presented events at the held thickness both land.
@@ -2436,6 +2703,12 @@ async function main() {
     console.log("f-253-plane-restore: all asserted");
     await observeSnapshotRestore(server.url, chromium, folder);
     console.log("f-253-snapshot-restore: all asserted");
+    await observeSupersededRestore(server.url, chromium, folder);
+    console.log("f-253-superseded-refusal: all asserted");
+    await observeAcquiredRestore(server.url, chromium, folder);
+    console.log("f-253-acquired-restore: all asserted");
+    await observeTurnRestore(server.url, chromium, folder);
+    console.log("f-253-turn-restore: all asserted");
     await observePrimary(server.url, chromium, folder);
     console.log("f-253-primary: all asserted");
     await observeSurface(server.url, chromium, folder);

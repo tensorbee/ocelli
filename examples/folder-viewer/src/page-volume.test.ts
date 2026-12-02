@@ -972,8 +972,10 @@ describe("F253 slice 5 page halves", () => {
     // drawn, never when a request is sent, and a mode change does not
     // clear it, D3's refused mode switch needing the drawn state to
     // survive its own request. The record is the request's own fields, so
-    // a control moved between the send and the reply never rides it. Every
-    // number here is synthetic.
+    // a control moved between the send and the reply never rides it. The
+    // record also carries the cell's send sequence, counted from 1 per
+    // request, and the stack image the cell named at the send, the lead's
+    // design after slice 5 review pass 5. Every number here is synthetic.
     const sent: Array<{ message: Record<string, unknown>; done: (reply: unknown) => void }> = [];
     const p = page(
       ["volumeSendPlane", "volumePlaneFields", "volumeModeWire", "volumeWindowFnName",
@@ -1013,8 +1015,9 @@ describe("F253 slice 5 page halves", () => {
       letters: ["A", "P", "H", "F"], maxThicknessMm: 50, sampleCount: 3,
     };
     const vp = {
-      cell: 0, seriesKey: "s1", mprMode: "axial", mprIndex: 6,
+      cell: 0, seriesKey: "s1", mprMode: "axial", mprIndex: 6, viewIndex: 6,
       mprHorizontal: 0, mprVertical: 0, mprGeneration: 1, mprResidency: 7,
+      mprSendSeq: 0,
       mprThicknessMm: 10, mprBlend: 0, mprFacts: null as unknown,
       mprWindow: null, mprEntryWindow: null, mprPlaneDirty: true,
       dom: {},
@@ -1040,6 +1043,7 @@ describe("F253 slice 5 page halves", () => {
     });
     expect(vp.mprShownSnap).toEqual({
       mode: "axial", index: 6, horizontal: 0, vertical: 0,
+      seq: 1, viewIndex: 6,
       thickness: 10, blend: 0, slab: true, facts,
     });
     expect(vp.mprShownStamp).toEqual({ mode: 1, index: 6 });
@@ -1059,6 +1063,7 @@ describe("F253 slice 5 page halves", () => {
     expect(planeSent.message).toMatchObject({ kind: "plane", mode: 1, index: 6 });
     expect(vp.mprShownSnap).toEqual({
       mode: "axial", index: 6, horizontal: 0, vertical: 0,
+      seq: 1, viewIndex: 6,
       thickness: 10, blend: 0, slab: true, facts,
     });
     planeSent.done({
@@ -1067,6 +1072,7 @@ describe("F253 slice 5 page halves", () => {
     });
     expect(vp.mprShownSnap).toEqual({
       mode: "axial", index: 6, horizontal: 0, vertical: 0,
+      seq: 2, viewIndex: 6,
       thickness: 0, blend: 0, slab: false, facts: planeFacts,
     });
     // A mode change clears the shown stamp and the facts, the plane dirty
@@ -1128,15 +1134,18 @@ describe("F253 slice 5 page halves", () => {
     expect(laid).toBe(1);
     expect(painted).toBe(2);
     expect(synced).toBe(1);
-    // An acquired snapshot leaves viewIndex alone: the acquired still
-    // index is a staged stack position, and viewIndex names the stack
-    // image the cell left with.
+    // D2 of slice 5 review pass 5: an acquired snapshot restores the stack
+    // image the acquired plane showed. In acquired mode the still index is
+    // a staged stack position and viewIndex is the stack image the scroll
+    // wrote, so a refused switch away from acquired returns viewIndex to
+    // the image the drawn acquired plane named at its send, never the
+    // refused axis centre.
     const acquired = {
       mprShownSnap: {
-        mode: "acquired", index: 4, horizontal: 0, vertical: 0,
+        mode: "acquired", index: 4, viewIndex: 2, horizontal: 0, vertical: 0,
         thickness: 0, blend: 0, slab: false, facts,
       },
-      mprMode: "sagittal", mprIndex: 24, viewIndex: 9,
+      mprMode: "sagittal", mprIndex: 24, viewIndex: 24,
       mprHorizontal: 0, mprVertical: 0,
       mprThicknessMm: 0, mprBlend: 0, mprFacts: null, mprPendingStart: true,
       mprShownStamp: null as { mode: number; index: number } | null,
@@ -1144,16 +1153,187 @@ describe("F253 slice 5 page halves", () => {
     p.call("volumeRefusalRestore", acquired);
     expect(acquired.mprMode).toBe("acquired");
     expect(acquired.mprIndex).toBe(4);
-    expect(acquired.viewIndex).toBe(9);
+    expect(acquired.viewIndex).toBe(2);
     expect(acquired.mprShownStamp).toEqual({ mode: 0, index: 4 });
     expect(synced).toBe(2);
+    // A refused acquired scroll from image 2 to image 3: the scroll wrote
+    // viewIndex 3 and the staged position 5, and the restore returns both
+    // to the drawn image, so the next step goes to image 3 again.
+    const scrolled = {
+      mprShownSnap: {
+        mode: "acquired", index: 4, viewIndex: 2, horizontal: 0, vertical: 0,
+        thickness: 0, blend: 0, slab: false, facts,
+      },
+      mprMode: "acquired", mprIndex: 5, viewIndex: 3,
+      mprHorizontal: 0, mprVertical: 0,
+      mprThicknessMm: 0, mprBlend: 0, mprFacts: null, mprPendingStart: false,
+      mprShownStamp: null as { mode: number; index: number } | null,
+    };
+    p.call("volumeRefusalRestore", scrolled);
+    expect(scrolled.mprIndex).toBe(4);
+    expect(scrolled.viewIndex).toBe(2);
+    expect(synced).toBe(3);
+    // D3 of slice 5 review pass 5: a refused mode switch puts back the
+    // planar turn the drawn plane showed, recorded by the switch before it
+    // reset the turn, and a refused scroll inside the drawn mode leaves the
+    // reader's current turn alone.
+    const turned = {
+      mprShownSnap: {
+        mode: "axial", index: 6, viewIndex: 6, horizontal: 0, vertical: 0,
+        thickness: 0, blend: 0, slab: false, facts,
+      },
+      mprMode: "sagittal", mprIndex: 24, viewIndex: 24, rotation: 0, mprDrawnRotation: 90,
+      mprHorizontal: 0, mprVertical: 0,
+      mprThicknessMm: 0, mprBlend: 0, mprFacts: null, mprPendingStart: true,
+      mprShownStamp: null as { mode: number; index: number } | null,
+    };
+    p.call("volumeRefusalRestore", turned);
+    expect(turned.mprMode).toBe("axial");
+    expect(turned.rotation).toBe(90);
+    const sameMode = {
+      mprShownSnap: {
+        mode: "axial", index: 6, viewIndex: 6, horizontal: 0, vertical: 0,
+        thickness: 0, blend: 0, slab: false, facts,
+      },
+      mprMode: "axial", mprIndex: 7, viewIndex: 7, rotation: 30, mprDrawnRotation: 90,
+      mprHorizontal: 0, mprVertical: 0,
+      mprThicknessMm: 0, mprBlend: 0, mprFacts: null, mprPendingStart: false,
+      mprShownStamp: null as { mode: number; index: number } | null,
+    };
+    p.call("volumeRefusalRestore", sameMode);
+    expect(sameMode.mprIndex).toBe(6);
+    expect(sameMode.rotation).toBe(30);
+    expect(synced).toBe(5);
     // A cell with no snapshot holds no drawn plane, the tier C entry
     // before its first draw: the refusal leaves the state alone.
     const bare = { mprShownSnap: null, mprIndex: 7, mprThicknessMm: 60 };
     p.call("volumeRefusalRestore", bare);
     expect(bare.mprIndex).toBe(7);
     expect(bare.mprThicknessMm).toBe(60);
-    expect(synced).toBe(2);
+    expect(synced).toBe(5);
+  });
+
+  it("restores on a refusal of the cell's newest request only, D1 and D3 of slice 5 review pass 5", () => {
+    // The lead's design after slice 5 review pass 5, D1: each MPR cell
+    // carries a send sequence, and a refused reply restores from the drawn
+    // snapshot only when its request is the cell's newest. A refusal of an
+    // older request while a newer one is in flight leaves the state as the
+    // newer request set it, and the newer reply writes the truth when it
+    // lands. D3: a mode switch records the drawn plane's planar turn before
+    // it resets the turn, only while the cell still shows the drawn mode,
+    // so a second switch before the reply keeps the first record. Every
+    // number here is synthetic.
+    const sent: Array<{ message: Record<string, unknown>; done: (reply: unknown) => void }> = [];
+    const p = page(
+      ["volumeSendPlane", "volumePlaneFields", "volumeModeWire", "volumeWindowFnName",
+        "volumeSlabSelection", "volumeNextId", "volumeSetMode", "mprCell",
+        "volumeSlabReply", "volumePlaneReply", "volumeRefusalRestore"],
+      {
+        volumeSend: (message: Record<string, unknown>, transfer: unknown, done: (reply: unknown) => void) => {
+          void transfer;
+          sent.push({ message, done });
+          return true;
+        },
+        volumeSeriesId: () => 3,
+        setTileMode: () => undefined,
+        syncStage: () => undefined,
+        scheduleLink: () => undefined,
+        scheduleHistogram: () => undefined,
+        volumePrepareCell: () => undefined,
+        volumeSchedule: () => undefined,
+        volumeLayout: () => undefined,
+        seriesOf: () => null,
+        positions: new Map(),
+        currentImage: () => null,
+        showIndex: () => undefined,
+        hideFault: () => undefined,
+        volumeSpawn: 1,
+        paintEdges: () => undefined,
+        paintOverlays: () => undefined,
+        volumeStagedPosition: () => null,
+        volumeAxisExtent: () => null,
+        clearCursor: () => undefined,
+        syncVolumeBar: () => undefined,
+        volumeRefuseSentence: () => undefined,
+      },
+    );
+    const facts = {
+      width: 48, height: 32, columnMm: 1, rowMm: 5, absent: 0,
+      letters: ["A", "P", "H", "F"], maxThicknessMm: 50, sampleCount: 3,
+    };
+    const accepted = { ok: true, residencyId: 7, ...facts, windowCentre: 150, windowWidth: 400, windowFunction: 0 };
+    const refused = { ok: false, name: "slab-incomplete", residencyId: 7 };
+    const vp = {
+      cell: 0, seriesKey: "s1", mprMode: "axial", mprIndex: 6, viewIndex: 6,
+      mprHorizontal: 0, mprVertical: 0, mprGeneration: 1, mprResidency: 7,
+      mprSendSeq: 0, rotation: 0, mprDrawnRotation: null as number | null,
+      mprThicknessMm: 10, mprBlend: 0, mprFacts: null as unknown,
+      mprWindow: null, mprEntryWindow: null, mprPlaneDirty: true,
+      mprPendingStart: false,
+      dom: {},
+      mprShownStamp: null as { mode: number; index: number } | null,
+      mprShownSnap: null as Record<string, unknown> | null,
+    };
+    const take = (at: number) => {
+      const entry = sent[at];
+      if (!entry) throw new Error("request " + at + " left the page");
+      return entry;
+    };
+    // The held 10 mm slab is drawn.
+    p.call("volumeSendPlane", vp);
+    take(0).done(accepted);
+    expect(vp.mprShownSnap).toMatchObject({ thickness: 10, slab: true });
+    // 60 then 20 go out before either reply, the review's two flushes.
+    vp.mprThicknessMm = 60;
+    p.call("volumeSendPlane", vp);
+    vp.mprThicknessMm = 20;
+    p.call("volumeSendPlane", vp);
+    expect(take(1).message).toMatchObject({ kind: "slab", thicknessMm: 60 });
+    expect(take(2).message).toMatchObject({ kind: "slab", thicknessMm: 20 });
+    // The older 60 is refused while the 20 is in flight: no restore, the
+    // cell stays on the 20 the newer request set.
+    take(1).done(refused);
+    expect(vp.mprThicknessMm).toBe(20);
+    // The 20 is drawn and its snapshot lands.
+    take(2).done(accepted);
+    expect(vp.mprShownSnap).toMatchObject({ thickness: 20, slab: true });
+    expect(vp.mprThicknessMm).toBe(20);
+    // A refusal of the newest request restores from the snapshot.
+    vp.mprThicknessMm = 60;
+    p.call("volumeSendPlane", vp);
+    take(3).done(refused);
+    expect(vp.mprThicknessMm).toBe(20);
+    // The plane branch carries the same sequence: two scrolls at
+    // thickness 0, the older refused while the newer is in flight leaves
+    // the newer index, and the newer refused restores the drawn one.
+    vp.mprThicknessMm = 0;
+    p.call("volumeSendPlane", vp);
+    take(4).done({ ...accepted, sampleCount: undefined });
+    expect(vp.mprShownSnap).toMatchObject({ index: 6, thickness: 0, slab: false });
+    vp.mprIndex = 7;
+    p.call("volumeSendPlane", vp);
+    vp.mprIndex = 8;
+    p.call("volumeSendPlane", vp);
+    expect(take(5).message).toMatchObject({ kind: "plane", index: 7 });
+    expect(take(6).message).toMatchObject({ kind: "plane", index: 8 });
+    take(5).done({ ok: false, name: "plane-out-of-range", residencyId: 7 });
+    expect(vp.mprIndex).toBe(8);
+    take(6).done({ ok: false, name: "plane-out-of-range", residencyId: 7 });
+    expect(vp.mprIndex).toBe(6);
+    // D3: a turned axial plane, two mode switches before any reply. The
+    // first records the turn and resets it, the second finds the cell no
+    // longer on the drawn mode and keeps the first record, so the
+    // refusal of the newest request puts the turn back.
+    vp.rotation = 90;
+    void p.call("volumeSetMode", vp, "sagittal");
+    expect(vp.rotation).toBe(0);
+    void p.call("volumeSetMode", vp, "coronal");
+    expect(vp.mprDrawnRotation).toBe(90);
+    vp.mprPlaneDirty = true;
+    p.call("volumeSendPlane", vp);
+    take(7).done({ ok: false, name: "plane-out-of-range", residencyId: 7 });
+    expect(vp.mprMode).toBe("axial");
+    expect(vp.rotation).toBe(90);
   });
 
   it("re-reads every other MPR cell's maximum when a cell's held slab changes, pass 6 of slice 3b", () => {
