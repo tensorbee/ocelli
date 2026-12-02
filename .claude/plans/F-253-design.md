@@ -1170,3 +1170,9 @@ The shown maximum has drawn findings on four passes because each fix covered one
 ## Lead rulings after slice 4 review pass 4, 2026-12-02
 
 - **S1, lift the loop, not the answer.** The rebind loop runs as a host-compiled function over a step closure, with the flag reset placed by that function, and canvas.rs calls it with its wasm32 steps. The recovery driver's failure arm, the move back, the refusal push and the plane fallback, is one host-compiled function the glue calls. Rows go red when the reset moves after the loop and when the arm returns early on a failed move back. Browser coverage is not accepted in their place, because `slab.mjs` cannot reliably drive a device loss. The two doc sentences state what their rows pin. The F-203 completion entry's note of D1 is the coordinator's, at completion.
+
+## Lead rulings after the sprint merge review, 2026-12-02
+
+- **D1, the cursor on a slab cell.** F-252's linked cursor works on a slab cell, as cornerstone3D 5.8.2's crosshairs do on a slab viewport: the cursor's source point and its target answers use the geometry of the plane the slab is centred on, the slab's still frame, never a plane the cell drew earlier. A slab draw at a new index or mode moves the geometry the cursor reads in step, and a refused slab leaves it on the held state. No new refusal code. Host rows: a plane, then a slab at another index, then a cursor exchange answering at the slab's centre plane, red with the cursor reading the earlier plane. Another row has a refused slab leaving the cursor on the held geometry.
+- **S1.** The Rust uniqueness row enumerates the variants through a `match` with no wildcard arm, so a new variant missing from the row is a compile error.
+- **Nitpicks.** The vitest comment wraps as its neighbours do, and the vitest header lists the cursor's code 59 beside the slab codes.
