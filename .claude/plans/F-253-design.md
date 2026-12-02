@@ -1222,3 +1222,14 @@ Pass 1 to pass 4 each found a refusal path that restored only part of the cell, 
 - **D1 to D3, one drawn snapshot.** Each MPR cell keeps one snapshot of what its canvas shows: mode, still index, horizontal and vertical angles, thickness, blend, and whether a slab is held. It is written only when a reply is presented (a plane or slab drawn), never when a request is sent, and a mode change does not clear it. Every refusal, of a plane or a slab, from any control (scroll, thickness, blend, mode, angle), restores the cell's state and every control from that snapshot, never from the refused request or a refusal record. The existing slab and plane restores become this one restore.
 - **The property is the test.** A browser row drives a refusal from each control in turn, the review's three cases among them (a plane refused over a held slab, a refused oblique angle change, a refused plane after a mode switch), and after each asserts that every control value and the cell's state equal the snapshot of what the canvas shows. Each case goes red under its own mutation. A unit row in page-volume.test.ts pins the snapshot's write points.
 - **N1.** The new row's final canvas comparison polls, as `pollFingerprint` does.
+
+## Lead rulings after slice 5 review pass 5, 2026-12-02
+
+The snapshot property holds, and pass 5 drove eight per-field mutations red. These close the three sequences it did not yet cover.
+
+- **D1, a superseded refusal never restores.** Each cell carries a send sequence recorded in the drawn record. A refusal restores only when it answers the cell's newest request, so a refused older request cannot undo a newer one still in flight.
+- **D2.** The drawn record keeps the stack image. In acquired mode the restore puts `viewIndex` back to it, for a refused scroll and for a refused switch away from acquired.
+- **D3.** A mode switch records the drawn plane's planar turn before resetting it. A refused switch restores that turn, and a second switch before the reply does not overwrite it.
+- **S1.** The max-quiet row waits for the re-read after the presented 10, never the cell's entry plane request.
+
+Implemented by a Claude implementer under the hybrid rule, reviewed by a separate agent.
