@@ -471,7 +471,7 @@ arithmetic and `ocelli-codec` carrying five codec libraries, so the mapping
 between them is owed by whichever story first wires a decoder's output into this
 stage. `PixelRepresentation` already has this shape for the same reason.
 
-### The routes, and the two that are refused
+### The routes, and the three that are refused
 
 | Resolved space | What happens |
 |---|---|
@@ -480,7 +480,7 @@ stage. `PixelRepresentation` already has this shape for the same reason.
 | `YBR_FULL` | inverse full-range matrix |
 | `YBR_FULL_422` | chroma replicated across the pair, then the full-range matrix |
 | `YBR_PARTIAL_422` | chroma replicated, then the partial-range matrix |
-| `YBR_PARTIAL_420` | no stored form at all, PS3.5 8.2: the route is the decoded planes, below |
+| `YBR_PARTIAL_420` | no stored form at all, PS3.5 8.2: the stored-sample route refuses it with `VideoPlanesRequired`, and the route is the decoded planes, below |
 | `YBR_ICT`, `YBR_RCT`, `XYB` | refused, `CodecOwnedColorTransform` |
 | `MONOCHROME1`, `MONOCHROME2` | refused, `ColorTransformNotApplicable` |
 

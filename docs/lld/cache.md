@@ -312,9 +312,10 @@ not yet written.
 F-246's display requests are admitted through this same gate by the drawn
 target's byte length, not the source's, and the native process keeps no cache
 of display replies. The page's reply identity is its `cacheKey`: the file's
-serial, the frame, the chosen override window or the active preset or the
-file window word, `colour` for a colour image and the file's window key
-otherwise, the invert flag, the presentation-mask toggle, and, for
+serial, the frame, the window word, which takes the chosen override window
+first, else the active preset, else `colour` for a colour image, and the
+file's window key and series header otherwise, the invert flag, the
+presentation-mask toggle, and, for
 a view that derives one display request, the committed or trialled
 interpolation mode and the unrotated target extent as `mode@WxH`. A
 source-size reply, a waveform, a video and a remote cell derive no display

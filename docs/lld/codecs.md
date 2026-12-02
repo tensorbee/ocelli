@@ -1200,19 +1200,25 @@ frame registry's, and never falls back to a related UID.
 `demux(input, codec)` turns one video stream into a `SampleTable`. It detects
 the container from the bytes alone: an MP4 first box among `ftyp`, `moov`,
 `mdat`, `free`, `skip`, `wide`, `pdin`, `styp` and `uuid`, a transport stream
-by the 0x47 sync byte on the first two packets, a program stream or bare PES
-by the H.222.0 system start codes 0xB9, 0xBA and 0xBB and the stream_id range
-from 0xBC, and an Annex B start-code stream otherwise. Each container has its
-own demuxer in the same `video` module, and a stream the container rules
-refuse is refused by name, with a `VideoError` naming the structure, before
+by the 0x47 sync byte on the first two packets, a program stream by the
+H.222.0 start codes 0xBA and 0xBB, bare PES by the stream_id range from 0xBC,
+and a stream that opens with 0xB9, the `MPEG_program_end_code`, refused as
+`Malformed`. A 0xB3 sequence header is the bare MPEG-2 elementary stream,
+`Mpeg2Es`, for an MPEG-2 codec and `CodecMismatch` otherwise. An Annex B
+start-code stream needs a NAL header whose `forbidden_zero_bit` is 0 and a
+non-MPEG-2 codec, and anything else is `UnknownContainer`. Annex B and
+MPEG-2 ES share `annexb::demux`, and each of the other containers has its own
+demuxer in the same `video` module, and a stream the container rules refuse
+is refused by name, with a `VideoError` naming the structure, before
 any sample is built. The `SampleTable` answers `container`, `samples`,
 `timescale`, `codec_config` and `sample_data`. Every MP4 box body is read
-from its own range, so no table reads past its box end, and `sample_data`
-answers a sample's bytes as a range check against the input's own length.
+from its own range, so no table reads past its box end. A transport stream's
+samples are read from the elementary stream reassembled from its packets, and
+every other container's are read from the input bytes.
 `sample_head` reads one sample's own NAL
 units and answers `starts_decode`, an H.264 IDR, nal_unit_type 5, or an HEVC
 IRAP picture, 16 to 23, as the stream's own fact beside the container's
-`stss`, which seek uses.
+`stss`, and seek uses `starts_decode`, never `stss`.
 
 Decode is split by codec. `Mpeg2Session` is the one Rust decode session and
 F-242's section below owns it. H.264 and HEVC decode through the browser's

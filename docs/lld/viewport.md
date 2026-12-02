@@ -205,8 +205,11 @@ named refusal is shown. A view that derives no display request, a Nearest
 among them, is never refused by that cap. On the native route the mode rides
 the `/preview` request's three optional display headers, all three present or
 all three absent, and the display reply reports the target extent beside the
-source extent, which `FrameFacts` never overwrites. The GPU stack pass takes
-no mode: its `textureLoad` sampling is unchanged on every tier.
+source extent, which `FrameFacts` never overwrites. F-246 changed nothing on
+the GPU route: the stack pass takes its mode from F-194's
+`RenderGraph::set_stack_interpolation`, written into the camera uniform's
+spare lane `scale.y`, and the folder viewer's display route does not drive
+that setter.
 
 Two rules beside the commit block complete the record. The tile rule stated
 beside the page's AC15 skip paints a settled tile once: a tile whose drawn

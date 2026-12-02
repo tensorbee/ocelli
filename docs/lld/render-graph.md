@@ -506,9 +506,13 @@ display draw uses the same `blend_points` weights and the same Nearest texel
 rule for its target-extent sampling, subtracting 0.5 on both axes before it
 blends.
 
-The GPU render graph takes no mode. The stack pass samples through
-`textureLoad`, no sampler state decides anything, and no interpolation
-uniform exists on any GPU route.
+F-246 changed nothing on the GPU route. That route has taken a mode since
+F-194: `RenderGraph::set_stack_interpolation` writes it into the camera
+uniform's spare lane `scale.y`, the stack shader blends four `textureLoad`s
+for Linear, and a mode the tier does not offer, or Linear on an orthographic
+plane, is refused with `GraphError::InterpolationUnavailable` or
+`SecondInterpolant`. The folder viewer's display route does not drive the GPU
+setter: its mode travels to the CPU raster alone.
 
 On wasm the raster's setter is reached through `setCpuInterpolation`, the
 `ocelli-wasm` canvas export that maps the session's own setter onto it, and
