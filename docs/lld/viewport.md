@@ -1,7 +1,7 @@
 # Viewport
 
-**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203
-**Last updated:** 2026-11-28
+**F-IDs that contributed:** F-045, F-046, F-047, F-048, F-049, F-050, F-052, F-053, F-101, F-X003, F-X022, F-054, F-055, F-X004, F-209, F-224, F-274, F-280, F-203, F-252
+**Last updated:** 2026-12-02
 
 `View` in `crates/ocelli-viewport` is the stack camera. It does not draw.
 `RenderGraph::set_view` uploads the CSS matrix `View::camera_matrix` returns
@@ -390,6 +390,45 @@ keep their window.
   above `1 - PLANE_EPSILON`, and `LinkError::Degenerate` for a non-finite
   point or for a target with a zero spacing, which PS3.3 10.7.1.3 allows only
   on a single row or column and where `index_to_world` puts a unit extension.
+- `point_on_plane(plane, index)` is the patient point of an index point on
+  `plane`, PS3.3 C.7.6.2.1.1. It is `LinkError::Degenerate` when either
+  spacing is zero, the same singleton-axis case, because `index_to_world`
+  substitutes 1.0 there and the point would be wrong, or when the answer is
+  not finite. It is where a stack cursor source turns its page point into
+  patient space.
+- `locate_on_plane(point, plane)` is the inverse projection: a `PlaneLocation`
+  whose `column` and `row` are the fractional index of `point` on `plane`
+  through `index_to_world().inverse()`, first pixel centre 0, and whose
+  `distance_mm` is the signed millimetres `slice_normal . (point - IPP)`.
+  That signed distance is read through one private helper shared with
+  `nearest_slice_to_point`, so the plane distance has one home. It is
+  `LinkError::Degenerate` for a non-finite point or projection and, before
+  projecting, for a zero spacing on either axis, for the same reason
+  `point_on_plane` refuses one. No decision here reads the sign of
+  `distance_mm`: the display threshold and the nearest-slice scan both take
+  its absolute value.
+- `nearest_slice_to_point(point, stack)` is the index into `stack` whose
+  plane is nearest `point`, each slice measured against its own
+  `slice_normal`, ties to the highest index. The entries are
+  `Option<ImagePlane>` because a page list can carry an image without plane
+  metadata, and a `None` entry is skipped. This is the scan, not
+  cornerstone3D 5.8.2's `getClosestStackImageIndexForPoint` walk from the
+  shown index, which breaks on the first increase and so assumes spatial
+  order that a page list need not have, and the tie rule is the walk's own
+  replacement rule, which over an ascending scan keeps the highest index of a
+  tie. It is `LinkError::Degenerate` when no entry has a finite distance, an
+  empty list included. Its tie rule deliberately differs from
+  `closest_coplanar`'s, which keeps the lower index, because that function
+  answers a different question, IPP-to-IPP distance from a source plane.
+
+The cursor's threshold, dead-zone and page-pixel rules live in `ocelli-volume`
+and are re-exported here, beside the `FrameOfReferenceUid` and `HeldPlane`
+re-exports, so a caller of this module needs no dependency on `ocelli-volume`
+and no second copy of any rule exists here: `DISPLAY_THRESHOLD_MM`, 5.0 mm,
+`DEAD_ZONE_MM`, 0.5 mm, `PAGE_PIXEL_CENTRE`, `PlaneLocation`,
+`within_display_threshold`, `page_from_index`, `index_from_page` and
+`page_inside`. The rules themselves are described in `docs/lld/volumes.md`
+beside `HeldPlane::index_through_point`.
 
 `COPLANAR_DOT` is cornerstone3D 5.8.2's `areViewportsCoplanar` threshold and
 `PLANE_EPSILON` its `EPSILON`, used by `isParallel` and `isPerpendicular` in
@@ -406,11 +445,20 @@ product. The index is `index_to_world().inverse()`, the pattern
 `placement::frame_shift` uses. The arithmetic is `f64` CPU arithmetic, so
 tiers A, B and C give the same answer.
 
-The folder viewer's `POST /link` is the one caller of the geometry functions
-today, and `SyncScene` also calls `same_frame_of_reference`. It sends each plane
-as a token of thirteen numbers written by the local process and rebuilds it
-through the `ocelli-pixel` constructors, and the page draws the returned line
-in image pixel units, one half pixel from index space.
+The folder viewer's `POST /link` and `POST /cursor` are the callers of the
+geometry functions today, and `SyncScene` also calls
+`same_frame_of_reference`. `POST /cursor`, F-252's
+`examples/folder-viewer/src/cursor.rs`, projects the source page point into
+patient space with `point_on_plane`, picks the slice with
+`nearest_slice_to_point`, reads the projection back with `locate_on_plane`
+and filters with `within_display_threshold` and `page_inside`, and computes
+no normal, distance or intersection of its own. Both routes send each plane
+as a token of thirteen numbers written by the local process and rebuild it
+through the `ocelli-pixel` constructors. The page draws the `/link` route's
+returned line in image pixel units, one half pixel from index space, and
+places the `/cursor` route's returned point through the same half-pixel
+convention, `ImagePoint::from_index` over the re-exported
+`PAGE_PIXEL_CENTRE` rule.
 
 The body grew from one `source` line to one or more
 `source <cell> <purpose> <uid> <token>` lines followed by the
