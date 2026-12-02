@@ -19138,22 +19138,28 @@ GUARDS: tuple[Guard, ...] = (
              "rulings add the resolved tier, the budget refusal and the "
              "waits that end a sample at once. F-253 slice 6 adds the slab "
              "step subject, which rides the same workload, hooks and step "
-             "machinery at the held thickness",
+             "machinery at the held thickness. The slice 6 fix round adds "
+             "the core-module precondition, the worker-trap early ends, the "
+             "slab wait's stale early end, the named tier C self-test "
+             "outcome and the per-sample tier rows",
         refuses="A geometric slice without its stack index or without one "
                 "256 by 256 16-bit pixel block, a page that does not expose "
                 "the volume route's functions, a page with no plane control, "
                 "no thickness control or no volume worker to ask its tier, a "
                 "volume route that refused the first plane or the first slab "
-                "at the committed thickness, a step whose sample is invalid "
+                "at the committed thickness, a stale first slab the page "
+                "discarded, a worker trap during the first plane's wait or "
+                "the slab thickness commit's, a step whose sample is invalid "
                 "or whose reply never arrived, an early end of the first "
                 "plane, of the first slab or of a step whose cause and "
                 "counts the pure failure builders name, a sample set that is "
                 "not exactly the expected count or carries an invalid "
-                "sample, a missing volume module build, a page whose "
-                "recorded step samples do not match the issued steps or "
-                "whose plane or slab posts fall outside a serial step, a "
-                "self test whose first plane never completed or whose steps "
-                "do not match the issued three, and a workload series the "
+                "sample, a missing volume module build, a missing core "
+                "module the volume worker imports, a page whose recorded "
+                "step samples do not match the issued steps or whose plane "
+                "or slab posts fall outside a serial step, a self test "
+                "whose first plane never completed or whose steps do not "
+                "match the issued three, and a workload series the "
                 "residency budget cannot hold.",
         claims=(
             "a geometric slice needs its stack index",
@@ -19166,6 +19172,12 @@ GUARDS: tuple[Guard, ...] = (
             r"\$ has \$ invalid samples: \$",
             "the volume module build is not on disk. Run bin/ocelli.sh "
             "wasm-volume in the repository",
+            r"the volume worker's core module \$ is not on disk\. Run npm "
+            "run build --workspace @ocelli/core in the repository",
+            "the first plane never completed: the volume worker trapped "
+            "before any reply, the cell shows the worker trap fault",
+            "the first slab never completed: the volume worker trapped "
+            "before any reply, the cell shows the worker trap fault",
             r"the workload's \$ assembled bytes exceed the residency budget "
             r"of \$",
             r"the first plane never completed: \$",
@@ -19194,14 +19206,20 @@ GUARDS: tuple[Guard, ...] = (
               "test drives only the pure half: the workload's size and its "
               "budget refusal, the generator's refusals, the sample "
               "classifiers and early-end messages, the run-tier classifier, "
-              "the recorded runs' detail builders over valid samples, and "
-              "the hook functions and the step wait against a stand-in "
-              "window. The three runners' self tests, which record no "
-              "figure, reach only the accepting path, and the recorded "
+              "the tier C self-test outcome, the recorded runs' detail "
+              "builders over valid samples, the core-module precondition's "
+              "source shape, and the hook functions and the waits against a "
+              "stand-in window. The three runners' self tests, which record "
+              "no figure, reach only the accepting path, and the recorded "
               "runs' browser half is reached by nothing else but the "
-              "end-of-sprint batch, so the refusal and stale branches of a "
-              "live wait are proven by the pure rows and by the step-wait "
-              "row, which pins the ending event's hand-off to the failure "
+              "end-of-sprint batch. Each wait's rows prove their own "
+              "branches: the first plane's refusal and stale branches are "
+              "the pure rows' and its trap branch is its stub-page row, the "
+              "slab thickness commit's wait carries stub-page rows over "
+              "its branches, the accepted pairing, the refusal, "
+              "the stale discard, the trap and the ok check that keeps an "
+              "unaccepted reply from ending it as success, and the step "
+              "wait's row pins the ending event's hand-off to the failure "
               "builder over a stub page.",
     ),
     Guard(

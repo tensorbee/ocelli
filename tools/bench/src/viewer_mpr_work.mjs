@@ -285,7 +285,17 @@ export function installMprHooks() {
   const replyOriginal = window.volumeReply;
   window.volumeReply = function hookedVolumeReply(message, source) {
     if (message && typeof message.kind === "string") {
-      record({ dir: "in", kind: message.kind, id: message.id, ok: message.ok });
+      record({
+        dir: "in",
+        kind: message.kind,
+        id: message.id,
+        ok: message.ok,
+        // A refusal status carries its name, page.html's
+        // volumeRefuseSentence vocabulary, so a wait that ends on one can
+        // name it. The slab self test's tier C outcome reads the name off
+        // this record.
+        name: typeof message.name === "string" ? message.name : null,
+      });
     }
     return replyOriginal.call(this, message, source);
   };
@@ -344,10 +354,13 @@ export async function enterMprMode(page, mode) {
 }
 
 /** Wait for the page to consume its first facts reply, or stop early on a
- * refusal status or a reply the page discarded as stale, so the sample ends
- * at once and the pure failure builder names the cause and its counts
+ * refusal status, a reply the page discarded as stale, or a worker trap, so
+ * the sample ends at once and the failure names the cause and its counts
  * instead of the wait running out against a silent page. The construct's
- * reply is a status, so the first consumed facts reply is the first plane's. */
+ * reply is a status, so the first consumed facts reply is the first plane's.
+ * The trap is read from the page's own DOM: the cell's fault paragraph and
+ * the status line carry page.html's volumeTrap sentence, and either means
+ * the worker is gone and no reply can ever arrive. */
 export async function waitForFirstFacts(page) {
   // Playwright's waitForFunction answers with a JSHandle, not the value, so
   // the outcome is unwrapped before its fields are read.
@@ -361,11 +374,20 @@ export async function waitForFirstFacts(page) {
       && event.kind === "consumed" && event.ok === true && event.consumed === false)) {
       return { stale: true };
     }
+    const trapped = Array.from(document.querySelectorAll(".fault")).some(
+      (node) => !node.hidden && typeof node.textContent === "string"
+        && node.textContent.startsWith("The volume worker hit a trap"),
+    );
+    if (trapped) return { trapped: true };
     const consumed = events.some((event) => event.dir === "in"
       && event.kind === "consumed" && event.ok === true && event.consumed === true);
     return consumed ? { ok: true } : false;
   }, null, { timeout: 180000 })).jsonValue();
   if (outcome.ok) return;
+  if (outcome.trapped) {
+    throw new Error("the first plane never completed: the volume worker trapped"
+      + " before any reply, the cell shows the worker trap fault");
+  }
   // The message is the pure builder's, so the reason names the cause that
   // ended the wait and the counts are the classifier's own.
   throw new Error(firstPlaneFailureOf(await readEvents(page)).message);
@@ -382,7 +404,8 @@ export async function readEvents(page) {
  * reply, so the measured steps below start from a cell whose slab is
  * already drawn. The wait is takeStep's own observable condition over the
  * recorded events, never a fixed sleep, and it ends early on a refusal
- * status, which the failure builder names.
+ * status, on a stale discard and on a worker trap: the first two are the
+ * failure builder's to name, the trap is named at the throw.
  */
 export async function commitSlabThickness(page, thicknessMm = MPR_SLAB_THICKNESS_MM) {
   const baseline = await page.evaluate(() => (window.__mprEvents || []).length);
@@ -397,6 +420,21 @@ export async function commitSlabThickness(page, thicknessMm = MPR_SLAB_THICKNESS
     const refusal = fresh.find((event) => event.dir === "in"
       && event.kind === "status" && event.ok === false);
     if (refusal) return { ended: refusal };
+    // A stale first slab, a reply the page discarded because the generation
+    // moved under it, never closes the window either, so it ends the wait
+    // here the way takeStep's wait ends on one, and the failure builder
+    // names it.
+    const stale = fresh.find((event) => event.dir === "in"
+      && event.kind === "consumed" && event.ok === true && event.consumed === false);
+    if (stale) return { ended: stale };
+    // The trap read is the first plane wait's own, for the same reason: a
+    // trapped worker answers nothing, so the wait ends at once and names
+    // the fault instead of running out against a silent page.
+    const trapped = Array.from(document.querySelectorAll(".fault")).some(
+      (node) => !node.hidden && typeof node.textContent === "string"
+        && node.textContent.startsWith("The volume worker hit a trap"),
+    );
+    if (trapped) return { trapped: true };
     const post = fresh.find((event) => event.dir === "out" && event.kind === "slab");
     if (!post) return false;
     const consumed = fresh.find((event) => event.dir === "in"
@@ -405,13 +443,14 @@ export async function commitSlabThickness(page, thicknessMm = MPR_SLAB_THICKNESS
     return consumed ? { ok: true } : false;
   }, baseline, { timeout: 180000 })).jsonValue();
   if (outcome.ok) return;
-  // A refusal ends the wait at once, and the pure builder names the status
-  // that ended it and its counts instead of the silence every early end
-  // shares.
-  const events = await readEvents(page);
-  const ended = events.slice(baseline).find((event) => event.dir === "in"
-    && event.kind === "status" && event.ok === false) ?? null;
-  throw new Error(stepFailureOf(events, baseline, ended).message);
+  if (outcome.trapped) {
+    throw new Error("the first slab never completed: the volume worker trapped"
+      + " before any reply, the cell shows the worker trap fault");
+  }
+  // A refusal or a stale discard ends the wait at once, and the pure builder
+  // names the event that ended it and its counts instead of the silence
+  // every early end shares.
+  throw new Error(stepFailureOf(await readEvents(page), baseline, outcome.ended ?? null).message);
 }
 
 /**
@@ -718,9 +757,25 @@ export function planeStepDetailOf({ reported, pages, stepsPerPage, run, pageResu
   };
 }
 
-/** The volume module build the served page fetches must be on disk. The
- * cursor subject's MPR configuration rides the same worker, so it imports
- * this check rather than copying it. */
+/** The five @ocelli/core leaf modules the volume worker imports at its top
+ * level, examples/folder-viewer/src/volume-worker.js's BULK_URL, PANIC_URL,
+ * LOAD_URL, OPTIONS_URL and ERROR_URL, served from packages/core/dist. A
+ * missing one 404s inside the module worker, the worker never evaluates, and
+ * the page's onerror turns that into the worker trap with no reply, which in
+ * a fresh worktree read as a 180 s wait against a silent page. The
+ * precondition therefore names the missing module and the build command. */
+export const VOLUME_WORKER_CORE_MODULES = [
+  "bulk.js",
+  "panic.js",
+  "load.js",
+  "options.js",
+  "ocelli-error.js",
+];
+
+/** The volume module build the served page fetches and the five core
+ * modules the volume worker imports at its top level must both be on disk.
+ * The cursor subject's MPR configuration rides the same worker, so it
+ * imports this check rather than copying it. */
 export async function ensureVolumeGlueBuilt() {
   try {
     await readFile(repoPath("crates", "ocelli-wasm", "pkg-volume", "ocelli_wasm.js"));
@@ -728,6 +783,16 @@ export async function ensureVolumeGlueBuilt() {
     throw new Error(
       "the volume module build is not on disk. Run bin/ocelli.sh wasm-volume in the repository",
     );
+  }
+  for (const name of VOLUME_WORKER_CORE_MODULES) {
+    try {
+      await readFile(repoPath("packages", "core", "dist", name));
+    } catch {
+      throw new Error(
+        `the volume worker's core module ${name} is not on disk. `
+        + "Run npm run build --workspace @ocelli/core in the repository",
+      );
+    }
   }
 }
 
@@ -961,17 +1026,68 @@ async function runSlabStep(options) {
 }
 
 /**
+ * The slab self test's named tier C outcome. A headless launch resolves
+ * tier C, which refuses every slab before allocation, so the commit's
+ * failure is the subject's "does not apply on tier C" answer exactly when
+ * the tier reads C and the refusal is named tier-c-unavailable, the worker's
+ * own name for that refusal, crates/ocelli-wasm/src/volume.rs. The outcome
+ * records nothing: no figure, no samples. Any other failure, including the
+ * same refusal on a tier that draws slabs, is the failure it was and the
+ * caller rethrows it.
+ */
+export function slabSelfTestOutcomeOf(events, tier) {
+  if (tier !== "C") return null;
+  const refusal = events.find((event) => event.dir === "in"
+    && event.kind === "status" && event.ok === false
+    && event.name === "tier-c-unavailable");
+  if (!refusal) return null;
+  return {
+    applies: false,
+    outcome: "does not apply on tier C",
+    tier,
+    refusal: refusal.name,
+  };
+}
+
+/**
  * The third subject, `viewer.slab_step`. The figure is the median of the
  * slab step samples over 5 fresh pages, 12 serial one-index steps per page
  * at the held thickness. `selfTest` runs one page with 3 steps and reports
- * no figure.
+ * no figure, and on tier C, which refuses every slab, it reports the named
+ * does-not-apply outcome and records nothing.
  */
 export async function measureSlabStep(options = {}) {
   if (options.selfTest === true) {
     return withRun({}, async ({ workload, server, chromium, reported }) => {
       const page = await openMprPage(browserState.browser, server, workload);
       try {
-        await commitSlabThickness(page);
+        let commitFailure = null;
+        try {
+          await commitSlabThickness(page);
+        } catch (error) {
+          commitFailure = error;
+        }
+        const tier = await observeTier(page);
+        if (commitFailure !== null) {
+          const outcome = slabSelfTestOutcomeOf(await readEvents(page), tier);
+          if (outcome === null) throw commitFailure;
+          return {
+            selfTest: true,
+            applies: outcome.applies,
+            outcome: outcome.outcome,
+            refusal: outcome.refusal,
+            profile: reported,
+            thickness_mm: MPR_SLAB_THICKNESS_MM,
+            tier: outcome.tier,
+            workload: {
+              count: workload.count,
+              rows: workload.rows,
+              columns: workload.columns,
+              volume_bytes: workload.volumeBytes,
+            },
+            instrument: { chromium, tier: outcome.tier },
+          };
+        }
         const baseline = await page.evaluate(() => (window.__mprEvents || []).length);
         for (let step = 0; step < 3; step += 1) await takeStep(page, "slab");
         const audited = stepSamplesOf(await readEvents(page), baseline, "slab");
@@ -982,7 +1098,6 @@ export async function measureSlabStep(options = {}) {
         if (invalid.length > 0) {
           throw new Error(`the self test recorded an invalid step sample: ${invalid[0].reason}`);
         }
-        const tier = await observeTier(page);
         return {
           selfTest: true,
           profile: reported,
